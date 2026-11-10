@@ -64,7 +64,30 @@ impl Document {
         let data: Arc<[u8]> = data.into();
         let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
         let xref = xref::load(&data, &opts.limits, &mut diag)?;
+        let doc = Document::build(Arc::clone(&data), xref, &opts, diag);
+        // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
+        // lenient reader rebuilds it by scanning once before giving up.
+        let doc = match doc.catalog_check() {
+            Ok(()) => doc,
+            Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => return Err(e),
+            Err(e) => {
+                let mut diag = doc.diag.into_inner();
+                diag.warn(Warning::new(
+                    WarningCode::XrefReconstructed,
+                    0,
+                    format!("{}; rebuilding xref by scan", e.message()),
+                ))?;
+                let mut xref = xref::reconstruct(&data, &opts.limits)?;
+                xref.header_offset = doc.xref.header_offset;
+                let doc = Document::build(data, xref, &opts, diag);
+                doc.catalog_check()?;
+                doc
+            }
+        };
+        Ok(doc)
+    }
 
+    fn build(data: Arc<[u8]>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
         let slots: BTreeMap<u32, usize> = xref
             .entries
             .keys()
@@ -82,12 +105,11 @@ impl Document {
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0);
         let next_num = size.max(max_num.saturating_add(1)).max(1);
-
-        let doc = Document {
+        Document {
             data,
             xref,
             strict: opts.strict,
-            limits: opts.limits,
+            limits: opts.limits.clone(),
             diag: RefCell::new(diag),
             slots,
             cells,
@@ -97,20 +119,23 @@ impl Document {
             decoded_total: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num,
-        };
-        // D14: no catalog is fatal (xref::load already tried reconstruction).
-        let root = doc.xref.root();
-        let catalog_ok = match root {
-            Some(id) => doc.get(id)?.as_dict().is_some(),
+        }
+    }
+
+    /// Ok when the trailer's /Root resolves to a dictionary.
+    fn catalog_check(&self) -> Result<()> {
+        let ok = match self.xref.root() {
+            Some(id) => self.get(id)?.as_dict().is_some(),
             None => false,
         };
-        if !catalog_ok {
-            return Err(Error::new(
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::new(
                 ErrorKind::Xref,
                 "trailer /Root does not resolve to a catalog dictionary",
-            ));
+            ))
         }
-        Ok(doc)
     }
 
     /// A new document with no source bytes and an empty catalog and page

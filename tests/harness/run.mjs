@@ -211,9 +211,14 @@ async function runFile(f) {
     if (inputProblem && !f.expectWarning) {
       if (!excluded) fail(`input fails checks and is not excluded: ${inputProblem}`);
       else r.status = "excluded";
-      // Excluded files must still merge and save without throwing.
-      try { using m = Pdf.merge([pdf, pdf]); m.save(); }
-      catch (e) { r.detail.push(`merge on excluded input: ${e.code}: ${e.message}`); }
+      // Excluded files must still merge and save without throwing; the output
+      // is checked with qpdf for information (not gating).
+      try {
+        using m = Pdf.merge([pdf, pdf]);
+        const q = qpdfCheck(m.save());
+        if (q) r.detail.push(`output of excluded input: ${q}`);
+        else r.outputClean = true;
+      } catch (e) { r.detail.push(`merge on excluded input: ${e.code}: ${e.message}`); }
       return r;
     }
     if (excluded && !inputProblem) fail("stale exclusion: input now passes; remove it from tests/corpus/exclusions.json");
@@ -275,7 +280,7 @@ for (const f of files) {
 }
 rmSync(tmp, { recursive: true, force: true });
 const count = (s) => results.filter((r) => r.status === s).length;
-const summary = { files: results.length, pass: count("pass"), excluded: count("excluded"), fail: count("fail"), seconds: Math.round((Date.now() - t0) / 1000) };
+const summary = { files: results.length, pass: count("pass"), excluded: count("excluded"), excludedOutputClean: results.filter((r) => r.outputClean).length, fail: count("fail"), seconds: Math.round((Date.now() - t0) / 1000) };
 writeFileSync(args.report, JSON.stringify({ summary, results }, null, 1) + "\n");
-console.log(`\n${summary.files} files: ${summary.pass} pass, ${summary.excluded} excluded, ${summary.fail} fail (${summary.seconds}s)`);
+console.log(`\n${summary.files} files: ${summary.pass} pass, ${summary.excluded} excluded (${summary.excludedOutputClean} with a clean merged output), ${summary.fail} fail (${summary.seconds}s)`);
 process.exit(summary.fail ? 1 : 0);

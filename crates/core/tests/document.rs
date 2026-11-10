@@ -314,3 +314,33 @@ fn missing_catalog_is_fatal() {
     let err = Document::open(build(&[b"42", PAGES]), OpenOptions::default()).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Xref);
 }
+
+/// The xref sends /Root to the wrong object: lenient open rebuilds the xref
+/// by scan and finds the catalog; strict open fails.
+#[test]
+fn root_not_resolving_triggers_rebuild() {
+    let good = build(&[CATALOG, PAGES, b"42"]);
+    let s = String::from_utf8(good).unwrap();
+    let obj1 = s.find("1 0 obj").unwrap();
+    let obj3 = s.find("3 0 obj").unwrap();
+    let bad = s.replacen(
+        &format!("{obj1:010} 00000 n "),
+        &format!("{obj3:010} 00000 n "),
+        1,
+    );
+    let doc = open(bad.clone().into_bytes());
+    assert!(doc.catalog().is_ok());
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::XrefReconstructed)
+    );
+    let strict = Document::open(
+        bad.into_bytes(),
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    );
+    assert!(strict.is_err());
+}
