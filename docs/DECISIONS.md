@@ -86,5 +86,13 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - One-way flow: quire-bench consumes a built Quire package (`npm pack` tarball) and produces JSON results; this repo never depends on quire-bench.
 - This repo's `cargo deny` and any npm licence check stay strict with no MuPDF exception; quire-bench keeps its own allowlist (permissive + `mupdf`).
 
+## D19 — Skeleton definition of done
+- **Corpus:** tier A (generated, committed) + tier B (~270 third-party files fetched by a pinned, hashed manifest, cached in CI). Tier C (nightly 1,000-file SafeDocs) belongs to the v1 map.
+- **Merges checked:** every corpus file merged with itself and with a fixed tier-A partner, plus one page-range merge per file, all driven through the JS binding (`Pdf.open` → `Pdf.merge` → `save`).
+- **Correct merge:** `qpdf --check` exits 0 with no warnings; pdf.js in Node loads with `stopAtErrors` and no xref-recovery warning; page count equals the selection; per-page text and same-renderer raster diff (`pixelmatch`) show zero differences.
+- **Threshold:** 100%. Files whose *input* already fails these checks go in a reviewed exclusion list with a reason per file, not a percentage.
+- **Damaged / encrypted:** tier-A damaged files must open and merge with the expected warning code (`xref-reconstructed`, …); encrypted files must throw `QuireError` code `encrypted` from JS.
+- **CI (GitHub Actions, every PR):** fmt, clippy, tests, `cargo deny`, wasm build + 2 MB size gate, Node binding tests, the corpus A+B gate, and a 60 s fuzz smoke per target. Long fuzzing runs locally: every target must reach ≥ 1M runs clean before the map closes.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
