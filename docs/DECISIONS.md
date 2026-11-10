@@ -72,5 +72,14 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Annotations:** kept. Internal links (`/Dest` arrays, `/GoTo` actions) are remapped if the target page is in the output, otherwise the annotation is dropped with a notice. Links through named destinations are dropped (names are not carried). Form widgets are dropped with AcroForm.
 - **Document-level data:** outlines, AcroForm, named destinations, structure tree (and `/StructParents`-dependent marking) dropped, each with a notice warning (`dropped-outlines`, `dropped-acroform`, `dropped-names`, `dropped-struct-tree`, `dropped-links`); notices never fail strict mode. Catalog `/ViewerPreferences`, `/PageLayout`, `/PageMode` (unless it refers to outlines), `/Lang`, `/OutputIntents`, `/Metadata` and trailer `/Info` come from the first input.
 
+## D17 — JS API surface (skeleton)
+- **Handle:** `Pdf.open(data: Uint8Array | ArrayBuffer, opts?): Pdf`; `pdf.pageCount`; `pdf.warnings`; `pdf.save(opts?): Uint8Array`; `pdf.free()` and `[Symbol.dispose]` (`using`). Any call on a freed handle throws `QuireError` code `freed`.
+- **Merge:** static, mirrors core: `Pdf.merge(inputs: (Pdf | { pdf: Pdf, pages?: string | number[] })[]): Pdf` returns a new handle; inputs untouched. `pages` is 1-based — a range string via the core parser (`"1-3,7,10-"`) or an explicit list. Output inherits `strict`/limits of the first input; its `warnings` are the inputs' plus its own.
+- **One-shot:** `merge(inputs: (Uint8Array | ArrayBuffer | { data, pages? })[], opts?: OpenOptions & SaveOptions): { bytes: Uint8Array, warnings }`; frees all handles internally.
+- **Options:** camelCase. Open: `{ strict?, limits?: Partial<{ maxFileSize, maxObjects, maxDecodedPerStream, maxDecodedPerDocument, maxNestingDepth, maxRefChainDepth, maxXrefSections, maxWarningsPerCode }> }` (unset = D14 defaults). Save: `{ xref?: "stream" | "classic" }`. Unknown keys throw `invalid-argument`.
+- **Errors:** one `QuireError extends Error` with `code` (`syntax`, `xref`, `unsupported`, `encrypted`, `limit:<kind>`, `invalid-argument`, `internal`, `freed`, `not-initialized`), `objId?: [num, gen]`, `offset?: number`. Warnings: `{ code, msg, objId?, offset? }[]`.
+- **Bytes:** input copied once into WASM, caller's buffer untouched; output is a fresh `Uint8Array` copied out.
+- **Init:** Node entry initialises at import (`init()` is a no-op); browser/bundler entry needs `await init()` once, then everything is synchronous. Calls before init throw `not-initialized`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
