@@ -1,0 +1,163 @@
+//! The PDF object model (D13).
+
+use std::fmt;
+
+/// Identity of an indirect object: object number and generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjId {
+    pub num: u32,
+    pub generation: u16,
+}
+
+impl ObjId {
+    pub const fn new(num: u32, generation: u16) -> Self {
+        ObjId { num, generation }
+    }
+}
+
+/// A PDF name, stored as its decoded bytes (no leading `/`, `#xx` resolved).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Name(Box<[u8]>);
+
+impl Name {
+    pub fn new(bytes: impl Into<Box<[u8]>>) -> Self {
+        Name(bytes.into())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "/{}", String::from_utf8_lossy(&self.0))
+    }
+}
+
+impl From<&str> for Name {
+    fn from(s: &str) -> Self {
+        Name(s.as_bytes().into())
+    }
+}
+
+/// A PDF string: raw bytes plus whether it was written in hex form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfString {
+    pub bytes: Vec<u8>,
+    pub hex: bool,
+}
+
+/// A dictionary: insertion-ordered key/value pairs, keys unique.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Dict(Vec<(Name, Object)>);
+
+impl Dict {
+    pub fn new() -> Self {
+        Dict(Vec::new())
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<&Object> {
+        self.0
+            .iter()
+            .find(|(k, _)| k.as_bytes() == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Object> {
+        self.0
+            .iter_mut()
+            .find(|(k, _)| k.as_bytes() == key)
+            .map(|(_, v)| v)
+    }
+
+    /// Insert or replace. Returns the previous value if the key existed.
+    pub fn insert(&mut self, key: Name, value: Object) -> Option<Object> {
+        match self.get_mut(key.as_bytes()) {
+            Some(slot) => Some(std::mem::replace(slot, value)),
+            None => {
+                self.0.push((key, value));
+                None
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Option<Object> {
+        let idx = self.0.iter().position(|(k, _)| k.as_bytes() == key)?;
+        Some(self.0.remove(idx).1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Name, &Object)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Where a stream's bytes live.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamData {
+    /// Still-encoded bytes inside the document's source buffer.
+    Raw { offset: usize, len: usize },
+    /// Bytes held in memory (new or replaced streams).
+    Owned { bytes: Vec<u8>, encoded: bool },
+}
+
+/// A stream object: its dictionary plus a handle to its data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stream {
+    pub dict: Dict,
+    pub data: StreamData,
+}
+
+/// Any PDF object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Object {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Real(f64),
+    Name(Name),
+    String(PdfString),
+    Array(Vec<Object>),
+    Dict(Dict),
+    Stream(Stream),
+    Ref(ObjId),
+}
+
+impl Object {
+    pub fn as_dict(&self) -> Option<&Dict> {
+        match self {
+            Object::Dict(d) => Some(d),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        }
+    }
+
+    pub fn as_integer(&self) -> Option<i64> {
+        match self {
+            Object::Integer(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    pub fn as_name(&self) -> Option<&[u8]> {
+        match self {
+            Object::Name(n) => Some(n.as_bytes()),
+            _ => None,
+        }
+    }
+
+    pub fn as_ref_id(&self) -> Option<ObjId> {
+        match self {
+            Object::Ref(id) => Some(*id),
+            _ => None,
+        }
+    }
+}

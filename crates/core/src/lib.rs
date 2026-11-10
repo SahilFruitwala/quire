@@ -1,5 +1,16 @@
 //! Quire PDF engine core.
 
+pub mod error;
+pub mod lexer;
+pub mod limits;
+pub mod object;
+pub mod parser;
+
+pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+pub use limits::Limits;
+pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+pub use parser::Parser;
+
 /// Engine version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
