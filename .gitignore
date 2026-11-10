@@ -1,0 +1,8 @@
+/target/
+/.claude/
+/.tools/
+node_modules/
+/crates/wasm/pkg/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
