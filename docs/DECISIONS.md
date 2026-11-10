@@ -55,5 +55,14 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Fatal vs recoverable (lenient):** recover and warn wherever possible. Fatal only for: encryption (`Encrypted`, reporting `/Filter`, `/V`), a limit hit, a non-Flate filter on an xref/object stream (`Unsupported`), or no catalog/page tree after xref reconstruction.
 - **No panics:** `crates/core` must not panic on any input. Enforced by clippy (`unwrap_used`, `expect_used`, `indexing_slicing`, `panic` denied; `arithmetic_side_effects` warned) and by fuzzing (any panic is a bug). If a panic escapes in WASM, the handle is poisoned and later calls throw `Internal`.
 
+## D15 — Save strategy and output format
+- **Mode:** full rewrite only (skeleton). Write objects reachable from the trailer `/Root` (and `/Info`), renumber densely from 1 in traversal order, generation 0, one xref section. Linearization data and unreachable objects drop out. Incremental save comes later (v1 signing) using the D13 overlay.
+- **Xref:** default xref stream + object streams (all non-stream objects with generation 0 go in object streams, except the xref stream itself); a classic-table mode is kept as an option.
+- **Streams:** encoded bytes copied raw; streams created by the engine are Flate-compressed. No recompression.
+- **Version:** header = highest input version (header or catalog `/Version`), at least 1.5 because of object streams; catalog `/Version` dropped in favour of the header.
+- **`/ID`:** first element kept from the (first) input; second = hash of the output body. Missing input `/ID` → both from the hash.
+- **Metadata:** `/Info` and XMP copied from the first document unchanged; no `/Producer` or `/ModDate` written.
+- **Determinism:** identical input + options → byte-identical output (no clock, no randomness, ordered dicts, fixed traversal order).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
