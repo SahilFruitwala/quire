@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Generate the committed test corpus (tests/corpus/generated).
+
+Base file is hand-written; qpdf (black box) produces the structural variants;
+this script derives incremental-update and damaged variants from them.
+Re-run after changing: python3 scripts/gen-corpus.py
+"""
+import pathlib, re, subprocess
+
+OUT = pathlib.Path(__file__).resolve().parent.parent / "tests/corpus/generated"
+OUT.mkdir(parents=True, exist_ok=True)
+
+def page(n):
+    content = f"BT /F1 24 Tf 72 720 Td (Page {n}) Tj ET".encode()
+    return content
+
+def write_base(path, pages=3):
+    objs = {}
+    objs[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(pages))
+    objs[2] = f"<< /Type /Pages /Kids [{kids}] /Count {pages} /MediaBox [0 0 612 792] >>".encode()
+    font = 3 + 2 * pages
+    for i in range(pages):
+        p, c = 3 + 2 * i, 4 + 2 * i
+        objs[p] = f"<< /Type /Page /Parent 2 0 R /Contents {c} 0 R /Resources << /Font << /F1 {font} 0 R >> >> >>".encode()
+        body = page(i + 1)
+        objs[c] = b"<< /Length %d >>\nstream\n" % len(body) + body + b"\nendstream"
+    objs[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+    for n in sorted(objs):
+        offsets[n] = len(out)
+        out += b"%d 0 obj\n" % n + objs[n] + b"\nendobj\n"
+    xref = len(out)
+    size = max(objs) + 1
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for n in range(1, size):
+        out += b"%010d 00000 n \n" % offsets[n]
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
+    path.write_bytes(out)
+
+def qpdf(*args, deterministic=True):
+    flags = ["--deterministic-id"] if deterministic else []  # not allowed with --encrypt
+    subprocess.run(["qpdf", *flags, *map(str, args)], check=True)
+
+base = OUT / "classic.pdf"
+write_base(base)
+qpdf("--object-streams=generate", base, OUT / "objstm.pdf")
+qpdf("--linearize", base, OUT / "linearized.pdf")
+qpdf("--encrypt", "user", "owner", "128", "--use-aes=y", "--", base, OUT / "encrypted-aes128.pdf", deterministic=False)
+qpdf("--encrypt", "", "owner", "256", "--", base, OUT / "encrypted-aes256.pdf", deterministic=False)
+
+# Incremental update: append a new version of object 1 and a new object, plus a section with /Prev.
+data = base.read_bytes()
+prev = int(re.findall(rb"startxref\s+(\d+)", data)[-1])
+size = int(re.search(rb"/Size (\d+)", data).group(1))
+upd = bytearray(data)
+o1 = len(upd)
+upd += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageMode /UseNone >>\nendobj\n"
+on = len(upd)
+upd += b"%d 0 obj\n(added in update)\nendobj\n" % size
+x = len(upd)
+upd += b"xref\n0 2\n0000000000 65535 f \n%010d 00000 n \n%d 1\n%010d 00000 n \n" % (o1, size, on)
+upd += b"trailer\n<< /Size %d /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (size + 1, prev, x)
+(OUT / "incremental.pdf").write_bytes(upd)
+
+# Damaged variants.
+(OUT / "bad-startxref.pdf").write_bytes(re.sub(rb"startxref\s+\d+", b"startxref\n999999", data))
+(OUT / "no-xref.pdf").write_bytes(data[: data.rindex(b"xref\n0 ")] + b"%%EOF\n")
+cut = data.rindex(b"trailer")
+(OUT / "truncated-xref.pdf").write_bytes(data[: cut - 40])
+objstm = (OUT / "objstm.pdf").read_bytes()
+(OUT / "objstm-bad-startxref.pdf").write_bytes(re.sub(rb"startxref\s+\d+", b"startxref\n12", objstm))
+(OUT / "junk-before-header.pdf").write_bytes(b"GARBAGE" * 10 + b"\n" + data)
+print("generated:", ", ".join(sorted(p.name for p in OUT.glob("*.pdf"))))

@@ -122,6 +122,12 @@ pub enum WarningCode {
     StreamEol,
     BadLength,
     MissingEndstream,
+    MissingHeader,
+    HeaderOffset,
+    BrokenXref,
+    BadXrefEntry,
+    XrefReconstructed,
+    CorruptFlate,
 }
 
 impl WarningCode {
@@ -141,6 +147,12 @@ impl WarningCode {
             WarningCode::StreamEol => "stream-eol",
             WarningCode::BadLength => "bad-length",
             WarningCode::MissingEndstream => "missing-endstream",
+            WarningCode::MissingHeader => "missing-header",
+            WarningCode::HeaderOffset => "header-offset",
+            WarningCode::BrokenXref => "broken-xref",
+            WarningCode::BadXrefEntry => "bad-xref-entry",
+            WarningCode::XrefReconstructed => "xref-reconstructed",
+            WarningCode::CorruptFlate => "corrupt-flate",
         }
     }
 

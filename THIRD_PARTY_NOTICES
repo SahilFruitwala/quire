@@ -11,6 +11,10 @@ wasm-bindgen 0.2.130 (crates/wasm)
   https://github.com/wasm-bindgen/wasm-bindgen
   License: MIT OR Apache-2.0
 
+miniz_oxide 0.9 (crates/core)
+  https://github.com/Frommi/miniz_oxide
+  License: MIT OR Zlib OR Apache-2.0
+
 Build and test tools (not distributed)
 --------------------------------------
 

@@ -17,3 +17,10 @@ path = "fuzz_targets/parse_object.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xref"
+path = "fuzz_targets/xref.rs"
+test = false
+doc = false
+bench = false
