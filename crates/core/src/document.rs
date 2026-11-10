@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 use crate::filters;
 use crate::limits::Limits;
-use crate::object::{Dict, ObjId, Object, Stream, StreamData};
+use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::objstm;
 use crate::parser::Parser;
 use crate::xref::{self, Xref, XrefEntry};
@@ -111,6 +111,51 @@ impl Document {
             ));
         }
         Ok(doc)
+    }
+
+    /// A new document with no source bytes and an empty catalog and page
+    /// tree, both in the overlay (objects 1 and 2).
+    pub fn empty(opts: OpenOptions) -> Document {
+        let mut trailer = Dict::new();
+        trailer.insert(Name::from("Root"), Object::Ref(ObjId::new(1, 0)));
+        let mut doc = Document {
+            data: Arc::from(Vec::new()),
+            xref: Xref {
+                entries: BTreeMap::new(),
+                trailer,
+                reconstructed: false,
+                header_offset: 0,
+            },
+            diag: RefCell::new(Diagnostics::new(
+                opts.strict,
+                opts.limits.max_warnings_per_code,
+            )),
+            strict: opts.strict,
+            limits: opts.limits,
+            slots: BTreeMap::new(),
+            cells: Vec::new(),
+            in_progress: RefCell::new(BTreeSet::new()),
+            expanded: RefCell::new(BTreeSet::new()),
+            depth: Cell::new(0),
+            decoded_total: Cell::new(0),
+            overlay: BTreeMap::new(),
+            next_num: 3,
+        };
+        let mut cat = Dict::new();
+        cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
+        cat.insert(Name::from("Pages"), Object::Ref(ObjId::new(2, 0)));
+        let mut pages = Dict::new();
+        pages.insert(Name::from("Type"), Object::Name(Name::from("Pages")));
+        pages.insert(Name::from("Kids"), Object::Array(Vec::new()));
+        pages.insert(Name::from("Count"), Object::Integer(0));
+        doc.overlay.insert(1, Object::Dict(cat));
+        doc.overlay.insert(2, Object::Dict(pages));
+        doc
+    }
+
+    /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
+    pub fn trailer_mut(&mut self) -> &mut Dict {
+        &mut self.xref.trailer
     }
 
     /// The source bytes.
@@ -368,7 +413,7 @@ impl Document {
         Diagnostics::new(self.strict, self.limits.max_warnings_per_code)
     }
 
-    fn warn(&self, w: Warning) -> Result<()> {
+    pub(crate) fn warn(&self, w: Warning) -> Result<()> {
         self.diag.borrow_mut().warn(w)
     }
 

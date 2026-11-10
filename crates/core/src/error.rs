@@ -136,6 +136,13 @@ pub enum WarningCode {
     UnreadableObject,
     ReferenceCycle,
     GenerationMismatch,
+    MissingMediaBox,
+    BrokenPageTree,
+    DroppedOutlines,
+    DroppedAcroform,
+    DroppedNames,
+    DroppedStructTree,
+    DroppedLinks,
 }
 
 impl WarningCode {
@@ -164,12 +171,26 @@ impl WarningCode {
             WarningCode::UnreadableObject => "unreadable-object",
             WarningCode::ReferenceCycle => "reference-cycle",
             WarningCode::GenerationMismatch => "generation-mismatch",
+            WarningCode::MissingMediaBox => "missing-mediabox",
+            WarningCode::BrokenPageTree => "broken-page-tree",
+            WarningCode::DroppedOutlines => "dropped-outlines",
+            WarningCode::DroppedAcroform => "dropped-acroform",
+            WarningCode::DroppedNames => "dropped-names",
+            WarningCode::DroppedStructTree => "dropped-struct-tree",
+            WarningCode::DroppedLinks => "dropped-links",
         }
     }
 
     /// Notices are informational and never escalate in strict mode.
     pub fn is_notice(self) -> bool {
-        false
+        matches!(
+            self,
+            WarningCode::DroppedOutlines
+                | WarningCode::DroppedAcroform
+                | WarningCode::DroppedNames
+                | WarningCode::DroppedStructTree
+                | WarningCode::DroppedLinks
+        )
     }
 }
 
@@ -183,6 +204,16 @@ pub struct Warning {
 }
 
 impl Warning {
+    /// A warning not tied to a byte offset.
+    pub fn about(code: WarningCode, obj: Option<ObjId>, msg: impl Into<Box<str>>) -> Self {
+        Warning {
+            code,
+            obj,
+            offset: None,
+            msg: msg.into(),
+        }
+    }
+
     pub fn new(code: WarningCode, offset: usize, msg: impl Into<Box<str>>) -> Self {
         Warning {
             code,
