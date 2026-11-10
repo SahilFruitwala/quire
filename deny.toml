@@ -1,0 +1,43 @@
+# License gate (D1, D7): permissive licences only. Any GPL/AGPL/LGPL/MPL crate fails.
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "BSL-1.0",
+  "CC0-1.0",
+]
+
+[licenses.private]
+# Our own crates are unpublished and UNLICENSED until the package licence is decided.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # D8: everything PDF-specific is built here.
+  { crate = "lopdf" },
+  { crate = "pdf" },
+  { crate = "mupdf" },
+  { crate = "mupdf-sys" },
+]
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

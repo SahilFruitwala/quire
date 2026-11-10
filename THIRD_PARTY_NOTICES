@@ -1,0 +1,19 @@
+Third-party software used by Quire
+==================================
+
+Every dependency compiled into a Quire artefact is listed here with its
+licence (docs/CLEAN_ROOM.md). Build-only tools are listed separately.
+
+Runtime dependencies
+--------------------
+
+wasm-bindgen 0.2.130 (crates/wasm)
+  https://github.com/wasm-bindgen/wasm-bindgen
+  License: MIT OR Apache-2.0
+
+Build and test tools (not distributed)
+--------------------------------------
+
+wasm-bindgen-cli 0.2.130   MIT OR Apache-2.0
+Binaryen wasm-opt 133      Apache-2.0
+libfuzzer-sys 0.4 (fuzz)   MIT OR Apache-2.0 OR NCSA
