@@ -1,5 +1,6 @@
 //! Quire PDF engine core.
 
+pub mod document;
 pub mod error;
 pub mod filters;
 pub mod flate;
@@ -10,6 +11,7 @@ pub mod objstm;
 pub mod parser;
 pub mod xref;
 
+pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 pub use limits::Limits;
 pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};

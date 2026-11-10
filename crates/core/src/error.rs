@@ -76,6 +76,11 @@ impl Error {
     }
 
     #[must_use]
+    pub fn with_code(mut self, code: WarningCode) -> Self {
+        self.code = Some(code);
+        self
+    }
+
     pub fn in_obj(mut self, obj: ObjId) -> Self {
         self.obj = Some(obj);
         self
@@ -128,6 +133,9 @@ pub enum WarningCode {
     BadXrefEntry,
     XrefReconstructed,
     CorruptFlate,
+    UnreadableObject,
+    ReferenceCycle,
+    GenerationMismatch,
 }
 
 impl WarningCode {
@@ -153,6 +161,9 @@ impl WarningCode {
             WarningCode::BadXrefEntry => "bad-xref-entry",
             WarningCode::XrefReconstructed => "xref-reconstructed",
             WarningCode::CorruptFlate => "corrupt-flate",
+            WarningCode::UnreadableObject => "unreadable-object",
+            WarningCode::ReferenceCycle => "reference-cycle",
+            WarningCode::GenerationMismatch => "generation-mismatch",
         }
     }
 
@@ -218,6 +229,25 @@ impl Diagnostics {
             self.warnings.push(w);
         }
         Ok(())
+    }
+
+    /// Fold warnings collected by a nested, short-lived `Diagnostics` into
+    /// this one, keeping the per-code cap.
+    pub fn merge(&mut self, other: Diagnostics) {
+        for (code, n) in other.counts {
+            let count = self.counts.entry(code).or_insert(0);
+            let before = *count;
+            *count = count.saturating_add(n);
+            let room = self.kept_per_code.saturating_sub(before);
+            self.warnings.extend(
+                other
+                    .warnings
+                    .iter()
+                    .filter(|w| w.code == code)
+                    .take(room)
+                    .cloned(),
+            );
+        }
     }
 
     pub fn warnings(&self) -> &[Warning] {
