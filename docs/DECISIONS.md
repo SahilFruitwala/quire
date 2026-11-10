@@ -81,5 +81,10 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Bytes:** input copied once into WASM, caller's buffer untouched; output is a fresh `Uint8Array` copied out.
 - **Init:** Node entry initialises at import (`init()` is a no-op); browser/bundler entry needs `await init()` once, then everything is synchronous. Calls before init throw `not-initialized`.
 
+## D18 — MuPDF lives outside this repo
+- The AGPL `mupdf` npm package (the D6 MuPDF-WASM baseline) is used only in the separate private repo `SahilFruitwala/quire-bench`. No MuPDF code, dependency or submodule ever enters this repo, so its source cannot be read by accident (clean room) and the package licence choice is unaffected.
+- One-way flow: quire-bench consumes a built Quire package (`npm pack` tarball) and produces JSON results; this repo never depends on quire-bench.
+- This repo's `cargo deny` and any npm licence check stay strict with no MuPDF exception; quire-bench keeps its own allowlist (permissive + `mupdf`).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
