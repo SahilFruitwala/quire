@@ -59,7 +59,7 @@ jobs:
       - run: qpdf --version && wasm-opt --version
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: tests/harness/package-lock.json
       - name: Build WASM package (includes the 2 MB size gate)
