@@ -38,5 +38,14 @@ This repo (`all-pdf`) is a Cargo workspace: `crates/core` (engine), `crates/wasm
 ## D12 — Name: Quire
 Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: crates `quire-pdf` (core), `quire-pdf-wasm`; npm `@sahilfruitwala/quire` (personal scope, private; assumes npm username matches GitHub handle — can move to an org scope later). Crates are not published while the repo is private.
 
+## D13 — Object model and loading
+- **Input:** `Document` owns the file bytes (`Arc<[u8]>`); streams reference them by `(offset, len)`. No lifetime parameters in the public types.
+- **Loading:** `open` parses only xref + trailer. Objects are parsed on first resolve and cached (`OnceCell`, `get(&self)`).
+- **Identity & edits:** objects keep their file `(num, gen)`. Edits and new objects live in an overlay that shadows the cache; new numbers start after trailer `/Size`. The overlay is the dirty set for a future incremental save (needed by v1 signing).
+- **Values:** owned `Object` enum — `Null, Bool, Integer(i64), Real(f64), Name(Box<[u8]>), String(bytes + hex flag), Array, Dict (ordered Vec of pairs), Stream, Ref(ObjId)`. Ordered dicts keep output deterministic.
+- **Streams:** raw (encoded) by default; `decoded(&limits)` decodes on demand with the D10 size cap, uncached. A bounded decode cache can be added behind `decoded()` later (redaction/text extraction) without API change. Writer copies raw bytes unless the stream is overridden.
+- **Resolver safety:** an in-progress set detects reference cycles (typed error; lenient mode falls back to `endstream` scan for `/Length`, or `Null` + warning); depth cap plus D10 limits bound the rest. Graph walkers keep their own visited sets.
+- **Threading:** single-threaded for now (`OnceCell`/`RefCell`), and **must stay parallelism-ready**: no global or static mutable state, every document fully independent, so later we can (a) swap to thread-safe types (`OnceLock`/`Mutex`) for native bindings, and (b) add an optional threaded WASM build or per-object parallel work (e.g. image recompression in compress) without redesign. Today, callers get parallelism by running several Web Workers, one document each (D9).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
