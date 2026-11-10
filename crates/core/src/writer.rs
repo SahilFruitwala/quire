@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(s(&Object::Real(1e-7)), "0.0000001");
         assert_eq!(s(&Object::Real(f64::NAN)), "0");
         assert_eq!(
-            s(&Object::Real(1.8446744073386459e19)),
+            s(&Object::Real(1.844_674_407_338_646e19)),
             "18446744073386460000.0"
         );
         assert_eq!(
