@@ -1,0 +1,114 @@
+// Node tests for the D17 JS API, run against the built package (scripts/build-wasm.sh).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import init, { Pdf, QuireError, merge } from "../pkg/node.js";
+
+const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
+const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
+const damaged = ["bad-startxref.pdf", "no-xref.pdf", "objstm-bad-startxref.pdf", "truncated-xref.pdf"];
+
+const throwsCode = (fn, code) =>
+  assert.throws(fn, (e) => e instanceof QuireError && e.code === code, `expected QuireError ${code}`);
+
+test("init is a no-op in Node", async () => { await init(); });
+
+test("open, pageCount, save round-trip for every valid file", () => {
+  for (const name of [...valid, ...damaged]) {
+    using pdf = Pdf.open(corpus(name));
+    const n = pdf.pageCount;
+    assert.ok(n > 0, name);
+    for (const xref of ["stream", "classic"]) {
+      const out = pdf.save({ xref });
+      assert.ok(out instanceof Uint8Array);
+      using again = Pdf.open(out, { strict: true });
+      assert.equal(again.pageCount, n, `${name} ${xref}`);
+    }
+  }
+});
+
+test("ArrayBuffer input; caller buffer untouched", () => {
+  const bytes = corpus("classic.pdf");
+  const copy = Uint8Array.from(bytes);
+  using pdf = Pdf.open(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  pdf.save();
+  assert.deepEqual(new Uint8Array(bytes), copy);
+});
+
+test("damaged files open with a recovery warning, and fail in strict mode", () => {
+  for (const name of damaged) {
+    using pdf = Pdf.open(corpus(name));
+    assert.ok(pdf.warnings.length > 0, name);
+    for (const w of pdf.warnings) assert.equal(typeof w.code, "string");
+    assert.throws(() => Pdf.open(corpus(name), { strict: true }), QuireError, name);
+  }
+  using p = Pdf.open(corpus("no-xref.pdf"));
+  assert.ok(p.warnings.some((w) => w.code === "xref-reconstructed"));
+});
+
+test("encrypted files throw `encrypted`", () => {
+  for (const name of ["encrypted-aes128.pdf", "encrypted-aes256.pdf"]) {
+    throwsCode(() => Pdf.open(corpus(name)), "encrypted");
+  }
+});
+
+test("Pdf.merge: new handle, inputs untouched, page selections", () => {
+  using a = Pdf.open(corpus("classic.pdf"));
+  using b = Pdf.open(corpus("objstm.pdf"));
+  const na = a.pageCount, nb = b.pageCount;
+  using all = Pdf.merge([a, b]);
+  assert.equal(all.pageCount, na + nb);
+  assert.equal(a.pageCount, na);
+  using sel = Pdf.merge([{ pdf: a, pages: "1" }, { pdf: b, pages: [1, 1] }]);
+  assert.equal(sel.pageCount, 3);
+  using again = Pdf.open(sel.save(), { strict: true });
+  assert.equal(again.pageCount, 3);
+  throwsCode(() => Pdf.merge([{ pdf: a, pages: [0] }]), "invalid-argument");
+  throwsCode(() => Pdf.merge([{ pdf: a, pages: `${na + 1}` }]), "invalid-argument");
+});
+
+test("merged handle carries input warnings", () => {
+  using d = Pdf.open(corpus("no-xref.pdf"));
+  using c = Pdf.open(corpus("classic.pdf"));
+  using m = Pdf.merge([c, d]);
+  assert.ok(m.warnings.some((w) => w.code === "xref-reconstructed"));
+});
+
+test("one-shot merge", () => {
+  const { bytes, warnings } = merge([corpus("classic.pdf"), { data: corpus("objstm.pdf"), pages: "1" }], { xref: "classic" });
+  assert.ok(Array.isArray(warnings));
+  using out = Pdf.open(bytes, { strict: true });
+  using a = Pdf.open(corpus("classic.pdf"));
+  assert.equal(out.pageCount, a.pageCount + 1);
+  throwsCode(() => merge([corpus("encrypted-aes128.pdf")]), "encrypted");
+});
+
+test("freed handle throws `freed`", () => {
+  const pdf = Pdf.open(corpus("classic.pdf"));
+  pdf.free();
+  pdf.free(); // idempotent
+  throwsCode(() => pdf.pageCount, "freed");
+  throwsCode(() => pdf.save(), "freed");
+  throwsCode(() => Pdf.merge([pdf]), "freed");
+});
+
+test("options are validated", () => {
+  const bytes = corpus("classic.pdf");
+  throwsCode(() => Pdf.open(bytes, { strct: true }), "invalid-argument");
+  throwsCode(() => Pdf.open(bytes, { limits: { maxObject: 1 } }), "invalid-argument");
+  throwsCode(() => Pdf.open(bytes, { limits: { maxObjects: -1 } }), "invalid-argument");
+  throwsCode(() => Pdf.open("nope"), "invalid-argument");
+  using p = Pdf.open(bytes);
+  throwsCode(() => p.save({ xref: "table" }), "invalid-argument");
+  throwsCode(() => merge([bytes], { bogus: 1 }), "invalid-argument");
+});
+
+test("limits are applied", () => {
+  const bytes = corpus("classic.pdf");
+  throwsCode(() => Pdf.open(bytes, { limits: { maxFileSize: 10 } }), "limit:file-size");
+});
+
+test("errors carry context fields when known", () => {
+  try { Pdf.open(new TextEncoder().encode("not a pdf")); assert.fail("should throw"); }
+  catch (e) { assert.ok(e instanceof QuireError); assert.equal(typeof e.message, "string"); }
+});

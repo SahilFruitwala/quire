@@ -15,7 +15,7 @@ wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
   target/wasm32-unknown-unknown/wasm-release/quire_pdf_wasm.wasm
 wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
-cp crates/wasm/js/*.js crates/wasm/js/package.json crates/wasm/pkg/
+cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/pkg/
 
 size=$(wc -c < crates/wasm/pkg/quire_bg.wasm | tr -d ' ')
 echo "quire_bg.wasm: $size bytes"

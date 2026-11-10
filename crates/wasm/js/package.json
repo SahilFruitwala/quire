@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "types": "./quire.d.ts",
+  "types": "./api.d.ts",
   "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js"],
   "exports": {
-    ".": { "types": "./quire.d.ts", "node": "./node.js", "default": "./index.js" },
+    ".": { "types": "./api.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_bg.wasm": "./quire_bg.wasm"
   },
   "files": ["*.js", "*.d.ts", "quire_bg.wasm"]
