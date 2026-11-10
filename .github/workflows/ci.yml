@@ -1,0 +1,114 @@
+# D19 per-PR gate. Long fuzzing stays local (>= 1M runs per target before the
+# skeleton map closes); CI runs a 60 s smoke per target.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, "skeleton/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  QPDF_VERSION: 12.4.2
+  BINARYEN_VERSION: "133"
+  WASM_BINDGEN_VERSION: 0.2.130
+
+jobs:
+  rust:
+    name: fmt, clippy, test, deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny check
+
+  wasm:
+    name: wasm build, binding tests, corpus gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_VERSION }}
+      - name: Install binaryen and qpdf
+        run: |
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" | tar xz
+          echo "$HOME/tools/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          curl -fsSLo qpdf.zip "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}-bin-linux-x86_64.zip"
+          unzip -q qpdf.zip -d qpdf
+          echo "$(dirname "$(find "$HOME/tools/qpdf" -type f -name qpdf -path '*/bin/*' | head -1)")" >> "$GITHUB_PATH"
+      - run: qpdf --version && wasm-opt --version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/harness/package-lock.json
+      - name: Build WASM package (includes the 2 MB size gate)
+        run: scripts/build-wasm.sh
+      - run: node scripts/smoke.mjs
+      - run: node --test crates/wasm/test/
+      - name: Cache tier-B corpus
+        uses: actions/cache@v4
+        with:
+          path: tests/corpus/third-party
+          key: corpus-${{ hashFiles('tests/corpus/tier-b.json') }}
+      - run: node scripts/fetch-corpus.mjs
+      - run: npm ci
+        working-directory: tests/harness
+      - name: Corpus gate (D19)
+        run: node run.mjs
+        working-directory: tests/harness
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: harness-report
+          path: tests/harness/report.json
+          if-no-files-found: ignore
+
+  fuzz:
+    name: fuzz smoke (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse_object, xref, document, save, merge]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly toolchain (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Seed from tier-A corpus
+        run: mkdir -p fuzz/corpus/${{ matrix.target }} && cp tests/corpus/generated/*.pdf fuzz/corpus/${{ matrix.target }}/
+      - name: Run 60 s
+        working-directory: fuzz
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts
