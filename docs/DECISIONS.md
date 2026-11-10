@@ -64,5 +64,13 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Metadata:** `/Info` and XMP copied from the first document unchanged; no `/Producer` or `/ModDate` written.
 - **Determinism:** identical input + options → byte-identical output (no clock, no randomness, ordered dicts, fixed traversal order).
 
+## D16 — Merge semantics (skeleton)
+- **Input:** a list of `(document, optional page selection)`; selections are page lists/ranges (e.g. `1, 3-5`), whole document when absent. Same page may appear more than once.
+- **Copying:** deep copy of everything a selected page reaches; objects shared within one source are copied once (per-source id map); no cross-document dedup (later, v1 compress). Never follow `/Parent`.
+- **Inheritance:** `/Resources`, `/MediaBox`, `/CropBox`, `/Rotate` flattened onto each page before copying.
+- **Page tree:** fresh balanced tree (at most 32 kids per node), correct `/Count` and `/Parent`.
+- **Annotations:** kept. Internal links (`/Dest` arrays, `/GoTo` actions) are remapped if the target page is in the output, otherwise the annotation is dropped with a notice. Links through named destinations are dropped (names are not carried). Form widgets are dropped with AcroForm.
+- **Document-level data:** outlines, AcroForm, named destinations, structure tree (and `/StructParents`-dependent marking) dropped, each with a notice warning (`dropped-outlines`, `dropped-acroform`, `dropped-names`, `dropped-struct-tree`, `dropped-links`); notices never fail strict mode. Catalog `/ViewerPreferences`, `/PageLayout`, `/PageMode` (unless it refers to outlines), `/Lang`, `/OutputIntents`, `/Metadata` and trailer `/Info` come from the first input.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
