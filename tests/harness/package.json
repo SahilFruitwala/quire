@@ -1,0 +1,15 @@
+{
+  "name": "quire-corpus-harness",
+  "private": true,
+  "type": "module",
+  "description": "D19 merge validation harness (test-only; never published)",
+  "scripts": {
+    "fetch": "node ../../scripts/fetch-corpus.mjs",
+    "check": "node run.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.1.0",
+    "pdfjs-dist": "6.5.438",
+    "pixelmatch": "8.0.0"
+  }
+}

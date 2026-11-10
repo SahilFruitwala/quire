@@ -330,3 +330,51 @@ fn empty_merge_is_a_valid_document() {
     assert_eq!(back.pages().unwrap().len(), 0);
     let _ = Dict::new();
 }
+
+/// Optional content (D16 amendment): `/OCProperties` is carried; OCGs from all
+/// inputs are listed, and a later input's OFF groups stay off.
+#[test]
+fn optional_content_carried() {
+    let with_oc = |name: &str, base_off: bool| {
+        let d = if base_off {
+            "/D <</BaseState /OFF /ON []>>".to_string()
+        } else {
+            "/D <</OFF [5 0 R]>>".to_string()
+        };
+        build(&[
+            &format!("<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R] {d}>>>>"),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R /Resources <</Properties <</oc1 5 0 R>>>>>>",
+            "<</Length 0>>\nstream\n\nendstream",
+            &format!("<</Type /OCG /Name ({name})>>"),
+        ])
+    };
+    let a = open(with_oc("a", false));
+    let b = open(with_oc("b", true));
+    let out = round_trip(&merge(&[whole(&a), whole(&b)]).unwrap());
+    let cat = out.catalog().unwrap();
+    let oc = out
+        .resolve(cat.get(b"OCProperties").unwrap())
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let ocgs = match out.resolve(oc.get(b"OCGs").unwrap()).unwrap() {
+        Object::Array(a) => a.clone(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(ocgs.len(), 2);
+    let d = out
+        .resolve(oc.get(b"D").unwrap())
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let off = match out.resolve(d.get(b"OFF").unwrap()).unwrap() {
+        Object::Array(a) => a.clone(),
+        o => panic!("{o:?}"),
+    };
+    // a's group (explicitly OFF) and b's group (BaseState OFF) are both off.
+    assert_eq!(off.len(), 2);
+    for g in ocgs {
+        assert!(off.contains(&g));
+    }
+}

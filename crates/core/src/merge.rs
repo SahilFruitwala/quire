@@ -48,6 +48,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut out = Document::empty(opts);
     let mut leaves: Vec<(ObjId, Dict)> = Vec::new();
     let mut max_version: Option<Vec<u8>> = None;
+    let mut oc: Option<Dict> = None;
 
     for (n, input) in inputs.iter().enumerate() {
         let src = input.doc;
@@ -84,6 +85,11 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
         copier.drain(&mut out)?;
 
         let cat = src.catalog()?;
+        if let Some(props) = cat.get(b"OCProperties") {
+            let copied = copier.copy(props, &mut out)?;
+            copier.drain(&mut out)?;
+            merge_oc(&mut oc, &out, &copied);
+        }
         note_dropped(&out, cat, n)?;
         if copier.dropped_links > 0 {
             out.warn(Warning::about(
@@ -146,6 +152,13 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     }
 
     build_tree(&mut out, leaves)?;
+    if let Some(oc) = oc {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            c.insert(Name::from("OCProperties"), Object::Dict(oc));
+            out.set(root, Object::Dict(c));
+        }
+    }
     if let Some(v) = max_version {
         let root = ObjId::new(1, 0);
         if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
@@ -154,6 +167,89 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
         }
     }
     Ok(out)
+}
+
+/// Resolve `o` in the output document to a direct dictionary (copy).
+fn out_dict(out: &Document, o: &Object) -> Option<Dict> {
+    match o {
+        Object::Ref(id) => out.get(*id).ok().and_then(Object::as_dict).cloned(),
+        other => other.as_dict().cloned(),
+    }
+}
+
+/// Resolve `o` in the output document to a direct array (copy).
+fn out_array(out: &Document, o: Option<&Object>) -> Vec<Object> {
+    match o {
+        Some(Object::Array(a)) => a.clone(),
+        Some(Object::Ref(id)) => match out.get(*id) {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Fold one input's (already copied) `/OCProperties` into the output's.
+/// `/OCGs` are concatenated; the first input's default config `/D` is the
+/// base and later inputs add to its `/ON`, `/OFF`, `/Order`, `/RBGroups` and
+/// `/Locked`, with OFF/ON derived from their own `/BaseState` when it differs.
+/// Alternate configurations (`/Configs`) are not carried.
+fn merge_oc(acc: &mut Option<Dict>, out: &Document, copied: &Object) {
+    let Some(props) = out_dict(out, copied) else {
+        return;
+    };
+    let ocgs = out_array(out, props.get(b"OCGs"));
+    let d = props
+        .get(b"D")
+        .and_then(|d| out_dict(out, d))
+        .unwrap_or_default();
+    let base_off = |d: &Dict| d.get(b"BaseState").and_then(Object::as_name) == Some(b"OFF");
+    let list = |d: &Dict, k: &[u8]| out_array(out, d.get(k));
+
+    let Some(acc) = acc else {
+        let mut first = Dict::new();
+        first.insert(Name::from("OCGs"), Object::Array(ocgs));
+        first.insert(Name::from("D"), Object::Dict(d));
+        *acc = Some(first);
+        return;
+    };
+
+    let mut all = out_array(out, acc.get(b"OCGs"));
+    all.extend(ocgs.iter().cloned());
+    acc.insert(Name::from("OCGs"), Object::Array(all));
+    let mut base = acc
+        .get(b"D")
+        .and_then(Object::as_dict)
+        .cloned()
+        .unwrap_or_default();
+    let (on, off) = (list(&d, b"ON"), list(&d, b"OFF"));
+    let states = (base_off(&base), base_off(&d));
+    let mut add = |key: &str, items: Vec<Object>| {
+        if items.is_empty() {
+            return;
+        }
+        let mut v = out_array(out, base.get(key.as_bytes()));
+        v.extend(items);
+        base.insert(Name::from(key), Object::Array(v));
+    };
+    match states {
+        (false, true) => add(
+            "OFF",
+            ocgs.iter().filter(|g| !on.contains(g)).cloned().collect(),
+        ),
+        (true, false) => add(
+            "ON",
+            ocgs.iter().filter(|g| !off.contains(g)).cloned().collect(),
+        ),
+        _ => {
+            add("ON", on);
+            add("OFF", off);
+        }
+    }
+    for key in ["Order", "RBGroups", "Locked"] {
+        add(key, list(&d, key.as_bytes()));
+    }
+    acc.insert(Name::from("D"), Object::Dict(base));
 }
 
 /// The input's version as `b"1.x"`, from its header or catalog.

@@ -1,0 +1,3478 @@
+{
+ "version": 1,
+ "files": [
+  {
+   "path": "pdf-association__pdf-differences/Atomic-Fill+Stroke/FillStrokeOrdering.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Atomic-Fill+Stroke/FillStrokeOrdering.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "e41acc3e1b39916011e52e55b6c81aba95415815deed8510bc2aa142ec97ad34",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Atomic-Fill+Stroke/SelfIntersecting-Opaque.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Atomic-Fill+Stroke/SelfIntersecting-Opaque.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "8e9bf836d70f16dde06d4ca077ec6b70431a3f991ee4d2cc11af062e2110e695",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Atomic-Fill+Stroke/SelfIntersecting-Transparency.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Atomic-Fill+Stroke/SelfIntersecting-Transparency.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "21e0bd7d487e94611c93f84839dd8eac0a15d9b1bf6f7dca5b4430b9806f534c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/ColorBurn-ColorDodge/ColorBurn.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "ColorBurn-ColorDodge/ColorBurn.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "ef2416ff47d4ac4a5cee17335bccbcd7732ee7bbfde619971b48b56af7240fb6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/ColorBurn-ColorDodge/ColorDodge.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "ColorBurn-ColorDodge/ColorDodge.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "eb904775daf6b67bbebecd3b311e825292fb384f347040576da29b399df32085",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Dashing-Degenerate/DegenerateDashing.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Dashing-Degenerate/DegenerateDashing.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "bd39ed997708358cc997776b3ed167c0a3cdf215a95e2c6bc6a77c51701e33f4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Dashing-EndBeforeBend/Dashing-EndBeforeBend.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Dashing-EndBeforeBend/Dashing-EndBeforeBend.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "c59152a0483ce8578b49d501e68bddb5615e874bad95e70f6a6fb3015f93b298",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Dashing-EndBeforeBend/Dashing-EndBeforeBend2.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Dashing-EndBeforeBend/Dashing-EndBeforeBend2.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "92e8a49204dbb9321f831246337dee660d610edac60b5da0fd7367d047733a5c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/DefaultColorSpaces/DefaultRGBColourSpaces-inherit.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "DefaultColorSpaces/DefaultRGBColourSpaces-inherit.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "a6cd5a5fc4aebae91a56ea509a84c8fb7985e143c68824db7ffabd7505896efe",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/DefaultColorSpaces/DefaultRGBColourSpaces.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "DefaultColorSpaces/DefaultRGBColourSpaces.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "bff699dbaaf438cabebb60d6bfadb8a7367713bc0ab44e482e5cbcef956f630e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/IndexedColor/IndexedCS_negative_and_high.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "IndexedColor/IndexedCS_negative_and_high.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "818053a2bf343f31f4ad0b48eb2837eb3b43a4543c9feb6269a9f653fbcee59e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Inline-Image-Abbreviations/InlineAbbreviations.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Inline-Image-Abbreviations/InlineAbbreviations.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "5716b3f45f5353b9d674bfb3d0c829341c6d061256ad7e5e66721a40425ab1f5",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/LargeMitreLimit/LargeMitreLimit-Beziers.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "LargeMitreLimit/LargeMitreLimit-Beziers.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "aa409792549d998466cfcd6e1fd3f6e3467863839dba1c8d5679b68d8947aae9",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/LargeMitreLimit/LargeMitreLimit.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "LargeMitreLimit/LargeMitreLimit.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "8887f5725c1aed9bf0ab3a9d248672a8c658f2dc81150cfb6f5bd8581a65bea2",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/LineCap-Degenerate/LineCap-Degenerate.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "LineCap-Degenerate/LineCap-Degenerate.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "2b8821f9f280b577428f413da1b71f17b440f0e45e58fd30813d9c7045102f2e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Negative-DashPhase/CutHereExample.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Negative-DashPhase/CutHereExample.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "f6178abd6ffbe1299c00064ea2673511c9f7fc936975317a42d201dff0b5c415",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Negative-DashPhase/Negative-DashPhase.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Negative-DashPhase/Negative-DashPhase.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "9fdc7fd3a19521e3eb9342937a9be99e74478179b5bb96994a8f1d219dc984b0",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/NegativeFontSize/NegativeFontSize.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "NegativeFontSize/NegativeFontSize.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "7886e7942de1c5a215caf3f98507c66a4fe32a7e8c2ff862bc9431958a31b0d8",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/OverlappingGlyphClipping/OverlappingGlyphClipping.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "OverlappingGlyphClipping/OverlappingGlyphClipping.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "957a4064877a35f906a505ae0bdeacbfc295df85583e6aad3d381797add01108",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/PDF-version/PDF-versions1.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "PDF-version/PDF-versions1.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "94b949fc0fcd6e81f19a262f5d49be684e6db135ee4bac7b67f22625edac31b7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/PDF-version/PDF-versions2.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "PDF-version/PDF-versions2.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "e03ffc599c0b47c66b98650742eec25f5f36ee37bc53ac9c08fb5e15f5d3d65e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/PDF-version/PDF-versions3.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "PDF-version/PDF-versions3.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "690ec13b9c407aa351eb863ffe712bf42432ecb47e0e9b27f322e65ae3d4e287",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/PageLabels-UX/PageLabelsTest.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "PageLabels-UX/PageLabelsTest.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "69c5c7fa14acf38866171d2bc0baa1138d523904f7e6b452dcdfb90d0595fb5b",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/TextClipModeChanges/TextClippingModeChanges.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "TextClipModeChanges/TextClippingModeChanges.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "d7b844c98a1e5510c9f000035da60eb01ef21fea06937f5ead19e20867263712",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/Type3WordSpacing/Type3Test.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "Type3WordSpacing/Type3Test.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "8ac40dc49d40af8b5a50b442ced56b8db962c961a779a0284cd3a6207adc0bb7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/382252277877c00a92f3bb54daef1413bafe5557e2f5f7c32c23e800cd9bdcd4.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/382252277877c00a92f3bb54daef1413bafe5557e2f5f7c32c23e800cd9bdcd4.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "382252277877c00a92f3bb54daef1413bafe5557e2f5f7c32c23e800cd9bdcd4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/4387ba480c6f935b8e97749d40b3c001ad584b7bda66ca2c040be67337669497.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/4387ba480c6f935b8e97749d40b3c001ad584b7bda66ca2c040be67337669497.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "4387ba480c6f935b8e97749d40b3c001ad584b7bda66ca2c040be67337669497",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-Font.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-Font.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "b5272e7e9bc0c02ad08ce995a6e8826102d818e67b684f4167b8efb17a0baba4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-FormXObject.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-FormXObject.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "839d651384db9cce2104a9b997212e9adf52985d4528f88e06eb632fd4845c27",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-ICC.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-ICC.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "cddc37a4673008c770b6be70d539c20a13349750612ca7ecf28e0bba37431977",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-ImageXObject.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-ImageXObject.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "74b36790035e244f8ef02c4ec3efd541222d73cca847814c51fce747cef10701",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-Linearized.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-Linearized.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "10272c70b1c60e7f67bf717d39570964216b2aca2c71a34826378f7f8e043529",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-OutlineObjStm.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-OutlineObjStm.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "585100f65ef5577707317974cee18891e92e35b22873709d13b7148a7b20defe",
+   "tags": [
+    "xref-stream",
+    "xref-table",
+    "objstm"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-PageContentStream.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "e2dd6a46f0f41256b8796770bbbd523179cbbd77aacc6abb045c4151108afcad",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-objstm.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "f98b7501731e5fb8ee1b08a832e5cfa19f503c496faea646a26566c4d415f9c5",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/UnknownFilter/UnknownFilter-xrefstm.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "UnknownFilter/UnknownFilter-xrefstm.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "2c153eb1a00e2583d03e939b116b623fe78b70be18e4308347cfcf5f2c4c3c81",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf-differences/VerticalText/VerticalText.pdf",
+   "repo": "pdf-association/pdf-differences",
+   "commit": "907fe96e52b73e491489eee545c47b119bf9989b",
+   "file": "VerticalText/VerticalText.pdf",
+   "license": "CC-BY-4.0",
+   "sha256": "64df210d4b119e2af344911a6711764a3569c970265b8b61a2fa08b6c1fe073c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/CompactedSyntax/CompactedPDFSyntaxMatrix.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "CompactedSyntax/CompactedPDFSyntaxMatrix.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e6d3ce17ce4ea3ca93e3c6ab3a852f356209d32e3a00920cb490461be0120aec",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "CompactedSyntax/CompactedPDFSyntaxTest.pdf",
+   "license": "Apache-2.0",
+   "sha256": "df9ab28a64f63896152934fb13e9ee1322cbd94874206b91107344ffff7aaa6c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Dialects/Dialect-ContentStreams.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Dialects/Dialect-ContentStreams.pdf",
+   "license": "Apache-2.0",
+   "sha256": "916486e480bd74299ca4470584b2c1503452f86bac43c6d9c7276e36d7f5f88d",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Dialects/Dialect-ContentStreamsViaResourceNames.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Dialects/Dialect-ContentStreamsViaResourceNames.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b36796872fe319d8a0bbe2f38b28595d05e6bbe3b0a5c591e1221a33393f38c6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Dialects/Dialect-ContentStreamsWithIndirectRefs.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Dialects/Dialect-ContentStreamsWithIndirectRefs.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e72a02730490375bf3d9a96b310e69efe2e58b25a7b8b4ac27078f8b87ba9270",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Dialects/Dialect-DictIsStream.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Dialects/Dialect-DictIsStream.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a9eb0a3fa943629f29b42471643436d5bca4c55b27ae9aabc8e17e1fc6889008",
+   "tags": [
+    "xref-table",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Dialects/Dialect-StreamIsDict.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Dialects/Dialect-StreamIsDict.pdf",
+   "license": "Apache-2.0",
+   "sha256": "0cd3361df97988626b219c9b691e51be5a290c79de5bcb3f7660c517a6e59ffc",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Inline Image Abbreviations/InlineAbbreviations.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Inline Image Abbreviations/InlineAbbreviations.pdf",
+   "license": "Apache-2.0",
+   "sha256": "5716b3f45f5353b9d674bfb3d0c829341c6d061256ad7e5e66721a40425ab1f5",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/ContentStreamCycleType3insideType3.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/ContentStreamCycleType3insideType3.pdf",
+   "license": "Apache-2.0",
+   "sha256": "131aec277c444c985d502e5f589f37735d275a8ea247c1beedba0781fbe99d40",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/ContentStreamNoCycleType3insideType3.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/ContentStreamNoCycleType3insideType3.pdf",
+   "license": "Apache-2.0",
+   "sha256": "cffddca28e1b55dba97257a3045bfc83f6daf800dcecbed58697057d493f5dd6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/Dual-startxref.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/Dual-startxref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "378e1e7967af58f6847a2e6ac56d9384e4ba08071b7ecee1fba5785073409135",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/FontinsideType3insideType3.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/FontinsideType3insideType3.pdf",
+   "license": "Apache-2.0",
+   "sha256": "92434006539d935fd64d2300bb14ca05d3d053fd8d4fb3d5e33674f391bc5754",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/LinkAnnot-appearances.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/LinkAnnot-appearances.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6a10c809c7a5afe1fe7e9df0071ff10ad9ae0421605ab89735e66d245a3eb788",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/PDF-NoPageContents.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/PDF-NoPageContents.pdf",
+   "license": "Apache-2.0",
+   "sha256": "3039e924817962a2bdaf51361733702d4a1734a05a3d3708797cd8fb65589fb5",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/PatternTextInsideText.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/PatternTextInsideText.pdf",
+   "license": "Apache-2.0",
+   "sha256": "c61f1e483c11dac03fb1ef0fc873f0fd54832ae2476cb8e4d2c21c1e37da004a",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/list-of-uri-actions-with-base.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/list-of-uri-actions-with-base.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9cd3bd10b41fb06bfee907bb832c25b4c9913499da9ab02430f7b97f4461a8a7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/list-of-uri-actions.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/list-of-uri-actions.pdf",
+   "license": "Apache-2.0",
+   "sha256": "c5045d62f5d5a234e1487b607c4b6218f32945be3ac81669f75a928e1c6a6b00",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/uri-ismap-test.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/uri-ismap-test.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a3a8368b9d511fbacb23bef3870a928664a6ff017c53b5c2efe91f9177e8f518",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Miscellaneous Targeted Test PDFs/utf16LE-test.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Miscellaneous Targeted Test PDFs/utf16LE-test.pdf",
+   "license": "Apache-2.0",
+   "sha256": "04af7aced559ca6b9fbf7a466526a94f3b76cf75ed6af81f4f963892a9bcacfa",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/baseline/unicode-test-actualtext.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/baseline/unicode-test-actualtext.pdf",
+   "license": "Apache-2.0",
+   "sha256": "16ad05198b71ecfbf34a8dba5b762de0f64a2e5242549421a284da28fe79563c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/baseline/unicode-test.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/baseline/unicode-test.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a093870c296eaeb6e88980f0b84a03388fd23e1515dfa7592a33a45e8dab191a",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/corrigendum4/unicode-test-U2F874-correct.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/corrigendum4/unicode-test-U2F874-correct.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d30412e5424589fc26b66b2463c53e4059916a86d29416544e5d1c9d2551ecfa",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/corrigendum4/unicode-test-U2F874-wrong.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/corrigendum4/unicode-test-U2F874-wrong.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b5ff24d38f77b2875251a82d6e323d6024dc441c8b22817efbd4feb84c5aaa9d",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-fixed.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/corrigendum5/unicode-corrigendum5-fixed.pdf",
+   "license": "Apache-2.0",
+   "sha256": "70421a50fd5e36cf7facaac763b9eed337f8aefcde9cb04ae7dae8d78a50d31a",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-once.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-once.pdf",
+   "license": "Apache-2.0",
+   "sha256": "628f77af77affc4ce8768afbd8d4e073760b46393f2c5fb17783cf5686cc9aab",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "pdf-association__safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-twice.pdf",
+   "repo": "pdf-association/safedocs",
+   "commit": "68f730ab8c39204844112c499c5707b79878533b",
+   "file": "Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-twice.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a8224fe8278f4b3eb8bae0345b282c83d9c959505724ec7fe2680628ea7d035f",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "pdf-association__pdf20examples/PDF 2.0 UTF-8 string and annotation.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "PDF 2.0 UTF-8 string and annotation.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "f3a018213564a420db81062a0e584fbcc5f705e353ed477da43bab6222f137b6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/PDF 2.0 image with BPC.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "PDF 2.0 image with BPC.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "fc517dd0d4c72d1b11e3449acc3e816d2719dc14e69a7e14b84da02808103370",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/PDF 2.0 via incremental save.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "PDF 2.0 via incremental save.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "9b25d59d07034634a990e79db6ef82b9f86769d9b94d8d8635f20d06aaec9d18",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/PDF 2.0 with offset start.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "PDF 2.0 with offset start.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "a5b92313770f16ba1db649ccdc97d42f7744659c691897538734eebdc1bc9e9a",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/PDF 2.0 with page level output intent.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "PDF 2.0 with page level output intent.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "7c13afe3078a4c202184edce3169f7bc842c8fd3db9da7140af6bc0b3b2fa44a",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/Simple PDF 2.0 file.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "Simple PDF 2.0 file.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "296d2a0b2ce19b606f29265694f194a754fbc61783982b5b8d730e8637482236",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "pdf-association__pdf20examples/pdf20-utf8-test.pdf",
+   "repo": "pdf-association/pdf20examples",
+   "commit": "c20f2c17bfcc4baab7cfe62e70fae64caf14d5fa",
+   "file": "pdf20-utf8-test.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "a7ca717ef062df0a65e58487d26358c81424b76084a2000ca1c74b9e5776b7a1",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/balloon_a1b_jp2k.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/balloon_a1b_jp2k.pdf",
+   "license": "CC0-1.0",
+   "sha256": "7e5f457dbf1ee161e1377a29723c1f03b3c94ba3d2322a7bb972dd1ca0a87b79",
+   "tags": [],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/calistoMTNoFontsEmbedded.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/calistoMTNoFontsEmbedded.pdf",
+   "license": "CC0-1.0",
+   "sha256": "44f7582b024defc788adb8f35c719f72409ccd8c6929b2ece75af5791e5d3119",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/corruptionOneByteMissing.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/corruptionOneByteMissing.pdf",
+   "license": "CC0-1.0",
+   "sha256": "7423451704ef9cb32340618416796a812c47fa2337cf1356aa63c2f414b7798e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/embedded_video_avi.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/embedded_video_avi.pdf",
+   "license": "CC0-1.0",
+   "sha256": "cea0c7fd4e8fdce26faf64298d19529f9c8092088708c8d8750b8c5a7dd56703",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/embedded_video_quicktime.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/embedded_video_quicktime.pdf",
+   "license": "CC0-1.0",
+   "sha256": "4984b83e762c19ae69681ab092c2eff1ecfa8def5b06b055ce009735fbe610b5",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/encryption_nocopy.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/encryption_nocopy.pdf",
+   "license": "CC0-1.0",
+   "sha256": "dd55fec2e48a0f43266146e1d31155480695d31a28d0e4311bbd9472f9d992b3",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/encryption_noprinting.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/encryption_noprinting.pdf",
+   "license": "CC0-1.0",
+   "sha256": "3d5554e59d951f7883b4322d13b68d631294e1017ea4b59ee90c53178dfe8482",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/encryption_notextaccess.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/encryption_notextaccess.pdf",
+   "license": "CC0-1.0",
+   "sha256": "1e2404ab35f318eafad82dd57581c4e8fe728473ec858e8044ea665b8f90a313",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/encryption_openpassword.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/encryption_openpassword.pdf",
+   "license": "CC0-1.0",
+   "sha256": "01973e6b86f06d6b1cbb6c76a661a7859db958b0cc245a8a3350481ae8d92158",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/externalLink.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/externalLink.pdf",
+   "license": "CC0-1.0",
+   "sha256": "14ca68bc60b188279ffa9b2dae926d9fe5cefe83b52fcdfd0a64e67232407008",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/fileAttachment.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/fileAttachment.pdf",
+   "license": "CC0-1.0",
+   "sha256": "c7ff5c769c257a7ab0cc3a906e63b15aea91e1605a269b7dcbcb3911ea07681c",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/fileAttachment_fileAttachmentAnnotation.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/fileAttachment_fileAttachmentAnnotation.pdf",
+   "license": "CC0-1.0",
+   "sha256": "043340a410c80cc64a75479b2ad64fd1f92df960216ccf1ffaa20c08ac1e811a",
+   "tags": [
+    "xref-stream",
+    "xref-table",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/javascript.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/javascript.pdf",
+   "license": "CC0-1.0",
+   "sha256": "23f8479a3e56c2a344b371ebc6da219231e87de17750c92314cd06f7b06d8629",
+   "tags": [],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/pdf-17-header18.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/pdf-17-header18.pdf",
+   "license": "CC0-1.0",
+   "sha256": "15c6451235a988565d8d640088642e3611e6a37c1faac945af1a8ffccf1b0b38",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/test_fontArialNotEmbedded.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/test_fontArialNotEmbedded.pdf",
+   "license": "CC0-1.0",
+   "sha256": "4806e51b3a8725bcd4c06e9ca852874a4285da1bd57ce7a7c890ea2fe9f9a01c",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/text_only_fontsEmbeddedAll.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/text_only_fontsEmbeddedAll.pdf",
+   "license": "CC0-1.0",
+   "sha256": "8ee33b2b2dee93bf44c5426e12e12064bff001a808ff4d2feea87c7beea4e4ba",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/text_only_fontsEmbeddedSubset.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/text_only_fontsEmbeddedSubset.pdf",
+   "license": "CC0-1.0",
+   "sha256": "fb0c62591ac545f0b56e8986a30f67c008d0434b28ac5bd550e0e7ecd3c56435",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/text_only_fontsNotEmbedded.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/text_only_fontsNotEmbedded.pdf",
+   "license": "CC0-1.0",
+   "sha256": "fc11edd136ab259f3f22a13c2740edccda4d9225c80aec94fe6834aad5a87713",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/text_only_pdfa1b.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/text_only_pdfa1b.pdf",
+   "license": "CC0-1.0",
+   "sha256": "81bf11af4c56488c63c6d038d4ba09c7334dc3e26c5d6a17c7df9bd398f48635",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/veraPDFHiRes.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/veraPDFHiRes.pdf",
+   "license": "CC0-1.0",
+   "sha256": "a9be3e1100d450637da1b9f8837384934b435ace122b3962136797fa8568a611",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/veraPDFHiResChangedHeight.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/veraPDFHiResChangedHeight.pdf",
+   "license": "CC0-1.0",
+   "sha256": "1876e524237a7213b15667e57666ac092c219107502ba25ac49d9197650eeb27",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/veraPDFHiResWrongObjectID.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/veraPDFHiResWrongObjectID.pdf",
+   "license": "CC0-1.0",
+   "sha256": "dc7ae1ae93dab50806bf881077559bb004d7f18b9de6335aefbe0cd81aa966af",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "openpreserve__format-corpus/pdfCabinetOfHorrors/webCapture.pdf",
+   "repo": "openpreserve/format-corpus",
+   "commit": "366f068cec399d0cdfd61fa473de3ab6dc858098",
+   "file": "pdfCabinetOfHorrors/webCapture.pdf",
+   "license": "CC0-1.0",
+   "sha256": "8211e0a66a54cab73fdb63733ac28556893a0ba77b60c5d75914b87e0e9afd4d",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/001-trivial/minimal-document.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "001-trivial/minimal-document.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "f723638db6e763cf4ccadad38a3d38a02d9ecab95dab1f0bbf00e801991b5f92",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "fc67ce4f76ffb44e818ebe4f673dbeb6002ad93a59f3856ff14fb1d3625f10a5",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/003-pdflatex-image/pdflatex-image.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "003-pdflatex-image/pdflatex-image.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "64c5bc35008015936ef3ff60f6ad268a713b5271727b72ef308f87b9b495646f",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/004-pdflatex-4-pages/pdflatex-4-pages.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "004-pdflatex-4-pages/pdflatex-4-pages.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "f17a09190ad8a04964d78115d8ba7fc7a298557274fa14932ba58612342b7dec",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/005-libreoffice-writer-password/libreoffice-writer-password.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "005-libreoffice-writer-password/libreoffice-writer-password.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "3e333bff0196d0c5320f40cdd1b7a3abd21b316de79de3c0f9083accdaef9358",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "py-pdf__sample-files/006-pdflatex-outline/pdflatex-outline.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "006-pdflatex-outline/pdflatex-outline.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "17b5a4dac75613b82749c7538fc93991a385a5d419cc9832fdba24c1726a031a",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/007-imagemagick-images/imagemagick-ASCII85Decode.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "007-imagemagick-images/imagemagick-ASCII85Decode.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "99c687865a8c81b11fe2b6be84b4aaf47bf785556d07274debf9bc1e0807ed2f",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/007-imagemagick-images/imagemagick-CCITTFaxDecode.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "007-imagemagick-images/imagemagick-CCITTFaxDecode.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "cf6f94b533dc28974961fd62a67ebfc722224a0be8a4f0c4c91b26a522d5f70d",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/007-imagemagick-images/imagemagick-images.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "007-imagemagick-images/imagemagick-images.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "0f2076573bfed1107300a2383b88bbbbc2b85a57f06b3ff478a0faa7ded57b4e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/007-imagemagick-images/imagemagick-lzw.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "007-imagemagick-images/imagemagick-lzw.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "ee7ce5f301920761371b0a2537634c39b9a8cd2ab578dee4c17056da297628d8",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/008-reportlab-inline-image/inline-image.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "008-reportlab-inline-image/inline-image.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "db5c34fea270f38b152d8476e6f3bba855460958e957f69a0542002538cac1c2",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/009-pdflatex-geotopo/GeoTopo-komprimiert.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "009-pdflatex-geotopo/GeoTopo-komprimiert.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "20430e92d42bc06c606f5889d9832c8e5c4dde17f8333f99fbcba96b3a0cba14",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/010-pdflatex-forms/pdflatex-forms.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "010-pdflatex-forms/pdflatex-forms.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "fc6265298caafffeee9dd2d7f3ae2e53ab9f61ec0561369429d442f731d339da",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/011-google-doc-document/google-doc-document.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "011-google-doc-document/google-doc-document.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "69f6b7f493b1bc55d518942976cbeadc4ec0a36f6d8a6dc24feffc516d35b2c9",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/012-libreoffice-form/libreoffice-form.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "012-libreoffice-form/libreoffice-form.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "9105eeef8c8cafdb141b7edd768a5e08adffe320d1d4f89e1a7112a2b37d1c57",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/013-reportlab-overlay/reportlab-overlay.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "013-reportlab-overlay/reportlab-overlay.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "fdbdd49a118053577240850826a7eff6ac4ce7288527bf4c483714f0113860ed",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/014-outlines/mistitled_outlines_example.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "014-outlines/mistitled_outlines_example.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "362dc3cc03538e864841a08d2b7365daf926651a2fe2c343669e03c8ac33b1af",
+   "tags": [],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/015-arabic/habibi-oneline-cmap.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "015-arabic/habibi-oneline-cmap.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "31b50622a8623723188bbb69385881c70ca8bedaa5099a19392c0d0afcccd8ee",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/015-arabic/habibi-rotated.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "015-arabic/habibi-rotated.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "56329f1e3cff5358f1f2aadcfac03467cce51b36b2e2daab9c14cef26f7ea536",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/015-arabic/habibi.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "015-arabic/habibi.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "1017c4559eb7d0ccf7d151a3f051c8c1da27a7c1dc8050b2b687e3d3228e1b6f",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/016-libre-office-link/libre-office-link.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "016-libre-office-link/libre-office-link.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "bc38b458acd125c09fb7603cf0cca5d8737eea9fe353c2aef2c42b3db9cf9076",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/017-unreadable-meta-data/unreadablemetadata.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "017-unreadable-meta-data/unreadablemetadata.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "9900c4c7edaa0b950314f33d8946b1247e3eafeea893958be76e62a32e1cd38a",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/018-base64-image/base64image.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "018-base64-image/base64image.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "aaad90df16fce40ec768629d2135479b98f65b39bb27c7f80fb106393187d619",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/019-grayscale-image/grayscale-image.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "019-grayscale-image/grayscale-image.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "3adfd74b88cebcdd46c83f9b1d86b6995700233126b53e2f1fcacb40eab2dc84",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/020-xmp/output_with_metadata_pymupdf.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "020-xmp/output_with_metadata_pymupdf.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "8e52052b0d7242a6d3df844e0f24ed3c09ca36440761d1b00f85bbabc15f7369",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/021-pdfa/crazyones-pdfa.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "021-pdfa/crazyones-pdfa.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "f05f2738a1fa8c1d2e1147881fe1a62516a7f8caaf784067790731f56df626c4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/022-pdfkit/pdfkit.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "022-pdfkit/pdfkit.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "8820ba44cd62264fd561e921aacc214cee7ba76723f525d591cdb2104a87f0dd",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/023-cmyk-image/cmyk-image.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "023-cmyk-image/cmyk-image.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "5a5f76a951e403a5b357992789afc5164fd6c2914583741de7a1dd08ec029ab2",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/024-annotations/annotated_pdf.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "024-annotations/annotated_pdf.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "c327f921abfba23a5c42d5c429ba99ded1cf5511521003aba6d2aff9c940d9cc",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/025-attachment/with-attachment.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "025-attachment/with-attachment.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "1c7e5f3bb3bbf9a2424cac84f46b17e5b62af0719d63b445c280c76634b316ba",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/026-latex-multicolumn/multicolumn.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "026-latex-multicolumn/multicolumn.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "bdb495e95b3e1afae95013099dc59b0cea047f1fa70f677ee9cb33f10faa1c6c",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/027-cropped-rotated-scaled/cropped-rotated-scaled.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "027-cropped-rotated-scaled/cropped-rotated-scaled.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "cc195eac510b81123de4f55ac9f8185f2120975a7b75a106460b98615737aacd",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/028-image-references-deduplication/wrong-references.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "028-image-references-deduplication/wrong-references.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "16cb8e10bd59e30b4d350f11d0ed9c7d0bd7e7bb962a46022c89836e2aa44f63",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/029-optional-content-groups/ocg_map_test.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "029-optional-content-groups/ocg_map_test.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "0d2b6fbcc9e58bda84d4f910d63499451b1825841572ef35616e24ab27f20182",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/030-tagged-pdf/tagged.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "030-tagged-pdf/tagged.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "20fed4503acd72cc1646b1214f24a6b56b579199eb30e2351e0578c3dc324c79",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/031-png-predictors/png-predictors.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "031-png-predictors/png-predictors.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "26242e3cea1ca7435f698106e22e07b1a65a4b4e40d032be9c2f2a53f8033c69",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "py-pdf__sample-files/032-png-predictors-low-bit-depth/png-predictors-low-bit-depth.pdf",
+   "repo": "py-pdf/sample-files",
+   "commit": "80d67b91f3e28909756ca7807bbe8f43b599d12f",
+   "file": "032-png-predictors-low-bit-depth/png-predictors-low-bit-depth.pdf",
+   "license": "CC-BY-SA-4.0",
+   "sha256": "5dacb4b1beba265db831852dd3013ea29b39f04cb1ff6a8810b574692c16ef90",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/V4-aes-clearmeta.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/V4-aes-clearmeta.pdf",
+   "license": "Apache-2.0",
+   "sha256": "43610228275fe86819c9fc4f7106c25c60ea433a0ea7c9ddb58671c7a4c14ece",
+   "tags": [
+    "xref-table",
+    "encrypted"
+   ],
+   "qpdf": "ok",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/V4-aes.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/V4-aes.pdf",
+   "license": "Apache-2.0",
+   "sha256": "1d8a812844b8d8c7ba085a627eb3b7ab52aa651c6143ca07315084220a113240",
+   "tags": [
+    "xref-table",
+    "encrypted"
+   ],
+   "qpdf": "ok",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/append-page-content-damaged.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/append-page-content-damaged.pdf",
+   "license": "Apache-2.0",
+   "sha256": "53ee40fa62175f0f7bf721497832ebaadf39b2551559ec28abdace73196f4e28",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/append-xref-loop-fixed.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/append-xref-loop-fixed.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a01a08c89f0bbb10dc8f8a0caa07018d62b7efe2cec9793cf3f051ecdbf306b6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/append-xref-loop.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/append-xref-loop.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7c67daccc433f574fbaf815d0d376cc79f40f95082ef1b231af436e9f7d27091",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-data-out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-data-out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "ad361343262a06bfc3cb55e0d89bc27354a4784832967036c4f155373b362edc",
+   "tags": [
+    "xref-table",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-data.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-data.pdf",
+   "license": "Apache-2.0",
+   "sha256": "919998d65cecd40f1c33cf56853a517acc0e18f438fcc098f4c17a086c875057",
+   "tags": [
+    "xref-table",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-encryption-length.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-encryption-length.pdf",
+   "license": "Apache-2.0",
+   "sha256": "cdf252a288f2b54189a0be156180972c563a48aa747e1eaa6abac150c5e40576",
+   "tags": [
+    "xref-table",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-jpeg-out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-jpeg-out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "19147522f96c1f3d641ca2ba63491154a5382389baddfa766be02409a39cb940",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-jpeg.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-jpeg.pdf",
+   "license": "Apache-2.0",
+   "sha256": "f00365bfcc1248322705dcd024e09c71d8eeaba4f0bc718bb810c692a29fbf9d",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-token-startxref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-token-startxref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "edcc721a4374c25404985537cdd7618b77ac2ac02a1bad850f4fb59c489a0834",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-xref-entry.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-xref-entry.pdf",
+   "license": "Apache-2.0",
+   "sha256": "1d3b6ed9362c92c3f24f6ee7650e1768387204b1bbb66327a4eba226ce801bb4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "5895dfedf978f600b12e29643617dbb111869b60526d957878e349571e1467d1",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad10.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad10.pdf",
+   "license": "Apache-2.0",
+   "sha256": "3e32c1a662d80691c7cfc811267682fb75aa48e0dad4d831bfa73c2a6005389e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad11.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad11.pdf",
+   "license": "Apache-2.0",
+   "sha256": "345bdd78fa02d953f58636b211b633da0f0b1dee9124b14a5dbd9b07026ce0d6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad12.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad12.pdf",
+   "license": "Apache-2.0",
+   "sha256": "dc072e2970eacdf1def9f4ea959e4916937b737963a70a3291e8424db2c906ca",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad13.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad13.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e253933b4b45cfcb4a49e5ededf19191572047bb0800e32cdc022e298c75ce92",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad14.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad14.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7a1766a1d39d4d7908a4b72347f07b161c5c785061a53f4f844e9d0b7d6be2a9",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad15.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad15.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a334a1f128a61441242a9050711b8f50f9b995f60f5dce59c0e00e58f4a292dd",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad16.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad16.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9b3ab83d40a637c9533ab3922dda690278ea67841ac8cbf8c5b120bd9cc2e345",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad17.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad17.pdf",
+   "license": "Apache-2.0",
+   "sha256": "f3ce96f1cac31ce1e8195a3b37f46409eb26ea2b22edf733fbca9c5561bbbcb0",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad18.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad18.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7ecd13b266de37e9a4d38da4452ba5e35965e967b41456f260a2438934956f58",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad19.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad19.pdf",
+   "license": "Apache-2.0",
+   "sha256": "21d97e4ae385dc5e5419e938a9ed88bc69f35552542b2ae60fbe12bd6a3496bc",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad2.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad2.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d6da0e060cc07e888e20f0640953e0f96435cf9345f21bb96e21715dd96880bc",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad20.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad20.pdf",
+   "license": "Apache-2.0",
+   "sha256": "2c63ba87b393b09ffbc36d6c1bae2c405e4368207fed8cda9f39278f041545dc",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad21.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad21.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7eb4ffa6c5bf389c447ffce410daa6e40674d3ce29bf6a4354a147fd706c6d7a",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad22.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad22.pdf",
+   "license": "Apache-2.0",
+   "sha256": "48eb1f6ee565a3bcb67f18dc30ef27e378dda82d817b36faf39bfc1cdbb95107",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad23.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad23.pdf",
+   "license": "Apache-2.0",
+   "sha256": "5836711ed0641a4cb4475b8e82fd45b50435c8e569c7ae2ddac9aa640f540459",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad24.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad24.pdf",
+   "license": "Apache-2.0",
+   "sha256": "07d22200bcdf4f0a54a865409a888adcb09e02be54e956c89116d19dcafbf574",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad25.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad25.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6f583c4a78ae48abd51759ee9993509796fa10705a9c6e3fea0425b1f5ef2121",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad26.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad26.pdf",
+   "license": "Apache-2.0",
+   "sha256": "611b90a4a359e75cf8556dfcb0d138e8b2c9c4d9ce1bca10eb3e63920d5a36e0",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad27.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad27.pdf",
+   "license": "Apache-2.0",
+   "sha256": "478916fab51c507800e691f3cb5be436f1f5d3c95f0916849476dc603f40cab5",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad28.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad28.pdf",
+   "license": "Apache-2.0",
+   "sha256": "edc6d9783cbc05f7241fa8975318b35240b9e3324a11daa23817fdd4d9396731",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad29.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad29.pdf",
+   "license": "Apache-2.0",
+   "sha256": "969a0c15d0181006abb6400e2491827a0f48e5c93edeeefd5dbfbfb8b9f3b593",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad3.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad3.pdf",
+   "license": "Apache-2.0",
+   "sha256": "8d8567a3445617d76b04b7185e6c7da7e8bdaa4ee0b1b9f7f1b31d469ae7a863",
+   "tags": [],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad30.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad30.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d6cc82422c29685928bcefbdbf7eccb102f566aec0d68b402ea8b138cbbd2ed3",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad31.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad31.pdf",
+   "license": "Apache-2.0",
+   "sha256": "41467040c9711aa68e7a81d7c2af27d28ca9bc2c3df5dec87af44d0693d3f0b7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad32.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad32.pdf",
+   "license": "Apache-2.0",
+   "sha256": "4240b8c949d4bbbe02e3f6028e6ea6a8d8cbda284ba3b62ce1cccb212c67aafb",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad33.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad33.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6bbf8b30856f5fcdb5dd3720f6993b2b7e52100b8f0f8567479b28df7a801a2f",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad34.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad34.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b94a2a3b0560a430add0edae572cb8b4119b1c277b1ce4283bfa8895065be18b",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad35.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad35.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d149d9b30e913b9c44c76110daf4c73a2fae212c61a42e8a1e0a95ce58cd71f6",
+   "tags": [
+    "xref-stream"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad36.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad36.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e8f74ff024c048ef8855a285aea9ea059de0b9e28095d22bffb85ccf8d1ab13c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad37.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad37.pdf",
+   "license": "Apache-2.0",
+   "sha256": "06b545477c92a9c5b3e0189e67122c5d2b54e18cf01f1dd315f88a58d90d9ac4",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad38.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad38.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9f3fbce93bf684e97f9d703d061ccc60094c330a7562af564573bfdb5386fa9e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad39.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad39.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e5e7642519a31569871eff94d60a86d51a7ee4e74570ddb6c441ee6480dd86b6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad4.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad4.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d7d2d764156c7c9a08ff6a579ce644402bf6d835ba559c53b5860e218b5044b7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad40.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad40.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6fd5c3e66fc2fabc8e9c108d7d89dc5da9540b51ff517cd9c8c7f1007a3f09ae",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad5.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad5.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6b11bb1c7b4f3520017a544c6425d87311fbb18a275a574554757a0f50b17ff6",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad6.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad6.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b98292ddbeeed6446ba7c550aed127f8b5b7c7fb57f14def00294b520c995583",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad7.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad7.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e16ac6bb069896626cece58254d378b959ef43593dbf89d2e12fa68f0a7e59a3",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad8.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad8.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e01ceb22d5c64daa206c5bdf00e3b525111aaa708255dfcde9618964f1cae33b",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/bad9.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/bad9.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6b2681adfc269c78c7bbb32500957102117b441179cb8efc0ebe38850aa6ff74",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/badlin1.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/badlin1.pdf",
+   "license": "Apache-2.0",
+   "sha256": "236e5197c21f3dd1b032951d205156988b788e4ce1e36d16cd17a1c5781a0799",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/broken-decode-parms-no-filter.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/broken-decode-parms-no-filter.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9b32ce06447e70cb0bd93ff0b4514460627d181e883e7d95168e12e788e36f0f",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/broken-lzw.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/broken-lzw.pdf",
+   "license": "Apache-2.0",
+   "sha256": "cf51252799ff8a7d083760559dc003031f790a4f2caf6f064e8c00b3484e3466",
+   "tags": [
+    "xref-table",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/button-set-broken-out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/button-set-broken-out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "ca11263c97aca17d4dfb63964a45c91c9f746e4298358ab43e2d0349f7e56eeb",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/button-set-broken.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/button-set-broken.pdf",
+   "license": "Apache-2.0",
+   "sha256": "488dccf17eb7e99243f7d1c1c5469fee56bcbed206d35ab0a423b3f1687c44fe",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/c-ignore-xref-streams.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/c-ignore-xref-streams.pdf",
+   "license": "Apache-2.0",
+   "sha256": "cd5097b5a100247b008d751e90fa3a5c33766d25c1740fd35c40791e7e6f5315",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/c-linearized.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/c-linearized.pdf",
+   "license": "Apache-2.0",
+   "sha256": "135cee6bd018c06d40c8c46c4a0230b2799adb90f502e214a347b3855039a24e",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/c-object-streams.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/c-object-streams.pdf",
+   "license": "Apache-2.0",
+   "sha256": "0588a730f7b499b2245e826fcba3df9131f698062e774ae2a4fce2db1d67cf0a",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/compress-objstm-xref-qdf.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/compress-objstm-xref-qdf.pdf",
+   "license": "Apache-2.0",
+   "sha256": "1f8814f312aabfd08caad2a1b5e3ca24bc3e0e883257e63432b9d9c2eb1ce38f",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/compress-objstm-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/compress-objstm-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7aa4aea24328616ce247cc4132efa3b8f53d2844179d17b51383f8771d2de358",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/damaged-inline-image-out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/damaged-inline-image-out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "f3c4f8f03e530e200eb9ae00f0793b8fe670d1494e8a5e675234416deec127f7",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/damaged-inline-image.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/damaged-inline-image.pdf",
+   "license": "Apache-2.0",
+   "sha256": "18dae3c4253d30e262da786e7d238305dc2046f1c94d2b566d5589336106084c",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/damaged-stream.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/damaged-stream.pdf",
+   "license": "Apache-2.0",
+   "sha256": "91e119f2db2e9f738f696ddacea90498d460b0afda0fcdf71bb6281fc5085819",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/dangling-bad-xref-dangling-out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/dangling-bad-xref-dangling-out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "00b4d15ce9f468ed1e8d45907da517087706dc7d0ce9837af87ca4b68fd55479",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/dangling-bad-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/dangling-bad-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a6cb86b3a588674544eebdd78523e21c870055267c0a54da39275211b1a0ad2e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R2,V1,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R2,V1,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "4560d44658aca5b2b610f2c6631eb9db590fa43324c02890003dee6a8dec3b29",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R2,V1,U=view,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R2,V1,U=view,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "cbd0396c5af37a326cc829b3a031223accf5ea093119eaaa78bf4a386108ed14",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R2,V1,U=view,O=view.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R2,V1,U=view,O=view.pdf",
+   "license": "Apache-2.0",
+   "sha256": "20de346659f289187e413fabdc3056fd7fb1e2d0862b8dbb19ba4dc10c411f8e",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R2,V1.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R2,V1.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d657555453a8933cbfc3fc00d15853ec4d6b03f83eb1941d78a50c424bc9f55e",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R3,V2,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R3,V2,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d0e64612cf946dd19e7421fa3ee17b466b54c8f164b1f95986f14d8ee8e02ba9",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R3,V2,U=view,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R3,V2,U=view,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "5c0683d687e2e020fe172b1dcb7c29fe94f67bc40f038fee2391de610053fc16",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R3,V2,U=view,O=view.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R3,V2,U=view,O=view.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b2c0328654260a8b892c1f7c7c69c2af3e41850af880aa189cdc60625e5e5091",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-R3,V2.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-R3,V2.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9d9932f50508e9769ce5769451be9efb1dc56544d0f95dd4ed53c0fc1960ccab",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-R6,V5,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-R6,V5,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "63c99503fc9c6b44c47df124ce040d005e26d2c5d8d0999ad59c48b31a426863",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "encrypted"
+   ],
+   "qpdf": "ok",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-R6,V5,U=attachment,encrypted-attachments.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-R6,V5,U=attachment,encrypted-attachments.pdf",
+   "license": "Apache-2.0",
+   "sha256": "814df59a61f34da60df347ab1a268b6375d2b0de9058d33200d00b4b34e59a66",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-R6,V5,U=view,O=master.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-R6,V5,U=view,O=master.pdf",
+   "license": "Apache-2.0",
+   "sha256": "96b9262bfacf1358c7a68ab46c11563677e858888950237fdac8f3a227210edf",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-R6,V5,U=view,attachments,cleartext-metadata.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-R6,V5,U=view,attachments,cleartext-metadata.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d0d7d6d37a4c1e551dabb45532b3b077d973cf8f84ac04d865fd9a5e5fca1d68",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-R6,V5,U=wwwww,O=wwwww.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-R6,V5,U=wwwww,O=wwwww.pdf",
+   "license": "Apache-2.0",
+   "sha256": "94ce7ecade61858c0c0cf8b20b92fdf639550a50aa5a1b6bde767d713544e376",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-attachments-base.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-attachments-base.pdf",
+   "license": "Apache-2.0",
+   "sha256": "ed3695b5527855451f60f40caf6365a88f18860ae0cddc57a7de5b2e78c6d420",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-base.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-base.pdf",
+   "license": "Apache-2.0",
+   "sha256": "dc7bad1ce643583997845061b81f9609176875dd9872cbbe5ffea9399f60a420",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-XI-long-password.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-XI-long-password.pdf",
+   "license": "Apache-2.0",
+   "sha256": "ec991b965a89d0bac064641a0f5c3fe354ada22a4dc3da853d7a9ffaf13b6ddc",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-base.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-base.pdf",
+   "license": "Apache-2.0",
+   "sha256": "71755cf8e3442fa8785420ff748480c6afb74e1810b9ad79636380364c0e1063",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/enc-long-password.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/enc-long-password.pdf",
+   "license": "Apache-2.0",
+   "sha256": "2d9b4e2d030f48b463cc7c1acb399db0d6a5869250b0933ddf675bb2cea84c48",
+   "tags": [
+    "xref-table",
+    "linearized",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/encrypted-40-bit-R3.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/encrypted-40-bit-R3.pdf",
+   "license": "Apache-2.0",
+   "sha256": "221b17165d2c807500165c7890f6f8f355b6cf62ecdb430d9bae71cec17b8369",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/encrypted-positive-P.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/encrypted-positive-P.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e717ab57a216202dc669f9cbdc335fb863b105c400a4b946594a456f4aaf3380",
+   "tags": [
+    "xref-table",
+    "encrypted"
+   ],
+   "qpdf": "ok",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/encrypted-with-images.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/encrypted-with-images.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9f6c9ad93a462ad8a9c3c28debd5cf6ab80c60e7a8fe3b12e802b8e53aa0b1d4",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "encrypted"
+   ],
+   "qpdf": "ok",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/form-bad-fields-array.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/form-bad-fields-array.pdf",
+   "license": "Apache-2.0",
+   "sha256": "189bdff03274c0d66628138f32d83b1e08c2808fe0f157d37eb8b9b3c3aaa687",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/global_damaged.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/global_damaged.pdf",
+   "license": "Apache-2.0",
+   "sha256": "132ca5c178aca2e580475dfaf38e46b04c8ffc2a471fa505205ce43ba4847989",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/hybrid-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/hybrid-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "df1ae8b9cb2378aaeda6fdc11146dd37328737fd050941390d2c6bd188eea0e4",
+   "tags": [
+    "xref-stream",
+    "xref-table",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/invalid-id-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/invalid-id-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "3ba3e9d562acd30caa668bab1e6bd80d2477baf128cafaeb0196a03519700954",
+   "tags": [
+    "xref-table",
+    "encrypted"
+   ],
+   "qpdf": "warnings",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/job-json-encrypt-128.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/job-json-encrypt-128.pdf",
+   "license": "Apache-2.0",
+   "sha256": "131f947e425e445ff8aa30d39141933566cd3f2adb465b2c00d839ebb5a946e6",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/job-json-encrypt-40.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/job-json-encrypt-40.pdf",
+   "license": "Apache-2.0",
+   "sha256": "afac9a7728e9d248b5e326b7041d0f7bb2fcfa1c94c8314e834fcc39ae5d20c6",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/linearization-bounds-1.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/linearization-bounds-1.pdf",
+   "license": "Apache-2.0",
+   "sha256": "02d4f2979c40e2bb1ab0dede28e7c7f8812d894f9a1ae04d68ddef2613910e68",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/linearization-bounds-2.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/linearization-bounds-2.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d8c4ddb8a337d50a1faaa77de4d1b8b8e82f52b53354cc8a08f40008a6da2085",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/linearization-large-vector-alloc.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/linearization-large-vector-alloc.pdf",
+   "license": "Apache-2.0",
+   "sha256": "6e87636d5eb58895caaf9f48c83e19e07b34abe99e571e54b407cee0c716511e",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/linearize-duplicate-page.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/linearize-duplicate-page.pdf",
+   "license": "Apache-2.0",
+   "sha256": "03ff9acff4ca3381823dfab46741bcdc507829fc101b80291f5cd3e430463463",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/linearized-and-warnings.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/linearized-and-warnings.pdf",
+   "license": "Apache-2.0",
+   "sha256": "b508fc8ccd59c943c43a326a03d27b77f81e9922ea4239924ec1b35b0f06e293",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/long-id-linearized.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/long-id-linearized.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9dd18498b7d8e757ac53b06c8f3bb43d729b2833dc7ae56e9ff708074c884409",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/minimal-linearize-pass1.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/minimal-linearize-pass1.pdf",
+   "license": "Apache-2.0",
+   "sha256": "effb01e981e54ec89ca95537922c1566ad1b94bf21a18db33f16a85e27f1df96",
+   "tags": [
+    "xref-table",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/minimal-linearized.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/minimal-linearized.pdf",
+   "license": "Apache-2.0",
+   "sha256": "75b49e60adac5dd53c07e01c20f488e86c81a12f402c3b1d5b2a5d3e1a7ca883",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/newline-before-endstream-nl-objstm.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/newline-before-endstream-nl-objstm.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e7d9d66532658a5b82c69caac746d7f645ae6c5bbf783351d81daccd2a801a17",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/no-space-in-xref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/no-space-in-xref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "f50bbc2e46cec7a5b21fc072fc3efc2ad024ef68b602035357695e089437d33b",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/object-stream-self-ref.out.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/object-stream-self-ref.out.pdf",
+   "license": "Apache-2.0",
+   "sha256": "1f8814f312aabfd08caad2a1b5e3ca24bc3e0e883257e63432b9d9c2eb1ce38f",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/object-stream-self-ref.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/object-stream-self-ref.pdf",
+   "license": "Apache-2.0",
+   "sha256": "c88761ef6acf40775ec1a4785eedc02fb3ae3a6413084eec148f3cf0b4bda447",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/object-stream.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/object-stream.pdf",
+   "license": "Apache-2.0",
+   "sha256": "7e895514a76bff9c9bb699a14275735c9f5c61415fda7acc1e3e80d3003bc730",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/page-labels-num-tree-damaged.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/page-labels-num-tree-damaged.pdf",
+   "license": "Apache-2.0",
+   "sha256": "627289eb59d519c9774df220dc011f674c6cf7a57472d161b87f6d27bc9ded55",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/pages-copy-encryption.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/pages-copy-encryption.pdf",
+   "license": "Apache-2.0",
+   "sha256": "4f8ea3362e58f0239f312dbbd272a52e7297832a324b6ced7417272b7423cc10",
+   "tags": [
+    "xref-table",
+    "encrypted",
+    "damaged"
+   ],
+   "qpdf": "errors",
+   "encrypted": true
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/recover-xref-stream-recovered.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/recover-xref-stream-recovered.pdf",
+   "license": "Apache-2.0",
+   "sha256": "2ad98295a599e7fc8d41baaec44ead95b479f433a3e16929002f6ad1734a5a06",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/recover-xref-stream.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/recover-xref-stream.pdf",
+   "license": "Apache-2.0",
+   "sha256": "9a78166f8d25c467ac45a39113728043c2a1595e74a39bb697d29565a0e5b2ac",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/reuse-xref-stream.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/reuse-xref-stream.pdf",
+   "license": "Apache-2.0",
+   "sha256": "0f1648b829578cf04c0d8af2244379156d066c479e2ff3f0fd70e71777af0fe3",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/short-id-linearized.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/short-id-linearized.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d1b2b5834fd8ba103820bd146e61ecb44f5db0c33880f7976e452d34f3eef380",
+   "tags": [
+    "xref-table",
+    "linearized"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/unreferenced-dropped.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/unreferenced-dropped.pdf",
+   "license": "Apache-2.0",
+   "sha256": "a4c11309b36f49af5a5ddd71e77ee7bcf32e506fd76f8827af932d7accb4b726",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/unreferenced-indirect-scalar.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/unreferenced-indirect-scalar.pdf",
+   "license": "Apache-2.0",
+   "sha256": "4ab8a46420e15ff750f0ca903d3be34ba044491c2676693d2684408bdc35204b",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/unreferenced-objects.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/unreferenced-objects.pdf",
+   "license": "Apache-2.0",
+   "sha256": "e1b376ca06512b40f48fd178cc8cb729adcaf9e9d5541045127f11083c0c87b0",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/unreferenced-preserved.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/unreferenced-preserved.pdf",
+   "license": "Apache-2.0",
+   "sha256": "3def5b9910569c996ec0723f7cdad43553ee1f42dd370c9e99b4163841b263d0",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/xref-compressed-in-compressed.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/xref-compressed-in-compressed.pdf",
+   "license": "Apache-2.0",
+   "sha256": "c99080e8d936eeb40a08d7e596f4c10b959a245fe3cb5ddb971eb7f145baa4c2",
+   "tags": [
+    "xref-stream",
+    "objstm",
+    "linearized"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/xref-errors.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/xref-errors.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d535a7206627eb9e951b3d747e62c4c61338b3ca1a8c284028972b7a2e574e57",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/xref-range.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/xref-range.pdf",
+   "license": "Apache-2.0",
+   "sha256": "2a17e8c9dceb4e204173c6233ab39b506af651f69b8be2f58ed60e79516b42eb",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "qpdf__qpdf/qpdf/qtest/qpdf/xref-with-short-size.pdf",
+   "repo": "qpdf/qpdf",
+   "commit": "4eba95899886e851cc41d76886483b347612f2a8",
+   "file": "qpdf/qtest/qpdf/xref-with-short-size.pdf",
+   "license": "Apache-2.0",
+   "sha256": "1b705deb63e4578ae90356463762739cfd2ddbc4ac515800ac7f12c1213710f5",
+   "tags": [
+    "xref-stream",
+    "objstm"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "mozilla__pdf.js/test/pdfs/checkbox-bad-appearance.pdf",
+   "repo": "mozilla/pdf.js",
+   "commit": "94a48f3c844d4677b264b6e7c0a1e239c245189f",
+   "file": "test/pdfs/checkbox-bad-appearance.pdf",
+   "license": "Apache-2.0",
+   "sha256": "0cd13bf7375a2b6b9b01bb694aefcfe9dac225105cb9ad7e03798783b3318ad9",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "ok",
+   "encrypted": false
+  },
+  {
+   "path": "mozilla__pdf.js/test/pdfs/helloworld-bad.pdf",
+   "repo": "mozilla/pdf.js",
+   "commit": "94a48f3c844d4677b264b6e7c0a1e239c245189f",
+   "file": "test/pdfs/helloworld-bad.pdf",
+   "license": "Apache-2.0",
+   "sha256": "c3e22ea5d7e6f5b7218d76abce4284728889df516a93c1b74a82c4fd69aa1639",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "mozilla__pdf.js/test/pdfs/scan-bad.pdf",
+   "repo": "mozilla/pdf.js",
+   "commit": "94a48f3c844d4677b264b6e7c0a1e239c245189f",
+   "file": "test/pdfs/scan-bad.pdf",
+   "license": "Apache-2.0",
+   "sha256": "d40f31f182cf254ab134826d379875acacb1f7b48bf1a57bce2e30b38d16628e",
+   "tags": [
+    "xref-table"
+   ],
+   "qpdf": "warnings",
+   "encrypted": false
+  },
+  {
+   "path": "mozilla__pdf.js/test/pdfs/xref_command_missing.pdf",
+   "repo": "mozilla/pdf.js",
+   "commit": "94a48f3c844d4677b264b6e7c0a1e239c245189f",
+   "file": "test/pdfs/xref_command_missing.pdf",
+   "license": "Apache-2.0",
+   "sha256": "88d3905774607b3f529e369db122b2d14051417993c9a704472c91c6702ccff6",
+   "tags": [],
+   "qpdf": "warnings",
+   "encrypted": false
+  }
+ ]
+}
