@@ -8,8 +8,9 @@ pub fn version() -> &'static str {
 /// Returns true if `bytes` start with a PDF header (`%PDF-`), allowing up to
 /// 1024 bytes of leading junk as real-world readers do.
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
-    let window = &bytes[..bytes.len().min(1024 + 5)];
-    window.windows(5).any(|w| w == b"%PDF-")
+    bytes
+        .get(..bytes.len().min(1024 + 5))
+        .is_some_and(|window| window.windows(5).any(|w| w == b"%PDF-"))
 }
 
 #[cfg(test)]

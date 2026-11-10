@@ -9,3 +9,11 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+# D14: no panics on any input.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+arithmetic_side_effects = "warn"

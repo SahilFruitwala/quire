@@ -47,5 +47,13 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Resolver safety:** an in-progress set detects reference cycles (typed error; lenient mode falls back to `endstream` scan for `/Length`, or `Null` + warning); depth cap plus D10 limits bound the rest. Graph walkers keep their own visited sets.
 - **Threading:** single-threaded for now (`OnceCell`/`RefCell`), and **must stay parallelism-ready**: no global or static mutable state, every document fully independent, so later we can (a) swap to thread-safe types (`OnceLock`/`Mutex`) for native bindings, and (b) add an optional threaded WASM build or per-object parallel work (e.g. image recompression in compress) without redesign. Today, callers get parallelism by running several Web Workers, one document each (D9).
 
+## D14 — Errors, warnings and resource limits
+- **Error type:** single `quire_pdf::Error { kind, obj: Option<ObjId>, offset: Option<u64>, msg }`; `ErrorKind = Syntax | Xref | Unsupported | Encrypted | Limit(LimitKind) | InvalidArgument | Internal`. Hand-written `Display`, no error-crate dependency. Binding maps it to one JS error class with a `code` string.
+- **Warnings:** per-document log. `Warning { code: WarningCode, obj, offset, msg }` with stable codes (e.g. `xref-reconstructed`, `bad-length`). After 100 of one code, further ones are only counted. JS reads `doc.warnings`; one-shot helpers return warnings with their output.
+- **Strict mode:** `strict: true` turns every warning into an error with the same code. Codes marked *notice* (purely informational, e.g. `dropped-outlines`) never escalate. No separate validation pass.
+- **Resource limits:** always on, every limit configurable per open via `Limits` (JS options object). Defaults: file size 1 GiB; objects 5,000,000; decoded per stream 256 MiB; decoded per document 1 GiB; nesting depth 256; reference-chain depth 64; xref sections 1,024; kept warnings per code 100. Cycles always detected. Exceeding one fails with `Limit(kind)`.
+- **Fatal vs recoverable (lenient):** recover and warn wherever possible. Fatal only for: encryption (`Encrypted`, reporting `/Filter`, `/V`), a limit hit, a non-Flate filter on an xref/object stream (`Unsupported`), or no catalog/page tree after xref reconstruction.
+- **No panics:** `crates/core` must not panic on any input. Enforced by clippy (`unwrap_used`, `expect_used`, `indexing_slicing`, `panic` denied; `arithmetic_side_effects` warned) and by fuzzing (any panic is a bug). If a panic escapes in WASM, the handle is poisoned and later calls throw `Internal`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
