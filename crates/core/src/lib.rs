@@ -6,9 +6,11 @@ pub mod filters;
 pub mod flate;
 pub mod lexer;
 pub mod limits;
+mod md5;
 pub mod object;
 pub mod objstm;
 pub mod parser;
+pub mod writer;
 pub mod xref;
 
 pub use document::{Document, OpenOptions};
@@ -16,6 +18,7 @@ pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, Warni
 pub use limits::Limits;
 pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 pub use parser::Parser;
+pub use writer::SaveOptions;
 pub use xref::{Xref, XrefEntry};
 
 /// Engine version string.

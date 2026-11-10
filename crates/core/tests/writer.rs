@@ -1,0 +1,268 @@
+//! Full-rewrite save (D15): round trips, determinism, format rules.
+#![allow(
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects
+)]
+
+use quire_pdf::{Document, Name, ObjId, Object, OpenOptions, SaveOptions, StreamData, XrefEntry};
+
+const FILES: &[&str] = &[
+    "classic.pdf",
+    "objstm.pdf",
+    "linearized.pdf",
+    "incremental.pdf",
+    "bad-startxref.pdf",
+    "no-xref.pdf",
+    "truncated-xref.pdf",
+    "objstm-bad-startxref.pdf",
+    "junk-before-header.pdf",
+];
+
+fn corpus(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../tests/corpus/generated/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn open(data: Vec<u8>) -> Document {
+    Document::open(data, OpenOptions::default()).unwrap()
+}
+
+fn strict(data: Vec<u8>) -> Document {
+    Document::open(
+        data,
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("saved output must open strictly: {e}"))
+}
+
+fn classic() -> SaveOptions {
+    SaveOptions {
+        xref_stream: false,
+        ..SaveOptions::default()
+    }
+}
+
+/// Page count via the page tree root's /Count.
+fn page_count(doc: &Document) -> i64 {
+    let cat = doc.catalog().unwrap();
+    let pages = doc.get_key(cat, b"Pages").unwrap();
+    pages
+        .as_dict()
+        .unwrap()
+        .get(b"Count")
+        .unwrap()
+        .as_integer()
+        .unwrap()
+}
+
+/// Structural equality: resolve both graphs from the root and compare,
+/// ignoring object numbers and stream `/Length`.
+fn same_graph(a: &Document, ao: &Object, b: &Document, bo: &Object, depth: u32) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    let ao = a.resolve(ao).unwrap();
+    let bo = b.resolve(bo).unwrap();
+    match (ao, bo) {
+        (Object::Array(x), Object::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| same_graph(a, p, b, q, depth + 1))
+        }
+        (Object::Dict(x), Object::Dict(y)) => same_dict(a, x, b, y, depth),
+        (Object::Stream(x), Object::Stream(y)) => {
+            same_dict(a, &x.dict, b, &y.dict, depth) && a.raw(x).unwrap() == b.raw(y).unwrap()
+        }
+        (x, y) => x == y,
+    }
+}
+
+fn same_dict(a: &Document, x: &quire_pdf::Dict, b: &Document, y: &quire_pdf::Dict, d: u32) -> bool {
+    let skip = |k: &[u8]| matches!(k, b"Length" | b"Parent" | b"Version");
+    let xs: Vec<_> = x.iter().filter(|(k, _)| !skip(k.as_bytes())).collect();
+    let ys: Vec<_> = y.iter().filter(|(k, _)| !skip(k.as_bytes())).collect();
+    xs.len() == ys.len()
+        && xs
+            .iter()
+            .zip(&ys)
+            .all(|((k1, v1), (k2, v2))| k1 == k2 && same_graph(a, v1, b, v2, d + 1))
+}
+
+#[test]
+fn corpus_round_trips_in_both_modes() {
+    for name in FILES {
+        let src = open(corpus(name));
+        for opts in [SaveOptions::default(), classic()] {
+            let out = src.save(&opts).unwrap();
+            let back = strict(out.clone());
+            assert!(!back.xref().reconstructed, "{name}");
+            assert_eq!(page_count(&src), page_count(&back), "{name}");
+            let root_a = Object::Ref(src.xref().root().unwrap());
+            let root_b = Object::Ref(back.xref().root().unwrap());
+            assert!(
+                same_graph(&src, &root_a, &back, &root_b, 0),
+                "{name} {opts:?}"
+            );
+            assert!(back.warnings().is_empty(), "{name}: {:?}", back.warnings());
+        }
+    }
+}
+
+#[test]
+fn output_is_deterministic() {
+    for name in FILES {
+        let a = open(corpus(name)).save(&SaveOptions::default()).unwrap();
+        let b = open(corpus(name)).save(&SaveOptions::default()).unwrap();
+        assert_eq!(a, b, "{name}");
+    }
+}
+
+#[test]
+fn save_is_idempotent_after_one_pass() {
+    let once = open(corpus("incremental.pdf"))
+        .save(&SaveOptions::default())
+        .unwrap();
+    let twice = open(once.clone()).save(&SaveOptions::default()).unwrap();
+    assert_eq!(once, twice);
+}
+
+#[test]
+fn dense_numbering_and_object_streams() {
+    let out = open(corpus("linearized.pdf"))
+        .save(&SaveOptions::default())
+        .unwrap();
+    let doc = open(out);
+    assert_eq!(
+        doc.xref().root(),
+        Some(ObjId::new(1, 0)),
+        "catalog is first"
+    );
+    let nums: Vec<u32> = doc.xref().entries.keys().copied().collect();
+    assert_eq!(nums, (0..nums.len() as u32).collect::<Vec<_>>(), "no gaps");
+    assert!(
+        doc.xref()
+            .entries
+            .values()
+            .any(|e| matches!(e, XrefEntry::Compressed { .. }))
+    );
+    // Linearization dictionary is unreachable and dropped.
+    for id in doc.object_ids() {
+        let o = doc.get(id).unwrap();
+        assert!(o.as_dict().is_none_or(|d| d.get(b"Linearized").is_none()));
+    }
+}
+
+#[test]
+fn header_version_rule() {
+    let out = open(corpus("classic.pdf"))
+        .save(&SaveOptions::default())
+        .unwrap();
+    let v = &out[..8];
+    assert!(v >= &b"%PDF-1.5"[..], "{}", String::from_utf8_lossy(v));
+    assert_eq!(&out[8..10], b"\n%");
+}
+
+#[test]
+fn id_keeps_first_element_and_hashes_second() {
+    let src = open(corpus("classic.pdf"));
+    let out = src.save(&classic()).unwrap();
+    let back = open(out);
+    let Some(Object::Array(id)) = back.trailer().get(b"ID") else {
+        panic!("no /ID")
+    };
+    assert_eq!(id.len(), 2);
+    if let Some(Object::Array(orig)) = src.trailer().get(b"ID") {
+        let (Object::String(a), Object::String(b)) = (&orig[0], &id[0]) else {
+            panic!()
+        };
+        assert_eq!(a.bytes, b.bytes);
+    }
+    let Object::String(h) = &id[1] else { panic!() };
+    assert_eq!(h.bytes.len(), 16);
+}
+
+#[test]
+fn edits_and_new_streams_are_written() {
+    let mut doc = open(corpus("classic.pdf"));
+    let content = doc
+        .add(Object::Stream(quire_pdf::Stream {
+            dict: quire_pdf::Dict::new(),
+            data: StreamData::Owned {
+                bytes: b"BT ET".repeat(50),
+                encoded: false,
+            },
+        }))
+        .unwrap();
+    let root = doc.xref().root().unwrap();
+    let mut cat = doc.get(root).unwrap().as_dict().unwrap().clone();
+    cat.insert(Name::from("Extra"), Object::Ref(content));
+    cat.insert(Name::from("Version"), Object::Name(Name::from("1.7")));
+    doc.set(root, Object::Dict(cat));
+    // An unreachable addition is not written.
+    doc.add(Object::Integer(12345)).unwrap();
+
+    let out = doc.save(&SaveOptions::default()).unwrap();
+    assert!(
+        out.starts_with(b"%PDF-1.7"),
+        "catalog /Version raises the header"
+    );
+    let back = strict(out);
+    let cat = back.catalog().unwrap();
+    assert!(cat.get(b"Version").is_none(), "catalog /Version is dropped");
+    let Object::Stream(s) = back.get_key(cat, b"Extra").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        s.dict.get(b"Filter").and_then(Object::as_name),
+        Some(&b"FlateDecode"[..])
+    );
+    assert_eq!(back.decoded(s).unwrap(), b"BT ET".repeat(50));
+    assert!(
+        !back
+            .object_ids()
+            .iter()
+            .any(|id| back.get(*id).unwrap() == &Object::Integer(12345))
+    );
+}
+
+#[test]
+fn qpdf_accepts_output() {
+    if std::process::Command::new("qpdf")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("qpdf not installed; skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("quire-writer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in FILES {
+        for (tag, opts) in [("xs", SaveOptions::default()), ("cl", classic())] {
+            let out = open(corpus(name)).save(&opts).unwrap();
+            let path = dir.join(format!("{tag}-{name}"));
+            std::fs::write(&path, out).unwrap();
+            let r = std::process::Command::new("qpdf")
+                .arg("--check")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&r.stdout).into_owned()
+                + &String::from_utf8_lossy(&r.stderr);
+            assert!(
+                r.status.success() && !text.contains("WARNING"),
+                "{tag} {name}: {text}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
