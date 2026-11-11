@@ -1,0 +1,78 @@
+# Nightly tier-C run (#59, D19): the D19 harness (merge, lossless compress,
+# lossy images) over 1,000 SafeDocs files. Reports pass / excluded / fail
+# and uploads the report; it never gates PRs.
+name: Nightly tier C
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-tier-c
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  QPDF_VERSION: 12.4.2
+  BINARYEN_VERSION: "133"
+  WASM_BINDGEN_VERSION: 0.2.130
+
+jobs:
+  tier-c:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_VERSION }}
+      - name: Install binaryen and qpdf
+        run: |
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" | tar xz
+          echo "$HOME/tools/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          curl -fsSLo qpdf.zip "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}-bin-linux-x86_64.zip"
+          unzip -q qpdf.zip -d qpdf
+          echo "$(dirname "$(find "$HOME/tools/qpdf" -type f -name qpdf -path '*/bin/*' | head -1)")" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/harness/package-lock.json
+      - run: scripts/build-wasm.sh
+      - name: Cache tier-C zip
+        uses: actions/cache@v4
+        with:
+          path: tests/corpus/.tier-c.zip
+          key: tier-c-${{ hashFiles('tests/corpus/tier-c.json') }}
+      - run: node scripts/fetch-tier-c.mjs
+      - run: npm ci
+        working-directory: tests/harness
+      - name: Harness, tier C
+        id: harness
+        working-directory: tests/harness
+        run: node run.mjs --tier c --report report-c.json
+      - name: Summary
+        if: always()
+        working-directory: tests/harness
+        run: |
+          node -e '
+            const fs = require("fs");
+            if (!fs.existsSync("report-c.json")) process.exit(0);
+            const { summary: s, results } = JSON.parse(fs.readFileSync("report-c.json", "utf8"));
+            const lines = [`### Tier C: ${s.files} files, ${s.pass} pass, ${s.excluded} excluded, ${s.fail} fail (${s.seconds}s)`, ""];
+            for (const r of results.filter((r) => r.status === "fail").slice(0, 100)) lines.push(`- \`${r.id}\`: ${r.detail.join("; ").slice(0, 300)}`);
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tier-c-report
+          path: tests/harness/report-c.json
+          if-no-files-found: ignore
