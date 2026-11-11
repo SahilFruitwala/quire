@@ -11,7 +11,7 @@ fuzz_target!(|data: &[u8]| {
         max_objects: 100_000,
         ..Limits::default()
     };
-    let opts = OpenOptions { strict: false, limits };
+    let opts = OpenOptions { strict: false, limits, password: None };
     let Ok(doc) = Document::open(data.to_vec(), opts.clone()) else {
         return;
     };
