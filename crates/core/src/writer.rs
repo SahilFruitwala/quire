@@ -25,6 +25,10 @@ pub struct SaveOptions {
     /// level, Flate-encode unfiltered streams, and merge duplicate objects.
     /// Slower; output is only ever smaller per stream.
     pub compress: bool,
+    /// Lossy image recompression (D23): downsample images drawn above
+    /// `max_dpi` and re-encode them as JPEG. `None` (the default) never
+    /// changes image data.
+    pub images: Option<crate::images::ImageOptions>,
 }
 
 impl Default for SaveOptions {
@@ -33,6 +37,7 @@ impl Default for SaveOptions {
             xref_stream: true,
             objects_per_stream: 100,
             compress: false,
+            images: None,
         }
     }
 }
@@ -77,13 +82,30 @@ impl Document {
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
         }
+        let placements = match &opts.images {
+            Some(_) => crate::images::placements(self),
+            None => Default::default(),
+        };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = self.get(id)?;
             let mut refs = Vec::new();
             let p = match obj {
                 Object::Stream(s) => {
-                    let (dict, data) = self.prepare_stream(s, opts.compress)?;
+                    let lossy = match (&opts.images, placements.get(&id)) {
+                        (Some(io), Some(place)) => self
+                            .raw(s)
+                            .ok()
+                            .and_then(|raw| crate::images::recompress(self, s, raw, *place, io)),
+                        _ => None,
+                    };
+                    let (dict, data) = match lossy {
+                        Some((mut dict, jpeg)) => {
+                            dict.insert(Name::from("Length"), int(jpeg.len()));
+                            (dict, Cow::Owned(jpeg))
+                        }
+                        None => self.prepare_stream(s, opts.compress)?,
+                    };
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }

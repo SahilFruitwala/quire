@@ -79,3 +79,36 @@ objstm = (OUT / "objstm.pdf").read_bytes()
 (OUT / "objstm-bad-startxref.pdf").write_bytes(re.sub(rb"startxref\s+\d+", b"startxref\n12", objstm))
 (OUT / "junk-before-header.pdf").write_bytes(b"GARBAGE" * 10 + b"\n" + data)
 print("generated:", ", ".join(sorted(p.name for p in OUT.glob("*.pdf"))))
+
+# A page with a photo-like 300x200 RGB image (Flate) drawn 1.5 x 1 inch
+# (200 dpi): input for lossy image recompression (D23).
+def write_image_pdf(path):
+    import math
+    w, h = 300, 200
+    px = bytearray()
+    for y in range(h):
+        for x in range(w):
+            for c in range(3):
+                v = 128 + 60 * math.sin(x * 0.05 + c) + 40 * math.cos(y * 0.07 + c) + ((x * 31 + y * 17 + c * 7) % 13) - 6
+                px.append(max(0, min(255, int(v))))
+    img = zlib.compress(bytes(px), 6)
+    content = b"q 108 0 0 72 72 600 cm /Im0 Do Q\nBT /F1 12 Tf 72 560 Td (Image page) Tj ET"
+    objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        3: b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >> >> >>",
+        4: b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        5: b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n" % (w, h, len(img)) + img + b"\nendstream",
+        6: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    }
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+    for n in sorted(objs):
+        offsets[n] = len(out)
+        out += b"%d 0 obj\n" % n + objs[n] + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 7\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % offsets[n] for n in range(1, 7))
+    out += b"trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    path.write_bytes(out)
+
+write_image_pdf(OUT / "image.pdf")

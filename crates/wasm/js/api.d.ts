@@ -51,6 +51,20 @@ export interface SaveOptions {
    * than a plain save; images are not re-encoded. Default false.
    */
   compress?: boolean;
+  /**
+   * Lossy image recompression (D23). Images drawn at more than `maxDpi`
+   * are downsampled, and photo-like images are re-encoded as JPEG at
+   * `quality`, each only when the result is smaller. `true` uses the
+   * defaults. Default false (image data is never changed).
+   */
+  images?: boolean | ImageOptions;
+}
+
+export interface ImageOptions {
+  /** JPEG quality, integer 1–100. Default 75. */
+  quality?: number;
+  /** Downsample above this resolution on the page; `null` keeps pixel sizes. Default 150. */
+  maxDpi?: number | null;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */
@@ -72,10 +86,10 @@ export function merge(
   opts?: OpenOptions & SaveOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
 
-/** One-shot lossless compress (open, `save({ compress: true })`, free). */
+/** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic" },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 export function version(): string;
