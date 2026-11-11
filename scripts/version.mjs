@@ -18,7 +18,9 @@ const PKG = join(root, "crates/wasm/js/package.json");
 const CRATES = ["quire-pdf", "quire-pdf-wasm"];
 
 export function levelFromBody(body) {
-  const found = [...new Set((body.match(/#(major|minor|patch)#/gi) ?? []).map((m) => m.slice(1, -1).toLowerCase()))];
+  // Markers quoted in code (`#minor#`, fenced blocks) are documentation, not a choice.
+  const prose = body.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+  const found = [...new Set((prose.match(/#(major|minor|patch)#/gi) ?? []).map((m) => m.slice(1, -1).toLowerCase()))];
   if (found.length !== 1) {
     throw new Error(
       found.length === 0

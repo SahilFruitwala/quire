@@ -98,7 +98,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D20 — Versioning
 - **Semver, one version for everything:** the workspace crates (`quire-pdf`, `quire-pdf-wasm`) and the npm package `@sahilfruitwala/quire` share one version, starting at 0.0.0.
-- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body, and CI fails without it. On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
+- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body (outside code spans, so quoted markers do not count), and CI fails without it. On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
 - Direct pushes to `master` (no PR) leave the version unchanged.
 
 ## Open — Package license
