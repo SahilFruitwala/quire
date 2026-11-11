@@ -83,9 +83,10 @@ impl RawPdf {
         s
     }
 
-    pub fn save(&self, classic: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn save(&self, classic: bool, compress: bool) -> Result<Vec<u8>, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
+            compress,
             ..SaveOptions::default()
         };
         self.doc.save(&opts).map_err(js_err)

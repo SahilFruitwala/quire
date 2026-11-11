@@ -109,5 +109,12 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Output is unencrypted.** Every save of a decrypted document drops encryption, and permission flags (`/P`) are not enforced. Opening reports the notice warning `decrypted` (never fails strict mode). Re-encrypting on save is future work.
 - **Crypto:** AES and SHA-2 from RustCrypto (`aes`, `sha2`, D3); MD5 and RC4 are local. The writer's second `/ID` element uses a fast non-cryptographic hash, not MD5 (D15 only asks for "a hash of the output body").
 
+## D22 — Compress (lossless)
+- **API:** `SaveOptions.compress` (JS `save({ compress: true })`, one-shot `compress(data, opts)`, and `compress` in one-shot `merge` options). Default off.
+- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 and unfiltered streams Flate-encoded, each only when smaller; streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
+- **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting.
+- **Gate:** the corpus harness compresses every passing file and requires qpdf-clean output, identical per-page text and pixels, and size ≤ plain save. D6 measures it against MuPDF `garbage=deduplicate,compress,objstms`.
+- **Save fix (same change):** a document whose pages were recovered by scanning, or that has placeholder pages, is saved through merge so the pages are written under a fresh page tree (previously a plain save dropped them all).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -98,6 +98,13 @@ mod tests {
 /// compressor (a few hundred KiB of tables) is reused per thread instead of
 /// allocated for every stream: a split writes several streams per file.
 pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
+    deflate_zlib_level(input, 6)
+}
+
+/// zlib-compress `input` at `level` (0–10, as miniz_oxide), reusing the
+/// per-thread compressor. Compress uses 9.
+pub fn deflate_zlib_level(input: &[u8], level: u8) -> Vec<u8> {
+    use miniz_oxide::DataFormat;
     use miniz_oxide::deflate::core::{
         CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
     };
@@ -108,13 +115,14 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
     }
     COMP.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
-            return miniz_oxide::deflate::compress_to_vec_zlib(input, 6);
+            return miniz_oxide::deflate::compress_to_vec_zlib(input, level);
         };
         let comp = slot.get_or_insert_with(|| {
             Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(
                 6, 1, 0,
             )))
         });
+        comp.set_format_and_level(DataFormat::Zlib, level);
         comp.reset();
         let mut out = vec![0u8; (input.len() / 2).max(64)];
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -137,7 +145,7 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
         }
         // Not expected; fall back to the allocating path.
         **comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
-        miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+        miniz_oxide::deflate::compress_to_vec_zlib(input, level)
     })
 }
 
@@ -155,6 +163,11 @@ mod deflate_tests {
             assert_eq!(
                 deflate_zlib(input),
                 miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+            );
+            // Switching level on the shared compressor must not leak state.
+            assert_eq!(
+                super::deflate_zlib_level(input, 9),
+                miniz_oxide::deflate::compress_to_vec_zlib(input, 9)
             );
         }
     }

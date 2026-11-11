@@ -21,6 +21,10 @@ pub struct SaveOptions {
     pub xref_stream: bool,
     /// Objects per object stream.
     pub objects_per_stream: usize,
+    /// Lossless compression (D22): recompress Flate streams at the highest
+    /// level, Flate-encode unfiltered streams, and merge duplicate objects.
+    /// Slower; output is only ever smaller per stream.
+    pub compress: bool,
 }
 
 impl Default for SaveOptions {
@@ -28,12 +32,13 @@ impl Default for SaveOptions {
         SaveOptions {
             xref_stream: true,
             objects_per_stream: 100,
+            compress: false,
         }
     }
 }
 
 /// An object ready to write: references already renumbered.
-enum Prepared<'a> {
+pub(crate) enum Prepared<'a> {
     Plain(Object),
     Stream { dict: Dict, data: Cow<'a, [u8]> },
 }
@@ -41,6 +46,20 @@ enum Prepared<'a> {
 impl Document {
     /// Serialize the document (D15 full rewrite).
     pub fn save(&self, opts: &SaveOptions) -> Result<Vec<u8>> {
+        // Pages recovered by scanning, and blank stand-ins for missing page
+        // objects, are not reachable through the catalog's `/Pages`; writing
+        // from `/Root` would drop them. Merge builds a fresh page tree from
+        // the page list.
+        if let Ok(tree) = self.page_tree()
+            && (tree.recovered || tree.placeholders > 0)
+            && !tree.pages.is_empty()
+        {
+            let input = crate::merge::MergeInput {
+                doc: self,
+                pages: None,
+            };
+            return crate::merge::merge(&[input])?.save(opts);
+        }
         let root = self
             .xref()
             .root()
@@ -60,7 +79,7 @@ impl Document {
             let mut refs = Vec::new();
             let p = match obj {
                 Object::Stream(s) => {
-                    let (dict, data) = self.prepare_stream(s)?;
+                    let (dict, data) = self.prepare_stream(s, opts.compress)?;
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
@@ -88,8 +107,11 @@ impl Document {
             }
         }
 
-        let new_root = renum.get(&root).copied().unwrap_or(1);
-        let new_info = info.and_then(|i| renum.get(&i).copied());
+        let mut new_root = renum.get(&root).copied().unwrap_or(1);
+        let mut new_info = info.and_then(|i| renum.get(&i).copied());
+        if opts.compress {
+            (new_root, new_info) = crate::compress::dedup(&mut prepared, new_root, new_info);
+        }
         let version = self.output_version(opts.xref_stream);
 
         let mut w = Writer::new(version);
@@ -104,7 +126,12 @@ impl Document {
         let count = u32::try_from(prepared.len())
             .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?;
         if opts.xref_stream {
-            w.write_compressed(prepared, count, opts.objects_per_stream.max(1));
+            w.write_compressed(
+                prepared,
+                count,
+                opts.objects_per_stream.max(1),
+                opts.compress,
+            );
         } else {
             for (i, p) in prepared.iter().enumerate() {
                 let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
@@ -141,7 +168,11 @@ impl Document {
     }
 
     /// Stream dictionary with a direct `/Length` and the bytes to write.
-    fn prepare_stream<'a>(&'a self, s: &'a Stream) -> Result<(Dict, Cow<'a, [u8]>)> {
+    fn prepare_stream<'a>(
+        &'a self,
+        s: &'a Stream,
+        compress: bool,
+    ) -> Result<(Dict, Cow<'a, [u8]>)> {
         let mut dict = s.dict.clone();
         let data = match &s.data {
             StreamData::Owned {
@@ -155,7 +186,12 @@ impl Document {
                     Name::from("Filter"),
                     Object::Name(Name::from("FlateDecode")),
                 );
-                Cow::Owned(crate::flate::deflate_zlib(bytes))
+                let level = if compress { crate::compress::LEVEL } else { 6 };
+                Cow::Owned(crate::flate::deflate_zlib_level(bytes, level))
+            }
+            _ if compress => {
+                let cap = usize::try_from(self.limits().max_stream_decoded).unwrap_or(usize::MAX);
+                crate::compress::recompress(&mut dict, Cow::Borrowed(self.raw(s)?), cap)
             }
             _ => Cow::Borrowed(self.raw(s)?),
         };
@@ -384,7 +420,7 @@ impl Writer {
 
     /// Streams written directly; every other object packed into object
     /// streams numbered after the content objects.
-    fn write_compressed(&mut self, prepared: Vec<Prepared>, count: u32, per: usize) {
+    fn write_compressed(&mut self, prepared: Vec<Prepared>, count: u32, per: usize, best: bool) {
         let mut pending: Vec<(u32, Object)> = Vec::new();
         for (i, p) in prepared.into_iter().enumerate() {
             let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
@@ -407,7 +443,7 @@ impl Writer {
             }
             let first = header.len();
             header.extend_from_slice(&body);
-            let data = crate::flate::deflate_zlib(&header);
+            let data = crate::flate::deflate_zlib_level(&header, if best { 9 } else { 6 });
             let mut dict = Dict::new();
             dict.insert(Name::from("Type"), Object::Name(Name::from("ObjStm")));
             dict.insert(Name::from("N"), int(chunk.len()));

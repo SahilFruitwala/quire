@@ -45,6 +45,12 @@ export interface OpenOptions {
 
 export interface SaveOptions {
   xref?: "stream" | "classic";
+  /**
+   * Lossless compression: recompress Flate streams at the highest level,
+   * Flate-encode unfiltered streams and merge duplicate objects. Slower
+   * than a plain save; images are not re-encoded. Default false.
+   */
+  compress?: boolean;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */
@@ -64,6 +70,12 @@ export class Pdf implements Disposable {
 export function merge(
   inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string })[],
   opts?: OpenOptions & SaveOptions,
+): { bytes: Uint8Array; warnings: Warning[] };
+
+/** One-shot lossless compress (open, `save({ compress: true })`, free). */
+export function compress(
+  data: Uint8Array | ArrayBuffer,
+  opts?: OpenOptions & { xref?: "stream" | "classic" },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 export function version(): string;

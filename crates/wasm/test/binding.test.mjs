@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import init, { Pdf, QuireError, merge } from "../pkg/node.js";
+import init, { Pdf, QuireError, merge, compress } from "../pkg/node.js";
 
 const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
 const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
@@ -123,4 +123,27 @@ test("limits are applied", () => {
 test("errors carry context fields when known", () => {
   try { Pdf.open(new TextEncoder().encode("not a pdf")); assert.fail("should throw"); }
   catch (e) { assert.ok(e instanceof QuireError); assert.equal(typeof e.message, "string"); }
+});
+
+test("compress: save option and one-shot, valid and never larger", () => {
+  for (const name of [...valid, ...damaged]) {
+    using pdf = Pdf.open(corpus(name));
+    const plain = pdf.save();
+    for (const xref of ["stream", "classic"]) {
+      const out = pdf.save({ xref, compress: true });
+      using again = Pdf.open(out, { strict: true });
+      assert.equal(again.pageCount, pdf.pageCount, `${name} ${xref}`);
+    }
+    assert.ok(pdf.save({ compress: true }).length <= plain.length, name);
+    const one = compress(corpus(name));
+    assert.deepEqual(one.bytes, pdf.save({ compress: true }));
+    assert.ok(Array.isArray(one.warnings));
+  }
+  const enc = compress(corpus("encrypted-aes128.pdf"), { password: "user" });
+  assert.ok(enc.warnings.some((w) => w.code === "decrypted"));
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  throwsCode(() => pdf.save({ compress: "yes" }), "invalid-argument");
+  throwsCode(() => compress(corpus("classic.pdf"), { compress: false }), "invalid-argument");
+  const m = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { compress: true });
+  assert.ok(m.bytes.length <= merge([corpus("classic.pdf"), corpus("objstm.pdf")]).bytes.length);
 });

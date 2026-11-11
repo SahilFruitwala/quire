@@ -1,0 +1,317 @@
+//! Lossless compression for save (D22): stream recompression and
+//! duplicate-object merging. Unused objects already drop out of every save
+//! (D15), and object streams are the default.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::flate::{End, deflate_zlib_level, inflate_capped};
+use crate::idhash;
+use crate::object::{Dict, Name, ObjId, Object};
+use crate::writer::{Prepared, write_object};
+
+/// Deflate level used by compress.
+pub(crate) const LEVEL: u8 = 9;
+
+/// Re-encode a stream's raw bytes when that makes them smaller. Only
+/// unfiltered streams and streams whose whole filter chain is one
+/// FlateDecode are touched; predictors stay as they are (the Flate layer is
+/// recompressed around the predicted bytes). `cap` bounds inflation.
+pub(crate) fn recompress<'a>(dict: &mut Dict, raw: Cow<'a, [u8]>, cap: usize) -> Cow<'a, [u8]> {
+    // External file data: the stream body is not the content.
+    if dict.get(b"F").is_some_and(|f| !matches!(f, Object::Null)) {
+        return raw;
+    }
+    let filter = dict.get(b"Filter").cloned().unwrap_or(Object::Null);
+    match flate_only(&filter) {
+        Some(false) => {
+            let cand = deflate_zlib_level(&raw, LEVEL);
+            // Not worth a filter for a handful of bytes.
+            if cand.len().saturating_add(16) < raw.len() {
+                dict.remove(b"DecodeParms");
+                dict.remove(b"DP");
+                dict.insert(
+                    Name::from("Filter"),
+                    Object::Name(Name::from("FlateDecode")),
+                );
+                return Cow::Owned(cand);
+            }
+            raw
+        }
+        Some(true) => {
+            let (plain, end) = inflate_capped(&raw, cap);
+            if end != End::Complete {
+                return raw;
+            }
+            let cand = deflate_zlib_level(&plain, LEVEL);
+            if cand.len() < raw.len() {
+                Cow::Owned(cand)
+            } else {
+                raw
+            }
+        }
+        None => raw,
+    }
+}
+
+/// `Some(false)` = no filter, `Some(true)` = exactly one FlateDecode,
+/// `None` = anything else.
+fn flate_only(filter: &Object) -> Option<bool> {
+    let is_flate = |o: &Object| matches!(o.as_name(), Some(b"FlateDecode" | b"Fl"));
+    match filter {
+        Object::Null => Some(false),
+        Object::Array(a) if a.is_empty() => Some(false),
+        Object::Array(a) if a.len() == 1 => a.first().filter(|f| is_flate(f)).map(|_| true),
+        o if is_flate(o) => Some(true),
+        _ => None,
+    }
+}
+
+/// Objects that must keep their own identity because something lists them
+/// and expects each entry to be a distinct object: pages and page-tree
+/// nodes (one `/Parent` each), annotations (a page's `/Annots` may not
+/// repeat one), form fields and structure elements (tree nodes).
+fn protected(p: &Prepared) -> bool {
+    let dict = match p {
+        Prepared::Plain(Object::Dict(d)) => d,
+        Prepared::Stream { dict, .. } => dict,
+        Prepared::Plain(_) => return false,
+    };
+    let has = |k: &[u8]| dict.get(k).is_some();
+    matches!(
+        dict.get(b"Type").and_then(Object::as_name),
+        Some(b"Page" | b"Pages" | b"Annot" | b"StructElem")
+    ) || (has(b"Subtype") && has(b"Rect"))
+        || has(b"FT")
+        || (has(b"Parent") && has(b"T"))
+        || (has(b"S") && has(b"P"))
+}
+
+/// Merge identical objects. `objs[i]` is object number `i + 1` and every
+/// reference already uses those numbers. Repeats until nothing changes (two
+/// objects can become identical once the objects they point to merge), then
+/// renumbers densely. Returns the new root and info numbers. Deterministic:
+/// the first of a set of duplicates is kept.
+pub(crate) fn dedup(
+    objs: &mut Vec<Prepared<'_>>,
+    root: u32,
+    info: Option<u32>,
+) -> (u32, Option<u32>) {
+    let n = objs.len();
+    // alias[num] = the number `num` now stands for (index 0 unused).
+    let mut alias: Vec<u32> = (0..=u32::try_from(n).unwrap_or(u32::MAX)).collect();
+    let mut live: Vec<bool> = vec![true; n];
+    loop {
+        let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut changed = false;
+        for i in 0..n {
+            let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+            let Some(p) = objs.get(i) else { break };
+            if !live.get(i).copied().unwrap_or(false)
+                || num == root
+                || Some(num) == info
+                || protected(p)
+            {
+                continue;
+            }
+            let key = key_of(p);
+            match seen.get(&key) {
+                Some(&j) if same_data(objs.get(j), Some(p)) => {
+                    if let Some(a) = alias.get_mut(i.saturating_add(1)) {
+                        *a = u32::try_from(j).unwrap_or(u32::MAX).saturating_add(1);
+                    }
+                    if let Some(l) = live.get_mut(i) {
+                        *l = false;
+                    }
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(key, i);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        for (i, p) in objs.iter_mut().enumerate() {
+            if live.get(i).copied().unwrap_or(false) {
+                remap_prepared(p, &|r| alias.get(r as usize).copied().unwrap_or(r));
+            }
+        }
+    }
+
+    // Dense renumbering of the survivors.
+    let mut dense: Vec<u32> = vec![0; n.saturating_add(1)];
+    let mut next = 0u32;
+    for (i, slot) in dense.iter_mut().enumerate().skip(1) {
+        if live.get(i.saturating_sub(1)).copied().unwrap_or(false) {
+            next = next.saturating_add(1);
+            *slot = next;
+        }
+    }
+    let map = |r: u32| -> u32 {
+        // A reference to a merged object follows its alias chain.
+        let mut r = r;
+        for _ in 0..64 {
+            match alias.get(r as usize) {
+                Some(&a) if a != r => r = a,
+                _ => break,
+            }
+        }
+        dense.get(r as usize).copied().unwrap_or(0)
+    };
+    let mut kept = Vec::with_capacity(next as usize);
+    for (i, mut p) in std::mem::take(objs).into_iter().enumerate() {
+        if live.get(i).copied().unwrap_or(false) {
+            remap_prepared(&mut p, &map);
+            kept.push(p);
+        }
+    }
+    *objs = kept;
+    (map(root), info.map(map))
+}
+
+/// Comparison key: the serialized dictionary or object, plus a digest of the
+/// stream data (the data itself is compared on a key hit).
+fn key_of(p: &Prepared) -> Vec<u8> {
+    let mut k = Vec::new();
+    match p {
+        Prepared::Plain(o) => {
+            k.push(b'P');
+            write_object(&mut k, o);
+        }
+        Prepared::Stream { dict, data } => {
+            k.push(b'S');
+            k.extend_from_slice(&idhash::digest(data));
+            k.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            write_object(&mut k, &Object::Dict(dict.clone()));
+        }
+    }
+    k
+}
+
+fn same_data(a: Option<&Prepared>, b: Option<&Prepared>) -> bool {
+    match (a, b) {
+        (Some(Prepared::Stream { data: x, .. }), Some(Prepared::Stream { data: y, .. })) => x == y,
+        (Some(Prepared::Plain(_)), Some(Prepared::Plain(_))) => true,
+        _ => false,
+    }
+}
+
+fn remap_prepared(p: &mut Prepared, f: &dyn Fn(u32) -> u32) {
+    match p {
+        Prepared::Plain(o) => remap(o, f),
+        Prepared::Stream { dict, .. } => dict.iter_mut().for_each(|(_, v)| remap(v, f)),
+    }
+}
+
+fn remap(o: &mut Object, f: &dyn Fn(u32) -> u32) {
+    match o {
+        Object::Ref(id) => {
+            let n = f(id.num);
+            *o = if n == 0 {
+                Object::Null
+            } else {
+                Object::Ref(ObjId::new(n, 0))
+            };
+        }
+        Object::Array(a) => a.iter_mut().for_each(|x| remap(x, f)),
+        Object::Dict(d) => d.iter_mut().for_each(|(_, v)| remap(v, f)),
+        Object::Stream(s) => s.dict.iter_mut().for_each(|(_, v)| remap(v, f)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(pairs: &[(&str, Object)]) -> Dict {
+        let mut d = Dict::new();
+        for (k, v) in pairs {
+            d.insert(Name::from(*k), v.clone());
+        }
+        d
+    }
+    fn r(n: u32) -> Object {
+        Object::Ref(ObjId::new(n, 0))
+    }
+
+    #[test]
+    fn merges_duplicates_to_fixpoint() {
+        // 1 root -> [2, 3]; 2 -> 4; 3 -> 5; 4 and 5 identical, so 2 and 3
+        // become identical after the first round.
+        let font = Object::Dict(d(&[("Type", Object::Name(Name::from("Font")))]));
+        let mut objs = vec![
+            Prepared::Plain(Object::Dict(d(&[("A", Object::Array(vec![r(2), r(3)]))]))),
+            Prepared::Plain(Object::Dict(d(&[("F", r(4))]))),
+            Prepared::Plain(Object::Dict(d(&[("F", r(5))]))),
+            Prepared::Plain(font.clone()),
+            Prepared::Plain(font),
+        ];
+        let (root, info) = dedup(&mut objs, 1, None);
+        assert_eq!((root, info, objs.len()), (1, None, 3));
+        match objs.first() {
+            Some(Prepared::Plain(Object::Dict(d))) => {
+                assert_eq!(d.get(b"A"), Some(&Object::Array(vec![r(2), r(2)])));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn keeps_annotations_apart() {
+        let annot = Object::Dict(d(&[
+            ("Subtype", Object::Name(Name::from("Link"))),
+            ("Rect", Object::Array(vec![Object::Integer(0); 4])),
+        ]));
+        let mut objs = vec![
+            Prepared::Plain(Object::Dict(d(&[(
+                "Annots",
+                Object::Array(vec![r(2), r(3)]),
+            )]))),
+            Prepared::Plain(annot.clone()),
+            Prepared::Plain(annot),
+        ];
+        dedup(&mut objs, 1, None);
+        assert_eq!(objs.len(), 3);
+    }
+
+    #[test]
+    fn keeps_pages_apart() {
+        let page = Object::Dict(d(&[("Type", Object::Name(Name::from("Page")))]));
+        let mut objs = vec![
+            Prepared::Plain(Object::Dict(d(&[("K", Object::Array(vec![r(2), r(3)]))]))),
+            Prepared::Plain(page.clone()),
+            Prepared::Plain(page),
+        ];
+        dedup(&mut objs, 1, None);
+        assert_eq!(objs.len(), 3);
+    }
+
+    #[test]
+    fn recompresses_only_when_smaller() {
+        let text = b"BT /F1 12 Tf (Hello) Tj ET\n".repeat(200);
+        let mut dict = Dict::new();
+        let out = recompress(&mut dict, Cow::Borrowed(&text[..]), usize::MAX);
+        assert!(out.len() < text.len());
+        assert_eq!(
+            dict.get(b"Filter").and_then(Object::as_name),
+            Some(&b"FlateDecode"[..])
+        );
+
+        let fast = miniz_oxide::deflate::compress_to_vec_zlib(&text, 1);
+        let mut dict = d(&[("Filter", Object::Name(Name::from("FlateDecode")))]);
+        let out = recompress(&mut dict, Cow::Borrowed(&fast[..]), usize::MAX);
+        assert!(out.len() <= fast.len());
+        assert_eq!(crate::flate::inflate_capped(&out, usize::MAX).0, text);
+
+        let mut dict = d(&[("Filter", Object::Name(Name::from("DCTDecode")))]);
+        let jpeg = b"\xff\xd8 not really".to_vec();
+        assert_eq!(
+            recompress(&mut dict, Cow::Borrowed(&jpeg[..]), usize::MAX),
+            &jpeg[..]
+        );
+    }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true })) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -277,6 +277,18 @@ async function runFile(f) {
         }
         const problem = await checkOutput(out, sources, mode);
         if (problem) fail(`${name}: ${problem}`);
+      }
+      // D22: compress must keep every page identical (lossless) and never
+      // grow the file relative to a plain save.
+      try {
+        const plain = pdf.save();
+        const out = pdf.save({ compress: true });
+        if (out.length > plain.length) fail(`compress: ${out.length} bytes > plain save ${plain.length}`);
+        r.compress = { input: bytes.length, plain: plain.length, compressed: out.length };
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]));
+        if (problem) fail(`compress: ${problem}`);
+      } catch (e) {
+        fail(`compress: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

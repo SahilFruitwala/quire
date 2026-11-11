@@ -1,5 +1,6 @@
 //! Quire PDF engine core.
 
+mod compress;
 pub mod crypt;
 pub mod document;
 pub mod error;

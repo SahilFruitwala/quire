@@ -49,7 +49,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref"];
+const SAVE_KEYS = ["xref", "compress"];
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -80,7 +80,9 @@ function saveArg(opts) {
   checkKeys(opts, SAVE_KEYS, "save option");
   const x = opts?.xref ?? "stream";
   if (x !== "stream" && x !== "classic") throw invalid("xref must be 'stream' or 'classic'");
-  return x === "classic";
+  const compress = opts?.compress ?? false;
+  if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
+  return [x === "classic", compress];
 }
 
 function pagesArgs(pages) {
@@ -147,8 +149,8 @@ export class Pdf {
   /** Serialise to a fresh Uint8Array. */
   save(opts) {
     const r = this.#live();
-    const classic = saveArg(opts);
-    return call(() => r.save(classic));
+    const [classic, compress] = saveArg(opts);
+    return call(() => r.save(classic, compress));
   }
 
   free() {
@@ -163,8 +165,8 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined ? undefined : { xref };
+  const { xref, compress, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined ? undefined : { xref, compress };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -187,6 +189,24 @@ export function merge(inputs, opts) {
   } finally {
     out?.free();
     for (const p of opened) p.free();
+  }
+}
+
+/**
+ * One-shot lossless compress: open, save with `compress: true`, free.
+ * Options are open options plus `xref`.
+ */
+export function compress(data, opts) {
+  guard();
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref"], "compress option");
+  const { xref, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: true };
+  saveArg(saveOpts);
+  const pdf = Pdf.open(data, openOpts);
+  try {
+    return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
   }
 }
 
