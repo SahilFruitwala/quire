@@ -195,7 +195,7 @@ impl Document {
                     Object::Name(Name::from("FlateDecode")),
                 );
                 Cow::Owned(if compress {
-                    crate::flate::deflate_zlib_level(bytes, crate::compress::LEVEL)
+                    crate::flate::deflate_zlib_best(bytes)
                 } else {
                     crate::flate::deflate_zlib(bytes)
                 })
@@ -509,7 +509,7 @@ impl Writer {
             let first = header.len();
             header.extend_from_slice(&body);
             let data = if best {
-                crate::flate::deflate_zlib_level(&header, 9)
+                crate::flate::deflate_zlib_best(&header)
             } else {
                 crate::flate::deflate_zlib(&header)
             };

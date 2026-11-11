@@ -109,6 +109,20 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
     deflate_zlib_level(input, 6)
 }
 
+/// Smallest zlib encoding available, for compress (D22): miniz level 9,
+/// or the small-input encoder when that is smaller (level 9 can lose to
+/// it on tiny inputs, which would make compress bigger than a plain save).
+pub fn deflate_zlib_best(input: &[u8]) -> Vec<u8> {
+    let best = deflate_zlib_level(input, 9);
+    if input.len() <= SMALL_INPUT {
+        let small = crate::deflate_small::deflate_zlib(input);
+        if small.len() < best.len() {
+            return small;
+        }
+    }
+    best
+}
+
 /// zlib-compress `input` with miniz_oxide at `level` (0–10), reusing the
 /// per-thread compressor. Compress uses 9.
 pub fn deflate_zlib_level(input: &[u8], level: u8) -> Vec<u8> {

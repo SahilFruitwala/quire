@@ -5,13 +5,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::flate::{End, deflate_zlib_level, inflate_capped};
+use crate::flate::{End, deflate_zlib_best, inflate_capped};
 use crate::idhash;
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::writer::{Prepared, write_object};
-
-/// Deflate level used by compress.
-pub(crate) const LEVEL: u8 = 9;
 
 /// Re-encode a stream's raw bytes when that makes them smaller. Only
 /// unfiltered streams and streams whose whole filter chain is one
@@ -25,9 +22,11 @@ pub(crate) fn recompress<'a>(dict: &mut Dict, raw: Cow<'a, [u8]>, cap: usize) ->
     let filter = dict.get(b"Filter").cloned().unwrap_or(Object::Null);
     match flate_only(&filter) {
         Some(false) => {
-            let cand = deflate_zlib_level(&raw, LEVEL);
-            // Not worth a filter for a handful of bytes.
-            if cand.len().saturating_add(16) < raw.len() {
+            let cand = deflate_zlib_best(&raw);
+            // Only when the saving outweighs the `/Filter /FlateDecode`
+            // entry this adds to the dictionary.
+            const FILTER_ENTRY: usize = b"/Filter /FlateDecode".len();
+            if cand.len().saturating_add(FILTER_ENTRY) < raw.len() {
                 dict.remove(b"DecodeParms");
                 dict.remove(b"DP");
                 dict.insert(
@@ -46,7 +45,7 @@ pub(crate) fn recompress<'a>(dict: &mut Dict, raw: Cow<'a, [u8]>, cap: usize) ->
             if end != End::Complete {
                 return raw;
             }
-            let cand = deflate_zlib_level(&plain, LEVEL);
+            let cand = deflate_zlib_best(&plain);
             if cand.len() < raw.len() {
                 Cow::Owned(cand)
             } else {

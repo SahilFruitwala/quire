@@ -214,7 +214,9 @@ fn code_lengths(freq: &[u32], limit: u8) -> Vec<u8> {
     if used.len() <= 1 {
         // One symbol still needs a 1-bit code; add a second so the code is
         // complete (some decoders reject incomplete codes).
-        for s in used.iter().copied().chain([0, 1]).take(2) {
+        let first = used.first().copied().unwrap_or(0);
+        let second = if first == 0 { 1 } else { 0 };
+        for s in [first, second] {
             if let Some(l) = lens.get_mut(s) {
                 *l = 1;
             }
@@ -313,6 +315,28 @@ fn code_lengths(freq: &[u32], limit: u8) -> Vec<u8> {
         if let Some(l) = lens.get_mut(s) {
             k = k.saturating_sub(1u64 << (limit.wrapping_sub(*l).wrapping_sub(1)));
             *l = l.wrapping_add(1);
+        }
+    }
+    // Lengthening can leave the code incomplete, which zlib rejects
+    // ("invalid code lengths set"). Every Kraft term is a multiple of the
+    // longest code's term, so shortening a longest code fills the slack
+    // exactly, one step at a time; take the most frequent one.
+    while k < full {
+        let Some(s) = (0..lens.len())
+            .filter(|&s| lens.get(s).is_some_and(|&l| l > 1))
+            .max_by_key(|&s| {
+                (
+                    lens.get(s).copied().unwrap_or(0),
+                    freq.get(s).copied().unwrap_or(0),
+                    Reverse(s),
+                )
+            })
+        else {
+            break;
+        };
+        if let Some(l) = lens.get_mut(s) {
+            *l = l.wrapping_sub(1);
+            k = k.saturating_add(1u64 << (limit.wrapping_sub(*l).wrapping_sub(1)));
         }
     }
     lens
@@ -665,7 +689,45 @@ mod tests {
             let lens = code_lengths(&freq, limit);
             assert!(lens.iter().all(|&l| (1..=limit).contains(&l)));
             let kraft: u64 = lens.iter().map(|&l| 1u64 << (limit - l)).sum();
-            assert!(kraft <= 1u64 << limit);
+            // Complete, as zlib requires.
+            assert_eq!(kraft, 1u64 << limit);
+        }
+    }
+
+    #[test]
+    fn code_lengths_are_always_complete() {
+        let mut x = 0x9E37_79B9u32;
+        for case in 0..2000usize {
+            let n = 2 + case % 286;
+            let freq: Vec<u32> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    // Heavy skew so the length limit is often hit.
+                    if x.is_multiple_of(3) {
+                        0
+                    } else {
+                        1 << (x % 24)
+                    }
+                })
+                .collect();
+            // Limit 7 is only used for the 19-symbol code-length alphabet.
+            for limit in [7u8, 15] {
+                let freq = if limit == 7 {
+                    &freq[..n.min(19)]
+                } else {
+                    &freq[..]
+                };
+                let lens = code_lengths(freq, limit);
+                let kraft: u64 = lens
+                    .iter()
+                    .filter(|&&l| l > 0)
+                    .map(|&l| 1u64 << (limit - l))
+                    .sum();
+                assert!(lens.iter().all(|&l| l <= limit));
+                assert_eq!(kraft, 1u64 << limit, "case {case} limit {limit}");
+            }
         }
     }
 
