@@ -827,7 +827,7 @@ fn num_of(o: &Object) -> Option<f64> {
     }
 }
 
-fn fmt(v: f64) -> String {
+pub(crate) fn fmt(v: f64) -> String {
     let s = format!("{v:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" {
@@ -886,7 +886,7 @@ fn parse_da(da: &str) -> Da {
 }
 
 /// A PDF literal string body for content streams.
-fn lit(b: &[u8]) -> String {
+pub(crate) fn lit(b: &[u8]) -> String {
     let mut s = String::new();
     for c in b {
         match c {
@@ -903,7 +903,7 @@ fn lit(b: &[u8]) -> String {
 
 /// Encode as a PDF text string: PDFDocEncoding when every character is
 /// printable Latin-1, else UTF-16BE with a byte-order mark.
-fn text_string(s: &str) -> Object {
+pub(crate) fn text_string(s: &str) -> Object {
     let latin = s
         .chars()
         .all(|c| matches!(c as u32, 0x20..=0x7E | 0x0A | 0x0D | 0x09 | 0xA1..=0xFF));
@@ -941,7 +941,7 @@ fn decode_text(b: &[u8]) -> String {
 }
 
 /// WinAnsi bytes for `s`; false when a character had to become `?`.
-fn win_ansi(s: &str) -> (Vec<u8>, bool) {
+pub(crate) fn win_ansi(s: &str) -> (Vec<u8>, bool) {
     const HIGH: [(char, u8); 27] = [
         ('€', 0x80),
         ('‚', 0x82),
@@ -991,7 +991,7 @@ fn win_ansi(s: &str) -> (Vec<u8>, bool) {
 
 /// Glyph width (1/1000 em) of a WinAnsi byte: Helvetica metrics, or 600
 /// for Courier.
-fn glyph_width(c: u8, mono: bool) -> f64 {
+pub(crate) fn glyph_width(c: u8, mono: bool) -> f64 {
     if mono {
         return 600.0;
     }

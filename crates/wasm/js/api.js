@@ -232,6 +232,60 @@ export class Pdf {
     return JSON.parse(call(() => r.flatten(names)));
   }
 
+  /**
+   * Add a markup annotation to page `page` (0-based) (D32). Coordinates are
+   * PDF points in the page's default user space. See `AnnotationSpec`.
+   */
+  addAnnotation(page, spec) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
+    const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
+    const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
+    const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
+    const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
+    const color = (c, name) => {
+      if (c === undefined) return undefined;
+      if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
+      return Float64Array.from(c.map(num));
+    };
+    const type = spec.type;
+    let geom = [], lens = [];
+    switch (type) {
+      case "note": geom = pt(spec.at); break;
+      case "highlight": case "underline": case "strikeout": {
+        if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
+        else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
+        else throw invalid(`${type} needs quads or rects`);
+        break;
+      }
+      case "ink":
+        if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
+        for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
+        break;
+      case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
+      case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
+      case "polygon": case "polyline": geom = pts(spec.points); break;
+      default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
+    }
+    const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
+    let date = spec.date;
+    if (date instanceof Date) {
+      if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
+      const z = (n, w = 2) => String(n).padStart(w, "0");
+      date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
+    } else str(date, "date");
+    if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+    call(() => r.addAnnotation(
+      page, type, Float64Array.from(geom), Uint32Array.from(lens),
+      color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
+      spec.opacity === undefined ? 1 : num(spec.opacity),
+      spec.width === undefined ? 1 : num(spec.width),
+      str(spec.author, "author"), str(spec.contents, "contents"), date,
+      spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+    ));
+  }
+
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }

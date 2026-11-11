@@ -187,5 +187,25 @@ Amends D28.
 - **Check:** all 6 corpus forms filled then flattened pass qpdf and pdf.js. Checked by eye on the LibreOffice form: text, checkboxes and radios are drawn where the widgets were.
 - **Known gap (D28, not flatten):** text in very short fields (under ~12 pt) is placed a little low and clipped.
 
+## D32 — Add markup annotations
+Amends D28.
+- **API:** one entry point, `Document::add_annotation(page, &Annotation)` / `pdf.addAnnotation(page, spec)`, where `spec.type` is one of `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline` or `freetext`. One method keeps the WASM surface small, and the TypeScript union gives per-type checking anyway.
+- **Coordinates** are PDF points in the page's default user space, before `/Rotate`. Converting from viewer pixels is up to the app, which knows its viewport. Text markup takes `quads` (in `/QuadPoints` order) or plain `rects`.
+- **Common fields:**
+  - `color` (`/C`, default yellow) and `fill` (`/IC`, or the background for free text)
+  - `opacity` (`/CA`, plus `/CA` and `/ca` in the appearance's ExtGState)
+  - `width` (`/BS /W`), `author` (`/T`), `contents` (`/Contents`)
+  - `date` (`/M`): a JS `Date` is written as a UTC PDF date. The core takes the string, because WASM has no clock.
+  - Every annotation gets `/F 4` (print) and `/P`.
+- **Appearances:** every annotation gets `/AP /N`, so viewers that don't generate their own still show it.
+  - The BBox equals the Rect and is drawn in page coordinates, with no Matrix.
+  - Highlight fills its quads with blend mode Multiply. Underline and strike-out draw a line at 7% and 50% of the quad height.
+  - Circles are four Béziers.
+  - Free text uses the D28 Helvetica/WinAnsi layout with word wrap, clipped to the box. `/DA` is set and `/Contents` defaults to the text.
+  - The note icon is a small filled square with three lines. It is not a copy of any viewer's icon.
+- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations.
+- **Limits:** numbers must be finite. Colours and opacity are clamped to 0–1, the width to 0–1000 and the font size to 1–500. At most 100,000 points per annotation. An empty quad list, or a polygon with fewer than two points, throws `invalid-argument`.
+- **Check:** every type drawn over a corpus page passes qpdf. pdf.js renders them all as expected, checked by eye.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

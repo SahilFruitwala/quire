@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    Document, Error, ErrorKind, FieldValue, ImageOptions, ImagesOptions, LimitKind, Limits,
-    MergeInput, ObjId, OpenOptions, PageSize, SaveOptions, Warning,
+    AnnotKind, Annotation, Document, Error, ErrorKind, FieldValue, ImageOptions, ImagesOptions,
+    LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, SaveOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -192,6 +192,107 @@ impl RawPdf {
             "{{\"drawn\":{},\"removed\":{}}}",
             r.drawn, r.removed
         ))
+    }
+
+    /// Add an annotation (D32). `geom` holds the kind's numbers flat
+    /// (see `api.js`); `lens` the point count of each ink stroke.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addAnnotation)]
+    pub fn add_annotation(
+        &mut self,
+        page: u32,
+        kind: String,
+        geom: Vec<f64>,
+        lens: Vec<u32>,
+        color: Vec<f64>,
+        fill: Option<Vec<f64>>,
+        opacity: f64,
+        width: f64,
+        author: Option<String>,
+        contents: Option<String>,
+        modified: Option<String>,
+        text: Option<String>,
+        size: f64,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let pts = |g: &[f64]| -> Vec<(f64, f64)> {
+            g.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y)).collect()
+        };
+        let four = |g: &[f64]| -> Result<[f64; 4], JsValue> {
+            match g {
+                [a, b, c, d] => Ok([*a, *b, *c, *d]),
+                _ => Err(bad("expected 4 numbers")),
+            }
+        };
+        let quads = |g: &[f64]| -> Result<Vec<[(f64, f64); 4]>, JsValue> {
+            if !g.len().is_multiple_of(8) {
+                return Err(bad("quads take 8 numbers each"));
+            }
+            Ok(pts(g).as_chunks::<4>().0.to_vec())
+        };
+        let k = match kind.as_str() {
+            "note" => match geom.as_slice() {
+                [x, y] => AnnotKind::Note((*x, *y)),
+                _ => return Err(bad("note takes [x, y]")),
+            },
+            "highlight" => AnnotKind::Highlight(quads(&geom)?),
+            "underline" => AnnotKind::Underline(quads(&geom)?),
+            "strikeout" => AnnotKind::StrikeOut(quads(&geom)?),
+            "ink" => {
+                let all = pts(&geom);
+                let mut strokes = Vec::new();
+                let mut at = 0usize;
+                for n in lens {
+                    let end = at.saturating_add(n as usize);
+                    strokes.push(
+                        all.get(at..end)
+                            .ok_or_else(|| bad("bad ink paths"))?
+                            .to_vec(),
+                    );
+                    at = end;
+                }
+                AnnotKind::Ink(strokes)
+            }
+            "square" => AnnotKind::Square(four(&geom)?),
+            "circle" => AnnotKind::Circle(four(&geom)?),
+            "line" => match geom.as_slice() {
+                [a, b, c, d] => AnnotKind::Line((*a, *b), (*c, *d)),
+                _ => return Err(bad("line takes from and to")),
+            },
+            "polygon" => AnnotKind::Polygon(pts(&geom)),
+            "polyline" => AnnotKind::PolyLine(pts(&geom)),
+            "freetext" => AnnotKind::FreeText {
+                rect: four(&geom)?,
+                text: text.unwrap_or_default(),
+                size,
+            },
+            _ => return Err(bad("unknown annotation type")),
+        };
+        let rgb = |c: &[f64]| -> Result<[f64; 3], JsValue> {
+            match c {
+                [r, g, b] => Ok([*r, *g, *b]),
+                _ => Err(bad("colours are [r, g, b]")),
+            }
+        };
+        let mut a = Annotation::new(k);
+        if !color.is_empty() {
+            a.color = rgb(&color)?;
+        }
+        a.fill = fill.as_deref().map(rgb).transpose()?;
+        a.opacity = opacity;
+        a.width = width;
+        a.author = author;
+        a.contents = contents;
+        a.modified = modified;
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        doc.add_annotation(page as usize, &a)
+            .map(|_| ())
+            .map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = pageCount)]
