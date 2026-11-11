@@ -40,14 +40,14 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "miniz_oxide",
 ]
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
