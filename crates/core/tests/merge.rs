@@ -409,3 +409,20 @@ fn same_document_twice_shares_streams() {
         once.len()
     );
 }
+
+#[test]
+fn missing_page_object_merges_as_blank_page() {
+    let src = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R 9 0 R] /Count 2>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+    ]));
+    let merged = merge(&[whole(&src)]).unwrap();
+    // Saved output reopens strictly with both pages; the blank one gets
+    // the default MediaBox.
+    let back = round_trip(&merged);
+    let pages = back.pages().unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(pages[1].dict.get(b"MediaBox").is_some());
+    assert!(codes(&merged).contains(&WarningCode::MissingMediaBox));
+}

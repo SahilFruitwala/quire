@@ -497,3 +497,76 @@ fn genuinely_empty_tree_stays_empty() {
     let doc = open(build(&[CATALOG, PAGES]));
     assert!(doc.pages().unwrap().is_empty());
 }
+
+#[test]
+fn missing_kid_becomes_blank_page() {
+    // Kid 4 0 R does not exist; page 3 is intact.
+    let doc = open(build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300]>>",
+        b"<</Type /Page /Parent 2 0 R /Contents 5 0 R>>",
+    ]));
+    let pages = doc.pages().unwrap();
+    assert_eq!(pages.len(), 2);
+    let blank = &pages[1].dict;
+    assert_eq!(
+        blank.get(b"Type").and_then(Object::as_name),
+        Some(&b"Page"[..])
+    );
+    assert!(blank.get(b"Contents").is_none());
+    // Inherits the tree's MediaBox like a real page would.
+    assert_eq!(blank.get(b"MediaBox"), pages[0].dict.get(b"MediaBox"));
+    assert!(
+        doc.warning_counts()
+            .contains_key(&WarningCode::BrokenPageTree)
+    );
+}
+
+#[test]
+fn only_missing_kids_prefers_scanned_pages() {
+    // The tree points only at a destroyed object, but a real page survives.
+    let doc = open(build(&[
+        b"<</Type /Catalog /Pages 2 0 R>>",
+        b"<</Type /Pages /Kids [9 0 R] /Count 1>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 1 1]>>",
+    ]));
+    let pages = doc.pages().unwrap();
+    assert_eq!(
+        pages.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [ObjId::new(3, 0)]
+    );
+}
+
+#[test]
+fn only_missing_kids_and_nothing_to_scan_gives_blank_pages() {
+    let doc = open(build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [7 0 R 8 0 R] /Count 2>>",
+    ]));
+    assert_eq!(doc.pages().unwrap().len(), 2);
+}
+
+#[test]
+fn lost_prev_chain_is_rebuilt_from_scan() {
+    // Base section holds the page tree; the update's trailer has no /Prev,
+    // so only the new catalog (5) is in the loaded xref and its /Pages
+    // (2 0 R) looks missing.
+    let mut data = build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 1 1]>>",
+    ]);
+    let at = data.len();
+    data.extend_from_slice(b"5 0 obj\n<</Type /Catalog /Pages 2 0 R>>\nendobj\n");
+    let xref = data.len();
+    data.extend_from_slice(
+        format!("xref\n5 1\n{at:010} 00000 n \ntrailer\n<</Size 6 /Root 5 0 R>>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    let doc = open(data);
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    assert!(
+        doc.warning_counts()
+            .contains_key(&WarningCode::XrefReconstructed)
+    );
+}

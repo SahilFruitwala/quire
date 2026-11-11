@@ -71,7 +71,7 @@ impl Document {
             Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
-        let doc = match doc.catalog_check() {
+        let doc = match doc.catalog_check(true) {
             Ok(()) => doc,
             Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => return Err(e),
             Err(e) => {
@@ -84,7 +84,7 @@ impl Document {
                 let mut xref = xref::reconstruct(&data, &opts.limits)?;
                 xref.header_offset = doc.xref.header_offset;
                 let doc = Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
-                doc.catalog_check()?;
+                doc.catalog_check(false)?;
                 doc
             }
         };
@@ -138,20 +138,31 @@ impl Document {
         }
     }
 
-    /// Ok when the trailer's /Root resolves to a dictionary.
-    fn catalog_check(&self) -> Result<()> {
-        let ok = match self.xref.root() {
-            Some(id) => self.get(id)?.as_dict().is_some(),
-            None => false,
+    /// Ok when the trailer's /Root resolves to a dictionary. With
+    /// `pages`, an indirect catalog /Pages must also resolve to a
+    /// dictionary: when it doesn't, the loaded xref usually lost part of an
+    /// update chain (e.g. a damaged /Prev), and a scan can find the tree.
+    fn catalog_check(&self, pages: bool) -> Result<()> {
+        let cat = match self.xref.root() {
+            Some(id) => self.get(id)?.as_dict(),
+            None => None,
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::new(
+        let Some(cat) = cat else {
+            return Err(Error::new(
                 ErrorKind::Xref,
                 "trailer /Root does not resolve to a catalog dictionary",
-            ))
+            ));
+        };
+        if pages
+            && let Some(Object::Ref(p)) = cat.get(b"Pages")
+            && self.get(*p)?.as_dict().is_none()
+        {
+            return Err(Error::new(
+                ErrorKind::Xref,
+                "catalog /Pages does not resolve to a dictionary",
+            ));
         }
+        Ok(())
     }
 
     /// A new document with no source bytes and an empty catalog and page
