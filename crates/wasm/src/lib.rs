@@ -1,0 +1,265 @@
+//! WASM binding for the Quire PDF engine.
+//!
+//! This layer is deliberately thin and string/typed-array based (no `js-sys`):
+//! errors and warnings cross the boundary as JSON strings, and the public JS
+//! API (D17) in `js/api.js` turns them into `QuireError` and plain objects.
+
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use quire_pdf::{
+    Document, Error, ErrorKind, LimitKind, Limits, MergeInput, ObjId, OpenOptions, SaveOptions,
+    Warning,
+};
+use wasm_bindgen::prelude::*;
+
+/// Engine version string.
+#[wasm_bindgen]
+pub fn version() -> String {
+    quire_pdf::version().to_string()
+}
+
+/// Returns true if `bytes` start with a PDF header.
+#[wasm_bindgen(js_name = looksLikePdf)]
+pub fn looks_like_pdf(bytes: &[u8]) -> bool {
+    quire_pdf::looks_like_pdf(bytes)
+}
+
+/// A document handle. `inherited` holds warnings of the inputs it was merged
+/// from (D17: a merged handle reports its inputs' warnings plus its own).
+#[wasm_bindgen]
+pub struct RawPdf {
+    doc: Rc<Document>,
+    inherited: Rc<[Warning]>,
+}
+
+#[wasm_bindgen]
+impl RawPdf {
+    /// Open `data`. `limits` holds the eight D14 limits in `Limits` field
+    /// order; NaN means "default".
+    pub fn open(data: &[u8], strict: bool, limits: Option<Vec<f64>>) -> Result<RawPdf, JsValue> {
+        let limits = build_limits(limits.as_deref())?;
+        let doc = Document::open(data.to_vec(), OpenOptions { strict, limits }).map_err(js_err)?;
+        Ok(RawPdf {
+            doc: Rc::new(doc),
+            inherited: Rc::from(Vec::new()),
+        })
+    }
+
+    #[wasm_bindgen(js_name = pageCount)]
+    pub fn page_count(&self) -> Result<u32, JsValue> {
+        let n = self.doc.page_tree().map_err(js_err)?.pages.len();
+        u32::try_from(n).map_err(|_| js_err(Error::new(ErrorKind::Internal, "page count overflow")))
+    }
+
+    /// Warnings as a JSON array string.
+    #[wasm_bindgen(js_name = warningsJson)]
+    pub fn warnings_json(&self) -> String {
+        let own = self.doc.warnings();
+        let mut s = String::from("[");
+        for (i, w) in self.inherited.iter().chain(own.iter()).enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"code\":");
+            json_str(&mut s, w.code.as_str());
+            s.push_str(",\"msg\":");
+            json_str(&mut s, &w.msg);
+            obj_offset(&mut s, w.obj, w.offset);
+            s.push('}');
+        }
+        s.push(']');
+        s
+    }
+
+    pub fn save(&self, classic: bool) -> Result<Vec<u8>, JsValue> {
+        let opts = SaveOptions {
+            xref_stream: !classic,
+            ..SaveOptions::default()
+        };
+        self.doc.save(&opts).map_err(js_err)
+    }
+}
+
+/// One merge input: document, its inherited warnings, 0-based page selection.
+type Input = (Rc<Document>, Rc<[Warning]>, Option<Vec<usize>>);
+
+/// Collects merge inputs; `run` produces the merged handle.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct RawMerge {
+    inputs: Vec<Input>,
+}
+
+#[wasm_bindgen]
+impl RawMerge {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> RawMerge {
+        RawMerge::default()
+    }
+
+    /// Add `pdf`. `spec` is a 1-based range string; `list` is a 1-based page
+    /// list; at most one is given (neither = all pages).
+    pub fn add(
+        &mut self,
+        pdf: &RawPdf,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+    ) -> Result<(), JsValue> {
+        let pages = match (spec, list) {
+            (Some(spec), _) => {
+                let count = pdf.doc.page_tree().map_err(js_err)?.pages.len();
+                Some(quire_pdf::parse_page_ranges(&spec, count).map_err(js_err)?)
+            }
+            (None, Some(list)) => Some(
+                list.iter()
+                    .map(|&n| {
+                        (n as usize).checked_sub(1).ok_or_else(|| {
+                            js_err(Error::new(
+                                ErrorKind::InvalidArgument,
+                                "page numbers are 1-based",
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            (None, None) => None,
+        };
+        self.inputs
+            .push((Rc::clone(&pdf.doc), Rc::clone(&pdf.inherited), pages));
+        Ok(())
+    }
+
+    pub fn run(&self) -> Result<RawPdf, JsValue> {
+        let inputs: Vec<MergeInput<'_>> = self
+            .inputs
+            .iter()
+            .map(|(doc, _, pages)| MergeInput {
+                doc,
+                pages: pages.as_deref(),
+            })
+            .collect();
+        let out = quire_pdf::merge(&inputs).map_err(js_err)?;
+        let mut inherited = Vec::new();
+        for (doc, inh, _) in &self.inputs {
+            inherited.extend(inh.iter().cloned());
+            inherited.extend(doc.warnings());
+        }
+        Ok(RawPdf {
+            doc: Rc::new(out),
+            inherited: Rc::from(inherited),
+        })
+    }
+}
+
+fn build_limits(v: Option<&[f64]>) -> Result<Limits, JsValue> {
+    let mut l = Limits::default();
+    let Some(v) = v else { return Ok(l) };
+    if v.len() != 8 {
+        return Err(js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            "limits must have 8 entries",
+        )));
+    }
+    let get = |i: usize| -> Result<Option<u64>, JsValue> {
+        let x = v[i];
+        if x.is_nan() {
+            return Ok(None);
+        }
+        if !(x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_991.0) {
+            return Err(js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "limits must be non-negative integers",
+            )));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Ok(Some(x as u64))
+    };
+    let small = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
+    if let Some(x) = get(0)? {
+        l.max_file_size = x
+    }
+    if let Some(x) = get(1)? {
+        l.max_objects = x
+    }
+    if let Some(x) = get(2)? {
+        l.max_stream_decoded = x
+    }
+    if let Some(x) = get(3)? {
+        l.max_total_decoded = x
+    }
+    if let Some(x) = get(4)? {
+        l.max_nesting_depth = small(x)
+    }
+    if let Some(x) = get(5)? {
+        l.max_resolve_depth = small(x)
+    }
+    if let Some(x) = get(6)? {
+        l.max_xref_sections = small(x)
+    }
+    if let Some(x) = get(7)? {
+        l.max_warnings_per_code = usize::try_from(x).unwrap_or(usize::MAX)
+    }
+    Ok(l)
+}
+
+fn error_code(e: &Error) -> String {
+    if let Some(c) = e.code {
+        return c.as_str().to_string();
+    }
+    match e.kind {
+        ErrorKind::Syntax => "syntax".into(),
+        ErrorKind::Xref => "xref".into(),
+        ErrorKind::Unsupported => "unsupported".into(),
+        ErrorKind::Encrypted => "encrypted".into(),
+        ErrorKind::InvalidArgument => "invalid-argument".into(),
+        ErrorKind::Internal => "internal".into(),
+        ErrorKind::Limit(k) => format!(
+            "limit:{}",
+            match k {
+                LimitKind::FileSize => "file-size",
+                LimitKind::ObjectCount => "objects",
+                LimitKind::StreamDecoded => "decoded-per-stream",
+                LimitKind::TotalDecoded => "decoded-per-document",
+                LimitKind::NestingDepth => "nesting-depth",
+                LimitKind::ResolveDepth => "ref-chain-depth",
+                LimitKind::XrefSections => "xref-sections",
+            }
+        ),
+    }
+}
+
+/// Encode an engine error as a JSON string for `js/api.js`.
+fn js_err(e: Error) -> JsValue {
+    let mut s = String::from("{\"code\":");
+    json_str(&mut s, &error_code(&e));
+    s.push_str(",\"msg\":");
+    json_str(&mut s, e.message());
+    obj_offset(&mut s, e.obj, e.offset);
+    s.push('}');
+    JsValue::from_str(&s)
+}
+
+fn obj_offset(s: &mut String, obj: Option<ObjId>, offset: Option<u64>) {
+    if let Some(id) = obj {
+        let _ = write!(s, ",\"objId\":[{},{}]", id.num, id.generation);
+    }
+    if let Some(o) = offset {
+        let _ = write!(s, ",\"offset\":{o}");
+    }
+}
+
+fn json_str(s: &mut String, v: &str) {
+    s.push('"');
+    for c in v.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(s, "\\u{:04x}", c as u32);
+            }
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}

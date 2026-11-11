@@ -1,0 +1,617 @@
+//! The document model and object resolver (D13).
+//!
+//! A [`Document`] owns the file bytes. `open` reads only the xref and
+//! trailer; objects are parsed on first access and cached in a per-object
+//! `OnceCell`, so [`Document::get`] takes `&self` and hands out plain
+//! references. Edits and new objects live in an overlay that shadows the
+//! cache (and is the dirty set for a future incremental save).
+//!
+//! Resolver safety: an in-progress set catches reference cycles (the only
+//! cycle a *resolver* can hit is an object whose parse needs itself, e.g. a
+//! stream whose indirect `/Length` points back into the chain — that falls
+//! back to the parser's `endstream` scan); a depth counter bounds nesting.
+//!
+//! Threading (D13): no global mutable state; every document is independent.
+//! `OnceCell`/`RefCell`/`Cell` would be swapped for `OnceLock`/`Mutex`/atomics
+//! in a thread-safe build without changing this API.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+use crate::filters;
+use crate::limits::Limits;
+use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
+use crate::objstm;
+use crate::parser::Parser;
+use crate::xref::{self, Xref, XrefEntry};
+
+/// Immutable; not mutable global state.
+static NULL: Object = Object::Null;
+
+/// Options for [`Document::open`].
+#[derive(Debug, Clone, Default)]
+pub struct OpenOptions {
+    pub strict: bool,
+    pub limits: Limits,
+}
+
+/// An open PDF document.
+#[derive(Debug)]
+pub struct Document {
+    data: Arc<[u8]>,
+    xref: Xref,
+    limits: Limits,
+    strict: bool,
+    diag: RefCell<Diagnostics>,
+    /// Object number → slot in `cells`; one slot per xref entry.
+    slots: BTreeMap<u32, usize>,
+    cells: Vec<OnceCell<Object>>,
+    /// Objects currently being loaded (cycle detection).
+    in_progress: RefCell<BTreeSet<u32>>,
+    /// Object streams already expanded into the cache.
+    expanded: RefCell<BTreeSet<u32>>,
+    depth: Cell<u32>,
+    decoded_total: Cell<u64>,
+    overlay: BTreeMap<u32, Object>,
+    next_num: u32,
+}
+
+impl Document {
+    /// Open a document: read the xref and trailer and check the catalog.
+    pub fn open(data: impl Into<Arc<[u8]>>, opts: OpenOptions) -> Result<Document> {
+        let data: Arc<[u8]> = data.into();
+        let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
+        let xref = xref::load(&data, &opts.limits, &mut diag)?;
+        let doc = Document::build(Arc::clone(&data), xref, &opts, diag);
+        // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
+        // lenient reader rebuilds it by scanning once before giving up.
+        let doc = match doc.catalog_check() {
+            Ok(()) => doc,
+            Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => return Err(e),
+            Err(e) => {
+                let mut diag = doc.diag.into_inner();
+                diag.warn(Warning::new(
+                    WarningCode::XrefReconstructed,
+                    0,
+                    format!("{}; rebuilding xref by scan", e.message()),
+                ))?;
+                let mut xref = xref::reconstruct(&data, &opts.limits)?;
+                xref.header_offset = doc.xref.header_offset;
+                let doc = Document::build(data, xref, &opts, diag);
+                doc.catalog_check()?;
+                doc
+            }
+        };
+        Ok(doc)
+    }
+
+    fn build(data: Arc<[u8]>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
+        let slots: BTreeMap<u32, usize> = xref
+            .entries
+            .keys()
+            .enumerate()
+            .map(|(i, num)| (*num, i))
+            .collect();
+        let cells = std::iter::repeat_with(OnceCell::new)
+            .take(slots.len())
+            .collect();
+        let max_num = xref.entries.keys().next_back().copied().unwrap_or(0);
+        let size = xref
+            .trailer
+            .get(b"Size")
+            .and_then(Object::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let next_num = size.max(max_num.saturating_add(1)).max(1);
+        Document {
+            data,
+            xref,
+            strict: opts.strict,
+            limits: opts.limits.clone(),
+            diag: RefCell::new(diag),
+            slots,
+            cells,
+            in_progress: RefCell::new(BTreeSet::new()),
+            expanded: RefCell::new(BTreeSet::new()),
+            depth: Cell::new(0),
+            decoded_total: Cell::new(0),
+            overlay: BTreeMap::new(),
+            next_num,
+        }
+    }
+
+    /// Ok when the trailer's /Root resolves to a dictionary.
+    fn catalog_check(&self) -> Result<()> {
+        let ok = match self.xref.root() {
+            Some(id) => self.get(id)?.as_dict().is_some(),
+            None => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::Xref,
+                "trailer /Root does not resolve to a catalog dictionary",
+            ))
+        }
+    }
+
+    /// A new document with no source bytes and an empty catalog and page
+    /// tree, both in the overlay (objects 1 and 2).
+    pub fn empty(opts: OpenOptions) -> Document {
+        let mut trailer = Dict::new();
+        trailer.insert(Name::from("Root"), Object::Ref(ObjId::new(1, 0)));
+        let mut doc = Document {
+            data: Arc::from(Vec::new()),
+            xref: Xref {
+                entries: BTreeMap::new(),
+                trailer,
+                reconstructed: false,
+                header_offset: 0,
+            },
+            diag: RefCell::new(Diagnostics::new(
+                opts.strict,
+                opts.limits.max_warnings_per_code,
+            )),
+            strict: opts.strict,
+            limits: opts.limits,
+            slots: BTreeMap::new(),
+            cells: Vec::new(),
+            in_progress: RefCell::new(BTreeSet::new()),
+            expanded: RefCell::new(BTreeSet::new()),
+            depth: Cell::new(0),
+            decoded_total: Cell::new(0),
+            overlay: BTreeMap::new(),
+            next_num: 3,
+        };
+        let mut cat = Dict::new();
+        cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
+        cat.insert(Name::from("Pages"), Object::Ref(ObjId::new(2, 0)));
+        let mut pages = Dict::new();
+        pages.insert(Name::from("Type"), Object::Name(Name::from("Pages")));
+        pages.insert(Name::from("Kids"), Object::Array(Vec::new()));
+        pages.insert(Name::from("Count"), Object::Integer(0));
+        doc.overlay.insert(1, Object::Dict(cat));
+        doc.overlay.insert(2, Object::Dict(pages));
+        doc
+    }
+
+    /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
+    pub fn trailer_mut(&mut self) -> &mut Dict {
+        &mut self.xref.trailer
+    }
+
+    /// The source bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn xref(&self) -> &Xref {
+        &self.xref
+    }
+
+    pub fn trailer(&self) -> &Dict {
+        &self.xref.trailer
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// The catalog dictionary (checked at open).
+    pub fn catalog(&self) -> Result<&Dict> {
+        let id = self
+            .xref
+            .root()
+            .ok_or_else(|| Error::new(ErrorKind::Xref, "trailer has no /Root"))?;
+        self.get(id)?
+            .as_dict()
+            .ok_or_else(|| Error::new(ErrorKind::Xref, "catalog is not a dictionary").in_obj(id))
+    }
+
+    /// Warnings collected so far (a snapshot).
+    pub fn warnings(&self) -> Vec<Warning> {
+        self.diag.borrow().warnings().to_vec()
+    }
+
+    /// Total occurrences per warning code, including suppressed ones.
+    pub fn warning_counts(&self) -> BTreeMap<WarningCode, usize> {
+        self.diag.borrow().counts().clone()
+    }
+
+    /// Every object number that exists (file entries that are not free,
+    /// plus overlay objects), ascending.
+    pub fn object_ids(&self) -> Vec<ObjId> {
+        let mut ids: BTreeMap<u32, u16> = self
+            .xref
+            .entries
+            .iter()
+            .filter_map(|(num, e)| match e {
+                XrefEntry::Free => None,
+                XrefEntry::InUse { generation, .. } => Some((*num, *generation)),
+                XrefEntry::Compressed { .. } => Some((*num, 0)),
+            })
+            .collect();
+        for num in self.overlay.keys() {
+            ids.entry(*num).or_insert(0);
+        }
+        ids.into_iter().map(|(n, g)| ObjId::new(n, g)).collect()
+    }
+
+    /// Get an indirect object. Missing and free objects are `Null` (ISO
+    /// 32000-1 §7.3.10). Lenient mode turns unreadable objects into `Null`
+    /// with a warning; limits and strict-mode escalations are errors.
+    pub fn get(&self, id: ObjId) -> Result<&Object> {
+        if let Some(obj) = self.overlay.get(&id.num) {
+            return Ok(obj);
+        }
+        let Some(cell) = self.slots.get(&id.num).and_then(|i| self.cells.get(*i)) else {
+            return Ok(&NULL);
+        };
+        if let Some(obj) = cell.get() {
+            self.check_generation(id)?;
+            return Ok(obj);
+        }
+        if self.in_progress.borrow().contains(&id.num) {
+            return Err(
+                Error::new(ErrorKind::Syntax, "reference cycle while resolving")
+                    .with_code(WarningCode::ReferenceCycle)
+                    .in_obj(id),
+            );
+        }
+        self.check_generation(id)?;
+
+        let depth = self.depth.get();
+        if depth >= self.limits.max_resolve_depth {
+            return Err(Error::limit(
+                LimitKind::ResolveDepth,
+                format!(
+                    "more than {} nested object loads",
+                    self.limits.max_resolve_depth
+                ),
+            )
+            .in_obj(id));
+        }
+        self.depth.set(depth.saturating_add(1));
+        self.in_progress.borrow_mut().insert(id.num);
+        let loaded = self.load(id.num);
+        self.in_progress.borrow_mut().remove(&id.num);
+        self.depth.set(depth);
+
+        let obj = match loaded {
+            Ok(obj) => obj,
+            Err(e) if self.recoverable(&e) => {
+                self.warn(Warning {
+                    obj: Some(id),
+                    ..Warning::new(WarningCode::UnreadableObject, 0, e.message().to_owned())
+                })?;
+                Object::Null
+            }
+            Err(e) => return Err(e),
+        };
+        // `load` may have filled this cell itself (object-stream expansion).
+        Ok(cell.get_or_init(|| obj))
+    }
+
+    /// Follow references from `obj` until a direct object is reached.
+    pub fn resolve<'a>(&'a self, obj: &'a Object) -> Result<&'a Object> {
+        let mut cur = obj;
+        let mut seen = BTreeSet::new();
+        while let Object::Ref(id) = cur {
+            if !seen.insert(*id) {
+                return Err(Error::new(ErrorKind::Syntax, "reference chain loops")
+                    .with_code(WarningCode::ReferenceCycle)
+                    .in_obj(*id));
+            }
+            if seen.len() > self.limits.max_resolve_depth as usize {
+                return Err(
+                    Error::limit(LimitKind::ResolveDepth, "reference chain too long").in_obj(*id),
+                );
+            }
+            cur = self.get(*id)?;
+        }
+        Ok(cur)
+    }
+
+    /// Look up `key` in `dict` and resolve it. Absent keys are `Null`.
+    pub fn get_key<'a>(&'a self, dict: &'a Dict, key: &[u8]) -> Result<&'a Object> {
+        match dict.get(key) {
+            Some(o) => self.resolve(o),
+            None => Ok(&NULL),
+        }
+    }
+
+    /// The stream's encoded bytes.
+    pub fn raw<'a>(&'a self, stream: &'a Stream) -> Result<&'a [u8]> {
+        match &stream.data {
+            StreamData::Owned { bytes, .. } => Ok(bytes),
+            StreamData::Raw { offset, len } => offset
+                .checked_add(*len)
+                .and_then(|end| self.data.get(*offset..end))
+                .ok_or_else(|| Error::new(ErrorKind::Internal, "stream data out of bounds")),
+        }
+    }
+
+    /// Decode a stream (uncached), counting toward the per-stream and
+    /// per-document decode limits (D10, D14).
+    pub fn decoded(&self, stream: &Stream) -> Result<Vec<u8>> {
+        if let StreamData::Owned {
+            bytes,
+            encoded: false,
+        } = &stream.data
+        {
+            return Ok(bytes.clone());
+        }
+        let raw = self.raw(stream)?;
+        let offset = match stream.data {
+            StreamData::Raw { offset, .. } => offset,
+            StreamData::Owned { .. } => 0,
+        };
+        let remaining = self
+            .limits
+            .max_total_decoded
+            .saturating_sub(self.decoded_total.get());
+        let per_stream = self.limits.max_stream_decoded;
+        let cap = per_stream.min(remaining);
+        let mut local = self.local_diag();
+        let res = filters::decode(raw, &stream.dict, cap, offset, &mut local);
+        self.diag.borrow_mut().merge(local);
+        // Unfiltered data is not capped by the filter chain; check here.
+        let res = res.and_then(|out| {
+            if u64::try_from(out.len()).unwrap_or(u64::MAX) > cap {
+                Err(Error::limit(
+                    LimitKind::StreamDecoded,
+                    format!("stream decodes to more than {cap} bytes"),
+                )
+                .at(offset))
+            } else {
+                Ok(out)
+            }
+        });
+        let out = match res {
+            Ok(out) => out,
+            Err(e)
+                if e.kind == ErrorKind::Limit(LimitKind::StreamDecoded)
+                    && remaining < per_stream =>
+            {
+                return Err(Error::limit(
+                    LimitKind::TotalDecoded,
+                    format!(
+                        "document decodes to more than {} bytes",
+                        self.limits.max_total_decoded
+                    ),
+                )
+                .at(offset));
+            }
+            Err(e) => return Err(e),
+        };
+        self.decoded_total.set(
+            self.decoded_total
+                .get()
+                .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX)),
+        );
+        Ok(out)
+    }
+
+    /// Replace (or create) an object in the overlay.
+    pub fn set(&mut self, id: ObjId, obj: Object) {
+        if id.num >= self.next_num {
+            self.next_num = id.num.saturating_add(1);
+        }
+        self.overlay.insert(id.num, obj);
+    }
+
+    /// Add a new object; its number follows trailer `/Size` and every
+    /// existing number. Generation is 0.
+    pub fn add(&mut self, obj: Object) -> Result<ObjId> {
+        let num = self.next_num;
+        if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
+            return Err(Error::limit(
+                LimitKind::ObjectCount,
+                "no object numbers left",
+            ));
+        }
+        self.next_num = num.saturating_add(1);
+        self.overlay.insert(num, obj);
+        Ok(ObjId::new(num, 0))
+    }
+
+    /// The edit overlay: changed and new objects (the dirty set).
+    pub fn overlay(&self) -> &BTreeMap<u32, Object> {
+        &self.overlay
+    }
+
+    /// The number the next [`Document::add`] will use.
+    pub fn next_object_number(&self) -> u32 {
+        self.next_num
+    }
+
+    // ---- internals -------------------------------------------------------
+
+    fn local_diag(&self) -> Diagnostics {
+        Diagnostics::new(self.strict, self.limits.max_warnings_per_code)
+    }
+
+    pub(crate) fn warn(&self, w: Warning) -> Result<()> {
+        self.diag.borrow_mut().warn(w)
+    }
+
+    /// Lenient mode recovers from everything except limits, unsupported
+    /// features, encryption and strict escalations.
+    fn recoverable(&self, e: &Error) -> bool {
+        !self.strict && e.code.is_none() && matches!(e.kind, ErrorKind::Syntax | ErrorKind::Xref)
+    }
+
+    fn check_generation(&self, id: ObjId) -> Result<()> {
+        let expected = match self.xref.get(id.num) {
+            Some(XrefEntry::InUse { generation, .. }) => generation,
+            Some(XrefEntry::Compressed { .. }) => 0,
+            _ => return Ok(()),
+        };
+        if expected != id.generation {
+            self.warn(Warning {
+                obj: Some(id),
+                ..Warning::new(
+                    WarningCode::GenerationMismatch,
+                    0,
+                    format!(
+                        "reference has generation {}; xref says {expected}",
+                        id.generation
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Parse object `num` from the file (or its object stream).
+    fn load(&self, num: u32) -> Result<Object> {
+        match self.xref.get(num) {
+            None | Some(XrefEntry::Free) => Ok(Object::Null),
+            Some(XrefEntry::InUse { offset, .. }) => self.load_at(num, offset),
+            Some(XrefEntry::Compressed { stream, index }) => {
+                self.expand_objstm(stream)?;
+                let filled = self
+                    .slots
+                    .get(&num)
+                    .and_then(|i| self.cells.get(*i))
+                    .and_then(OnceCell::get)
+                    .cloned();
+                match filled {
+                    Some(obj) => Ok(obj),
+                    None => Err(Error::syntax(
+                        format!(
+                            "object {num} not found at index {index} of object stream {stream}"
+                        ),
+                        0,
+                    )
+                    .in_obj(ObjId::new(num, 0))),
+                }
+            }
+        }
+    }
+
+    fn load_at(&self, num: u32, offset: usize) -> Result<Object> {
+        let first = self.load_at_exact(num, offset);
+        // Junk before `%PDF-`: some writers count offsets from the header.
+        let shift = self.xref.header_offset;
+        if first.is_err()
+            && shift > 0
+            && !self.strict
+            && let Some(shifted) = offset.checked_add(shift)
+            && let Ok(obj) = self.load_at_exact(num, shifted)
+        {
+            return Ok(obj);
+        }
+        first
+    }
+
+    fn load_at_exact(&self, num: u32, offset: usize) -> Result<Object> {
+        let mut local = self.local_diag();
+        // An indirect /Length is resolved through the document; if that
+        // object is already being loaded (a cycle) or unreadable, the parser
+        // falls back to scanning for `endstream`.
+        let mut length = |r: ObjId| -> Option<i64> {
+            if self.in_progress.borrow().contains(&r.num) {
+                return None;
+            }
+            self.get(r).ok().and_then(Object::as_integer)
+        };
+        let res =
+            Parser::new(&self.data, &self.limits, &mut local).parse_indirect(offset, &mut length);
+        self.diag.borrow_mut().merge(local);
+        let (id, obj) = res?;
+        if id.num != num {
+            return Err(Error::syntax(
+                format!("xref points object {num} at object {}", id.num),
+                offset,
+            )
+            .in_obj(ObjId::new(num, 0)));
+        }
+        Ok(obj)
+    }
+
+    /// Decode object stream `stream` once and fill the cells of every
+    /// object whose newest xref entry points into it.
+    fn expand_objstm(&self, stream: u32) -> Result<()> {
+        if self.expanded.borrow().contains(&stream) {
+            return Ok(());
+        }
+        self.expanded.borrow_mut().insert(stream);
+        let res = self.expand_objstm_inner(stream);
+        if res.is_err() {
+            self.expanded.borrow_mut().remove(&stream);
+        }
+        res
+    }
+
+    fn expand_objstm_inner(&self, stream: u32) -> Result<()> {
+        let sid = ObjId::new(stream, 0);
+        let Object::Stream(s) = self.get(sid)? else {
+            return Err(Error::syntax("object stream is not a stream", 0).in_obj(sid));
+        };
+        if s.dict.get(b"Type").and_then(Object::as_name) != Some(b"ObjStm") {
+            self.warn(Warning {
+                obj: Some(sid),
+                ..Warning::new(
+                    WarningCode::UnexpectedToken,
+                    0,
+                    "object stream lacks /Type /ObjStm",
+                )
+            })?;
+        }
+        let decoded = self.decoded(s)?;
+        let mut local = self.local_diag();
+        let res = self.fill_from_objstm(stream, &decoded, &s.dict, &mut local);
+        self.diag.borrow_mut().merge(local);
+        res
+    }
+
+    fn fill_from_objstm(
+        &self,
+        stream: u32,
+        decoded: &[u8],
+        dict: &Dict,
+        diag: &mut Diagnostics,
+    ) -> Result<()> {
+        let header = objstm::read_header(decoded, dict, diag)?;
+        for (index, entry) in header.iter().enumerate() {
+            let wanted = matches!(
+                self.xref.get(entry.num),
+                Some(XrefEntry::Compressed { stream: s, index: i })
+                    if s == stream && usize::try_from(i).ok() == Some(index)
+            );
+            let Some(cell) = self.slots.get(&entry.num).and_then(|i| self.cells.get(*i)) else {
+                continue;
+            };
+            if !wanted || cell.get().is_some() {
+                continue;
+            }
+            let mut p = Parser::new(decoded, &self.limits, diag);
+            p.set_pos(entry.offset);
+            let obj = match p.parse_object() {
+                Ok(obj) => obj,
+                Err(e) if self.recoverable(&e) => {
+                    diag.warn(Warning {
+                        obj: Some(ObjId::new(entry.num, 0)),
+                        ..Warning::new(
+                            WarningCode::UnreadableObject,
+                            entry.offset,
+                            e.message().to_owned(),
+                        )
+                    })?;
+                    Object::Null
+                }
+                Err(e) => return Err(e),
+            };
+            let _ = cell.set(obj);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@sahilfruitwala/quire",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "types": "./api.d.ts",
+  "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js"],
+  "exports": {
+    ".": { "types": "./api.d.ts", "node": "./node.js", "default": "./index.js" },
+    "./quire_bg.wasm": "./quire_bg.wasm"
+  },
+  "files": ["*.js", "*.d.ts", "quire_bg.wasm"]
+}

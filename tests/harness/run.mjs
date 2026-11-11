@@ -1,0 +1,286 @@
+#!/usr/bin/env node
+// D19 merge validation harness. Runs every tier-A and tier-B file through the
+// JS binding (Pdf.open -> Pdf.merge -> save) and checks each output with qpdf,
+// pdf.js (strict, no xref recovery), page count, per-page text and a
+// same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
+//
+// Usage: node run.mjs [--only <substring>] [--scale <n>] [--report <file>]
+// Needs: scripts/build-wasm.sh, scripts/fetch-corpus.mjs, `npm ci` here, qpdf.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import pixelmatch from "pixelmatch";
+import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { Pdf, QuireError } from "../../crates/wasm/pkg/node.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = join(here, "../..");
+const corpus = join(root, "tests/corpus");
+const pdfjsDir = join(here, "node_modules/pdfjs-dist/");
+
+const { values: args } = parseArgs({
+  options: {
+    only: { type: "string" },
+    scale: { type: "string", default: "0.5" },
+    report: { type: "string", default: join(here, "report.json") },
+  },
+});
+const SCALE = Number(args.scale);
+
+// ---------- corpus ----------
+
+const DAMAGED_A = {
+  "bad-startxref.pdf": "xref-reconstructed",
+  "no-xref.pdf": "xref-reconstructed",
+  "objstm-bad-startxref.pdf": "xref-reconstructed",
+  "truncated-xref.pdf": "xref-reconstructed",
+};
+const files = [];
+for (const name of readdirSync(join(corpus, "generated")).filter((n) => n.endsWith(".pdf")).sort()) {
+  files.push({
+    id: `A/${name}`,
+    path: join(corpus, "generated", name),
+    encrypted: name.startsWith("encrypted-"),
+    expectWarning: DAMAGED_A[name],
+  });
+}
+for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) {
+  files.push({ id: `B/${f.path}`, path: join(corpus, "third-party", f.path), encrypted: f.encrypted });
+}
+const exclusions = JSON.parse(readFileSync(join(corpus, "exclusions.json"), "utf8"));
+const PARTNER = readFileSync(join(corpus, "generated/classic.pdf"));
+
+// ---------- validators ----------
+
+const tmp = mkdtempSync(join(tmpdir(), "quire-harness-"));
+let tmpN = 0;
+
+/**
+ * `qpdf --check`; null when clean. With `ignoreLinearization`, warnings that
+ * only concern linearization hints are tolerated: used for inputs, since the
+ * writer never linearizes (D15). Outputs are always checked strictly.
+ */
+function qpdfCheck(bytes, ignoreLinearization = false) {
+  const f = join(tmp, `q${tmpN++}.pdf`);
+  writeFileSync(f, bytes);
+  const r = spawnSync("qpdf", ["--check", f], { encoding: "utf8" });
+  rmSync(f);
+  if (r.status === 0) return null;
+  const lines = `${r.stderr}\n${r.stdout}`.split("\n")
+    .filter((l) => l.startsWith("WARNING: ") || l.startsWith("qpdf: ") && !/succeeded/.test(l) || /^ERROR/.test(l))
+    .map((l) => l.replaceAll(`${f}: `, "").replaceAll(`${f} `, "").replaceAll(f, "<file>").replace(/^WARNING: /, ""));
+  if (ignoreLinearization && r.status === 3 && lines.length > 0 && lines.every((l) => /lineariz|hint|page \d+ has shared identifier|shared object|first page object \(\/O\)|space before first xref item|end of first page|main cross-reference table/i.test(l))) return null;
+  return `qpdf --check exit ${r.status}: ${lines.slice(0, 3).join(" | ")}`;
+}
+
+/** qpdf's rewrite of a damaged file (it reconstructs the xref). */
+function qpdfRepair(bytes) {
+  const i = join(tmp, `r${tmpN++}.pdf`), o = join(tmp, `r${tmpN++}.pdf`);
+  writeFileSync(i, bytes);
+  spawnSync("qpdf", [i, o]);
+  try { return readFileSync(o); } catch { return new Uint8Array(); } finally { rmSync(i); rmSync(o, { force: true }); }
+}
+
+/** Load with pdf.js in strict mode; collect warnings it prints. */
+async function pdfjsLoad(bytes, lenient = false) {
+  const warnings = [];
+  const orig = console.warn, origLog = console.log;
+  console.warn = console.log = (...a) => warnings.push(a.join(" "));
+  try {
+    const doc = await getDocument({
+      data: new Uint8Array(bytes),
+      stopAtErrors: !lenient,
+      verbosity: VerbosityLevel.WARNINGS,
+      cMapUrl: join(pdfjsDir, "cmaps/"),
+      cMapPacked: true,
+      standardFontDataUrl: join(pdfjsDir, "standard_fonts/"),
+      wasmUrl: join(pdfjsDir, "wasm/"),
+      iccUrl: join(pdfjsDir, "iccs/"),
+      isEvalSupported: false,
+    }).promise;
+    return { doc, warnings };
+  } catch (e) {
+    return { error: `pdf.js: ${e?.message ?? e}`, warnings };
+  } finally {
+    console.warn = orig;
+    console.log = origLog;
+  }
+}
+
+/** Per-page text and raster for page `i` (1-based), cached per document. */
+async function pageInfo(doc, i, cache, annotationMode = 1) {
+  const key = `${i}/${annotationMode}`;
+  if (cache?.has(key)) return cache.get(key);
+  const page = await doc.getPage(i);
+  const tc = await page.getTextContent();
+  const text = tc.items.map((it) => it.str ?? "").join("\u0001");
+  const viewport = page.getViewport({ scale: SCALE });
+  const w = Math.max(1, Math.ceil(viewport.width)), h = Math.max(1, Math.ceil(viewport.height));
+  const { canvas, context } = doc.canvasFactory.create(w, h);
+  const orig = console.warn, origLog = console.log;
+  console.warn = console.log = () => {};
+  try {
+    await page.render({ canvasContext: context, canvas, viewport, annotationMode }).promise;
+  } finally {
+    console.warn = orig;
+    console.log = origLog;
+  }
+  const pixels = context.getImageData(0, 0, w, h).data;
+  const info = { text, w, h, pixels, view: page.view.join(","), rotate: page.rotate };
+  page.cleanup();
+  cache?.set(key, info);
+  return info;
+}
+
+function comparePage(a, b) {
+  if (a.text !== b.text) return "text differs";
+  if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
+  if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
+  const n = pixelmatch(a.pixels, b.pixels, null, a.w, a.h, { threshold: 0 });
+  return n ? `${n} pixels differ` : null;
+}
+
+/** Check one merged output; `sources` lists [srcDoc, srcCache, page] per output page. */
+// D16 drops form widgets on purpose; when a merge reports it, rasters are
+// compared without annotations (0 = DISABLE) so only page content is checked.
+async function checkOutput(bytes, sources, annotationMode = 1) {
+  const q = qpdfCheck(bytes);
+  if (q) return q;
+  const { doc, error, warnings } = await pdfjsLoad(bytes);
+  if (error) return error;
+  try {
+    if (warnings.some((w) => /Indexing all PDF objects/.test(w))) return "pdf.js recovered the xref";
+    if (doc.numPages !== sources.length) return `pdf.js page count ${doc.numPages}, expected ${sources.length}`;
+    for (let i = 0; i < sources.length; i++) {
+      const [srcDoc, srcCache, p] = sources[i];
+      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode));
+      if (diff) return `page ${i + 1} (source page ${p}): ${diff}`;
+    }
+    return null;
+  } finally {
+    await doc.loadingTask.destroy();
+  }
+}
+
+// ---------- per file ----------
+
+const OPEN = { limits: { maxDecodedPerDocument: 4 * 1024 ** 3 } };
+
+async function runFile(f) {
+  const bytes = readFileSync(f.path);
+  const r = { id: f.id, status: "pass", detail: [] };
+  const fail = (m) => { r.status = "fail"; r.detail.push(m); };
+
+  if (f.encrypted) {
+    try { Pdf.open(bytes).free(); fail("encrypted file opened"); }
+    catch (e) { if (!(e instanceof QuireError && e.code === "encrypted")) fail(`expected encrypted, got ${e.code ?? e}`); }
+    return r;
+  }
+
+  // Input gate: an input that already fails the checks needs a reviewed exclusion.
+  let inputProblem = qpdfCheck(bytes, true);
+  const src = await pdfjsLoad(bytes);
+  if (!inputProblem && src.error) inputProblem = src.error;
+  if (!inputProblem && src.warnings.some((w) => /Indexing all PDF objects/.test(w))) inputProblem = "pdf.js recovered the xref";
+  // Render every source page up front (strict pdf.js); a page pdf.js cannot
+  // process is an input problem, not a merge problem.
+  const cache = new Map();
+  if (!inputProblem) {
+    try {
+      for (let i = 1; i <= src.doc.numPages; i++) await pageInfo(src.doc, i, cache);
+    } catch (e) {
+      inputProblem = `pdf.js page error: ${e?.message || e?.name || e}`;
+    }
+  }
+  const excluded = exclusions[f.id];
+
+  let pdf, partner;
+  try {
+    try {
+      pdf = Pdf.open(bytes, OPEN);
+    } catch (e) {
+      if (excluded) { r.status = "excluded"; r.detail.push(`open: ${e.code}: ${e.message}`); return r; }
+      fail(`open: ${e.code ?? ""} ${e.message}`);
+      return r;
+    }
+    if (f.expectWarning && !pdf.warnings.some((w) => w.code === f.expectWarning)) fail(`missing warning ${f.expectWarning}`);
+
+    if (inputProblem && !f.expectWarning) {
+      if (!excluded) fail(`input fails checks and is not excluded: ${inputProblem}`);
+      else r.status = "excluded";
+      // Excluded files must still merge and save without throwing; the output
+      // is checked with qpdf for information (not gating).
+      try {
+        using m = Pdf.merge([pdf, pdf]);
+        const q = qpdfCheck(m.save());
+        if (q) r.detail.push(`output of excluded input: ${q}`);
+        else r.outputClean = true;
+      } catch (e) { r.detail.push(`merge on excluded input: ${e.code}: ${e.message}`); }
+      return r;
+    }
+    if (excluded && !inputProblem) fail("stale exclusion: input now passes; remove it from tests/corpus/exclusions.json");
+
+    const n = pdf.pageCount;
+    partner = Pdf.open(PARTNER);
+    const pdoc = (await pdfjsLoad(PARTNER)).doc;
+    // Damaged tier-A inputs fail the strict load; render them leniently as the reference.
+    // If pdf.js cannot open them at all, use qpdf's repaired copy as the reference.
+    if (!src.doc) src.doc = (await pdfjsLoad(bytes, true)).doc ?? (await pdfjsLoad(qpdfRepair(bytes))).doc;
+    if (!src.doc) { fail("no reference rendering: pdf.js and qpdf both fail on the input"); return r; }
+    const srcDoc = src.doc;
+    const pcache = new Map();
+    const range = n === 1 ? [1] : [n, 1];
+    const plans = [
+      ["self", [pdf, pdf], [...pages(n).map((p) => [srcDoc, cache, p]), ...pages(n).map((p) => [srcDoc, cache, p])]],
+      ["partner", [pdf, partner], [...pages(n).map((p) => [srcDoc, cache, p]), ...pages(partner.pageCount).map((p) => [pdoc, pcache, p])]],
+      ["range", [{ pdf, pages: range.join(",") }], range.map((p) => [srcDoc, cache, p])],
+    ];
+    try {
+      for (const [name, inputs, sources] of plans) {
+        let out, mode = 1;
+        try {
+          using m = Pdf.merge(inputs);
+          if (m.pageCount !== sources.length) { fail(`${name}: page count ${m.pageCount}, expected ${sources.length}`); continue; }
+          out = m.save();
+          if (m.warnings.some((w) => w.code === "dropped-acroform")) mode = 0;
+        } catch (e) {
+          fail(`${name}: ${e.code ?? ""} ${e.message}`);
+          continue;
+        }
+        const problem = await checkOutput(out, sources, mode);
+        if (problem) fail(`${name}: ${problem}`);
+      }
+    } finally {
+      await pdoc.loadingTask.destroy();
+    }
+    return r;
+  } finally {
+    pdf?.free();
+    partner?.free();
+    await src.doc?.loadingTask.destroy();
+  }
+}
+
+const pages = (n) => Array.from({ length: n }, (_, i) => i + 1);
+
+// ---------- main ----------
+
+const results = [];
+const t0 = Date.now();
+for (const f of files) {
+  if (args.only && !f.id.includes(args.only)) continue;
+  let r;
+  try { r = await runFile(f); }
+  catch (e) { r = { id: f.id, status: "fail", detail: [`harness: ${e?.stack ?? e}`] }; }
+  results.push(r);
+  if (r.status !== "pass") console.log(`${r.status.toUpperCase().padEnd(8)} ${r.id}: ${r.detail.join("; ")}`);
+}
+rmSync(tmp, { recursive: true, force: true });
+const count = (s) => results.filter((r) => r.status === s).length;
+const summary = { files: results.length, pass: count("pass"), excluded: count("excluded"), excludedOutputClean: results.filter((r) => r.outputClean).length, fail: count("fail"), seconds: Math.round((Date.now() - t0) / 1000) };
+writeFileSync(args.report, JSON.stringify({ summary, results }, null, 1) + "\n");
+console.log(`\n${summary.files} files: ${summary.pass} pass, ${summary.excluded} excluded (${summary.excludedOutputClean} with a clean merged output), ${summary.fail} fail (${summary.seconds}s)`);
+process.exit(summary.fail ? 1 : 0);

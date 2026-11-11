@@ -1,0 +1,52 @@
+//! Quire PDF engine core.
+
+pub mod document;
+pub mod error;
+pub mod filters;
+pub mod flate;
+pub mod lexer;
+pub mod limits;
+mod md5;
+pub mod merge;
+pub mod object;
+pub mod objstm;
+pub mod pagetree;
+pub mod parser;
+pub mod writer;
+pub mod xref;
+
+pub use document::{Document, OpenOptions};
+pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+pub use limits::Limits;
+pub use merge::{MergeInput, merge};
+pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+pub use pagetree::{Page, parse_page_ranges};
+pub use parser::Parser;
+pub use writer::SaveOptions;
+pub use xref::{Xref, XrefEntry};
+
+/// Engine version string.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Returns true if `bytes` start with a PDF header (`%PDF-`), allowing up to
+/// 1024 bytes of leading junk as real-world readers do.
+pub fn looks_like_pdf(bytes: &[u8]) -> bool {
+    bytes
+        .get(..bytes.len().min(1024 + 5))
+        .is_some_and(|window| window.windows(5).any(|w| w == b"%PDF-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_header() {
+        assert!(looks_like_pdf(b"%PDF-1.7\n"));
+        assert!(looks_like_pdf(b"junk\r\n%PDF-2.0"));
+        assert!(!looks_like_pdf(b"not a pdf"));
+        assert!(!looks_like_pdf(b""));
+    }
+}

@@ -1,0 +1,346 @@
+//! Document model and resolver (D13) against hand-built files and the
+//! generated corpus.
+#![allow(
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects
+)]
+
+use quire_pdf::{
+    Document, ErrorKind, LimitKind, Limits, ObjId, Object, OpenOptions, StreamData, WarningCode,
+};
+
+fn corpus(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../tests/corpus/generated/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Build a classic-xref PDF from object bodies (object i+1 = bodies[i]).
+fn build(bodies: &[&[u8]]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", bodies.len() + 1).as_bytes(),
+    );
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<</Size {} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+            bodies.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn open(data: Vec<u8>) -> Document {
+    Document::open(data, OpenOptions::default()).unwrap()
+}
+
+const CATALOG: &[u8] = b"<</Type /Catalog /Pages 2 0 R>>";
+const PAGES: &[u8] = b"<</Type /Pages /Kids [] /Count 0>>";
+
+#[test]
+fn every_corpus_file_resolves() {
+    for name in [
+        "classic.pdf",
+        "objstm.pdf",
+        "linearized.pdf",
+        "incremental.pdf",
+        "bad-startxref.pdf",
+        "no-xref.pdf",
+        "truncated-xref.pdf",
+        "objstm-bad-startxref.pdf",
+        "junk-before-header.pdf",
+    ] {
+        let doc = Document::open(corpus(name), OpenOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let cat = doc.catalog().unwrap();
+        let pages = doc.get_key(cat, b"Pages").unwrap();
+        assert_eq!(
+            pages
+                .as_dict()
+                .and_then(|d| d.get(b"Type"))
+                .and_then(Object::as_name),
+            Some(&b"Pages"[..]),
+            "{name}"
+        );
+        for id in doc.object_ids() {
+            let obj = doc.get(id).unwrap_or_else(|e| panic!("{name} {id:?}: {e}"));
+            if let Object::Stream(s) = obj {
+                doc.decoded(s)
+                    .unwrap_or_else(|e| panic!("{name} {id:?}: {e}"));
+            }
+        }
+        assert!(
+            !doc.warnings()
+                .iter()
+                .any(|w| w.code == WarningCode::UnreadableObject),
+            "{name}: {:?}",
+            doc.warnings()
+        );
+    }
+}
+
+#[test]
+fn encrypted_is_rejected() {
+    for name in ["encrypted-aes128.pdf", "encrypted-aes256.pdf"] {
+        let err = Document::open(corpus(name), OpenOptions::default()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Encrypted);
+    }
+}
+
+#[test]
+fn objstm_members_come_from_their_stream() {
+    let doc = open(corpus("objstm.pdf"));
+    let compressed = doc
+        .xref()
+        .entries
+        .iter()
+        .filter(|(_, e)| matches!(e, quire_pdf::XrefEntry::Compressed { .. }))
+        .count();
+    assert!(compressed > 0);
+    // Catalog is normally compressed; it must be a real dictionary.
+    assert!(doc.catalog().unwrap().get(b"Pages").is_some());
+}
+
+#[test]
+fn lazy_and_cached() {
+    let doc = open(build(&[CATALOG, PAGES, b"(hello)"]));
+    let a = doc.get(ObjId::new(3, 0)).unwrap() as *const Object;
+    let b = doc.get(ObjId::new(3, 0)).unwrap() as *const Object;
+    assert_eq!(a, b, "second get returns the cached object");
+}
+
+#[test]
+fn missing_and_free_are_null() {
+    let doc = open(build(&[CATALOG, PAGES]));
+    assert_eq!(doc.get(ObjId::new(0, 0)).unwrap(), &Object::Null);
+    assert_eq!(doc.get(ObjId::new(99, 0)).unwrap(), &Object::Null);
+    let r = Object::Ref(ObjId::new(99, 0));
+    assert_eq!(doc.resolve(&r).unwrap(), &Object::Null);
+}
+
+#[test]
+fn resolve_follows_chains() {
+    let doc = open(build(&[CATALOG, PAGES, b"4 0 R", b"5 0 R", b"42"]));
+    let r = Object::Ref(ObjId::new(3, 0));
+    assert_eq!(doc.resolve(&r).unwrap(), &Object::Integer(42));
+}
+
+#[test]
+fn resolve_detects_loops() {
+    let doc = open(build(&[CATALOG, PAGES, b"4 0 R", b"3 0 R"]));
+    let err = doc.resolve(&Object::Ref(ObjId::new(3, 0))).unwrap_err();
+    assert_eq!(err.code, Some(WarningCode::ReferenceCycle));
+}
+
+#[test]
+fn resolve_depth_limit() {
+    let mut bodies: Vec<Vec<u8>> = vec![CATALOG.to_vec(), PAGES.to_vec()];
+    for i in 3..40 {
+        bodies.push(format!("{} 0 R", i + 1).into_bytes());
+    }
+    bodies.push(b"1".to_vec());
+    let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+    let limits = Limits {
+        max_resolve_depth: 10,
+        ..Limits::default()
+    };
+    let doc = Document::open(
+        build(&refs),
+        OpenOptions {
+            strict: false,
+            limits,
+        },
+    )
+    .unwrap();
+    let err = doc.resolve(&Object::Ref(ObjId::new(3, 0))).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Limit(LimitKind::ResolveDepth));
+}
+
+#[test]
+fn indirect_length_resolves() {
+    let doc = open(build(&[
+        CATALOG,
+        PAGES,
+        b"<</Length 4 0 R>>\nstream\nabcde\nendstream",
+        b"5",
+    ]));
+    let Object::Stream(s) = doc.get(ObjId::new(3, 0)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(doc.decoded(s).unwrap(), b"abcde");
+    assert!(doc.warnings().is_empty(), "{:?}", doc.warnings());
+}
+
+#[test]
+fn self_referencing_length_falls_back_to_endstream() {
+    let doc = open(build(&[
+        CATALOG,
+        PAGES,
+        b"<</Length 3 0 R>>\nstream\nabcde\nendstream",
+    ]));
+    let Object::Stream(s) = doc.get(ObjId::new(3, 0)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(doc.decoded(s).unwrap(), b"abcde");
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::BadLength)
+    );
+
+    // Strict mode turns the fallback into an error.
+    let strict = Document::open(
+        build(&[
+            CATALOG,
+            PAGES,
+            b"<</Length 3 0 R>>\nstream\nabcde\nendstream",
+        ]),
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        strict.get(ObjId::new(3, 0)).unwrap_err().code,
+        Some(WarningCode::BadLength)
+    );
+}
+
+#[test]
+fn mutual_length_cycle_terminates() {
+    // 3's /Length is 4, and 4 is a stream whose /Length is 3.
+    let doc = open(build(&[
+        CATALOG,
+        PAGES,
+        b"<</Length 4 0 R>>\nstream\nabc\nendstream",
+        b"<</Length 3 0 R>>\nstream\nxy\nendstream",
+    ]));
+    let Object::Stream(s) = doc.get(ObjId::new(3, 0)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(doc.decoded(s).unwrap(), b"abc");
+}
+
+#[test]
+fn unreadable_object_is_null_with_warning() {
+    let doc = open(build(&[CATALOG, PAGES, b">> garbage"]));
+    assert_eq!(doc.get(ObjId::new(3, 0)).unwrap(), &Object::Null);
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::UnreadableObject)
+    );
+}
+
+#[test]
+fn generation_mismatch_warns() {
+    let doc = open(build(&[CATALOG, PAGES, b"7"]));
+    assert_eq!(doc.get(ObjId::new(3, 2)).unwrap(), &Object::Integer(7));
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::GenerationMismatch)
+    );
+}
+
+#[test]
+fn overlay_shadows_and_numbers_new_objects() {
+    let mut doc = open(build(&[CATALOG, PAGES, b"1"]));
+    assert_eq!(doc.next_object_number(), 4);
+    doc.set(ObjId::new(3, 0), Object::Integer(2));
+    assert_eq!(doc.get(ObjId::new(3, 0)).unwrap(), &Object::Integer(2));
+    let id = doc.add(Object::Bool(true)).unwrap();
+    assert_eq!(id, ObjId::new(4, 0));
+    assert_eq!(doc.get(id).unwrap(), &Object::Bool(true));
+    assert_eq!(doc.overlay().len(), 2);
+    assert!(doc.object_ids().contains(&id));
+}
+
+#[test]
+fn owned_stream_decodes() {
+    let doc = open(build(&[CATALOG, PAGES]));
+    let s = quire_pdf::Stream {
+        dict: quire_pdf::Dict::new(),
+        data: StreamData::Owned {
+            bytes: b"raw".to_vec(),
+            encoded: false,
+        },
+    };
+    assert_eq!(doc.decoded(&s).unwrap(), b"raw");
+}
+
+#[test]
+fn total_decode_limit() {
+    let limits = Limits {
+        max_total_decoded: 8,
+        ..Limits::default()
+    };
+    let doc = Document::open(
+        build(&[CATALOG, PAGES, b"<</Length 6>>\nstream\nabcdef\nendstream"]),
+        OpenOptions {
+            strict: false,
+            limits,
+        },
+    )
+    .unwrap();
+    let Object::Stream(s) = doc.get(ObjId::new(3, 0)).unwrap() else {
+        panic!()
+    };
+    doc.decoded(s).unwrap();
+    // Unfiltered streams are copied as-is; a second pass exceeds 8 bytes total.
+    let err = doc.decoded(s).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Limit(LimitKind::TotalDecoded));
+}
+
+#[test]
+fn missing_catalog_is_fatal() {
+    let err = Document::open(build(&[b"42", PAGES]), OpenOptions::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Xref);
+}
+
+/// The xref sends /Root to the wrong object: lenient open rebuilds the xref
+/// by scan and finds the catalog; strict open fails.
+#[test]
+fn root_not_resolving_triggers_rebuild() {
+    let good = build(&[CATALOG, PAGES, b"42"]);
+    let s = String::from_utf8(good).unwrap();
+    let obj1 = s.find("1 0 obj").unwrap();
+    let obj3 = s.find("3 0 obj").unwrap();
+    let bad = s.replacen(
+        &format!("{obj1:010} 00000 n "),
+        &format!("{obj3:010} 00000 n "),
+        1,
+    );
+    let doc = open(bad.clone().into_bytes());
+    assert!(doc.catalog().is_ok());
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::XrefReconstructed)
+    );
+    let strict = Document::open(
+        bad.into_bytes(),
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    );
+    assert!(strict.is_err());
+}

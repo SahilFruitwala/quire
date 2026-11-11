@@ -38,5 +38,68 @@ This repo (`all-pdf`) is a Cargo workspace: `crates/core` (engine), `crates/wasm
 ## D12 — Name: Quire
 Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: crates `quire-pdf` (core), `quire-pdf-wasm`; npm `@sahilfruitwala/quire` (personal scope, private; assumes npm username matches GitHub handle — can move to an org scope later). Crates are not published while the repo is private.
 
+## D13 — Object model and loading
+- **Input:** `Document` owns the file bytes (`Arc<[u8]>`); streams reference them by `(offset, len)`. No lifetime parameters in the public types.
+- **Loading:** `open` parses only xref + trailer. Objects are parsed on first resolve and cached (`OnceCell`, `get(&self)`).
+- **Identity & edits:** objects keep their file `(num, gen)`. Edits and new objects live in an overlay that shadows the cache; new numbers start after trailer `/Size`. The overlay is the dirty set for a future incremental save (needed by v1 signing).
+- **Values:** owned `Object` enum — `Null, Bool, Integer(i64), Real(f64), Name(Box<[u8]>), String(bytes + hex flag), Array, Dict (ordered Vec of pairs), Stream, Ref(ObjId)`. Ordered dicts keep output deterministic.
+- **Streams:** raw (encoded) by default; `doc.decoded(&stream)` decodes on demand (on `Document`, since a stream holds only offsets into the source) with the D10 size cap, uncached. A bounded decode cache can be added behind `decoded()` later (redaction/text extraction) without API change. Writer copies raw bytes unless the stream is overridden.
+- **Resolver safety:** an in-progress set detects reference cycles (typed error; lenient mode falls back to `endstream` scan for `/Length`, or `Null` + warning); depth cap plus D10 limits bound the rest. Graph walkers keep their own visited sets.
+- **Threading:** single-threaded for now (`OnceCell`/`RefCell`), and **must stay parallelism-ready**: no global or static mutable state, every document fully independent, so later we can (a) swap to thread-safe types (`OnceLock`/`Mutex`) for native bindings, and (b) add an optional threaded WASM build or per-object parallel work (e.g. image recompression in compress) without redesign. Today, callers get parallelism by running several Web Workers, one document each (D9).
+
+## D14 — Errors, warnings and resource limits
+- **Error type:** single `quire_pdf::Error { kind, obj: Option<ObjId>, offset: Option<u64>, msg }`; `ErrorKind = Syntax | Xref | Unsupported | Encrypted | Limit(LimitKind) | InvalidArgument | Internal`. Hand-written `Display`, no error-crate dependency. Binding maps it to one JS error class with a `code` string.
+- **Warnings:** per-document log. `Warning { code: WarningCode, obj, offset, msg }` with stable codes (e.g. `xref-reconstructed`, `bad-length`). After 100 of one code, further ones are only counted. JS reads `doc.warnings`; one-shot helpers return warnings with their output.
+- **Strict mode:** `strict: true` turns every warning into an error with the same code. Codes marked *notice* (purely informational, e.g. `dropped-outlines`) never escalate. No separate validation pass.
+- **Resource limits:** always on, every limit configurable per open via `Limits` (JS options object). Defaults: file size 1 GiB; objects 5,000,000; decoded per stream 256 MiB; decoded per document 1 GiB; nesting depth 256; reference-chain depth 64; xref sections 1,024; kept warnings per code 100. Cycles always detected. Exceeding one fails with `Limit(kind)`.
+- **Fatal vs recoverable (lenient):** recover and warn wherever possible. Fatal only for: encryption (`Encrypted`, reporting `/Filter`, `/V`), a limit hit, a non-Flate filter on an xref/object stream (`Unsupported`), or no catalog/page tree after xref reconstruction.
+- **No panics:** `crates/core` must not panic on any input. Enforced by clippy (`unwrap_used`, `expect_used`, `indexing_slicing`, `panic` denied; `arithmetic_side_effects` warned) and by fuzzing (any panic is a bug). If a panic escapes in WASM, the handle is poisoned and later calls throw `Internal`.
+
+## D15 — Save strategy and output format
+- **Mode:** full rewrite only (skeleton). Write objects reachable from the trailer `/Root` (and `/Info`), renumber densely from 1 in traversal order, generation 0, one xref section. Linearization data and unreachable objects drop out. Incremental save comes later (v1 signing) using the D13 overlay.
+- **Xref:** default xref stream + object streams (all non-stream objects with generation 0 go in object streams, except the xref stream itself); a classic-table mode is kept as an option.
+- **Streams:** encoded bytes copied raw; streams created by the engine are Flate-compressed. No recompression.
+- **Version:** header = highest input version (header or catalog `/Version`), at least 1.5 because of object streams; catalog `/Version` dropped in favour of the header.
+- **`/ID`:** first element kept from the (first) input; second = hash of the output body. Missing input `/ID` → both from the hash.
+- **Metadata:** `/Info` and XMP copied from the first document unchanged; no `/Producer` or `/ModDate` written.
+- **Determinism:** identical input + options → byte-identical output (no clock, no randomness, ordered dicts, fixed traversal order).
+
+## D16 — Merge semantics (skeleton)
+- **Input:** a list of `(document, optional page selection)`; selections are page lists/ranges (e.g. `1, 3-5`), whole document when absent. Same page may appear more than once.
+- **Copying:** deep copy of everything a selected page reaches; objects shared within one source are copied once (per-source id map); no cross-document dedup (later, v1 compress). Never follow `/Parent`.
+- **Inheritance:** `/Resources`, `/MediaBox`, `/CropBox`, `/Rotate` flattened onto each page before copying.
+- **Page tree:** fresh balanced tree (at most 32 kids per node), correct `/Count` and `/Parent`.
+- **Annotations:** kept. Internal links (`/Dest` arrays, `/GoTo` actions) are remapped if the target page is in the output, otherwise the annotation is dropped with a notice. Links through named destinations are dropped (names are not carried). Form widgets are dropped with AcroForm.
+- **Document-level data:** outlines, AcroForm, named destinations, structure tree (and `/StructParents`-dependent marking) dropped, each with a notice warning (`dropped-outlines`, `dropped-acroform`, `dropped-names`, `dropped-struct-tree`, `dropped-links`); notices never fail strict mode. Catalog `/ViewerPreferences`, `/PageLayout`, `/PageMode` (unless it refers to outlines), `/Lang`, `/OutputIntents`, `/Metadata` and trailer `/Info` come from the first input.
+
+- **Optional content (amendment, found by the D19 harness):** catalog `/OCProperties` is carried. `/OCGs` from all inputs are concatenated; the first input's `/D` is the base, and later inputs add their `/ON`, `/OFF`, `/Order`, `/RBGroups` and `/Locked` (their `/BaseState` is turned into explicit ON/OFF entries when it differs). Alternate `/Configs` are not carried. Without this, hidden layers became visible after merge.
+
+## D17 — JS API surface (skeleton)
+- **Handle:** `Pdf.open(data: Uint8Array | ArrayBuffer, opts?): Pdf`; `pdf.pageCount`; `pdf.warnings`; `pdf.save(opts?): Uint8Array`; `pdf.free()` and `[Symbol.dispose]` (`using`). Any call on a freed handle throws `QuireError` code `freed`.
+- **Merge:** static, mirrors core: `Pdf.merge(inputs: (Pdf | { pdf: Pdf, pages?: string | number[] })[]): Pdf` returns a new handle; inputs untouched. `pages` is 1-based — a range string via the core parser (`"1-3,7,10-"`) or an explicit list. Output inherits `strict`/limits of the first input; its `warnings` are the inputs' plus its own.
+- **One-shot:** `merge(inputs: (Uint8Array | ArrayBuffer | { data, pages? })[], opts?: OpenOptions & SaveOptions): { bytes: Uint8Array, warnings }`; frees all handles internally.
+- **Options:** camelCase. Open: `{ strict?, limits?: Partial<{ maxFileSize, maxObjects, maxDecodedPerStream, maxDecodedPerDocument, maxNestingDepth, maxRefChainDepth, maxXrefSections, maxWarningsPerCode }> }` (unset = D14 defaults). Save: `{ xref?: "stream" | "classic" }`. Unknown keys throw `invalid-argument`.
+- **Errors:** one `QuireError extends Error` with `code` (`syntax`, `xref`, `unsupported`, `encrypted`, `limit:<kind>`, `invalid-argument`, `internal`, `freed`, `not-initialized`), `objId?: [num, gen]`, `offset?: number`. Warnings: `{ code, msg, objId?, offset? }[]`.
+- **Bytes:** input copied once into WASM, caller's buffer untouched; output is a fresh `Uint8Array` copied out.
+- **Init:** Node entry initialises at import (`init()` is a no-op); browser/bundler entry needs `await init()` once, then everything is synchronous. Calls before init throw `not-initialized`.
+
+## D18 — MuPDF lives outside this repo
+- The AGPL `mupdf` npm package (the D6 MuPDF-WASM baseline) is used only in the separate private repo `SahilFruitwala/quire-bench`. No MuPDF code, dependency or submodule ever enters this repo, so its source cannot be read by accident (clean room) and the package licence choice is unaffected.
+- One-way flow: quire-bench consumes a built Quire package (`npm pack` tarball) and produces JSON results; this repo never depends on quire-bench.
+- This repo's `cargo deny` and any npm licence check stay strict with no MuPDF exception; quire-bench keeps its own allowlist (permissive + `mupdf`).
+
+## D19 — Skeleton definition of done
+- **Corpus:** tier A (generated, committed) + tier B (~270 third-party files fetched by a pinned, hashed manifest, cached in CI). Tier C (nightly 1,000-file SafeDocs) belongs to the v1 map.
+- **Merges checked:** every corpus file merged with itself and with a fixed tier-A partner, plus one page-range merge per file, all driven through the JS binding (`Pdf.open` → `Pdf.merge` → `save`).
+- **Correct merge:** `qpdf --check` exits 0 with no warnings; pdf.js in Node loads with `stopAtErrors` and no xref-recovery warning; page count equals the selection; per-page text and same-renderer raster diff (`pixelmatch`) show zero differences.
+- **Threshold:** 100%. Files whose *input* already fails these checks go in a reviewed exclusion list with a reason per file, not a percentage.
+- **Damaged / encrypted:** tier-A damaged files must open and merge with the expected warning code (`xref-reconstructed`, …); encrypted files must throw `QuireError` code `encrypted` from JS.
+- **CI (GitHub Actions, every PR):** fmt, clippy, tests, `cargo deny`, wasm build + 2 MB size gate, Node binding tests, the corpus A+B gate, and a 60 s fuzz smoke per target. Long fuzzing runs locally: every target must reach ≥ 1M runs clean before the map closes.
+
+## D20 — Versioning
+- **Semver, one version for everything:** the workspace crates (`quire-pdf`, `quire-pdf-wasm`) and the npm package `@sahilfruitwala/quire` share one version, starting at 0.0.0.
+- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body (outside code spans, so quoted markers do not count), and CI fails without it. On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
+- Direct pushes to `master` (no PR) leave the version unchanged.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

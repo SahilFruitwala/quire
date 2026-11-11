@@ -1,0 +1,66 @@
+// Public types for @sahilfruitwala/quire (D17).
+
+export type ErrorCode =
+  | "syntax" | "xref" | "unsupported" | "encrypted" | "invalid-argument" | "internal"
+  | "freed" | "not-initialized"
+  | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections"}`
+  | (string & {}); // strict mode: an escalated warning keeps its warning code
+
+export class QuireError extends Error {
+  readonly name: "QuireError";
+  readonly code: ErrorCode;
+  readonly objId?: [num: number, gen: number];
+  readonly offset?: number;
+}
+
+export interface Warning {
+  code: string;
+  msg: string;
+  objId?: [num: number, gen: number];
+  offset?: number;
+}
+
+export interface Limits {
+  maxFileSize: number;
+  maxObjects: number;
+  maxDecodedPerStream: number;
+  maxDecodedPerDocument: number;
+  maxNestingDepth: number;
+  maxRefChainDepth: number;
+  maxXrefSections: number;
+  maxWarningsPerCode: number;
+}
+
+export interface OpenOptions {
+  strict?: boolean;
+  limits?: Partial<Limits>;
+}
+
+export interface SaveOptions {
+  xref?: "stream" | "classic";
+}
+
+/** 1-based: a range string like `"1-3,7"` or an explicit list. */
+export type PageSelection = string | number[];
+
+export class Pdf implements Disposable {
+  private constructor();
+  static open(data: Uint8Array | ArrayBuffer, opts?: OpenOptions): Pdf;
+  static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
+  readonly pageCount: number;
+  readonly warnings: Warning[];
+  save(opts?: SaveOptions): Uint8Array;
+  free(): void;
+  [Symbol.dispose](): void;
+}
+
+export function merge(
+  inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection })[],
+  opts?: OpenOptions & SaveOptions,
+): { bytes: Uint8Array; warnings: Warning[] };
+
+export function version(): string;
+export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;
+
+/** Initialise the WASM module (no-op in Node). Call once before anything else. */
+export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

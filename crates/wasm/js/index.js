@@ -1,0 +1,12 @@
+import "./dispose-polyfill.js";
+import rawInit from "./quire.js";
+import { markReady } from "./api.js";
+
+export { Pdf, QuireError, merge, version, looksLikePdf } from "./api.js";
+
+let pending;
+/** Initialise the WASM module once; later calls are cheap. */
+export default function init(input) {
+  pending ??= rawInit(input === undefined ? undefined : { module_or_path: input }).then(() => { markReady(); });
+  return pending;
+}

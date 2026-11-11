@@ -1,0 +1,543 @@
+//! Merge (D16): copy selected pages of several documents into a new one.
+//!
+//! Per source, a deep copy carries everything a selected page reaches,
+//! sharing objects that pages of that source share. References into a
+//! source's page tree are never followed: a reference to a selected page
+//! becomes a reference to its copy, any other page-tree reference becomes
+//! null. Inherited attributes are flattened onto each page, the output gets
+//! a fresh balanced page tree, and document-level data outside the skeleton
+//! (outlines, forms, names, structure tree) is dropped with notices.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::document::{Document, OpenOptions};
+use crate::error::{Result, Warning, WarningCode};
+use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
+use crate::pagetree::Page;
+
+/// Maximum kids per node of the output page tree.
+const FANOUT: usize = 32;
+
+/// One merge input: a document and an optional 0-based page selection
+/// (whole document when `None`). See [`crate::pagetree::parse_page_ranges`].
+#[derive(Debug, Clone, Copy)]
+pub struct MergeInput<'a> {
+    pub doc: &'a Document,
+    pub pages: Option<&'a [usize]>,
+}
+
+/// Catalog entries carried over from the first input.
+const CARRIED: [&[u8]; 6] = [
+    b"ViewerPreferences",
+    b"PageLayout",
+    b"PageMode",
+    b"Lang",
+    b"OutputIntents",
+    b"Metadata",
+];
+
+/// Merge `inputs` in order into a new document. Limits and strictness come
+/// from the first input.
+pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
+    let opts = inputs
+        .first()
+        .map_or_else(OpenOptions::default, |i| OpenOptions {
+            strict: i.doc.is_strict(),
+            limits: i.doc.limits().clone(),
+        });
+    let mut out = Document::empty(opts);
+    let mut leaves: Vec<(ObjId, Dict)> = Vec::new();
+    let mut max_version: Option<Vec<u8>> = None;
+    let mut oc: Option<Dict> = None;
+
+    for (n, input) in inputs.iter().enumerate() {
+        let src = input.doc;
+        let tree = src.page_tree()?;
+        let selected: Vec<&Page> = match input.pages {
+            None => tree.pages.iter().collect(),
+            Some(sel) => sel
+                .iter()
+                .map(|i| {
+                    tree.pages.get(*i).ok_or_else(|| {
+                        crate::Error::new(
+                            crate::ErrorKind::InvalidArgument,
+                            format!(
+                                "page index {i} out of range (document has {})",
+                                tree.pages.len()
+                            ),
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?,
+        };
+        let mut copier = Copier::new(src, &tree.nodes);
+        // New ids first so links between selected pages can be remapped.
+        let mut page_ids = Vec::with_capacity(selected.len());
+        for page in &selected {
+            let id = out.add(Object::Null)?;
+            copier.page_map.entry(page.id).or_insert(id);
+            page_ids.push(id);
+        }
+        for (page, new_id) in selected.iter().zip(page_ids) {
+            let dict = copier.page_dict(page, &mut out)?;
+            leaves.push((new_id, dict));
+        }
+        copier.drain(&mut out)?;
+
+        let cat = src.catalog()?;
+        if let Some(props) = cat.get(b"OCProperties") {
+            let copied = copier.copy(props, &mut out)?;
+            copier.drain(&mut out)?;
+            merge_oc(&mut oc, &out, &copied);
+        }
+        note_dropped(&out, cat, n)?;
+        if copier.dropped_links > 0 {
+            out.warn(Warning::about(
+                WarningCode::DroppedLinks,
+                None,
+                format!(
+                    "input {}: {} link annotation(s) dropped (target page not in output, or named destination)",
+                    n.saturating_add(1),
+                    copier.dropped_links
+                ),
+            ))?;
+        }
+        if copier.dropped_widgets > 0 && cat.get(b"AcroForm").is_none() {
+            out.warn(Warning::about(
+                WarningCode::DroppedAcroform,
+                None,
+                format!(
+                    "input {}: {} form widget(s) dropped",
+                    n.saturating_add(1),
+                    copier.dropped_widgets
+                ),
+            ))?;
+        }
+        if let Some(v) = input_version(src)
+            && max_version.as_ref().is_none_or(|m| v > *m)
+        {
+            max_version = Some(v);
+        }
+
+        if n == 0 {
+            let mut carried = Dict::new();
+            for key in CARRIED {
+                if let Some(v) = cat.get(key) {
+                    if key == b"PageMode" && v.as_name() == Some(b"UseOutlines") {
+                        continue;
+                    }
+                    carried.insert(Name::new(key), copier.copy(v, &mut out)?);
+                }
+            }
+            let info = match src.trailer().get(b"Info") {
+                Some(v) => Some(copier.copy(v, &mut out)?),
+                None => None,
+            };
+            copier.drain(&mut out)?;
+            let root = ObjId::new(1, 0);
+            if let Some(Object::Dict(c)) = out.overlay().get(&root.num).cloned() {
+                let mut c = c;
+                for (k, v) in carried.iter() {
+                    c.insert(k.clone(), v.clone());
+                }
+                out.set(root, Object::Dict(c));
+            }
+            if let Some(Object::Ref(i)) = info {
+                out.trailer_mut().insert(Name::from("Info"), Object::Ref(i));
+            }
+            if let Some(id) = src.trailer().get(b"ID") {
+                out.trailer_mut().insert(Name::from("ID"), id.clone());
+            }
+        }
+    }
+
+    build_tree(&mut out, leaves)?;
+    if let Some(oc) = oc {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            c.insert(Name::from("OCProperties"), Object::Dict(oc));
+            out.set(root, Object::Dict(c));
+        }
+    }
+    if let Some(v) = max_version {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            c.insert(Name::from("Version"), Object::Name(Name::new(v)));
+            out.set(root, Object::Dict(c));
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve `o` in the output document to a direct dictionary (copy).
+fn out_dict(out: &Document, o: &Object) -> Option<Dict> {
+    match o {
+        Object::Ref(id) => out.get(*id).ok().and_then(Object::as_dict).cloned(),
+        other => other.as_dict().cloned(),
+    }
+}
+
+/// Resolve `o` in the output document to a direct array (copy).
+fn out_array(out: &Document, o: Option<&Object>) -> Vec<Object> {
+    match o {
+        Some(Object::Array(a)) => a.clone(),
+        Some(Object::Ref(id)) => match out.get(*id) {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Fold one input's (already copied) `/OCProperties` into the output's.
+/// `/OCGs` are concatenated; the first input's default config `/D` is the
+/// base and later inputs add to its `/ON`, `/OFF`, `/Order`, `/RBGroups` and
+/// `/Locked`, with OFF/ON derived from their own `/BaseState` when it differs.
+/// Alternate configurations (`/Configs`) are not carried.
+fn merge_oc(acc: &mut Option<Dict>, out: &Document, copied: &Object) {
+    let Some(props) = out_dict(out, copied) else {
+        return;
+    };
+    let ocgs = out_array(out, props.get(b"OCGs"));
+    let d = props
+        .get(b"D")
+        .and_then(|d| out_dict(out, d))
+        .unwrap_or_default();
+    let base_off = |d: &Dict| d.get(b"BaseState").and_then(Object::as_name) == Some(b"OFF");
+    let list = |d: &Dict, k: &[u8]| out_array(out, d.get(k));
+
+    let Some(acc) = acc else {
+        let mut first = Dict::new();
+        first.insert(Name::from("OCGs"), Object::Array(ocgs));
+        first.insert(Name::from("D"), Object::Dict(d));
+        *acc = Some(first);
+        return;
+    };
+
+    let mut all = out_array(out, acc.get(b"OCGs"));
+    all.extend(ocgs.iter().cloned());
+    acc.insert(Name::from("OCGs"), Object::Array(all));
+    let mut base = acc
+        .get(b"D")
+        .and_then(Object::as_dict)
+        .cloned()
+        .unwrap_or_default();
+    let (on, off) = (list(&d, b"ON"), list(&d, b"OFF"));
+    let states = (base_off(&base), base_off(&d));
+    let mut add = |key: &str, items: Vec<Object>| {
+        if items.is_empty() {
+            return;
+        }
+        let mut v = out_array(out, base.get(key.as_bytes()));
+        v.extend(items);
+        base.insert(Name::from(key), Object::Array(v));
+    };
+    match states {
+        (false, true) => add(
+            "OFF",
+            ocgs.iter().filter(|g| !on.contains(g)).cloned().collect(),
+        ),
+        (true, false) => add(
+            "ON",
+            ocgs.iter().filter(|g| !off.contains(g)).cloned().collect(),
+        ),
+        _ => {
+            add("ON", on);
+            add("OFF", off);
+        }
+    }
+    for key in ["Order", "RBGroups", "Locked"] {
+        add(key, list(&d, key.as_bytes()));
+    }
+    acc.insert(Name::from("D"), Object::Dict(base));
+}
+
+/// The input's version as `b"1.x"`, from its header or catalog.
+fn input_version(src: &Document) -> Option<Vec<u8>> {
+    let at = src.xref().header_offset;
+    let header = src
+        .data()
+        .get(at..)
+        .and_then(|d| d.strip_prefix(b"%PDF-"))
+        .and_then(|d| d.get(..3))
+        .filter(|v| v.first().is_some_and(u8::is_ascii_digit) && v.get(1) == Some(&b'.'))
+        .map(<[u8]>::to_vec);
+    let cat = src
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Version"))
+        .and_then(Object::as_name)
+        .map(<[u8]>::to_vec);
+    header.max(cat)
+}
+
+fn note_dropped(out: &Document, cat: &Dict, n: usize) -> Result<()> {
+    let items: [(&[u8], WarningCode, &str); 5] = [
+        (
+            b"Outlines",
+            WarningCode::DroppedOutlines,
+            "outlines (bookmarks)",
+        ),
+        (
+            b"AcroForm",
+            WarningCode::DroppedAcroform,
+            "interactive form",
+        ),
+        (
+            b"Names",
+            WarningCode::DroppedNames,
+            "name trees (named destinations, attachments, JavaScript)",
+        ),
+        (b"Dests", WarningCode::DroppedNames, "named destinations"),
+        (
+            b"StructTreeRoot",
+            WarningCode::DroppedStructTree,
+            "structure tree (tagging)",
+        ),
+    ];
+    for (key, code, what) in items {
+        if cat.get(key).is_some() {
+            out.warn(Warning::about(
+                code,
+                None,
+                format!("input {}: {what} dropped", n.saturating_add(1)),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Build a balanced page tree under object 2 and write the leaves.
+fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
+    let root = ObjId::new(2, 0);
+    // Each level: (node id, leaf count).
+    let mut level: Vec<(ObjId, usize)> = leaves.iter().map(|(id, _)| (*id, 1)).collect();
+    let mut parent_of: BTreeMap<ObjId, ObjId> = BTreeMap::new();
+    let mut nodes: Vec<(ObjId, Vec<(ObjId, usize)>)> = Vec::new();
+    while level.len() > FANOUT {
+        let mut next = Vec::new();
+        for chunk in level.chunks(FANOUT) {
+            let id = out.add(Object::Null)?;
+            for (kid, _) in chunk {
+                parent_of.insert(*kid, id);
+            }
+            next.push((id, chunk.iter().map(|(_, c)| *c).sum()));
+            nodes.push((id, chunk.to_vec()));
+        }
+        level = next;
+    }
+    for (kid, _) in &level {
+        parent_of.insert(*kid, root);
+    }
+    nodes.push((root, level));
+
+    for (id, kids) in nodes {
+        let mut d = Dict::new();
+        d.insert(Name::from("Type"), Object::Name(Name::from("Pages")));
+        if let Some(p) = parent_of.get(&id) {
+            d.insert(Name::from("Parent"), Object::Ref(*p));
+        }
+        let count: usize = kids.iter().map(|(_, c)| *c).sum();
+        d.insert(
+            Name::from("Kids"),
+            Object::Array(kids.iter().map(|(k, _)| Object::Ref(*k)).collect()),
+        );
+        d.insert(
+            Name::from("Count"),
+            Object::Integer(i64::try_from(count).unwrap_or(i64::MAX)),
+        );
+        out.set(id, Object::Dict(d));
+    }
+    for (id, mut dict) in leaves {
+        if let Some(p) = parent_of.get(&id) {
+            dict.insert(Name::from("Parent"), Object::Ref(*p));
+        }
+        out.set(id, Object::Dict(dict));
+    }
+    Ok(())
+}
+
+/// Deep copy from one source document into the output.
+struct Copier<'s> {
+    src: &'s Document,
+    /// Every page-tree node of the source (never followed).
+    tree_nodes: &'s BTreeSet<ObjId>,
+    /// Selected source page → its (first) copy.
+    page_map: BTreeMap<ObjId, ObjId>,
+    /// Source object → output object, for everything else.
+    map: BTreeMap<ObjId, ObjId>,
+    /// Allocated but not yet filled.
+    queue: VecDeque<(ObjId, ObjId)>,
+    dropped_links: usize,
+    dropped_widgets: usize,
+}
+
+impl<'s> Copier<'s> {
+    fn new(src: &'s Document, tree_nodes: &'s BTreeSet<ObjId>) -> Self {
+        Copier {
+            src,
+            tree_nodes,
+            page_map: BTreeMap::new(),
+            map: BTreeMap::new(),
+            queue: VecDeque::new(),
+            dropped_links: 0,
+            dropped_widgets: 0,
+        }
+    }
+
+    /// The output dictionary for a page: flattened, `/Parent` and
+    /// tagging/thread keys removed, annotations filtered.
+    fn page_dict(&mut self, page: &Page, out: &mut Document) -> Result<Dict> {
+        let mut d = page.dict.clone();
+        for key in [&b"Parent"[..], b"StructParents", b"B", b"PieceInfo"] {
+            d.remove(key);
+        }
+        if d.get(b"MediaBox").is_none() {
+            out.warn(Warning::about(
+                WarningCode::MissingMediaBox,
+                Some(page.id),
+                "page has no /MediaBox; using US Letter",
+            ))?;
+            d.insert(
+                Name::from("MediaBox"),
+                Object::Array([0, 0, 612, 792].map(Object::Integer).to_vec()),
+            );
+        }
+        if d.get(b"Resources").is_none() {
+            d.insert(Name::from("Resources"), Object::Dict(Dict::new()));
+        }
+        if let Some(annots) = d.remove(b"Annots") {
+            let kept = self.filter_annots(&annots)?;
+            if !kept.is_empty() {
+                d.insert(Name::from("Annots"), Object::Array(kept));
+            }
+        }
+        let mut copied = Dict::new();
+        for (k, v) in d.iter() {
+            copied.insert(k.clone(), self.copy(v, out)?);
+        }
+        Ok(copied)
+    }
+
+    /// Keep annotations except form widgets and internal links whose target
+    /// is not in the output (D16). Returned values are in source terms.
+    fn filter_annots(&mut self, annots: &Object) -> Result<Vec<Object>> {
+        let Object::Array(list) = self.src.resolve(annots)? else {
+            return Ok(Vec::new());
+        };
+        let mut kept = Vec::new();
+        for a in list {
+            let Some(dict) = self.src.resolve(a)?.as_dict() else {
+                continue;
+            };
+            match dict.get(b"Subtype").and_then(Object::as_name) {
+                Some(b"Widget") => {
+                    self.dropped_widgets = self.dropped_widgets.saturating_add(1);
+                    continue;
+                }
+                Some(b"Link") if !self.link_target_ok(dict)? => {
+                    self.dropped_links = self.dropped_links.saturating_add(1);
+                    continue;
+                }
+                _ => {}
+            }
+            kept.push(a.clone());
+        }
+        Ok(kept)
+    }
+
+    /// False when a link points inside the document at a page that will not
+    /// exist in the output, or through a named destination.
+    fn link_target_ok(&self, annot: &Dict) -> Result<bool> {
+        let dest = match annot.get(b"Dest") {
+            Some(d) => Some(d),
+            None => match self.src.get_key(annot, b"A")?.as_dict() {
+                Some(action) if action.get(b"S").and_then(Object::as_name) == Some(b"GoTo") => {
+                    action.get(b"D")
+                }
+                _ => return Ok(true), // URI and other actions: kept
+            },
+        };
+        let Some(dest) = dest else {
+            return Ok(true);
+        };
+        Ok(match self.src.resolve(dest)? {
+            Object::Array(a) => match a.first() {
+                Some(Object::Ref(p)) => self.page_map.contains_key(p),
+                _ => false,
+            },
+            // Name or string: a named destination, not carried (D16).
+            _ => false,
+        })
+    }
+
+    /// Copy a value, allocating output objects for references it reaches.
+    fn copy(&mut self, v: &Object, out: &mut Document) -> Result<Object> {
+        Ok(match v {
+            Object::Ref(id) => self.copy_ref(*id, out)?,
+            Object::Array(a) => {
+                let mut c = Vec::with_capacity(a.len());
+                for x in a {
+                    c.push(self.copy(x, out)?);
+                }
+                Object::Array(c)
+            }
+            Object::Dict(d) => Object::Dict(self.copy_dict(d, out)?),
+            Object::Stream(s) => Object::Stream(self.copy_stream(s, out)?),
+            other => other.clone(),
+        })
+    }
+
+    fn copy_dict(&mut self, d: &Dict, out: &mut Document) -> Result<Dict> {
+        let mut c = Dict::new();
+        for (k, v) in d.iter() {
+            c.insert(k.clone(), self.copy(v, out)?);
+        }
+        Ok(c)
+    }
+
+    fn copy_stream(&mut self, s: &Stream, out: &mut Document) -> Result<Stream> {
+        let bytes = self.src.raw(s)?.to_vec();
+        let encoded = !matches!(s.data, StreamData::Owned { encoded: false, .. });
+        let mut dict = s.dict.clone();
+        // An indirect /Length would drag in an object the writer discards.
+        dict.insert(
+            Name::from("Length"),
+            Object::Integer(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+        );
+        Ok(Stream {
+            dict: self.copy_dict(&dict, out)?,
+            data: StreamData::Owned { bytes, encoded },
+        })
+    }
+
+    fn copy_ref(&mut self, id: ObjId, out: &mut Document) -> Result<Object> {
+        if let Some(p) = self.page_map.get(&id) {
+            return Ok(Object::Ref(*p));
+        }
+        if self.tree_nodes.contains(&id) {
+            return Ok(Object::Null);
+        }
+        if let Some(n) = self.map.get(&id) {
+            return Ok(Object::Ref(*n));
+        }
+        if matches!(self.src.get(id)?, Object::Null) {
+            return Ok(Object::Null);
+        }
+        let new = out.add(Object::Null)?;
+        self.map.insert(id, new);
+        self.queue.push_back((id, new));
+        Ok(Object::Ref(new))
+    }
+
+    /// Fill every allocated object (iterative, so deep graphs can't
+    /// overflow the stack through references).
+    fn drain(&mut self, out: &mut Document) -> Result<()> {
+        while let Some((old, new)) = self.queue.pop_front() {
+            let obj = self.src.get(old)?.clone();
+            let copied = self.copy(&obj, out)?;
+            out.set(new, copied);
+        }
+        Ok(())
+    }
+}
