@@ -233,5 +233,29 @@ Amends D16 and D26.
 - `dropped-struct-tree` now also means an unreadable `/StructTreeRoot`, which is dropped.
 - **Check:** for all 23 tagged files in the corpus, pdf.js's per-page structure tree (`getStructTree`) of a whole merge, an odd-pages merge and a file merged with itself is identical to the original's matching pages. qpdf passes on every output.
 
+## D36 — Lossy compress: CMYK, Indexed and bilevel images
+Amends D23.
+- **CMYK** (DeviceCMYK, or ICCBased with N = 4), 8-bit, from Flate or DCT, is downsampled and re-encoded as CMYK JPEG.
+  - Black-box tests show pdf.js and Ghostscript both take a CMYK JPEG's stored samples as they are, Adobe APP14 marker or not. So the output stores exactly the source's samples: the Flate values, or the source JPEG's stored values. The encoder's own inversion is undone.
+  - A `/Decode` array is linear, so it survives averaging and is kept. This covers Adobe inverted CMYK, which carries `[1 0 1 0 1 0 1 0]`.
+  - Skipped:
+    - YCCK sources (Adobe transform 2), which the decoder can't convert
+    - CMYK JPEGs whose components have different sampling factors, because the decoder asserts on them and D14 forbids panics; checked from the SOF header before decoding
+  - Output is always 4:4:4.
+- **Indexed** over gray, RGB or CMYK bases, 1/2/4/8-bit, Flate only.
+  - Indices are expanded through the lookup table to base colours, then go through the same downsample → JPEG path. `/ColorSpace` becomes the base and `/BitsPerComponent` becomes 8.
+  - The "already compresses well, so it is line art" guard compares against the packed index size.
+  - A custom `/Decode` is still skipped.
+- **Bilevel** (1-bit gray, and image masks), unfiltered or Flate, is re-encoded as CCITT Group 4 (`/K -1`) with Quire's own T.6 encoder (`ccitt.rs`, written from the ITU-T recommendation).
+  - Sample 0 is coded as black (the `/BlackIs1 false` default), so samples and any `/Decode` are unchanged. The encoding is lossless.
+  - It is kept only when smaller than the current data.
+  - Bilevel images are never resampled, because downsampling a scan to fewer 1-bit pixels loses legibility for little gain.
+  - JBIG2 is not written: the generic-region arithmetic coder is a much larger job for a further ~2× on scans.
+- **Check:**
+  - The G4 encoder round-trips 300 random images (runs 1 to 3000, many repeated rows) exactly through libtiff (via PIL).
+  - A synthetic page with all four kinds renders identically in Ghostscript and pdf.js for the bilevel images. CMYK has mean error under 3/255, and Indexed differs only where the palette is noisy.
+  - On tier A+B, three files shrink (a CMYK sample 444 → 225 KB, a 1-bit grayscale sample 40 → 14 KB), lossy output is 3.4% smaller overall, and the D19 visual and text checks still pass.
+- **pdf.js note:** pdf.js decodes CCITT through its JBIG2 WASM module, so an app must pass `wasmUrl` (the harness already does) or CCITT images, including ones Quire didn't write, render blank.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

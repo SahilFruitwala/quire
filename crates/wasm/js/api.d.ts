@@ -52,10 +52,12 @@ export interface SaveOptions {
    */
   compress?: boolean;
   /**
-   * Lossy image recompression (D23). Images drawn at more than `maxDpi`
-   * are downsampled, and photo-like images are re-encoded as JPEG at
-   * `quality`, each only when the result is smaller. `true` uses the
-   * defaults. Default false (image data is never changed).
+   * Lossy image recompression (D23, D36). Images drawn at more than
+   * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
+   * Indexed over those) are re-encoded as JPEG at `quality`, each only
+   * when the result is smaller. 1-bit images and image masks are
+   * re-encoded losslessly as CCITT G4 when smaller, never resampled.
+   * `true` uses the defaults. Default false (image data is never changed).
    */
   images?: boolean | ImageOptions;
   /**
