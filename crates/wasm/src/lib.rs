@@ -36,10 +36,21 @@ pub struct RawPdf {
 #[wasm_bindgen]
 impl RawPdf {
     /// Open `data`. `limits` holds the eight D14 limits in `Limits` field
-    /// order; NaN means "default".
-    pub fn open(data: &[u8], strict: bool, limits: Option<Vec<f64>>) -> Result<RawPdf, JsValue> {
+    /// order; NaN means "default". `password` is the user or owner password
+    /// of an encrypted document.
+    pub fn open(
+        data: &[u8],
+        strict: bool,
+        limits: Option<Vec<f64>>,
+        password: Option<String>,
+    ) -> Result<RawPdf, JsValue> {
         let limits = build_limits(limits.as_deref())?;
-        let doc = Document::open(data.to_vec(), OpenOptions { strict, limits }).map_err(js_err)?;
+        let opts = OpenOptions {
+            strict,
+            limits,
+            password,
+        };
+        let doc = Document::open(data.to_vec(), opts).map_err(js_err)?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
@@ -212,6 +223,7 @@ fn error_code(e: &Error) -> String {
         ErrorKind::Xref => "xref".into(),
         ErrorKind::Unsupported => "unsupported".into(),
         ErrorKind::Encrypted => "encrypted".into(),
+        ErrorKind::Password => "password".into(),
         ErrorKind::InvalidArgument => "invalid-argument".into(),
         ErrorKind::Internal => "internal".into(),
         ErrorKind::Limit(k) => format!(

@@ -44,6 +44,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
         .map_or_else(OpenOptions::default, |i| OpenOptions {
             strict: i.doc.is_strict(),
             limits: i.doc.limits().clone(),
+            password: None,
         });
     let mut out = Document::empty(opts);
     let mut leaves: Vec<(ObjId, Dict)> = Vec::new();

@@ -49,6 +49,12 @@ qpdf("--object-streams=generate", base, OUT / "objstm.pdf")
 qpdf("--linearize", base, OUT / "linearized.pdf")
 qpdf("--encrypt", "user", "owner", "128", "--use-aes=y", "--", base, OUT / "encrypted-aes128.pdf", deterministic=False)
 qpdf("--encrypt", "", "owner", "256", "--", base, OUT / "encrypted-aes256.pdf", deterministic=False)
+# More security handler variants (passwords: user "user", owner "owner").
+qpdf("--allow-weak-crypto", "--encrypt", "user", "owner", "40", "--", base, OUT / "encrypted-rc4-40.pdf", deterministic=False)
+qpdf("--allow-weak-crypto", "--encrypt", "user", "owner", "128", "--use-aes=n", "--", base, OUT / "encrypted-rc4-128.pdf", deterministic=False)
+qpdf("--encrypt", "user", "owner", "256", "--force-R5", "--", base, OUT / "encrypted-aes256-r5.pdf", deterministic=False)
+qpdf("--encrypt", "user", "owner", "256", "--", OUT / "objstm.pdf", OUT / "encrypted-aes256-objstm.pdf", deterministic=False)
+qpdf("--encrypt", "user", "owner", "128", "--use-aes=y", "--cleartext-metadata", "--", base, OUT / "encrypted-aes128-cleartext-meta.pdf", deterministic=False)
 
 # Incremental update: append a new version of object 1 and a new object, plus a section with /Prev.
 data = base.read_bytes()

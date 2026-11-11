@@ -1,7 +1,7 @@
 // Public types for @sahilfruitwala/quire (D17).
 
 export type ErrorCode =
-  | "syntax" | "xref" | "unsupported" | "encrypted" | "invalid-argument" | "internal"
+  | "syntax" | "xref" | "unsupported" | "encrypted" | "password" | "invalid-argument" | "internal"
   | "freed" | "not-initialized"
   | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections"}`
   | (string & {}); // strict mode: an escalated warning keeps its warning code
@@ -34,6 +34,13 @@ export interface Limits {
 export interface OpenOptions {
   strict?: boolean;
   limits?: Partial<Limits>;
+  /**
+   * User or owner password of an encrypted document. Omitted: the empty
+   * user password is tried. A wrong or missing password throws code
+   * `password`; an unsupported security handler throws `encrypted`.
+   * Decrypted documents are always saved without encryption.
+   */
+  password?: string;
 }
 
 export interface SaveOptions {
@@ -55,7 +62,7 @@ export class Pdf implements Disposable {
 }
 
 export function merge(
-  inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection })[],
+  inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string })[],
   opts?: OpenOptions & SaveOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
 

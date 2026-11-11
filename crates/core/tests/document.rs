@@ -96,11 +96,11 @@ fn every_corpus_file_resolves() {
 }
 
 #[test]
-fn encrypted_is_rejected() {
-    for name in ["encrypted-aes128.pdf", "encrypted-aes256.pdf"] {
-        let err = Document::open(corpus(name), OpenOptions::default()).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Encrypted);
-    }
+fn encrypted_without_password_needs_one() {
+    let err = Document::open(corpus("encrypted-aes128.pdf"), OpenOptions::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Password);
+    // Empty user password: opens without one.
+    assert!(Document::open(corpus("encrypted-aes256.pdf"), OpenOptions::default()).is_ok());
 }
 
 #[test]
@@ -163,8 +163,8 @@ fn resolve_depth_limit() {
     let doc = Document::open(
         build(&refs),
         OpenOptions {
-            strict: false,
             limits,
+            ..OpenOptions::default()
         },
     )
     .unwrap();
@@ -295,8 +295,8 @@ fn total_decode_limit() {
     let doc = Document::open(
         build(&[CATALOG, PAGES, b"<</Length 6>>\nstream\nabcdef\nendstream"]),
         OpenOptions {
-            strict: false,
             limits,
+            ..OpenOptions::default()
         },
     )
     .unwrap();

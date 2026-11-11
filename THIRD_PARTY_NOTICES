@@ -15,6 +15,15 @@ miniz_oxide 0.9 (crates/core)
   https://github.com/Frommi/miniz_oxide
   License: MIT OR Zlib OR Apache-2.0
 
+aes 0.8, sha2 0.10 (crates/core, RustCrypto; decryption, D21)
+  https://github.com/RustCrypto/block-ciphers
+  https://github.com/RustCrypto/hashes
+  License: MIT OR Apache-2.0
+  With their RustCrypto/support dependencies: cipher, crypto-common,
+  digest, block-buffer, inout, cpufeatures (MIT OR Apache-2.0);
+  generic-array (MIT); typenum (MIT OR Apache-2.0); cfg-if (MIT OR
+  Apache-2.0); libc (MIT OR Apache-2.0; native targets only).
+
 Build and test tools (not distributed)
 --------------------------------------
 

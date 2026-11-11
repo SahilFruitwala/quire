@@ -105,15 +105,11 @@ fn incremental_update_newest_wins() {
 }
 
 #[test]
-fn encrypted_files_are_rejected_with_details() {
+fn encrypted_files_load_with_encrypt_in_trailer() {
+    // The xref layer does not decrypt; it hands /Encrypt to the document.
     for name in ["encrypted-aes128.pdf", "encrypted-aes256.pdf"] {
-        let err = load(name).0.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Encrypted, "{name}");
-        assert!(
-            err.message().contains("/Filter /Standard"),
-            "{name}: {}",
-            err.message()
-        );
+        let x = load(name).0.unwrap();
+        assert!(x.trailer.get(b"Encrypt").is_some(), "{name}");
     }
 }
 
