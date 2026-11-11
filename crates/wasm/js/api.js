@@ -113,6 +113,35 @@ function pagesArgs(pages) {
   throw invalid("pages must be a range string or an array of page numbers");
 }
 
+const PAPER = { a4: [595.276, 841.89], letter: [612, 792], legal: [612, 1008], a3: [841.89, 1190.551], a5: [419.528, 595.276] };
+const IMAGES_KEYS = ["pageSize", "margin", "dpi", "strict", "limits"];
+
+function imagesArgs(images, opts) {
+  if (!Array.isArray(images) || images.length === 0) throw invalid("images must be a non-empty array");
+  checkKeys(opts, IMAGES_KEYS, "images-to-pdf option");
+  const { pageSize = "image", margin = 0, dpi = 96, ...open } = opts ?? {};
+  let pw = NaN, ph = NaN;
+  if (Array.isArray(pageSize)) {
+    if (pageSize.length !== 2 || !pageSize.every((v) => typeof v === "number" && Number.isFinite(v) && v > 0)) {
+      throw invalid("pageSize must be [width, height] in points");
+    }
+    [pw, ph] = pageSize;
+  } else if (pageSize !== "image") {
+    const p = PAPER[pageSize];
+    if (!p) throw invalid(`pageSize must be "image", ${Object.keys(PAPER).map((k) => `"${k}"`).join(", ")} or [width, height]`);
+    [pw, ph] = p;
+  }
+  if (typeof margin !== "number" || !Number.isFinite(margin) || margin < 0) throw invalid("margin must be a non-negative number");
+  if (typeof dpi !== "number" || !Number.isFinite(dpi) || dpi <= 0) throw invalid("dpi must be a positive number");
+  const parts = images.map(toBytes);
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const data = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) { data.set(p, at); at += p.length; }
+  const [strict, limits] = openArgs(open);
+  return [data, new Uint32Array(parts.map((p) => p.length)), pw, ph, margin, dpi, strict, limits];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -156,6 +185,13 @@ export class Pdf {
     } finally {
       m.free();
     }
+  }
+
+  /** One page per image (JPEG or PNG), in order (D27). */
+  static fromImages(images, opts) {
+    guard();
+    const [data, lengths, pw, ph, margin, dpi, strict, limits] = imagesArgs(images, opts);
+    return new Pdf(call(() => RawPdf.fromImages(data, lengths, pw, ph, margin, dpi, strict, limits)), TOKEN);
   }
 
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
@@ -221,6 +257,21 @@ export function compress(data, opts) {
   const saveOpts = { xref, compress: true, images };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
+  try {
+    return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
+  }
+}
+
+/** One-shot images → PDF: build, save, free. Options: images options plus save options. */
+export function imagesToPdf(images, opts) {
+  guard();
+  const { xref, compress, images: img, ...rest } = opts ?? {};
+  if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
+  const saveOpts = { xref, compress, images: img };
+  saveArg(saveOpts);
+  const pdf = Pdf.fromImages(images, rest);
   try {
     return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
   } finally {

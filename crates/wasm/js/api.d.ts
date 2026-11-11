@@ -84,6 +84,11 @@ export class Pdf implements Disposable {
    * Document JavaScript and the structure tree are dropped with notices.
    */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
+  /**
+   * One page per image (JPEG or PNG), in order. JPEGs are embedded as they
+   * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
+   */
+  static fromImages(images: (Uint8Array | ArrayBuffer)[], opts?: ImagesToPdfOptions): Pdf;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -101,6 +106,28 @@ export function merge(
 export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
+): { bytes: Uint8Array; warnings: Warning[] };
+
+export interface ImagesToPdfOptions {
+  /**
+   * `"image"` (default): each page is the image's size at its resolution.
+   * A paper name or `[width, height]` in points: the image is scaled to fit
+   * inside the margins and centred, and the page turns to match the
+   * image's orientation.
+   */
+  pageSize?: "image" | "a4" | "a3" | "a5" | "letter" | "legal" | [width: number, height: number];
+  /** Margin on every side, in points. Default 0. */
+  margin?: number;
+  /** Resolution for images that do not state one (pixels per inch). Default 96. */
+  dpi?: number;
+  strict?: boolean;
+  limits?: Partial<Limits>;
+}
+
+/** One-shot images → PDF (`Pdf.fromImages`, save, free). */
+export function imagesToPdf(
+  images: (Uint8Array | ArrayBuffer)[],
+  opts?: ImagesToPdfOptions & SaveOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 export function version(): string;

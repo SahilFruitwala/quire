@@ -496,7 +496,7 @@ pub(super) fn unique_name(base: &[u8], taken: impl Fn(&[u8]) -> bool) -> Vec<u8>
 }
 
 /// Build a balanced page tree under object 2 and write the leaves.
-fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
+pub(crate) fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
     let root = ObjId::new(2, 0);
     // Each level: (node id, leaf count).
     let mut level: Vec<(ObjId, usize)> = leaves.iter().map(|(id, _)| (*id, 1)).collect();
