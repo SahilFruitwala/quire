@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
-use crate::md5;
+use crate::idhash;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 
 /// Options for [`Document::save`].
@@ -155,7 +155,7 @@ impl Document {
                     Name::from("Filter"),
                     Object::Name(Name::from("FlateDecode")),
                 );
-                Cow::Owned(miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6))
+                Cow::Owned(crate::flate::deflate_zlib(bytes))
             }
             _ => Cow::Borrowed(self.raw(s)?),
         };
@@ -407,7 +407,7 @@ impl Writer {
             }
             let first = header.len();
             header.extend_from_slice(&body);
-            let data = miniz_oxide::deflate::compress_to_vec_zlib(&header, 6);
+            let data = crate::flate::deflate_zlib(&header);
             let mut dict = Dict::new();
             dict.insert(Name::from("Type"), Object::Name(Name::from("ObjStm")));
             dict.insert(Name::from("N"), int(chunk.len()));
@@ -428,7 +428,7 @@ impl Writer {
     }
 
     fn id_array(&self, first: Option<Vec<u8>>) -> Object {
-        let hash = md5::digest(&self.out).to_vec();
+        let hash = idhash::digest(&self.out).to_vec();
         let first = first.unwrap_or_else(|| hash.clone());
         Object::Array(vec![
             Object::String(PdfString {
@@ -467,7 +467,7 @@ impl Writer {
                 rows.extend_from_slice(&f2.to_be_bytes()[4..]);
                 rows.extend_from_slice(&f3.to_be_bytes()[6..]);
             }
-            let data = miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6);
+            let data = crate::flate::deflate_zlib(&rows);
             trailer.insert(Name::from("Type"), Object::Name(Name::from("XRef")));
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
             trailer.insert(Name::from("W"), Object::Array(vec![int(1), int(4), int(2)]));
