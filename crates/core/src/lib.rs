@@ -1,5 +1,6 @@
 //! Quire PDF engine core.
 
+pub mod annots;
 mod compress;
 pub mod create;
 pub mod crypt;
@@ -23,6 +24,7 @@ pub mod parser;
 pub mod writer;
 pub mod xref;
 
+pub use annots::{AnnotKind, Annotation, Point};
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};

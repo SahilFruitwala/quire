@@ -116,6 +116,12 @@ export class Pdf implements Disposable {
    * field is left. Unknown names throw `invalid-argument`.
    */
   flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
+  /**
+   * Add a markup annotation with a generated appearance to page `page`
+   * (0-based). Coordinates are PDF points in the page's default user
+   * space (origin bottom-left of the media box, before rotation).
+   */
+  addAnnotation(page: number, spec: AnnotationSpec): void;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -134,6 +140,38 @@ export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
 ): { bytes: Uint8Array; warnings: Warning[] };
+
+type Pt = [number, number];
+type Rect = [number, number, number, number];
+
+/** Options shared by every annotation type. */
+export interface AnnotationCommon {
+  /** Stroke/text colour, `[r, g, b]` 0–1. Default yellow `[1, 0.82, 0]`. */
+  color?: [number, number, number];
+  /** Interior colour (square, circle, polygon; background for freetext). */
+  fill?: [number, number, number];
+  /** 0–1, default 1. */
+  opacity?: number;
+  /** Border width in points, default 1. */
+  width?: number;
+  author?: string;
+  /** Comment text shown in the viewer's popup. */
+  contents?: string;
+  /** Modification date: a `Date` (written in UTC) or a PDF date string. */
+  date?: Date | string;
+}
+
+export type AnnotationSpec = AnnotationCommon & (
+  | { type: "note"; at: Pt }
+  /** `quads`: 8 numbers each (upper-left, upper-right, lower-left, lower-right), or axis-aligned `rects`. */
+  | { type: "highlight" | "underline" | "strikeout"; quads?: number[][]; rects?: Rect[] }
+  | { type: "ink"; paths: Pt[][] }
+  | { type: "square" | "circle"; rect: Rect }
+  | { type: "line"; from: Pt; to: Pt }
+  | { type: "polygon" | "polyline"; points: Pt[] }
+  /** Helvetica, wrapped to the box; `fontSize` default 12. */
+  | { type: "freetext"; rect: Rect; text: string; fontSize?: number }
+);
 
 export interface Field {
   /** Fully qualified name (`parent.child`). */

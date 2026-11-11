@@ -307,3 +307,25 @@ test("incremental save keeps the original bytes (D29)", () => {
   assert.deepEqual(back.fields[0].value, ["Ada"]);
   assert.throws(() => pdf.save({ incremental: true, compress: true }), { code: "invalid-argument" });
 });
+
+test("add annotations (D32)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]>>",
+  ]));
+  pdf.addAnnotation(0, { type: "note", at: [10, 10], contents: "hi", author: "Ada", date: new Date(Date.UTC(2026, 10, 11)) });
+  pdf.addAnnotation(0, { type: "highlight", rects: [[20, 20, 120, 32]], opacity: 0.5 });
+  pdf.addAnnotation(0, { type: "ink", paths: [[[0, 0], [10, 10]], [[5, 5]]], color: [0, 0, 1], width: 2 });
+  pdf.addAnnotation(0, { type: "circle", rect: [50, 50, 90, 80], fill: [1, 0, 0] });
+  pdf.addAnnotation(0, { type: "line", from: [0, 0], to: [100, 100] });
+  pdf.addAnnotation(0, { type: "polygon", points: [[0, 0], [10, 0], [5, 9]] });
+  pdf.addAnnotation(0, { type: "freetext", rect: [100, 100, 200, 140], text: "Hello", fontSize: 10 });
+  const out = Buffer.from(pdf.save({ xref: "classic" })).toString("latin1");
+  for (const t of ["Text", "Highlight", "Ink", "Circle", "Line", "Polygon", "FreeText"]) assert.ok(out.includes(`/Subtype /${t}`), t);
+  assert.ok(out.includes("(D:20261111000000Z)"));
+  assert.throws(() => pdf.addAnnotation(1, { type: "note", at: [0, 0] }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "blob" }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "note", at: [NaN, 0] }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "square", rect: [0, 0, 1] }), { code: "invalid-argument" });
+});
