@@ -175,8 +175,33 @@ async function runFile(f) {
   const fail = (m) => { r.status = "fail"; r.detail.push(m); };
 
   if (f.encrypted) {
-    try { Pdf.open(bytes).free(); fail("encrypted file opened"); }
-    catch (e) { if (!(e instanceof QuireError && e.code === "encrypted")) fail(`expected encrypted, got ${e.code ?? e}`); }
+    // D21: supported encryption is decrypted. Tier-A files use the user
+    // password "user" (encrypted-aes256.pdf has an empty one); other files
+    // are opened without a password and must either open or throw
+    // `password` / `encrypted`. Whatever opens must save to a valid,
+    // unencrypted PDF.
+    const known = f.id.startsWith("A/") && f.id !== "A/encrypted-aes256.pdf";
+    let pdf;
+    try {
+      pdf = Pdf.open(bytes, known ? { ...OPEN, password: "user" } : OPEN);
+    } catch (e) {
+      if (known) fail(`open with password: ${e.code ?? ""} ${e.message}`);
+      else if (!(e instanceof QuireError && (e.code === "password" || e.code === "encrypted"))) fail(`expected password or encrypted, got ${e.code ?? e}`);
+      return r;
+    }
+    try {
+      if (!pdf.warnings.some((w) => w.code === "decrypted")) fail("missing warning decrypted");
+      const out = pdf.save();
+      const problem = qpdfCheck(out, true);
+      if (problem) fail(`decrypted output: ${problem}`);
+      const f2 = join(tmp, `e${tmpN++}.pdf`);
+      writeFileSync(f2, out);
+      // qpdf --is-encrypted: exit 0 = encrypted, 2 = not encrypted.
+      if (spawnSync("qpdf", ["--is-encrypted", f2]).status !== 2) fail("output is still encrypted");
+      rmSync(f2);
+    } finally {
+      pdf.free();
+    }
     return r;
   }
 
