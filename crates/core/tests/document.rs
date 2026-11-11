@@ -477,7 +477,10 @@ fn empty_page_tree_recovers_pages_by_scanning() {
     let mb = |i: usize| pages[i].dict.get(b"MediaBox").cloned();
     assert_ne!(mb(0), mb(1));
     assert!(mb(0).is_some());
-    assert!(doc.warning_counts().contains_key(&WarningCode::BrokenPageTree));
+    assert!(
+        doc.warning_counts()
+            .contains_key(&WarningCode::BrokenPageTree)
+    );
 }
 
 #[test]
