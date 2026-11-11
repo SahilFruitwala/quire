@@ -194,6 +194,29 @@ export class Pdf {
     return new Pdf(call(() => RawPdf.fromImages(data, lengths, pw, ph, margin, dpi, strict, limits)), TOKEN);
   }
 
+  /** Interactive form fields (D28). */
+  get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
+
+  /**
+   * Set one form field: a string (text, combo, radio option or one list
+   * option), a boolean (check box; `false` clears a radio group), or an
+   * array of strings (list box / combo choices).
+   */
+  setField(name, value) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("field name must be a string");
+    if (typeof value === "string") call(() => r.setField(name, value, undefined, undefined));
+    else if (typeof value === "boolean") call(() => r.setField(name, undefined, value, undefined));
+    else if (Array.isArray(value) && value.every((v) => typeof v === "string")) call(() => r.setField(name, undefined, undefined, value));
+    else throw invalid("field value must be a string, a boolean or an array of strings");
+  }
+
+  /** Set several fields: `{ name: value, … }` (see `setField`). */
+  fill(values) {
+    if (values === null || typeof values !== "object" || Array.isArray(values)) throw invalid("fill takes { name: value }");
+    for (const [k, v] of Object.entries(values)) this.setField(k, v);
+  }
+
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }

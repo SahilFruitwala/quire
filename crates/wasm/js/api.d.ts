@@ -89,6 +89,18 @@ export class Pdf implements Disposable {
    * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
    */
   static fromImages(images: (Uint8Array | ArrayBuffer)[], opts?: ImagesToPdfOptions): Pdf;
+  /** Interactive form fields, in form order. */
+  readonly fields: Field[];
+  /**
+   * Set a form field and regenerate its appearance. Text fields and combo
+   * boxes take a string, check boxes a boolean, radio groups the option
+   * name (or `false` to clear), list boxes a string or an array.
+   * Unknown names, wrong value types and unknown options throw
+   * `invalid-argument`; push buttons and signatures throw `unsupported`.
+   */
+  setField(name: string, value: string | boolean | string[]): void;
+  /** `setField` for each entry. */
+  fill(values: Record<string, string | boolean | string[]>): void;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -107,6 +119,19 @@ export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
 ): { bytes: Uint8Array; warnings: Warning[] };
+
+export interface Field {
+  /** Fully qualified name (`parent.child`). */
+  name: string;
+  kind: "text" | "checkbox" | "radio" | "button" | "combo" | "list" | "signature" | "unknown";
+  /** Text, selected option(s), or the on-state of a checked box / chosen radio. Empty when unset. */
+  value: string[];
+  /** Choice export values, or the on-state names of a check box / radio group. */
+  options: string[];
+  readOnly: boolean;
+  required: boolean;
+  maxLen?: number;
+}
 
 export interface ImagesToPdfOptions {
   /**
