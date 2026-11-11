@@ -116,6 +116,17 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                     ),
                 ))?;
             }
+            if plan.cleared_signatures > 0 {
+                out.warn(Warning::about(
+                    WarningCode::ClearedSignatures,
+                    None,
+                    format!(
+                        "input {}: {} signature(s) removed (merging invalidates them; the empty signature fields are kept)",
+                        n.saturating_add(1),
+                        plan.cleared_signatures
+                    ),
+                ))?;
+            }
             if plan.has_xfa() {
                 out.warn(Warning::about(
                     WarningCode::DroppedAcroform,

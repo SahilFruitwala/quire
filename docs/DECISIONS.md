@@ -207,5 +207,14 @@ Amends D28.
 - **Limits:** numbers must be finite. Colours and opacity are clamped to 0–1, the width to 0–1000 and the font size to 1–500. At most 100,000 points per annotation. An empty quad list, or a polygon with fewer than two points, throws `invalid-argument`.
 - **Check:** every type drawn over a corpus page passes qpdf. pdf.js renders them all as expected, checked by eye.
 
+## D33 — Merge: signed documents and XFA
+Amends D25.
+- **Signatures:** a merged file is new bytes, so every signature from an input would show as broken. Merge removes the value (`/V`) of each signed signature field (`/FT /Sig`, inherited, with a `/V`) and the "signed" appearance (`/AP`) of its widgets. The empty signature field is kept so the merged file can be signed again. Each input with removed signatures gets one `cleared-signatures` notice.
+  - Rejected: keeping the values (viewers show "signature invalid", which looks like tampering) and flattening (draws a signature stamp that nothing backs).
+  - Unsigned signature fields are unchanged.
+  - `/SigFlags` and `/Perms` (DocMDP) are not carried. The merged catalog is built fresh.
+- **XFA:** never carried. Dynamic XFA can't be merged page by page, and static XFA forms already have AcroForm fields, which D25 carries. The existing `dropped-acroform` notice ("XFA form data dropped") stays.
+- **Other saves:** rewriting a signed file in any other way (compress, lossy, plain save) also breaks its signatures. Only `save({ incremental: true })` (D29) keeps them. This is documented and not warned about: the file is still the user's own, unlike a merge.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

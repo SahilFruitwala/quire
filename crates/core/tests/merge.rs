@@ -1103,3 +1103,55 @@ fn attachments_once_per_source() {
     );
     assert!(!codes(&m).contains(&WarningCode::RenamedAttachments));
 }
+
+#[test]
+fn signed_fields_are_cleared() {
+    let w = "/Type /Annot /Subtype /Widget /Rect [10 10 100 40] /P 3 0 R";
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R 5 0 R 7 0 R] /SigFlags 3>> /Perms <</DocMDP 6 0 R>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 8 0 R]>>",
+        &format!("<<{w} /FT /Sig /T (signed) /V 6 0 R /AP <</N 9 0 R>>>>"),
+        &format!("<<{w} /FT /Sig /T (empty) /AP <</N 9 0 R>>>>"),
+        "<</Type /Sig /Filter /Adobe.PPKLite /Contents <00>>>",
+        "<</FT /Sig /T (parent) /V 6 0 R /Kids [8 0 R]>>",
+        &format!("<<{w} /Parent 7 0 R /AP <</N 9 0 R>>>>"),
+        "<</Type /XObject /Subtype /Form /BBox [0 0 90 30] /Length 0>>\nstream\n\nendstream",
+    ]));
+    let m = merge(&[whole(&a)]).unwrap();
+    assert!(codes(&m).contains(&WarningCode::ClearedSignatures));
+    let back = round_trip(&m);
+    assert!(back.catalog().unwrap().get(b"Perms").is_none());
+    let f = acroform(&back);
+    assert!(f.get(b"SigFlags").is_none());
+    let info: Vec<(String, Vec<String>)> = back
+        .fields()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.name, f.value))
+        .collect();
+    assert_eq!(
+        info,
+        [
+            ("signed".to_owned(), vec![]),
+            ("empty".to_owned(), vec![]),
+            ("parent".to_owned(), vec![])
+        ]
+    );
+    let p = &back.pages().unwrap()[0];
+    let Object::Array(annots) = back.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let has_ap: Vec<bool> = annots
+        .iter()
+        .map(|x| {
+            back.resolve(x)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"AP")
+                .is_some()
+        })
+        .collect();
+    assert_eq!(has_ap, [false, true, false]);
+}
