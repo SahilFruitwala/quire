@@ -10,7 +10,8 @@
 //! resource-name clash), `/CO` concatenated, `/NeedAppearances` true if any
 //! input sets it. An input's `/DA` and `/Q`, where they differ from the
 //! output's, are pushed onto its top-level fields (both are inheritable).
-//! `/XFA` and `/SigFlags` are not carried.
+//! `/XFA` and `/SigFlags` are not carried. Signed signature fields lose
+//! their value and appearance (D33).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,8 @@ pub(super) struct Plan {
     acro: Dict,
     /// Top-level fields renamed because of a clash.
     pub renamed: usize,
+    /// Signature values removed (signed fields now unsigned).
+    pub cleared_signatures: usize,
 }
 
 impl Plan {
@@ -184,6 +187,21 @@ pub(super) fn plan(
         let v = src.resolve(v).ok()?.clone();
         (acc.started && cur.as_ref() != Some(&v)).then_some(v)
     };
+    // An inheritable attribute, following the same parent links.
+    let inherit = |id: ObjId, key: &[u8]| -> Option<Object> {
+        let mut at = id;
+        for _ in 0..MAX_DEPTH {
+            if let Ok(Object::Dict(d)) = src.get(at)
+                && let Ok(v) = src.get_key(d, key)
+                && !matches!(v, Object::Null)
+            {
+                return Some(v.clone());
+            }
+            at = parent(at)?;
+        }
+        None
+    };
+    let mut cleared_signatures = 0usize;
     let da = push(b"DA", &acc.da);
     let q = push(b"Q", &acc.q);
     for id in &kept {
@@ -200,6 +218,22 @@ pub(super) fn plan(
                 .collect();
             d.insert(Name::from("Kids"), Object::Array(filtered));
             changed = true;
+        }
+        // Merging changes the bytes a signature covers, so a signed field
+        // would show a broken signature: its value and the widgets'
+        // "signed" appearances go, the empty field stays (D33).
+        let signed = inherit(*id, b"FT").as_ref().and_then(Object::as_name) == Some(b"Sig")
+            && inherit(*id, b"V").is_some();
+        if signed {
+            if d.remove(b"V").is_some() {
+                cleared_signatures = cleared_signatures.saturating_add(1);
+                changed = true;
+            }
+            if d.get(b"Subtype").and_then(Object::as_name) == Some(b"Widget")
+                && d.remove(b"AP").is_some()
+            {
+                changed = true;
+            }
         }
         if roots.contains(id) {
             if let Some(t) = name_of(src, &d)
@@ -236,6 +270,7 @@ pub(super) fn plan(
         roots,
         acro,
         renamed,
+        cleared_signatures,
     }))
 }
 

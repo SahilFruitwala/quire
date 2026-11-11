@@ -88,6 +88,8 @@ export class Pdf implements Disposable {
    * top-level field whose name an earlier input already used is renamed
    * `name_2`, `name_3`, … (`renamed-fields` notice). Attachments are kept
    * (clashing names get the same suffix, `renamed-attachments` notice).
+   * Signed signature fields are kept empty, since merging invalidates the
+   * signatures (`cleared-signatures` notice); XFA data is dropped.
    * Document JavaScript and the structure tree are dropped with notices.
    */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
