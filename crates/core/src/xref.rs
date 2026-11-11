@@ -38,6 +38,12 @@ pub struct Xref {
     pub reconstructed: bool,
     /// Byte offset of `%PDF-` (0 for conforming files).
     pub header_offset: usize,
+    /// A catalog to add as a new object when the file has none we can
+    /// reference: a direct `/Root` dictionary, or one built around a
+    /// page-tree root found by the rebuild scan.
+    pub synthetic_root: Option<Dict>,
+    /// First `/Type /Pages` dictionary without `/Parent` seen by the scan.
+    pub pages_root: Option<ObjId>,
 }
 
 impl Xref {
@@ -95,6 +101,24 @@ pub fn load(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xref
         return Err(encrypted_error(data, &xref, enc, limits));
     }
     if xref.root().is_none() {
+        let synth = match xref.trailer.get(b"Root") {
+            Some(Object::Dict(d)) if d.get(b"Pages").is_some() => Some(d.clone()),
+            _ => xref.pages_root.map(|pages| {
+                let mut d = Dict::new();
+                d.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
+                d.insert(Name::from("Pages"), Object::Ref(pages));
+                d
+            }),
+        };
+        if let Some(d) = synth {
+            diag.warn(Warning::new(
+                WarningCode::XrefReconstructed,
+                0,
+                "no referenceable document catalog; synthesized one",
+            ))?;
+            xref.synthetic_root = Some(d);
+            return Ok(xref);
+        }
         return Err(Error::new(
             ErrorKind::Xref,
             "no document catalog found, even after rebuilding the xref",
@@ -178,6 +202,8 @@ fn load_chain(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xr
         trailer,
         reconstructed: false,
         header_offset: 0,
+        synthetic_root: None,
+        pages_root: None,
     })
 }
 
@@ -455,6 +481,19 @@ fn find_from(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// Rebuild the xref by scanning for `N G obj` (Annex C.2, checklist section I).
 pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
+    let x = scan(data, limits, true)?;
+    let root_found = x.root().is_some_and(|r| x.entries.contains_key(&r.num));
+    if root_found || x.pages_root.is_some() {
+        return Ok(x);
+    }
+    // A damaged stream can hide the catalog by swallowing the bytes after
+    // it; scan again without skipping stream bodies.
+    scan(data, limits, false)
+}
+
+/// The rebuild scan. `skip_streams` jumps over stream bodies so object
+/// headers inside them are not picked up.
+fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
     // Scanning damaged bytes produces noise; recovered problems are summarised
     // by the single `xref-reconstructed` warning the caller already emitted.
     let mut scratch = Diagnostics::new(false, 0);
@@ -462,6 +501,7 @@ pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
     let mut trailer = Dict::new();
     let mut objstms = Vec::new();
     let mut catalog = None;
+    let mut pages_root = None;
 
     let mut i = 0;
     while let Some(kw) = find_from(data, i, b"obj") {
@@ -474,8 +514,12 @@ pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
         let Ok((id, obj)) = parser.parse_indirect(start, &mut |_| None) else {
             continue;
         };
-        // Skip past the object so stream bodies are not scanned for headers.
-        i = i.max(parser.pos());
+        // Skip past stream bodies so they are not scanned for headers. Other
+        // objects are not skipped: a damaged one can make the parser run far
+        // past its real end and swallow the objects that follow.
+        if skip_streams && matches!(obj, Object::Stream(_)) {
+            i = i.max(parser.pos());
+        }
         entries.insert(
             id.num,
             XrefEntry::InUse {
@@ -497,6 +541,13 @@ pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
             },
             Object::Dict(d) if d.get(b"Type").and_then(Object::as_name) == Some(b"Catalog") => {
                 catalog = Some(id)
+            }
+            Object::Dict(d)
+                if pages_root.is_none()
+                    && d.get(b"Type").and_then(Object::as_name) == Some(b"Pages")
+                    && d.get(b"Parent").is_none() =>
+            {
+                pages_root = Some(id)
             }
             _ => {}
         }
@@ -570,6 +621,8 @@ pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
         trailer,
         reconstructed: true,
         header_offset: 0,
+        synthetic_root: None,
+        pages_root,
     })
 }
 
