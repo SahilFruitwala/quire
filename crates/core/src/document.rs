@@ -722,4 +722,3 @@ impl Document {
         Ok(Arc::clone(self.page_tree.get_or_init(|| t)))
     }
 }
-
