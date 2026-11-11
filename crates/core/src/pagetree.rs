@@ -27,6 +27,8 @@ pub struct Page {
 pub struct PageTree {
     pub pages: Vec<Page>,
     pub nodes: BTreeSet<ObjId>,
+    /// How many of `pages` are blank stand-ins for missing page objects.
+    pub placeholders: usize,
 }
 
 impl Document {
@@ -51,7 +53,7 @@ impl Document {
             }
         };
         let tree = self.walk_from(root)?;
-        if tree.pages.is_empty() {
+        if tree.pages.len() == tree.placeholders {
             let scanned = self.scan_pages()?;
             if !scanned.pages.is_empty() {
                 self.warn(Warning::about(
@@ -120,11 +122,25 @@ impl Document {
                 continue;
             }
             let Some(dict) = self.get(id)?.as_dict() else {
+                if id == root {
+                    self.warn(Warning::about(
+                        WarningCode::BrokenPageTree,
+                        Some(id),
+                        "page tree root is not a dictionary",
+                    ))?;
+                    continue;
+                }
+                // A /Kids entry whose object is missing or destroyed: keep
+                // its slot as a blank page so page numbering survives.
                 self.warn(Warning::about(
                     WarningCode::BrokenPageTree,
                     Some(id),
-                    "page tree node is not a dictionary; skipped",
+                    "page object is missing or unreadable; using a blank page",
                 ))?;
+                let mut page = inherited;
+                page.insert(Name::from("Type"), Object::Name(Name::from("Page")));
+                tree.pages.push(Page { id, dict: page });
+                tree.placeholders = tree.placeholders.saturating_add(1);
                 continue;
             };
             let ty = dict.get(b"Type").and_then(Object::as_name);

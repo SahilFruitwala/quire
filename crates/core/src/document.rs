@@ -71,7 +71,7 @@ impl Document {
             Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
-        let doc = match doc.catalog_check() {
+        let doc = match doc.catalog_check(false) {
             Ok(()) => doc,
             Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => return Err(e),
             Err(e) => {
@@ -84,11 +84,60 @@ impl Document {
                 let mut xref = xref::reconstruct(&data, &opts.limits)?;
                 xref.header_offset = doc.xref.header_offset;
                 let doc = Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
-                doc.catalog_check()?;
-                doc
+                doc.catalog_check(false)?;
+                return Ok(doc);
             }
         };
-        Ok(doc)
+        // The catalog is fine but its /Pages is missing: usually part of an
+        // update chain was lost (e.g. a damaged /Prev). Rebuild by scan, but
+        // keep the rebuild only if it finds the page tree; otherwise the file
+        // simply has no tree and the loaded xref is the better one.
+        match doc.catalog_check(true) {
+            Ok(()) => Ok(doc),
+            Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => Err(e),
+            // Strict mode never rebuilds silently; the page tree walk
+            // reports the problem.
+            Err(_) if doc.strict => Ok(doc),
+            // A lost update chain leaves gaps: object numbers below /Size
+            // with no xref entry at all. A complete table (such as anything
+            // Quire writes) is trusted; a scan could only find look-alike
+            // objects inside stream data.
+            Err(_) if !doc.xref_has_gaps() => Ok(doc),
+            Err(e) => {
+                let Ok(mut xref) = xref::reconstruct(&data, &opts.limits) else {
+                    return Ok(doc);
+                };
+                xref.header_offset = doc.xref.header_offset;
+                let mut diag = doc.diag.borrow().clone();
+                diag.warn(Warning::new(
+                    WarningCode::XrefReconstructed,
+                    0,
+                    format!("{}; rebuilt xref by scan", e.message()),
+                ))?;
+                match Document::place_synthetic_root(Document::build(
+                    Arc::clone(&data),
+                    xref,
+                    &opts,
+                    diag,
+                )) {
+                    Ok(rebuilt) if rebuilt.catalog_check(true).is_ok() => Ok(rebuilt),
+                    Ok(_) | Err(_) => Ok(doc),
+                }
+            }
+        }
+    }
+
+    /// Whether some object number below trailer `/Size` has no xref entry.
+    fn xref_has_gaps(&self) -> bool {
+        let size = self
+            .xref
+            .trailer
+            .get(b"Size")
+            .and_then(Object::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+            .min(u32::try_from(self.limits.max_objects).unwrap_or(u32::MAX));
+        (1..size).any(|n| self.xref.get(n).is_none())
     }
 
     /// Give a synthesized catalog (see [`Xref::synthetic_root`]) an object
@@ -138,20 +187,31 @@ impl Document {
         }
     }
 
-    /// Ok when the trailer's /Root resolves to a dictionary.
-    fn catalog_check(&self) -> Result<()> {
-        let ok = match self.xref.root() {
-            Some(id) => self.get(id)?.as_dict().is_some(),
-            None => false,
+    /// Ok when the trailer's /Root resolves to a dictionary. With
+    /// `pages`, an indirect catalog /Pages must also resolve to a
+    /// dictionary: when it doesn't, the loaded xref usually lost part of an
+    /// update chain (e.g. a damaged /Prev), and a scan can find the tree.
+    fn catalog_check(&self, pages: bool) -> Result<()> {
+        let cat = match self.xref.root() {
+            Some(id) => self.get(id)?.as_dict(),
+            None => None,
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::new(
+        let Some(cat) = cat else {
+            return Err(Error::new(
                 ErrorKind::Xref,
                 "trailer /Root does not resolve to a catalog dictionary",
-            ))
+            ));
+        };
+        if pages
+            && let Some(Object::Ref(p)) = cat.get(b"Pages")
+            && self.get(*p)?.as_dict().is_none()
+        {
+            return Err(Error::new(
+                ErrorKind::Xref,
+                "catalog /Pages does not resolve to a dictionary",
+            ));
         }
+        Ok(())
     }
 
     /// A new document with no source bytes and an empty catalog and page
