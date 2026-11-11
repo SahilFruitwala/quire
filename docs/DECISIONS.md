@@ -216,5 +216,22 @@ Amends D25.
 - **XFA:** never carried. Dynamic XFA can't be merged page by page, and static XFA forms already have AcroForm fields, which D25 carries. The existing `dropped-acroform` notice ("XFA form data dropped") stays.
 - **Other saves:** rewriting a signed file in any other way (compress, lossy, plain save) also breaks its signatures. Only `save({ incremental: true })` (D29) keeps them. This is documented and not warned about: the file is still the user's own, unlike a merge.
 
+## D34 — Merge carries the structure tree (tagging)
+Amends D16 and D26.
+- **Pruning:** each tagged input's structure elements are pruned to the output pages.
+  - MCIDs, `/MCR` and `/OBJR` are kept when their page (own `/Pg`, or inherited from the element) is kept.
+  - An element is kept when anything below it is.
+  - An element with no content at all is kept only alongside a kept sibling, never on its own, and is dropped if its own `/Pg` is not kept.
+  - Pruned elements become null wherever else they are referenced.
+- **One root:** the kept top-level elements of every input become kids of one output `/StructTreeRoot`. Each source root maps to it, so `/P` links follow without rewriting. Each input gets its own copies of its elements, and of everything else copied for its tree, even when the same document is merged twice.
+- **ParentTree** is rebuilt with new keys, in output order: `/StructParents` of the first copy of each kept page, then `/StructParent` of its annotations, then `/ParentTreeNextKey`.
+  - A page selected twice shares one content stream, so it shares one set of MCIDs. Only its first copy is tagged; later copies are untagged content.
+  - It is written as a flat `/Nums` array.
+- **`/RoleMap` and `/ClassMap`** are merged. On a clash the first input wins, and the input gets a `dropped-struct-tree` notice naming the count.
+- **`/IDTree` is not rebuilt.** Elements keep their `/ID`, but lookup by ID is lost. It is rarely used, and it can be added if a reader needs it.
+- **`/MarkInfo << /Marked true >>`** is set only when every input is marked as tagged. A partly tagged output is not claimed as tagged.
+- `dropped-struct-tree` now also means an unreadable `/StructTreeRoot`, which is dropped.
+- **Check:** for all 23 tagged files in the corpus, pdf.js's per-page structure tree (`getStructTree`) of a whole merge, an odd-pages merge and a file merged with itself is identical to the original's matching pages. qpdf passes on every output.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
