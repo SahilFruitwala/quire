@@ -34,6 +34,12 @@ jpeg-encoder 0.7 (crates/core; JPEG encoding, D23)
   This software is based in part on the work of the Independent JPEG Group
   (the forward DCT in jpeg-encoder is derived from IJG/mozjpeg code).
 
+stringprep 0.1, unicode-normalization 0.1, unicode-bidi 0.3,
+unicode-properties 0.1 (crates/core; SASLprep of AES-256 passwords, D30)
+  https://github.com/sfackler/rust-stringprep
+  https://github.com/unicode-rs
+  License: MIT OR Apache-2.0
+
 Build and test tools (not distributed)
 --------------------------------------
 

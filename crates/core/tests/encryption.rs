@@ -203,3 +203,25 @@ fn damaged_encrypted_files_never_panic() {
         }
     }
 }
+
+/// R6 file whose passwords are "café 日本" (user) and "ABC file" (owner),
+/// both already in NFKC form. SASLprep (RFC 4013) makes equivalent
+/// spellings open it.
+#[test]
+fn saslprep_normalizes_unicode_passwords() {
+    for pw in [
+        "café 日本",             // as stored
+        "cafe\u{301} 日本",      // decomposed é
+        "café\u{A0}日本",        // no-break space maps to space
+        "ＡＢＣ ﬁle",            // full-width letters and the fi ligature (NFKC)
+        "AB\u{AD}C\u{2003}file", // soft hyphen maps to nothing, em space to space
+    ] {
+        let doc = open("encrypted-aes256-unicode.pdf", Some(pw))
+            .unwrap_or_else(|e| panic!("{pw:?}: {e:?}"));
+        assert!(!doc.pages().unwrap().is_empty());
+    }
+    for wrong in ["cafe 日本", "abc file", ""] {
+        let e = open("encrypted-aes256-unicode.pdf", Some(wrong)).unwrap_err();
+        assert_eq!(e.kind, quire_pdf::ErrorKind::Password, "{wrong:?}");
+    }
+}

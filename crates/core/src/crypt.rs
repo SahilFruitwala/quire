@@ -179,16 +179,23 @@ impl Crypt {
             5 | 6 => {
                 let oe = string(enc, b"OE").unwrap_or(&[]);
                 let ue = string(enc, b"UE").unwrap_or(&[]);
-                let pw = utf8_password(pw);
                 let r6 = r == 6;
-                if let Some(k) = modern_key(&pw, u, ue, &[], r6) {
-                    (k, Opened::User)
-                } else if let Some(k) = u.get(..48).and_then(|u48| modern_key(&pw, o, oe, u48, r6))
-                {
-                    (k, Opened::Owner)
-                } else {
-                    return Err(bad_password(password));
+                // SASLprep form first (§7.6.4.3.3), then the password as
+                // given, for files written by tools that skip SASLprep.
+                let mut found = None;
+                for pw in utf8_passwords(pw) {
+                    if let Some(k) = modern_key(&pw, u, ue, &[], r6) {
+                        found = Some((k, Opened::User));
+                    } else if let Some(k) =
+                        u.get(..48).and_then(|u48| modern_key(&pw, o, oe, u48, r6))
+                    {
+                        found = Some((k, Opened::Owner));
+                    }
+                    if found.is_some() {
+                        break;
+                    }
                 }
+                found.ok_or_else(|| bad_password(password))?
             }
             _ => {
                 return Err(encrypted(format!(
@@ -374,6 +381,19 @@ fn latin1(pw: &str) -> Vec<u8> {
     pw.chars()
         .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
         .collect()
+}
+
+/// Candidate R5/R6 password bytes: the SASLprep (RFC 4013) form, then the
+/// password as given when that differs or SASLprep rejects it.
+fn utf8_passwords(pw: &str) -> Vec<Vec<u8>> {
+    let raw = utf8_password(pw);
+    match stringprep::saslprep(pw) {
+        Ok(prepped) => {
+            let p = utf8_password(&prepped);
+            if p == raw { vec![p] } else { vec![p, raw] }
+        }
+        Err(_) => vec![raw],
+    }
 }
 
 /// R5/R6 passwords are UTF-8, at most 127 bytes (§7.6.4.3.3).
