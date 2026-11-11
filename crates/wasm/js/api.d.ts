@@ -73,6 +73,12 @@ export type PageSelection = string | number[];
 export class Pdf implements Disposable {
   private constructor();
   static open(data: Uint8Array | ArrayBuffer, opts?: OpenOptions): Pdf;
+  /**
+   * Copy pages of several documents, in order, into a new one. Outlines,
+   * named destinations and internal links are kept, pointing at the copied
+   * pages; items and links whose page is not in the output are dropped with
+   * a notice warning. Forms and the structure tree are dropped with notices.
+   */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
   readonly pageCount: number;
   readonly warnings: Warning[];
@@ -81,6 +87,7 @@ export class Pdf implements Disposable {
   [Symbol.dispose](): void;
 }
 
+/** One-shot merge (open each input, `Pdf.merge`, save, free); see `Pdf.merge`. */
 export function merge(
   inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string })[],
   opts?: OpenOptions & SaveOptions,

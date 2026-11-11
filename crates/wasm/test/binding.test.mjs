@@ -95,6 +95,43 @@ test("one-shot merge", () => {
   merge([{ data: corpus("encrypted-aes128.pdf"), password: "user" }]);
 });
 
+/** Minimal classic-xref PDF; object i+1 = bodies[i], object 1 the catalog. */
+const build = (bodies) => {
+  let out = "%PDF-1.4\n";
+  const offsets = bodies.map((b, i) => { const at = out.length; out += `${i + 1} 0 obj\n${b}\nendobj\n`; return at; });
+  const xref = out.length;
+  out += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offsets) out += `${String(o).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<</Size ${bodies.length + 1} /Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+};
+
+test("merge keeps outlines and named destinations (D24)", () => {
+  const nav = build([
+    "<</Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Dests <</two [4 0 R /Fit]>>>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 10 10]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [8 0 R]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Outlines /First 6 0 R /Last 7 0 R /Count 2>>",
+    "<</Title (One) /Parent 5 0 R /Next 7 0 R /Dest [3 0 R /Fit]>>",
+    "<</Title (Two) /Parent 5 0 R /Prev 6 0 R /Dest /two>>",
+    "<</Type /Annot /Subtype /Link /Rect [0 0 1 1] /Dest /two>>",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  const whole = merge([nav], { xref: "classic" });
+  assert.match(text(whole.bytes), /\/Outlines/);
+  assert.match(text(whole.bytes), /\(Two\)/);
+  assert.match(text(whole.bytes), /\/Dests/);
+  assert.ok(!whole.warnings.some((w) => w.code === "dropped-outlines" || w.code === "dropped-links"));
+  const first = merge([{ data: nav, pages: "1" }], { xref: "classic" });
+  assert.match(text(first.bytes), /\(One\)/);
+  assert.doesNotMatch(text(first.bytes), /\(Two\)/);
+  const codes = first.warnings.map((w) => w.code);
+  assert.ok(codes.includes("dropped-outlines") && codes.includes("dropped-links"), codes.join());
+  using back = Pdf.open(first.bytes, { strict: true });
+  assert.equal(back.pageCount, 1);
+});
+
 test("freed handle throws `freed`", () => {
   const pdf = Pdf.open(corpus("classic.pdf"));
   pdf.free();
