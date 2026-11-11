@@ -8,6 +8,7 @@ pub mod error;
 pub mod filters;
 pub mod flate;
 mod idhash;
+mod images;
 pub mod lexer;
 pub mod limits;
 mod md5;
@@ -21,6 +22,7 @@ pub mod xref;
 
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+pub use images::ImageOptions;
 pub use limits::Limits;
 pub use merge::{MergeInput, merge};
 pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};

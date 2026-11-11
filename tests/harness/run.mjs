@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true })) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true })) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -135,10 +135,21 @@ async function pageInfo(doc, i, cache, annotationMode = 1) {
   return info;
 }
 
-function comparePage(a, b) {
+// Lossy (D23) outputs: JPEG artefacts are expected, so instead of exact
+// pixels the mean absolute channel difference must stay small. That still
+// catches a blank, shifted, wrong-size or wrong-colour image.
+const LOSSY_MEAN_DIFF = 6;
+
+function comparePage(a, b, lossy = false) {
   if (a.text !== b.text) return "text differs";
   if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
   if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
+  if (lossy) {
+    let sum = 0;
+    for (let i = 0; i < a.pixels.length; i++) if (i % 4 !== 3) sum += Math.abs(a.pixels[i] - b.pixels[i]);
+    const mean = sum / (a.pixels.length * 0.75);
+    return mean > LOSSY_MEAN_DIFF ? `mean pixel difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}` : null;
+  }
   const n = pixelmatch(a.pixels, b.pixels, null, a.w, a.h, { threshold: 0 });
   return n ? `${n} pixels differ` : null;
 }
@@ -146,7 +157,7 @@ function comparePage(a, b) {
 /** Check one merged output; `sources` lists [srcDoc, srcCache, page] per output page. */
 // D16 drops form widgets on purpose; when a merge reports it, rasters are
 // compared without annotations (0 = DISABLE) so only page content is checked.
-async function checkOutput(bytes, sources, annotationMode = 1) {
+async function checkOutput(bytes, sources, annotationMode = 1, lossy = false) {
   const q = qpdfCheck(bytes);
   if (q) return q;
   const { doc, error, warnings } = await pdfjsLoad(bytes);
@@ -156,7 +167,7 @@ async function checkOutput(bytes, sources, annotationMode = 1) {
     if (doc.numPages !== sources.length) return `pdf.js page count ${doc.numPages}, expected ${sources.length}`;
     for (let i = 0; i < sources.length; i++) {
       const [srcDoc, srcCache, p] = sources[i];
-      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode));
+      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode), lossy);
       if (diff) return `page ${i + 1} (source page ${p}): ${diff}`;
     }
     return null;
@@ -289,6 +300,19 @@ async function runFile(f) {
         if (problem) fail(`compress: ${problem}`);
       } catch (e) {
         fail(`compress: ${e.code ?? ""} ${e.message}`);
+      }
+      // D23: lossy image recompression must give a valid file with the same
+      // pages and text, pages that look the same, and never a larger file
+      // than lossless compress.
+      try {
+        const lossless = pdf.save({ compress: true });
+        const out = pdf.save({ compress: true, images: true });
+        if (out.length > lossless.length) fail(`images: ${out.length} bytes > lossless ${lossless.length}`);
+        r.images = { lossless: lossless.length, lossy: out.length };
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        if (problem) fail(`images: ${problem}`);
+      } catch (e) {
+        fail(`images: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

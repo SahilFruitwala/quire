@@ -147,3 +147,28 @@ test("compress: save option and one-shot, valid and never larger", () => {
   const m = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { compress: true });
   assert.ok(m.bytes.length <= merge([corpus("classic.pdf"), corpus("objstm.pdf")]).bytes.length);
 });
+
+test("images: lossy recompression shrinks image pages and validates options", () => {
+  const bytes = corpus("image.pdf");
+  using pdf = Pdf.open(bytes);
+  const lossless = pdf.save({ compress: true });
+  const lossy = pdf.save({ compress: true, images: true });
+  assert.ok(lossy.length < lossless.length / 3, `${lossy.length} vs ${lossless.length}`);
+  using again = Pdf.open(lossy, { strict: true });
+  assert.equal(again.pageCount, 1);
+  // Keeping pixel size still re-encodes as JPEG; a lower quality is smaller.
+  const keep = pdf.save({ images: { maxDpi: null } });
+  const low = pdf.save({ images: { maxDpi: null, quality: 30 } });
+  assert.ok(low.length < keep.length && keep.length < lossless.length);
+  // One-shot compress and merge accept images.
+  assert.deepEqual(compress(bytes, { images: true }).bytes, lossy);
+  assert.ok(merge([bytes], { images: { quality: 50 } }).bytes.length < lossless.length);
+  // Files without suitable images are unchanged by the option.
+  using text = Pdf.open(corpus("classic.pdf"));
+  assert.deepEqual(text.save({ images: true }), text.save());
+  for (const bad of [{ images: "yes" }, { images: { quality: 0 } }, { images: { quality: 101 } },
+    { images: { maxDpi: 0 } }, { images: { maxDpi: 1.5 } }, { images: { dpi: 72 } }]) {
+    throwsCode(() => pdf.save(bad), "invalid-argument");
+  }
+});
+

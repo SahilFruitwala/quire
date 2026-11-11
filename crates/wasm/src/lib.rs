@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    Document, Error, ErrorKind, LimitKind, Limits, MergeInput, ObjId, OpenOptions, SaveOptions,
-    Warning,
+    Document, Error, ErrorKind, ImageOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions,
+    SaveOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -83,10 +83,22 @@ impl RawPdf {
         s
     }
 
-    pub fn save(&self, classic: bool, compress: bool) -> Result<Vec<u8>, JsValue> {
+    /// `image_quality` enables lossy image recompression (D23); `max_dpi`
+    /// 0 keeps every image's pixel size.
+    pub fn save(
+        &self,
+        classic: bool,
+        compress: bool,
+        image_quality: Option<u8>,
+        max_dpi: u32,
+    ) -> Result<Vec<u8>, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
             compress,
+            images: image_quality.map(|quality| ImageOptions {
+                quality,
+                max_dpi: (max_dpi > 0).then_some(max_dpi),
+            }),
             ..SaveOptions::default()
         };
         self.doc.save(&opts).map_err(js_err)

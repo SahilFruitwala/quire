@@ -49,7 +49,8 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress"];
+const SAVE_KEYS = ["xref", "compress", "images"];
+const IMAGE_KEYS = ["quality", "maxDpi"];
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -82,7 +83,22 @@ function saveArg(opts) {
   if (x !== "stream" && x !== "classic") throw invalid("xref must be 'stream' or 'classic'");
   const compress = opts?.compress ?? false;
   if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
-  return [x === "classic", compress];
+  // images: false/undefined = never touch image data; true = defaults;
+  // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
+  const images = opts?.images ?? false;
+  if (images === false) return [x === "classic", compress, undefined, 0];
+  if (images !== true && (typeof images !== "object" || images === null)) {
+    throw invalid("images must be a boolean or { quality?, maxDpi? }");
+  }
+  const io = images === true ? {} : images;
+  checkKeys(io, IMAGE_KEYS, "images option");
+  const quality = io.quality ?? 75;
+  if (!Number.isInteger(quality) || quality < 1 || quality > 100) throw invalid("images.quality must be an integer 1-100");
+  const maxDpi = io.maxDpi === undefined ? 150 : io.maxDpi;
+  if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
+    throw invalid("images.maxDpi must be a positive integer or null");
+  }
+  return [x === "classic", compress, quality, maxDpi ?? 0];
 }
 
 function pagesArgs(pages) {
@@ -149,8 +165,8 @@ export class Pdf {
   /** Serialise to a fresh Uint8Array. */
   save(opts) {
     const r = this.#live();
-    const [classic, compress] = saveArg(opts);
-    return call(() => r.save(classic, compress));
+    const [classic, compress, quality, maxDpi] = saveArg(opts);
+    return call(() => r.save(classic, compress, quality, maxDpi));
   }
 
   free() {
@@ -165,8 +181,9 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined && compress === undefined ? undefined : { xref, compress };
+  const { xref, compress, images, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined && images === undefined
+    ? undefined : { xref, compress, images };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -193,14 +210,15 @@ export function merge(inputs, opts) {
 }
 
 /**
- * One-shot lossless compress: open, save with `compress: true`, free.
- * Options are open options plus `xref`.
+ * One-shot compress: open, save with `compress: true`, free. Lossless unless
+ * `images` is given (lossy image recompression, D23).
+ * Options are open options plus `xref` and `images`.
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref"], "compress option");
-  const { xref, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images"], "compress option");
+  const { xref, images, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: true, images };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
