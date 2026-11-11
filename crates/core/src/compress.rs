@@ -39,6 +39,9 @@ pub(crate) fn recompress<'a>(dict: &mut Dict, raw: Cow<'a, [u8]>, cap: usize) ->
             raw
         }
         Some(true) => {
+            if already_well_compressed(&raw) {
+                return raw;
+            }
             let (plain, end) = inflate_capped(&raw, cap);
             if end != End::Complete {
                 return raw;
@@ -51,6 +54,19 @@ pub(crate) fn recompress<'a>(dict: &mut Dict, raw: Cow<'a, [u8]>, cap: usize) ->
             }
         }
         None => raw,
+    }
+}
+
+/// Whether the zlib header marks the stream as compressed at the default
+/// or maximum level (FLEVEL 2 or 3). On the tier-B corpus, recompressing
+/// those at level 9 shrank them by under 2% overall (77 KB of 5.2 MB) yet
+/// took about 70% of compress time, so they are kept as they are.
+/// Streams marked fast or fastest, or with a broken header, still go
+/// through recompression.
+fn already_well_compressed(raw: &[u8]) -> bool {
+    match raw {
+        [cmf, flg, ..] => cmf & 0x0f == 8 && flg >> 6 >= 2,
+        _ => false,
     }
 }
 
@@ -227,6 +243,26 @@ fn remap(o: &mut Object, f: &dyn Fn(u32) -> u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keeps_streams_marked_default_or_max() {
+        let plain = b"0 0 m 100 100 l S\n".repeat(200);
+        let fast = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+        assert!(!super::already_well_compressed(&fast));
+        for level in [6, 9] {
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(&plain, level);
+            assert!(super::already_well_compressed(&z));
+            let mut d = Dict::new();
+            d.insert(
+                Name::from("Filter"),
+                Object::Name(Name::from("FlateDecode")),
+            );
+            assert!(matches!(
+                recompress(&mut d, Cow::Borrowed(&z), usize::MAX),
+                Cow::Borrowed(_)
+            ));
+        }
+    }
+
     fn plain(o: Object) -> Prepared<'static> {
         Prepared::Plain(Cow::Owned(o))
     }
