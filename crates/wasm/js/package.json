@@ -1,7 +1,8 @@
 {
   "name": "@sahilfruitwala/quire",
   "version": "0.1.0",
-  "private": true,
+  "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
+  "publishConfig": { "registry": "https://npm.pkg.github.com" },
   "type": "module",
   "types": "./api.d.ts",
   "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js"],

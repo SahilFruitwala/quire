@@ -38,6 +38,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Find the merged PR's body
@@ -52,11 +54,13 @@ jobs:
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
       - name: Bump
+        id: bump
         if: env.SKIP != '1'
         run: |
           level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md")
           version=$(node scripts/version.mjs bump "$level")
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Commit and tag
         if: env.SKIP != '1'
         run: |
@@ -65,3 +69,56 @@ jobs:
           git commit -am "chore(release): v$VERSION [skip ci]"
           git tag -a "v$VERSION" -m "v$VERSION"
           git push origin HEAD:master "v$VERSION"
+
+  # Runs here rather than on the tag: a tag pushed with GITHUB_TOKEN does not
+  # trigger other workflows.
+  package:
+    name: Build, publish to GitHub Packages, attach to release
+    needs: bump
+    if: needs.bump.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.bump.outputs.version }}
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - name: Install binaryen
+        run: |
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz" | tar xz
+          echo "$HOME/tools/binaryen-version_133/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: "@sahilfruitwala"
+      - name: Build WASM package (includes the 2 MB size gate)
+        run: scripts/build-wasm.sh
+      - run: node scripts/smoke.mjs
+      - run: node --test crates/wasm/test/*.test.mjs
+      - name: npm pack
+        run: |
+          mkdir -p dist
+          npm pack ./crates/wasm/pkg --pack-destination dist
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quire-npm-v${{ env.VERSION }}
+          path: dist/*.tgz
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: npm publish dist/*.tgz
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" dist/*.tgz --title "v$VERSION" --generate-notes
