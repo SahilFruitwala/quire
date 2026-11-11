@@ -79,8 +79,9 @@ export class Pdf implements Disposable {
    * pages; items and links whose page is not in the output are dropped with
    * a notice warning. Form fields with a widget on a kept page are kept; a
    * top-level field whose name an earlier input already used is renamed
-   * `name_2`, `name_3`, … (`renamed-fields` notice). The structure tree is
-   * dropped with a notice.
+   * `name_2`, `name_3`, … (`renamed-fields` notice). Attachments are kept
+   * (clashing names get the same suffix, `renamed-attachments` notice).
+   * Document JavaScript and the structure tree are dropped with notices.
    */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
   readonly pageCount: number;

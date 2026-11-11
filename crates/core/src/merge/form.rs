@@ -205,15 +205,7 @@ pub(super) fn plan(
             if let Some(t) = name_of(src, &d)
                 && used.contains(&t)
             {
-                let mut k = 2u64;
-                let new = loop {
-                    let mut c = t.clone();
-                    c.extend_from_slice(format!("_{k}").as_bytes());
-                    if !taken.contains(&c) {
-                        break c;
-                    }
-                    k = k.saturating_add(1);
-                };
+                let new = super::unique_name(&t, |c| taken.contains(c));
                 taken.insert(new.clone());
                 d.insert(
                     Name::from("T"),

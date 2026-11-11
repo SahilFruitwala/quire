@@ -1018,3 +1018,88 @@ fn form_kid_without_parent_link_kept() {
     };
     assert_eq!(kids, annots, "the page's widget is the field's kid");
 }
+
+// ---- Attachments (D26) ----
+
+/// One page; attachment `a.txt` (content `body`) and document JavaScript.
+fn attached(body: &str) -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R /Names <</EmbeddedFiles 4 0 R /JavaScript <</Names []>>>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Names [(a.txt) 5 0 R]>>",
+        "<</Type /Filespec /F (a.txt) /UF (a.txt) /EF <</F 6 0 R>>>>",
+        &format!(
+            "<</Type /EmbeddedFile /Length {}>>\nstream\n{body}\nendstream",
+            body.len()
+        ),
+    ])
+}
+
+/// (name, embedded file content) of every attachment.
+fn attachments(doc: &Document) -> Vec<(String, Vec<u8>)> {
+    let names = doc
+        .get_key(doc.catalog().unwrap(), b"Names")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let tree = doc
+        .get_key(names, b"EmbeddedFiles")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let Ok(Object::Array(pairs)) = doc.get_key(tree, b"Names") else {
+        panic!("expected one leaf")
+    };
+    pairs
+        .chunks(2)
+        .map(|kv| {
+            let Object::String(k) = &kv[0] else { panic!() };
+            let spec = doc.resolve(&kv[1]).unwrap().as_dict().unwrap();
+            let ef = doc.get_key(spec, b"EF").unwrap().as_dict().unwrap();
+            let Object::Stream(s) = doc.get_key(ef, b"F").unwrap() else {
+                panic!()
+            };
+            (
+                String::from_utf8_lossy(&k.bytes).into_owned(),
+                doc.decoded(s).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn attachments_carried_and_renamed() {
+    let a = open(attached("one"));
+    let b = open(attached("two"));
+    let m = merge(&[whole(&a), whole(&b)]).unwrap();
+    let back = round_trip(&m);
+    assert_eq!(
+        attachments(&back),
+        vec![
+            ("a.txt".to_owned(), b"one".to_vec()),
+            ("a.txt_2".to_owned(), b"two".to_vec()),
+        ]
+    );
+    let c = codes(&m);
+    assert!(c.contains(&WarningCode::RenamedAttachments), "{c:?}");
+    // JavaScript is still dropped, with its notice naming it.
+    let warnings = m.warnings();
+    let js = warnings
+        .iter()
+        .find(|w| w.code == WarningCode::DroppedNames)
+        .unwrap();
+    assert!(js.msg.contains("JavaScript") && !js.msg.contains("EmbeddedFiles"));
+}
+
+#[test]
+fn attachments_once_per_source() {
+    let a = open(attached("one"));
+    let m = merge(&[whole(&a), whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    assert_eq!(
+        attachments(&back),
+        vec![("a.txt".to_owned(), b"one".to_vec())]
+    );
+    assert!(!codes(&m).contains(&WarningCode::RenamedAttachments));
+}

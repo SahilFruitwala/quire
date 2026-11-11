@@ -148,6 +148,7 @@ pub enum WarningCode {
     DroppedStructTree,
     DroppedLinks,
     RenamedFields,
+    RenamedAttachments,
     Decrypted,
 }
 
@@ -185,6 +186,7 @@ impl WarningCode {
             WarningCode::DroppedStructTree => "dropped-struct-tree",
             WarningCode::DroppedLinks => "dropped-links",
             WarningCode::RenamedFields => "renamed-fields",
+            WarningCode::RenamedAttachments => "renamed-attachments",
             WarningCode::Decrypted => "decrypted",
         }
     }
@@ -199,6 +201,7 @@ impl WarningCode {
                 | WarningCode::DroppedStructTree
                 | WarningCode::DroppedLinks
                 | WarningCode::RenamedFields
+                | WarningCode::RenamedAttachments
                 | WarningCode::Decrypted
         )
     }
