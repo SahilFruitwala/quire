@@ -92,3 +92,70 @@ mod tests {
         assert_eq!(inflate_capped(&raw, usize::MAX).0, b"no zlib header here");
     }
 }
+
+/// zlib-compress `input` at level 6. Output is identical to
+/// `miniz_oxide::deflate::compress_to_vec_zlib(input, 6)`, but the
+/// compressor (a few hundred KiB of tables) is reused per thread instead of
+/// allocated for every stream: a split writes several streams per file.
+pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        static COMP: RefCell<Option<Box<CompressorOxide>>> = const { RefCell::new(None) };
+    }
+    COMP.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return miniz_oxide::deflate::compress_to_vec_zlib(input, 6);
+        };
+        let comp = slot.get_or_insert_with(|| {
+            Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(
+                6, 1, 0,
+            )))
+        });
+        comp.reset();
+        let mut out = vec![0u8; (input.len() / 2).max(64)];
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        while let (Some(src), Some(dst)) = (input.get(in_pos..), out.get_mut(out_pos..)) {
+            let (status, n_in, n_out) = compress(comp, src, dst, TDEFLFlush::Finish);
+            in_pos = in_pos.saturating_add(n_in);
+            out_pos = out_pos.saturating_add(n_out);
+            match status {
+                TDEFLStatus::Done => {
+                    out.truncate(out_pos);
+                    return out;
+                }
+                TDEFLStatus::Okay => {
+                    if out.len().saturating_sub(out_pos) < 30 {
+                        out.resize(out.len().saturating_mul(2), 0);
+                    }
+                }
+                _ => break,
+            }
+        }
+        // Not expected; fall back to the allocating path.
+        **comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
+        miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+    })
+}
+
+#[cfg(test)]
+mod deflate_tests {
+    use super::deflate_zlib;
+
+    #[test]
+    fn matches_miniz_and_reuse_is_clean() {
+        let big: Vec<u8> = (0u32..200_000)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let text = b"BT /F1 12 Tf 72 712 Td (Hello) Tj ET\n".repeat(500);
+        for input in [&b""[..], b"a", &text, &big, &text] {
+            assert_eq!(
+                deflate_zlib(input),
+                miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+            );
+        }
+    }
+}
