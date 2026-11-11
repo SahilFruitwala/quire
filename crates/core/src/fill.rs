@@ -90,10 +90,10 @@ const MAX_NODES: usize = 1_000_000;
 const MAX_DEPTH: usize = 64;
 
 /// A terminal field located in the document.
-struct Located {
-    id: ObjId,
-    name: String,
-    widgets: Vec<ObjId>,
+pub(crate) struct Located {
+    pub(crate) id: ObjId,
+    pub(crate) name: String,
+    pub(crate) widgets: Vec<ObjId>,
 }
 
 impl Document {
@@ -312,7 +312,7 @@ impl Document {
         self.get(id).ok().and_then(Object::as_dict)
     }
 
-    fn acroform(&self) -> Option<Dict> {
+    pub(crate) fn acroform(&self) -> Option<Dict> {
         let cat = self.catalog().ok()?;
         self.get_key(cat, b"AcroForm")
             .ok()
@@ -320,7 +320,7 @@ impl Document {
             .cloned()
     }
 
-    fn locate_fields(&self) -> Result<Vec<Located>> {
+    pub(crate) fn locate_fields(&self) -> Result<Vec<Located>> {
         let Some(acro) = self.acroform() else {
             return Ok(Vec::new());
         };

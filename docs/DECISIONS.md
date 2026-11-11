@@ -178,5 +178,14 @@ Amends D21.
 - **Cost:** four MIT/Apache-2.0 crates (`stringprep`, `unicode-normalization`, `unicode-bidi`, `unicode-properties`). The WASM bundle grows 704 → 851 KB raw, 228 → 292 KB brotli (+63 KB), mostly NFKC tables. That is a lot for a rare case. If it matters for filemite, a later option is a cut-down normalizer covering only the compatibility mappings that show up in passwords.
 - **Test:** tier-A `encrypted-aes256-unicode.pdf` (user "café 日本", owner "ABC file", both already NFKC) opens with a decomposed é, a no-break space, full-width letters with the ﬁ ligature, and a soft hyphen with an em space. Near misses still throw `password`.
 
+## D31 — Flatten form fields
+Amends D28.
+- `Document::flatten(names)` / `pdf.flatten({ fields })`: all widgets, or the widgets of the named terminal fields. Each widget's normal appearance (`/AP /N`, or the `/AS` entry of a state dictionary) is drawn as a form XObject with the matrix that maps its `/Matrix`-transformed `/BBox` onto `/Rect`. The page's existing content is wrapped in `q` … `Q` first, so an unbalanced graphics state can't move the drawn widgets.
+- Widgets that are hidden or no-view (`/F` bits 2 and 6), or have no usable appearance (no `/AP`, no `/BBox`, empty box), are removed without drawing. The print flag is not checked: flatten is for what a viewer shows.
+- Annotations that are not widgets stay as they are; flattening markup is left for a later ticket if wanted.
+- Fields: flattening everything removes `/AcroForm`. Flattening a chosen set removes those fields and any parents left with no kids. `/AcroForm` is removed once `/Fields` is empty. Unknown names throw `invalid-argument`.
+- **Check:** all 6 corpus forms filled then flattened pass qpdf and pdf.js. Checked by eye on the LibreOffice form: text, checkboxes and radios are drawn where the widgets were.
+- **Known gap (D28, not flatten):** text in very short fields (under ~12 pt) is placed a little low and clipped.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

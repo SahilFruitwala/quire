@@ -178,6 +178,22 @@ impl RawPdf {
         doc.set_field(&name, value).map_err(js_err)
     }
 
+    /// Flatten form fields (D31): the named fields, or every widget when
+    /// `names` is absent. Returns `{"drawn":n,"removed":n}`.
+    pub fn flatten(&mut self, names: Option<Vec<String>>) -> Result<String, JsValue> {
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        let r = doc.flatten(names.as_deref()).map_err(js_err)?;
+        Ok(format!(
+            "{{\"drawn\":{},\"removed\":{}}}",
+            r.drawn, r.removed
+        ))
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();

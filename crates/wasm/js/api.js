@@ -220,6 +220,18 @@ export class Pdf {
     for (const [k, v] of Object.entries(values)) this.setField(k, v);
   }
 
+  /**
+   * Flatten form fields into the page content (D31): every widget, or only
+   * the fields named in `opts.fields`. Returns `{ drawn, removed }`.
+   */
+  flatten(opts = {}) {
+    const r = this.#live();
+    if (opts === null || typeof opts !== "object") throw invalid("flatten takes { fields? }");
+    const names = opts.fields;
+    if (names !== undefined && !(Array.isArray(names) && names.every((n) => typeof n === "string"))) throw invalid("fields must be an array of strings");
+    return JSON.parse(call(() => r.flatten(names)));
+  }
+
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }

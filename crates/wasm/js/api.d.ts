@@ -108,6 +108,14 @@ export class Pdf implements Disposable {
   setField(name: string, value: string | boolean | string[]): void;
   /** `setField` for each entry. */
   fill(values: Record<string, string | boolean | string[]>): void;
+  /**
+   * Draw form widgets' appearances into the page content and remove the
+   * widgets and fields: all of them, or the fields named in `fields`.
+   * Hidden widgets and widgets without an appearance are removed without
+   * drawing. Other annotations are untouched; `/AcroForm` goes when no
+   * field is left. Unknown names throw `invalid-argument`.
+   */
+  flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;

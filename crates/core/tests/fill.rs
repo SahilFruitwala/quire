@@ -60,7 +60,7 @@ fn form() -> Document {
         w("/FT /Btn /Ff 65536 /T (go)"),
         "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>".to_owned(),
         String::new(), String::new(), String::new(),
-        "<</Length 0>>\nstream\n\nendstream".to_owned(),
+        "<</BBox [0 0 10 10] /Length 0>>\nstream\n\nendstream".to_owned(),
     ];
     let refs: Vec<&str> = bodies
         .iter()
@@ -275,4 +275,96 @@ fn errors() {
     )
     .unwrap();
     assert!(plain.fields().unwrap().is_empty());
+}
+
+fn content(doc: &Document) -> String {
+    let p = &doc.pages().unwrap()[0];
+    let mut out = String::new();
+    let c = doc.get_key(&p.dict, b"Contents").unwrap();
+    let items = match c {
+        Object::Array(a) => a.clone(),
+        other => vec![other.clone()],
+    };
+    for i in items {
+        if let Object::Stream(s) = doc.resolve(&i).unwrap() {
+            out.push_str(&String::from_utf8_lossy(&doc.decoded(s).unwrap()));
+        }
+    }
+    out
+}
+
+#[test]
+fn flatten_all() {
+    let mut doc = form();
+    doc.set_field("name", FieldValue::Text("Ada".into()))
+        .unwrap();
+    doc.set_field("agree", FieldValue::Checked(true)).unwrap();
+    let r = doc.flatten(None).unwrap();
+    // name gets an appearance, agree/size widgets have state appearances
+    // (Off included); the rest have none.
+    assert_eq!(r.drawn, 2);
+    assert_eq!(r.removed, 8);
+    let doc = reopen(&doc);
+    assert!(doc.fields().unwrap().is_empty());
+    assert!(doc.catalog().unwrap().get(b"AcroForm").is_none());
+    let p = &doc.pages().unwrap()[0];
+    assert!(p.dict.get(b"Annots").is_none());
+    let c = content(&doc);
+    assert!(c.starts_with("q\n"), "{c}");
+    assert_eq!(c.matches(" Do Q").count(), 2, "{c}");
+    assert!(c.contains("q 20 0 0 3 10 10 cm /QFlat2 Do Q"), "{c}");
+    // Rect [10 10 210 40] over the generated 200x30 BBox: identity scale.
+    assert!(c.contains("q 1 0 0 1 10 10 cm /QFlat1 Do Q"), "{c}");
+}
+
+#[test]
+fn flatten_some() {
+    let mut doc = form();
+    doc.set_field("size", FieldValue::Text("l".into())).unwrap();
+    let r = doc
+        .flatten(Some(&["size".to_owned(), "go".to_owned()]))
+        .unwrap();
+    assert_eq!((r.drawn, r.removed), (2, 1));
+    let doc = reopen(&doc);
+    let names: Vec<String> = doc.fields().unwrap().into_iter().map(|f| f.name).collect();
+    assert_eq!(
+        names,
+        ["name", "notes", "pin", "pw", "agree", "colour", "tags"]
+    );
+    let p = &doc.pages().unwrap()[0];
+    let Object::Array(a) = doc.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    assert_eq!(a.len(), 7);
+    let mut doc = doc;
+    let e = doc.flatten(Some(&["nope".to_owned()])).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+}
+
+#[test]
+fn flatten_keeps_markup_skips_hidden_and_maps_bbox() {
+    let bodies = [
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R 5 0 R]>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 7 0 R /Resources <</XObject <</QFlat1 8 0 R>>>> /Annots [4 0 R 5 0 R 6 0 R]>>",
+        "<</Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [100 100 120 140] /AP <</N 8 0 R>>>>",
+        "<</Type /Annot /Subtype /Widget /FT /Tx /T (b) /F 2 /Rect [0 0 10 10] /AP <</N 8 0 R>>>>",
+        "<</Type /Annot /Subtype /Text /Rect [0 0 20 20]>>",
+        "<</Length 2>>\nstream\nq\n\nendstream",
+        "<</Type /XObject /Subtype /Form /BBox [0 0 40 20] /Matrix [0 1 -1 0 0 0] /Length 0>>\nstream\n\nendstream",
+    ];
+    let mut doc = Document::open(build(&bodies), OpenOptions::default()).unwrap();
+    let r = doc.flatten(None).unwrap();
+    assert_eq!((r.drawn, r.removed), (1, 1));
+    let doc = reopen(&doc);
+    let p = &doc.pages().unwrap()[0];
+    let Object::Array(a) = doc.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    assert_eq!(a.len(), 1);
+    let c = content(&doc);
+    // Unbalanced original `q` is closed before the appearances.
+    assert!(c.starts_with("q\nq\n\nQ\n"), "{c:?}");
+    // BBox rotated by the Matrix spans x∈[-20,0], y∈[0,40]; Rect is 20x40.
+    assert!(c.contains("q 1 0 0 1 120 100 cm /QFlat2 Do Q"), "{c}");
 }

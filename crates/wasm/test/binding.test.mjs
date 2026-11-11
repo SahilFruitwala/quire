@@ -284,6 +284,12 @@ test("form fields: list, set, fill (D28)", () => {
   assert.throws(() => back.setField("nope", "y"), { code: "invalid-argument" });
   assert.throws(() => back.setField("name", 3), { code: "invalid-argument" });
   assert.throws(() => back.setField("name", true), { code: "invalid-argument" });
+  assert.throws(() => back.flatten({ fields: ["nope"] }), { code: "invalid-argument" });
+  assert.deepEqual(back.flatten({ fields: ["name"] }), { drawn: 1, removed: 0 });
+  assert.deepEqual(back.fields.map((f) => f.name), ["ok"]);
+  assert.deepEqual(back.flatten(), { drawn: 0, removed: 1 });
+  using flat = Pdf.open(back.save());
+  assert.deepEqual(flat.fields, []);
 });
 
 test("incremental save keeps the original bytes (D29)", () => {
