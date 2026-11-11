@@ -253,13 +253,12 @@ fn links_remapped_or_dropped() {
         "remapped to new page 2"
     );
     let c = codes(&m);
-    for code in [
-        WarningCode::DroppedLinks,
-        WarningCode::DroppedOutlines,
-        WarningCode::DroppedAcroform,
-        WarningCode::DroppedNames,
-    ] {
+    for code in [WarningCode::DroppedLinks, WarningCode::DroppedAcroform] {
         assert!(c.contains(&code), "{code:?} in {c:?}");
+    }
+    // The outline has no items and the name dictionary is empty: nothing lost.
+    for code in [WarningCode::DroppedOutlines, WarningCode::DroppedNames] {
+        assert!(!c.contains(&code), "{code:?} in {c:?}");
     }
 }
 
@@ -320,7 +319,7 @@ fn notices_do_not_fail_strict_mode() {
     )
     .unwrap();
     let m = merge(&[whole(&a)]).unwrap();
-    assert!(codes(&m).contains(&WarningCode::DroppedOutlines));
+    assert!(codes(&m).contains(&WarningCode::DroppedAcroform));
 }
 
 #[test]
@@ -425,4 +424,316 @@ fn missing_page_object_merges_as_blank_page() {
     assert_eq!(pages.len(), 2);
     assert!(pages[1].dict.get(b"MediaBox").is_some());
     assert!(codes(&merged).contains(&WarningCode::MissingMediaBox));
+}
+
+/// Outlines, named destinations (name tree and 1.1 /Dests) and links
+/// through names (D24). Pages are 3, 4, 5.
+fn navigated() -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names <</Dests 11 0 R /JavaScript <</Names []>>>> /Dests 12 0 R /PageMode /UseOutlines>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 100 100]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [13 0 R 14 0 R]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /Outlines /First 7 0 R /Last 9 0 R /Count 4>>",
+        "<</Title (Ch1) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] /First 10 0 R /Last 10 0 R /Count 1>>",
+        "<</Title (Ch2) /Parent 6 0 R /Prev 7 0 R /Next 9 0 R /A <</S /GoTo /D (ch2)>> /C [1 0 0] /F 2>>",
+        "<</Title (Ch3) /Parent 6 0 R /Prev 8 0 R /Dest /ch3 /First 15 0 R /Last 15 0 R /Count -1>>",
+        "<</Title (Sec1.1) /Parent 7 0 R /Dest [4 0 R /XYZ 0 100 0]>>",
+        "<</Kids [16 0 R]>>",
+        "<</ch3 [5 0 R /Fit]>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 1 1] /Dest (ch2)>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 1 1] /A <</S /GoTo /D /ch3>>>>",
+        "<</Title (Web) /Parent 9 0 R /A <</S /URI /URI (https://example.com)>>>>",
+        "<</Limits [(ch2) (ch2)] /Names [(ch2) <</D [4 0 R /Fit]>>]>>",
+    ])
+}
+
+/// (title, item dict) of the outline items under `parent`, in order.
+fn outline_items(doc: &Document, parent: &Dict) -> Vec<(String, Dict)> {
+    let mut items = Vec::new();
+    let mut cur = parent.get(b"First").cloned();
+    while let Some(Object::Ref(id)) = cur {
+        let d = doc.get(id).unwrap().as_dict().unwrap().clone();
+        assert!(items.len() < 100, "outline loop");
+        let title = match d.get(b"Title") {
+            Some(Object::String(s)) => String::from_utf8_lossy(&s.bytes).into_owned(),
+            other => panic!("title {other:?}"),
+        };
+        cur = d.get(b"Next").cloned();
+        items.push((title, d));
+    }
+    items
+}
+
+fn outline_root(doc: &Document) -> Dict {
+    let cat = doc.catalog().unwrap();
+    doc.get_key(cat, b"Outlines")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone()
+}
+
+/// Page object of an explicit destination (`/Dest` or GoTo `/A /D`).
+fn dest_page(doc: &Document, item: &Dict) -> Option<quire_pdf::ObjId> {
+    let dest = match item.get(b"Dest") {
+        Some(d) => doc.resolve(d).unwrap().clone(),
+        None => {
+            let a = doc.get_key(item, b"A").ok()?.as_dict()?.clone();
+            doc.resolve(a.get(b"D")?).unwrap().clone()
+        }
+    };
+    match dest {
+        Object::Array(a) => a.first().and_then(Object::as_ref_id),
+        other => panic!("destination not explicit: {other:?}"),
+    }
+}
+
+/// Sorted (name, page) pairs of the output's /Names /Dests tree.
+fn dest_names(doc: &Document) -> Vec<(String, quire_pdf::ObjId)> {
+    let cat = doc.catalog().unwrap();
+    let Ok(names) = doc.get_key(cat, b"Names") else {
+        return Vec::new();
+    };
+    let names = names.as_dict().unwrap();
+    let mut out = Vec::new();
+    let mut stack = vec![names.get(b"Dests").unwrap().clone()];
+    while let Some(node) = stack.pop() {
+        let d = doc.resolve(&node).unwrap().as_dict().unwrap().clone();
+        if let Ok(Object::Array(kids)) = doc.get_key(&d, b"Kids") {
+            stack.extend(kids.iter().rev().cloned());
+        }
+        if let Ok(Object::Array(pairs)) = doc.get_key(&d, b"Names") {
+            for pair in pairs.chunks(2) {
+                let Object::String(k) = &pair[0] else {
+                    panic!()
+                };
+                let Object::Array(a) = doc.resolve(&pair[1]).unwrap() else {
+                    panic!("explicit array expected")
+                };
+                out.push((
+                    String::from_utf8_lossy(&k.bytes).into_owned(),
+                    a[0].as_ref_id().unwrap(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn outlines_and_names_carried_whole() {
+    let a = open(navigated());
+    let m = merge(&[whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    let pages: Vec<_> = back.pages().unwrap().iter().map(|p| p.id).collect();
+    let root = outline_root(&back);
+    assert_eq!(root.get(b"Count"), Some(&Object::Integer(4)));
+    let top = outline_items(&back, &root);
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["Ch1", "Ch2", "Ch3"]);
+    assert_eq!(dest_page(&back, &top[0].1), Some(pages[0]));
+    assert_eq!(
+        dest_page(&back, &top[1].1),
+        Some(pages[1]),
+        "named via tree"
+    );
+    assert_eq!(
+        dest_page(&back, &top[2].1),
+        Some(pages[2]),
+        "named via /Dests"
+    );
+    assert_eq!(top[1].1.get(b"F"), Some(&Object::Integer(2)), "style kept");
+    assert!(top[1].1.get(b"C").is_some(), "colour kept");
+    // Ch1 open with one child, Ch3 closed with one child.
+    assert_eq!(top[0].1.get(b"Count"), Some(&Object::Integer(1)));
+    assert_eq!(top[2].1.get(b"Count"), Some(&Object::Integer(-1)));
+    let sec = outline_items(&back, &top[0].1);
+    assert_eq!(sec.len(), 1);
+    assert_eq!(dest_page(&back, &sec[0].1), Some(pages[1]));
+    let web = outline_items(&back, &top[2].1);
+    assert_eq!(web[0].0, "Web");
+    assert!(web[0].1.get(b"A").is_some(), "URI action kept");
+    // Parent and sibling links.
+    let first_id = root.get(b"First").and_then(Object::as_ref_id).unwrap();
+    let last_id = root.get(b"Last").and_then(Object::as_ref_id).unwrap();
+    assert_eq!(
+        top[1].1.get(b"Prev").and_then(Object::as_ref_id),
+        Some(first_id)
+    );
+    assert_eq!(
+        top[1].1.get(b"Next").and_then(Object::as_ref_id),
+        Some(last_id)
+    );
+    assert!(top[0].1.get(b"Prev").is_none());
+    assert!(top[2].1.get(b"Next").is_none());
+
+    // Links through names now point straight at the pages.
+    let all = back.pages().unwrap();
+    let Object::Array(annots) = back.get_key(&all[0].dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let annots: Vec<_> = annots
+        .iter()
+        .map(|a| back.resolve(a).unwrap().as_dict().unwrap().clone())
+        .collect();
+    assert_eq!(annots.len(), 2);
+    assert_eq!(dest_page(&back, &annots[0]), Some(pages[1]));
+    assert_eq!(dest_page(&back, &annots[1]), Some(pages[2]));
+
+    assert_eq!(
+        dest_names(&back),
+        [("ch2".to_owned(), pages[1]), ("ch3".to_owned(), pages[2])]
+    );
+    let cat = back.catalog().unwrap();
+    assert_eq!(
+        cat.get(b"PageMode").and_then(Object::as_name),
+        Some(&b"UseOutlines"[..])
+    );
+    let c = codes(&m);
+    assert!(!c.contains(&WarningCode::DroppedOutlines), "{c:?}");
+    assert!(!c.contains(&WarningCode::DroppedLinks), "{c:?}");
+    assert!(
+        m.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::DroppedNames && w.msg.contains("JavaScript")),
+        "other name trees still dropped with a notice"
+    );
+}
+
+#[test]
+fn outlines_pruned_to_selection() {
+    let a = open(navigated());
+    // Pages 1 and 3: Sec1.1 and Ch2 (page 2) go, so does the link to ch2.
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0, 2]),
+    }])
+    .unwrap();
+    let back = round_trip(&m);
+    let pages: Vec<_> = back.pages().unwrap().iter().map(|p| p.id).collect();
+    let root = outline_root(&back);
+    let top = outline_items(&back, &root);
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["Ch1", "Ch3"]);
+    assert!(top[0].1.get(b"First").is_none(), "Ch1 lost its only child");
+    assert!(top[0].1.get(b"Count").is_none());
+    assert_eq!(dest_page(&back, &top[1].1), Some(pages[1]));
+    assert_eq!(root.get(b"Count"), Some(&Object::Integer(2)));
+    assert_eq!(dest_names(&back), [("ch3".to_owned(), pages[1])]);
+    let all = back.pages().unwrap();
+    let Object::Array(annots) = back.get_key(&all[0].dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    assert_eq!(annots.len(), 1);
+    let c = codes(&m);
+    assert!(c.contains(&WarningCode::DroppedOutlines), "{c:?}");
+    assert!(c.contains(&WarningCode::DroppedLinks), "{c:?}");
+}
+
+#[test]
+fn heading_without_target_kept_for_its_children() {
+    let a = open(navigated());
+    // Page 1 only: Ch3's page is gone but its URI child stays, so Ch3 stays
+    // without a destination.
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0]),
+    }])
+    .unwrap();
+    let back = round_trip(&m);
+    let top = outline_items(&back, &outline_root(&back));
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["Ch1", "Ch3"]);
+    assert!(top[1].1.get(b"Dest").is_none() && top[1].1.get(b"A").is_none());
+    assert_eq!(outline_items(&back, &top[1].1)[0].0, "Web");
+}
+
+#[test]
+fn outlines_of_several_inputs_concatenated() {
+    let a = open(navigated());
+    let b = open(navigated());
+    let m = merge(&[whole(&a), whole(&b)]).unwrap();
+    let back = round_trip(&m);
+    let pages: Vec<_> = back.pages().unwrap().iter().map(|p| p.id).collect();
+    assert_eq!(pages.len(), 6);
+    let root = outline_root(&back);
+    assert_eq!(root.get(b"Count"), Some(&Object::Integer(8)));
+    let top = outline_items(&back, &root);
+    assert_eq!(top.len(), 6);
+    assert_eq!(dest_page(&back, &top[3].1), Some(pages[3]), "second copy");
+    assert_eq!(dest_page(&back, &top[4].1), Some(pages[4]));
+    // Second input's links go to its own pages, even through names.
+    let all = back.pages().unwrap();
+    let Object::Array(annots) = back.get_key(&all[3].dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let link = back.resolve(&annots[0]).unwrap().as_dict().unwrap().clone();
+    assert_eq!(dest_page(&back, &link), Some(pages[4]));
+    // Names: the first input wins, with a notice.
+    assert_eq!(
+        dest_names(&back),
+        [("ch2".to_owned(), pages[1]), ("ch3".to_owned(), pages[2])]
+    );
+    assert!(
+        m.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::DroppedNames && w.msg.contains("already used"))
+    );
+}
+
+#[test]
+fn same_document_twice_keeps_links_per_copy() {
+    let a = open(navigated());
+    let m = merge(&[whole(&a), whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    let pages = back.pages().unwrap();
+    for (first, target) in [(0usize, 1usize), (3, 4)] {
+        let Object::Array(annots) = back.get_key(&pages[first].dict, b"Annots").unwrap() else {
+            panic!()
+        };
+        let link = back.resolve(&annots[0]).unwrap().as_dict().unwrap().clone();
+        assert_eq!(dest_page(&back, &link), Some(pages[target].id));
+    }
+    assert_eq!(outline_items(&back, &outline_root(&back)).len(), 6);
+}
+
+#[test]
+fn outline_cycles_terminate() {
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /Outlines 4 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 10 10]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /Outlines /First 5 0 R>>",
+        "<</Title (A) /Next 6 0 R /First 5 0 R /Dest [3 0 R /Fit] /Count 3>>",
+        "<</Title (B) /Next 5 0 R /First 4 0 R /Dest [3 0 R /Fit]>>",
+    ]));
+    let m = merge(&[whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    let top = outline_items(&back, &outline_root(&back));
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["A", "B"]);
+}
+
+#[test]
+fn many_names_make_a_balanced_tree() {
+    let mut bodies = vec![
+        "<</Type /Catalog /Pages 2 0 R /Dests 4 0 R>>".to_owned(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 10 10]>>".to_owned(),
+        "<</Type /Page /Parent 2 0 R>>".to_owned(),
+    ];
+    let mut dests = String::from("<<");
+    for i in 0..200 {
+        dests.push_str(&format!("/n{i:03} [3 0 R /Fit] "));
+    }
+    dests.push_str(">>");
+    bodies.push(dests);
+    let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let a = open(build(&refs));
+    let m = merge(&[whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    let names = dest_names(&back);
+    assert_eq!(names.len(), 200);
+    assert!(names.windows(2).all(|w| w[0].0 < w[1].0), "sorted");
 }

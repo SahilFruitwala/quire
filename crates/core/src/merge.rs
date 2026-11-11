@@ -4,9 +4,12 @@
 //! sharing objects that pages of that source share. References into a
 //! source's page tree are never followed: a reference to a selected page
 //! becomes a reference to its copy, any other page-tree reference becomes
-//! null. Inherited attributes are flattened onto each page, the output gets
-//! a fresh balanced page tree, and document-level data outside the skeleton
-//! (outlines, forms, names, structure tree) is dropped with notices.
+//! null. Inherited attributes are flattened onto each page and the output
+//! gets a fresh balanced page tree. Outlines, named destinations and
+//! internal links are carried (D24, see [`nav`]); forms, other name trees
+//! and the structure tree are dropped with notices.
+
+mod nav;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -51,6 +54,8 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut max_version: Option<Vec<u8>> = None;
     let mut oc: Option<Dict> = None;
     let mut shared: Vec<(&Document, BTreeMap<ObjId, ObjId>)> = Vec::new();
+    let mut outline_tops: Vec<nav::TopItem> = Vec::new();
+    let mut dests: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
 
     for (n, input) in inputs.iter().enumerate() {
         let src = input.doc;
@@ -73,6 +78,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                 .collect::<Result<_>>()?,
         };
         let mut copier = Copier::new(src, &tree.nodes);
+        copier.names = nav::named_dests(src);
         // Objects (fonts, images, content) already copied from this same
         // document by an earlier input are reused, not written twice.
         if let Some((_, m)) = shared.iter().find(|(d, _)| std::ptr::eq(*d, src)) {
@@ -103,18 +109,54 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
         }
 
         let cat = src.catalog()?;
+        let (tops, dropped_items) = nav::copy_outlines(&mut copier, &mut out, cat)?;
+        copier.drain(&mut out)?;
+        outline_tops.extend(tops);
+        if dropped_items > 0 {
+            out.warn(Warning::about(
+                WarningCode::DroppedOutlines,
+                None,
+                format!(
+                    "input {}: {dropped_items} outline item(s) dropped (target page not in output)",
+                    n.saturating_add(1)
+                ),
+            ))?;
+        }
+        let mut clashes = 0usize;
+        for (name, arr) in std::mem::take(&mut copier.names) {
+            if !matches!(arr.first(), Some(Object::Ref(p)) if copier.page_map.contains_key(p)) {
+                continue;
+            }
+            if dests.contains_key(&name) {
+                clashes = clashes.saturating_add(1);
+                continue;
+            }
+            let copied = copier.copy(&Object::Array(arr), &mut out)?;
+            dests.insert(name, copied);
+        }
+        copier.drain(&mut out)?;
+        if clashes > 0 {
+            out.warn(Warning::about(
+                WarningCode::DroppedNames,
+                None,
+                format!(
+                    "input {}: {clashes} named destination(s) dropped (name already used by an earlier input; links to them still work)",
+                    n.saturating_add(1)
+                ),
+            ))?;
+        }
         if let Some(props) = cat.get(b"OCProperties") {
             let copied = copier.copy(props, &mut out)?;
             copier.drain(&mut out)?;
             merge_oc(&mut oc, &out, &copied);
         }
-        note_dropped(&out, cat, n)?;
+        note_dropped(src, &out, cat, n)?;
         if copier.dropped_links > 0 {
             out.warn(Warning::about(
                 WarningCode::DroppedLinks,
                 None,
                 format!(
-                    "input {}: {} link annotation(s) dropped (target page not in output, or named destination)",
+                    "input {}: {} link annotation(s) dropped (target page not in output)",
                     n.saturating_add(1),
                     copier.dropped_links
                 ),
@@ -142,6 +184,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             for key in CARRIED {
                 if let Some(v) = cat.get(key) {
                     if key == b"PageMode" && v.as_name() == Some(b"UseOutlines") {
+                        // Kept below only if the output has an outline.
                         continue;
                     }
                     carried.insert(Name::new(key), copier.copy(v, &mut out)?);
@@ -170,6 +213,34 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     }
 
     build_tree(&mut out, leaves)?;
+    let outline_root = nav::write_outline_root(&mut out, outline_tops)?;
+    let dest_tree = nav::write_name_tree(&mut out, dests)?;
+    let first_mode_outlines = inputs
+        .first()
+        .and_then(|i| i.doc.catalog().ok())
+        .and_then(|c| c.get(b"PageMode"))
+        .and_then(Object::as_name)
+        == Some(b"UseOutlines");
+    {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            if let Some(o) = outline_root {
+                c.insert(Name::from("Outlines"), Object::Ref(o));
+                if first_mode_outlines {
+                    c.insert(
+                        Name::from("PageMode"),
+                        Object::Name(Name::from("UseOutlines")),
+                    );
+                }
+            }
+            if let Some(t) = dest_tree {
+                let mut names = Dict::new();
+                names.insert(Name::from("Dests"), Object::Ref(t));
+                c.insert(Name::from("Names"), Object::Dict(names));
+            }
+            out.set(root, Object::Dict(c));
+        }
+    }
     if let Some(oc) = oc {
         let root = ObjId::new(1, 0);
         if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
@@ -289,24 +360,35 @@ fn input_version(src: &Document) -> Option<Vec<u8>> {
     header.max(cat)
 }
 
-fn note_dropped(out: &Document, cat: &Dict, n: usize) -> Result<()> {
-    let items: [(&[u8], WarningCode, &str); 5] = [
-        (
-            b"Outlines",
-            WarningCode::DroppedOutlines,
-            "outlines (bookmarks)",
-        ),
+fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<()> {
+    // Name trees other than /Dests (attachments, JavaScript, …).
+    let other_names: Vec<String> = match cat.get(b"Names").map(|v| src.resolve(v)) {
+        Some(Ok(Object::Dict(d))) => d
+            .iter()
+            .map(|(k, _)| k.as_bytes())
+            .filter(|k| *k != b"Dests")
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect(),
+        Some(_) => vec!["(unreadable)".to_owned()],
+        None => Vec::new(),
+    };
+    if !other_names.is_empty() {
+        out.warn(Warning::about(
+            WarningCode::DroppedNames,
+            None,
+            format!(
+                "input {}: name trees dropped: {}",
+                n.saturating_add(1),
+                other_names.join(", ")
+            ),
+        ))?;
+    }
+    let items: [(&[u8], WarningCode, &str); 2] = [
         (
             b"AcroForm",
             WarningCode::DroppedAcroform,
             "interactive form",
         ),
-        (
-            b"Names",
-            WarningCode::DroppedNames,
-            "name trees (named destinations, attachments, JavaScript)",
-        ),
-        (b"Dests", WarningCode::DroppedNames, "named destinations"),
         (
             b"StructTreeRoot",
             WarningCode::DroppedStructTree,
@@ -392,6 +474,11 @@ struct Copier<'s> {
     queue: VecDeque<(ObjId, ObjId)>,
     dropped_links: usize,
     dropped_widgets: usize,
+    /// Named destinations of the source (D24), as explicit arrays.
+    names: BTreeMap<Vec<u8>, Vec<Object>>,
+    /// Source objects written with a different value (links whose
+    /// destination was made explicit).
+    overrides: BTreeMap<ObjId, Object>,
 }
 
 impl<'s> Copier<'s> {
@@ -404,6 +491,8 @@ impl<'s> Copier<'s> {
             queue: VecDeque::new(),
             dropped_links: 0,
             dropped_widgets: 0,
+            names: BTreeMap::new(),
+            overrides: BTreeMap::new(),
         }
     }
 
@@ -442,7 +531,8 @@ impl<'s> Copier<'s> {
     }
 
     /// Keep annotations except form widgets and internal links whose target
-    /// is not in the output (D16). Returned values are in source terms.
+    /// is not in the output (D16). Internal links that are kept get an
+    /// explicit destination (D24). Returned values are in source terms.
     fn filter_annots(&mut self, annots: &Object) -> Result<Vec<Object>> {
         let Object::Array(list) = self.src.resolve(annots)? else {
             return Ok(Vec::new());
@@ -457,40 +547,31 @@ impl<'s> Copier<'s> {
                     self.dropped_widgets = self.dropped_widgets.saturating_add(1);
                     continue;
                 }
-                Some(b"Link") if !self.link_target_ok(dict)? => {
-                    self.dropped_links = self.dropped_links.saturating_add(1);
-                    continue;
-                }
+                Some(b"Link") => match self.target(dict) {
+                    (nav::Target::Other, _) => {}
+                    (nav::Target::Lost, _) => {
+                        self.dropped_links = self.dropped_links.saturating_add(1);
+                        continue;
+                    }
+                    (nav::Target::Page(arr), action) => {
+                        let rewritten = Object::Dict(Self::with_explicit(dict, arr, action));
+                        match a {
+                            Object::Ref(id) if !self.map.contains_key(id) => {
+                                self.overrides.insert(*id, rewritten);
+                            }
+                            Object::Ref(_) => {}
+                            _ => {
+                                kept.push(rewritten);
+                                continue;
+                            }
+                        }
+                    }
+                },
                 _ => {}
             }
             kept.push(a.clone());
         }
         Ok(kept)
-    }
-
-    /// False when a link points inside the document at a page that will not
-    /// exist in the output, or through a named destination.
-    fn link_target_ok(&self, annot: &Dict) -> Result<bool> {
-        let dest = match annot.get(b"Dest") {
-            Some(d) => Some(d),
-            None => match self.src.get_key(annot, b"A")?.as_dict() {
-                Some(action) if action.get(b"S").and_then(Object::as_name) == Some(b"GoTo") => {
-                    action.get(b"D")
-                }
-                _ => return Ok(true), // URI and other actions: kept
-            },
-        };
-        let Some(dest) = dest else {
-            return Ok(true);
-        };
-        Ok(match self.src.resolve(dest)? {
-            Object::Array(a) => match a.first() {
-                Some(Object::Ref(p)) => self.page_map.contains_key(p),
-                _ => false,
-            },
-            // Name or string: a named destination, not carried (D16).
-            _ => false,
-        })
     }
 
     /// Copy a value, allocating output objects for references it reaches.
@@ -556,7 +637,10 @@ impl<'s> Copier<'s> {
     /// overflow the stack through references).
     fn drain(&mut self, out: &mut Document) -> Result<()> {
         while let Some((old, new)) = self.queue.pop_front() {
-            let obj = self.src.get(old)?.clone();
+            let obj = match self.overrides.get(&old) {
+                Some(o) => o.clone(),
+                None => self.src.get(old)?.clone(),
+            };
             let copied = self.copy(&obj, out)?;
             out.set(new, copied);
         }
