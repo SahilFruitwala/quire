@@ -1,0 +1,67 @@
+# Semver from the PR body: every PR into master must carry exactly one of
+# #major#, #minor#, #patch#. On merge, the version files are bumped, committed
+# and tagged vX.Y.Z.
+name: Version
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, edited, reopened, synchronize]
+  push:
+    branches: [master]
+
+concurrency:
+  group: version-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-marker:
+    name: PR has a version marker
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check #major# / #minor# / #patch#
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
+          level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md")
+          echo "Merging this PR bumps $(node scripts/version.mjs current) by: $level" >> "$GITHUB_STEP_SUMMARY"
+
+  bump:
+    name: Bump version and tag
+    if: github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the merged PR's body
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "master")][0].body // ""' \
+            > "$RUNNER_TEMP/body.md"
+          if [ ! -s "$RUNNER_TEMP/body.md" ]; then
+            echo "::notice::No merged PR for ${{ github.sha }} (direct push); version unchanged."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+      - name: Bump
+        if: env.SKIP != '1'
+        run: |
+          level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md")
+          version=$(node scripts/version.mjs bump "$level")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Commit and tag
+        if: env.SKIP != '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(release): v$VERSION [skip ci]"
+          git tag -a "v$VERSION" -m "v$VERSION"
+          git push origin HEAD:master "v$VERSION"

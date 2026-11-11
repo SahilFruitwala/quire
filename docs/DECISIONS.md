@@ -96,5 +96,10 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Damaged / encrypted:** tier-A damaged files must open and merge with the expected warning code (`xref-reconstructed`, …); encrypted files must throw `QuireError` code `encrypted` from JS.
 - **CI (GitHub Actions, every PR):** fmt, clippy, tests, `cargo deny`, wasm build + 2 MB size gate, Node binding tests, the corpus A+B gate, and a 60 s fuzz smoke per target. Long fuzzing runs locally: every target must reach ≥ 1M runs clean before the map closes.
 
+## D20 — Versioning
+- **Semver, one version for everything:** the workspace crates (`quire-pdf`, `quire-pdf-wasm`) and the npm package `@sahilfruitwala/quire` share one version, starting at 0.0.0.
+- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body, and CI fails without it. On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
+- Direct pushes to `master` (no PR) leave the version unchanged.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
