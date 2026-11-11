@@ -12,6 +12,7 @@
 
 mod form;
 mod nav;
+mod structure;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -62,6 +63,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut files: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
     let mut files_from: Vec<&Document> = Vec::new();
     let mut field_names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut tagged = structure::Acc::default();
 
     for (n, input) in inputs.iter().enumerate() {
         let src = input.doc;
@@ -98,8 +100,12 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             page_ids.push(id);
         }
         let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
+        let splan = structure::plan(&mut copier, &mut out, &selected, &page_ids, &mut tagged)?;
         for (page, new_id) in selected.iter().zip(page_ids) {
-            let dict = copier.page_dict(page, &mut out)?;
+            let mut dict = copier.page_dict(page, &mut out)?;
+            if let Some(k) = splan.as_ref().and_then(|p| p.page_keys.get(&new_id)) {
+                dict.insert(Name::from("StructParents"), Object::Integer(*k));
+            }
             leaves.push((new_id, dict));
         }
         copier.drain(&mut out)?;
@@ -138,12 +144,31 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                 ))?;
             }
         }
+        if let Some(splan) = splan {
+            let before = tagged.clashes;
+            structure::collect(&mut copier, &mut out, splan, &mut tagged)?;
+            let clashes = tagged.clashes.saturating_sub(before);
+            if clashes > 0 {
+                out.warn(Warning::about(
+                    WarningCode::DroppedStructTree,
+                    None,
+                    format!(
+                        "input {}: {clashes} role/class map entr(ies) dropped (name already mapped differently by an earlier input)",
+                        n.saturating_add(1)
+                    ),
+                ))?;
+            }
+        }
         // Annotations belong to one page (/P), and form fields to one copy,
         // so each copy gets its own.
         let streams: BTreeMap<ObjId, ObjId> = copier
             .map
             .iter()
-            .filter(|(old, _)| !is_annotation(src.get(**old)) && !copier.fields.contains(old))
+            .filter(|(old, _)| {
+                !is_annotation(src.get(**old))
+                    && !copier.fields.contains(old)
+                    && !copier.struct_elems.contains(old)
+            })
             .map(|(o, n)| (*o, *n))
             .collect();
         match shared.iter_mut().find(|(d, _)| std::ptr::eq(*d, src)) {
@@ -327,6 +352,16 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             out.set(root, Object::Dict(c));
         }
     }
+    let tags = structure::finish(tagged, &mut out)?;
+    if !tags.is_empty() {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            for (k, v) in tags {
+                c.insert(k, v);
+            }
+            out.set(root, Object::Dict(c));
+        }
+    }
     if let Some(form) = form::finish(acro, &out) {
         let root = ObjId::new(1, 0);
         if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
@@ -476,19 +511,18 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
             ),
         ))?;
     }
-    let items: [(&[u8], WarningCode, &str); 1] = [(
-        b"StructTreeRoot",
-        WarningCode::DroppedStructTree,
-        "structure tree (tagging)",
-    )];
-    for (key, code, what) in items {
-        if cat.get(key).is_some() {
-            out.warn(Warning::about(
-                code,
-                None,
-                format!("input {}: {what} dropped", n.saturating_add(1)),
-            ))?;
-        }
+    if cat.get(b"StructTreeRoot").is_some_and(|r| {
+        r.as_ref_id()
+            .is_none_or(|id| !matches!(src.get(id), Ok(Object::Dict(_))))
+    }) {
+        out.warn(Warning::about(
+            WarningCode::DroppedStructTree,
+            None,
+            format!(
+                "input {}: unreadable structure tree (tagging) dropped",
+                n.saturating_add(1)
+            ),
+        ))?;
     }
     Ok(())
 }
@@ -584,6 +618,10 @@ struct Copier<'s> {
     blocked: BTreeSet<ObjId>,
     /// Kept form fields (copied once per input, never shared).
     fields: BTreeSet<ObjId>,
+    /// Structure elements of the source (copied per input, never shared).
+    struct_elems: BTreeSet<ObjId>,
+    /// New `/StructParent` keys for annotations (D34).
+    struct_parent: BTreeMap<ObjId, i64>,
 }
 
 impl<'s> Copier<'s> {
@@ -601,6 +639,8 @@ impl<'s> Copier<'s> {
             keep_widgets: false,
             blocked: BTreeSet::new(),
             fields: BTreeSet::new(),
+            struct_elems: BTreeSet::new(),
+            struct_parent: BTreeMap::new(),
         }
     }
 
@@ -746,10 +786,13 @@ impl<'s> Copier<'s> {
     /// overflow the stack through references).
     fn drain(&mut self, out: &mut Document) -> Result<()> {
         while let Some((old, new)) = self.queue.pop_front() {
-            let obj = match self.overrides.get(&old) {
+            let mut obj = match self.overrides.get(&old) {
                 Some(o) => o.clone(),
                 None => self.src.get(old)?.clone(),
             };
+            if let (Some(k), Object::Dict(d)) = (self.struct_parent.get(&old), &mut obj) {
+                d.insert(Name::from("StructParent"), Object::Integer(*k));
+            }
             let copied = self.copy(&obj, out)?;
             out.set(new, copied);
         }

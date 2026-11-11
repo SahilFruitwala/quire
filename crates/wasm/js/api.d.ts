@@ -90,7 +90,8 @@ export class Pdf implements Disposable {
    * (clashing names get the same suffix, `renamed-attachments` notice).
    * Signed signature fields are kept empty, since merging invalidates the
    * signatures (`cleared-signatures` notice); XFA data is dropped.
-   * Document JavaScript and the structure tree are dropped with notices.
+   * Document JavaScript is dropped with a notice. The structure tree
+   * (tagging) is kept, pruned to the selected pages.
    */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
   /**
