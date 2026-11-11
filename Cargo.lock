@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes",
  "miniz_oxide",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
