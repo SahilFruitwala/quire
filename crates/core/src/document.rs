@@ -64,7 +64,8 @@ impl Document {
         let data: Arc<[u8]> = data.into();
         let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
         let xref = xref::load(&data, &opts.limits, &mut diag)?;
-        let doc = Document::build(Arc::clone(&data), xref, &opts, diag);
+        let doc =
+            Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
         let doc = match doc.catalog_check() {
@@ -79,11 +80,22 @@ impl Document {
                 ))?;
                 let mut xref = xref::reconstruct(&data, &opts.limits)?;
                 xref.header_offset = doc.xref.header_offset;
-                let doc = Document::build(data, xref, &opts, diag);
+                let doc = Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
                 doc.catalog_check()?;
                 doc
             }
         };
+        Ok(doc)
+    }
+
+    /// Give a synthesized catalog (see [`Xref::synthetic_root`]) an object
+    /// number and point the trailer at it.
+    fn place_synthetic_root(mut doc: Document) -> Result<Document> {
+        if let Some(cat) = doc.xref.synthetic_root.take() {
+            let id = doc.add(Object::Dict(cat))?;
+            doc.trailer_mut()
+                .insert(Name::from("Root"), Object::Ref(id));
+        }
         Ok(doc)
     }
 
@@ -150,6 +162,8 @@ impl Document {
                 trailer,
                 reconstructed: false,
                 header_offset: 0,
+                synthetic_root: None,
+                pages_root: None,
             },
             diag: RefCell::new(Diagnostics::new(
                 opts.strict,
@@ -566,7 +580,20 @@ impl Document {
                 )
             })?;
         }
-        let decoded = self.decoded(s)?;
+        // An object stream we cannot decode (unknown filter) hides its
+        // objects; leniently they read as missing (`unreadable-object`, then
+        // null) so the rest of the document still opens (D14).
+        let decoded = match self.decoded(s) {
+            Ok(d) => d,
+            Err(e) if e.kind == ErrorKind::Unsupported && !self.strict => {
+                return Err(Error::syntax(
+                    format!("object stream {stream} cannot be decoded: {}", e.message()),
+                    0,
+                )
+                .in_obj(sid));
+            }
+            Err(e) => return Err(e),
+        };
         let mut local = self.local_diag();
         let res = self.fill_from_objstm(stream, &decoded, &s.dict, &mut local);
         self.diag.borrow_mut().merge(local);

@@ -344,3 +344,117 @@ fn root_not_resolving_triggers_rebuild() {
     );
     assert!(strict.is_err());
 }
+
+/// Objects 1-4 as given, object 5 packed in object stream 4, and an
+/// uncompressed xref stream as object 6.
+fn with_objstm(objstm_filter: &str) -> Vec<u8> {
+    let member = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let header = b"5 0 ";
+    let mut body = header.to_vec();
+    body.extend_from_slice(member);
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        [
+            format!(
+                "<< /Type /ObjStm /N 1 /First {} {objstm_filter} /Length {} >>\nstream\n",
+                header.len(),
+                body.len()
+            )
+            .into_bytes(),
+            body,
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_at = out.len();
+    let row = |t: u8, a: usize, b: u16| {
+        let mut r = vec![t];
+        r.extend_from_slice(&(a as u32).to_be_bytes());
+        r.extend_from_slice(&b.to_be_bytes());
+        r
+    };
+    let mut rows = row(0, 0, 65535);
+    for off in &offsets {
+        rows.extend(row(1, *off, 0));
+    }
+    rows.extend(row(2, 4, 0));
+    rows.extend(row(1, xref_at, 0));
+    out.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XRef /Size 7 /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+            rows.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+    out
+}
+
+#[test]
+fn objstm_with_unknown_filter_reads_as_missing() {
+    // Sanity: unfiltered, object 5 resolves from the object stream.
+    let ok = Document::open(with_objstm(""), OpenOptions::default()).unwrap();
+    assert!(matches!(ok.get(ObjId::new(5, 0)).unwrap(), Object::Dict(_)));
+
+    let doc = Document::open(with_objstm("/Filter /XXXDecode"), OpenOptions::default()).unwrap();
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    assert!(matches!(doc.get(ObjId::new(5, 0)).unwrap(), Object::Null));
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::UnreadableObject)
+    );
+
+    let strict = Document::open(
+        with_objstm("/Filter /XXXDecode"),
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        strict.get(ObjId::new(5, 0)).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn direct_root_dictionary_becomes_a_catalog() {
+    let data = b"%PDF-1.7\n\
+1 0 obj\n<< /Type /Pages /Kids [2 0 R] /Count 1 >>\nendobj\n\
+2 0 obj\n<< /Type /Page /Parent 1 0 R /MediaBox [0 0 10 10] >>\nendobj\n\
+trailer\n<< /Size 3 /Root << /Type /Catalog /Pages 1 0 R >> >>\n%%EOF\n";
+    let doc = Document::open(data.to_vec(), OpenOptions::default()).unwrap();
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::XrefReconstructed)
+    );
+}
+
+#[test]
+fn catalog_hidden_by_runaway_stream_is_found() {
+    // Object 3's stream has no endstream of its own, so a scan that skips
+    // stream bodies runs to object 4's endstream and misses objects 1 and 2.
+    let data = b"%PDF-1.7\n\
+3 0 obj\n<< /Length 999999 >>\nstream\nbroken\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [5 0 R] /Count 1 >>\nendobj\n\
+5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n\
+4 0 obj\n<< /Length 2 >>\nstream\nxx\nendstream\nendobj\n%%EOF\n";
+    let doc = Document::open(data.to_vec(), OpenOptions::default()).unwrap();
+    assert_eq!(doc.pages().unwrap().len(), 1);
+}
