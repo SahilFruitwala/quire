@@ -1,6 +1,6 @@
 {
   "name": "@sahilfruitwala/quire",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
   "publishConfig": { "registry": "https://npm.pkg.github.com" },
   "type": "module",
