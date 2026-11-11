@@ -5,6 +5,7 @@
 //! bytes are copied raw; streams held decoded in memory are Flate-compressed.
 //! Output is deterministic: identical input and options give identical bytes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::document::Document;
@@ -32,9 +33,9 @@ impl Default for SaveOptions {
 }
 
 /// An object ready to write: references already renumbered.
-enum Prepared {
+enum Prepared<'a> {
     Plain(Object),
-    Stream { dict: Dict, data: Vec<u8> },
+    Stream { dict: Dict, data: Cow<'a, [u8]> },
 }
 
 impl Document {
@@ -92,6 +93,14 @@ impl Document {
         let version = self.output_version(opts.xref_stream);
 
         let mut w = Writer::new(version);
+        let data_len: usize = prepared
+            .iter()
+            .map(|p| match p {
+                Prepared::Stream { data, .. } => data.len().saturating_add(128),
+                Prepared::Plain(_) => 64,
+            })
+            .fold(0, usize::saturating_add);
+        w.out.reserve(data_len);
         let count = u32::try_from(prepared.len())
             .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?;
         if opts.xref_stream {
@@ -132,7 +141,7 @@ impl Document {
     }
 
     /// Stream dictionary with a direct `/Length` and the bytes to write.
-    fn prepare_stream(&self, s: &Stream) -> Result<(Dict, Vec<u8>)> {
+    fn prepare_stream<'a>(&'a self, s: &'a Stream) -> Result<(Dict, Cow<'a, [u8]>)> {
         let mut dict = s.dict.clone();
         let data = match &s.data {
             StreamData::Owned {
@@ -146,9 +155,9 @@ impl Document {
                     Name::from("Filter"),
                     Object::Name(Name::from("FlateDecode")),
                 );
-                miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6)
+                Cow::Owned(miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6))
             }
-            _ => self.raw(s)?.to_vec(),
+            _ => Cow::Borrowed(self.raw(s)?),
         };
         dict.insert(
             Name::from("Length"),
@@ -408,7 +417,13 @@ impl Writer {
                 Object::Name(Name::from("FlateDecode")),
             );
             dict.insert(Name::from("Length"), int(data.len()));
-            self.write_indirect(stm, &Prepared::Stream { dict, data });
+            self.write_indirect(
+                stm,
+                &Prepared::Stream {
+                    dict,
+                    data: Cow::Owned(data),
+                },
+            );
         }
     }
 

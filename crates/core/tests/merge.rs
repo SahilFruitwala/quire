@@ -378,3 +378,34 @@ fn optional_content_carried() {
         assert!(off.contains(&g));
     }
 }
+
+#[test]
+fn same_document_twice_shares_streams() {
+    let a = open(corpus("classic.pdf"));
+    let once = merge(&[whole(&a)])
+        .unwrap()
+        .save(&SaveOptions::default())
+        .unwrap();
+    let twice_doc = merge(&[whole(&a), whole(&a)]).unwrap();
+    let twice = twice_doc.save(&SaveOptions::default()).unwrap();
+    let back = round_trip(&twice_doc);
+    let n = a.pages().unwrap().len();
+    let pages = back.pages().unwrap();
+    assert_eq!(pages.len(), 2 * n);
+    // Page objects are distinct, their content streams are shared.
+    for i in 0..n {
+        assert_ne!(pages[i].id, pages[i + n].id);
+        assert_eq!(
+            pages[i].dict.get(b"Contents"),
+            pages[i + n].dict.get(b"Contents")
+        );
+    }
+    assert_eq!(contents(&back)[..n], contents(&back)[n..]);
+    // Shared data is written once: the second copy adds far less than the first.
+    assert!(
+        twice.len() < once.len() * 3 / 2,
+        "{} vs {}",
+        twice.len(),
+        once.len()
+    );
+}

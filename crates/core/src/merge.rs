@@ -49,6 +49,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut leaves: Vec<(ObjId, Dict)> = Vec::new();
     let mut max_version: Option<Vec<u8>> = None;
     let mut oc: Option<Dict> = None;
+    let mut shared: Vec<(&Document, BTreeMap<ObjId, ObjId>)> = Vec::new();
 
     for (n, input) in inputs.iter().enumerate() {
         let src = input.doc;
@@ -71,6 +72,11 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                 .collect::<Result<_>>()?,
         };
         let mut copier = Copier::new(src, &tree.nodes);
+        // Objects (fonts, images, content) already copied from this same
+        // document by an earlier input are reused, not written twice.
+        if let Some((_, m)) = shared.iter().find(|(d, _)| std::ptr::eq(*d, src)) {
+            copier.map = m.clone();
+        }
         // New ids first so links between selected pages can be remapped.
         let mut page_ids = Vec::with_capacity(selected.len());
         for page in &selected {
@@ -83,6 +89,17 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             leaves.push((new_id, dict));
         }
         copier.drain(&mut out)?;
+        // Annotations belong to one page (/P), so each copy gets its own.
+        let streams: BTreeMap<ObjId, ObjId> = copier
+            .map
+            .iter()
+            .filter(|(old, _)| !is_annotation(src.get(**old)))
+            .map(|(o, n)| (*o, *n))
+            .collect();
+        match shared.iter_mut().find(|(d, _)| std::ptr::eq(*d, src)) {
+            Some((_, m)) => m.extend(streams),
+            None => shared.push((src, streams)),
+        }
 
         let cat = src.catalog()?;
         if let Some(props) = cat.get(b"OCProperties") {
@@ -355,6 +372,10 @@ fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
         out.set(id, Object::Dict(dict));
     }
     Ok(())
+}
+
+fn is_annotation(o: Result<&Object>) -> bool {
+    matches!(o, Ok(Object::Dict(d)) if d.get(b"Rect").is_some() && d.get(b"Subtype").is_some())
 }
 
 /// Deep copy from one source document into the output.
