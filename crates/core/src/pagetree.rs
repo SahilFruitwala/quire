@@ -32,11 +32,12 @@ pub struct PageTree {
 impl Document {
     /// The pages in order.
     pub fn pages(&self) -> Result<Vec<Page>> {
-        Ok(self.page_tree()?.pages)
+        Ok(self.page_tree()?.pages.clone())
     }
 
-    /// Pages plus the ids of every page-tree node.
-    pub fn page_tree(&self) -> Result<PageTree> {
+    /// Pages plus the ids of every page-tree node (uncached; see
+    /// [`Document::page_tree`]).
+    pub(crate) fn walk_page_tree(&self) -> Result<PageTree> {
         let cat = self.catalog()?;
         let root = match cat.get(b"Pages") {
             Some(Object::Ref(id)) => *id,

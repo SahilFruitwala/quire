@@ -24,6 +24,7 @@ use crate::filters;
 use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::objstm;
+use crate::pagetree::PageTree;
 use crate::parser::Parser;
 use crate::xref::{self, Xref, XrefEntry};
 
@@ -56,6 +57,8 @@ pub struct Document {
     decoded_total: Cell<u64>,
     overlay: BTreeMap<u32, Object>,
     next_num: u32,
+    /// Page tree, built on first use; cleared by every mutation.
+    page_tree: OnceCell<Arc<PageTree>>,
 }
 
 impl Document {
@@ -119,6 +122,7 @@ impl Document {
             decoded_total: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num,
+            page_tree: OnceCell::new(),
         }
     }
 
@@ -165,6 +169,7 @@ impl Document {
             decoded_total: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num: 3,
+            page_tree: OnceCell::new(),
         };
         let mut cat = Dict::new();
         cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
@@ -180,6 +185,7 @@ impl Document {
 
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
+        self.page_tree = OnceCell::new();
         &mut self.xref.trailer
     }
 
@@ -401,6 +407,7 @@ impl Document {
 
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
+        self.page_tree = OnceCell::new();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
@@ -410,6 +417,7 @@ impl Document {
     /// Add a new object; its number follows trailer `/Size` and every
     /// existing number. Generation is 0.
     pub fn add(&mut self, obj: Object) -> Result<ObjId> {
+        self.page_tree = OnceCell::new();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
             return Err(Error::limit(
@@ -613,5 +621,17 @@ impl Document {
             let _ = cell.set(obj);
         }
         Ok(())
+    }
+}
+
+impl Document {
+    /// The page tree, walked once and cached until the document changes.
+    /// Warnings from the walk are reported on the first call only.
+    pub fn page_tree(&self) -> Result<Arc<PageTree>> {
+        if let Some(t) = self.page_tree.get() {
+            return Ok(Arc::clone(t));
+        }
+        let t = Arc::new(self.walk_page_tree()?);
+        Ok(Arc::clone(self.page_tree.get_or_init(|| t)))
     }
 }
