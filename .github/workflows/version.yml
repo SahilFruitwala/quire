@@ -117,7 +117,7 @@ jobs:
       - name: Publish to GitHub Packages
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
-        run: npm publish dist/*.tgz
+        run: npm publish ./dist/*.tgz
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
