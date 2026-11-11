@@ -1,7 +1,7 @@
 {
   "name": "@sahilfruitwala/quire",
   "version": "0.1.0",
-  "private": true,
+  "publishConfig": { "access": "restricted" },
   "type": "module",
   "types": "./api.d.ts",
   "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js"],

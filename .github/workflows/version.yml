@@ -73,7 +73,7 @@ jobs:
   # Runs here rather than on the tag: a tag pushed with GITHUB_TOKEN does not
   # trigger other workflows.
   package:
-    name: Build npm package and attach to release
+    name: Build, publish to npm, attach to release
     needs: bump
     if: needs.bump.outputs.version != ''
     runs-on: ubuntu-24.04
@@ -98,6 +98,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          registry-url: https://registry.npmjs.org
       - name: Build WASM package (includes the 2 MB size gate)
         run: scripts/build-wasm.sh
       - run: node scripts/smoke.mjs
@@ -111,6 +112,10 @@ jobs:
         with:
           name: quire-npm-v${{ env.VERSION }}
           path: dist/*.tgz
+      - name: npm publish (restricted)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish dist/*.tgz --access restricted
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
