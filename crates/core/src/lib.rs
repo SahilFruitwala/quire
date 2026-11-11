@@ -1,6 +1,7 @@
 //! Quire PDF engine core.
 
 mod compress;
+pub mod create;
 pub mod crypt;
 mod deflate_small;
 pub mod document;
@@ -20,6 +21,7 @@ pub mod parser;
 pub mod writer;
 pub mod xref;
 
+pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 pub use images::ImageOptions;

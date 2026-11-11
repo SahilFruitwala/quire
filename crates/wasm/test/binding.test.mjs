@@ -209,3 +209,50 @@ test("images: lossy recompression shrinks image pages and validates options", ()
   }
 });
 
+
+import { deflateSync } from "node:zlib";
+import { imagesToPdf } from "../pkg/node.js";
+
+function crc32(buf) {
+  let c, crc = 0xffffffff;
+  for (const b of buf) {
+    c = (crc ^ b) & 0xff;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** w × h 8-bit RGB PNG, filter 0. */
+function png(w, h) {
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const raw = Buffer.alloc(h * (1 + 3 * w));
+  for (let i = 0; i < raw.length; i++) raw[i] = i % (1 + 3 * w) === 0 ? 0 : (i * 7) & 255;
+  return new Uint8Array(Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+test("images to PDF (D27): handle, one-shot and options", () => {
+  using pdf = Pdf.fromImages([png(4, 3), png(2, 2).buffer], { pageSize: "a4", margin: 10 });
+  assert.equal(pdf.pageCount, 2);
+  const again = Pdf.open(pdf.save());
+  assert.equal(again.pageCount, 2);
+  again.free();
+  const { bytes, warnings } = imagesToPdf([png(3, 3)], { compress: true, dpi: 300 });
+  assert.equal(Pdf.open(bytes).pageCount, 1);
+  assert.deepEqual(warnings, []);
+  assert.throws(() => Pdf.fromImages([]), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([png(1, 1)], { pageSize: "b9" }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([png(1, 1)], { colour: 1 }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([new Uint8Array([1, 2, 3])]), { code: "unsupported" });
+});

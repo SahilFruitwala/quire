@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    Document, Error, ErrorKind, ImageOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions,
-    SaveOptions, Warning,
+    Document, Error, ErrorKind, ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, ObjId,
+    OpenOptions, PageSize, SaveOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -53,6 +53,54 @@ impl RawPdf {
             password,
         };
         let doc = Document::open(data, opts).map_err(js_err)?;
+        Ok(RawPdf {
+            doc: Rc::new(doc),
+            inherited: Rc::from(Vec::new()),
+        })
+    }
+
+    /// One page per image (D27). `data` is every image's bytes back to
+    /// back, split by `lengths`. `page_w`/`page_h` NaN = each page the
+    /// image's size; otherwise the paper size in points.
+    #[wasm_bindgen(js_name = fromImages)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_images(
+        data: Vec<u8>,
+        lengths: Vec<u32>,
+        page_w: f64,
+        page_h: f64,
+        margin: f64,
+        dpi: f64,
+        strict: bool,
+        limits: Option<Vec<f64>>,
+    ) -> Result<RawPdf, JsValue> {
+        let mut images = Vec::with_capacity(lengths.len());
+        let mut rest = data.as_slice();
+        for n in lengths {
+            let (img, tail) = rest.split_at_checked(n as usize).ok_or_else(|| {
+                js_err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "image lengths exceed data",
+                ))
+            })?;
+            images.push(img);
+            rest = tail;
+        }
+        let page = if page_w.is_nan() {
+            PageSize::Image
+        } else {
+            PageSize::Fit {
+                width: page_w,
+                height: page_h,
+            }
+        };
+        let opts = OpenOptions {
+            strict,
+            limits: build_limits(limits.as_deref())?,
+            password: None,
+        };
+        let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)
+            .map_err(js_err)?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
