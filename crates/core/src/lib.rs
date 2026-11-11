@@ -1,5 +1,6 @@
 //! Quire PDF engine core.
 
+pub mod crypt;
 pub mod document;
 pub mod error;
 pub mod filters;
@@ -7,7 +8,6 @@ pub mod flate;
 mod idhash;
 pub mod lexer;
 pub mod limits;
-#[allow(dead_code)] // kept for the encryption work (key derivation needs MD5)
 mod md5;
 pub mod merge;
 pub mod object;

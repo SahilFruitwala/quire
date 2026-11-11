@@ -48,7 +48,7 @@ const LIMIT_KEYS = [
   "maxFileSize", "maxObjects", "maxDecodedPerStream", "maxDecodedPerDocument",
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
-const OPEN_KEYS = ["strict", "limits"];
+const OPEN_KEYS = ["strict", "limits", "password"];
 const SAVE_KEYS = ["xref"];
 
 function toBytes(data) {
@@ -71,7 +71,9 @@ function openArgs(opts) {
       return v;
     }));
   }
-  return [strict, limits];
+  const password = opts?.password;
+  if (password !== undefined && typeof password !== "string") throw invalid("password must be a string");
+  return [strict, limits, password];
 }
 
 function saveArg(opts) {
@@ -110,8 +112,8 @@ export class Pdf {
   static open(data, opts) {
     guard();
     const bytes = toBytes(data);
-    const [strict, limits] = openArgs(opts);
-    return new Pdf(call(() => RawPdf.open(bytes, strict, limits)), TOKEN);
+    const [strict, limits, password] = openArgs(opts);
+    return new Pdf(call(() => RawPdf.open(bytes, strict, limits, password)), TOKEN);
   }
 
   /** Merge inputs into a new Pdf; inputs are left untouched. */
@@ -169,13 +171,14 @@ export function merge(inputs, opts) {
   let out;
   try {
     const mergeInputs = inputs.map((input) => {
-      let data = input, pages;
+      let data = input, pages, password;
       if (!(input instanceof Uint8Array) && !(input instanceof ArrayBuffer)) {
-        checkKeys(input, ["data", "pages"], "merge input");
+        checkKeys(input, ["data", "pages", "password"], "merge input");
         data = input?.data;
         pages = input.pages;
+        password = input.password;
       }
-      const pdf = Pdf.open(data, openOpts);
+      const pdf = Pdf.open(data, password === undefined ? openOpts : { ...openOpts, password });
       opened.push(pdf);
       return pages === undefined ? pdf : { pdf, pages };
     });

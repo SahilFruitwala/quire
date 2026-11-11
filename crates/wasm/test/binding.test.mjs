@@ -46,10 +46,21 @@ test("damaged files open with a recovery warning, and fail in strict mode", () =
   assert.ok(p.warnings.some((w) => w.code === "xref-reconstructed"));
 });
 
-test("encrypted files throw `encrypted`", () => {
-  for (const name of ["encrypted-aes128.pdf", "encrypted-aes256.pdf"]) {
-    throwsCode(() => Pdf.open(corpus(name)), "encrypted");
+test("encrypted files: passwords, wrong password, saved unencrypted", () => {
+  using plain = Pdf.open(corpus("classic.pdf"));
+  for (const name of ["encrypted-rc4-40.pdf", "encrypted-rc4-128.pdf", "encrypted-aes128.pdf", "encrypted-aes256-r5.pdf", "encrypted-aes256-objstm.pdf"]) {
+    throwsCode(() => Pdf.open(corpus(name)), "password");
+    throwsCode(() => Pdf.open(corpus(name), { password: "nope" }), "password");
+    for (const password of ["user", "owner"]) {
+      using p = Pdf.open(corpus(name), { password });
+      assert.ok(p.warnings.some((w) => w.code === "decrypted"), name);
+      using back = Pdf.open(p.save(), { strict: true });
+      assert.ok(back.pageCount >= 1, name);
+    }
   }
+  using empty = Pdf.open(corpus("encrypted-aes256.pdf"));
+  assert.equal(empty.pageCount, plain.pageCount);
+  assert.throws(() => Pdf.open(corpus("classic.pdf"), { password: 5 }), (e) => e.code === "invalid-argument");
 });
 
 test("Pdf.merge: new handle, inputs untouched, page selections", () => {
@@ -80,7 +91,8 @@ test("one-shot merge", () => {
   using out = Pdf.open(bytes, { strict: true });
   using a = Pdf.open(corpus("classic.pdf"));
   assert.equal(out.pageCount, a.pageCount + 1);
-  throwsCode(() => merge([corpus("encrypted-aes128.pdf")]), "encrypted");
+  throwsCode(() => merge([corpus("encrypted-aes128.pdf")]), "password");
+  merge([{ data: corpus("encrypted-aes128.pdf"), password: "user" }]);
 });
 
 test("freed handle throws `freed`", () => {

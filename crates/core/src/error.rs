@@ -29,8 +29,12 @@ pub enum ErrorKind {
     Xref,
     /// A feature the engine does not implement (e.g. a filter).
     Unsupported,
-    /// The document is encrypted; v1 skeleton rejects it.
+    /// The document is encrypted with a handler or method Quire does not
+    /// support.
     Encrypted,
+    /// The document is encrypted and the password (or the empty password)
+    /// is wrong.
+    Password,
     /// A configured resource limit was exceeded.
     Limit(LimitKind),
     /// The caller passed an invalid argument.
@@ -143,6 +147,7 @@ pub enum WarningCode {
     DroppedNames,
     DroppedStructTree,
     DroppedLinks,
+    Decrypted,
 }
 
 impl WarningCode {
@@ -178,6 +183,7 @@ impl WarningCode {
             WarningCode::DroppedNames => "dropped-names",
             WarningCode::DroppedStructTree => "dropped-struct-tree",
             WarningCode::DroppedLinks => "dropped-links",
+            WarningCode::Decrypted => "decrypted",
         }
     }
 
@@ -190,6 +196,7 @@ impl WarningCode {
                 | WarningCode::DroppedNames
                 | WarningCode::DroppedStructTree
                 | WarningCode::DroppedLinks
+                | WarningCode::Decrypted
         )
     }
 }

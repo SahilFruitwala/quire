@@ -1,0 +1,205 @@
+//! Standard security handler decryption against qpdf-generated files
+//! (scripts/gen-corpus.py): every revision, both passwords, and the saved
+//! output compared with the unencrypted original.
+#![allow(
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects
+)]
+
+use quire_pdf::{Document, ErrorKind, Object, OpenOptions, SaveOptions, WarningCode};
+
+fn corpus(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../tests/corpus/generated/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn open(name: &str, password: Option<&str>) -> quire_pdf::Result<Document> {
+    Document::open(
+        corpus(name),
+        OpenOptions {
+            password: password.map(str::to_owned),
+            ..OpenOptions::default()
+        },
+    )
+}
+
+/// Decoded content of every page, plus every string in each page dict
+/// tree one level down (exercises string decryption).
+fn fingerprint(doc: &Document) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for page in doc.pages().unwrap() {
+        let streams = match doc.get_key(&page.dict, b"Contents").unwrap() {
+            Object::Array(a) => a.clone(),
+            other => vec![other.clone()],
+        };
+        for s in &streams {
+            if let Object::Stream(s) = doc.resolve(s).unwrap() {
+                out.push(doc.decoded(s).unwrap());
+            }
+        }
+    }
+    if let Ok(Object::Dict(info)) = doc
+        .trailer()
+        .get(b"Info")
+        .map_or(Ok(&Object::Null), |i| doc.resolve(i))
+    {
+        for (_, v) in info.iter() {
+            if let Ok(Object::String(s)) = doc.resolve(v) {
+                out.push(s.bytes.to_vec());
+            }
+        }
+    }
+    out
+}
+
+const PROTECTED: [(&str, &str); 6] = [
+    ("encrypted-rc4-40.pdf", "classic.pdf"),
+    ("encrypted-rc4-128.pdf", "classic.pdf"),
+    ("encrypted-aes128.pdf", "classic.pdf"),
+    ("encrypted-aes128-cleartext-meta.pdf", "classic.pdf"),
+    ("encrypted-aes256-r5.pdf", "classic.pdf"),
+    ("encrypted-aes256-objstm.pdf", "objstm.pdf"),
+];
+
+#[test]
+fn user_and_owner_passwords_decrypt_to_the_original() {
+    for (name, original) in PROTECTED {
+        let want = fingerprint(&open(original, None).unwrap());
+        assert!(!want.is_empty(), "{original} has content");
+        for pw in ["user", "owner"] {
+            let doc = open(name, Some(pw)).unwrap_or_else(|e| panic!("{name} / {pw}: {e:?}"));
+            assert!(doc.was_encrypted());
+            assert!(
+                doc.warning_counts().contains_key(&WarningCode::Decrypted),
+                "{name}"
+            );
+            assert_eq!(fingerprint(&doc), want, "{name} / {pw}");
+        }
+    }
+}
+
+#[test]
+fn wrong_or_missing_password_is_a_password_error() {
+    for (name, _) in PROTECTED {
+        for pw in [None, Some("wrong"), Some("")] {
+            let err = open(name, pw).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Password, "{name} / {pw:?}");
+        }
+    }
+}
+
+#[test]
+fn empty_user_password_opens_without_one() {
+    let doc = open("encrypted-aes256.pdf", None).unwrap();
+    assert_eq!(
+        fingerprint(&doc),
+        fingerprint(&open("classic.pdf", None).unwrap())
+    );
+    // The owner password works too.
+    assert!(open("encrypted-aes256.pdf", Some("owner")).is_ok());
+}
+
+#[test]
+fn saved_output_is_unencrypted_and_identical_in_content() {
+    for (name, original) in PROTECTED {
+        let doc = open(name, Some("user")).unwrap();
+        let bytes = doc.save(&SaveOptions::default()).unwrap();
+        let back = Document::open(
+            bytes,
+            OpenOptions {
+                strict: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!back.was_encrypted(), "{name}");
+        assert!(back.trailer().get(b"Encrypt").is_none(), "{name}");
+        assert_eq!(
+            fingerprint(&back),
+            fingerprint(&open(original, None).unwrap()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn decrypted_notice_does_not_fail_strict_mode() {
+    let doc = Document::open(
+        corpus("encrypted-aes128.pdf"),
+        OpenOptions {
+            strict: true,
+            password: Some("user".into()),
+            ..OpenOptions::default()
+        },
+    );
+    assert!(doc.is_ok());
+}
+
+#[test]
+fn missing_key_length_falls_back_to_128_bits() {
+    // Rename the Encrypt dict's /Length (same byte count, offsets intact):
+    // the default 40-bit key fails, the 128-bit retry succeeds.
+    let mut data = corpus("encrypted-rc4-128.pdf");
+    let pat = b"/Length 128";
+    let at = data
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .expect("fixture has /Length 128");
+    data[at + 1] = b'W';
+    let doc = Document::open(
+        data,
+        OpenOptions {
+            password: Some("user".into()),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fingerprint(&doc),
+        fingerprint(&open("classic.pdf", None).unwrap())
+    );
+}
+
+#[test]
+fn damaged_encrypted_files_never_panic() {
+    // Deterministic damage: byte flips and truncations at many positions.
+    // Any outcome is fine except a panic (D14).
+    let mut seed: u32 = 0x1234_5678;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for (name, _) in PROTECTED.iter().chain(&[("encrypted-aes256.pdf", "")]) {
+        let base = corpus(name);
+        for _ in 0..150 {
+            let mut d = base.clone();
+            for _ in 0..4 {
+                let i = next() % d.len();
+                d[i] ^= 1 << (next() % 8);
+            }
+            if next() % 4 == 0 {
+                d.truncate(next() % d.len());
+            }
+            let opts = OpenOptions {
+                password: Some("user".into()),
+                ..OpenOptions::default()
+            };
+            if let Ok(doc) = Document::open(d, opts) {
+                if let Ok(pages) = doc.pages() {
+                    for p in pages {
+                        let _ = doc.get_key(&p.dict, b"Contents");
+                    }
+                }
+                let _ = doc.save(&SaveOptions::default());
+            }
+        }
+    }
+}

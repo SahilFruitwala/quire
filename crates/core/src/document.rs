@@ -19,6 +19,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::crypt::{Crypt, Opened};
 use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 use crate::filters;
 use crate::limits::Limits;
@@ -36,6 +37,9 @@ static NULL: Object = Object::Null;
 pub struct OpenOptions {
     pub strict: bool,
     pub limits: Limits,
+    /// Password for an encrypted document: the user or the owner password.
+    /// `None` tries the empty user password.
+    pub password: Option<String>,
 }
 
 /// An open PDF document.
@@ -59,6 +63,8 @@ pub struct Document {
     next_num: u32,
     /// Page tree, built on first use; cleared by every mutation.
     page_tree: OnceCell<Arc<PageTree>>,
+    /// Decryption context when the source file is encrypted.
+    crypt: Option<Crypt>,
 }
 
 impl Document {
@@ -67,8 +73,9 @@ impl Document {
         let data: Arc<[u8]> = data.into();
         let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
         let xref = xref::load(&data, &opts.limits, &mut diag)?;
-        let doc =
+        let mut doc =
             Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
+        doc.setup_crypt(&opts)?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
         let doc = match doc.catalog_check(false) {
@@ -83,7 +90,9 @@ impl Document {
                 ))?;
                 let mut xref = xref::reconstruct(&data, &opts.limits)?;
                 xref.header_offset = doc.xref.header_offset;
-                let doc = Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
+                let mut doc =
+                    Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
+                doc.setup_crypt(&opts)?;
                 doc.catalog_check(false)?;
                 return Ok(doc);
             }
@@ -140,6 +149,72 @@ impl Document {
         (1..size).any(|n| self.xref.get(n).is_none())
     }
 
+    /// Read trailer `/Encrypt` and validate the password. Must run before
+    /// any other object is loaded: objects cached earlier stay undecrypted.
+    fn setup_crypt(&mut self, opts: &OpenOptions) -> Result<()> {
+        let Some(enc) = self.xref.trailer.get(b"Encrypt").cloned() else {
+            return Ok(());
+        };
+        let (enc_id, mut dict) = match &enc {
+            Object::Ref(id) => (Some(*id), self.get(*id)?.as_dict().cloned()),
+            Object::Dict(d) => (None, Some(d.clone())),
+            _ => (None, None),
+        };
+        let Some(mut dict) = dict.take() else {
+            return Err(Error::new(
+                ErrorKind::Encrypted,
+                "trailer /Encrypt is not a dictionary",
+            ));
+        };
+        // Resolve /CF and each crypt filter dictionary one level.
+        if let Some(cf) = dict.get(b"CF").cloned() {
+            let mut out = Dict::new();
+            if let Some(cf) = self.resolve(&cf)?.as_dict() {
+                for (k, v) in cf.iter() {
+                    out.insert(k.clone(), self.resolve(v)?.clone());
+                }
+            }
+            dict.insert(Name::from("CF"), Object::Dict(out));
+        }
+        for key in [&b"O"[..], b"U", b"OE", b"UE", b"P", b"Length", b"V", b"R"] {
+            if let Some(v @ Object::Ref(_)) = dict.get(key).cloned() {
+                let r = self.resolve(&v)?.clone();
+                dict.insert(Name::new(key), r);
+            }
+        }
+        let id0 = match self.xref.trailer.get(b"ID").cloned() {
+            Some(id) => match self.resolve(&id)? {
+                Object::Array(a) => match a.first().map(|o| self.resolve(o)) {
+                    Some(Ok(Object::String(s))) => s.bytes.to_vec(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let mut crypt = Crypt::new(&dict, &id0, opts.password.as_deref())?;
+        crypt.encrypt_id = enc_id;
+        self.warn(Warning::new(
+            WarningCode::Decrypted,
+            0,
+            format!(
+                "document is encrypted (/R {}); opened with the {} password, output is saved unencrypted",
+                crypt.revision,
+                match crypt.opened {
+                    Opened::User => "user",
+                    Opened::Owner => "owner",
+                }
+            ),
+        ))?;
+        self.crypt = Some(crypt);
+        Ok(())
+    }
+
+    /// Whether the source file was encrypted (and has been decrypted).
+    pub fn was_encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
+
     /// Give a synthesized catalog (see [`Xref::synthetic_root`]) an object
     /// number and point the trailer at it.
     fn place_synthetic_root(mut doc: Document) -> Result<Document> {
@@ -184,6 +259,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num,
             page_tree: OnceCell::new(),
+            crypt: None,
         }
     }
 
@@ -244,6 +320,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num: 3,
             page_tree: OnceCell::new(),
+            crypt: None,
         };
         let mut cat = Dict::new();
         cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
@@ -609,6 +686,10 @@ impl Document {
             Parser::new(&self.data, &self.limits, &mut local).parse_indirect(offset, &mut length);
         self.diag.borrow_mut().merge(local);
         let (id, obj) = res?;
+        let obj = match &self.crypt {
+            Some(c) => c.decrypt_object(id, obj, &self.data),
+            None => obj,
+        };
         if id.num != num {
             return Err(Error::syntax(
                 format!("xref points object {num} at object {}", id.num),

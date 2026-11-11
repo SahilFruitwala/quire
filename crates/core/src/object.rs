@@ -91,6 +91,10 @@ impl Dict {
         self.0.iter().map(|(k, v)| (k, v))
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Name, &mut Object)> {
+        self.0.iter_mut().map(|(k, v)| (&*k, v))
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

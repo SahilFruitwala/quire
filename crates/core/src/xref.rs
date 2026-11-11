@@ -97,9 +97,6 @@ pub fn load(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xref
     };
     xref.header_offset = header_offset;
 
-    if let Some(enc) = xref.trailer.get(b"Encrypt") {
-        return Err(encrypted_error(data, &xref, enc, limits));
-    }
     if xref.root().is_none() {
         let synth = match xref.trailer.get(b"Root") {
             Some(Object::Dict(d)) if d.get(b"Pages").is_some() => Some(d.clone()),
@@ -668,38 +665,4 @@ fn header_start(data: &[u8], kw: usize) -> Option<usize> {
             .get(p.saturating_sub(1))
             .is_some_and(|b| !is_regular(*b));
     before_ok.then_some(p)
-}
-
-/// Build the `Encrypted` error, reporting `/Filter` and `/V` when readable (H6).
-fn encrypted_error(data: &[u8], xref: &Xref, enc: &Object, limits: &Limits) -> Error {
-    let mut scratch = Diagnostics::new(false, 0);
-    let dict = match enc {
-        Object::Dict(d) => Some(d.clone()),
-        Object::Ref(id) => match xref.get(id.num) {
-            Some(XrefEntry::InUse { offset, .. }) => Parser::new(data, limits, &mut scratch)
-                .parse_indirect(offset, &mut |_| None)
-                .ok()
-                .and_then(|(_, o)| o.as_dict().cloned()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let detail = dict
-        .map(|d| {
-            let filter = d
-                .get(b"Filter")
-                .and_then(Object::as_name)
-                .map(String::from_utf8_lossy);
-            let v = d.get(b"V").and_then(Object::as_integer);
-            format!(
-                " (/Filter /{}, /V {})",
-                filter.unwrap_or_default(),
-                v.map_or("?".into(), |v| v.to_string())
-            )
-        })
-        .unwrap_or_default();
-    Error::new(
-        ErrorKind::Encrypted,
-        format!("document is encrypted{detail}; encrypted PDFs are not supported yet"),
-    )
 }
