@@ -42,12 +42,71 @@ impl Document {
         let root = match cat.get(b"Pages") {
             Some(Object::Ref(id)) => *id,
             _ => {
-                return Err(Error::new(
-                    ErrorKind::Syntax,
-                    "catalog /Pages is not an indirect reference",
-                ));
+                self.warn(Warning::about(
+                    WarningCode::BrokenPageTree,
+                    None,
+                    "catalog /Pages is not an indirect reference; scanning for pages",
+                ))?;
+                return self.scan_pages();
             }
         };
+        let tree = self.walk_from(root)?;
+        if tree.pages.is_empty() {
+            let scanned = self.scan_pages()?;
+            if !scanned.pages.is_empty() {
+                self.warn(Warning::about(
+                    WarningCode::BrokenPageTree,
+                    None,
+                    "page tree has no pages; recovered pages by scanning objects",
+                ))?;
+                return Ok(scanned);
+            }
+        }
+        Ok(tree)
+    }
+
+    /// Recovery for a broken page tree: every `/Type /Page` dictionary in
+    /// object-number order, with inherited attributes taken from its
+    /// `/Parent` chain. `/Type /Pages` objects are recorded as nodes.
+    fn scan_pages(&self) -> Result<PageTree> {
+        let mut tree = PageTree::default();
+        for id in self.object_ids() {
+            let Some(dict) = self.get(id)?.as_dict() else {
+                continue;
+            };
+            match dict.get(b"Type").and_then(Object::as_name) {
+                Some(b"Pages") => {
+                    tree.nodes.insert(id);
+                }
+                Some(b"Page") => {
+                    let mut page = dict.clone();
+                    let mut seen = BTreeSet::from([id]);
+                    let mut parent = dict.get(b"Parent").and_then(Object::as_ref_id);
+                    while let Some(pid) = parent {
+                        if !seen.insert(pid) {
+                            break;
+                        }
+                        let Some(pd) = self.get(pid)?.as_dict() else {
+                            break;
+                        };
+                        for key in INHERITABLE {
+                            if page.get(key).is_none()
+                                && let Some(v) = pd.get(key)
+                            {
+                                page.insert(Name::new(key), v.clone());
+                            }
+                        }
+                        parent = pd.get(b"Parent").and_then(Object::as_ref_id);
+                    }
+                    tree.pages.push(Page { id, dict: page });
+                }
+                _ => {}
+            }
+        }
+        Ok(tree)
+    }
+
+    fn walk_from(&self, root: ObjId) -> Result<PageTree> {
         let mut tree = PageTree::default();
         // (node, inherited attributes from ancestors)
         let mut stack: Vec<(ObjId, Dict)> = vec![(root, Dict::new())];

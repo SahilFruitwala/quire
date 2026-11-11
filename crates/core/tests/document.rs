@@ -458,3 +458,39 @@ fn catalog_hidden_by_runaway_stream_is_found() {
     let doc = Document::open(data.to_vec(), OpenOptions::default()).unwrap();
     assert_eq!(doc.pages().unwrap().len(), 1);
 }
+
+#[test]
+fn empty_page_tree_recovers_pages_by_scanning() {
+    // /Kids is empty, but two pages exist and point at the tree via /Parent.
+    let doc = open(build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [] /Count 0 /MediaBox [0 0 200 300]>>",
+        b"<</Type /Page /Parent 2 0 R>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 10 10]>>",
+    ]));
+    let pages = doc.pages().unwrap();
+    assert_eq!(
+        pages.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [ObjId::new(3, 0), ObjId::new(4, 0)]
+    );
+    // MediaBox inherited from the parent on page 1, own value kept on page 2.
+    let mb = |i: usize| pages[i].dict.get(b"MediaBox").cloned();
+    assert_ne!(mb(0), mb(1));
+    assert!(mb(0).is_some());
+    assert!(doc.warning_counts().contains_key(&WarningCode::BrokenPageTree));
+}
+
+#[test]
+fn missing_pages_entry_recovers_pages_by_scanning() {
+    let doc = open(build(&[
+        b"<</Type /Catalog>>",
+        b"<</Type /Page /MediaBox [0 0 1 1]>>",
+    ]));
+    assert_eq!(doc.pages().unwrap().len(), 1);
+}
+
+#[test]
+fn genuinely_empty_tree_stays_empty() {
+    let doc = open(build(&[CATALOG, PAGES]));
+    assert!(doc.pages().unwrap().is_empty());
+}
