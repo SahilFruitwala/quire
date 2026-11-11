@@ -29,6 +29,9 @@ pub struct PageTree {
     pub nodes: BTreeSet<ObjId>,
     /// How many of `pages` are blank stand-ins for missing page objects.
     pub placeholders: usize,
+    /// The pages were found by scanning objects, not by walking the
+    /// catalog's `/Pages`; a save must build a new page tree.
+    pub recovered: bool,
 }
 
 impl Document {
@@ -71,7 +74,10 @@ impl Document {
     /// object-number order, with inherited attributes taken from its
     /// `/Parent` chain. `/Type /Pages` objects are recorded as nodes.
     fn scan_pages(&self) -> Result<PageTree> {
-        let mut tree = PageTree::default();
+        let mut tree = PageTree {
+            recovered: true,
+            ..PageTree::default()
+        };
         for id in self.object_ids() {
             let Some(dict) = self.get(id)?.as_dict() else {
                 continue;

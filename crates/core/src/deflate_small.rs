@@ -1,0 +1,691 @@
+//! zlib encoder for small inputs: LZ77 with hash chains, then one block
+//! coded with whichever is smallest of a dynamic Huffman code, the fixed
+//! code, or no compression (RFC 1950, RFC 1951).
+//!
+//! `miniz_oxide` clears a few hundred KiB of tables before every stream,
+//! which costs more than compressing a few KiB. The object streams and
+//! xref streams a save writes are mostly that small (a split writes two per
+//! piece). Tables here are sized to the input, so setup is nearly free.
+
+/// Largest input this encoder takes; distances must stay within 32 KiB.
+pub const MAX_INPUT: usize = 32 * 1024;
+
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+const MAX_CHAIN: usize = 24;
+const LAZY_BELOW: usize = 32;
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct Bits {
+    out: Vec<u8>,
+    buf: u64,
+    n: u32,
+}
+
+impl Bits {
+    #[inline]
+    fn put(&mut self, v: u32, len: u32) {
+        self.buf |= u64::from(v) << self.n;
+        self.n = self.n.wrapping_add(len);
+        while self.n >= 8 {
+            self.out.push(self.buf as u8);
+            self.buf >>= 8;
+            self.n = self.n.wrapping_sub(8);
+        }
+    }
+
+    /// Huffman codes are defined MSB-first; the bit stream is LSB-first.
+    #[inline]
+    fn code(&mut self, code: u32, len: u32) {
+        self.put(code.reverse_bits() >> 32u32.wrapping_sub(len), len);
+    }
+
+    fn flush(&mut self) {
+        if self.n > 0 {
+            self.out.push(self.buf as u8);
+        }
+        self.buf = 0;
+        self.n = 0;
+    }
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a = a.wrapping_add(u32::from(x));
+            b = b.wrapping_add(a);
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+struct Matcher<'a> {
+    data: &'a [u8],
+    bits: u32,
+    /// Most recent position + 1 for each hash (0 = none).
+    head: Vec<u16>,
+    /// Previous position + 1 with the same hash.
+    prev: Vec<u16>,
+}
+
+impl Matcher<'_> {
+    #[inline]
+    fn hash(&self, i: usize) -> Option<usize> {
+        let b = self.data.get(i..i.wrapping_add(3))?;
+        let v = u32::from(*b.first()?) | u32::from(*b.get(1)?) << 8 | u32::from(*b.get(2)?) << 16;
+        Some((v.wrapping_mul(0x9E37_79B1) >> 32u32.wrapping_sub(self.bits)) as usize)
+    }
+
+    #[inline]
+    fn insert(&mut self, i: usize) {
+        if let Some(h) = self.hash(i)
+            && let (Some(slot), Some(p)) = (self.head.get_mut(h), self.prev.get_mut(i))
+        {
+            *p = *slot;
+            *slot = i.wrapping_add(1) as u16;
+        }
+    }
+
+    /// Longest earlier match for position `i` (inserted already excluded).
+    fn longest(&self, i: usize) -> (usize, usize) {
+        let Some(h) = self.hash(i) else {
+            return (0, 0);
+        };
+        let rest = self.data.get(i..).unwrap_or_default();
+        let max = rest.len().min(MAX_MATCH);
+        let mut best = (0usize, 0usize);
+        let mut cand = usize::from(self.head.get(h).copied().unwrap_or(0));
+        let mut chain = MAX_CHAIN;
+        while cand > 0 && chain > 0 {
+            let p = cand.wrapping_sub(1);
+            let prior = self.data.get(p..).unwrap_or_default();
+            // Quick reject on the byte that would extend the best match.
+            if prior.get(best.0) == rest.get(best.0) {
+                let len = prior
+                    .iter()
+                    .zip(rest)
+                    .take(max)
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                if len > best.0 {
+                    best = (len, i.wrapping_sub(p));
+                    if len == max {
+                        break;
+                    }
+                }
+            }
+            cand = usize::from(self.prev.get(p).copied().unwrap_or(0));
+            chain = chain.wrapping_sub(1);
+        }
+        if best.0 < MIN_MATCH { (0, 0) } else { best }
+    }
+}
+
+/// One LZ77 token: a literal (`dist == 0`) or a match.
+#[derive(Clone, Copy)]
+struct Token {
+    len_or_lit: u16,
+    dist: u16,
+}
+
+fn tokenize(data: &[u8]) -> Vec<Token> {
+    let n = data.len();
+    let bits = (usize::BITS.wrapping_sub(n.leading_zeros())).clamp(8, 14);
+    let mut m = Matcher {
+        data,
+        bits,
+        head: vec![0; 1usize << bits],
+        prev: vec![0; n],
+    };
+    let lit = |i: usize| Token {
+        len_or_lit: u16::from(data.get(i).copied().unwrap_or(0)),
+        dist: 0,
+    };
+    let mut toks = Vec::with_capacity((n / 3).saturating_add(8));
+    let mut i = 0usize;
+    while i < n {
+        let (mut len, mut dist) = m.longest(i);
+        m.insert(i);
+        if len > 0 && len < LAZY_BELOW {
+            let (len2, dist2) = m.longest(i.wrapping_add(1));
+            if len2 > len {
+                toks.push(lit(i));
+                i = i.wrapping_add(1);
+                m.insert(i);
+                (len, dist) = (len2, dist2);
+            }
+        }
+        if len == 0 {
+            toks.push(lit(i));
+            i = i.wrapping_add(1);
+        } else {
+            toks.push(Token {
+                len_or_lit: len as u16,
+                dist: dist as u16,
+            });
+            for j in i.wrapping_add(1)..i.wrapping_add(len) {
+                m.insert(j);
+            }
+            i = i.wrapping_add(len);
+        }
+    }
+    toks
+}
+
+#[inline]
+fn len_index(len: usize) -> usize {
+    LEN_BASE
+        .partition_point(|&b| usize::from(b) <= len)
+        .saturating_sub(1)
+}
+
+#[inline]
+fn dist_index(dist: usize) -> usize {
+    DIST_BASE
+        .partition_point(|&b| usize::from(b) <= dist)
+        .saturating_sub(1)
+}
+
+/// Huffman code lengths for `freq`, limited to `limit` bits.
+fn code_lengths(freq: &[u32], limit: u8) -> Vec<u8> {
+    use std::cmp::Reverse;
+    let mut lens = vec![0u8; freq.len()];
+    let used: Vec<usize> = (0..freq.len())
+        .filter(|&s| freq.get(s).is_some_and(|&f| f > 0))
+        .collect();
+    if used.len() <= 1 {
+        // One symbol still needs a 1-bit code; add a second so the code is
+        // complete (some decoders reject incomplete codes).
+        for s in used.iter().copied().chain([0, 1]).take(2) {
+            if let Some(l) = lens.get_mut(s) {
+                *l = 1;
+            }
+        }
+        return lens;
+    }
+    // Two-queue Huffman construction: leaves sorted by weight, internal
+    // nodes created in non-decreasing weight order. Node k < m is a leaf.
+    let m = used.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    let weight_of =
+        |k: usize| u64::from(used.get(k).and_then(|&s| freq.get(s)).copied().unwrap_or(0));
+    order.sort_by_key(|&k| (weight_of(k), k));
+    let mut parent: Vec<usize> = vec![usize::MAX; m.saturating_mul(2).saturating_sub(1)];
+    let mut weight: Vec<u64> = vec![0; parent.len()];
+    for k in 0..m {
+        if let Some(w) = weight.get_mut(k) {
+            *w = weight_of(k);
+        }
+    }
+    let (mut li, mut ni, mut next) = (0usize, m, m);
+    let take = |li: &mut usize, ni: &mut usize, next: usize, weight: &[u64]| -> usize {
+        let leaf = order.get(*li).copied();
+        let leaf_w = leaf.and_then(|k| weight.get(k)).copied();
+        let node_w = (*ni < next).then(|| weight.get(*ni).copied().unwrap_or(0));
+        match (leaf_w, node_w) {
+            (Some(lw), Some(nw)) if nw < lw => {
+                *ni = ni.wrapping_add(1);
+                ni.wrapping_sub(1)
+            }
+            (Some(_), _) => {
+                *li = li.wrapping_add(1);
+                leaf.unwrap_or(0)
+            }
+            _ => {
+                *ni = ni.wrapping_add(1);
+                ni.wrapping_sub(1)
+            }
+        }
+    };
+    while next < parent.len() {
+        let a = take(&mut li, &mut ni, next, &weight);
+        let b = take(&mut li, &mut ni, next, &weight);
+        let w = weight
+            .get(a)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(weight.get(b).copied().unwrap_or(0));
+        if let Some(x) = weight.get_mut(next) {
+            *x = w;
+        }
+        if let Some(p) = parent.get_mut(a) {
+            *p = next;
+        }
+        if let Some(p) = parent.get_mut(b) {
+            *p = next;
+        }
+        next = next.wrapping_add(1);
+    }
+    // Depth of every node, root last: walk from the top down.
+    let mut depth = vec![0u32; parent.len()];
+    for k in (0..parent.len()).rev() {
+        let p = parent.get(k).copied().unwrap_or(usize::MAX);
+        let d = depth.get(p).map_or(0, |&d| d.saturating_add(1));
+        if let Some(x) = depth.get_mut(k) {
+            *x = d;
+        }
+    }
+    for (k, &s) in used.iter().enumerate() {
+        let d = depth
+            .get(k)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, u32::from(limit));
+        if let Some(l) = lens.get_mut(s) {
+            *l = d as u8;
+        }
+    }
+    // Clamping can overfill the code space; lengthen codes until it fits.
+    let full = 1u64 << limit;
+    let kraft = |lens: &[u8]| -> u64 {
+        lens.iter()
+            .filter(|&&l| l > 0)
+            .map(|&l| 1u64 << (limit.wrapping_sub(l)))
+            .sum()
+    };
+    let mut k = kraft(&lens);
+    while k > full {
+        // Lengthen the longest code that is still below the limit.
+        let Some(s) = (0..lens.len())
+            .filter(|&s| lens.get(s).is_some_and(|&l| l > 0 && l < limit))
+            .max_by_key(|&s| (lens.get(s).copied().unwrap_or(0), Reverse(s)))
+        else {
+            break;
+        };
+        if let Some(l) = lens.get_mut(s) {
+            k = k.saturating_sub(1u64 << (limit.wrapping_sub(*l).wrapping_sub(1)));
+            *l = l.wrapping_add(1);
+        }
+    }
+    lens
+}
+
+/// Canonical codes for `lens` (RFC 1951 §3.2.2).
+fn canonical(lens: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 16];
+    for &l in lens {
+        if let Some(c) = count.get_mut(usize::from(l)) {
+            *c = c.wrapping_add(1);
+        }
+    }
+    count[0] = 0;
+    let mut next = [0u32; 16];
+    let mut code = 0u32;
+    for b in 1usize..16 {
+        code = code.wrapping_add(count.get(b.wrapping_sub(1)).copied().unwrap_or(0)) << 1;
+        if let Some(x) = next.get_mut(b) {
+            *x = code;
+        }
+    }
+    lens.iter()
+        .map(|&l| {
+            if l == 0 {
+                return 0;
+            }
+            let slot = next.get_mut(usize::from(l));
+            slot.map_or(0, |x| {
+                let c = *x;
+                *x = x.wrapping_add(1);
+                c
+            })
+        })
+        .collect()
+}
+
+/// Run-length coded code lengths: (symbol 0..=18, extra bits value).
+fn rle_lengths(lens: &[u8]) -> Vec<(u8, u8)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(&v) = lens.get(i) {
+        let run = lens
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|&&x| x == v)
+            .count();
+        let mut left = run;
+        if v == 0 {
+            while left >= 11 {
+                let r = left.min(138);
+                out.push((18, r.saturating_sub(11) as u8));
+                left = left.saturating_sub(r);
+            }
+            if left >= 3 {
+                out.push((17, left.saturating_sub(3) as u8));
+                left = 0;
+            }
+        } else {
+            out.push((v, 0));
+            left = left.saturating_sub(1);
+            while left >= 3 {
+                let r = left.min(6);
+                out.push((16, r.saturating_sub(3) as u8));
+                left = left.saturating_sub(r);
+            }
+        }
+        for _ in 0..left {
+            out.push((v, 0));
+        }
+        i = i.wrapping_add(run);
+    }
+    out
+}
+
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+fn cl_extra(sym: u8) -> u32 {
+    match sym {
+        16 => 2,
+        17 => 3,
+        18 => 7,
+        _ => 0,
+    }
+}
+
+/// Bits a block needs with the given lit/len and distance lengths
+/// (excluding any header).
+fn body_bits(lit_freq: &[u32], dist_freq: &[u32], ll: &[u8], dl: &[u8]) -> u64 {
+    let mut bits = 0u64;
+    for (s, (&f, &l)) in lit_freq.iter().zip(ll).enumerate() {
+        let extra = s
+            .checked_sub(257)
+            .and_then(|k| LEN_EXTRA.get(k))
+            .copied()
+            .unwrap_or(0);
+        bits = bits.saturating_add(
+            u64::from(f).saturating_mul(u64::from(l).saturating_add(u64::from(extra))),
+        );
+    }
+    for (s, (&f, &l)) in dist_freq.iter().zip(dl).enumerate() {
+        let extra = DIST_EXTRA.get(s).copied().unwrap_or(0);
+        bits = bits.saturating_add(
+            u64::from(f).saturating_mul(u64::from(l).saturating_add(u64::from(extra))),
+        );
+    }
+    bits
+}
+
+fn emit_tokens(w: &mut Bits, toks: &[Token], ll: &[u8], lc: &[u32], dl: &[u8], dc: &[u32]) {
+    let sym = |w: &mut Bits, s: usize, lens: &[u8], codes: &[u32]| {
+        let l = lens.get(s).copied().unwrap_or(0);
+        w.code(codes.get(s).copied().unwrap_or(0), u32::from(l));
+    };
+    for t in toks {
+        if t.dist == 0 {
+            sym(w, usize::from(t.len_or_lit), ll, lc);
+            continue;
+        }
+        let (len, dist) = (usize::from(t.len_or_lit), usize::from(t.dist));
+        let li = len_index(len);
+        sym(w, 257usize.wrapping_add(li), ll, lc);
+        let extra = LEN_EXTRA.get(li).copied().unwrap_or(0);
+        if extra > 0 {
+            let base = LEN_BASE.get(li).copied().unwrap_or(3);
+            w.put(len.wrapping_sub(usize::from(base)) as u32, u32::from(extra));
+        }
+        let di = dist_index(dist);
+        sym(w, di, dl, dc);
+        let extra = DIST_EXTRA.get(di).copied().unwrap_or(0);
+        if extra > 0 {
+            let base = DIST_BASE.get(di).copied().unwrap_or(1);
+            w.put(
+                dist.wrapping_sub(usize::from(base)) as u32,
+                u32::from(extra),
+            );
+        }
+    }
+    sym(w, 256, ll, lc);
+}
+
+/// Fixed code lengths (RFC 1951 §3.2.6) and their canonical codes.
+// Evaluated at compile time: a bad index fails the build, never panics.
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const FIXED_LL: [u8; 288] = {
+    let mut l = [8u8; 288];
+    let mut s = 144;
+    while s < 288 {
+        l[s] = if s < 256 {
+            9
+        } else if s < 280 {
+            7
+        } else {
+            8
+        };
+        s += 1;
+    }
+    l
+};
+// Evaluated at compile time: a bad index fails the build, never panics.
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const FIXED_LC: [u32; 288] = {
+    let mut c = [0u32; 288];
+    let mut s = 0;
+    while s < 288 {
+        c[s] = if s < 144 {
+            0x30 + s as u32
+        } else if s < 256 {
+            0x190 + (s as u32 - 144)
+        } else if s < 280 {
+            s as u32 - 256
+        } else {
+            0xC0 + (s as u32 - 280)
+        };
+        s += 1;
+    }
+    c
+};
+const FIXED_DL: [u8; 30] = [5; 30];
+// Evaluated at compile time: a bad index fails the build, never panics.
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const FIXED_DC: [u32; 30] = {
+    let mut c = [0u32; 30];
+    let mut s = 0;
+    while s < 30 {
+        c[s] = s as u32;
+        s += 1;
+    }
+    c
+};
+
+/// zlib-compress `data` (at most [`MAX_INPUT`] bytes) as one deflate block.
+pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
+    let n = data.len().min(MAX_INPUT);
+    let data = data.get(..n).unwrap_or_default();
+    let toks = tokenize(data);
+
+    let mut lit_freq = vec![0u32; 286];
+    let mut dist_freq = vec![0u32; 30];
+    for t in &toks {
+        let s = if t.dist == 0 {
+            usize::from(t.len_or_lit)
+        } else {
+            if let Some(f) = dist_freq.get_mut(dist_index(usize::from(t.dist))) {
+                *f = f.wrapping_add(1);
+            }
+            257usize.wrapping_add(len_index(usize::from(t.len_or_lit)))
+        };
+        if let Some(f) = lit_freq.get_mut(s) {
+            *f = f.wrapping_add(1);
+        }
+    }
+    if let Some(f) = lit_freq.get_mut(256) {
+        *f = 1;
+    }
+
+    // Dynamic code and its header.
+    let ll = code_lengths(&lit_freq, 15);
+    let dl = code_lengths(&dist_freq, 15);
+    let hlit = ll
+        .iter()
+        .rposition(|&l| l > 0)
+        .map_or(257, |p| p.saturating_add(1))
+        .max(257);
+    let hdist = dl
+        .iter()
+        .rposition(|&l| l > 0)
+        .map_or(1, |p| p.saturating_add(1))
+        .max(1);
+    let mut all = ll.get(..hlit).unwrap_or_default().to_vec();
+    all.extend_from_slice(dl.get(..hdist).unwrap_or_default());
+    let rle = rle_lengths(&all);
+    let mut cl_freq = vec![0u32; 19];
+    for &(s, _) in &rle {
+        if let Some(f) = cl_freq.get_mut(usize::from(s)) {
+            *f = f.wrapping_add(1);
+        }
+    }
+    let cl = code_lengths(&cl_freq, 7);
+    let hclen = CL_ORDER
+        .iter()
+        .rposition(|&s| cl.get(s).is_some_and(|&l| l > 0))
+        .map_or(4, |p| p.saturating_add(1))
+        .max(4);
+    let rle_bits: u64 = rle
+        .iter()
+        .map(|&(s, _)| {
+            u64::from(cl.get(usize::from(s)).copied().unwrap_or(0))
+                .saturating_add(u64::from(cl_extra(s)))
+        })
+        .fold(0, u64::saturating_add);
+    let header_bits = (hclen as u64)
+        .saturating_mul(3)
+        .saturating_add(14)
+        .saturating_add(rle_bits);
+    let dyn_bits = header_bits.saturating_add(body_bits(&lit_freq, &dist_freq, &ll, &dl));
+    let fixed_bits = body_bits(&lit_freq, &dist_freq, &FIXED_LL, &FIXED_DL);
+    let stored_bits = (n as u64).saturating_add(5).saturating_mul(8);
+
+    let mut w = Bits {
+        out: Vec::with_capacity((n / 3).saturating_add(16)),
+        buf: 0,
+        n: 0,
+    };
+    if stored_bits <= dyn_bits.min(fixed_bits).saturating_add(3) {
+        w.out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        let len = n as u16;
+        w.out.extend_from_slice(&len.to_le_bytes());
+        w.out.extend_from_slice(&(!len).to_le_bytes());
+        w.out.extend_from_slice(data);
+    } else {
+        w.out.extend_from_slice(&[0x78, 0x9C]);
+        if fixed_bits <= dyn_bits {
+            w.put(0b011, 3); // BFINAL, fixed Huffman
+            emit_tokens(&mut w, &toks, &FIXED_LL, &FIXED_LC, &FIXED_DL, &FIXED_DC);
+        } else {
+            w.put(0b101, 3); // BFINAL, dynamic Huffman
+            w.put(hlit.saturating_sub(257) as u32, 5);
+            w.put(hdist.saturating_sub(1) as u32, 5);
+            w.put(hclen.saturating_sub(4) as u32, 4);
+            for &s in CL_ORDER.get(..hclen).unwrap_or_default() {
+                w.put(u32::from(cl.get(s).copied().unwrap_or(0)), 3);
+            }
+            let cc = canonical(&cl);
+            for &(s, e) in &rle {
+                let su = usize::from(s);
+                w.code(
+                    cc.get(su).copied().unwrap_or(0),
+                    u32::from(cl.get(su).copied().unwrap_or(0)),
+                );
+                let eb = cl_extra(s);
+                if eb > 0 {
+                    w.put(u32::from(e), eb);
+                }
+            }
+            let (lc, dc) = (canonical(&ll), canonical(&dl));
+            emit_tokens(&mut w, &toks, &ll, &lc, &dl, &dc);
+        }
+        w.flush();
+    }
+    let mut out = w.out;
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(input: &[u8]) -> usize {
+        let z = deflate_zlib(input);
+        let back = miniz_oxide::inflate::decompress_to_vec_zlib(&z).unwrap();
+        assert_eq!(back, input);
+        z.len()
+    }
+
+    #[test]
+    fn roundtrips() {
+        roundtrip(b"");
+        roundtrip(b"a");
+        roundtrip(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let text = b"12 0 13 40 << /Type /Page /Parent 3 0 R /Contents 14 0 R >>\n".repeat(400);
+        let text = &text[..MAX_INPUT.min(text.len())];
+        assert!(roundtrip(text) < text.len() / 10);
+        let noise: Vec<u8> = (0u32..MAX_INPUT as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        assert!(roundtrip(&noise) <= noise.len() + 11);
+        let all: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        roundtrip(&all);
+        // Long runs and max-length matches at the end of input.
+        let mut runs = vec![0u8; 300];
+        runs.extend(std::iter::repeat_n(7u8, 1000));
+        runs.extend_from_slice(b"xyz");
+        roundtrip(&runs);
+    }
+
+    #[test]
+    fn code_lengths_respect_limit() {
+        // Fibonacci weights give a 30-deep unrestricted tree.
+        let mut freq = vec![1u32, 1];
+        while freq.len() < 30 {
+            let n = freq.len();
+            freq.push(freq[n - 1] + freq[n - 2]);
+        }
+        for limit in [7u8, 15] {
+            let lens = code_lengths(&freq, limit);
+            assert!(lens.iter().all(|&l| (1..=limit).contains(&l)));
+            let kraft: u64 = lens.iter().map(|&l| 1u64 << (limit - l)).sum();
+            assert!(kraft <= 1u64 << limit);
+        }
+    }
+
+    #[test]
+    fn roundtrips_varied_inputs() {
+        let mut x = 0x1234_5678u32;
+        for case in 0..200usize {
+            let len = (case * 163) % MAX_INPUT;
+            let alphabet = 1 + case % 40;
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    // Skewed: small symbols far more common.
+                    let r = (x % 1000) as usize;
+                    (r * r / 1000 * alphabet / 1000) as u8
+                })
+                .collect();
+            roundtrip(&data);
+        }
+    }
+}

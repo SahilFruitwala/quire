@@ -93,11 +93,26 @@ mod tests {
     }
 }
 
-/// zlib-compress `input` at level 6. Output is identical to
+/// Inputs up to this size use the fixed-Huffman encoder, whose setup cost
+/// is proportional to the input instead of a fixed table clear.
+pub const SMALL_INPUT: usize = 32 * 1024;
+
+/// zlib-compress `input`. Small inputs go to [`crate::deflate_small`];
+/// larger ones are compressed at level 6. Output is identical to
 /// `miniz_oxide::deflate::compress_to_vec_zlib(input, 6)`, but the
 /// compressor (a few hundred KiB of tables) is reused per thread instead of
 /// allocated for every stream: a split writes several streams per file.
 pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
+    if input.len() <= SMALL_INPUT {
+        return crate::deflate_small::deflate_zlib(input);
+    }
+    deflate_zlib_level(input, 6)
+}
+
+/// zlib-compress `input` with miniz_oxide at `level` (0–10), reusing the
+/// per-thread compressor. Compress uses 9.
+pub fn deflate_zlib_level(input: &[u8], level: u8) -> Vec<u8> {
+    use miniz_oxide::DataFormat;
     use miniz_oxide::deflate::core::{
         CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
     };
@@ -108,13 +123,14 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
     }
     COMP.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
-            return miniz_oxide::deflate::compress_to_vec_zlib(input, 6);
+            return miniz_oxide::deflate::compress_to_vec_zlib(input, level);
         };
         let comp = slot.get_or_insert_with(|| {
             Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(
                 6, 1, 0,
             )))
         });
+        comp.set_format_and_level(DataFormat::Zlib, level);
         comp.reset();
         let mut out = vec![0u8; (input.len() / 2).max(64)];
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -137,7 +153,7 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
         }
         // Not expected; fall back to the allocating path.
         **comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
-        miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+        miniz_oxide::deflate::compress_to_vec_zlib(input, level)
     })
 }
 
@@ -146,15 +162,26 @@ mod deflate_tests {
     use super::deflate_zlib;
 
     #[test]
-    fn matches_miniz_and_reuse_is_clean() {
+    fn roundtrips_and_reuse_is_clean() {
         let big: Vec<u8> = (0u32..200_000)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
         let text = b"BT /F1 12 Tf 72 712 Td (Hello) Tj ET\n".repeat(500);
-        for input in [&b""[..], b"a", &text, &big, &text] {
+        let large_text = b"BT /F1 12 Tf 72 712 Td (Hello) Tj ET\n".repeat(5000);
+        for input in [&b""[..], b"a", &text, &big, &large_text, &text] {
+            let z = deflate_zlib(input);
             assert_eq!(
-                deflate_zlib(input),
-                miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
+                miniz_oxide::inflate::decompress_to_vec_zlib(&z).unwrap(),
+                input
+            );
+            if input.len() > super::SMALL_INPUT {
+                // Large inputs still go through miniz level 6 unchanged.
+                assert_eq!(z, miniz_oxide::deflate::compress_to_vec_zlib(input, 6));
+            }
+            // Switching level on the shared compressor must not leak state.
+            assert_eq!(
+                super::deflate_zlib_level(input, 9),
+                miniz_oxide::deflate::compress_to_vec_zlib(input, 9)
             );
         }
     }
