@@ -71,7 +71,7 @@ impl Document {
             Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
-        let doc = match doc.catalog_check(true) {
+        let doc = match doc.catalog_check(false) {
             Ok(()) => doc,
             Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => return Err(e),
             Err(e) => {
@@ -85,10 +85,59 @@ impl Document {
                 xref.header_offset = doc.xref.header_offset;
                 let doc = Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
                 doc.catalog_check(false)?;
-                doc
+                return Ok(doc);
             }
         };
-        Ok(doc)
+        // The catalog is fine but its /Pages is missing: usually part of an
+        // update chain was lost (e.g. a damaged /Prev). Rebuild by scan, but
+        // keep the rebuild only if it finds the page tree; otherwise the file
+        // simply has no tree and the loaded xref is the better one.
+        match doc.catalog_check(true) {
+            Ok(()) => Ok(doc),
+            Err(e) if matches!(e.kind, ErrorKind::Limit(_)) => Err(e),
+            // Strict mode never rebuilds silently; the page tree walk
+            // reports the problem.
+            Err(_) if doc.strict => Ok(doc),
+            // A lost update chain leaves gaps: object numbers below /Size
+            // with no xref entry at all. A complete table (such as anything
+            // Quire writes) is trusted; a scan could only find look-alike
+            // objects inside stream data.
+            Err(_) if !doc.xref_has_gaps() => Ok(doc),
+            Err(e) => {
+                let Ok(mut xref) = xref::reconstruct(&data, &opts.limits) else {
+                    return Ok(doc);
+                };
+                xref.header_offset = doc.xref.header_offset;
+                let mut diag = doc.diag.borrow().clone();
+                diag.warn(Warning::new(
+                    WarningCode::XrefReconstructed,
+                    0,
+                    format!("{}; rebuilt xref by scan", e.message()),
+                ))?;
+                match Document::place_synthetic_root(Document::build(
+                    Arc::clone(&data),
+                    xref,
+                    &opts,
+                    diag,
+                )) {
+                    Ok(rebuilt) if rebuilt.catalog_check(true).is_ok() => Ok(rebuilt),
+                    Ok(_) | Err(_) => Ok(doc),
+                }
+            }
+        }
+    }
+
+    /// Whether some object number below trailer `/Size` has no xref entry.
+    fn xref_has_gaps(&self) -> bool {
+        let size = self
+            .xref
+            .trailer
+            .get(b"Size")
+            .and_then(Object::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+            .min(u32::try_from(self.limits.max_objects).unwrap_or(u32::MAX));
+        (1..size).any(|n| self.xref.get(n).is_none())
     }
 
     /// Give a synthesized catalog (see [`Xref::synthetic_root`]) an object
@@ -673,3 +722,4 @@ impl Document {
         Ok(Arc::clone(self.page_tree.get_or_init(|| t)))
     }
 }
+

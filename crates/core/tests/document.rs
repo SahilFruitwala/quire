@@ -570,3 +570,15 @@ fn lost_prev_chain_is_rebuilt_from_scan() {
             .contains_key(&WarningCode::XrefReconstructed)
     );
 }
+
+#[test]
+fn dangling_pages_without_a_better_xref_is_kept_and_resaves_cleanly() {
+    // /Pages points at nothing and no scan can find a tree: keep the loaded
+    // xref (no reconstruction), and the saved output must reopen the same
+    // way (fuzz `save` invariant).
+    let doc = open(build(&[b"<</Type /Catalog /Pages 9 0 R>>"]));
+    assert!(!doc.xref().reconstructed);
+    let out = doc.save(&quire_pdf::SaveOptions::default()).unwrap();
+    let back = open(out);
+    assert!(!back.xref().reconstructed);
+}
