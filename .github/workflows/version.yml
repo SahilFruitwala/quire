@@ -1,14 +1,18 @@
-# Semver from the PR body: every PR into master must carry exactly one of
-# #major#, #minor#, #patch#. On merge, the version files are bumped, committed
-# and tagged vX.Y.Z.
+# Semver from the PR body: every PR into the default branch (master or main)
+# must carry exactly one of #major#, #minor#, #patch#. On merge, the version
+# files are bumped, committed and tagged vX.Y.Z.
+#
+# Only PRs whose base is master/main are versioned. Stacked PRs (base = another
+# feature branch) are skipped; when their base is retargeted to master/main the
+# `edited` event runs the marker check, and the bump happens when they merge.
 name: Version
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, main]
     types: [opened, edited, reopened, synchronize]
   push:
-    branches: [master]
+    branches: [master, main]
 
 concurrency:
   group: version-${{ github.event_name }}-${{ github.ref }}
@@ -17,7 +21,9 @@ concurrency:
 jobs:
   check-marker:
     name: PR has a version marker
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(fromJSON('["master", "main"]'), github.event.pull_request.base.ref)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -33,7 +39,10 @@ jobs:
 
   bump:
     name: Bump version and tag
-    if: github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):')
+    if: >-
+      github.event_name == 'push' &&
+      contains(fromJSON('["master", "main"]'), github.ref_name) &&
+      !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -45,9 +54,12 @@ jobs:
       - name: Find the merged PR's body
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
         run: |
+          # Only a PR merged into this branch counts; a stacked PR merged into
+          # its parent branch earlier must not bump the version.
           gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
-            --jq '[.[] | select(.merged_at != null and .base.ref == "master")][0].body // ""' \
+            --jq "[.[] | select(.merged_at != null and .base.ref == \"$BRANCH\")][0].body // \"\"" \
             > "$RUNNER_TEMP/body.md"
           if [ ! -s "$RUNNER_TEMP/body.md" ]; then
             echo "::notice::No merged PR for ${{ github.sha }} (direct push); version unchanged."
@@ -68,7 +80,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "chore(release): v$VERSION [skip ci]"
           git tag -a "v$VERSION" -m "v$VERSION"
-          git push origin HEAD:master "v$VERSION"
+          git push origin "HEAD:${{ github.ref_name }}" "v$VERSION"
 
   # Runs here rather than on the tag: a tag pushed with GITHUB_TOKEN does not
   # trigger other workflows.

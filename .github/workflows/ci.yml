@@ -5,7 +5,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master, "skeleton/**"]
+    branches: [master, main, "skeleton/**"]
   workflow_dispatch:
 
 concurrency:
