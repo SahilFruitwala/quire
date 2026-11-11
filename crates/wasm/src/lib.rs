@@ -39,7 +39,9 @@ impl RawPdf {
     /// order; NaN means "default". `password` is the user or owner password
     /// of an encrypted document.
     pub fn open(
-        data: &[u8],
+        // Owned: wasm-bindgen copies the JS bytes into this Vec once, and
+        // the document takes it without another copy.
+        data: Vec<u8>,
         strict: bool,
         limits: Option<Vec<f64>>,
         password: Option<String>,
@@ -50,7 +52,7 @@ impl RawPdf {
             limits,
             password,
         };
-        let doc = Document::open(data.to_vec(), opts).map_err(js_err)?;
+        let doc = Document::open(data, opts).map_err(js_err)?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
