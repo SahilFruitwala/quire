@@ -2,6 +2,7 @@
 
 mod compress;
 pub mod crypt;
+mod deflate_small;
 pub mod document;
 pub mod error;
 pub mod filters;

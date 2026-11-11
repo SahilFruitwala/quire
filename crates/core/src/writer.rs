@@ -37,11 +37,15 @@ impl Default for SaveOptions {
     }
 }
 
-/// An object ready to write: references already renumbered.
+/// An object ready to write. References keep their input numbers and are
+/// renumbered while serializing, so objects need not be cloned.
 pub(crate) enum Prepared<'a> {
-    Plain(Object),
+    Plain(Cow<'a, Object>),
     Stream { dict: Dict, data: Cow<'a, [u8]> },
 }
+
+/// Input object id → output number. Ids missing from it are written `null`.
+pub(crate) type Renum = BTreeMap<ObjId, u32>;
 
 impl Document {
     /// Serialize the document (D15 full rewrite).
@@ -83,15 +87,15 @@ impl Document {
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
+                Object::Dict(d) if id == root && d.get(b"Version").is_some() => {
+                    let mut d = d.clone();
+                    d.remove(b"Version");
+                    collect_refs_dict(&d, &mut refs);
+                    Prepared::Plain(Cow::Owned(Object::Dict(d)))
+                }
                 other => {
-                    let mut o = other.clone();
-                    if id == root
-                        && let Object::Dict(d) = &mut o
-                    {
-                        d.remove(b"Version");
-                    }
-                    collect_refs(&o, &mut refs);
-                    Prepared::Plain(o)
+                    collect_refs(other, &mut refs);
+                    Prepared::Plain(Cow::Borrowed(other))
                 }
             };
             for r in refs {
@@ -99,19 +103,22 @@ impl Document {
             }
             prepared.push(p);
         }
-        // Rewrite references now that every number is known.
-        for p in &mut prepared {
-            match p {
-                Prepared::Plain(o) => remap(o, &renum),
-                Prepared::Stream { dict, .. } => remap_dict(dict, &renum),
-            }
-        }
-
         let mut new_root = renum.get(&root).copied().unwrap_or(1);
         let mut new_info = info.and_then(|i| renum.get(&i).copied());
-        if opts.compress {
+        // Dedup compares objects by their output form, so compress
+        // renumbers up front; a plain save renumbers while writing.
+        let map = if opts.compress {
+            for p in &mut prepared {
+                match p {
+                    Prepared::Plain(o) => remap(o.to_mut(), &renum),
+                    Prepared::Stream { dict, .. } => remap_dict(dict, &renum),
+                }
+            }
             (new_root, new_info) = crate::compress::dedup(&mut prepared, new_root, new_info);
-        }
+            None
+        } else {
+            Some(&renum)
+        };
         let version = self.output_version(opts.xref_stream);
 
         let mut w = Writer::new(version);
@@ -130,12 +137,13 @@ impl Document {
                 prepared,
                 count,
                 opts.objects_per_stream.max(1),
+                map,
                 opts.compress,
             );
         } else {
             for (i, p) in prepared.iter().enumerate() {
                 let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
-                w.write_indirect(num, p);
+                w.write_indirect(num, p, map);
             }
         }
         let first_id = self.first_id();
@@ -146,7 +154,7 @@ impl Document {
     fn enqueue(
         &self,
         id: ObjId,
-        renum: &mut BTreeMap<ObjId, u32>,
+        renum: &mut Renum,
         order: &mut Vec<ObjId>,
         queue: &mut VecDeque<ObjId>,
     ) -> Result<()> {
@@ -186,8 +194,11 @@ impl Document {
                     Name::from("Filter"),
                     Object::Name(Name::from("FlateDecode")),
                 );
-                let level = if compress { crate::compress::LEVEL } else { 6 };
-                Cow::Owned(crate::flate::deflate_zlib_level(bytes, level))
+                Cow::Owned(if compress {
+                    crate::flate::deflate_zlib_level(bytes, crate::compress::LEVEL)
+                } else {
+                    crate::flate::deflate_zlib(bytes)
+                })
             }
             _ if compress => {
                 let cap = usize::try_from(self.limits().max_stream_decoded).unwrap_or(usize::MAX);
@@ -257,7 +268,7 @@ fn collect_refs_dict(d: &Dict, out: &mut Vec<ObjId>) {
     d.iter().for_each(|(_, v)| collect_refs(v, out));
 }
 
-fn remap(o: &mut Object, renum: &BTreeMap<ObjId, u32>) {
+fn remap(o: &mut Object, renum: &Renum) {
     match o {
         Object::Ref(id) => {
             *o = match renum.get(id) {
@@ -272,23 +283,43 @@ fn remap(o: &mut Object, renum: &BTreeMap<ObjId, u32>) {
     }
 }
 
-fn remap_dict(d: &mut Dict, renum: &BTreeMap<ObjId, u32>) {
-    let keys: Vec<Name> = d.iter().map(|(k, _)| k.clone()).collect();
-    for k in keys {
-        if let Some(v) = d.get_mut(k.as_bytes()) {
-            remap(v, renum);
-        }
-    }
+fn remap_dict(d: &mut Dict, renum: &Renum) {
+    d.iter_mut().for_each(|(_, v)| remap(v, renum));
 }
 
 // ---- serialization ---------------------------------------------------------
 
 /// Append the PDF syntax for `o`.
 pub fn write_object(out: &mut Vec<u8>, o: &Object) {
+    write_obj(out, o, None);
+}
+
+fn write_int(out: &mut Vec<u8>, i: i64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut v = i.unsigned_abs();
+    loop {
+        pos = pos.saturating_sub(1);
+        if let Some(d) = buf.get_mut(pos) {
+            *d = b'0'.wrapping_add((v % 10) as u8);
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(buf.get(pos..).unwrap_or_default());
+}
+
+/// Serialize `o`, renumbering references through `map` when given.
+fn write_obj(out: &mut Vec<u8>, o: &Object, map: Option<&Renum>) {
     match o {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Object::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Object::Integer(i) => write_int(out, *i),
         Object::Real(r) => write_real(out, *r),
         Object::Name(n) => write_name(out, n),
         Object::String(s) => write_string(out, s),
@@ -298,26 +329,43 @@ pub fn write_object(out: &mut Vec<u8>, o: &Object) {
                 if i > 0 {
                     out.push(b' ');
                 }
-                write_object(out, x);
+                write_obj(out, x, map);
             }
             out.push(b']');
         }
-        Object::Dict(d) => write_dict(out, d),
+        Object::Dict(d) => write_dict_m(out, d, map),
         // A stream can only be written as an indirect object; inside another
         // object, keep its dictionary (never produced by the parser).
-        Object::Stream(s) => write_dict(out, &s.dict),
+        Object::Stream(s) => write_dict_m(out, &s.dict, map),
         Object::Ref(id) => {
-            out.extend_from_slice(format!("{} {} R", id.num, id.generation).as_bytes())
+            let (num, generation) = match map {
+                None => (id.num, id.generation),
+                Some(m) => match m.get(id) {
+                    Some(&n) => (n, 0),
+                    None => {
+                        out.extend_from_slice(b"null");
+                        return;
+                    }
+                },
+            };
+            write_int(out, i64::from(num));
+            out.push(b' ');
+            write_int(out, i64::from(generation));
+            out.extend_from_slice(b" R");
         }
     }
 }
 
 fn write_dict(out: &mut Vec<u8>, d: &Dict) {
+    write_dict_m(out, d, None);
+}
+
+fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
     out.extend_from_slice(b"<<");
     for (k, v) in d.iter() {
         write_name(out, k);
         out.push(b' ');
-        write_object(out, v);
+        write_obj(out, v, map);
     }
     out.extend_from_slice(b">>");
 }
@@ -352,16 +400,23 @@ fn write_name(out: &mut Vec<u8>, n: &Name) {
         if plain {
             out.push(b);
         } else {
-            out.extend_from_slice(format!("#{b:02X}").as_bytes());
+            out.extend_from_slice(&[b'#', hex_digit(b >> 4), hex_digit(b & 15)]);
         }
     }
+}
+
+fn hex_digit(n: u8) -> u8 {
+    b"0123456789ABCDEF"
+        .get(usize::from(n))
+        .copied()
+        .unwrap_or(b'0')
 }
 
 fn write_string(out: &mut Vec<u8>, s: &PdfString) {
     if s.hex {
         out.push(b'<');
-        for b in &s.bytes {
-            out.extend_from_slice(format!("{b:02X}").as_bytes());
+        for &b in &s.bytes {
+            out.extend_from_slice(&[hex_digit(b >> 4), hex_digit(b & 15)]);
         }
         out.push(b'>');
         return;
@@ -400,19 +455,19 @@ impl Writer {
         u64::try_from(self.out.len()).unwrap_or(u64::MAX)
     }
 
-    fn write_indirect(&mut self, num: u32, p: &Prepared) {
+    fn write_indirect(&mut self, num: u32, p: &Prepared, map: Option<&Renum>) {
         self.entries.insert(num, (1, self.offset(), 0));
-        self.out
-            .extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        write_int(&mut self.out, i64::from(num));
+        self.out.extend_from_slice(b" 0 obj\n");
         match p {
-            Prepared::Plain(o) => write_object(&mut self.out, o),
-            Prepared::Stream { dict, data } => self.stream_body(dict, data),
+            Prepared::Plain(o) => write_obj(&mut self.out, o, map),
+            Prepared::Stream { dict, data } => self.stream_body(dict, data, map),
         }
         self.out.extend_from_slice(b"\nendobj\n");
     }
 
-    fn stream_body(&mut self, dict: &Dict, data: &[u8]) {
-        write_dict(&mut self.out, dict);
+    fn stream_body(&mut self, dict: &Dict, data: &[u8], map: Option<&Renum>) {
+        write_dict_m(&mut self.out, dict, map);
         self.out.extend_from_slice(b"\nstream\n");
         self.out.extend_from_slice(data);
         self.out.extend_from_slice(b"\nendstream");
@@ -420,13 +475,20 @@ impl Writer {
 
     /// Streams written directly; every other object packed into object
     /// streams numbered after the content objects.
-    fn write_compressed(&mut self, prepared: Vec<Prepared>, count: u32, per: usize, best: bool) {
-        let mut pending: Vec<(u32, Object)> = Vec::new();
+    fn write_compressed(
+        &mut self,
+        prepared: Vec<Prepared>,
+        count: u32,
+        per: usize,
+        map: Option<&Renum>,
+        best: bool,
+    ) {
+        let mut pending: Vec<(u32, Cow<'_, Object>)> = Vec::new();
         for (i, p) in prepared.into_iter().enumerate() {
             let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
             match p {
                 Prepared::Plain(o) => pending.push((num, o)),
-                s @ Prepared::Stream { .. } => self.write_indirect(num, &s),
+                s @ Prepared::Stream { .. } => self.write_indirect(num, &s, map),
             }
         }
         let mut next = count.saturating_add(1);
@@ -436,14 +498,21 @@ impl Writer {
             let mut header = Vec::new();
             let mut body = Vec::new();
             for (index, (num, o)) in chunk.iter().enumerate() {
-                header.extend_from_slice(format!("{num} {} ", body.len()).as_bytes());
-                write_object(&mut body, o);
+                write_int(&mut header, i64::from(*num));
+                header.push(b' ');
+                write_int(&mut header, i64::try_from(body.len()).unwrap_or(i64::MAX));
+                header.push(b' ');
+                write_obj(&mut body, o, map);
                 body.push(b'\n');
                 self.entries.insert(*num, (2, u64::from(stm), index as u64));
             }
             let first = header.len();
             header.extend_from_slice(&body);
-            let data = crate::flate::deflate_zlib_level(&header, if best { 9 } else { 6 });
+            let data = if best {
+                crate::flate::deflate_zlib_level(&header, 9)
+            } else {
+                crate::flate::deflate_zlib(&header)
+            };
             let mut dict = Dict::new();
             dict.insert(Name::from("Type"), Object::Name(Name::from("ObjStm")));
             dict.insert(Name::from("N"), int(chunk.len()));
@@ -459,6 +528,7 @@ impl Writer {
                     dict,
                     data: Cow::Owned(data),
                 },
+                None,
             );
         }
     }
@@ -515,7 +585,7 @@ impl Writer {
             trailer.insert(Name::from("Length"), int(data.len()));
             self.out
                 .extend_from_slice(format!("{xref_num} 0 obj\n").as_bytes());
-            self.stream_body(&trailer, &data);
+            self.stream_body(&trailer, &data, None);
             self.out.extend_from_slice(b"\nendobj\n");
             self.out
                 .extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());

@@ -73,9 +73,11 @@ fn flate_only(filter: &Object) -> Option<bool> {
 /// repeat one), form fields and structure elements (tree nodes).
 fn protected(p: &Prepared) -> bool {
     let dict = match p {
-        Prepared::Plain(Object::Dict(d)) => d,
+        Prepared::Plain(o) => match &**o {
+            Object::Dict(d) => d,
+            _ => return false,
+        },
         Prepared::Stream { dict, .. } => dict,
-        Prepared::Plain(_) => return false,
     };
     let has = |k: &[u8]| dict.get(k).is_some();
     matches!(
@@ -201,7 +203,7 @@ fn same_data(a: Option<&Prepared>, b: Option<&Prepared>) -> bool {
 
 fn remap_prepared(p: &mut Prepared, f: &dyn Fn(u32) -> u32) {
     match p {
-        Prepared::Plain(o) => remap(o, f),
+        Prepared::Plain(o) => remap(o.to_mut(), f),
         Prepared::Stream { dict, .. } => dict.iter_mut().for_each(|(_, v)| remap(v, f)),
     }
 }
@@ -225,6 +227,9 @@ fn remap(o: &mut Object, f: &dyn Fn(u32) -> u32) {
 
 #[cfg(test)]
 mod tests {
+    fn plain(o: Object) -> Prepared<'static> {
+        Prepared::Plain(Cow::Owned(o))
+    }
     use super::*;
 
     fn d(pairs: &[(&str, Object)]) -> Dict {
@@ -244,16 +249,19 @@ mod tests {
         // become identical after the first round.
         let font = Object::Dict(d(&[("Type", Object::Name(Name::from("Font")))]));
         let mut objs = vec![
-            Prepared::Plain(Object::Dict(d(&[("A", Object::Array(vec![r(2), r(3)]))]))),
-            Prepared::Plain(Object::Dict(d(&[("F", r(4))]))),
-            Prepared::Plain(Object::Dict(d(&[("F", r(5))]))),
-            Prepared::Plain(font.clone()),
-            Prepared::Plain(font),
+            plain(Object::Dict(d(&[("A", Object::Array(vec![r(2), r(3)]))]))),
+            plain(Object::Dict(d(&[("F", r(4))]))),
+            plain(Object::Dict(d(&[("F", r(5))]))),
+            plain(font.clone()),
+            plain(font),
         ];
         let (root, info) = dedup(&mut objs, 1, None);
         assert_eq!((root, info, objs.len()), (1, None, 3));
         match objs.first() {
-            Some(Prepared::Plain(Object::Dict(d))) => {
+            Some(Prepared::Plain(o)) if matches!(&**o, Object::Dict(_)) => {
+                let Object::Dict(d) = &**o else {
+                    unreachable!()
+                };
                 assert_eq!(d.get(b"A"), Some(&Object::Array(vec![r(2), r(2)])));
             }
             _ => unreachable!(),
@@ -267,12 +275,12 @@ mod tests {
             ("Rect", Object::Array(vec![Object::Integer(0); 4])),
         ]));
         let mut objs = vec![
-            Prepared::Plain(Object::Dict(d(&[(
+            plain(Object::Dict(d(&[(
                 "Annots",
                 Object::Array(vec![r(2), r(3)]),
             )]))),
-            Prepared::Plain(annot.clone()),
-            Prepared::Plain(annot),
+            plain(annot.clone()),
+            plain(annot),
         ];
         dedup(&mut objs, 1, None);
         assert_eq!(objs.len(), 3);
@@ -282,9 +290,9 @@ mod tests {
     fn keeps_pages_apart() {
         let page = Object::Dict(d(&[("Type", Object::Name(Name::from("Page")))]));
         let mut objs = vec![
-            Prepared::Plain(Object::Dict(d(&[("K", Object::Array(vec![r(2), r(3)]))]))),
-            Prepared::Plain(page.clone()),
-            Prepared::Plain(page),
+            plain(Object::Dict(d(&[("K", Object::Array(vec![r(2), r(3)]))]))),
+            plain(page.clone()),
+            plain(page),
         ];
         dedup(&mut objs, 1, None);
         assert_eq!(objs.len(), 3);
