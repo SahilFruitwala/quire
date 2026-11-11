@@ -55,6 +55,8 @@ qpdf("--allow-weak-crypto", "--encrypt", "user", "owner", "128", "--use-aes=n", 
 qpdf("--encrypt", "user", "owner", "256", "--force-R5", "--", base, OUT / "encrypted-aes256-r5.pdf", deterministic=False)
 qpdf("--encrypt", "user", "owner", "256", "--", OUT / "objstm.pdf", OUT / "encrypted-aes256-objstm.pdf", deterministic=False)
 qpdf("--encrypt", "user", "owner", "128", "--use-aes=y", "--cleartext-metadata", "--", base, OUT / "encrypted-aes128-cleartext-meta.pdf", deterministic=False)
+# SASLprep (#57): passwords already in NFKC form; tests open them with unnormalized equivalents.
+qpdf("--encrypt", "caf\u00e9 \u65e5\u672c", "ABC file", "256", "--", base, OUT / "encrypted-aes256-unicode.pdf", deterministic=False)
 
 # Incremental update: append a new version of object 1 and a new object, plus a section with /Prev.
 data = base.read_bytes()

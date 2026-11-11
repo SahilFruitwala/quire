@@ -187,14 +187,16 @@ async function runFile(f) {
 
   if (f.encrypted) {
     // D21: supported encryption is decrypted. Tier-A files use the user
-    // password "user" (encrypted-aes256.pdf has an empty one); other files
+    // password "user" (or the one below) (encrypted-aes256.pdf has an empty one); other files
     // are opened without a password and must either open or throw
     // `password` / `encrypted`. Whatever opens must save to a valid,
     // unencrypted PDF.
     const known = f.id.startsWith("A/") && f.id !== "A/encrypted-aes256.pdf";
+    // encrypted-aes256-unicode.pdf (SASLprep, #57) has user password "café 日本".
+    const password = f.id === "A/encrypted-aes256-unicode.pdf" ? "café 日本" : "user";
     let pdf;
     try {
-      pdf = Pdf.open(bytes, known ? { ...OPEN, password: "user" } : OPEN);
+      pdf = Pdf.open(bytes, known ? { ...OPEN, password } : OPEN);
     } catch (e) {
       if (known) fail(`open with password: ${e.code ?? ""} ${e.message}`);
       else if (!(e instanceof QuireError && (e.code === "password" || e.code === "encrypted"))) fail(`expected password or encrypted, got ${e.code ?? e}`);
