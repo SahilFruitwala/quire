@@ -165,5 +165,12 @@ v1 scope item (D5). Flattening and adding annotations are separate tickets.
 - **Save:** a full rewrite (D15). Filling a signed document therefore invalidates its signatures until incremental save lands (signing ticket).
 - **Checked:** unit tests for every field kind. Every form in tier B (6 files) was filled field by field, then checked with qpdf `--check` and a pdf.js strict load and render, all clean. A render was inspected by eye.
 
+## D29 — Incremental save
+Step 1 of the signing ticket. Amends D15 (full rewrite only) and D28 (filling a signed document can now keep its signatures).
+- **API:** `SaveOptions.incremental` (JS `save({ incremental: true })`). Cannot be combined with `compress` or `images` (`invalid-argument`). `xref` is ignored.
+- **Output:** the original bytes unchanged (a newline is added only if the file did not end with one). Then every changed or new object, with its own number and its original generation, unfiltered streams Flate-encoded. Then one new cross-reference section and trailer: `/Prev` points at the last `startxref`, `/Size` is the larger of the old size and the next free number, `/Root` and `/Info` are carried over, and `/ID` keeps the first element and gets a new second one. The section matches the file's last one: a classic table (subsections over contiguous numbers) after a table, an xref stream (`/W [1 4 2]`, `/Index`, Flate) after a stream. A document with no changes is returned byte for byte.
+- **Refused (`unsupported`):** documents that were encrypted (new objects would have to be encrypted; output of a normal save is decrypted, D21), documents whose cross-reference table was rebuilt by scanning, documents with recovered or placeholder pages, and documents created in memory (merge, images → PDF). The caller saves normally instead.
+- **Checked:** unit tests (classic and xref-stream originals, a chain of two updates, no-op, refusals). Corpus sweep (`corpus_sweep`, run by hand): every tier-B file had its catalog edited and was saved incrementally. 195 were written, and 40 were refused with `unsupported`. The original bytes are always a prefix of the output, the file reopens, and the edit is visible. All 127 outputs whose input passes `qpdf --check` pass it too.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

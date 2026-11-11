@@ -58,6 +58,13 @@ export interface SaveOptions {
    * defaults. Default false (image data is never changed).
    */
   images?: boolean | ImageOptions;
+  /**
+   * Incremental update: the original bytes are kept and only changed or
+   * new objects are appended (keeps existing signatures intact). Cannot be
+   * combined with `compress` or `images`; `xref` is ignored. Encrypted or
+   * repaired files throw `unsupported` (save without it instead).
+   */
+  incremental?: boolean;
 }
 
 export interface ImageOptions {

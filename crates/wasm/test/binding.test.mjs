@@ -285,3 +285,19 @@ test("form fields: list, set, fill (D28)", () => {
   assert.throws(() => back.setField("name", 3), { code: "invalid-argument" });
   assert.throws(() => back.setField("name", true), { code: "invalid-argument" });
 });
+
+test("incremental save keeps the original bytes (D29)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R]>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R]>>",
+    "<</Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R /FT /Tx /T (name)>>",
+  ]);
+  using pdf = Pdf.open(orig);
+  pdf.setField("name", "Ada");
+  const out = pdf.save({ incremental: true });
+  assert.deepEqual(out.subarray(0, orig.length), orig);
+  using back = Pdf.open(out);
+  assert.deepEqual(back.fields[0].value, ["Ada"]);
+  assert.throws(() => pdf.save({ incremental: true, compress: true }), { code: "invalid-argument" });
+});
