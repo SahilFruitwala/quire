@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    Document, Error, ErrorKind, ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, ObjId,
-    OpenOptions, PageSize, SaveOptions, Warning,
+    Document, Error, ErrorKind, FieldValue, ImageOptions, ImagesOptions, LimitKind, Limits,
+    MergeInput, ObjId, OpenOptions, PageSize, SaveOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -105,6 +105,77 @@ impl RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
         })
+    }
+
+    /// Form fields as a JSON array string (D28).
+    #[wasm_bindgen(js_name = fieldsJson)]
+    pub fn fields_json(&self) -> Result<String, JsValue> {
+        let fields = self.doc.fields().map_err(js_err)?;
+        let list = |s: &mut String, v: &[String]| {
+            s.push('[');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                json_str(s, x);
+            }
+            s.push(']');
+        };
+        let mut s = String::from("[");
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"name\":");
+            json_str(&mut s, &f.name);
+            s.push_str(",\"kind\":");
+            json_str(&mut s, f.kind.as_str());
+            s.push_str(",\"value\":");
+            list(&mut s, &f.value);
+            s.push_str(",\"options\":");
+            list(&mut s, &f.options);
+            let _ = write!(
+                s,
+                ",\"readOnly\":{},\"required\":{}",
+                f.read_only, f.required
+            );
+            if let Some(m) = f.max_len {
+                let _ = write!(s, ",\"maxLen\":{m}");
+            }
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Set a field: `text` for text, `checked` for a boolean, `choices`
+    /// for a list (exactly one is given).
+    #[wasm_bindgen(js_name = setField)]
+    pub fn set_field(
+        &mut self,
+        name: String,
+        text: Option<String>,
+        checked: Option<bool>,
+        choices: Option<Vec<String>>,
+    ) -> Result<(), JsValue> {
+        let value = match (text, checked, choices) {
+            (Some(t), None, None) => FieldValue::Text(t),
+            (None, Some(c), None) => FieldValue::Checked(c),
+            (None, None, Some(c)) => FieldValue::Choice(c),
+            _ => {
+                return Err(js_err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "one field value expected",
+                )));
+            }
+        };
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        doc.set_field(&name, value).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = pageCount)]

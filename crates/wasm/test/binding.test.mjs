@@ -256,3 +256,32 @@ test("images to PDF (D27): handle, one-shot and options", () => {
   assert.throws(() => Pdf.fromImages([png(1, 1)], { colour: 1 }), { code: "invalid-argument" });
   assert.throws(() => Pdf.fromImages([new Uint8Array([1, 2, 3])]), { code: "unsupported" });
 });
+
+function buildPdf(bodies) {
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  bodies.forEach((b, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${b}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${bodies.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
+test("form fields: list, set, fill (D28)", () => {
+  const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R 5 0 R] /DA (/Helv 0 Tf 0 g)>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R]>>",
+    `<<${w} /FT /Tx /T (name)>>`,
+    `<<${w} /FT /Btn /T (ok) /AP <</N <</Yes 6 0 R /Off 6 0 R>>>>>>`,
+    "<</Length 0>>\nstream\n\nendstream",
+  ]));
+  assert.deepEqual(pdf.fields.map((f) => [f.name, f.kind]), [["name", "text"], ["ok", "checkbox"]]);
+  pdf.fill({ name: "Quire", ok: true });
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.fields.map((f) => f.value), [["Quire"], ["Yes"]]);
+  assert.throws(() => back.setField("nope", "y"), { code: "invalid-argument" });
+  assert.throws(() => back.setField("name", 3), { code: "invalid-argument" });
+  assert.throws(() => back.setField("name", true), { code: "invalid-argument" });
+});

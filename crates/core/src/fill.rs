@@ -1,0 +1,1019 @@
+//! Form filling (D28): list the fields of a document's interactive form and
+//! set their values, with new appearance streams.
+//!
+//! Text and combo-box appearances are generated from the field's `/DA` with
+//! standard-14 metrics (Helvetica widths for every font except Courier).
+//! When a value has characters the font's WinAnsi encoding cannot show, the
+//! appearance shows `?` for them and `/NeedAppearances` is set so viewers
+//! regenerate it. Check boxes and radio buttons switch `/AS` between the
+//! states their existing appearances define.
+
+use std::collections::BTreeSet;
+
+use crate::document::Document;
+use crate::error::{Error, ErrorKind, Result};
+use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+
+/// The kind of a terminal form field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    PushButton,
+    ComboBox,
+    ListBox,
+    Signature,
+    Unknown,
+}
+
+impl FieldKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FieldKind::Text => "text",
+            FieldKind::Checkbox => "checkbox",
+            FieldKind::Radio => "radio",
+            FieldKind::PushButton => "button",
+            FieldKind::ComboBox => "combo",
+            FieldKind::ListBox => "list",
+            FieldKind::Signature => "signature",
+            FieldKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// One terminal field, as [`Document::fields`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldInfo {
+    /// Fully qualified name (`parent.child`).
+    pub name: String,
+    pub kind: FieldKind,
+    /// Current value: text, the selected option(s), or the on-state name of
+    /// a checked box / selected radio button. Empty when unset or off.
+    pub value: Vec<String>,
+    /// Choice options (export values), or the on-state names of a check
+    /// box's or radio group's widgets.
+    pub options: Vec<String>,
+    pub read_only: bool,
+    pub required: bool,
+    pub max_len: Option<u32>,
+}
+
+/// A value for [`Document::set_field`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldValue {
+    /// Text fields and combo boxes; for radio groups, the on-state name to
+    /// select; for list boxes, one option.
+    Text(String),
+    /// Check boxes (checked = the widget's on state). For a radio group,
+    /// `false` clears the selection.
+    Checked(bool),
+    /// List boxes (several when multi-select) and combo boxes.
+    Choice(Vec<String>),
+}
+
+const FF_READ_ONLY: i64 = 1;
+const FF_REQUIRED: i64 = 1 << 1;
+const FF_MULTILINE: i64 = 1 << 12;
+const FF_PASSWORD: i64 = 1 << 13;
+const FF_NO_TOGGLE_OFF: i64 = 1 << 14;
+const FF_RADIO: i64 = 1 << 15;
+const FF_PUSH: i64 = 1 << 16;
+const FF_COMBO: i64 = 1 << 17;
+const FF_EDIT: i64 = 1 << 18;
+const FF_MULTI_SELECT: i64 = 1 << 21;
+const FF_COMB: i64 = 1 << 24;
+
+/// Most field nodes visited.
+const MAX_NODES: usize = 1_000_000;
+/// Deepest `/Parent` chain followed for inherited attributes.
+const MAX_DEPTH: usize = 64;
+
+/// A terminal field located in the document.
+struct Located {
+    id: ObjId,
+    name: String,
+    widgets: Vec<ObjId>,
+}
+
+impl Document {
+    /// Every terminal field of the interactive form, in `/Fields` order.
+    /// A document without a form has none.
+    pub fn fields(&self) -> Result<Vec<FieldInfo>> {
+        let mut out = Vec::new();
+        for f in self.locate_fields()? {
+            let kind = self.field_kind(f.id);
+            let d = self.dict_of(f.id);
+            let ff = self.inherited_int(f.id, b"Ff").unwrap_or(0);
+            let value = match (kind, self.inherited(f.id, b"V")) {
+                (_, None) => Vec::new(),
+                (FieldKind::Checkbox | FieldKind::Radio, Some(Object::Name(n)))
+                    if n.as_bytes() != b"Off" =>
+                {
+                    vec![String::from_utf8_lossy(n.as_bytes()).into_owned()]
+                }
+                (FieldKind::Checkbox | FieldKind::Radio, _) => Vec::new(),
+                (_, Some(Object::Array(a))) => a.iter().filter_map(|v| self.text_of(v)).collect(),
+                (_, Some(v)) => self.text_of(&v).into_iter().collect(),
+            };
+            let options = match kind {
+                FieldKind::ComboBox | FieldKind::ListBox => self
+                    .choice_options(f.id)
+                    .into_iter()
+                    .map(|(e, _)| e)
+                    .collect(),
+                FieldKind::Checkbox | FieldKind::Radio => {
+                    let mut seen = BTreeSet::new();
+                    f.widgets
+                        .iter()
+                        .flat_map(|w| self.on_states(*w))
+                        .filter(|s| seen.insert(s.clone()))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let max_len = d
+                .and_then(|_| self.inherited_int(f.id, b"MaxLen"))
+                .and_then(|v| u32::try_from(v).ok());
+            out.push(FieldInfo {
+                name: f.name,
+                kind,
+                value,
+                options,
+                read_only: ff & FF_READ_ONLY != 0,
+                required: ff & FF_REQUIRED != 0,
+                max_len,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Set the value of the terminal field with fully qualified name `name`
+    /// and regenerate its widgets' appearances.
+    pub fn set_field(&mut self, name: &str, value: FieldValue) -> Result<()> {
+        let f = self
+            .locate_fields()?
+            .into_iter()
+            .find(|f| f.name == name)
+            .ok_or_else(|| invalid(format!("no field named '{name}'")))?;
+        let kind = self.field_kind(f.id);
+        let ff = self.inherited_int(f.id, b"Ff").unwrap_or(0);
+        let mut need_appearances = false;
+        match (kind, value) {
+            (FieldKind::Text, FieldValue::Text(mut s)) => {
+                if let Some(max) = self
+                    .inherited_int(f.id, b"MaxLen")
+                    .and_then(|m| usize::try_from(m).ok())
+                {
+                    s = s.chars().take(max).collect();
+                }
+                self.update(f.id, |d| {
+                    d.insert(Name::from("V"), text_string(&s));
+                });
+                let shown = if ff & FF_PASSWORD != 0 {
+                    "*".repeat(s.chars().count())
+                } else {
+                    s.clone()
+                };
+                let layout = if ff & FF_COMB != 0 {
+                    Layout::Comb(self.inherited_int(f.id, b"MaxLen").unwrap_or(0))
+                } else if ff & FF_MULTILINE != 0 {
+                    Layout::Multi
+                } else {
+                    Layout::Single
+                };
+                for w in &f.widgets {
+                    need_appearances |=
+                        self.text_appearance(f.id, *w, std::slice::from_ref(&shown), layout, &[])?;
+                }
+            }
+            (FieldKind::Checkbox, FieldValue::Checked(on)) => {
+                let state = f
+                    .widgets
+                    .iter()
+                    .find_map(|w| self.on_states(*w).into_iter().next());
+                let v = match (on, state) {
+                    (true, Some(s)) => s,
+                    (true, None) => "Yes".to_owned(),
+                    (false, _) => "Off".to_owned(),
+                };
+                self.select_state(&f, &v, &mut need_appearances);
+            }
+            (FieldKind::Radio, FieldValue::Text(s)) => {
+                if !f.widgets.iter().any(|w| self.on_states(*w).contains(&s)) {
+                    return Err(invalid(format!("radio group '{name}' has no option '{s}'")));
+                }
+                self.select_state(&f, &s, &mut need_appearances);
+            }
+            (FieldKind::Radio, FieldValue::Checked(false)) => {
+                if ff & FF_NO_TOGGLE_OFF != 0 {
+                    return Err(invalid(format!("radio group '{name}' cannot be cleared")));
+                }
+                self.select_state(&f, "Off", &mut need_appearances);
+            }
+            (FieldKind::ComboBox | FieldKind::ListBox, v) => {
+                let picked = match v {
+                    FieldValue::Text(s) => vec![s],
+                    FieldValue::Choice(c) => c,
+                    FieldValue::Checked(_) => {
+                        return Err(invalid(format!("'{name}' takes text or choices")));
+                    }
+                };
+                let opts = self.choice_options(f.id);
+                let free = kind == FieldKind::ComboBox && ff & FF_EDIT != 0;
+                if picked.len() > 1 && (kind == FieldKind::ComboBox || ff & FF_MULTI_SELECT == 0) {
+                    return Err(invalid(format!("'{name}' takes one choice")));
+                }
+                let mut indices = Vec::new();
+                for p in &picked {
+                    match opts.iter().position(|(e, d)| e == p || d == p) {
+                        Some(i) => indices.push(i),
+                        None if free => {}
+                        None => return Err(invalid(format!("'{name}' has no option '{p}'"))),
+                    }
+                }
+                let exports: Vec<String> = picked
+                    .iter()
+                    .map(|p| {
+                        opts.iter()
+                            .find(|(e, d)| e == p || d == p)
+                            .map_or_else(|| p.clone(), |(e, _)| e.clone())
+                    })
+                    .collect();
+                indices.sort_unstable();
+                self.update(f.id, |d| {
+                    match exports.as_slice() {
+                        [] => {
+                            d.remove(b"V");
+                        }
+                        [one] => {
+                            d.insert(Name::from("V"), text_string(one));
+                        }
+                        many => {
+                            d.insert(
+                                Name::from("V"),
+                                Object::Array(many.iter().map(|s| text_string(s)).collect()),
+                            );
+                        }
+                    }
+                    if indices.is_empty() || kind == FieldKind::ComboBox {
+                        d.remove(b"I");
+                    } else {
+                        d.insert(
+                            Name::from("I"),
+                            Object::Array(
+                                indices
+                                    .iter()
+                                    .map(|i| Object::Integer(i64::try_from(*i).unwrap_or(0)))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                });
+                for w in &f.widgets {
+                    need_appearances |= if kind == FieldKind::ComboBox {
+                        let shown: Vec<String> = picked
+                            .iter()
+                            .map(|p| {
+                                opts.iter()
+                                    .find(|(e, d)| e == p || d == p)
+                                    .map_or_else(|| p.clone(), |(_, d)| d.clone())
+                            })
+                            .collect();
+                        self.text_appearance(f.id, *w, &shown, Layout::Single, &[])?
+                    } else {
+                        let lines: Vec<String> = opts.iter().map(|(_, d)| d.clone()).collect();
+                        self.text_appearance(f.id, *w, &lines, Layout::List, &indices)?
+                    };
+                }
+            }
+            (FieldKind::PushButton | FieldKind::Signature | FieldKind::Unknown, _) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("field '{name}' ({}) cannot be filled", kind.as_str()),
+                ));
+            }
+            (k, _) => {
+                return Err(invalid(format!(
+                    "wrong value type for '{name}' ({}): text fields take text, check boxes true/false, radio groups an option name",
+                    k.as_str()
+                )));
+            }
+        }
+        if need_appearances {
+            self.set_need_appearances()?;
+        }
+        Ok(())
+    }
+
+    // ---- locating ----
+
+    fn dict_of(&self, id: ObjId) -> Option<&Dict> {
+        self.get(id).ok().and_then(Object::as_dict)
+    }
+
+    fn acroform(&self) -> Option<Dict> {
+        let cat = self.catalog().ok()?;
+        self.get_key(cat, b"AcroForm")
+            .ok()
+            .and_then(Object::as_dict)
+            .cloned()
+    }
+
+    fn locate_fields(&self) -> Result<Vec<Located>> {
+        let Some(acro) = self.acroform() else {
+            return Ok(Vec::new());
+        };
+        let top = match self.get_key(&acro, b"Fields") {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<(ObjId, String)> = top
+            .iter()
+            .rev()
+            .filter_map(Object::as_ref_id)
+            .map(|id| (id, String::new()))
+            .collect();
+        while let Some((id, prefix)) = stack.pop() {
+            if seen.len() >= MAX_NODES || !seen.insert(id) {
+                continue;
+            }
+            let Some(d) = self.dict_of(id) else { continue };
+            let name = match (self.text_of_key(d, b"T"), prefix.is_empty()) {
+                (Some(t), true) => t,
+                (Some(t), false) => format!("{prefix}.{t}"),
+                (None, _) => prefix,
+            };
+            let kids: Vec<ObjId> = match self.get_key(d, b"Kids") {
+                Ok(Object::Array(k)) => k.iter().filter_map(Object::as_ref_id).collect(),
+                _ => Vec::new(),
+            };
+            let field_kids: Vec<ObjId> = kids
+                .iter()
+                .copied()
+                .filter(|k| self.dict_of(*k).is_some_and(|kd| kd.get(b"T").is_some()))
+                .collect();
+            if field_kids.is_empty() {
+                let widgets = if kids.is_empty() { vec![id] } else { kids };
+                out.push(Located { id, name, widgets });
+            } else {
+                for k in field_kids.into_iter().rev() {
+                    stack.push((k, name.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// An inheritable field attribute (walks `/Parent`).
+    fn inherited(&self, id: ObjId, key: &[u8]) -> Option<Object> {
+        let mut at = id;
+        for _ in 0..MAX_DEPTH {
+            let d = self.dict_of(at)?;
+            if let Ok(v) = self.get_key(d, key) {
+                return Some(v.clone());
+            }
+            at = d.get(b"Parent").and_then(Object::as_ref_id)?;
+        }
+        None
+    }
+
+    fn inherited_int(&self, id: ObjId, key: &[u8]) -> Option<i64> {
+        match self.inherited(id, key)? {
+            Object::Integer(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn field_kind(&self, id: ObjId) -> FieldKind {
+        let ff = self.inherited_int(id, b"Ff").unwrap_or(0);
+        match self.inherited(id, b"FT") {
+            Some(Object::Name(n)) => match n.as_bytes() {
+                b"Tx" => FieldKind::Text,
+                b"Btn" if ff & FF_PUSH != 0 => FieldKind::PushButton,
+                b"Btn" if ff & FF_RADIO != 0 => FieldKind::Radio,
+                b"Btn" => FieldKind::Checkbox,
+                b"Ch" if ff & FF_COMBO != 0 => FieldKind::ComboBox,
+                b"Ch" => FieldKind::ListBox,
+                b"Sig" => FieldKind::Signature,
+                _ => FieldKind::Unknown,
+            },
+            _ => FieldKind::Unknown,
+        }
+    }
+
+    fn text_of(&self, v: &Object) -> Option<String> {
+        match self.resolve(v).ok()? {
+            Object::String(s) => Some(decode_text(&s.bytes)),
+            Object::Name(n) => Some(String::from_utf8_lossy(n.as_bytes()).into_owned()),
+            _ => None,
+        }
+    }
+
+    fn text_of_key(&self, d: &Dict, key: &[u8]) -> Option<String> {
+        match self.get_key(d, key).ok()? {
+            Object::String(s) => Some(decode_text(&s.bytes)),
+            _ => None,
+        }
+    }
+
+    /// (export value, display text) of each choice option.
+    fn choice_options(&self, id: ObjId) -> Vec<(String, String)> {
+        let Some(Object::Array(opts)) = self.inherited(id, b"Opt") else {
+            return Vec::new();
+        };
+        opts.iter()
+            .filter_map(|o| match self.resolve(o).ok()? {
+                Object::Array(pair) => {
+                    let e = self.text_of(pair.first()?)?;
+                    let d = pair
+                        .get(1)
+                        .and_then(|d| self.text_of(d))
+                        .unwrap_or_else(|| e.clone());
+                    Some((e, d))
+                }
+                other => self.text_of(other).map(|t| (t.clone(), t)),
+            })
+            .collect()
+    }
+
+    /// Names of a button widget's non-Off normal appearance states.
+    fn on_states(&self, w: ObjId) -> Vec<String> {
+        let Some(d) = self.dict_of(w) else {
+            return Vec::new();
+        };
+        let Some(ap) = self.get_key(d, b"AP").ok().and_then(Object::as_dict) else {
+            return Vec::new();
+        };
+        let Some(n) = self.get_key(ap, b"N").ok().and_then(Object::as_dict) else {
+            return Vec::new();
+        };
+        n.iter()
+            .map(|(k, _)| k.as_bytes())
+            .filter(|k| *k != b"Off")
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect()
+    }
+
+    // ---- writing ----
+
+    fn update(&mut self, id: ObjId, f: impl FnOnce(&mut Dict)) {
+        if let Some(mut d) = self.dict_of(id).cloned() {
+            f(&mut d);
+            self.set(id, Object::Dict(d));
+        }
+    }
+
+    fn select_state(&mut self, f: &Located, state: &str, need: &mut bool) {
+        let v = Object::Name(Name::new(state.as_bytes().to_vec()));
+        self.update(f.id, |d| {
+            d.insert(Name::from("V"), v.clone());
+        });
+        for w in &f.widgets {
+            let states = self.on_states(*w);
+            // A widget without named states shows nothing of its own; the
+            // viewer regenerates it from /AS (NeedAppearances).
+            let bare = states.is_empty() && f.widgets.len() == 1;
+            if state != "Off" && states.is_empty() {
+                *need = true;
+            }
+            let as_ = if bare || states.iter().any(|s| s == state) {
+                state
+            } else {
+                "Off"
+            };
+            self.update(*w, |d| {
+                d.insert(
+                    Name::from("AS"),
+                    Object::Name(Name::new(as_.as_bytes().to_vec())),
+                );
+            });
+        }
+    }
+
+    fn set_need_appearances(&mut self) -> Result<()> {
+        let root = self
+            .trailer()
+            .get(b"Root")
+            .and_then(Object::as_ref_id)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "no catalog reference"))?;
+        let cat = self.catalog()?.clone();
+        match cat.get(b"AcroForm") {
+            Some(Object::Ref(a)) => {
+                let a = *a;
+                self.update(a, |d| {
+                    d.insert(Name::from("NeedAppearances"), Object::Bool(true));
+                });
+            }
+            Some(Object::Dict(acro)) => {
+                let mut acro = acro.clone();
+                acro.insert(Name::from("NeedAppearances"), Object::Bool(true));
+                let mut cat = cat.clone();
+                cat.insert(Name::from("AcroForm"), Object::Dict(acro));
+                self.set(root, Object::Dict(cat));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Write a new normal appearance for a text-like widget. Returns true
+    /// when the value could not be shown exactly (NeedAppearances fallback).
+    fn text_appearance(
+        &mut self,
+        field: ObjId,
+        widget: ObjId,
+        lines: &[String],
+        layout: Layout,
+        selected: &[usize],
+    ) -> Result<bool> {
+        let Some(wd) = self.dict_of(widget).cloned() else {
+            return Ok(false);
+        };
+        let rect = match self.get_key(&wd, b"Rect") {
+            Ok(Object::Array(r)) => r.iter().filter_map(num_of).collect::<Vec<f64>>(),
+            _ => Vec::new(),
+        };
+        let [x0, y0, x1, y1] = rect.as_slice() else {
+            return Ok(true);
+        };
+        let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
+        let acro = self.acroform().unwrap_or_default();
+        let da = self
+            .inherited(widget, b"DA")
+            .or_else(|| self.inherited(field, b"DA"))
+            .or_else(|| acro.get(b"DA").cloned())
+            .and_then(|v| self.text_of(&v))
+            .unwrap_or_else(|| "/Helv 0 Tf 0 g".to_owned());
+        let q = self
+            .inherited_int(field, b"Q")
+            .or_else(|| match self.get_key(&acro, b"Q") {
+                Ok(Object::Integer(i)) => Some(*i),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let da = parse_da(&da);
+        // Font resource: from /DR, else a new standard Helvetica.
+        let dr_font = self
+            .get_key(&acro, b"DR")
+            .ok()
+            .and_then(Object::as_dict)
+            .and_then(|dr| self.get_key(dr, b"Font").ok())
+            .and_then(Object::as_dict)
+            .and_then(|f| f.get(da.font.as_bytes()).cloned());
+        let base = dr_font
+            .as_ref()
+            .and_then(|f| self.resolve(f).ok())
+            .and_then(Object::as_dict)
+            .and_then(|f| f.get(b"BaseFont"))
+            .and_then(Object::as_name)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| b"Helvetica".to_vec());
+        let font_ref = match dr_font {
+            Some(f) => f,
+            None => {
+                let mut fd = Dict::new();
+                fd.insert(Name::from("Type"), Object::Name(Name::from("Font")));
+                fd.insert(Name::from("Subtype"), Object::Name(Name::from("Type1")));
+                fd.insert(
+                    Name::from("BaseFont"),
+                    Object::Name(Name::from("Helvetica")),
+                );
+                fd.insert(
+                    Name::from("Encoding"),
+                    Object::Name(Name::from("WinAnsiEncoding")),
+                );
+                Object::Ref(self.add(Object::Dict(fd))?)
+            }
+        };
+        let mono = base.starts_with(b"Courier");
+        let mut lossy = false;
+        let encoded: Vec<Vec<u8>> = lines
+            .iter()
+            .map(|l| {
+                let (b, ok) = win_ansi(l);
+                lossy |= !ok;
+                b
+            })
+            .collect();
+        let width = |b: &[u8], size: f64| {
+            b.iter().map(|c| glyph_width(*c, mono)).sum::<f64>() * size / 1000.0
+        };
+        let border = self
+            .get_key(&wd, b"BS")
+            .ok()
+            .and_then(Object::as_dict)
+            .and_then(|bs| bs.get(b"W"))
+            .and_then(num_of)
+            .unwrap_or(1.0);
+        let pad = 2.0 + border;
+        let (iw, ih) = ((w - 2.0 * pad).max(1.0), (h - 2.0 * pad).max(1.0));
+
+        let mut body = String::new();
+        // Background and border from /MK.
+        let mk = self
+            .get_key(&wd, b"MK")
+            .ok()
+            .and_then(Object::as_dict)
+            .cloned();
+        let colour = |key: &[u8], fill: bool| -> Option<String> {
+            let Ok(Object::Array(c)) = self.get_key(mk.as_ref()?, key) else {
+                return None;
+            };
+            let v: Vec<String> = c.iter().filter_map(num_of).map(fmt).collect();
+            let op = match (v.len(), fill) {
+                (1, true) => "g",
+                (1, false) => "G",
+                (3, true) => "rg",
+                (3, false) => "RG",
+                (4, true) => "k",
+                (4, false) => "K",
+                _ => return None,
+            };
+            Some(format!("{} {op}", v.join(" ")))
+        };
+        if let Some(bg) = colour(b"BG", true) {
+            body.push_str(&format!("{bg} 0 0 {} {} re f\n", fmt(w), fmt(h)));
+        }
+        if let Some(bc) = colour(b"BC", false)
+            && border > 0.0
+        {
+            let o = border / 2.0;
+            body.push_str(&format!(
+                "{bc} {} w {} {} {} {} re S\n",
+                fmt(border),
+                fmt(o),
+                fmt(o),
+                fmt(w - border),
+                fmt(h - border)
+            ));
+        }
+        body.push_str("/Tx BMC\nq\n");
+        body.push_str(&format!(
+            "{} {} {} {} re W n\n",
+            fmt(pad - 1.0),
+            fmt(pad - 1.0),
+            fmt(iw + 2.0),
+            fmt(ih + 2.0)
+        ));
+        let line_h = |s: f64| s * 1.15;
+        let auto = da.size <= 0.0;
+        match layout {
+            Layout::List => {
+                let size = if auto { 12.0 } else { da.size };
+                let top = self
+                    .inherited_int(field, b"TI")
+                    .and_then(|t| usize::try_from(t).ok())
+                    .unwrap_or(0);
+                let mut y = h - pad - line_h(size);
+                for (i, b) in encoded.iter().enumerate().skip(top) {
+                    if y < pad - size {
+                        break;
+                    }
+                    if selected.contains(&i) {
+                        body.push_str(&format!(
+                            "q 0.6 0.75 0.85 rg {} {} {} {} re f Q\n",
+                            fmt(pad - 1.0),
+                            fmt(y - size * 0.25),
+                            fmt(iw + 2.0),
+                            fmt(line_h(size))
+                        ));
+                    }
+                    body.push_str(&format!(
+                        "BT {} {} {} Td ({}) Tj ET\n",
+                        da.with_size(size),
+                        fmt(pad),
+                        fmt(y),
+                        lit(b)
+                    ));
+                    y -= line_h(size);
+                }
+            }
+            Layout::Multi => {
+                let size = if auto { 12.0_f64.min(ih) } else { da.size };
+                let mut rows: Vec<Vec<u8>> = Vec::new();
+                for para in encoded
+                    .iter()
+                    .flat_map(|b| b.split(|c| *c == b'\n').map(<[u8]>::to_vec))
+                {
+                    let mut row: Vec<u8> = Vec::new();
+                    for word in para.split(|c| *c == b' ') {
+                        let mut cand = row.clone();
+                        if !cand.is_empty() {
+                            cand.push(b' ');
+                        }
+                        cand.extend_from_slice(word);
+                        if width(&cand, size) > iw && !row.is_empty() {
+                            rows.push(std::mem::take(&mut row));
+                            row = word.to_vec();
+                        } else {
+                            row = cand;
+                        }
+                    }
+                    rows.push(row);
+                }
+                let mut y = h - pad - size * 0.9;
+                for r in rows {
+                    let x = align(q, pad, iw, width(&r, size));
+                    body.push_str(&format!(
+                        "BT {} {} {} Td ({}) Tj ET\n",
+                        da.with_size(size),
+                        fmt(x),
+                        fmt(y),
+                        lit(&r)
+                    ));
+                    y -= line_h(size);
+                }
+            }
+            Layout::Single => {
+                let b = encoded.first().cloned().unwrap_or_default();
+                let size = if auto {
+                    let tw = width(&b, 1.0);
+                    let by_w = if tw > 0.0 { iw / tw } else { f64::MAX };
+                    (ih * 0.78).min(12.0).min(by_w).max(4.0)
+                } else {
+                    da.size
+                };
+                let y = (h - size * 0.78) / 2.0 + size * 0.07;
+                let x = align(q, pad, iw, width(&b, size));
+                body.push_str(&format!(
+                    "BT {} {} {} Td ({}) Tj ET\n",
+                    da.with_size(size),
+                    fmt(x),
+                    fmt(y),
+                    lit(&b)
+                ));
+            }
+            Layout::Comb(cells) => {
+                let b = encoded.first().cloned().unwrap_or_default();
+                let n = f64::from(u32::try_from(cells.max(1)).unwrap_or(1));
+                let cw = w / n;
+                let size = if auto {
+                    (ih * 0.78).min(12.0).min(cw * 1.4).max(4.0)
+                } else {
+                    da.size
+                };
+                let y = (h - size * 0.78) / 2.0 + size * 0.07;
+                let mut x_cell = 0.0;
+                body.push_str("BT ");
+                body.push_str(&da.with_size(size));
+                for c in &b {
+                    let gw = glyph_width(*c, mono) * size / 1000.0;
+                    body.push_str(&format!(
+                        " 1 0 0 1 {} {} Tm ({}) Tj",
+                        fmt(x_cell + (cw - gw) / 2.0),
+                        fmt(y),
+                        lit(&[*c])
+                    ));
+                    x_cell += cw;
+                }
+                body.push_str(" ET\n");
+            }
+        }
+        body.push_str("Q\nEMC\n");
+
+        let mut fonts = Dict::new();
+        fonts.insert(Name::new(da.font.as_bytes().to_vec()), font_ref);
+        let mut res = Dict::new();
+        res.insert(Name::from("Font"), Object::Dict(fonts));
+        let mut sd = Dict::new();
+        sd.insert(Name::from("Type"), Object::Name(Name::from("XObject")));
+        sd.insert(Name::from("Subtype"), Object::Name(Name::from("Form")));
+        sd.insert(
+            Name::from("BBox"),
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(w),
+                Object::Real(h),
+            ]),
+        );
+        sd.insert(Name::from("Resources"), Object::Dict(res));
+        let ap = self.add(Object::Stream(Stream {
+            dict: sd,
+            data: StreamData::Owned {
+                bytes: body.into_bytes(),
+                encoded: false,
+            },
+        }))?;
+        self.update(widget, |d| {
+            let mut apd = Dict::new();
+            apd.insert(Name::from("N"), Object::Ref(ap));
+            d.insert(Name::from("AP"), Object::Dict(apd));
+        });
+        Ok(lossy)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Single,
+    Multi,
+    Comb(i64),
+    List,
+}
+
+fn invalid(m: String) -> Error {
+    Error::new(ErrorKind::InvalidArgument, m)
+}
+
+fn num_of(o: &Object) -> Option<f64> {
+    match o {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) if r.is_finite() => Some(*r),
+        _ => None,
+    }
+}
+
+fn fmt(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn align(q: i64, pad: f64, iw: f64, tw: f64) -> f64 {
+    match q {
+        1 => pad + (iw - tw) / 2.0,
+        2 => pad + iw - tw,
+        _ => pad,
+    }
+}
+
+/// `/DA` split into font name, size, and the rest (colour operators).
+struct Da {
+    font: String,
+    size: f64,
+    rest: String,
+}
+
+impl Da {
+    fn with_size(&self, size: f64) -> String {
+        format!("/{} {} Tf {}", self.font, fmt(size), self.rest)
+    }
+}
+
+fn parse_da(da: &str) -> Da {
+    let toks: Vec<&str> = da.split_whitespace().collect();
+    let tf = toks.iter().rposition(|t| *t == "Tf");
+    let (font, size) = match tf {
+        Some(i) if i >= 2 => (
+            toks.get(i.saturating_sub(2))
+                .map_or("Helv", |f| f.trim_start_matches('/')),
+            toks.get(i.saturating_sub(1))
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0),
+        ),
+        _ => ("Helv", 0.0),
+    };
+    let rest: Vec<&str> = toks
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| tf.is_none_or(|i| *k > i || k.saturating_add(2) < i))
+        .map(|(_, t)| *t)
+        .collect();
+    let font = if font.is_empty() { "Helv" } else { font };
+    Da {
+        font: font.to_owned(),
+        size: if size.is_finite() { size } else { 0.0 },
+        rest: rest.join(" "),
+    }
+}
+
+/// A PDF literal string body for content streams.
+fn lit(b: &[u8]) -> String {
+    let mut s = String::new();
+    for c in b {
+        match c {
+            b'(' | b')' | b'\\' => {
+                s.push('\\');
+                s.push(char::from(*c));
+            }
+            0x20..=0x7E => s.push(char::from(*c)),
+            _ => s.push_str(&format!("\\{c:03o}")),
+        }
+    }
+    s
+}
+
+/// Encode as a PDF text string: PDFDocEncoding when every character is
+/// printable Latin-1, else UTF-16BE with a byte-order mark.
+fn text_string(s: &str) -> Object {
+    let latin = s
+        .chars()
+        .all(|c| matches!(c as u32, 0x20..=0x7E | 0x0A | 0x0D | 0x09 | 0xA1..=0xFF));
+    let bytes = if latin {
+        s.chars()
+            .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+            .collect()
+    } else {
+        let mut b = vec![0xFE, 0xFF];
+        for u in s.encode_utf16() {
+            b.extend_from_slice(&u.to_be_bytes());
+        }
+        b
+    };
+    Object::String(PdfString { bytes, hex: false })
+}
+
+fn decode_text(b: &[u8]) -> String {
+    if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .map(|c| {
+                u16::from_be_bytes([
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                ])
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else {
+        b.iter().map(|c| char::from(*c)).collect()
+    }
+}
+
+/// WinAnsi bytes for `s`; false when a character had to become `?`.
+fn win_ansi(s: &str) -> (Vec<u8>, bool) {
+    const HIGH: [(char, u8); 27] = [
+        ('€', 0x80),
+        ('‚', 0x82),
+        ('ƒ', 0x83),
+        ('„', 0x84),
+        ('…', 0x85),
+        ('†', 0x86),
+        ('‡', 0x87),
+        ('ˆ', 0x88),
+        ('‰', 0x89),
+        ('Š', 0x8A),
+        ('‹', 0x8B),
+        ('Œ', 0x8C),
+        ('Ž', 0x8E),
+        ('‘', 0x91),
+        ('’', 0x92),
+        ('“', 0x93),
+        ('”', 0x94),
+        ('•', 0x95),
+        ('–', 0x96),
+        ('—', 0x97),
+        ('˜', 0x98),
+        ('™', 0x99),
+        ('š', 0x9A),
+        ('›', 0x9B),
+        ('œ', 0x9C),
+        ('ž', 0x9E),
+        ('Ÿ', 0x9F),
+    ];
+    let mut ok = true;
+    let b = s
+        .chars()
+        .map(|c| match c as u32 {
+            0x0A => b'\n',
+            0x20..=0x7E | 0xA0..=0xFF => u8::try_from(c as u32).unwrap_or(b'?'),
+            _ => HIGH.iter().find(|(h, _)| *h == c).map_or_else(
+                || {
+                    ok = false;
+                    b'?'
+                },
+                |(_, b)| *b,
+            ),
+        })
+        .collect();
+    (b, ok)
+}
+
+/// Glyph width (1/1000 em) of a WinAnsi byte: Helvetica metrics, or 600
+/// for Courier.
+fn glyph_width(c: u8, mono: bool) -> f64 {
+    if mono {
+        return 600.0;
+    }
+    const ASCII: [u16; 95] = [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278,
+        278, // space../
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, // 0-9
+        278, 278, 584, 584, 584, 556, 1015, // :..@
+        667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722,
+        667, 611, 722, 667, 944, 667, 667, 611, // A-Z
+        278, 278, 278, 469, 556, 333, // [..`
+        556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333,
+        500, 278, 556, 500, 722, 500, 500, 500, // a-z
+        334, 260, 334, 584, // {..~
+    ];
+    match c {
+        0x20..=0x7E => f64::from(
+            ASCII
+                .get(usize::from(c).saturating_sub(0x20))
+                .copied()
+                .unwrap_or(556),
+        ),
+        _ => 556.0,
+    }
+}
