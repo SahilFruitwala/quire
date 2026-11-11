@@ -45,7 +45,10 @@ pub struct OpenOptions {
 /// An open PDF document.
 #[derive(Debug)]
 pub struct Document {
-    data: Arc<[u8]>,
+    /// The file bytes. `Arc<Vec<u8>>` rather than `Arc<[u8]>`: taking a
+    /// `Vec` by value then needs no copy (`Arc<[u8]>::from(Vec)` copies),
+    /// which matters for large files in WASM, whose memory never shrinks.
+    data: Arc<Vec<u8>>,
     xref: Xref,
     limits: Limits,
     strict: bool,
@@ -69,8 +72,8 @@ pub struct Document {
 
 impl Document {
     /// Open a document: read the xref and trailer and check the catalog.
-    pub fn open(data: impl Into<Arc<[u8]>>, opts: OpenOptions) -> Result<Document> {
-        let data: Arc<[u8]> = data.into();
+    pub fn open(data: impl Into<Vec<u8>>, opts: OpenOptions) -> Result<Document> {
+        let data: Arc<Vec<u8>> = Arc::new(data.into());
         let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
         let xref = xref::load(&data, &opts.limits, &mut diag)?;
         let mut doc =
@@ -226,7 +229,7 @@ impl Document {
         Ok(doc)
     }
 
-    fn build(data: Arc<[u8]>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
+    fn build(data: Arc<Vec<u8>>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
         let slots: BTreeMap<u32, usize> = xref
             .entries
             .keys()
@@ -296,7 +299,7 @@ impl Document {
         let mut trailer = Dict::new();
         trailer.insert(Name::from("Root"), Object::Ref(ObjId::new(1, 0)));
         let mut doc = Document {
-            data: Arc::from(Vec::new()),
+            data: Arc::new(Vec::new()),
             xref: Xref {
                 entries: BTreeMap::new(),
                 trailer,
