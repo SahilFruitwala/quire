@@ -49,7 +49,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress", "images"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental"];
 const IMAGE_KEYS = ["quality", "maxDpi"];
 
 function toBytes(data) {
@@ -85,8 +85,11 @@ function saveArg(opts) {
   if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
   // images: false/undefined = never touch image data; true = defaults;
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
+  const incremental = opts?.incremental ?? false;
+  if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
   const images = opts?.images ?? false;
-  if (images === false) return [x === "classic", compress, undefined, 0];
+  if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi? }");
   }
@@ -98,7 +101,7 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false];
 }
 
 function pagesArgs(pages) {
@@ -224,8 +227,8 @@ export class Pdf {
   /** Serialise to a fresh Uint8Array. */
   save(opts) {
     const r = this.#live();
-    const [classic, compress, quality, maxDpi] = saveArg(opts);
-    return call(() => r.save(classic, compress, quality, maxDpi));
+    const [classic, compress, quality, maxDpi, incremental] = saveArg(opts);
+    return call(() => r.save(classic, compress, quality, maxDpi, incremental));
   }
 
   free() {

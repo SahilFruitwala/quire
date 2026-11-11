@@ -212,6 +212,7 @@ impl RawPdf {
         compress: bool,
         image_quality: Option<u8>,
         max_dpi: u32,
+        incremental: bool,
     ) -> Result<Vec<u8>, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
@@ -220,6 +221,7 @@ impl RawPdf {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
             }),
+            incremental,
             ..SaveOptions::default()
         };
         self.doc.save(&opts).map_err(js_err)
