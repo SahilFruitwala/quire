@@ -242,7 +242,11 @@ fn links_remapped_or_dropped() {
     let Object::Array(annots) = back.get_key(&pages[0].dict, b"Annots").unwrap() else {
         panic!("annotations missing")
     };
-    assert_eq!(annots.len(), 2, "kept: link to page 3 and the URI link");
+    assert_eq!(
+        annots.len(),
+        3,
+        "kept: link to page 3, the URI link and the form widget"
+    );
     let first = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
     let Some(Object::Array(dest)) = first.get(b"Dest") else {
         panic!()
@@ -253,11 +257,13 @@ fn links_remapped_or_dropped() {
         "remapped to new page 2"
     );
     let c = codes(&m);
-    for code in [WarningCode::DroppedLinks, WarningCode::DroppedAcroform] {
-        assert!(c.contains(&code), "{code:?} in {c:?}");
-    }
+    assert!(c.contains(&WarningCode::DroppedLinks), "{c:?}");
     // The outline has no items and the name dictionary is empty: nothing lost.
-    for code in [WarningCode::DroppedOutlines, WarningCode::DroppedNames] {
+    for code in [
+        WarningCode::DroppedOutlines,
+        WarningCode::DroppedNames,
+        WarningCode::DroppedAcroform,
+    ] {
         assert!(!c.contains(&code), "{code:?} in {c:?}");
     }
 }
@@ -303,9 +309,10 @@ fn document_level_from_first_input() {
         cat.get(b"PageMode").is_none(),
         "UseOutlines dropped with outlines"
     );
-    for key in [&b"Outlines"[..], b"AcroForm", b"Names", b"StructTreeRoot"] {
+    for key in [&b"Outlines"[..], b"Names", b"StructTreeRoot"] {
         assert!(cat.get(key).is_none());
     }
+    assert!(cat.get(b"AcroForm").is_some(), "the widget's field is kept");
 }
 
 #[test]
@@ -318,8 +325,12 @@ fn notices_do_not_fail_strict_mode() {
         },
     )
     .unwrap();
-    let m = merge(&[whole(&a)]).unwrap();
-    assert!(codes(&m).contains(&WarningCode::DroppedAcroform));
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0]),
+    }])
+    .unwrap();
+    assert!(codes(&m).contains(&WarningCode::DroppedLinks));
 }
 
 #[test]
@@ -736,4 +747,274 @@ fn many_names_make_a_balanced_tree() {
     let names = dest_names(&back);
     assert_eq!(names.len(), 200);
     assert!(names.windows(2).all(|w| w[0].0 < w[1].0), "sorted");
+}
+
+// ---- Forms (D25) ----
+
+/// A 2-page form. `person` (3 0 R) has kids `name` (widget on page 1) and
+/// `age` (widget on page 2); `agree` (5 0 R) has one widget per page.
+/// `/CO` lists `age`. `da` is the form's default appearance.
+fn form_doc(da: &str) -> Vec<u8> {
+    build(&[
+        &format!(
+            "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [3 0 R 6 0 R] /DR <</Font <</Helv 11 0 R>>>> /DA ({da}) /NeedAppearances true /CO [5 0 R] /SigFlags 3>>>>"
+        ),
+        "<</Type /Pages /Kids [9 0 R 10 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</T (person) /Kids [4 0 R 5 0 R]>>",
+        "<</Type /Annot /Subtype /Widget /Rect [0 0 1 1] /T (name) /FT /Tx /Parent 3 0 R /P 9 0 R>>",
+        "<</Type /Annot /Subtype /Widget /Rect [0 0 1 1] /T (age) /FT /Tx /Parent 3 0 R /P 10 0 R>>",
+        "<</T (agree) /FT /Btn /Kids [7 0 R 8 0 R]>>",
+        "<</Type /Annot /Subtype /Widget /Rect [0 0 1 1] /Parent 6 0 R /P 9 0 R>>",
+        "<</Type /Annot /Subtype /Widget /Rect [0 0 1 1] /Parent 6 0 R /P 10 0 R>>",
+        "<</Type /Page /Parent 2 0 R /Annots [4 0 R 7 0 R]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [5 0 R 8 0 R]>>",
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+    ])
+}
+
+fn acroform(doc: &Document) -> Dict {
+    doc.get_key(doc.catalog().unwrap(), b"AcroForm")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone()
+}
+
+fn text(doc: &Document, d: &Dict, key: &[u8]) -> Option<String> {
+    match doc.get_key(d, key) {
+        Ok(Object::String(s)) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
+        _ => None,
+    }
+}
+
+/// (fully qualified name, page index of each widget) for every terminal
+/// field, walking /Fields and checking /Parent links on the way.
+fn fields(doc: &Document) -> Vec<(String, Vec<usize>)> {
+    let pages: Vec<_> = doc.pages().unwrap().iter().map(|p| p.id).collect();
+    let page_of = |w: &Dict| {
+        pages
+            .iter()
+            .position(|p| Some(*p) == w.get(b"P").and_then(Object::as_ref_id))
+            .unwrap()
+    };
+    let Object::Array(top) = doc.get_key(&acroform(doc), b"Fields").unwrap().clone() else {
+        panic!()
+    };
+    let mut out = Vec::new();
+    let mut stack: Vec<(Object, String, Option<quire_pdf::ObjId>)> = top
+        .into_iter()
+        .rev()
+        .map(|f| (f, String::new(), None))
+        .collect();
+    while let Some((f, prefix, parent)) = stack.pop() {
+        let d = doc.resolve(&f).unwrap().as_dict().unwrap().clone();
+        assert_eq!(d.get(b"Parent").and_then(Object::as_ref_id), parent);
+        let name = match text(doc, &d, b"T") {
+            Some(t) if prefix.is_empty() => t,
+            Some(t) => format!("{prefix}.{t}"),
+            None => prefix.clone(),
+        };
+        let kids = match doc.get_key(&d, b"Kids") {
+            Ok(Object::Array(k)) => k.clone(),
+            _ => Vec::new(),
+        };
+        let fields_below = kids
+            .iter()
+            .any(|k| text(doc, doc.resolve(k).unwrap().as_dict().unwrap(), b"T").is_some());
+        if fields_below {
+            for k in kids.into_iter().rev() {
+                stack.push((k, name.clone(), f.as_ref_id()));
+            }
+        } else {
+            let widgets = if kids.is_empty() {
+                vec![page_of(&d)]
+            } else {
+                kids.iter()
+                    .map(|k| page_of(doc.resolve(k).unwrap().as_dict().unwrap()))
+                    .collect()
+            };
+            out.push((name, widgets));
+        }
+    }
+    out
+}
+
+fn widgets_on(doc: &Document, page: usize) -> usize {
+    let p = &doc.pages().unwrap()[page];
+    match doc.get_key(&p.dict, b"Annots") {
+        Ok(Object::Array(a)) => a.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn form_carried_whole() {
+    let a = open(form_doc("/Helv 0 Tf 0 g"));
+    let m = merge(&[whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    assert_eq!(
+        fields(&back),
+        vec![
+            ("person.name".to_owned(), vec![0]),
+            ("person.age".to_owned(), vec![1]),
+            ("agree".to_owned(), vec![0, 1]),
+        ]
+    );
+    let f = acroform(&back);
+    assert_eq!(f.get(b"NeedAppearances"), Some(&Object::Bool(true)));
+    assert_eq!(text(&back, &f, b"DA").as_deref(), Some("/Helv 0 Tf 0 g"));
+    let dr = back.get_key(&f, b"DR").unwrap().as_dict().unwrap();
+    assert!(
+        back.get_key(dr, b"Font")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Helv")
+            .is_some()
+    );
+    let Ok(Object::Array(co)) = back.get_key(&f, b"CO") else {
+        panic!("CO missing")
+    };
+    assert_eq!(co.len(), 1);
+    assert!(f.get(b"SigFlags").is_none() && f.get(b"XFA").is_none());
+    assert!(!codes(&m).contains(&WarningCode::DroppedAcroform));
+}
+
+#[test]
+fn form_pruned_to_selection() {
+    let a = open(form_doc("/Helv 0 Tf 0 g"));
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0]),
+    }])
+    .unwrap();
+    let back = round_trip(&m);
+    assert_eq!(
+        fields(&back),
+        vec![
+            ("person.name".to_owned(), vec![0]),
+            ("agree".to_owned(), vec![0]),
+        ]
+    );
+    assert_eq!(widgets_on(&back, 0), 2);
+    // `age` was pruned, so the calculation order is empty and left out.
+    assert!(acroform(&back).get(b"CO").is_none());
+    // Only page 2 kept: `person` keeps just `age`.
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[1]),
+    }])
+    .unwrap();
+    assert_eq!(
+        fields(&round_trip(&m)),
+        vec![
+            ("person.age".to_owned(), vec![0]),
+            ("agree".to_owned(), vec![0]),
+        ]
+    );
+}
+
+#[test]
+fn form_same_document_twice_renamed() {
+    let a = open(form_doc("/Helv 0 Tf 0 g"));
+    let m = merge(&[
+        whole(&a),
+        MergeInput {
+            doc: &a,
+            pages: Some(&[1]),
+        },
+    ])
+    .unwrap();
+    let back = round_trip(&m);
+    assert_eq!(
+        fields(&back),
+        vec![
+            ("person.name".to_owned(), vec![0]),
+            ("person.age".to_owned(), vec![1]),
+            ("agree".to_owned(), vec![0, 1]),
+            ("person_2.age".to_owned(), vec![2]),
+            ("agree_2".to_owned(), vec![2]),
+        ]
+    );
+    assert!(codes(&m).contains(&WarningCode::RenamedFields));
+    // Each copy has its own widget objects.
+    let p = back.pages().unwrap();
+    let annots = |i: usize| back.get_key(&p[i].dict, b"Annots").unwrap().clone();
+    assert_ne!(annots(1), annots(2));
+}
+
+#[test]
+fn form_clash_between_documents() {
+    let a = open(form_doc("/Helv 0 Tf 0 g"));
+    let b = open(form_doc("/Helv 12 Tf 1 0 0 rg"));
+    let m = merge(&[whole(&a), whole(&b), whole(&b)]).unwrap();
+    let back = round_trip(&m);
+    let names: Vec<String> = fields(&back).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        [
+            "person.name",
+            "person.age",
+            "agree",
+            "person_2.name",
+            "person_2.age",
+            "agree_2",
+            "person_3.name",
+            "person_3.age",
+            "agree_3",
+        ]
+    );
+    // The form keeps the first input's /DA; later roots carry their own.
+    let f = acroform(&back);
+    assert_eq!(text(&back, &f, b"DA").as_deref(), Some("/Helv 0 Tf 0 g"));
+    let Object::Array(top) = back.get_key(&f, b"Fields").unwrap().clone() else {
+        panic!()
+    };
+    let da = |i: usize| {
+        text(
+            &back,
+            back.resolve(&top[i]).unwrap().as_dict().unwrap(),
+            b"DA",
+        )
+    };
+    assert_eq!(da(0), None);
+    assert_eq!(da(2).as_deref(), Some("/Helv 12 Tf 1 0 0 rg"));
+    assert_eq!(da(5).as_deref(), Some("/Helv 12 Tf 1 0 0 rg"));
+}
+
+#[test]
+fn form_merged_with_formless_document() {
+    let a = open(corpus("objstm.pdf"));
+    let b = open(form_doc("/Helv 0 Tf 0 g"));
+    let m = merge(&[whole(&a), whole(&b)]).unwrap();
+    let back = round_trip(&m);
+    assert_eq!(fields(&back).len(), 3);
+    assert!(!codes(&m).contains(&WarningCode::RenamedFields));
+}
+
+#[test]
+fn form_kid_without_parent_link_kept() {
+    // The field lists the widget in /Kids, but the widget has no /Parent.
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R]>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [5 0 R]>>",
+        "<</T (r) /FT /Btn /Kids [5 0 R]>>",
+        "<</Type /Annot /Subtype /Widget /Rect [0 0 1 1]>>",
+    ]));
+    let back = round_trip(&merge(&[whole(&a)]).unwrap());
+    let f = acroform(&back);
+    let Object::Array(top) = back.get_key(&f, b"Fields").unwrap().clone() else {
+        panic!()
+    };
+    assert_eq!(top.len(), 1);
+    let root = back.resolve(&top[0]).unwrap().as_dict().unwrap();
+    let Ok(Object::Array(kids)) = back.get_key(root, b"Kids") else {
+        panic!("kids pruned")
+    };
+    let page = &back.pages().unwrap()[0];
+    let Ok(Object::Array(annots)) = back.get_key(&page.dict, b"Annots") else {
+        panic!()
+    };
+    assert_eq!(kids, annots, "the page's widget is the field's kid");
 }
