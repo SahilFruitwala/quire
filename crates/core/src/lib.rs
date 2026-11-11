@@ -1,6 +1,7 @@
 //! Quire PDF engine core.
 
 pub mod annots;
+mod ccitt;
 mod compress;
 pub mod create;
 pub mod crypt;

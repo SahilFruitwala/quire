@@ -6,9 +6,11 @@
 //! transformation matrix to find the largest size each image is drawn at.
 //! Images used any other way (soft masks, patterns, annotation appearances)
 //! are left alone, as is anything this module cannot reproduce exactly
-//! apart from the lossy step: only 8-bit gray or RGB images (device, Cal or
-//! ICC-based colour spaces) with a single DCTDecode or FlateDecode filter
-//! and no `/Decode`, colour-key `/Mask` or `/Matte`.
+//! apart from the lossy step: 8-bit gray, RGB or CMYK images (device, Cal
+//! or ICC-based colour spaces) and Indexed images over those, with a
+//! single DCTDecode or FlateDecode filter and no colour-key `/Mask` or
+//! `/Matte` (D23, D36). Bilevel images (1-bit gray and image masks) are
+//! re-encoded losslessly as CCITT G4 instead, never resampled.
 
 use std::collections::{HashMap, HashSet};
 
@@ -271,6 +273,7 @@ fn components(doc: &Document, cs: Option<&Object>) -> Option<usize> {
         Object::Name(n) => match n.as_bytes() {
             b"DeviceGray" | b"G" => Some(1),
             b"DeviceRGB" | b"RGB" => Some(3),
+            b"DeviceCMYK" | b"CMYK" => Some(4),
             _ => None,
         },
         Object::Array(a) => {
@@ -284,6 +287,7 @@ fn components(doc: &Document, cs: Option<&Object>) -> Option<usize> {
                     match doc.resolve(s.dict.get(b"N")?).ok()? {
                         Object::Integer(1) => Some(1),
                         Object::Integer(3) => Some(3),
+                        Object::Integer(4) => Some(4),
                         _ => None,
                     }
                 }
@@ -312,8 +316,105 @@ fn int_of(doc: &Document, o: Option<&Object>) -> Option<usize> {
     }
 }
 
+/// An `/Indexed` colour space: its base (as written), the base's
+/// component count and the lookup table.
+struct Indexed {
+    base: Object,
+    comps: usize,
+    lookup: Vec<u8>,
+}
+
+fn indexed(doc: &Document, cs: Option<&Object>) -> Option<Indexed> {
+    let Object::Array(a) = doc.resolve(cs?).ok()? else {
+        return None;
+    };
+    if !matches!(a.first()?.as_name()?, b"Indexed" | b"I") {
+        return None;
+    }
+    let base = a.get(1)?.clone();
+    let comps = components(doc, Some(&base))?;
+    let hival = int_of(doc, a.get(2))?;
+    let lookup = match doc.resolve(a.get(3)?).ok()? {
+        Object::String(s) => s.bytes.clone(),
+        Object::Stream(st) => doc.decoded(st).ok()?,
+        _ => return None,
+    };
+    if hival > 255 || lookup.len() < hival.checked_add(1)?.checked_mul(comps)? {
+        return None;
+    }
+    Some(Indexed {
+        base,
+        comps,
+        lookup,
+    })
+}
+
+/// Expand packed indices (`bpc` 1, 2, 4 or 8, rows byte-aligned) to base
+/// colour samples. Out-of-range indices clamp to the last entry, as
+/// readers do.
+fn expand_indexed(px: &[u8], w: usize, h: usize, bpc: usize, ix: &Indexed) -> Option<Vec<u8>> {
+    let stride = w.checked_mul(bpc)?.checked_add(7)? / 8;
+    if px.len() < stride.checked_mul(h)? {
+        return None;
+    }
+    let entries = ix.lookup.len().checked_div(ix.comps)?;
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(ix.comps)?);
+    let mask = (1u16 << bpc).wrapping_sub(1);
+    for row in px.chunks_exact(stride.max(1)).take(h) {
+        for x in 0..w {
+            let bit = x.checked_mul(bpc)?;
+            let byte = u16::from(*row.get(bit / 8)?);
+            let shift = 8usize.checked_sub(bpc)?.checked_sub(bit % 8)?;
+            let i = usize::from((byte >> shift) & mask).min(entries.saturating_sub(1));
+            let at = i.checked_mul(ix.comps)?;
+            out.extend_from_slice(ix.lookup.get(at..at.checked_add(ix.comps)?)?);
+        }
+    }
+    Some(out)
+}
+
+/// Re-encode a bilevel image (1-bit gray or an image mask) as CCITT G4,
+/// sample for sample, when that is smaller.
+fn bilevel(doc: &Document, s: &Stream, raw: &[u8]) -> Option<(Dict, Vec<u8>)> {
+    let d = &s.dict;
+    match d.get(b"Filter") {
+        None => {}
+        Some(_) if matches!(single_filter(d), Some(b"FlateDecode" | b"Fl")) => {}
+        Some(_) => return None,
+    }
+    let (w, h) = (
+        int_of(doc, d.get(b"Width"))?,
+        int_of(doc, d.get(b"Height"))?,
+    );
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = w.checked_add(7)? / 8;
+    let cap = usize::try_from(doc.limits().max_stream_decoded).unwrap_or(usize::MAX);
+    if stride.checked_mul(h)? > cap {
+        return None;
+    }
+    let data = doc.decoded(s).ok()?;
+    let g4 = crate::ccitt::encode_g4(&data, w, h)?;
+    if g4.len() >= raw.len() {
+        return None;
+    }
+    let mut nd = d.clone();
+    nd.remove(b"DP");
+    nd.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("CCITTFaxDecode")),
+    );
+    let mut parms = Dict::new();
+    parms.insert(Name::from("K"), Object::Integer(-1));
+    parms.insert(Name::from("Columns"), int(w));
+    parms.insert(Name::from("Rows"), int(h));
+    nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
+    Some((nd, g4))
+}
+
 /// Recompress one image stream. Returns the new dictionary (without
-/// `/Length`) and JPEG data, or `None` to keep the stream as it is.
+/// `/Length`) and the new data, or `None` to keep the stream as it is.
 pub(crate) fn recompress(
     doc: &Document,
     s: &Stream,
@@ -323,13 +424,13 @@ pub(crate) fn recompress(
 ) -> Option<(Dict, Vec<u8>)> {
     let d = &s.dict;
     let truthy = |k: &[u8]| matches!(d.get(k), Some(Object::Bool(true)));
-    if truthy(b"ImageMask")
-        || d.get(b"Decode").is_some()
-        || matches!(d.get(b"Mask"), Some(Object::Array(_)))
-        || d.get(b"F").is_some()
-        || int_of(doc, d.get(b"BitsPerComponent")) != Some(8)
-    {
+    if matches!(d.get(b"Mask"), Some(Object::Array(_))) || d.get(b"F").is_some() {
         return None;
+    }
+    let bpc = int_of(doc, d.get(b"BitsPerComponent"));
+    let cs = d.get(b"ColorSpace");
+    if truthy(b"ImageMask") || (bpc == Some(1) && components(doc, cs) == Some(1)) {
+        return bilevel(doc, s, raw);
     }
     if let Some(sm) = d.get(b"SMask")
         && let Ok(Object::Stream(sm)) = doc.resolve(sm)
@@ -337,7 +438,23 @@ pub(crate) fn recompress(
     {
         return None; // /Matte needs the mask and image at the same size
     }
-    let comps = components(doc, d.get(b"ColorSpace"))?;
+    let ix = indexed(doc, cs);
+    let comps = match &ix {
+        Some(ix) => ix.comps,
+        None => components(doc, cs)?,
+    };
+    // A /Decode array maps samples linearly, so it survives averaging and
+    // re-encoding of direct CMYK samples (Adobe inverted CMYK JPEGs carry
+    // one). Elsewhere it is kept out of scope.
+    if d.get(b"Decode").is_some() && (comps != 4 || ix.is_some()) {
+        return None;
+    }
+    let bpc = bpc?;
+    match &ix {
+        Some(_) if matches!(bpc, 1 | 2 | 4 | 8) => {}
+        None if bpc == 8 => {}
+        _ => return None,
+    }
     let (w, h) = (
         int_of(doc, d.get(b"Width"))?,
         int_of(doc, d.get(b"Height"))?,
@@ -352,7 +469,7 @@ pub(crate) fn recompress(
     }
     let filter = single_filter(d)?;
     let pixels = match filter {
-        b"DCTDecode" | b"DCT" => {
+        b"DCTDecode" | b"DCT" if ix.is_none() => {
             if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() {
                 return None; // ColorTransform overrides
             }
@@ -360,12 +477,25 @@ pub(crate) fn recompress(
         }
         b"FlateDecode" | b"Fl" => {
             let px = doc.decoded(s).ok()?;
-            if px.len() < samples || (raw.len() as f64) < MIN_FLATE_RATIO * samples as f64 {
+            // Indexed data is judged against its packed size.
+            let unpacked = match &ix {
+                Some(_) => (w.checked_mul(bpc)?.checked_add(7)? / 8).checked_mul(h)?,
+                None => samples,
+            };
+            if (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64 {
                 return None;
             }
-            let mut px = px;
-            px.truncate(samples);
-            px
+            match &ix {
+                Some(ix) => expand_indexed(&px, w, h, bpc, ix)?,
+                None => {
+                    if px.len() < samples {
+                        return None;
+                    }
+                    let mut px = px;
+                    px.truncate(samples);
+                    px
+                }
+            }
         }
         _ => return None,
     };
@@ -402,11 +532,40 @@ pub(crate) fn recompress(
     nd.insert(Name::from("Filter"), Object::Name(Name::from("DCTDecode")));
     nd.insert(Name::from("Width"), int(tw));
     nd.insert(Name::from("Height"), int(th));
+    if let Some(ix) = ix {
+        nd.insert(Name::from("ColorSpace"), ix.base);
+        nd.insert(Name::from("BitsPerComponent"), int(8));
+    }
     Some((nd, jpeg))
 }
 
 fn int(n: usize) -> Object {
     Object::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// Sampling factors (`H << 4 | V`) of each component in a JPEG's frame
+/// header.
+fn jpeg_sampling(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 2usize;
+    while let (Some(&0xFF), Some(&m)) = (raw.get(i), raw.get(i.saturating_add(1))) {
+        if m == 0xFF {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let len = usize::from(*raw.get(i.checked_add(2)?)?) << 8
+            | usize::from(*raw.get(i.checked_add(3)?)?);
+        if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            let n = usize::from(*raw.get(i.checked_add(9)?)?);
+            return (0..n)
+                .map(|k| {
+                    raw.get(i.checked_add(11)?.checked_add(k.checked_mul(3)?)?)
+                        .copied()
+                })
+                .collect();
+        }
+        i = i.checked_add(2)?.checked_add(len)?;
+    }
+    None
 }
 
 fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
@@ -416,18 +575,30 @@ fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> 
     let out = match comps {
         1 => ColorSpace::Luma,
         3 => ColorSpace::RGB,
+        4 => ColorSpace::CMYK,
         _ => return None,
     };
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(out)
         .set_max_width(w.max(1))
         .set_max_height(h.max(1));
+    // The decoder cannot upsample subsampled CMYK (it asserts); only
+    // accept four components that share one sampling factor.
+    if comps == 4 {
+        let s = jpeg_sampling(raw)?;
+        if s.len() != 4 || s.iter().any(|f| Some(f) != s.first()) {
+            return None;
+        }
+    }
     let mut dec = JpegDecoder::new_with_options(raw, opts);
     dec.decode_headers().ok()?;
-    // Only gray or YCbCr/RGB sources; CMYK/YCCK need Adobe handling.
+    // Gray, YCbCr/RGB, or CMYK stored as is (no Adobe colour transform).
+    // CMYK comes back as the stored samples, which PDF readers take as is
+    // too; YCCK is not decoded.
     match dec.get_input_colorspace()? {
         ColorSpace::Luma if comps == 1 => {}
         ColorSpace::YCbCr | ColorSpace::RGB if comps == 3 => {}
+        ColorSpace::CMYK if comps == 4 => {}
         _ => return None,
     }
     let info = dec.info()?;
@@ -440,16 +611,23 @@ fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> 
 
 fn encode_jpeg(px: &[u8], w: usize, h: usize, comps: usize, quality: u8) -> Option<Vec<u8>> {
     use jpeg_encoder::{ColorType, Encoder};
-    let ct = match comps {
-        1 => ColorType::Luma,
-        3 => ColorType::Rgb,
-        _ => return None,
-    };
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
     let mut out = Vec::new();
-    Encoder::new(&mut out, quality)
-        .encode(px, w16, h16, ct)
-        .ok()?;
+    let enc = Encoder::new(&mut out, quality);
+    match comps {
+        1 => enc.encode(px, w16, h16, ColorType::Luma).ok()?,
+        3 => enc.encode(px, w16, h16, ColorType::Rgb).ok()?,
+        // The encoder stores 255 − v with an Adobe marker (transform 0);
+        // PDF readers take stored CMYK samples as is, so pass 255 − v to
+        // store v itself.
+        4 => {
+            let inv: Vec<u8> = px.iter().map(|v| !v).collect();
+            let mut enc = enc;
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+            enc.encode(&inv, w16, h16, ColorType::Cmyk).ok()?
+        }
+        _ => return None,
+    }
     Some(out)
 }
 
