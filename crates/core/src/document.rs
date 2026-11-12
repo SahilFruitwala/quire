@@ -566,7 +566,16 @@ impl Document {
                 .checked_add(*len)
                 .and_then(|end| self.data.get(*offset..end))
                 .ok_or_else(|| Error::new(ErrorKind::Internal, "stream data out of bounds")),
+            StreamData::Shared { buf, offset, len } => offset
+                .checked_add(*len)
+                .and_then(|end| buf.0.get(*offset..end))
+                .ok_or_else(|| Error::new(ErrorKind::Internal, "stream data out of bounds")),
         }
+    }
+
+    /// The source bytes, for streams that share them (#53).
+    pub(crate) fn shared_data(&self) -> crate::object::SharedBuf {
+        crate::object::SharedBuf(Arc::clone(&self.data))
     }
 
     /// Decode a stream (uncached), counting toward the per-stream and
@@ -582,7 +591,8 @@ impl Document {
         let raw = self.raw(stream)?;
         let offset = match stream.data {
             StreamData::Raw { offset, .. } => offset,
-            StreamData::Owned { .. } => 0,
+            // Offsets in warnings refer to this document's bytes.
+            StreamData::Owned { .. } | StreamData::Shared { .. } => 0,
         };
         let remaining = self
             .limits

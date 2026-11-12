@@ -38,7 +38,7 @@ pub use flatten::FlattenReport;
 pub use images::ImageOptions;
 pub use limits::Limits;
 pub use merge::{MergeInput, merge};
-pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};
 pub use pagetree::{Page, parse_page_ranges};
 pub use parser::Parser;
 pub use sign::{PreparedSignature, SignOptions};

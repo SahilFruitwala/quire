@@ -241,6 +241,10 @@ impl Crypt {
                             .and_then(|end| data.get(*offset..end))
                             .unwrap_or(&[]),
                         crate::object::StreamData::Owned { bytes, .. } => bytes,
+                        crate::object::StreamData::Shared { buf, offset, len } => offset
+                            .checked_add(*len)
+                            .and_then(|end| buf.0.get(*offset..end))
+                            .unwrap_or(&[]),
                     };
                     let plain = self.decrypt(method, id, raw);
                     s.dict.insert(

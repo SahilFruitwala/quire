@@ -111,6 +111,37 @@ pub enum StreamData {
     Raw { offset: usize, len: usize },
     /// Bytes held in memory (new or replaced streams).
     Owned { bytes: Vec<u8>, encoded: bool },
+    /// Still-encoded bytes inside another document's source buffer: a
+    /// merge shares its inputs' bytes instead of copying them (#53).
+    Shared {
+        buf: SharedBuf,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl StreamData {
+    /// Whether the bytes are still filter-encoded.
+    pub fn is_encoded(&self) -> bool {
+        !matches!(self, StreamData::Owned { encoded: false, .. })
+    }
+}
+
+/// A document's source bytes, shared. Equal only to the same buffer, so
+/// comparing streams never compares whole files.
+#[derive(Clone)]
+pub struct SharedBuf(pub std::sync::Arc<Vec<u8>>);
+
+impl PartialEq for SharedBuf {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedBuf({} bytes)", self.0.len())
+    }
 }
 
 /// A stream object: its dictionary plus a handle to its data.
