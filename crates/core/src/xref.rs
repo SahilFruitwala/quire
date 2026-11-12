@@ -44,6 +44,9 @@ pub struct Xref {
     pub synthetic_root: Option<Dict>,
     /// First `/Type /Pages` dictionary without `/Parent` seen by the scan.
     pub pages_root: Option<ObjId>,
+    /// Object streams the rebuild scan could not read, usually because
+    /// they are encrypted; indexed once the document can decrypt them.
+    pub pending_objstms: Vec<u32>,
 }
 
 impl Xref {
@@ -201,6 +204,7 @@ fn load_chain(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xr
         header_offset: 0,
         synthetic_root: None,
         pages_root: None,
+        pending_objstms: Vec::new(),
     })
 }
 
@@ -562,6 +566,14 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
     }
 
     // Objects inside object streams are invisible to the byte scan (I4).
+    let mut pending = Vec::new();
+    // In an encrypted file the stream data is still ciphertext here; a
+    // lenient decode could even "succeed" on it. Index those streams once
+    // the document can decrypt them.
+    if trailer.get(b"Encrypt").is_some() {
+        pending.extend(objstms.iter().map(|(n, _)| *n));
+        objstms.clear();
+    }
     for (stream_num, stream) in objstms {
         let StreamData::Raw { offset, len } = stream.data else {
             continue;
@@ -576,9 +588,11 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
             offset,
             &mut scratch,
         ) else {
+            pending.push(stream_num);
             continue;
         };
         let Ok(header) = objstm::read_header(&decoded, &stream.dict, &mut scratch) else {
+            pending.push(stream_num);
             continue;
         };
         for (index, e) in header.iter().enumerate() {
@@ -620,6 +634,7 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
         header_offset: 0,
         synthetic_root: None,
         pages_root,
+        pending_objstms: pending,
     })
 }
 

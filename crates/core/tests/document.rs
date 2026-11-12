@@ -65,6 +65,7 @@ fn every_corpus_file_resolves() {
         "truncated-xref.pdf",
         "objstm-bad-startxref.pdf",
         "junk-before-header.pdf",
+        "damaged-update-trailer.pdf",
     ] {
         let doc = Document::open(corpus(name), OpenOptions::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -80,6 +80,20 @@ cut = data.rindex(b"trailer")
 objstm = (OUT / "objstm.pdf").read_bytes()
 (OUT / "objstm-bad-startxref.pdf").write_bytes(re.sub(rb"startxref\s+\d+", b"startxref\n12", objstm))
 (OUT / "junk-before-header.pdf").write_bytes(b"GARBAGE" * 10 + b"\n" + data)
+# #58: an encrypted file whose objects live in (encrypted) object streams,
+# with a broken startxref: the rebuild scan must index the object streams
+# after decryption. Derived from the committed encrypted fixture, so it
+# stays deterministic.
+enc_objstm = (OUT / "encrypted-aes256-objstm.pdf").read_bytes()
+(OUT / "encrypted-aes256-objstm-bad-startxref.pdf").write_bytes(
+    re.sub(rb"startxref\s+\d+", b"startxref\n12", enc_objstm))
+# #58: an incremental update whose trailer is damaged so /Size is not a
+# number and /Prev is lost: the update section alone has no page tree.
+inc = (OUT / "incremental.pdf").read_bytes()
+last = inc.rindex(b"trailer")
+fixed = re.sub(rb"<< /Size \d+ /Root 1 0 R /Prev (\d+) >>",
+               rb"<< /Root 1 0 R /Size 9\"?A]Z.gP/{ $'XU{vn/d /Prev \1 >>", inc[last:])
+(OUT / "damaged-update-trailer.pdf").write_bytes(inc[:last] + fixed)
 print("generated:", ", ".join(sorted(p.name for p in OUT.glob("*.pdf"))))
 
 # A page with a photo-like 300x200 RGB image (Flate) drawn 1.5 x 1 inch

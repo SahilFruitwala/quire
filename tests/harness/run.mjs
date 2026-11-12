@@ -45,6 +45,7 @@ const DAMAGED_A = {
   "no-xref.pdf": "xref-reconstructed",
   "objstm-bad-startxref.pdf": "xref-reconstructed",
   "truncated-xref.pdf": "xref-reconstructed",
+  "damaged-update-trailer.pdf": "xref-reconstructed",
 };
 const files = [];
 if (TIER_C) {
