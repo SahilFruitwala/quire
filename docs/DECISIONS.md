@@ -265,5 +265,31 @@ Amends D14 (lenient open). Done for #58 by black-box comparison with qpdf and Mu
 - **Not fixed: one of the six bench files.** The damage destroyed a page's content stream. MuPDF gets the page count, but there's no content left to recover. Quire won't invent an empty page in silence. The file stays a reported failure.
 - **Check:** generated corpus files `encrypted-aes256-objstm-bad-startxref.pdf` (opens with the same fingerprint as `objstm.pdf`) and `damaged-update-trailer.pdf` (tier A, expects `xref-reconstructed`). Five of the six bench files now match MuPDF's page counts.
 
+## D38 — Digital signing (PAdES B-B and B-T)
+Closes the signing half of #50; builds on D29 (incremental save). Written from ISO 32000-2 12.8, RFC 5652 (CMS), RFC 5035 (ESS), RFC 3161 and ETSI EN 319 142-1, and checked with pyHanko as a black box.
+- **The key never enters Quire.** Signing is two steps:
+  1. `prepare_signature` adds the field and signature dictionary, saves incrementally with a zeroed `/Contents` and a fixed-width `/ByteRange` placeholder, patches `/ByteRange` to cover everything but `/Contents`, hashes it, and builds the DER signed attributes.
+  2. The caller signs those bytes, and `finish` wraps the raw signature in CMS `SignedData` and writes it as hex into the placeholder.
+  - JS: `await pdf.sign({ certificate, chain?, signer, timestamp?, ... })`. `signer(data, info)` returns the raw signature (WebCrypto, an HSM, a server); `webCryptoSigner(key)` covers RSASSA-PKCS1-v1_5 and ECDSA keys.
+  - Rejected: a raw private key inside WASM. It would need RSA and ECDSA code in the bundle (size, licences, constant-time worries) and puts key handling in Quire.
+- **Format:** `/Filter /Adobe.PPKLite`, `/SubFilter /ETSI.CAdES.detached`.
+  - Signed attributes: content-type, message-digest and signing-certificate-v2 (with issuer and serial). No CMS signing-time, which PAdES forbids; the time is `/M`.
+  - Digest SHA-256 (default), SHA-384 or SHA-512. RSA is PKCS#1 v1.5 (`rsaEncryption` OID). ECDSA uses `ecdsa-with-SHA*`. The key type comes from the certificate.
+  - ECDSA signatures may be raw `r || s` (WebCrypto) or DER; raw is converted to DER.
+  - Every certificate passed is embedded, signer first, duplicates dropped.
+- **Timestamps (B-T):** optional `timestamp(request)` callback. Quire builds the RFC 3161 request over the signature value (SHA of the same family, `certReq` true, nonce derived from the signature since WASM has no RNG). Quire does no networking. The response's status, message imprint and nonce are checked, and the token goes in the `signatureTimeStampToken` unsigned attribute.
+- **Field:** a new invisible or visible field (`SignatureN` by default) on a chosen page, or an existing empty signature field by name (D33 keeps such fields after merge). A field that already has a `/V` is refused. Widget flags Print + Locked. `/SigFlags` gets 3.
+  - Visible appearance: a thin border with "Digitally signed by <name>", date, reason and location in Helvetica, sized to fit.
+  - `/Name` defaults to the certificate's common name.
+- **Document state:** edits made before signing are part of the update, so fill-then-sign is one revision. The `Document` is restored afterwards, so a failed or abandoned signing changes nothing.
+- **Room:** `/Contents` reserves 4 KB + 2× the certificates, +12 KB with a timestamp, unless `contents_size` says otherwise. A CMS blob that doesn't fit fails with a clear message.
+- **Limits:** the same as D29 (no encrypted, rebuilt or recovered files). No DocMDP certification signatures, no LTV/DSS (B-LT) yet, no RSA-PSS.
+- **Size:** +61 KB raw WASM (999 KB total).
+- **Check:**
+  - pyHanko accepts every output as intact, valid and trusted, with coverage ENTIRE_FILE: RSA, ECDSA P-256 (SHA-256 and SHA-384), visible, an existing field, and a second signature (the first stays valid with modification level FORM_FILLING). A B-T file's timestamp is valid and trusted.
+  - Flipping one covered byte makes pyHanko report the signature as not intact.
+  - qpdf `--check` passes. pdf.js renders the visible appearance and reports the `Sig` field.
+  - Test PKI (test only) and a recorded TSA response are in `tests/corpus/sign`; `scripts/validate-signatures.py` and `scripts/test-tsa.py` drive pyHanko in CI.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

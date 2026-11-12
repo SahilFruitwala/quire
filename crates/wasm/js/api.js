@@ -51,6 +51,25 @@ const LIMIT_KEYS = [
 const OPEN_KEYS = ["strict", "limits", "password"];
 const SAVE_KEYS = ["xref", "compress", "images", "incremental"];
 const IMAGE_KEYS = ["quality", "maxDpi"];
+const SIGN_KEYS = [
+  "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
+  "digest", "date", "name", "reason", "location", "contactInfo", "contentsSize",
+];
+
+/** A certificate as DER bytes or a PEM string. */
+function certBytes(c, what) {
+  if (typeof c === "string") return new TextEncoder().encode(c);
+  if (c instanceof Uint8Array || c instanceof ArrayBuffer) return toBytes(c);
+  throw invalid(`${what} must be DER bytes or a PEM string`);
+}
+
+/** A `Date` as a UTC PDF date; strings pass through. */
+function pdfDate(date) {
+  if (typeof date === "string") return date;
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) throw invalid("date must be a valid Date or a PDF date string");
+  const z = (n, w = 2) => String(n).padStart(w, "0");
+  return `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
+}
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -286,6 +305,60 @@ export class Pdf {
     ));
   }
 
+  /**
+   * Sign the document (D38): PAdES B-B, or B-T with `timestamp`. The
+   * signature is appended as an incremental update, so earlier signatures
+   * stay valid; edits already made to this Pdf are part of the update.
+   * The private key never enters Quire: `signer(data, info)` signs `data`
+   * (the DER signed attributes) and returns the raw signature. Resolves to
+   * the signed file; this Pdf itself is unchanged.
+   */
+  async sign(opts) {
+    const r = this.#live();
+    checkKeys(opts, SIGN_KEYS, "sign option");
+    if (!opts) throw invalid("sign needs { certificate, signer }");
+    if (typeof opts.signer !== "function") throw invalid("signer must be a function");
+    if (opts.timestamp !== undefined && typeof opts.timestamp !== "function") throw invalid("timestamp must be a function");
+    const cert = certBytes(opts.certificate, "certificate");
+    const chain = (opts.chain ?? []).map((c) => certBytes(c, "chain certificate"));
+    if (!Array.isArray(opts.chain ?? [])) throw invalid("chain must be an array");
+    const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
+    const page = opts.page ?? 0;
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    let rect = new Float64Array(0);
+    if (opts.rect !== undefined) {
+      if (!Array.isArray(opts.rect) || opts.rect.length !== 4 || !opts.rect.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("rect must be [x1, y1, x2, y2]");
+      rect = Float64Array.from(opts.rect);
+    }
+    const digest = opts.digest ?? "SHA-256";
+    const size = opts.contentsSize ?? 0;
+    if (!Number.isInteger(size) || size < 0) throw invalid("contentsSize must be a non-negative integer");
+    const date = pdfDate(opts.date ?? new Date());
+    const chainData = new Uint8Array(chain.reduce((n, c) => n + c.length, 0));
+    let at = 0;
+    for (const c of chain) { chainData.set(c, at); at += c.length; }
+    const prep = call(() => r.prepareSignature(
+      str(opts.field, "field"), str(opts.fieldName, "fieldName"), page, rect, cert, chainData,
+      Uint32Array.from(chain.map((c) => c.length)), str(digest, "digest"), date,
+      str(opts.name, "name"), str(opts.reason, "reason"), str(opts.location, "location"),
+      str(opts.contactInfo, "contactInfo"), size, opts.timestamp !== undefined,
+    ));
+    try {
+      const info = { digestAlgorithm: call(() => prep.digestAlgorithm()), keyType: call(() => prep.keyType()) };
+      const data = call(() => prep.signedAttributes());
+      const sig = toBytes(await opts.signer(data, info));
+      let tsr;
+      if (opts.timestamp) {
+        const req = call(() => prep.timestampRequest(sig));
+        tsr = toBytes(await opts.timestamp(req));
+      }
+      guard();
+      return call(() => prep.finish(sig, tsr));
+    } finally {
+      prep.free();
+    }
+  }
+
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }
@@ -373,3 +446,24 @@ export function imagesToPdf(images, opts) {
 
 export function version() { guard(); return rawVersion(); }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
+
+/**
+ * A `signer` for `Pdf.sign` from a WebCrypto private key: RSASSA-PKCS1-v1_5
+ * (imported with the same hash as the signature's digest) or ECDSA.
+ */
+export function webCryptoSigner(key, subtle = globalThis.crypto?.subtle) {
+  if (!subtle) throw invalid("WebCrypto is not available");
+  const alg = key?.algorithm?.name;
+  return async (data, info) => {
+    if (alg === "RSASSA-PKCS1-v1_5") {
+      if (info.keyType !== "RSA") throw invalid("the key is RSA but the certificate is not");
+      if (key.algorithm.hash?.name !== info.digestAlgorithm) throw invalid(`the RSA key was imported for ${key.algorithm.hash?.name}, not ${info.digestAlgorithm}`);
+      return new Uint8Array(await subtle.sign({ name: alg }, key, data));
+    }
+    if (alg === "ECDSA") {
+      if (info.keyType !== "ECDSA") throw invalid("the key is ECDSA but the certificate is not");
+      return new Uint8Array(await subtle.sign({ name: "ECDSA", hash: info.digestAlgorithm }, key, data));
+    }
+    throw invalid("the key must be RSASSA-PKCS1-v1_5 or ECDSA");
+  };
+}

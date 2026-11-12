@@ -127,6 +127,13 @@ export class Pdf implements Disposable {
    * space (origin bottom-left of the media box, before rotation).
    */
   addAnnotation(page: number, spec: AnnotationSpec): void;
+  /**
+   * Sign (PAdES B-B, or B-T with `timestamp`) as an incremental update, so
+   * earlier signatures stay valid. Resolves to the signed file; this Pdf is
+   * unchanged. Throws `unsupported` for encrypted or repaired files, which
+   * cannot be updated incrementally.
+   */
+  sign(opts: SignOptions): Promise<Uint8Array>;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -212,6 +219,56 @@ export function imagesToPdf(
   images: (Uint8Array | ArrayBuffer)[],
   opts?: ImagesToPdfOptions & SaveOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
+
+export interface SignInfo {
+  /** Hash for the signature: pass it to WebCrypto ECDSA as `hash`. */
+  digestAlgorithm: "SHA-256" | "SHA-384" | "SHA-512";
+  /** From the certificate. RSA signatures must be PKCS#1 v1.5. */
+  keyType: "RSA" | "ECDSA";
+}
+
+export interface SignOptions {
+  /** Signer's X.509 certificate: DER bytes or a PEM string. */
+  certificate: Uint8Array | ArrayBuffer | string;
+  /** Intermediate certificates to embed (not the root). */
+  chain?: (Uint8Array | ArrayBuffer | string)[];
+  /**
+   * Signs `data` (DER signed attributes; hash it yourself unless the API
+   * hashes, as WebCrypto does) and returns the raw signature: PKCS#1 v1.5
+   * for RSA; raw `r || s` (WebCrypto) or DER for ECDSA. See
+   * `webCryptoSigner`.
+   */
+  signer: (data: Uint8Array, info: SignInfo) => Promise<Uint8Array | ArrayBuffer> | Uint8Array | ArrayBuffer;
+  /**
+   * Adds an RFC 3161 timestamp (PAdES B-T). Send `request` to a TSA and
+   * return its response; Quire does no networking. For example:
+   * `async (req) => new Uint8Array(await (await fetch(tsaUrl, { method: "POST",
+   * headers: { "Content-Type": "application/timestamp-query" }, body: req })).arrayBuffer())`.
+   */
+  timestamp?: (request: Uint8Array) => Promise<Uint8Array | ArrayBuffer>;
+  /** Sign this existing empty signature field instead of adding one. */
+  field?: string;
+  /** Name for a new field. Default: the first free `SignatureN`. */
+  fieldName?: string;
+  /** Page (0-based) for a new field. Default 0. */
+  page?: number;
+  /** Visible signature box `[x1, y1, x2, y2]` in points. Omit for invisible. */
+  rect?: Rect;
+  /** Default "SHA-256". */
+  digest?: "SHA-256" | "SHA-384" | "SHA-512";
+  /** Signing time (`/M`). Default now. */
+  date?: Date | string;
+  /** Signer name. Default: the certificate's common name. */
+  name?: string;
+  reason?: string;
+  location?: string;
+  contactInfo?: string;
+  /** Bytes reserved for the signature. Default: estimated from the certificates and timestamp. */
+  contentsSize?: number;
+}
+
+/** A `signer` from a WebCrypto private key (RSASSA-PKCS1-v1_5 or ECDSA). */
+export function webCryptoSigner(key: CryptoKey, subtle?: SubtleCrypto): SignOptions["signer"];
 
 export function version(): string;
 export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;

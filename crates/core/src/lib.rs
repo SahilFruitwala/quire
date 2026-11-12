@@ -2,10 +2,12 @@
 
 pub mod annots;
 mod ccitt;
+pub mod cms;
 mod compress;
 pub mod create;
 pub mod crypt;
 mod deflate_small;
+mod der;
 pub mod document;
 pub mod error;
 pub mod fill;
@@ -22,10 +24,12 @@ pub mod object;
 pub mod objstm;
 pub mod pagetree;
 pub mod parser;
+pub mod sign;
 pub mod writer;
 pub mod xref;
 
 pub use annots::{AnnotKind, Annotation, Point};
+pub use cms::{DigestAlgorithm, KeyType};
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
@@ -37,6 +41,7 @@ pub use merge::{MergeInput, merge};
 pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 pub use pagetree::{Page, parse_page_ranges};
 pub use parser::Parser;
+pub use sign::{PreparedSignature, SignOptions};
 pub use writer::SaveOptions;
 pub use xref::{Xref, XrefEntry};
 

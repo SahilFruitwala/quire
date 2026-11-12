@@ -660,6 +660,18 @@ impl Document {
         &self.overlay
     }
 
+    /// The overlay and next object number, to undo edits made only for
+    /// one save (signing, D38).
+    pub(crate) fn snapshot(&self) -> (BTreeMap<u32, Object>, u32) {
+        (self.overlay.clone(), self.next_num)
+    }
+
+    pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
+        self.page_tree = OnceCell::new();
+        self.overlay = snap.0;
+        self.next_num = snap.1;
+    }
+
     /// The number the next [`Document::add`] will use.
     pub fn next_object_number(&self) -> u32 {
         self.next_num
