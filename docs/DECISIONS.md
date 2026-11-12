@@ -356,7 +356,10 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
 - **Which glyphs:**
   - **Where text is found:** every stream that can show text is walked, with the current font tracked across `q`/`Q`, `gs` (`/Font`) and into forms. That covers page contents, form XObjects, annotation appearances (every state), tiling patterns, soft-mask groups and Type 3 glyph procedures.
   - **Type 0 fonts:** `Identity-H`/`-V`, CIDs through an identity or stream `CIDToGIDMap`.
-  - **Simple fonts:** each code maps to the union of every lookup a viewer might use. That is the code as a glyph ID; `cmap` (3,0) with the 0xF000/0xF100/0xF200 ranges; (1,0); and (3,1), (3,10), (0,3), (0,4), (0,6) for the code's Unicode under WinAnsi, MacRoman and Standard. A `/Differences` name adds its Unicode (Adobe Glyph List, `uniXXXX`) and its `post` glyph. An extra kept glyph costs bytes; a missing one breaks text.
+  - **Simple fonts:** each code maps to the union of every lookup a viewer might use. An extra kept glyph costs bytes; a missing one breaks text.
+    - The code itself: as a glyph ID, in `cmap` (3,0) including the 0xF000/0xF100/0xF200 ranges, and in (1,0).
+    - The code's Unicode under WinAnsi, MacRoman and Standard: in (3,1), (3,10) and every platform-0 subtable; the MacRoman code of that Unicode in (1,0) and (3,0); and its standard glyph names in `post`.
+    - A `/Differences` name adds its Unicode (Adobe Glyph List, `uniXXXX`) and its `post` glyph.
 - **Left alone when anything is uncertain:**
   - **Fonts:**
     - A font in the AcroForm `/DR`, since field edits may need any glyph.
@@ -373,9 +376,12 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
   - **Fixtures:** fonts-truetype-simple 30.6 → 12.2 KB, -type0 30.7 → 9.3 KB.
 - **Checks:**
   - **fontTools** (`scripts/check-subset-fonts.py`) loads all 2,753 subset programs from tier C. Glyph order, `cmap` and `hmtx` match the original and every kept glyph's outline is identical. 37 fail to load, and the original program fails the same way in every case (over-long `hmtx`); those tables are carried byte for byte.
-  - **pdf.js:** each changed tier-C file is rendered with and without subsetting, up to 30 pages at 0.75 scale. Pixels and extracted text are compared.
-  - **Corpus gate:** passes on the four new fixtures (simple, Type 0 with a composite glyph, `/Differences`, AcroForm `/DR`), including raster and text diffs.
-- **Size:** +65 KB raw WASM (1,069 KB).
+  - **pdf.js:** all 460 changed tier-C files render identically with and without subsetting, pixel for pixel, with identical extracted text (up to 30 pages each at 0.75 scale, one process per file).
+    - This check found two gaps, both fixed with regression cases. A Type 0 font with an *inline* CIDFont shared its program with a simple font and was not counted. Some fonts reach glyphs only through a platform-0 or MacRoman (1,0) lookup.
+    - A deep reference scan now blocks any program referenced from an object not accounted for.
+    - Rendering many documents in one pdf.js process gave occasional false differences (font-name collisions in the canvas backend), hence one process per file.
+  - **Corpus gate:** passes on the five new fixtures (simple, Type 0 with a composite glyph, `/Differences`, AcroForm `/DR`, and a program shared with an inline CIDFont), including raster and text diffs.
+- **Size:** +72 KB raw WASM (1,076 KB).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
