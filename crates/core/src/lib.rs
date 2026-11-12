@@ -14,6 +14,8 @@ pub mod fill;
 pub mod filters;
 pub mod flate;
 pub mod flatten;
+mod fontsubset;
+mod glyphnames;
 mod idhash;
 mod images;
 pub mod lexer;
@@ -25,6 +27,7 @@ pub mod objstm;
 pub mod pagetree;
 pub mod parser;
 pub mod sign;
+mod ttf;
 pub mod writer;
 pub mod xref;
 

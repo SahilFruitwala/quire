@@ -395,6 +395,7 @@ impl RawPdf {
     /// WASM memory, valid only during the call. `image_quality` enables
     /// lossy image recompression (D23); `max_dpi` 0 keeps every image's
     /// pixel size. Returns the size.
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
         &self,
@@ -403,6 +404,7 @@ impl RawPdf {
         image_quality: Option<u8>,
         max_dpi: u32,
         incremental: bool,
+        subset_fonts: bool,
         sink: &JsSink,
     ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
@@ -413,6 +415,7 @@ impl RawPdf {
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
             }),
             incremental,
+            subset_fonts,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {

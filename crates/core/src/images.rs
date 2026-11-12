@@ -205,7 +205,7 @@ impl Walker<'_> {
 }
 
 /// Skip an inline image (`BI … ID <data> EI`): its data is binary.
-fn skip_inline_image(lx: &mut Lexer<'_>) {
+pub(crate) fn skip_inline_image(lx: &mut Lexer<'_>) {
     let data = lx.data();
     let mut i = lx.pos();
     // Find "ID" followed by one whitespace byte, then the "EI" delimiter.

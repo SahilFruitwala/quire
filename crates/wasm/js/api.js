@@ -49,7 +49,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress", "images", "incremental"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts"];
 const IMAGE_KEYS = ["quality", "maxDpi"];
 const SIGN_KEYS = [
   "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
@@ -106,9 +106,11 @@ function saveArg(opts) {
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
   const incremental = opts?.incremental ?? false;
   if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
+  const fonts = opts?.subsetFonts ?? true;
+  if (typeof fonts !== "boolean") throw invalid("subsetFonts must be a boolean");
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental];
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi? }");
   }
@@ -120,7 +122,7 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0, false];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts];
 }
 
 function pagesArgs(pages) {
@@ -387,7 +389,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -395,7 +397,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, quality, maxDpi, incremental, bridge));
+      return call(() => r.saveTo(classic, compress, quality, maxDpi, incremental, fonts, bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -450,9 +452,9 @@ export function merge(inputs, opts) {
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images"], "compress option");
-  const { xref, images, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true, images };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts"], "compress option");
+  const { xref, images, subsetFonts, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: true, images, subsetFonts };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {

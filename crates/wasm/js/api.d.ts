@@ -52,6 +52,13 @@ export interface SaveOptions {
    */
   compress?: boolean;
   /**
+   * With `compress`: subset embedded TrueType fonts to the glyphs the
+   * document draws (D41). Glyph IDs are kept, so rendering and text
+   * extraction are unchanged; fonts that a form field may draw with, or
+   * whose use cannot be fully traced, are left alone. Default true.
+   */
+  subsetFonts?: boolean;
+  /**
    * Lossy image recompression (D23, D36). Images drawn at more than
    * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
    * Indexed over those) are re-encoded as JPEG at `quality`, each only
@@ -157,7 +164,7 @@ export function merge(
 /** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 type Pt = [number, number];

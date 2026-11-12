@@ -1,0 +1,466 @@
+//! TrueType subsetting that keeps glyph IDs (#56, D41), written from the
+//! OpenType specification (table directory, `head`, `maxp`, `loca`, `glyf`,
+//! `cmap`, `post`).
+//!
+//! Unused glyphs become empty and `loca` is rebuilt. Glyph IDs, `cmap`,
+//! `hmtx` and `post` stay as they are, so nothing that refers to a glyph
+//! (content streams, `/Widths`, `/W`, `CIDToGIDMap`) changes. Tables no PDF
+//! renderer reads (OpenType layout, kerning, device metrics, signatures)
+//! are dropped.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Tables a PDF renderer never reads: positions come from the content
+/// stream, so layout and kerning are unused, and a changed font cannot keep
+/// its signature.
+const DROP: &[&[u8; 4]] = &[
+    b"DSIG", b"GSUB", b"GPOS", b"GDEF", b"BASE", b"JSTF", b"MATH", b"kern", b"kerx", b"hdmx",
+    b"VDMX", b"LTSH", b"PCLT", b"morx", b"mort", b"feat", b"trak", b"FFTM",
+];
+
+/// Deepest composite-glyph nesting followed.
+const MAX_COMPOSITE_DEPTH: usize = 16;
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// A parsed TrueType (glyf-based) font program.
+pub(crate) struct Font<'a> {
+    data: &'a [u8],
+    tables: BTreeMap<[u8; 4], &'a [u8]>,
+    num_glyphs: u16,
+    /// Glyph `g` spans `loca[g]..loca[g + 1]` in `glyf`.
+    loca: Vec<u32>,
+}
+
+impl<'a> Font<'a> {
+    /// `None` for anything but a well-formed glyf-based sfnt.
+    pub(crate) fn parse(data: &'a [u8]) -> Option<Font<'a>> {
+        let version = u32_at(data, 0)?;
+        if version != 0x0001_0000 && version != u32::from_be_bytes(*b"true") {
+            return None;
+        }
+        let n = usize::from(u16_at(data, 4)?);
+        let mut tables = BTreeMap::new();
+        for i in 0..n {
+            let rec = 12usize.checked_add(i.checked_mul(16)?)?;
+            let tag: [u8; 4] = data.get(rec..rec.checked_add(4)?)?.try_into().ok()?;
+            let off = usize::try_from(u32_at(data, rec.checked_add(8)?)?).ok()?;
+            let len = usize::try_from(u32_at(data, rec.checked_add(12)?)?).ok()?;
+            let body = data.get(off..off.checked_add(len)?)?;
+            if tables.insert(tag, body).is_some() {
+                return None;
+            }
+        }
+        let head = *tables.get(b"head")?;
+        let maxp = *tables.get(b"maxp")?;
+        let glyf = *tables.get(b"glyf")?;
+        let loca_raw = *tables.get(b"loca")?;
+        if head.len() < 54 {
+            return None;
+        }
+        let long = match u16_at(head, 50)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let num_glyphs = u16_at(maxp, 4)?;
+        let count = usize::from(num_glyphs).checked_add(1)?;
+        let mut loca = Vec::with_capacity(count);
+        for i in 0..count {
+            let v = if long {
+                u32_at(loca_raw, i.checked_mul(4)?)?
+            } else {
+                u32::from(u16_at(loca_raw, i.checked_mul(2)?)?).checked_mul(2)?
+            };
+            if loca.last().is_some_and(|prev| v < *prev) || usize::try_from(v).ok()? > glyf.len() {
+                return None;
+            }
+            loca.push(v);
+        }
+        let font = Font {
+            data,
+            tables,
+            num_glyphs,
+            loca,
+        };
+        // A table that reads past its own end makes viewers read whatever
+        // follows it, which a rebuilt font changes: leave such fonts alone.
+        font.tables_consistent().then_some(font)
+    }
+
+    /// The tables kept as they are must hold everything their headers
+    /// promise.
+    fn tables_consistent(&self) -> bool {
+        let ng = usize::from(self.num_glyphs);
+        let metrics = |hea: &[u8; 4], mtx: &[u8; 4]| -> bool {
+            match (self.tables.get(hea), self.tables.get(mtx)) {
+                (None, None) => true,
+                (Some(h), Some(m)) => {
+                    let Some(n) = u16_at(h, 34).map(usize::from) else {
+                        return false;
+                    };
+                    h.len() >= 36
+                        && n >= 1
+                        && n <= ng
+                        && m.len()
+                            >= n.saturating_mul(4)
+                                .saturating_add(ng.saturating_sub(n).saturating_mul(2))
+                }
+                _ => false,
+            }
+        };
+        if !metrics(b"hhea", b"hmtx") || !metrics(b"vhea", b"vmtx") {
+            return false;
+        }
+        if self.tables.get(b"maxp").is_none_or(|m| m.len() < 6) {
+            return false;
+        }
+        let Some(cmap) = self.tables.get(b"cmap") else {
+            return true;
+        };
+        let Some(n) = u16_at(cmap, 2) else {
+            return false;
+        };
+        for i in 0..usize::from(n) {
+            let rec = i.saturating_mul(8).saturating_add(4);
+            let Some(off) =
+                u32_at(cmap, rec.saturating_add(4)).and_then(|o| usize::try_from(o).ok())
+            else {
+                return false;
+            };
+            let Some(sub) = cmap.get(off..) else {
+                return false;
+            };
+            let len = match u16_at(sub, 0) {
+                Some(0 | 2 | 4 | 6) => u16_at(sub, 2).map(usize::from),
+                Some(8 | 10 | 12 | 13) => u32_at(sub, 4).and_then(|l| usize::try_from(l).ok()),
+                Some(14) => u32_at(sub, 2).and_then(|l| usize::try_from(l).ok()),
+                _ => None,
+            };
+            if len.is_none_or(|l| l > sub.len()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn glyph(&self, gid: u16) -> &'a [u8] {
+        let g = usize::from(gid);
+        let (Some(&a), Some(&b)) = (self.loca.get(g), self.loca.get(g.saturating_add(1))) else {
+            return &[];
+        };
+        self.tables
+            .get(b"glyf")
+            .and_then(|glyf| glyf.get(a as usize..b as usize))
+            .unwrap_or(&[])
+    }
+
+    /// Glyphs a composite glyph is built from.
+    fn components(&self, gid: u16) -> Vec<u16> {
+        let g = self.glyph(gid);
+        let mut out = Vec::new();
+        if !matches!(u16_at(g, 0), Some(n) if (n as i16) < 0) {
+            return out;
+        }
+        let mut at = 10usize;
+        loop {
+            let (Some(flags), Some(index)) = (u16_at(g, at), u16_at(g, at.saturating_add(2)))
+            else {
+                return out;
+            };
+            out.push(index);
+            at = at.saturating_add(4);
+            at = at.saturating_add(if flags & 0x0001 != 0 { 4 } else { 2 });
+            at = at.saturating_add(if flags & 0x0008 != 0 {
+                2
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0080 != 0 {
+                8
+            } else {
+                0
+            });
+            if flags & 0x0020 == 0 {
+                return out;
+            }
+        }
+    }
+
+    /// `keep` plus glyph 0 and every component they use.
+    pub(crate) fn closure(&self, keep: &BTreeSet<u16>) -> BTreeSet<u16> {
+        let mut all: BTreeSet<u16> = keep
+            .iter()
+            .copied()
+            .filter(|g| *g < self.num_glyphs)
+            .collect();
+        all.insert(0);
+        let mut frontier: Vec<(u16, usize)> = all.iter().map(|g| (*g, 0)).collect();
+        while let Some((g, depth)) = frontier.pop() {
+            if depth >= MAX_COMPOSITE_DEPTH {
+                continue;
+            }
+            for c in self.components(g) {
+                if c < self.num_glyphs && all.insert(c) {
+                    frontier.push((c, depth.saturating_add(1)));
+                }
+            }
+        }
+        all
+    }
+
+    /// Character code (or code point) → glyph for one `cmap` subtable,
+    /// `(platform, encoding)`. Formats 0, 4, 6 and 12.
+    pub(crate) fn cmap_lookup(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
+        let cmap = *self.tables.get(b"cmap")?;
+        let n = usize::from(u16_at(cmap, 2)?);
+        for i in 0..n {
+            let rec = 4usize.checked_add(i.checked_mul(8)?)?;
+            if u16_at(cmap, rec)? != platform || u16_at(cmap, rec.checked_add(2)?)? != encoding {
+                continue;
+            }
+            let off = usize::try_from(u32_at(cmap, rec.checked_add(4)?)?).ok()?;
+            let sub = cmap.get(off..)?;
+            return match u16_at(sub, 0)? {
+                0 => {
+                    let c = usize::try_from(code).ok()?;
+                    if c > 255 {
+                        return None;
+                    }
+                    sub.get(6usize.checked_add(c)?).map(|g| u16::from(*g))
+                }
+                4 => format4(sub, code),
+                6 => {
+                    let first = u32::from(u16_at(sub, 6)?);
+                    let count = u32::from(u16_at(sub, 8)?);
+                    let i = code.checked_sub(first)?;
+                    if i >= count {
+                        return None;
+                    }
+                    u16_at(
+                        sub,
+                        10usize.checked_add(usize::try_from(i).ok()?.checked_mul(2)?)?,
+                    )
+                }
+                12 => {
+                    let groups = usize::try_from(u32_at(sub, 12)?).ok()?;
+                    for g in 0..groups {
+                        let at = 16usize.checked_add(g.checked_mul(12)?)?;
+                        let (start, end, gid) = (
+                            u32_at(sub, at)?,
+                            u32_at(sub, at.checked_add(4)?)?,
+                            u32_at(sub, at.checked_add(8)?)?,
+                        );
+                        if (start..=end).contains(&code) {
+                            return u16::try_from(gid.checked_add(code.checked_sub(start)?)?).ok();
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Glyph for a `post` (format 2) glyph name.
+    pub(crate) fn post_glyph(&self, name: &[u8]) -> Option<u16> {
+        let post = *self.tables.get(b"post")?;
+        if u32_at(post, 0)? != 0x0002_0000 {
+            return None;
+        }
+        let n = u16_at(post, 32)?;
+        let names_at = 34usize.checked_add(usize::from(n).checked_mul(2)?)?;
+        // Custom names, in order, after the index array.
+        let mut custom: Vec<&[u8]> = Vec::new();
+        let mut at = names_at;
+        while let Some(&len) = post.get(at) {
+            let s =
+                post.get(at.checked_add(1)?..at.checked_add(1)?.checked_add(usize::from(len))?)?;
+            custom.push(s);
+            at = at.checked_add(1)?.checked_add(usize::from(len))?;
+        }
+        for g in 0..n {
+            let idx = u16_at(post, 34usize.checked_add(usize::from(g).checked_mul(2)?)?)?;
+            let gname = if idx < 258 {
+                crate::glyphnames::MAC_GLYPHS
+                    .get(usize::from(idx))
+                    .map(|s| s.as_bytes())
+            } else {
+                custom.get(usize::from(idx).checked_sub(258)?).copied()
+            };
+            if gname == Some(name) {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    /// The font with only `keep` (closed over composites) kept, glyph IDs
+    /// unchanged, and unused tables dropped. `None` when that would not be
+    /// smaller.
+    pub(crate) fn subset(&self, keep: &BTreeSet<u16>) -> Option<Vec<u8>> {
+        let keep = self.closure(keep);
+        let mut glyf = Vec::new();
+        let mut loca: Vec<u32> = Vec::with_capacity(usize::from(self.num_glyphs).saturating_add(1));
+        for g in 0..self.num_glyphs {
+            loca.push(u32::try_from(glyf.len()).ok()?);
+            if keep.contains(&g) {
+                glyf.extend_from_slice(self.glyph(g));
+                // 4-byte glyph alignment (also keeps short offsets even).
+                while glyf.len() % 4 != 0 {
+                    glyf.push(0);
+                }
+            }
+        }
+        loca.push(u32::try_from(glyf.len()).ok()?);
+        let long = glyf.len() > 0x1_FFFE;
+        let mut loca_bytes =
+            Vec::with_capacity(loca.len().saturating_mul(if long { 4 } else { 2 }));
+        for v in &loca {
+            if long {
+                loca_bytes.extend_from_slice(&v.to_be_bytes());
+            } else {
+                loca_bytes.extend_from_slice(&u16::try_from(v / 2).ok()?.to_be_bytes());
+            }
+        }
+        let mut head = self.tables.get(b"head")?.to_vec();
+        head.get_mut(50..52)?
+            .copy_from_slice(&u16::from(long).to_be_bytes());
+        // checkSumAdjustment is recomputed over the whole file below.
+        head.get_mut(8..12)?.copy_from_slice(&[0; 4]);
+
+        let mut out_tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        for (tag, body) in &self.tables {
+            if DROP.contains(&tag) {
+                continue;
+            }
+            let body = match tag {
+                b"glyf" => std::mem::take(&mut glyf),
+                b"loca" => std::mem::take(&mut loca_bytes),
+                b"head" => std::mem::take(&mut head),
+                _ => body.to_vec(),
+            };
+            out_tables.insert(*tag, body);
+        }
+        let out = write_sfnt(u32_at(self.data, 0)?, &out_tables)?;
+        (out.len() < self.data.len()).then_some(out)
+    }
+}
+
+/// cmap format 4 lookup (segment mapping to delta values).
+fn format4(sub: &[u8], code: u32) -> Option<u16> {
+    let code = u16::try_from(code).ok()?;
+    let segs = usize::from(u16_at(sub, 6)? / 2);
+    let ends = 14usize;
+    let starts = ends.checked_add(segs.checked_mul(2)?)?.checked_add(2)?;
+    let deltas = starts.checked_add(segs.checked_mul(2)?)?;
+    let ranges = deltas.checked_add(segs.checked_mul(2)?)?;
+    for s in 0..segs {
+        let end = u16_at(sub, ends.checked_add(s.checked_mul(2)?)?)?;
+        if code > end {
+            continue;
+        }
+        let start = u16_at(sub, starts.checked_add(s.checked_mul(2)?)?)?;
+        if code < start {
+            return None;
+        }
+        let delta = u16_at(sub, deltas.checked_add(s.checked_mul(2)?)?)?;
+        let range_at = ranges.checked_add(s.checked_mul(2)?)?;
+        let range = u16_at(sub, range_at)?;
+        if range == 0 {
+            return Some(code.wrapping_add(delta));
+        }
+        let at = range_at
+            .checked_add(usize::from(range))?
+            .checked_add(usize::from(code.checked_sub(start)?).checked_mul(2)?)?;
+        let g = u16_at(sub, at)?;
+        return (g != 0).then(|| g.wrapping_add(delta));
+    }
+    None
+}
+
+fn checksum(b: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in b.chunks(4) {
+        let mut w = [0u8; 4];
+        for (d, s) in w.iter_mut().zip(chunk) {
+            *d = *s;
+        }
+        sum = sum.wrapping_add(u32::from_be_bytes(w));
+    }
+    sum
+}
+
+/// A complete sfnt from its tables (sorted by tag, 4-byte aligned), with
+/// table checksums and `head.checkSumAdjustment` set.
+fn write_sfnt(version: u32, tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Option<Vec<u8>> {
+    let n = u16::try_from(tables.len()).ok()?;
+    let mut pow = 1u16;
+    let mut log = 0u16;
+    while pow.checked_mul(2)? <= n {
+        pow = pow.checked_mul(2)?;
+        log = log.checked_add(1)?;
+    }
+    let search = pow.checked_mul(16)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&n.to_be_bytes());
+    out.extend_from_slice(&search.to_be_bytes());
+    out.extend_from_slice(&log.to_be_bytes());
+    out.extend_from_slice(&n.checked_mul(16)?.checked_sub(search)?.to_be_bytes());
+    let dir = out.len();
+    out.resize(dir.checked_add(usize::from(n).checked_mul(16)?)?, 0);
+    let mut head_at = None;
+    for (i, (tag, body)) in tables.iter().enumerate() {
+        let off = out.len();
+        if tag == b"head" {
+            head_at = Some(off);
+        }
+        out.extend_from_slice(body);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        let rec = dir.checked_add(i.checked_mul(16)?)?;
+        let r = out.get_mut(rec..rec.checked_add(16)?)?;
+        r.get_mut(0..4)?.copy_from_slice(tag);
+        r.get_mut(4..8)?
+            .copy_from_slice(&checksum(body).to_be_bytes());
+        r.get_mut(8..12)?
+            .copy_from_slice(&u32::try_from(off).ok()?.to_be_bytes());
+        r.get_mut(12..16)?
+            .copy_from_slice(&u32::try_from(body.len()).ok()?.to_be_bytes());
+    }
+    if let Some(h) = head_at {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+        out.get_mut(h.checked_add(8)?..h.checked_add(12)?)?
+            .copy_from_slice(&adj.to_be_bytes());
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_truetype() {
+        assert!(Font::parse(b"OTTO\0\0\0\0").is_none());
+        assert!(Font::parse(b"").is_none());
+        assert!(Font::parse(&[0, 1, 0, 0, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn checksums_pad() {
+        assert_eq!(checksum(&[0, 0, 0, 1, 2]), 1 + 0x0200_0000);
+    }
+}
