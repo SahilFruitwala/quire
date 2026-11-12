@@ -291,5 +291,28 @@ Closes the signing half of #50; builds on D29 (incremental save). Written from I
   - qpdf `--check` passes. pdf.js renders the visible appearance and reports the `Sig` field.
   - Test PKI (test only) and a recorded TSA response are in `tests/corpus/sign`; `scripts/validate-signatures.py` and `scripts/test-tsa.py` drive pyHanko in CI.
 
+## D39 — Rendering: Quire output through stock pdf.js
+Closes #51; settles the D5 "temporary permissive renderer".
+- **Integration point:** after Quire processes a file, the app hands the output bytes to stock pdf.js (`getDocument({ data })`) in pdf.js's own worker. Quire needs to provide nothing beyond valid output bytes. Quire has no renderer API, and pdf.js is not a dependency of the package.
+  - Rejected for v1: a custom pdf.js worker that renders from Quire's open document. pdf.js's worker does more than parse: its evaluator turns content streams into operator lists, converts every font for the browser and decodes images. Replacing it means rewriting most of pdf.js against an internal message protocol with no stability promise.
+  - **Planned later (owner's call):** a separate rendering worker of Quire's own. The benchmark below is its baseline.
+- **Correctness** is already gated. The D19 corpus harness loads every merge, compress and lossy output in pdf.js with `stopAtErrors` and no xref recovery, then compares text and rasters with the source. The nightly tier-C run does the same over 1,000 files.
+- **Speed** (quire-bench `render.mjs` and `render-browser.mjs`, Quire 0.6.1, pdf.js 6.5.438, MuPDF 1.28.6, median of 5, from bytes):
+
+  | file | mode | MuPDF | pdf.js, Node | Quire save → pdf.js, Node | pdf.js, Chromium |
+  |---|---|---|---|---|---|
+  | text-500 (2 MB) | thumbnail p1 @0.25 | 8 ms | 29 ms | 35 ms | 182 ms |
+  | text-500 | 20 thumbnails | 40 ms | 268 ms | 293 ms | 499 ms |
+  | text-500 | preview p1 @1.5 | 15 ms | 41 ms | 47 ms | 170 ms |
+  | text-500-zip (0.3 MB) | 20 thumbnails | 37 ms | 298 ms | 298 ms | 485 ms |
+  | scan-100 (52 MB) | thumbnail p1 | 67 ms | 411 ms | 496 ms | 308 ms |
+  | scan-100 | 20 thumbnails | 359 ms | 8.2 s | 8.3 s | 3.0 s |
+  | scan-100 | preview p1 | 72 ms | 370 ms | 440 ms | 294 ms |
+
+  - pdf.js is 3–8× slower than MuPDF on text and 4–23× on scans. Quire's save adds 0–90 ms. In Chromium each `getDocument` has a fixed cost of about 150 ms (worker start-up and copying the bytes), and a text thumbnail then costs about 17 ms a page against MuPDF's 2 ms. Headless Chromium draws in software, so a real GPU canvas will do somewhat better.
+  - Peak memory is 2–3× MuPDF's for pdf.js alone, and higher when Quire's save comes first (scan-100 preview: 406 MB vs 166 MB).
+  - D6's speed goals cover merge, split and extract, so this does not block v1. It is the main reason for the planned worker.
+- **Guidance for filemite:** open each document once and reuse the `PDFDocumentProxy` for every page. Render thumbnails lazily as they scroll into view, at the size shown. Pass `wasmUrl` (CCITT and JBIG2, see D36) and `standardFontDataUrl`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
