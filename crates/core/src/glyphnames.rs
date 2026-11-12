@@ -595,6 +595,19 @@ const NAMES: [(&str, u16); 249] = [
     ("zero", 0x0030),
 ];
 
+/// Known glyph names for a code point (and its `uniXXXX` form).
+pub(crate) fn names_for(u: u32) -> Vec<String> {
+    let mut out: Vec<String> = NAMES
+        .iter()
+        .filter(|(_, v)| u32::from(*v) == u)
+        .map(|(n, _)| (*n).to_owned())
+        .collect();
+    if u <= 0xFFFF {
+        out.push(format!("uni{u:04X}"));
+    }
+    out
+}
+
 /// Unicode for a glyph name: `uniXXXX`, `uXXXX`–`uXXXXXX`, or a known name.
 pub(crate) fn to_unicode(name: &[u8]) -> Option<u32> {
     let s = std::str::from_utf8(name).ok()?;

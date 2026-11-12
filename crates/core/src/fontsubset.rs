@@ -439,10 +439,35 @@ fn simple_glyphs(
         unicodes.extend(uni);
     }
     for u in unicodes {
-        for (p, e) in [(3, 1), (3, 10), (0, 3), (0, 4), (0, 6)] {
+        for (p, e) in [
+            (3, 1),
+            (3, 10),
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 6),
+        ] {
             if let Some(g) = font.cmap_lookup(p, e, u) {
                 out.insert(g);
             }
+        }
+        // Viewers with only a Mac (1,0) or symbolic (3,0) table go through
+        // the glyph name to its MacRoman code, or to the `post` name.
+        if let Some(m) = crate::glyphnames::MAC_ROMAN
+            .iter()
+            .position(|&x| x != 0 && u32::from(x) == u)
+            .and_then(|m| u32::try_from(m).ok())
+        {
+            for (p, e, v) in [(1, 0, m), (3, 0, m), (3, 0, 0xF000 | m)] {
+                if let Some(g) = font.cmap_lookup(p, e, v) {
+                    out.insert(g);
+                }
+            }
+        }
+        for name in crate::glyphnames::names_for(u) {
+            out.extend(font.post_glyph(name.as_bytes()));
         }
     }
     Some(())
