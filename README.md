@@ -11,6 +11,10 @@ A from-scratch PDF engine in Rust, shipped to JS/TS as WASM. See `docs/DECISIONS
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
 | `deny.toml` | license gate: permissive licences only |
 
+## Rendering
+
+Quire has no renderer (D39): render its output bytes with stock pdf.js, e.g. `pdfjs.getDocument({ data: pdf.save() })`. Speed vs MuPDF is in quire-bench `render.mjs`.
+
 ## Commands
 
 ```sh

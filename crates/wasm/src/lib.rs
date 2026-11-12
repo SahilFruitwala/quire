@@ -8,8 +8,9 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    AnnotKind, Annotation, Document, Error, ErrorKind, FieldValue, ImageOptions, ImagesOptions,
-    LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, SaveOptions, Warning,
+    AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageOptions,
+    ImagesOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, PreparedSignature,
+    SaveOptions, SignOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -295,6 +296,74 @@ impl RawPdf {
             .map_err(js_err)
     }
 
+    /// Step 1 of signing (D38). `chain` holds the intermediate
+    /// certificates back to back, `chain_lens` their lengths. `rect` is
+    /// empty for an invisible signature. `contents_size` 0 means "estimate".
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = prepareSignature)]
+    pub fn prepare_signature(
+        &mut self,
+        field: Option<String>,
+        new_field_name: Option<String>,
+        page: u32,
+        rect: Vec<f64>,
+        certificate: Vec<u8>,
+        chain: Vec<u8>,
+        chain_lens: Vec<u32>,
+        digest: String,
+        time: Option<String>,
+        name: Option<String>,
+        reason: Option<String>,
+        location: Option<String>,
+        contact_info: Option<String>,
+        contents_size: u32,
+        timestamp: bool,
+    ) -> Result<RawSignature, JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let digest = match digest.as_str() {
+            "SHA-256" => DigestAlgorithm::Sha256,
+            "SHA-384" => DigestAlgorithm::Sha384,
+            "SHA-512" => DigestAlgorithm::Sha512,
+            _ => return Err(bad("digest must be SHA-256, SHA-384 or SHA-512")),
+        };
+        let rect = match rect.as_slice() {
+            [] => None,
+            [a, b, c, d] => Some([*a, *b, *c, *d]),
+            _ => return Err(bad("rect takes 4 numbers")),
+        };
+        let mut certs = Vec::new();
+        let mut at = 0usize;
+        for n in chain_lens {
+            let end = at.saturating_add(n as usize);
+            certs.push(chain.get(at..end).ok_or_else(|| bad("bad chain"))?.to_vec());
+            at = end;
+        }
+        let opts = SignOptions {
+            field,
+            new_field_name,
+            page: page as usize,
+            rect,
+            certificate,
+            chain: certs,
+            digest,
+            time,
+            name,
+            reason,
+            location,
+            contact_info,
+            contents_size: (contents_size > 0).then_some(contents_size as usize),
+            timestamp,
+        };
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        let p = doc.prepare_signature(&opts).map_err(js_err)?;
+        Ok(RawSignature { inner: Some(p) })
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();
@@ -342,6 +411,69 @@ impl RawPdf {
             ..SaveOptions::default()
         };
         self.doc.save(&opts).map_err(js_err)
+    }
+}
+
+/// A prepared signature (D38): the update is written and waits for the
+/// signature value.
+#[wasm_bindgen]
+pub struct RawSignature {
+    inner: Option<PreparedSignature>,
+}
+
+#[wasm_bindgen]
+impl RawSignature {
+    fn live(&self) -> Result<&PreparedSignature, JsValue> {
+        self.inner.as_ref().ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "signature already finished",
+            ))
+        })
+    }
+
+    /// The DER signed attributes to sign.
+    #[wasm_bindgen(js_name = signedAttributes)]
+    pub fn signed_attributes(&self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.live()?.signed_attributes().to_vec())
+    }
+
+    #[wasm_bindgen(js_name = digestAlgorithm)]
+    pub fn digest_algorithm(&self) -> Result<String, JsValue> {
+        Ok(self.live()?.digest_algorithm().as_str().to_owned())
+    }
+
+    #[wasm_bindgen(js_name = keyType)]
+    pub fn key_type(&self) -> Result<String, JsValue> {
+        Ok(self.live()?.key_type().as_str().to_owned())
+    }
+
+    /// An RFC 3161 request for `signature`.
+    #[wasm_bindgen(js_name = timestampRequest)]
+    pub fn timestamp_request(&mut self, signature: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let p = self.inner.as_mut().ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "signature already finished",
+            ))
+        })?;
+        p.timestamp_request(signature).map_err(js_err)
+    }
+
+    /// Step 2: the signed file. Usable once.
+    pub fn finish(
+        &mut self,
+        signature: &[u8],
+        timestamp_response: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let p = self.inner.take().ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "signature already finished",
+            ))
+        })?;
+        p.finish(signature, timestamp_response.as_deref())
+            .map_err(js_err)
     }
 }
 
