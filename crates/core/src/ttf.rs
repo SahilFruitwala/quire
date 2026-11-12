@@ -310,6 +310,23 @@ impl<'a> Font<'a> {
         None
     }
 
+    /// Glyph and table bytes subsetting to `keep` would remove, without
+    /// building the font: the part of the saving that survives compression.
+    pub(crate) fn removable(&self, keep: &BTreeSet<u16>) -> usize {
+        let keep = self.closure(keep);
+        let glyphs: usize = (0..self.num_glyphs)
+            .filter(|g| !keep.contains(g))
+            .map(|g| self.glyph(g).len())
+            .sum();
+        let dropped: usize = self
+            .tables
+            .iter()
+            .filter(|(t, _)| DROP.contains(t))
+            .map(|(_, b)| b.len())
+            .sum();
+        glyphs.saturating_add(dropped)
+    }
+
     /// The font with only `keep` (closed over composites) kept, glyph IDs
     /// unchanged, and unused tables dropped. `None` when that would not be
     /// smaller.

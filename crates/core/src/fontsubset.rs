@@ -29,6 +29,9 @@ use crate::ttf;
 
 /// Deepest form / pattern / glyph-procedure nesting followed.
 const MAX_DEPTH: usize = 32;
+/// Smallest saving worth re-encoding a program for: at least this many
+/// glyph and table bytes removed, and a twentieth of the program.
+const MIN_SAVING: usize = 2048;
 /// Most content bytes walked for one document (beyond: no subsetting).
 const MAX_WALK_BYTES: usize = 512 << 20;
 
@@ -751,6 +754,12 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         if !ok {
             continue;
         }
+        // Re-encoding costs more than it saves when subsetting removes
+        // little (fonts that are already subsets): decide before building.
+        let removed = font.removable(&glyphs);
+        if removed < MIN_SAVING || removed.saturating_mul(20) < bytes.len() {
+            continue;
+        }
         let Some(small) = font.subset(&glyphs) else {
             continue;
         };
@@ -759,13 +768,29 @@ pub(crate) fn plan(doc: &Document) -> Plan {
             Name::from("Length1"),
             Object::Integer(i64::try_from(small.len()).unwrap_or(i64::MAX)),
         );
+        // Deflated here at the default level: compress keeps a stream whose
+        // zlib header says it is already well compressed, whereas handing
+        // over decoded bytes would re-deflate every program at level 9
+        // (several times slower on files with hundreds of fonts).
+        pd.remove(b"DecodeParms");
+        pd.remove(b"DP");
+        pd.insert(
+            Name::from("Filter"),
+            Object::Name(Name::from("FlateDecode")),
+        );
+        let packed = crate::flate::deflate_zlib(&small);
+        // Only when it beats the program as stored (already-subset fonts
+        // deflated at a higher level can come out larger).
+        if doc.raw(ps).is_ok_and(|raw| packed.len() >= raw.len()) {
+            continue;
+        }
         plan.objects.insert(
             prog,
             Object::Stream(Stream {
                 dict: pd,
                 data: StreamData::Owned {
-                    bytes: small,
-                    encoded: false,
+                    bytes: packed,
+                    encoded: true,
                 },
             }),
         );
