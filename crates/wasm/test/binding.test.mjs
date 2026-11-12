@@ -363,3 +363,16 @@ test("saveTo: begin is optional, incremental works, errors pass through", () => 
   // The handle still works after a failed save.
   assert.ok(pdf.save().length > 0);
 });
+
+test("compress subsets embedded TrueType fonts; subsetFonts: false keeps them (D41)", () => {
+  const input = corpus("fonts-truetype-simple.pdf");
+  const on = compress(input).bytes;
+  const off = compress(input, { subsetFonts: false }).bytes;
+  assert.ok(on.length * 2 < off.length, `${on.length} vs ${off.length}`);
+  using pdf = Pdf.open(input);
+  assert.equal(pdf.save({ compress: true, subsetFonts: false }).length, off.length);
+  throwsCode(() => pdf.save({ compress: true, subsetFonts: "yes" }), "invalid-argument");
+  // The form's font is never subset.
+  const form = corpus("fonts-truetype-acroform.pdf");
+  assert.equal(compress(form).bytes.length, compress(form, { subsetFonts: false }).bytes.length);
+});

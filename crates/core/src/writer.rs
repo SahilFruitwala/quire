@@ -35,6 +35,9 @@ pub struct SaveOptions {
     /// `xref_stream` (the section matches the file's last one) and cannot
     /// be combined with `compress` or `images`.
     pub incremental: bool,
+    /// With `compress`: subset embedded TrueType fonts to the glyphs the
+    /// document draws (D41). Rendering is unchanged.
+    pub subset_fonts: bool,
 }
 
 impl Default for SaveOptions {
@@ -45,6 +48,7 @@ impl Default for SaveOptions {
             compress: false,
             images: None,
             incremental: false,
+            subset_fonts: true,
         }
     }
 }
@@ -109,13 +113,21 @@ impl Document {
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
         }
+        let fonts = if opts.compress && opts.subset_fonts {
+            crate::fontsubset::plan(self)
+        } else {
+            crate::fontsubset::Plan::default()
+        };
         let placements = match &opts.images {
             Some(_) => crate::images::placements(self),
             None => Default::default(),
         };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
-            let obj = self.get(id)?;
+            let obj = match fonts.objects.get(&id) {
+                Some(o) => o,
+                None => self.get(id)?,
+            };
             let mut refs = Vec::new();
             let p = match obj {
                 Object::Stream(s) => {

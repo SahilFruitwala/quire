@@ -113,7 +113,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 ## D22 — Compress (lossless)
 - **API:** `SaveOptions.compress` (JS `save({ compress: true })`, one-shot `compress(data, opts)`, and `compress` in one-shot `merge` options). Default off.
 - **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
-- **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting.
+- **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting. (*Amended:* images in D23; TrueType font subsetting in D41.)
 - **Gate:** the corpus harness compresses every passing file and requires qpdf-clean output, identical per-page text and pixels, and size ≤ plain save. D6 measures it against MuPDF `garbage=deduplicate,compress,objstms`.
 - **Save fix (same change):** a document whose pages were recovered by scanning, or that has placeholder pages, is saved through merge so the pages are written under a fresh page tree (previously a plain save dropped them all).
 
@@ -344,6 +344,62 @@ Closes #51; settles the D5 "temporary permissive renderer".
   - Peak is now about input + output, or about input alone with `saveTo`. Times are the same or faster (scan-100 merge 117 → 67 ms).
   - photo-20 split reads 695 MB because the benchmark's repeat loop lets earlier outputs wait for GC. A one-shot probe shows split and merge both at about 239 MB.
 - **Left as is:** the input copy into WASM at open (D17: the caller's buffer is untouched), and the recompressed stream data a compress or lossy save holds until it is written.
+
+## D41 — Compress subsets embedded TrueType fonts
+Closes #56 for TrueType; amends D22. Written from the OpenType specification and ISO 32000 (9.6–9.10); fontTools used only as a black box.
+- **Why TrueType:** in the 1,000-file SafeDocs set, embedded fonts are 195 MB of 1,379 MB, and 92% of that is TrueType. 1,482 programs (53 MB in 224 files) are embedded whole, and split or extract output carries the whole document's subset. CFF (Type1C, CIDFontType0C) is 12 MB and left for later; Type 1 and OpenType/CFF are not touched.
+- **Glyph IDs are kept.** Unused glyphs become empty and `loca` is rebuilt, while `cmap`, `hmtx`, `post`, `maxp` and glyph order stay as they are. So content streams, `/Widths`, `/W` and `CIDToGIDMap` need no change, and every drawn glyph is byte-identical.
+  - Tables no PDF renderer reads are dropped: DSIG, GSUB, GPOS, GDEF, BASE, JSTF, MATH, kern, kerx, hdmx, VDMX, LTSH, PCLT, morx, mort, feat, trak, FFTM.
+  - Checksums and `head.checkSumAdjustment` are recomputed.
+  - The result is used only when smaller.
+  - Rejected: renumbering glyphs (the `subsetter` crate's model). It would mean rewriting cmaps, `/Widths` and text, which is much riskier for a few more KB.
+- **Which glyphs:**
+  - **Where text is found:** every stream that can show text is walked, with the current font tracked across `q`/`Q`, `gs` (`/Font`) and into forms. That covers page contents, form XObjects, annotation appearances (every state), tiling patterns, soft-mask groups and Type 3 glyph procedures.
+  - **Type 0 fonts:** `Identity-H`/`-V`, CIDs through an identity or stream `CIDToGIDMap`.
+  - **Simple fonts:** each code maps to the union of every lookup a viewer might use. An extra kept glyph costs bytes; a missing one breaks text.
+    - The code itself: as a glyph ID, in `cmap` (3,0) including the 0xF000/0xF100/0xF200 ranges, and in (1,0).
+    - The code's Unicode under WinAnsi, MacRoman and Standard: in (3,1), (3,10) and every platform-0 subtable; the MacRoman code of that Unicode in (1,0) and (3,0); and its standard glyph names in `post`.
+    - A `/Differences` name adds its Unicode (Adobe Glyph List, `uniXXXX`) and its `post` glyph.
+- **Left alone when anything is uncertain:**
+  - **Fonts:**
+    - A font in the AcroForm `/DR`, since field edits may need any glyph.
+    - A font in the resources of a stream that fails to decode or lex.
+    - Other encodings or CMaps.
+    - A `/Differences` name with no glyph.
+  - **Programs:**
+    - A program also used by a font dictionary not seen in walked resources, or by an inline font dictionary.
+    - Programs whose tables are inconsistent: `cmap` subtables past their table end, or short `hhea`/`hmtx`/`vmtx`/`maxp`. A rebuilt font would change the bytes a viewer reads past such a table.
+- **Names are not changed.** The ticket and ISO 32000 9.6.4 call for a subset tag, but pdf.js groups extracted text by font name. Re-tagging changed the extracted text items of 170 of 460 changed tier-C files, and adding a tag to untagged fonts changed 10 of 10 tested. Rendering was identical either way. Viewers always prefer the embedded program, so a kept name costs nothing.
+- **API:** on with `compress` (`SaveOptions.subset_fonts`, default true; JS `subsetFonts`, also on one-shot `compress`). Plain and incremental saves never change fonts.
+- **Results:**
+  - **Tier C (997 files):** compress output 1,256.2 → 1,193.8 MB, 62.4 MB or 5.0% smaller, with 352 files smaller (e.g. 3.26 MB → 474 KB, 1.24 MB → 236 KB).
+  - **Fixtures:** fonts-truetype-simple 30.6 → 12.2 KB, -type0 30.7 → 9.3 KB.
+- **Checks:**
+  - **fontTools** (`scripts/check-subset-fonts.py`) loads every subset program from tier C (2,753 before the thresholds, 1,949 after). Glyph order, `cmap` and `hmtx` match the original and every kept glyph's outline is identical. The ones that fail to load (37, then 27) fail the same way in the original (over-long `hmtx`); those tables are carried byte for byte.
+  - **pdf.js:** all changed tier-C files (460 before the cost thresholds, 352 after) render identically with and without subsetting, pixel for pixel, with identical extracted text (up to 30 pages each at 0.75 scale, one process per file).
+    - This check found two gaps, both fixed with regression cases. A Type 0 font with an *inline* CIDFont shared its program with a simple font and was not counted. Some fonts reach glyphs only through a platform-0 or MacRoman (1,0) lookup.
+    - A deep reference scan now blocks any program referenced from an object not accounted for.
+    - Rendering many documents in one pdf.js process gave occasional false differences (font-name collisions in the canvas backend), hence one process per file.
+  - **Corpus gate:** passes on the five new fixtures (simple, Type 0 with a composite glyph, `/Differences`, AcroForm `/DR`, and a program shared with an inline CIDFont), including raster and text diffs.
+- **Cost control.** The first version made compress 3× slower per file on tier C (0000849: 3.3 s → 20.3 s). Now:
+  - Candidate programs are found before any content is walked, and a file with none returns at once.
+  - A program that could not lose 2 KB and 5% even with every glyph unused is not a candidate (already-tight subsets; one file embeds the same 369 KB program 457 times with a 196-byte `glyf`).
+  - Streams whose resources cannot reach a candidate font are neither decoded nor lexed; their forms are still walked.
+  - A dedicated content scanner skips numbers and keeps strings as slices. Output is byte-identical to the general lexer's on all 997 tier-C files.
+  - A program is rebuilt only when the glyph and table bytes it loses reach that threshold. It is deflated once at level 6, which compress keeps as already well compressed, and used only when smaller than the stream as stored.
+- **Benchmark, quire-bench `compress.mjs`** (lossless, against MuPDF 1.28.6 `garbage=deduplicate,compress,objstms`):
+
+  | corpus | Quire / MuPDF size, total | geomean | Quire / MuPDF time, geomean |
+  |---|---|---|---|
+  | tiers A+B, without subsetting | 1.000 | 0.961 | 1.00 |
+  | tiers A+B, with subsetting | **0.998** | **0.915** | 1.12 |
+  | tier C, without subsetting | 0.973 | 0.939 | 1.34 |
+  | tier C, with subsetting | **0.941** | **0.785** | 2.72 |
+
+  - Tier C total compress time: Quire 29.9 s without subsetting, 43.0 s with it; MuPDF 40.7 s.
+  - The geomean ratio is driven by small files, where the font scan is a fixed cost next to a fast save.
+  - In single-process benchmark runs, MuPDF sometimes fails to reopen outputs late in the run, in both modes. A fresh MuPDF process reopens every subset output (996 of 997; the other has no pages in the original either).
+- **Size:** +83 KB raw WASM (1,087 KB).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
