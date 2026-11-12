@@ -22,8 +22,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::document::Document;
-use crate::error::Diagnostics;
-use crate::lexer::{Lexer, Token};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::ttf;
 
@@ -68,14 +66,8 @@ struct Walker<'d> {
     abort: bool,
     /// Programs used by inline font dictionaries (untracked): never subset.
     blocked: HashSet<ObjId>,
-}
-
-#[derive(Clone)]
-enum Operand {
-    Name(Name),
-    Str(Vec<u8>),
-    Strs(Vec<Vec<u8>>),
-    Other,
+    /// Font dictionaries of programs that may be subset.
+    candidates: HashSet<ObjId>,
 }
 
 impl<'d> Walker<'d> {
@@ -248,6 +240,47 @@ impl<'d> Walker<'d> {
         }
     }
 
+    /// Whether a stream with these resources and current font can show a
+    /// glyph of a candidate font: a candidate in `/Font`, one set through
+    /// an ExtGState, or the current font.
+    fn relevant(
+        &self,
+        res: Option<&Dict>,
+        font: Option<ObjId>,
+        fonts: &HashMap<Vec<u8>, ObjId>,
+    ) -> bool {
+        if font.is_some_and(|f| self.candidates.contains(&f))
+            || fonts.values().any(|f| self.candidates.contains(f))
+        {
+            return true;
+        }
+        let Some(gstates) = res.and_then(|r| self.dict(r.get(b"ExtGState"))) else {
+            return false;
+        };
+        gstates.iter().any(|(_, v)| {
+            self.dict(Some(v)).is_some_and(|gs| match gs.get(b"Font") {
+                Some(Object::Array(a)) => match a.first() {
+                    Some(Object::Ref(id)) => self.candidates.contains(id),
+                    _ => true,
+                },
+                Some(_) => true,
+                None => false,
+            })
+        })
+    }
+
+    /// Font dictionary ids of a resource dictionary's `/Font`, without
+    /// recording them (for the relevance check before decoding).
+    fn font_ids(&self, res: Option<&Dict>) -> HashMap<Vec<u8>, ObjId> {
+        let Some(fonts) = res.and_then(|r| self.dict(r.get(b"Font"))) else {
+            return HashMap::new();
+        };
+        fonts
+            .iter()
+            .filter_map(|(k, v)| v.as_ref_id().map(|id| (k.as_bytes().to_vec(), id)))
+            .collect()
+    }
+
     fn stream(
         &mut self,
         id: ObjId,
@@ -257,6 +290,13 @@ impl<'d> Walker<'d> {
         depth: usize,
     ) {
         if depth >= MAX_DEPTH || !self.active.insert(id) {
+            return;
+        }
+        // Irrelevant streams are not decoded: walk() with no content still
+        // records their fonts and walks their forms and side streams.
+        if !self.relevant(res, font, &self.font_ids(res)) {
+            self.walk(&[], res, font, depth);
+            self.active.remove(&id);
             return;
         }
         match self.doc.decoded(s) {
@@ -281,27 +321,44 @@ impl<'d> Walker<'d> {
         self.side_streams(res, depth.saturating_add(1));
         let xobjects = res.and_then(|r| self.dict(r.get(b"XObject")));
         let gstates = res.and_then(|r| self.dict(r.get(b"ExtGState")));
-        let mut diag = Diagnostics::new(false, 0);
-        let mut lx = Lexer::new(content);
+        if !self.relevant(res, font, &fonts) {
+            if let Some(xo) = &xobjects {
+                for (_, v) in xo.iter() {
+                    let Object::Ref(id) = v else { continue };
+                    let Ok(Object::Stream(s)) = self.doc.get(*id) else {
+                        continue;
+                    };
+                    if s.dict.get(b"Subtype").and_then(Object::as_name) != Some(b"Form") {
+                        continue;
+                    }
+                    let id = *id;
+                    let s = s.clone();
+                    let own = self.dict(s.dict.get(b"Resources"));
+                    self.stream(id, &s, own.as_ref().or(res), None, depth.saturating_add(1));
+                }
+            }
+            return;
+        }
+        let mut sc = Scanner {
+            data: content,
+            pos: 0,
+        };
         let mut font = font;
         let mut stack: Vec<Option<ObjId>> = Vec::new();
-        let mut ops: Vec<Operand> = Vec::new();
-        // Array being built (TJ), and nesting of dictionaries / arrays.
-        let mut arr: Option<Vec<Vec<u8>>> = None;
+        let mut ops: Vec<Operand<'_>> = Vec::new();
+        // Array being built (TJ), and nesting of dictionaries.
+        let mut arr: Option<Vec<RawStr<'_>>> = None;
         let mut dict_depth = 0usize;
         loop {
-            let tok = match lx.next_token(&mut diag) {
-                Ok(t) => t,
-                Err(_) => {
-                    self.unsafe_all(&fonts, font);
-                    return;
-                }
+            let Some(tok) = sc.next() else {
+                self.unsafe_all(&fonts, font);
+                return;
             };
             if dict_depth > 0 {
                 match tok {
-                    Token::DictOpen => dict_depth = dict_depth.saturating_add(1),
-                    Token::DictClose => dict_depth = dict_depth.saturating_sub(1),
-                    Token::Eof => return,
+                    Tok::DictOpen => dict_depth = dict_depth.saturating_add(1),
+                    Tok::DictClose => dict_depth = dict_depth.saturating_sub(1),
+                    Tok::Eof => return,
                     _ => {}
                 }
                 if dict_depth == 0 {
@@ -310,18 +367,16 @@ impl<'d> Walker<'d> {
                 continue;
             }
             match tok {
-                Token::Eof => return,
-                Token::DictOpen => dict_depth = 1,
-                Token::ArrayOpen => arr = Some(Vec::new()),
-                Token::ArrayClose => {
-                    ops.push(arr.take().map_or(Operand::Other, Operand::Strs));
-                }
-                Token::String(s) => match &mut arr {
-                    Some(a) => a.push(s.bytes),
-                    None => ops.push(Operand::Str(s.bytes)),
+                Tok::Eof => return,
+                Tok::DictOpen => dict_depth = 1,
+                Tok::ArrOpen => arr = Some(Vec::new()),
+                Tok::ArrClose => ops.push(arr.take().map_or(Operand::Other, Operand::Strs)),
+                Tok::Str(s) => match &mut arr {
+                    Some(a) => a.push(s),
+                    None => ops.push(Operand::Str(s)),
                 },
-                Token::Name(n) if arr.is_none() => ops.push(Operand::Name(n)),
-                Token::Keyword(k) if arr.is_none() => {
+                Tok::Name(n) if arr.is_none() => ops.push(Operand::Name(n)),
+                Tok::Op(k) if arr.is_none() => {
                     match k {
                         b"q" if stack.len() < 1024 => stack.push(font),
                         b"Q" => font = stack.pop().unwrap_or(font),
@@ -330,7 +385,7 @@ impl<'d> Walker<'d> {
                                 .iter()
                                 .rev()
                                 .find_map(|o| match o {
-                                    Operand::Name(n) => Some(n.as_bytes().to_vec()),
+                                    Operand::Name(n) => Some(decode_name(n)),
                                     _ => None,
                                 })
                                 .and_then(|n| fonts.get(&n).copied());
@@ -339,7 +394,7 @@ impl<'d> Walker<'d> {
                             if let Some(Operand::Name(n)) = ops.last()
                                 && let Some(gs) = gstates
                                     .as_ref()
-                                    .and_then(|g| self.dict(g.get(n.as_bytes())))
+                                    .and_then(|g| self.dict(g.get(&decode_name(n))))
                                 && let Some(Object::Array(a)) = gs.get(b"Font")
                             {
                                 match a.first() {
@@ -353,13 +408,13 @@ impl<'d> Walker<'d> {
                         }
                         b"Tj" | b"'" | b"\"" => {
                             if let Some(Operand::Str(s)) = ops.last() {
-                                let s = s.clone();
+                                let s = s.decode();
                                 self.show(font, &s, &fonts);
                             }
                         }
                         b"TJ" => {
                             if let Some(Operand::Strs(a)) = ops.last() {
-                                for s in a.clone() {
+                                for s in a.iter().map(RawStr::decode).collect::<Vec<_>>() {
                                     self.show(font, &s, &fonts);
                                 }
                             }
@@ -367,7 +422,7 @@ impl<'d> Walker<'d> {
                         b"Do" => {
                             if let Some(Operand::Name(n)) = ops.last()
                                 && let Some(Object::Ref(id)) =
-                                    xobjects.as_ref().and_then(|x| x.get(n.as_bytes()))
+                                    xobjects.as_ref().and_then(|x| x.get(&decode_name(n)))
                                 && let Ok(Object::Stream(s)) = self.doc.get(*id)
                                 && s.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Form")
                             {
@@ -379,7 +434,7 @@ impl<'d> Walker<'d> {
                                 self.stream(id, &s, r, font, depth.saturating_add(1));
                             }
                         }
-                        b"BI" => crate::images::skip_inline_image(&mut lx),
+                        b"BI" => sc.skip_inline_image(),
                         _ => {}
                     }
                     ops.clear();
@@ -392,6 +447,292 @@ impl<'d> Walker<'d> {
             }
         }
     }
+}
+
+/// A string operand, decoded only when a text operator uses it.
+#[derive(Clone, Copy)]
+enum RawStr<'a> {
+    /// Between the parentheses, escapes not yet resolved.
+    Lit(&'a [u8]),
+    /// Between the angle brackets.
+    Hex(&'a [u8]),
+}
+
+impl RawStr<'_> {
+    fn decode(&self) -> Vec<u8> {
+        match self {
+            RawStr::Lit(b) => decode_literal(b),
+            RawStr::Hex(b) => decode_hex(b),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Operand<'a> {
+    Name(&'a [u8]),
+    Str(RawStr<'a>),
+    Strs(Vec<RawStr<'a>>),
+    Other,
+}
+
+enum Tok<'a> {
+    Name(&'a [u8]),
+    Str(RawStr<'a>),
+    Op(&'a [u8]),
+    Num,
+    ArrOpen,
+    ArrClose,
+    DictOpen,
+    DictClose,
+    Eof,
+}
+
+/// A content-stream scanner for font use (ISO 32000 7.2, 7.8.2): numbers
+/// are skipped, not parsed, and strings and names are kept as slices. Only
+/// what the walk needs; `None` on malformed input (unterminated string).
+struct Scanner<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+impl<'a> Scanner<'a> {
+    fn at(&self, i: usize) -> Option<u8> {
+        self.data.get(i).copied()
+    }
+
+    fn run_end(&self, from: usize) -> usize {
+        let mut i = from;
+        while let Some(b) = self.at(i) {
+            if is_ws(b) || is_delim(b) {
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        i
+    }
+
+    fn next(&mut self) -> Option<Tok<'a>> {
+        loop {
+            let Some(b) = self.at(self.pos) else {
+                return Some(Tok::Eof);
+            };
+            if is_ws(b) {
+                self.pos = self.pos.saturating_add(1);
+                continue;
+            }
+            if b == b'%' {
+                while let Some(c) = self.at(self.pos) {
+                    if c == b'\n' || c == b'\r' {
+                        break;
+                    }
+                    self.pos = self.pos.saturating_add(1);
+                }
+                continue;
+            }
+            break;
+        }
+        let start = self.pos;
+        let b = self.at(start)?;
+        let next = start.saturating_add(1);
+        Some(match b {
+            b'/' => {
+                let end = self.run_end(next);
+                self.pos = end;
+                Tok::Name(self.data.get(next..end)?)
+            }
+            b'(' => {
+                let mut depth = 1usize;
+                let mut i = next;
+                loop {
+                    match self.at(i)? {
+                        b'\\' => i = i.saturating_add(1),
+                        b'(' => depth = depth.saturating_add(1),
+                        b')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i = i.saturating_add(1);
+                }
+                self.pos = i.saturating_add(1);
+                Tok::Str(RawStr::Lit(self.data.get(next..i)?))
+            }
+            b'<' if self.at(next) == Some(b'<') => {
+                self.pos = next.saturating_add(1);
+                Tok::DictOpen
+            }
+            b'<' => {
+                let mut i = next;
+                while self.at(i)? != b'>' {
+                    i = i.saturating_add(1);
+                }
+                self.pos = i.saturating_add(1);
+                Tok::Str(RawStr::Hex(self.data.get(next..i)?))
+            }
+            b'>' if self.at(next) == Some(b'>') => {
+                self.pos = next.saturating_add(1);
+                Tok::DictClose
+            }
+            b'[' => {
+                self.pos = next;
+                Tok::ArrOpen
+            }
+            b']' => {
+                self.pos = next;
+                Tok::ArrClose
+            }
+            b'>' | b')' | b'{' | b'}' => {
+                self.pos = next;
+                Tok::Num
+            }
+            b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                self.pos = self.run_end(next);
+                Tok::Num
+            }
+            _ => {
+                let end = self.run_end(start);
+                self.pos = end.max(next);
+                Tok::Op(self.data.get(start..end)?)
+            }
+        })
+    }
+
+    /// Skip an inline image (`BI … ID <data> EI`): its data is binary.
+    fn skip_inline_image(&mut self) {
+        let data = self.data;
+        let mut i = self.pos;
+        while let Some(w) = data.get(i..i.saturating_add(3)) {
+            if w.get(..2) == Some(b"ID") && w.get(2).copied().is_some_and(is_ws) {
+                i = i.saturating_add(3);
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        while let Some(w) = data.get(i..i.saturating_add(4)) {
+            if w.first().copied().is_some_and(is_ws)
+                && w.get(1..3) == Some(b"EI")
+                && w.get(3).is_none_or(|&b| is_ws(b) || is_delim(b))
+            {
+                self.pos = i.saturating_add(3);
+                return;
+            }
+            i = i.saturating_add(1);
+        }
+        self.pos = data.len();
+    }
+}
+
+/// A name's bytes with `#xx` escapes resolved.
+fn decode_name(raw: &[u8]) -> Vec<u8> {
+    if !raw.contains(&b'#') {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'#'
+            && let (Some(h), Some(l)) = (
+                raw.get(i.saturating_add(1)).and_then(|c| hex_val(*c)),
+                raw.get(i.saturating_add(2)).and_then(|c| hex_val(*c)),
+            )
+        {
+            out.push((h << 4) | l);
+            i = i.saturating_add(3);
+            continue;
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+/// Hex string body: whitespace ignored, an odd last digit padded with 0.
+fn decode_hex(raw: &[u8]) -> Vec<u8> {
+    let digits: Vec<u8> = raw.iter().filter_map(|c| hex_val(*c)).collect();
+    digits
+        .chunks(2)
+        .map(|p| match p {
+            [h, l] => (h << 4) | l,
+            [h] => h << 4,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// Literal string body with escapes resolved (ISO 32000 7.3.4.2).
+fn decode_literal(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        i = i.saturating_add(1);
+        match b {
+            b'\\' => {
+                let Some(&e) = raw.get(i) else { break };
+                i = i.saturating_add(1);
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'\r' => {
+                        if raw.get(i) == Some(&b'\n') {
+                            i = i.saturating_add(1);
+                        }
+                    }
+                    b'\n' => {}
+                    b'0'..=b'7' => {
+                        let mut v = u32::from(e.wrapping_sub(b'0'));
+                        for _ in 0..2 {
+                            match raw.get(i) {
+                                Some(&d @ b'0'..=b'7') => {
+                                    v = v
+                                        .wrapping_mul(8)
+                                        .wrapping_add(u32::from(d.wrapping_sub(b'0')));
+                                    i = i.saturating_add(1);
+                                }
+                                _ => break,
+                            }
+                        }
+                        out.push((v & 0xFF) as u8);
+                    }
+                    other => out.push(other),
+                }
+            }
+            // An unescaped end-of-line is read as a single LF.
+            b'\r' => {
+                if raw.get(i) == Some(&b'\n') {
+                    i = i.saturating_add(1);
+                }
+                out.push(b'\n');
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Glyphs a simple TrueType font can draw for `code`: the union of every
@@ -529,6 +870,117 @@ pub(crate) fn plan(doc: &Document) -> Plan {
     let Ok(tree) = doc.page_tree() else {
         return plan;
     };
+    // Every font dictionary that uses each TrueType program, found by
+    // scanning all objects: a program is only subset when all of them were
+    // seen in walked resources and none is unsafe.
+    // program → [(font dict, descriptor, descendant CIDFont)]
+    let mut users: HashMap<ObjId, Vec<(ObjId, ObjId, Option<Dict>)>> = HashMap::new();
+    // descriptor → objects allowed to refer to it (the font dictionaries
+    // and referenced CIDFonts above).
+    let mut holders: HashMap<ObjId, HashSet<ObjId>> = HashMap::new();
+    let mut blocked: HashSet<ObjId> = HashSet::new();
+    for id in doc.object_ids() {
+        let Ok(Object::Dict(d)) = doc.get(id) else {
+            continue;
+        };
+        let (cid, holder, fd_holder) = match d.get(b"Subtype").and_then(Object::as_name) {
+            Some(b"TrueType") => (None, id, d.clone()),
+            Some(b"Type0") => {
+                let desc = match doc.resolve(d.get(b"DescendantFonts").unwrap_or(&Object::Null)) {
+                    Ok(Object::Array(a)) => a.first().cloned(),
+                    _ => None,
+                };
+                // The descendant may be referenced or inline.
+                let (holder, cd) = match &desc {
+                    Some(Object::Ref(c)) => match doc.get(*c) {
+                        Ok(Object::Dict(cd)) => (*c, cd.clone()),
+                        _ => continue,
+                    },
+                    Some(Object::Dict(cd)) => (id, cd.clone()),
+                    _ => continue,
+                };
+                if cd.get(b"Subtype").and_then(Object::as_name) != Some(b"CIDFontType2") {
+                    continue;
+                }
+                (Some(cd.clone()), holder, cd)
+            }
+            _ => continue,
+        };
+        let Some(Object::Ref(desc)) = fd_holder.get(b"FontDescriptor") else {
+            continue;
+        };
+        let Ok(Object::Dict(dd)) = doc.get(*desc) else {
+            continue;
+        };
+        let Some(Object::Ref(prog)) = dd.get(b"FontFile2") else {
+            continue;
+        };
+        users.entry(*prog).or_default().push((id, *desc, cid));
+        holders.entry(*desc).or_default().insert(holder);
+    }
+    // Safety net: every object that refers to a descriptor or a program,
+    // however deeply, must be one accounted for above. Anything else (an
+    // inline font dictionary, a shape not handled here) blocks the program.
+    let descs: HashMap<ObjId, ObjId> = users
+        .iter()
+        .flat_map(|(p, us)| us.iter().map(|(_, d, _)| (*d, *p)))
+        .collect();
+    for id in doc.object_ids() {
+        let Ok(obj) = doc.get(id) else { continue };
+        let mut refs = Vec::new();
+        collect_refs(obj, &mut refs, 0);
+        for r in refs {
+            if let Some(prog) = descs.get(&r)
+                && !holders.get(&r).is_some_and(|h| h.contains(&id))
+            {
+                blocked.insert(*prog);
+            }
+            if users.contains_key(&r) && !descs.get(&id).is_some_and(|p| *p == r) {
+                blocked.insert(r);
+            }
+        }
+    }
+
+    // Programs that could not shrink enough even with every glyph unused
+    // (already tight subsets) are not candidates: no walk needed for them.
+    // The decoded programs are kept for the subsetting below.
+    let mut decoded: HashMap<ObjId, Vec<u8>> = HashMap::new();
+    for prog in users.keys() {
+        if blocked.contains(prog) {
+            continue;
+        }
+        let bytes = match doc.get(*prog) {
+            Ok(Object::Stream(ps)) => doc.decoded(ps).ok(),
+            _ => None,
+        };
+        let worth = bytes
+            .as_deref()
+            .and_then(ttf::Font::parse)
+            .is_some_and(|f| {
+                let most = f.removable(&BTreeSet::new());
+                most >= MIN_SAVING
+                    && most.saturating_mul(20) >= bytes.as_deref().map_or(0, <[u8]>::len)
+            });
+        match (worth, bytes) {
+            (true, Some(b)) => {
+                decoded.insert(*prog, b);
+            }
+            _ => {
+                blocked.insert(*prog);
+            }
+        }
+    }
+    // Nothing to subset: skip walking the content.
+    if users.keys().all(|p| blocked.contains(p)) {
+        return plan;
+    }
+    // Font dictionaries whose glyphs matter; streams that cannot reach one
+    // are not lexed.
+    let candidates: HashSet<ObjId> = users
+        .iter()
+        .filter(|(p, _)| !blocked.contains(p))
+        .flat_map(|(_, us)| us.iter().map(|(f, _, _)| *f))
+        .collect();
     let mut w = Walker {
         doc,
         codes: HashMap::new(),
@@ -540,9 +992,11 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         walked: 0,
         abort: false,
         blocked: HashSet::new(),
+        candidates,
     };
     for page in &tree.pages {
         let res = w.dict(page.dict.get(b"Resources"));
+        let relevant = w.relevant(res.as_ref(), None, &w.font_ids(res.as_ref()));
         let mut content = Vec::new();
         let mut add = |o: &Object, ok: &mut bool| match doc.resolve(o) {
             Ok(Object::Stream(s)) => match doc.decoded(s) {
@@ -556,7 +1010,12 @@ pub(crate) fn plan(doc: &Document) -> Plan {
             _ => *ok = false,
         };
         let mut ok = true;
-        match page.dict.get(b"Contents").map(|c| doc.resolve(c)) {
+        match page
+            .dict
+            .get(b"Contents")
+            .map(|c| doc.resolve(c))
+            .filter(|_| relevant)
+        {
             Some(Ok(Object::Array(a))) => {
                 for o in a.clone() {
                     add(&o, &mut ok);
@@ -621,76 +1080,7 @@ pub(crate) fn plan(doc: &Document) -> Plan {
             .extend(fonts.iter().filter_map(|(_, v)| v.as_ref_id()));
     }
 
-    // Every font dictionary that uses each TrueType program, found by
-    // scanning all objects: a program is only subset when all of them were
-    // seen in walked resources and none is unsafe.
-    // program → [(font dict, descriptor, descendant CIDFont)]
-    let mut users: HashMap<ObjId, Vec<(ObjId, ObjId, Option<Dict>)>> = HashMap::new();
-    // descriptor → objects allowed to refer to it (the font dictionaries
-    // and referenced CIDFonts above).
-    let mut holders: HashMap<ObjId, HashSet<ObjId>> = HashMap::new();
-    let mut blocked: HashSet<ObjId> = std::mem::take(&mut w.blocked);
-    for id in doc.object_ids() {
-        let Ok(Object::Dict(d)) = doc.get(id) else {
-            continue;
-        };
-        let (cid, holder, fd_holder) = match d.get(b"Subtype").and_then(Object::as_name) {
-            Some(b"TrueType") => (None, id, d.clone()),
-            Some(b"Type0") => {
-                let desc = match doc.resolve(d.get(b"DescendantFonts").unwrap_or(&Object::Null)) {
-                    Ok(Object::Array(a)) => a.first().cloned(),
-                    _ => None,
-                };
-                // The descendant may be referenced or inline.
-                let (holder, cd) = match &desc {
-                    Some(Object::Ref(c)) => match doc.get(*c) {
-                        Ok(Object::Dict(cd)) => (*c, cd.clone()),
-                        _ => continue,
-                    },
-                    Some(Object::Dict(cd)) => (id, cd.clone()),
-                    _ => continue,
-                };
-                if cd.get(b"Subtype").and_then(Object::as_name) != Some(b"CIDFontType2") {
-                    continue;
-                }
-                (Some(cd.clone()), holder, cd)
-            }
-            _ => continue,
-        };
-        let Some(Object::Ref(desc)) = fd_holder.get(b"FontDescriptor") else {
-            continue;
-        };
-        let Ok(Object::Dict(dd)) = doc.get(*desc) else {
-            continue;
-        };
-        let Some(Object::Ref(prog)) = dd.get(b"FontFile2") else {
-            continue;
-        };
-        users.entry(*prog).or_default().push((id, *desc, cid));
-        holders.entry(*desc).or_default().insert(holder);
-    }
-    // Safety net: every object that refers to a descriptor or a program,
-    // however deeply, must be one accounted for above. Anything else (an
-    // inline font dictionary, a shape not handled here) blocks the program.
-    let descs: HashMap<ObjId, ObjId> = users
-        .iter()
-        .flat_map(|(p, us)| us.iter().map(|(_, d, _)| (*d, *p)))
-        .collect();
-    for id in doc.object_ids() {
-        let Ok(obj) = doc.get(id) else { continue };
-        let mut refs = Vec::new();
-        collect_refs(obj, &mut refs, 0);
-        for r in refs {
-            if let Some(prog) = descs.get(&r)
-                && !holders.get(&r).is_some_and(|h| h.contains(&id))
-            {
-                blocked.insert(*prog);
-            }
-            if users.contains_key(&r) && !descs.get(&id).is_some_and(|p| *p == r) {
-                blocked.insert(r);
-            }
-        }
-    }
+    blocked.extend(std::mem::take(&mut w.blocked));
 
     for (prog, fonts) in users {
         if blocked.contains(&prog)
@@ -703,7 +1093,9 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         let Ok(Object::Stream(ps)) = doc.get(prog) else {
             continue;
         };
-        let Ok(bytes) = doc.decoded(ps) else { continue };
+        let Some(bytes) = decoded.remove(&prog) else {
+            continue;
+        };
         let Some(font) = ttf::Font::parse(&bytes) else {
             continue;
         };
