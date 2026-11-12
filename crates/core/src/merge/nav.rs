@@ -39,38 +39,9 @@ pub(super) fn named_dests(src: &Document) -> BTreeMap<Vec<u8>, Vec<Object>> {
         .and_then(Object::as_dict)
         .and_then(|n| n.get(b"Dests"));
     if let Some(root) = tree {
-        let mut stack = vec![(root.clone(), 0u32)];
-        let mut seen = BTreeSet::new();
-        while let Some((node, depth)) = stack.pop() {
-            if let Object::Ref(id) = node
-                && !seen.insert(id)
-            {
-                continue;
-            }
-            let Some(d) = src.resolve(&node).ok().and_then(Object::as_dict) else {
-                continue;
-            };
-            if let Ok(Object::Array(pairs)) = src.get_key(d, b"Names") {
-                for [key, value] in pairs.as_chunks::<2>().0 {
-                    let key = match src.resolve(key) {
-                        Ok(Object::String(s)) => s.bytes.clone(),
-                        Ok(Object::Name(n)) => n.as_bytes().to_vec(),
-                        _ => continue,
-                    };
-                    if out.len() >= MAX_NAMES {
-                        return out;
-                    }
-                    if let Some(arr) = dest_array(src, value) {
-                        out.entry(key).or_insert(arr);
-                    }
-                }
-            }
-            if depth < MAX_TREE_DEPTH
-                && let Ok(Object::Array(kids)) = src.get_key(d, b"Kids")
-            {
-                for kid in kids.iter().rev() {
-                    stack.push((kid.clone(), depth.saturating_add(1)));
-                }
+        for (key, value) in name_tree(src, root) {
+            if let Some(arr) = dest_array(src, &value) {
+                out.entry(key).or_insert(arr);
             }
         }
     }
@@ -83,6 +54,45 @@ pub(super) fn named_dests(src: &Document) -> BTreeMap<Vec<u8>, Vec<Object>> {
                 && let Some(arr) = dest_array(src, value)
             {
                 out.insert(name.as_bytes().to_vec(), arr);
+            }
+        }
+    }
+    out
+}
+
+/// Every (key, value) pair of a name tree, in tree order (at most
+/// `MAX_NAMES`; loops and shared nodes visited once, depth capped).
+pub(super) fn name_tree(src: &Document, root: &Object) -> Vec<(Vec<u8>, Object)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.clone(), 0u32)];
+    let mut seen = BTreeSet::new();
+    while let Some((node, depth)) = stack.pop() {
+        if let Object::Ref(id) = node
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        let Some(d) = src.resolve(&node).ok().and_then(Object::as_dict) else {
+            continue;
+        };
+        if let Ok(Object::Array(pairs)) = src.get_key(d, b"Names") {
+            for [key, value] in pairs.as_chunks::<2>().0 {
+                let key = match src.resolve(key) {
+                    Ok(Object::String(s)) => s.bytes.clone(),
+                    Ok(Object::Name(n)) => n.as_bytes().to_vec(),
+                    _ => continue,
+                };
+                if out.len() >= MAX_NAMES {
+                    return out;
+                }
+                out.push((key, value.clone()));
+            }
+        }
+        if depth < MAX_TREE_DEPTH
+            && let Ok(Object::Array(kids)) = src.get_key(d, b"Kids")
+        {
+            for kid in kids.iter().rev() {
+                stack.push((kid.clone(), depth.saturating_add(1)));
             }
         }
     }

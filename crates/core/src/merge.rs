@@ -59,6 +59,8 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut outline_tops: Vec<nav::TopItem> = Vec::new();
     let mut dests: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
     let mut acro = form::Acc::default();
+    let mut files: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
+    let mut files_from: Vec<&Document> = Vec::new();
     let mut field_names: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for (n, input) in inputs.iter().enumerate() {
@@ -175,6 +177,43 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                 ),
             ))?;
         }
+        // Attachments (D26): once per source document, names made unique.
+        let tree = src
+            .get_key(cat, b"Names")
+            .ok()
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get(b"EmbeddedFiles"))
+            .cloned();
+        if let Some(root) = tree
+            && !files_from.iter().any(|d| std::ptr::eq(*d, src))
+        {
+            files_from.push(src);
+            let mut renamed = 0usize;
+            for (key, value) in nav::name_tree(src, &root) {
+                let copied = copier.copy(&value, &mut out)?;
+                if matches!(copied, Object::Null) {
+                    continue;
+                }
+                let key = if files.contains_key(&key) {
+                    renamed = renamed.saturating_add(1);
+                    unique_name(&key, |k| files.contains_key(k))
+                } else {
+                    key
+                };
+                files.insert(key, copied);
+            }
+            copier.drain(&mut out)?;
+            if renamed > 0 {
+                out.warn(Warning::about(
+                    WarningCode::RenamedAttachments,
+                    None,
+                    format!(
+                        "input {}: {renamed} attachment name(s) changed (name already used by an earlier input)",
+                        n.saturating_add(1)
+                    ),
+                ))?;
+            }
+        }
         if let Some(props) = cat.get(b"OCProperties") {
             let copied = copier.copy(props, &mut out)?;
             copier.drain(&mut out)?;
@@ -245,6 +284,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     build_tree(&mut out, leaves)?;
     let outline_root = nav::write_outline_root(&mut out, outline_tops)?;
     let dest_tree = nav::write_name_tree(&mut out, dests)?;
+    let file_tree = nav::write_name_tree(&mut out, files)?;
     let first_mode_outlines = inputs
         .first()
         .and_then(|i| i.doc.catalog().ok())
@@ -263,9 +303,14 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                     );
                 }
             }
+            let mut names = Dict::new();
             if let Some(t) = dest_tree {
-                let mut names = Dict::new();
                 names.insert(Name::from("Dests"), Object::Ref(t));
+            }
+            if let Some(t) = file_tree {
+                names.insert(Name::from("EmbeddedFiles"), Object::Ref(t));
+            }
+            if !names.is_empty() {
                 c.insert(Name::from("Names"), Object::Dict(names));
             }
             out.set(root, Object::Dict(c));
@@ -403,7 +448,7 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
         Some(Ok(Object::Dict(d))) => d
             .iter()
             .map(|(k, _)| k.as_bytes())
-            .filter(|k| *k != b"Dests")
+            .filter(|k| *k != b"Dests" && *k != b"EmbeddedFiles")
             .map(|k| String::from_utf8_lossy(k).into_owned())
             .collect(),
         Some(_) => vec!["(unreadable)".to_owned()],
@@ -435,6 +480,19 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
         }
     }
     Ok(())
+}
+
+/// `base` with the smallest suffix `_k` (k ≥ 2) that `taken` rejects.
+pub(super) fn unique_name(base: &[u8], taken: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let mut k = 2u64;
+    loop {
+        let mut c = base.to_vec();
+        c.extend_from_slice(format!("_{k}").as_bytes());
+        if !taken(&c) {
+            return c;
+        }
+        k = k.saturating_add(1);
+    }
 }
 
 /// Build a balanced page tree under object 2 and write the leaves.
