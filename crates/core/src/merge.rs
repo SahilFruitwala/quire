@@ -651,6 +651,8 @@ impl<'s> Copier<'s> {
         for key in [&b"Parent"[..], b"StructParents", b"B", b"PieceInfo"] {
             d.remove(key);
         }
+        // The page tree says this is a page, whatever a damaged /Type says.
+        d.insert(Name::from("Type"), Object::Name(Name::from("Page")));
         if d.get(b"MediaBox").is_none() {
             out.warn(Warning::about(
                 WarningCode::MissingMediaBox,

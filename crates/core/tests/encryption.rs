@@ -58,13 +58,16 @@ fn fingerprint(doc: &Document) -> Vec<Vec<u8>> {
     out
 }
 
-const PROTECTED: [(&str, &str); 6] = [
+const PROTECTED: [(&str, &str); 7] = [
     ("encrypted-rc4-40.pdf", "classic.pdf"),
     ("encrypted-rc4-128.pdf", "classic.pdf"),
     ("encrypted-aes128.pdf", "classic.pdf"),
     ("encrypted-aes128-cleartext-meta.pdf", "classic.pdf"),
     ("encrypted-aes256-r5.pdf", "classic.pdf"),
     ("encrypted-aes256-objstm.pdf", "objstm.pdf"),
+    // #58: broken startxref; the rebuild indexes the encrypted object
+    // streams after decryption.
+    ("encrypted-aes256-objstm-bad-startxref.pdf", "objstm.pdf"),
 ];
 
 #[test]

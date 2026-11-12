@@ -18,6 +18,7 @@ const FILES: &[&str] = &[
     "truncated-xref.pdf",
     "objstm-bad-startxref.pdf",
     "junk-before-header.pdf",
+    "damaged-update-trailer.pdf",
 ];
 
 fn corpus(name: &str) -> Vec<u8> {

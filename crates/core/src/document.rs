@@ -79,6 +79,7 @@ impl Document {
         let mut doc =
             Document::place_synthetic_root(Document::build(Arc::clone(&data), xref, &opts, diag))?;
         doc.setup_crypt(&opts)?;
+        let doc = doc.with_encrypted_objstms(&opts)?;
         // D14: no catalog is fatal. If the xref we loaded leads nowhere, the
         // lenient reader rebuilds it by scanning once before giving up.
         let doc = match doc.catalog_check(false) {
@@ -96,6 +97,7 @@ impl Document {
                 let mut doc =
                     Document::place_synthetic_root(Document::build(data, xref, &opts, diag))?;
                 doc.setup_crypt(&opts)?;
+                let doc = doc.with_encrypted_objstms(&opts)?;
                 doc.catalog_check(false)?;
                 return Ok(doc);
             }
@@ -126,12 +128,17 @@ impl Document {
                     0,
                     format!("{}; rebuilt xref by scan", e.message()),
                 ))?;
-                match Document::place_synthetic_root(Document::build(
+                let rebuilt = Document::place_synthetic_root(Document::build(
                     Arc::clone(&data),
                     xref,
                     &opts,
                     diag,
-                )) {
+                ))
+                .and_then(|mut d| {
+                    d.setup_crypt(&opts)?;
+                    d.with_encrypted_objstms(&opts)
+                });
+                match rebuilt {
                     Ok(rebuilt) if rebuilt.catalog_check(true).is_ok() => Ok(rebuilt),
                     Ok(_) | Err(_) => Ok(doc),
                 }
@@ -139,16 +146,79 @@ impl Document {
         }
     }
 
+    /// After a rebuild scan of an encrypted file: index the object streams
+    /// the scan could not read (their data was still encrypted) and
+    /// rebuild the document with those entries.
+    fn with_encrypted_objstms(mut self, opts: &OpenOptions) -> Result<Document> {
+        if self.crypt.is_none() || self.xref.pending_objstms.is_empty() {
+            return Ok(self);
+        }
+        let mut found: Vec<(u32, XrefEntry)> = Vec::new();
+        let mut scratch = Diagnostics::new(false, 0);
+        for num in &self.xref.pending_objstms {
+            let generation = match self.xref.get(*num) {
+                Some(XrefEntry::InUse { generation, .. }) => generation,
+                _ => continue,
+            };
+            let Ok(Object::Stream(s)) = self.get(ObjId::new(*num, generation)) else {
+                continue;
+            };
+            let Ok(decoded) = self.decoded(s) else {
+                continue;
+            };
+            let Ok(header) = crate::objstm::read_header(&decoded, &s.dict, &mut scratch) else {
+                continue;
+            };
+            for (index, e) in header.iter().enumerate() {
+                let Ok(index) = u32::try_from(index) else {
+                    break;
+                };
+                if self.xref.get(e.num).is_none() && !found.iter().any(|(n, _)| *n == e.num) {
+                    found.push((
+                        e.num,
+                        XrefEntry::Compressed {
+                            stream: *num,
+                            index,
+                        },
+                    ));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(self);
+        }
+        let mut xref = self.xref.clone();
+        xref.pending_objstms.clear();
+        xref.entries.extend(found);
+        let crypt = self.crypt.take();
+        let data = Arc::clone(&self.data);
+        let diag = self.diag.into_inner();
+        // The synthetic root (if any) was already placed in the overlay of
+        // `self`; the rebuilt xref no longer carries it, so carry the
+        // overlay over too.
+        let overlay = std::mem::take(&mut self.overlay);
+        let mut doc = Document::build(data, xref, opts, diag);
+        doc.next_num = doc.next_num.max(self.next_num);
+        doc.overlay = overlay;
+        doc.crypt = crypt;
+        Ok(doc)
+    }
+
     /// Whether some object number below trailer `/Size` has no xref entry.
+    /// A missing or unreadable `/Size` (a damaged trailer) means the table
+    /// cannot be shown complete, so it counts as having gaps.
     fn xref_has_gaps(&self) -> bool {
-        let size = self
+        let Some(size) = self
             .xref
             .trailer
             .get(b"Size")
             .and_then(Object::as_integer)
             .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0)
-            .min(u32::try_from(self.limits.max_objects).unwrap_or(u32::MAX));
+            .filter(|n| *n > 0)
+        else {
+            return true;
+        };
+        let size = size.min(u32::try_from(self.limits.max_objects).unwrap_or(u32::MAX));
         (1..size).any(|n| self.xref.get(n).is_none())
     }
 
@@ -307,6 +377,7 @@ impl Document {
                 header_offset: 0,
                 synthetic_root: None,
                 pages_root: None,
+                pending_objstms: Vec::new(),
             },
             diag: RefCell::new(Diagnostics::new(
                 opts.strict,

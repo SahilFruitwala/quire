@@ -257,5 +257,13 @@ Amends D23.
   - On tier A+B, three files shrink (a CMYK sample 444 → 225 KB, a 1-bit grayscale sample 40 → 14 KB), lossy output is 3.4% smaller overall, and the D19 visual and text checks still pass.
 - **pdf.js note:** pdf.js decodes CCITT through its JBIG2 WASM module, so an app must pass `wasmUrl` (the harness already does) or CCITT images, including ones Quire didn't write, render blank.
 
+## D37 — Recovery: encrypted object streams, damaged update trailers
+Amends D14 (lenient open). Done for #58 by black-box comparison with qpdf and MuPDF only.
+- **Encrypted object streams after a rebuild scan.** The scan sees raw stream bytes, which are still ciphertext in an encrypted file. A lenient decode can even "succeed" on them and index garbage. So when the trailer has `/Encrypt`, the scan indexes no object streams. It records them in `Xref::pending_objstms`, along with any unencrypted stream it failed to decode. After `setup_crypt`, the document decrypts and decodes each pending stream, adds the missing `Compressed` entries (it never overrides entries the scan found), and rebuilds itself, keeping the overlay and synthetic root. The scan-and-rebuild fallback now also sets up decryption, which it skipped before.
+- **Damaged update trailer.** A trailer whose `/Size` is missing, non-numeric or zero can't prove the table complete. `xref_has_gaps` now treats that as a gap, so the lenient reader rebuilds by scan instead of trusting an update section that has lost `/Prev` and has no page tree.
+- **Merge:** a page reached through the page tree is written with `/Type /Page`, whatever a damaged `/Type` says.
+- **Not fixed: one of the six bench files.** The damage destroyed a page's content stream. MuPDF gets the page count, but there's no content left to recover. Quire won't invent an empty page in silence. The file stays a reported failure.
+- **Check:** generated corpus files `encrypted-aes256-objstm-bad-startxref.pdf` (opens with the same fingerprint as `objstm.pdf`) and `damaged-update-trailer.pdf` (tier A, expects `xref-reconstructed`). Five of the six bench files now match MuPDF's page counts.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
