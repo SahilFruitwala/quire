@@ -1,4 +1,5 @@
-//! `split_bench <in.pdf> [iters]` — time open / split-by-10 / extract-odd, phase by phase.
+//! `split_bench <in.pdf> [iters] [compress]` — time open / split-by-10 /
+//! extract-odd, phase by phase; `compress` saves with `compress: true`.
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 use std::time::Instant;
 
@@ -8,11 +9,15 @@ fn main() -> quire_pdf::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let data = std::fs::read(&args[0]).unwrap_or_default();
     let iters: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(50);
+    let save_opts = SaveOptions {
+        compress: args.get(2).map(String::as_str) == Some("compress"),
+        ..SaveOptions::default()
+    };
     let (mut t_open, mut t_merge, mut t_save, mut t_ext) = (0.0, 0.0, 0.0, 0.0);
     for _ in 0..iters {
         let t = Instant::now();
         let src = Document::open(data.clone(), OpenOptions::default())?;
-        let n = src.pages()?.len();
+        let n = src.page_tree()?.pages.len();
         t_open += t.elapsed().as_secs_f64();
         let mut s = 0;
         while s < n {
@@ -24,7 +29,7 @@ fn main() -> quire_pdf::Result<()> {
             }])?;
             t_merge += t.elapsed().as_secs_f64();
             let t = Instant::now();
-            let _ = out.save(&SaveOptions::default())?;
+            let _ = out.save(&save_opts)?;
             t_save += t.elapsed().as_secs_f64();
             s += 10;
         }
@@ -34,7 +39,7 @@ fn main() -> quire_pdf::Result<()> {
             doc: &src,
             pages: Some(&odd),
         }])?;
-        let _ = out.save(&SaveOptions::default())?;
+        let _ = out.save(&save_opts)?;
         t_ext += t.elapsed().as_secs_f64();
     }
     let ms = |x: f64| x * 1000.0 / f64::from(iters);

@@ -725,28 +725,32 @@ impl Document {
         Ok(())
     }
 
-    /// Parse object `num` from the file (or its object stream).
+    /// Parse object `num` from the file (or its object stream). For an
+    /// object-stream member the cell is filled directly and `Null` is
+    /// returned; only [`Document::get`] may call this.
     fn load(&self, num: u32) -> Result<Object> {
         match self.xref.get(num) {
             None | Some(XrefEntry::Free) => Ok(Object::Null),
             Some(XrefEntry::InUse { offset, .. }) => self.load_at(num, offset),
             Some(XrefEntry::Compressed { stream, index }) => {
                 self.expand_objstm(stream)?;
+                // Expansion filled the cell in place; the caller's
+                // `get_or_init` keeps that value, so no copy is returned.
                 let filled = self
                     .slots
                     .get(&num)
                     .and_then(|i| self.cells.get(*i))
-                    .and_then(OnceCell::get)
-                    .cloned();
-                match filled {
-                    Some(obj) => Ok(obj),
-                    None => Err(Error::syntax(
+                    .is_some_and(|c| c.get().is_some());
+                if filled {
+                    Ok(Object::Null)
+                } else {
+                    Err(Error::syntax(
                         format!(
                             "object {num} not found at index {index} of object stream {stream}"
                         ),
                         0,
                     )
-                    .in_obj(ObjId::new(num, 0))),
+                    .in_obj(ObjId::new(num, 0)))
                 }
             }
         }
