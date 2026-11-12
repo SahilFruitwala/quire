@@ -474,6 +474,27 @@ fn differences(doc: &Document, font: &Dict) -> HashMap<u32, Vec<u8>> {
     out
 }
 
+/// Every reference inside an object, however deeply nested.
+fn collect_refs(o: &Object, out: &mut Vec<ObjId>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    match o {
+        Object::Ref(id) => out.push(*id),
+        Object::Array(a) => a
+            .iter()
+            .for_each(|x| collect_refs(x, out, depth.saturating_add(1))),
+        Object::Dict(d) => d
+            .iter()
+            .for_each(|(_, v)| collect_refs(v, out, depth.saturating_add(1))),
+        Object::Stream(s) => s
+            .dict
+            .iter()
+            .for_each(|(_, v)| collect_refs(v, out, depth.saturating_add(1))),
+        _ => {}
+    }
+}
+
 /// Work out which TrueType programs can shrink, and the replacement objects.
 pub(crate) fn plan(doc: &Document) -> Plan {
     let mut plan = Plan::default();
@@ -575,38 +596,36 @@ pub(crate) fn plan(doc: &Document) -> Plan {
     // Every font dictionary that uses each TrueType program, found by
     // scanning all objects: a program is only subset when all of them were
     // seen in walked resources and none is unsafe.
-    // program → [(font dict, descriptor, cidfont)]
-    let mut users: HashMap<ObjId, Vec<(ObjId, ObjId, Option<ObjId>)>> = HashMap::new();
+    // program → [(font dict, descriptor, descendant CIDFont)]
+    let mut users: HashMap<ObjId, Vec<(ObjId, ObjId, Option<Dict>)>> = HashMap::new();
+    // descriptor → objects allowed to refer to it (the font dictionaries
+    // and referenced CIDFonts above).
+    let mut holders: HashMap<ObjId, HashSet<ObjId>> = HashMap::new();
     let mut blocked: HashSet<ObjId> = std::mem::take(&mut w.blocked);
     for id in doc.object_ids() {
         let Ok(Object::Dict(d)) = doc.get(id) else {
             continue;
         };
-        let sub = d.get(b"Subtype").and_then(Object::as_name);
-        let (cid, fd_holder) = match sub {
-            Some(b"TrueType") => (None, d.clone()),
+        let (cid, holder, fd_holder) = match d.get(b"Subtype").and_then(Object::as_name) {
+            Some(b"TrueType") => (None, id, d.clone()),
             Some(b"Type0") => {
                 let desc = match doc.resolve(d.get(b"DescendantFonts").unwrap_or(&Object::Null)) {
                     Ok(Object::Array(a)) => a.first().cloned(),
                     _ => None,
                 };
-                match desc {
-                    Some(Object::Ref(c)) => match doc.get(c) {
-                        Ok(Object::Dict(cd))
-                            if cd.get(b"Subtype").and_then(Object::as_name)
-                                == Some(b"CIDFontType2") =>
-                        {
-                            (Some(c), cd.clone())
-                        }
+                // The descendant may be referenced or inline.
+                let (holder, cd) = match &desc {
+                    Some(Object::Ref(c)) => match doc.get(*c) {
+                        Ok(Object::Dict(cd)) => (*c, cd.clone()),
                         _ => continue,
                     },
+                    Some(Object::Dict(cd)) => (id, cd.clone()),
                     _ => continue,
+                };
+                if cd.get(b"Subtype").and_then(Object::as_name) != Some(b"CIDFontType2") {
+                    continue;
                 }
-            }
-            Some(b"CIDFontType2") => {
-                // Reached through its Type 0 parent; a CIDFont that is
-                // also used some other way blocks its program below.
-                continue;
+                (Some(cd.clone()), holder, cd)
             }
             _ => continue,
         };
@@ -620,17 +639,28 @@ pub(crate) fn plan(doc: &Document) -> Plan {
             continue;
         };
         users.entry(*prog).or_default().push((id, *desc, cid));
+        holders.entry(*desc).or_default().insert(holder);
     }
-    // A descriptor or program referenced by anything else than the above.
+    // Safety net: every object that refers to a descriptor or a program,
+    // however deeply, must be one accounted for above. Anything else (an
+    // inline font dictionary, a shape not handled here) blocks the program.
+    let descs: HashMap<ObjId, ObjId> = users
+        .iter()
+        .flat_map(|(p, us)| us.iter().map(|(_, d, _)| (*d, *p)))
+        .collect();
     for id in doc.object_ids() {
-        let Ok(Object::Dict(d)) = doc.get(id) else {
-            continue;
-        };
-        if d.get(b"Type").and_then(Object::as_name) == Some(b"FontDescriptor")
-            && let Some(Object::Ref(prog)) = d.get(b"FontFile2")
-            && !users.values().flatten().any(|(_, desc, _)| *desc == id)
-        {
-            blocked.insert(*prog);
+        let Ok(obj) = doc.get(id) else { continue };
+        let mut refs = Vec::new();
+        collect_refs(obj, &mut refs, 0);
+        for r in refs {
+            if let Some(prog) = descs.get(&r)
+                && !holders.get(&r).is_some_and(|h| h.contains(&id))
+            {
+                blocked.insert(*prog);
+            }
+            if users.contains_key(&r) && !descs.get(&id).is_some_and(|p| *p == r) {
+                blocked.insert(r);
+            }
         }
     }
 
@@ -654,37 +684,30 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         for (f, _, cid) in &fonts {
             let codes = w.codes.get(f).cloned().unwrap_or_default();
             match cid {
-                Some(c) => {
-                    let Ok(Object::Dict(cd)) = doc.get(*c) else {
-                        ok = false;
-                        break;
-                    };
-                    match doc.resolve(cd.get(b"CIDToGIDMap").unwrap_or(&Object::Null)) {
-                        Ok(Object::Null) => {
-                            glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()))
-                        }
-                        Ok(Object::Name(n)) if n.as_bytes() == b"Identity" => {
-                            glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()));
-                        }
-                        Ok(Object::Stream(m)) => {
-                            let Ok(map) = doc.decoded(m) else {
-                                ok = false;
-                                break;
-                            };
-                            for c in &codes {
-                                let at =
-                                    usize::try_from(*c).unwrap_or(usize::MAX).saturating_mul(2);
-                                if let Some(&[a, b]) = map.get(at..at.saturating_add(2)) {
-                                    glyphs.insert(u16::from_be_bytes([a, b]));
-                                }
-                            }
-                        }
-                        _ => {
+                Some(cd) => match doc.resolve(cd.get(b"CIDToGIDMap").unwrap_or(&Object::Null)) {
+                    Ok(Object::Null) => {
+                        glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()))
+                    }
+                    Ok(Object::Name(n)) if n.as_bytes() == b"Identity" => {
+                        glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()));
+                    }
+                    Ok(Object::Stream(m)) => {
+                        let Ok(map) = doc.decoded(m) else {
                             ok = false;
                             break;
+                        };
+                        for c in &codes {
+                            let at = usize::try_from(*c).unwrap_or(usize::MAX).saturating_mul(2);
+                            if let Some(&[a, b]) = map.get(at..at.saturating_add(2)) {
+                                glyphs.insert(u16::from_be_bytes([a, b]));
+                            }
                         }
                     }
-                }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                },
                 None => {
                     let Ok(Object::Dict(fd)) = doc.get(*f) else {
                         ok = false;
@@ -723,4 +746,69 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         );
     }
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::OpenOptions;
+
+    fn fixture(name: &str) -> Document {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/generated")
+            .join(name);
+        let data = std::fs::read(&p).unwrap_or_default();
+        Document::open(data, OpenOptions::default())
+            .unwrap_or_else(|_| Document::empty(OpenOptions::default()))
+    }
+
+    /// The subset program of `doc` and the original, both parsed.
+    fn programs(doc: &Document, plan: &Plan) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (id, obj) in &plan.objects {
+            if let (Object::Stream(new), Ok(Object::Stream(old))) = (obj, doc.get(*id))
+                && let (Ok(n), Ok(o)) = (doc.decoded(new), doc.decoded(old))
+            {
+                out.push((o, n));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_program_shared_with_an_inline_cidfont_keeps_both_fonts_glyphs() {
+        let doc = fixture("fonts-truetype-shared-inline.pdf");
+        let plan = plan(&doc);
+        let progs = programs(&doc, &plan);
+        assert_eq!(progs.len(), 1, "the shared program is subset");
+        let (old, new) = &progs[0];
+        let (o, n) = (ttf::Font::parse(old), ttf::Font::parse(new));
+        let (Some(o), Some(n)) = (o, n) else {
+            panic!("programs parse");
+        };
+        // "Hello" through the simple font, "xyz" through the Type 0 font.
+        for ch in "Helloxyz".chars() {
+            let g = o.cmap_lookup(3, 1, u32::from(ch)).unwrap_or(0);
+            assert!(g != 0, "{ch} is in the font");
+            assert!(!n.glyph_bytes(g).is_empty(), "{ch} (glyph {g}) kept");
+            // Same bytes, plus at most 3 zero bytes of alignment padding.
+            let (nb, ob) = (n.glyph_bytes(g), o.glyph_bytes(g));
+            assert!(
+                nb.starts_with(ob) && nb.len() - ob.len() < 4,
+                "{ch} unchanged"
+            );
+            assert!(nb[ob.len()..].iter().all(|b| *b == 0), "{ch} padding");
+        }
+        let unused = o.cmap_lookup(3, 1, u32::from('Q')).unwrap_or(0);
+        assert!(
+            n.glyph_bytes(unused).is_empty(),
+            "an unused glyph is emptied"
+        );
+    }
+
+    #[test]
+    fn form_fonts_are_never_subset() {
+        let doc = fixture("fonts-truetype-acroform.pdf");
+        assert!(plan(&doc).objects.is_empty());
+    }
 }

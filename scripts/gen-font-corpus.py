@@ -15,7 +15,8 @@ OUT = pathlib.Path(__file__).resolve().parent.parent / "tests/corpus/generated"
 SRC = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 def font_program():
-    f = TTFont(SRC)
+    # Keep the source's timestamps so reruns give identical files.
+    f = TTFont(SRC, recalcTimestamp=False)
     opts = subset.Options()
     opts.layout_features = ["*"]       # keep GSUB/GPOS/kern: Quire drops them
     opts.glyph_names = True             # post format 2
@@ -125,3 +126,15 @@ write(OUT / "fonts-truetype-acroform.pdf", pages_doc(
 diff_enc = b"<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /eacute /Aring /ae] >>"
 write(OUT / "fonts-truetype-differences.pdf", pages_doc(
     [b"BT /F1 28 Tf 72 700 Td (ABC xyz) Tj ET"], simple_font(diff_enc)))
+
+# 5. One program shared by a simple font and a Type 0 font whose CIDFont is
+#    inline (as some generators write): glyphs of both must survive.
+objs = pages_doc([b"BT /F1 28 Tf 72 700 Td (Hello) Tj /F2 28 Tf 72 650 Td <" + gids("xyz") + b"> Tj ET"],
+                 simple_font())
+page = [k for k, v in objs.items() if v.startswith(b"<< /Type /Page ")][0]
+objs[page] = objs[page].replace(b"/Font << /F1 8 0 R >>", b"/Font << /F1 8 0 R /F2 13 0 R >>")
+objs[13] = (b"<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans /Encoding /Identity-H /DescendantFonts "
+            b"[<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans "
+            b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+            b"/FontDescriptor 10 0 R /DW 600 >>] >>")
+write(OUT / "fonts-truetype-shared-inline.pdf", objs)

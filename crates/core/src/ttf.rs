@@ -165,6 +165,11 @@ impl<'a> Font<'a> {
             .unwrap_or(&[])
     }
 
+    #[cfg(test)]
+    pub(crate) fn glyph_bytes(&self, gid: u16) -> &'a [u8] {
+        self.glyph(gid)
+    }
+
     /// Glyphs a composite glyph is built from.
     fn components(&self, gid: u16) -> Vec<u16> {
         let g = self.glyph(gid);
