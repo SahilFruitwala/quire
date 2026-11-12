@@ -10,7 +10,7 @@ use std::rc::Rc;
 use quire_pdf::{
     AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageOptions,
     ImagesOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, PreparedSignature,
-    SaveOptions, SignOptions, Warning,
+    SaveOptions, SignOptions, Sink, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -390,16 +390,21 @@ impl RawPdf {
         s
     }
 
-    /// `image_quality` enables lossy image recompression (D23); `max_dpi`
-    /// 0 keeps every image's pixel size.
-    pub fn save(
+    /// Serialize into `sink` (#53): `sink.begin(total)` once with the exact
+    /// size, then `sink.write(chunk)` in order. Each chunk is a view into
+    /// WASM memory, valid only during the call. `image_quality` enables
+    /// lossy image recompression (D23); `max_dpi` 0 keeps every image's
+    /// pixel size. Returns the size.
+    #[wasm_bindgen(js_name = saveTo)]
+    pub fn save_to(
         &self,
         classic: bool,
         compress: bool,
         image_quality: Option<u8>,
         max_dpi: u32,
         incremental: bool,
-    ) -> Result<Vec<u8>, JsValue> {
+        sink: &JsSink,
+    ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
             compress,
@@ -410,7 +415,46 @@ impl RawPdf {
             incremental,
             ..SaveOptions::default()
         };
-        self.doc.save(&opts).map_err(js_err)
+        let mut bridge = Bridge {
+            js: sink,
+            err: None,
+        };
+        match self.doc.save_to(&opts, &mut bridge) {
+            Ok(n) => Ok(n as f64),
+            // A JS exception from the sink is rethrown as it was.
+            Err(e) => Err(bridge.err.take().unwrap_or_else(|| js_err(e))),
+        }
+    }
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// `{ begin(total), write(chunk) }` from JS.
+    pub type JsSink;
+    #[wasm_bindgen(method, catch)]
+    fn begin(this: &JsSink, total: f64) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn write(this: &JsSink, chunk: &[u8]) -> Result<(), JsValue>;
+}
+
+struct Bridge<'a> {
+    js: &'a JsSink,
+    err: Option<JsValue>,
+}
+
+impl Sink for Bridge<'_> {
+    fn begin(&mut self, total: u64) -> quire_pdf::Result<()> {
+        self.js.begin(total as f64).map_err(|e| {
+            self.err = Some(e);
+            Error::new(ErrorKind::InvalidArgument, "the output sink threw")
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> quire_pdf::Result<()> {
+        self.js.write(bytes).map_err(|e| {
+            self.err = Some(e);
+            Error::new(ErrorKind::InvalidArgument, "the output sink threw")
+        })
     }
 }
 

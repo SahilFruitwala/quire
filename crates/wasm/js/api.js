@@ -363,11 +363,44 @@ export class Pdf {
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }
 
-  /** Serialise to a fresh Uint8Array. */
+  /**
+   * Serialise to a fresh Uint8Array. The engine reports the exact size
+   * first, so the result is allocated once and filled in place (#53).
+   */
   save(opts) {
+    let out, at = 0;
+    this.saveTo({
+      begin(total) { out = new Uint8Array(total); },
+      write(chunk) { out.set(chunk, at); at += chunk.length; },
+    }, opts);
+    return out;
+  }
+
+  /**
+   * Serialise into `sink` without building the file in memory (#53):
+   * `sink.begin?.(total)` once with the exact size, then `sink.write(chunk)`
+   * for each piece in order. Chunks are views into engine memory, valid only
+   * during the call: copy or write them out before returning. Synchronous,
+   * so it suits `fs.writeSync` or an OPFS `FileSystemSyncAccessHandle`.
+   * Returns the size.
+   */
+  saveTo(sink, opts) {
     const r = this.#live();
+    if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
     const [classic, compress, quality, maxDpi, incremental] = saveArg(opts);
-    return call(() => r.save(classic, compress, quality, maxDpi, incremental));
+    let thrown;
+    const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
+    const bridge = {
+      begin: guarded((total) => { if (typeof sink.begin === "function") sink.begin(total); }),
+      write: guarded((chunk) => sink.write(chunk)),
+    };
+    try {
+      return call(() => r.saveTo(classic, compress, quality, maxDpi, incremental, bridge));
+    } catch (e) {
+      // The sink's own exception comes through unchanged.
+      if (thrown) throw thrown.e;
+      throw e;
+    }
   }
 
   free() {

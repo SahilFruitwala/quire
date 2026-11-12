@@ -42,7 +42,7 @@ pub use object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 pub use pagetree::{Page, parse_page_ranges};
 pub use parser::Parser;
 pub use sign::{PreparedSignature, SignOptions};
-pub use writer::SaveOptions;
+pub use writer::{SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 
 /// Engine version string.

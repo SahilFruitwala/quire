@@ -137,6 +137,13 @@ export class Pdf implements Disposable {
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
+  /**
+   * Serialise into `sink` without building the file in memory: `begin`
+   * once with the exact size, then `write` for each piece in order. Chunks
+   * are views into engine memory, valid only during the call. Synchronous
+   * (e.g. `fs.writeSync`, an OPFS `FileSystemSyncAccessHandle`). Returns the size.
+   */
+  saveTo(sink: { begin?(total: number): void; write(chunk: Uint8Array): void }, opts?: SaveOptions): number;
   free(): void;
   [Symbol.dispose](): void;
 }
