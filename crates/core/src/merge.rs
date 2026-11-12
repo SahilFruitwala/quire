@@ -6,10 +6,13 @@
 //! becomes a reference to its copy, any other page-tree reference becomes
 //! null. Inherited attributes are flattened onto each page and the output
 //! gets a fresh balanced page tree. Outlines, named destinations and
-//! internal links are carried (D24, see [`nav`]); forms, other name trees
-//! and the structure tree are dropped with notices.
+//! internal links are carried (D24, see [`nav`]), and so are interactive
+//! forms (D25, see [`form`]); other name trees and the structure tree are
+//! dropped with notices.
 
+mod form;
 mod nav;
+mod structure;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -56,6 +59,11 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     let mut shared: Vec<(&Document, BTreeMap<ObjId, ObjId>)> = Vec::new();
     let mut outline_tops: Vec<nav::TopItem> = Vec::new();
     let mut dests: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
+    let mut acro = form::Acc::default();
+    let mut files: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
+    let mut files_from: Vec<&Document> = Vec::new();
+    let mut field_names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut tagged = structure::Acc::default();
 
     for (n, input) in inputs.iter().enumerate() {
         let src = input.doc;
@@ -91,16 +99,76 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             copier.page_map.entry(page.id).or_insert(id);
             page_ids.push(id);
         }
+        let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
+        let splan = structure::plan(&mut copier, &mut out, &selected, &page_ids, &mut tagged)?;
         for (page, new_id) in selected.iter().zip(page_ids) {
-            let dict = copier.page_dict(page, &mut out)?;
+            let mut dict = copier.page_dict(page, &mut out)?;
+            if let Some(k) = splan.as_ref().and_then(|p| p.page_keys.get(&new_id)) {
+                dict.insert(Name::from("StructParents"), Object::Integer(*k));
+            }
             leaves.push((new_id, dict));
         }
         copier.drain(&mut out)?;
-        // Annotations belong to one page (/P), so each copy gets its own.
+        if let Some(plan) = &plan {
+            form::collect(&mut copier, &mut out, plan, &mut acro)?;
+            if plan.renamed > 0 {
+                out.warn(Warning::about(
+                    WarningCode::RenamedFields,
+                    None,
+                    format!(
+                        "input {}: {} form field(s) renamed (name already used by an earlier input)",
+                        n.saturating_add(1),
+                        plan.renamed
+                    ),
+                ))?;
+            }
+            if plan.cleared_signatures > 0 {
+                out.warn(Warning::about(
+                    WarningCode::ClearedSignatures,
+                    None,
+                    format!(
+                        "input {}: {} signature(s) removed (merging invalidates them; the empty signature fields are kept)",
+                        n.saturating_add(1),
+                        plan.cleared_signatures
+                    ),
+                ))?;
+            }
+            if plan.has_xfa() {
+                out.warn(Warning::about(
+                    WarningCode::DroppedAcroform,
+                    None,
+                    format!(
+                        "input {}: XFA form data dropped (AcroForm fields kept)",
+                        n.saturating_add(1)
+                    ),
+                ))?;
+            }
+        }
+        if let Some(splan) = splan {
+            let before = tagged.clashes;
+            structure::collect(&mut copier, &mut out, splan, &mut tagged)?;
+            let clashes = tagged.clashes.saturating_sub(before);
+            if clashes > 0 {
+                out.warn(Warning::about(
+                    WarningCode::DroppedStructTree,
+                    None,
+                    format!(
+                        "input {}: {clashes} role/class map entr(ies) dropped (name already mapped differently by an earlier input)",
+                        n.saturating_add(1)
+                    ),
+                ))?;
+            }
+        }
+        // Annotations belong to one page (/P), and form fields to one copy,
+        // so each copy gets its own.
         let streams: BTreeMap<ObjId, ObjId> = copier
             .map
             .iter()
-            .filter(|(old, _)| !is_annotation(src.get(**old)))
+            .filter(|(old, _)| {
+                !is_annotation(src.get(**old))
+                    && !copier.fields.contains(old)
+                    && !copier.struct_elems.contains(old)
+            })
             .map(|(o, n)| (*o, *n))
             .collect();
         match shared.iter_mut().find(|(d, _)| std::ptr::eq(*d, src)) {
@@ -144,6 +212,43 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                     n.saturating_add(1)
                 ),
             ))?;
+        }
+        // Attachments (D26): once per source document, names made unique.
+        let tree = src
+            .get_key(cat, b"Names")
+            .ok()
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get(b"EmbeddedFiles"))
+            .cloned();
+        if let Some(root) = tree
+            && !files_from.iter().any(|d| std::ptr::eq(*d, src))
+        {
+            files_from.push(src);
+            let mut renamed = 0usize;
+            for (key, value) in nav::name_tree(src, &root) {
+                let copied = copier.copy(&value, &mut out)?;
+                if matches!(copied, Object::Null) {
+                    continue;
+                }
+                let key = if files.contains_key(&key) {
+                    renamed = renamed.saturating_add(1);
+                    unique_name(&key, |k| files.contains_key(k))
+                } else {
+                    key
+                };
+                files.insert(key, copied);
+            }
+            copier.drain(&mut out)?;
+            if renamed > 0 {
+                out.warn(Warning::about(
+                    WarningCode::RenamedAttachments,
+                    None,
+                    format!(
+                        "input {}: {renamed} attachment name(s) changed (name already used by an earlier input)",
+                        n.saturating_add(1)
+                    ),
+                ))?;
+            }
         }
         if let Some(props) = cat.get(b"OCProperties") {
             let copied = copier.copy(props, &mut out)?;
@@ -215,6 +320,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
     build_tree(&mut out, leaves)?;
     let outline_root = nav::write_outline_root(&mut out, outline_tops)?;
     let dest_tree = nav::write_name_tree(&mut out, dests)?;
+    let file_tree = nav::write_name_tree(&mut out, files)?;
     let first_mode_outlines = inputs
         .first()
         .and_then(|i| i.doc.catalog().ok())
@@ -233,11 +339,33 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
                     );
                 }
             }
+            let mut names = Dict::new();
             if let Some(t) = dest_tree {
-                let mut names = Dict::new();
                 names.insert(Name::from("Dests"), Object::Ref(t));
+            }
+            if let Some(t) = file_tree {
+                names.insert(Name::from("EmbeddedFiles"), Object::Ref(t));
+            }
+            if !names.is_empty() {
                 c.insert(Name::from("Names"), Object::Dict(names));
             }
+            out.set(root, Object::Dict(c));
+        }
+    }
+    let tags = structure::finish(tagged, &mut out)?;
+    if !tags.is_empty() {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            for (k, v) in tags {
+                c.insert(k, v);
+            }
+            out.set(root, Object::Dict(c));
+        }
+    }
+    if let Some(form) = form::finish(acro, &out) {
+        let root = ObjId::new(1, 0);
+        if let Some(Object::Dict(mut c)) = out.overlay().get(&root.num).cloned() {
+            c.insert(Name::from("AcroForm"), Object::Dict(form));
             out.set(root, Object::Dict(c));
         }
     }
@@ -366,7 +494,7 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
         Some(Ok(Object::Dict(d))) => d
             .iter()
             .map(|(k, _)| k.as_bytes())
-            .filter(|k| *k != b"Dests")
+            .filter(|k| *k != b"Dests" && *k != b"EmbeddedFiles")
             .map(|k| String::from_utf8_lossy(k).into_owned())
             .collect(),
         Some(_) => vec!["(unreadable)".to_owned()],
@@ -383,32 +511,37 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
             ),
         ))?;
     }
-    let items: [(&[u8], WarningCode, &str); 2] = [
-        (
-            b"AcroForm",
-            WarningCode::DroppedAcroform,
-            "interactive form",
-        ),
-        (
-            b"StructTreeRoot",
+    if cat.get(b"StructTreeRoot").is_some_and(|r| {
+        r.as_ref_id()
+            .is_none_or(|id| !matches!(src.get(id), Ok(Object::Dict(_))))
+    }) {
+        out.warn(Warning::about(
             WarningCode::DroppedStructTree,
-            "structure tree (tagging)",
-        ),
-    ];
-    for (key, code, what) in items {
-        if cat.get(key).is_some() {
-            out.warn(Warning::about(
-                code,
-                None,
-                format!("input {}: {what} dropped", n.saturating_add(1)),
-            ))?;
-        }
+            None,
+            format!(
+                "input {}: unreadable structure tree (tagging) dropped",
+                n.saturating_add(1)
+            ),
+        ))?;
     }
     Ok(())
 }
 
+/// `base` with the smallest suffix `_k` (k ≥ 2) that `taken` rejects.
+pub(super) fn unique_name(base: &[u8], taken: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let mut k = 2u64;
+    loop {
+        let mut c = base.to_vec();
+        c.extend_from_slice(format!("_{k}").as_bytes());
+        if !taken(&c) {
+            return c;
+        }
+        k = k.saturating_add(1);
+    }
+}
+
 /// Build a balanced page tree under object 2 and write the leaves.
-fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
+pub(crate) fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
     let root = ObjId::new(2, 0);
     // Each level: (node id, leaf count).
     let mut level: Vec<(ObjId, usize)> = leaves.iter().map(|(id, _)| (*id, 1)).collect();
@@ -479,6 +612,16 @@ struct Copier<'s> {
     /// Source objects written with a different value (links whose
     /// destination was made explicit).
     overrides: BTreeMap<ObjId, Object>,
+    /// The source has an `/AcroForm`: widgets are kept (D25).
+    keep_widgets: bool,
+    /// Pruned form fields: references to them become null.
+    blocked: BTreeSet<ObjId>,
+    /// Kept form fields (copied once per input, never shared).
+    fields: BTreeSet<ObjId>,
+    /// Structure elements of the source (copied per input, never shared).
+    struct_elems: BTreeSet<ObjId>,
+    /// New `/StructParent` keys for annotations (D34).
+    struct_parent: BTreeMap<ObjId, i64>,
 }
 
 impl<'s> Copier<'s> {
@@ -493,6 +636,11 @@ impl<'s> Copier<'s> {
             dropped_widgets: 0,
             names: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            keep_widgets: false,
+            blocked: BTreeSet::new(),
+            fields: BTreeSet::new(),
+            struct_elems: BTreeSet::new(),
+            struct_parent: BTreeMap::new(),
         }
     }
 
@@ -530,7 +678,7 @@ impl<'s> Copier<'s> {
         Ok(copied)
     }
 
-    /// Keep annotations except form widgets and internal links whose target
+    /// Keep annotations except form widgets of a source without a form and internal links whose target
     /// is not in the output (D16). Internal links that are kept get an
     /// explicit destination (D24). Returned values are in source terms.
     fn filter_annots(&mut self, annots: &Object) -> Result<Vec<Object>> {
@@ -543,6 +691,7 @@ impl<'s> Copier<'s> {
                 continue;
             };
             match dict.get(b"Subtype").and_then(Object::as_name) {
+                Some(b"Widget") if self.keep_widgets => {}
                 Some(b"Widget") => {
                     self.dropped_widgets = self.dropped_widgets.saturating_add(1);
                     continue;
@@ -618,7 +767,7 @@ impl<'s> Copier<'s> {
         if let Some(p) = self.page_map.get(&id) {
             return Ok(Object::Ref(*p));
         }
-        if self.tree_nodes.contains(&id) {
+        if self.tree_nodes.contains(&id) || self.blocked.contains(&id) {
             return Ok(Object::Null);
         }
         if let Some(n) = self.map.get(&id) {
@@ -637,10 +786,13 @@ impl<'s> Copier<'s> {
     /// overflow the stack through references).
     fn drain(&mut self, out: &mut Document) -> Result<()> {
         while let Some((old, new)) = self.queue.pop_front() {
-            let obj = match self.overrides.get(&old) {
+            let mut obj = match self.overrides.get(&old) {
                 Some(o) => o.clone(),
                 None => self.src.get(old)?.clone(),
             };
+            if let (Some(k), Object::Dict(d)) = (self.struct_parent.get(&old), &mut obj) {
+                d.insert(Name::from("StructParent"), Object::Integer(*k));
+            }
             let copied = self.copy(&obj, out)?;
             out.set(new, copied);
         }

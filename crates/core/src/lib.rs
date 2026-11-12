@@ -1,12 +1,17 @@
 //! Quire PDF engine core.
 
+pub mod annots;
+mod ccitt;
 mod compress;
+pub mod create;
 pub mod crypt;
 mod deflate_small;
 pub mod document;
 pub mod error;
+pub mod fill;
 pub mod filters;
 pub mod flate;
+pub mod flatten;
 mod idhash;
 mod images;
 pub mod lexer;
@@ -20,8 +25,12 @@ pub mod parser;
 pub mod writer;
 pub mod xref;
 
+pub use annots::{AnnotKind, Annotation, Point};
+pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+pub use fill::{FieldInfo, FieldKind, FieldValue};
+pub use flatten::FlattenReport;
 pub use images::ImageOptions;
 pub use limits::Limits;
 pub use merge::{MergeInput, merge};

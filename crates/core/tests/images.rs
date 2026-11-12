@@ -7,7 +7,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use quire_pdf::{Document, ImageOptions, Object, OpenOptions, SaveOptions};
+use quire_pdf::{Dict, Document, ImageOptions, Object, OpenOptions, SaveOptions};
 
 /// One page drawing `image_dict`/`data` at `w_pt`×`h_pt` points, optionally
 /// through a form XObject that scales by 0.5.
@@ -116,7 +116,18 @@ fn image_of(doc: &Document) -> (i64, i64, Vec<u8>, usize) {
                 .to_vec();
             let raw = doc.raw(s).unwrap();
             let decoded = if filter == b"DCTDecode" {
-                let mut d = zune_jpeg::JpegDecoder::new(raw);
+                let cmyk = matches!(
+                    s.dict.get(b"ColorSpace").and_then(Object::as_name),
+                    Some(b"DeviceCMYK")
+                );
+                let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(
+                    if cmyk {
+                        zune_core::colorspace::ColorSpace::CMYK
+                    } else {
+                        zune_core::colorspace::ColorSpace::RGB
+                    },
+                );
+                let mut d = zune_jpeg::JpegDecoder::new_with_options(raw, opts);
                 d.decode().unwrap().len()
             } else {
                 doc.decoded(s).unwrap().len()
@@ -200,21 +211,16 @@ fn line_art_and_unsupported_images_are_left_alone() {
         ImageOptions::default(),
     );
     assert_eq!(image_of(&doc).2, b"FlateDecode");
-    // /Decode arrays, CMYK and 1-bit images are not touched.
+    // /Decode arrays on gray/RGB images are not touched.
     let photo_px = photo(600, 400, 1);
-    for dict in [
-        "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0] /Filter /FlateDecode",
-        "<< /Type /XObject /Subtype /Image /Width 300 /Height 200 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode",
-        "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
-    ] {
-        let (_, doc) = save_lossy(
-            pdf(dict, &flate(&photo_px), 144.0, 96.0, false),
-            ImageOptions::default(),
-        );
-        let (w, _, filter, _) = image_of(&doc);
-        assert_eq!(filter, b"FlateDecode", "{dict}");
-        assert!(w == 600 || w == 300);
-    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0] /Filter /FlateDecode";
+    let (_, doc) = save_lossy(
+        pdf(dict, &flate(&photo_px), 144.0, 96.0, false),
+        ImageOptions::default(),
+    );
+    let (w, _, filter, _) = image_of(&doc);
+    assert_eq!(filter, b"FlateDecode", "{dict}");
+    assert_eq!(w, 600);
 }
 
 #[test]
@@ -235,5 +241,175 @@ fn default_save_never_touches_images() {
     ] {
         let out = Document::open(doc.save(&opts).unwrap(), OpenOptions::default()).unwrap();
         assert_eq!(image_of(&out).0, 600);
+    }
+}
+
+fn decode_stream(doc: &Document) -> (Dict, Vec<u8>) {
+    for n in 1..100 {
+        if let Ok(Object::Stream(s)) = doc.get(quire_pdf::ObjId::new(n, 0))
+            && s.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
+        {
+            return (s.dict.clone(), doc.raw(s).unwrap().to_vec());
+        }
+    }
+    panic!("no image")
+}
+
+#[test]
+fn cmyk_flate_and_jpeg_are_recompressed_as_cmyk() {
+    // Flate CMYK photo at 300 dpi -> 150 dpi CMYK JPEG storing the samples.
+    let px = photo(600, 400, 4);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode";
+    let (_, doc) = save_lossy(
+        pdf(dict, &flate(&px), 144.0, 96.0, false),
+        ImageOptions::default(),
+    );
+    let (w, h, filter, n) = image_of(&doc);
+    assert_eq!(
+        (w, h, filter.as_slice(), n),
+        (300, 200, &b"DCTDecode"[..], 300 * 200 * 4)
+    );
+    let (_, raw) = decode_stream(&doc);
+    let opts = zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::CMYK);
+    let got = zune_jpeg::JpegDecoder::new_with_options(&raw, opts)
+        .decode()
+        .unwrap();
+    // Stored samples follow the source (averaged 2x2), not their inverse.
+    let src = |x: usize, y: usize, c: usize| f64::from(px[(y * 600 + x) * 4 + c]);
+    let mut err = 0.0;
+    for (i, v) in got.iter().enumerate() {
+        let (c, p) = (i % 4, i / 4);
+        let (x, y) = ((p % 300) * 2, (p / 300) * 2);
+        let want =
+            (src(x, y, c) + src(x + 1, y, c) + src(x, y + 1, c) + src(x + 1, y + 1, c)) / 4.0;
+        err += (f64::from(*v) - want).abs();
+    }
+    assert!(
+        err / (got.len() as f64) < 8.0,
+        "mean error {}",
+        err / got.len() as f64
+    );
+
+    // An Adobe-style CMYK JPEG with an inverting /Decode keeps the /Decode.
+    let mut jpeg = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut jpeg, 95);
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    enc.encode(&px, 600, 400, jpeg_encoder::ColorType::Cmyk)
+        .unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Decode [1 0 1 0 1 0 1 0] /Filter /DCTDecode";
+    let (_, doc) = save_lossy(
+        pdf(dict, &jpeg, 144.0, 96.0, false),
+        ImageOptions::default(),
+    );
+    let (d, _) = decode_stream(&doc);
+    assert_eq!(image_of(&doc).0, 300);
+    assert!(d.get(b"Decode").is_some());
+
+    // Subsampled CMYK JPEGs are left alone.
+    let mut sub = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut sub, 95);
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    enc.encode(&px, 600, 400, jpeg_encoder::ColorType::Cmyk)
+        .unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode";
+    let (_, doc) = save_lossy(pdf(dict, &sub, 144.0, 96.0, false), ImageOptions::default());
+    let (d, raw) = decode_stream(&doc);
+    assert_eq!(d.get(b"Width"), Some(&Object::Integer(600)));
+    assert_eq!(raw, sub);
+}
+
+#[test]
+fn indexed_images_become_base_colour_jpeg() {
+    // 4-bit indices into a 16-entry RGB palette, photo-like noise.
+    let idx = photo(600, 400, 1);
+    let packed: Vec<u8> = idx
+        .chunks(600)
+        .flat_map(|row| {
+            row.chunks(2)
+                .map(|p| (p[0] >> 4) << 4 | (p.get(1).copied().unwrap_or(0) >> 4))
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    let pal: String = (0..16)
+        .map(|i| format!("{:02X}{:02X}{:02X}", i * 16, 255 - i * 16, (i * 37) % 256))
+        .collect();
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace [/Indexed /DeviceRGB 15 <{pal}>] /BitsPerComponent 4 /Filter /FlateDecode"
+    );
+    let (_, doc) = save_lossy(
+        pdf(&dict, &flate(&packed), 144.0, 96.0, false),
+        ImageOptions::default(),
+    );
+    let (d, _) = decode_stream(&doc);
+    let (w, _, filter, n) = image_of(&doc);
+    assert_eq!(
+        (w, filter.as_slice(), n),
+        (300, &b"DCTDecode"[..], 300 * 200 * 3)
+    );
+    assert_eq!(
+        d.get(b"ColorSpace").and_then(Object::as_name),
+        Some(&b"DeviceRGB"[..])
+    );
+    assert_eq!(d.get(b"BitsPerComponent"), Some(&Object::Integer(8)));
+}
+
+#[test]
+fn bilevel_images_become_ccitt_g4() {
+    // A text-like 1-bit scan: rows of short black runs, many repeated rows.
+    let (w, h) = (1700usize, 400usize);
+    let stride = w.div_ceil(8);
+    let mut bits = vec![0xFFu8; stride * h];
+    // Glyph-like blobs: random boxes of random size on text lines.
+    let mut seed = 0x9E37_79B9u32;
+    let mut rnd = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed % n) as usize
+    };
+    for line in 0..(h / 24) {
+        let mut x = 20;
+        while x < w - 40 {
+            let (gw, gh, y0) = (rnd(9) + 3, rnd(10) + 6, line * 24 + 4 + rnd(4));
+            for y in y0..(y0 + gh).min(h) {
+                for xx in x..x + gw {
+                    bits[y * stride + xx / 8] &= !(0x80 >> (xx % 8));
+                }
+            }
+            x += gw + rnd(6) + 1;
+        }
+    }
+    for (dict, kind) in [
+        (
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode"
+            ),
+            "gray",
+        ),
+        (
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ImageMask true /Decode [1 0] /Filter /FlateDecode"
+            ),
+            "mask",
+        ),
+    ] {
+        let z = flate(&bits);
+        let (_, doc) = save_lossy(pdf(&dict, &z, 144.0, 96.0, false), ImageOptions::default());
+        let (d, raw) = decode_stream(&doc);
+        assert_eq!(
+            d.get(b"Filter").and_then(Object::as_name),
+            Some(&b"CCITTFaxDecode"[..]),
+            "{kind}"
+        );
+        assert!(raw.len() < z.len(), "{kind}: {} vs {}", raw.len(), z.len());
+        assert_eq!(
+            d.get(b"Width"),
+            Some(&Object::Integer(w as i64)),
+            "never resampled"
+        );
+        if kind == "mask" {
+            assert!(d.get(b"Decode").is_some());
+        }
     }
 }

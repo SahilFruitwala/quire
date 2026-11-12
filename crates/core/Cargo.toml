@@ -15,6 +15,10 @@ sha2 = { version = "0.10", default-features = false }
 zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 zune-core = { version = "0.4", default-features = false, features = ["std"] }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+stringprep = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 
 # D14: no panics on any input.
 [lints.clippy]

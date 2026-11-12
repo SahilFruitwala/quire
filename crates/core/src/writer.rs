@@ -12,6 +12,7 @@ use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::idhash;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+use crate::xref::XrefEntry;
 
 /// Options for [`Document::save`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,11 @@ pub struct SaveOptions {
     /// `max_dpi` and re-encode them as JPEG. `None` (the default) never
     /// changes image data.
     pub images: Option<crate::images::ImageOptions>,
+    /// Incremental update (D29): keep the original bytes and append only
+    /// changed and new objects with a new cross-reference section. Ignores
+    /// `xref_stream` (the section matches the file's last one) and cannot
+    /// be combined with `compress` or `images`.
+    pub incremental: bool,
 }
 
 impl Default for SaveOptions {
@@ -38,6 +44,7 @@ impl Default for SaveOptions {
             objects_per_stream: 100,
             compress: false,
             images: None,
+            incremental: false,
         }
     }
 }
@@ -55,6 +62,15 @@ pub(crate) type Renum = BTreeMap<ObjId, u32>;
 impl Document {
     /// Serialize the document (D15 full rewrite).
     pub fn save(&self, opts: &SaveOptions) -> Result<Vec<u8>> {
+        if opts.incremental {
+            if opts.compress || opts.images.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "an incremental save cannot compress or recompress images",
+                ));
+            }
+            return self.save_incremental();
+        }
         // Pages recovered by scanning, and blank stand-ins for missing page
         // objects, are not reachable through the catalog's `/Pages`; writing
         // from `/Root` would drop them. Merge builds a fresh page tree from
@@ -173,6 +189,152 @@ impl Document {
         Ok(w.out)
     }
 
+    /// Original bytes plus changed and new objects (D29).
+    fn save_incremental(&self) -> Result<Vec<u8>> {
+        let unsupported = |m: &str| Err(Error::new(ErrorKind::Unsupported, m.to_owned()));
+        let data = self.data();
+        if data.is_empty() {
+            return unsupported("incremental save needs a document opened from bytes");
+        }
+        if self.was_encrypted() {
+            return unsupported("incremental save of an encrypted document is not supported");
+        }
+        if self.xref().reconstructed {
+            return unsupported(
+                "incremental save of a document whose cross-reference table was rebuilt is not supported",
+            );
+        }
+        if let Ok(tree) = self.page_tree()
+            && (tree.recovered || tree.placeholders > 0)
+        {
+            return unsupported(
+                "incremental save of a document with recovered pages is not supported",
+            );
+        }
+        let mut out = data.to_vec();
+        if self.overlay().is_empty() {
+            return Ok(out);
+        }
+        let prev = last_startxref(data)
+            .ok_or_else(|| Error::new(ErrorKind::Xref, "no startxref to chain from"))?;
+        let stream_xref = !data
+            .get(prev..)
+            .is_some_and(|d| d.trim_ascii_start().starts_with(b"xref"));
+        if !out.ends_with(b"\n") && !out.ends_with(b"\r") {
+            out.push(b'\n');
+        }
+        let pos = |out: &Vec<u8>| u64::try_from(out.len()).unwrap_or(u64::MAX);
+        // num → (offset, generation)
+        let mut written: BTreeMap<u32, (u64, u16)> = BTreeMap::new();
+        for (num, obj) in self.overlay() {
+            let generation = match self.xref().get(*num) {
+                Some(XrefEntry::InUse { generation, .. }) => generation,
+                _ => 0,
+            };
+            written.insert(*num, (pos(&out), generation));
+            out.extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
+            match obj {
+                Object::Stream(st) => {
+                    let (dict, bytes) = self.prepare_stream(st, false)?;
+                    write_dict(&mut out, &dict);
+                    out.extend_from_slice(b"\nstream\n");
+                    out.extend_from_slice(&bytes);
+                    out.extend_from_slice(b"\nendstream");
+                }
+                other => write_object(&mut out, other),
+            }
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let old_size = match self.trailer().get(b"Size") {
+            Some(Object::Integer(n)) => u32::try_from(*n).unwrap_or(0),
+            _ => 0,
+        };
+        let mut trailer = Dict::new();
+        for key in [&b"Root"[..], b"Info"] {
+            if let Some(v) = self.trailer().get(key) {
+                trailer.insert(Name::new(key.to_vec()), v.clone());
+            }
+        }
+        let first = self
+            .first_id()
+            .unwrap_or_else(|| idhash::digest(data).to_vec());
+        let second = idhash::digest(&out).to_vec();
+        trailer.insert(
+            Name::from("ID"),
+            Object::Array(vec![
+                Object::String(PdfString {
+                    bytes: first,
+                    hex: true,
+                }),
+                Object::String(PdfString {
+                    bytes: second,
+                    hex: true,
+                }),
+            ]),
+        );
+        trailer.insert(Name::from("Prev"), int(prev));
+        // Contiguous runs of object numbers.
+        let runs = |nums: Vec<u32>| -> Vec<(u32, u32)> {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for n in nums {
+                match runs.last_mut() {
+                    Some((start, len)) if start.saturating_add(*len) == n => {
+                        *len = len.saturating_add(1)
+                    }
+                    _ => runs.push((n, 1)),
+                }
+            }
+            runs
+        };
+        let xref_at = pos(&out);
+        if stream_xref {
+            let me = self.next_object_number().max(old_size);
+            let size = me.saturating_add(1);
+            written.insert(me, (xref_at, 0));
+            let mut rows = Vec::new();
+            for (off, generation) in written.values() {
+                rows.push(1u8);
+                rows.extend_from_slice(&u32::try_from(*off).unwrap_or(u32::MAX).to_be_bytes());
+                rows.extend_from_slice(&generation.to_be_bytes());
+            }
+            let index: Vec<Object> = runs(written.keys().copied().collect())
+                .into_iter()
+                .flat_map(|(s, l)| [Object::Integer(i64::from(s)), Object::Integer(i64::from(l))])
+                .collect();
+            let body = crate::flate::deflate_zlib(&rows);
+            trailer.insert(Name::from("Type"), Object::Name(Name::from("XRef")));
+            trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
+            trailer.insert(Name::from("W"), Object::Array(vec![int(1), int(4), int(2)]));
+            trailer.insert(Name::from("Index"), Object::Array(index));
+            trailer.insert(
+                Name::from("Filter"),
+                Object::Name(Name::from("FlateDecode")),
+            );
+            trailer.insert(Name::from("Length"), int(body.len()));
+            out.extend_from_slice(format!("{me} 0 obj\n").as_bytes());
+            write_dict(&mut out, &trailer);
+            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(&body);
+            out.extend_from_slice(b"\nendstream\nendobj\n");
+        } else {
+            let size = self.next_object_number().max(old_size);
+            out.extend_from_slice(b"xref\n");
+            for (start, len) in runs(written.keys().copied().collect()) {
+                out.extend_from_slice(format!("{start} {len}\n").as_bytes());
+                for n in start..start.saturating_add(len) {
+                    let (off, generation) = written.get(&n).copied().unwrap_or((0, 0));
+                    out.extend_from_slice(format!("{off:010} {generation:05} n \n").as_bytes());
+                }
+            }
+            trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
+            out.extend_from_slice(b"trailer\n");
+            write_dict(&mut out, &trailer);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
+        Ok(out)
+    }
+
     fn enqueue(
         &self,
         id: ObjId,
@@ -260,6 +422,19 @@ impl Document {
             _ => None,
         }
     }
+}
+
+/// Offset after the last `startxref` keyword (anywhere in the file, as the
+/// reader looks for it).
+fn last_startxref(data: &[u8]) -> Option<usize> {
+    let at = data.windows(9).rposition(|w| w == b"startxref")?;
+    let rest = data.get(at.saturating_add(9)..)?.trim_ascii_start();
+    let digits: Vec<u8> = rest
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .copied()
+        .collect();
+    std::str::from_utf8(&digits).ok()?.parse().ok()
 }
 
 fn header_version(data: &[u8], at: usize) -> Option<(u8, u8)> {
