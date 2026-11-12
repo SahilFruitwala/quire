@@ -314,5 +314,36 @@ Closes #51; settles the D5 "temporary permissive renderer".
   - D6's speed goals cover merge, split and extract, so this does not block v1. It is the main reason for the planned worker.
 - **Guidance for filemite:** open each document once and reuse the `PDFDocumentProxy` for every page. Render thumbnails lazily as they scroll into view, at the size shown. Pass `wasmUrl` (CCITT and JBIG2, see D36) and `standardFontDataUrl`.
 
+## D40 — Save streams its output; merges share input bytes (#53)
+- **Writer:** a save first lays out the file. Small parts (object headers, dictionaries, cross-reference data) are built, and stream data is only referenced where it lives: the input buffer, or a recompressed buffer. That gives every offset and the exact total before any byte is written. One emit pass then sends the pieces, in order, to a `Sink` (`begin(total)`, then `write(chunk)`).
+  - The second `/ID` hash covers the bytes before the cross-reference data. It is computed during that emit pass with an incremental hasher (`idhash::Hasher`, any split gives the same digest), then written into its fixed-width slot.
+  - **Output is byte-identical to before:** 347 corpus and bench files × 6 modes (stream, classic, compress, lossy, incremental, merge) hash the same.
+- **API:**
+  - `Document::save` still returns a `Vec`, which is now the sink and is reserved exactly.
+  - In JS, `save()` allocates the final `Uint8Array` once at the announced size and copies each chunk in from a view of WASM memory. The output no longer exists in WASM and in JS at the same time.
+  - New `pdf.saveTo(sink)` streams to a synchronous writer (`fs.writeSync`, an OPFS `FileSystemSyncAccessHandle`), so the output need never sit in memory. A sink's exception comes through unchanged.
+  - Rejected:
+    - concatenating chunks in JS (two copies again at the end)
+    - a resizable `ArrayBuffer` (V8 copies on `transfer` / `transferToFixedLength`; measured)
+    - over-allocating to an estimate (wasted memory, or a 2.5× peak when the estimate is short)
+- **Merge shares bytes:** `StreamData::Shared` points into another document's source buffer (`Arc`, equality by pointer). A merged document no longer copies every input stream, so merge, split and extract hold the input once.
+- **Peak memory, quire-bench `heavy.mjs`** (MB above the process baseline; before = master `a6d9d99`):
+
+  | file | op | before | after | MuPDF |
+  |---|---|---|---|---|
+  | scan-500 (258 MB) | resave | 788 | 479 | 1,576 |
+  | scan-500 | merge | 1,045 | 472 | out of memory |
+  | scan-500 | extract | 657 | 261 | 1,599 |
+  | scan-500 | compress | 1,046 | 470 | 1,577 |
+  | scan-500 | `saveTo` → file | n/a | 262 | n/a |
+  | photo-20 (228 MB) | merge | 934 | 469 | out of memory |
+  | photo-20 | compress | 1,148 | 477 | 1,107 |
+  | scan-100 (52 MB) | merge | 223 | 144 | 851 |
+  | scan-100 | `saveTo` → file | n/a | 22 | n/a |
+
+  - Peak is now about input + output, or about input alone with `saveTo`. Times are the same or faster (scan-100 merge 117 → 67 ms).
+  - photo-20 split reads 695 MB because the benchmark's repeat loop lets earlier outputs wait for GC. A one-shot probe shows split and merge both at about 239 MB.
+- **Left as is:** the input copy into WASM at open (D17: the caller's buffer is untouched), and the recompressed stream data a compress or lossy save holds until it is written.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

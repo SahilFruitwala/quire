@@ -751,17 +751,29 @@ impl<'s> Copier<'s> {
     }
 
     fn copy_stream(&mut self, s: &Stream, out: &mut Document) -> Result<Stream> {
-        let bytes = self.src.raw(s)?.to_vec();
-        let encoded = !matches!(s.data, StreamData::Owned { encoded: false, .. });
+        let len = self.src.raw(s)?.len();
+        // Bytes still in a source buffer are shared, not copied (#53).
+        let data = match &s.data {
+            StreamData::Raw { offset, len } => StreamData::Shared {
+                buf: self.src.shared_data(),
+                offset: *offset,
+                len: *len,
+            },
+            shared @ StreamData::Shared { .. } => shared.clone(),
+            StreamData::Owned { bytes, encoded } => StreamData::Owned {
+                bytes: bytes.clone(),
+                encoded: *encoded,
+            },
+        };
         let mut dict = s.dict.clone();
         // An indirect /Length would drag in an object the writer discards.
         dict.insert(
             Name::from("Length"),
-            Object::Integer(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            Object::Integer(i64::try_from(len).unwrap_or(i64::MAX)),
         );
         Ok(Stream {
             dict: self.copy_dict(&dict, out)?,
-            data: StreamData::Owned { bytes, encoded },
+            data,
         })
     }
 

@@ -329,3 +329,37 @@ test("add annotations (D32)", () => {
   assert.throws(() => pdf.addAnnotation(0, { type: "note", at: [NaN, 0] }), { code: "invalid-argument" });
   assert.throws(() => pdf.addAnnotation(0, { type: "square", rect: [0, 0, 1] }), { code: "invalid-argument" });
 });
+
+test("saveTo streams the same bytes save returns, sized up front (#53)", () => {
+  for (const name of [...valid, "image.pdf"]) {
+    using pdf = Pdf.open(corpus(name));
+    for (const opts of [undefined, { xref: "classic" }, { compress: true }, { compress: true, images: true }]) {
+      const whole = pdf.save(opts);
+      let total = -1, begins = 0;
+      const parts = [];
+      const n = pdf.saveTo({
+        begin(t) { total = t; begins++; },
+        write(chunk) { assert.ok(chunk instanceof Uint8Array); parts.push(chunk.slice()); },
+      }, opts);
+      const joined = Buffer.concat(parts);
+      assert.equal(begins, 1, name);
+      assert.equal(total, whole.length, `${name} size announced`);
+      assert.equal(n, whole.length);
+      assert.ok(joined.equals(Buffer.from(whole)), `${name} ${JSON.stringify(opts)} identical`);
+    }
+  }
+});
+
+test("saveTo: begin is optional, incremental works, errors pass through", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const parts = [];
+  pdf.saveTo({ write(c) { parts.push(c.slice()); } }, { incremental: true });
+  assert.ok(Buffer.concat(parts).equals(corpus("classic.pdf")), "unchanged incremental save is the input");
+  const boom = new Error("disk full");
+  assert.throws(() => pdf.saveTo({ write() { throw boom; } }), (e) => e === boom);
+  assert.throws(() => pdf.saveTo({ begin() { throw boom; }, write() {} }), (e) => e === boom);
+  throwsCode(() => pdf.saveTo({}), "invalid-argument");
+  throwsCode(() => pdf.saveTo(null), "invalid-argument");
+  // The handle still works after a failed save.
+  assert.ok(pdf.save().length > 0);
+});

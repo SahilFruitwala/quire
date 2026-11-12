@@ -60,8 +60,19 @@ pub(crate) enum Prepared<'a> {
 pub(crate) type Renum = BTreeMap<ObjId, u32>;
 
 impl Document {
-    /// Serialize the document (D15 full rewrite).
+    /// Serialize the document (D15 full rewrite) into a new buffer.
     pub fn save(&self, opts: &SaveOptions) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.save_to(opts, &mut out)?;
+        Ok(out)
+    }
+
+    /// Serialize the document into `sink` (#53). The output is laid out
+    /// first, so the sink learns the exact size before any bytes, and
+    /// large stream data goes to it straight from where it lives (the
+    /// input, or a recompressed buffer) without an intermediate copy.
+    /// Returns the number of bytes written.
+    pub fn save_to(&self, opts: &SaveOptions, sink: &mut dyn Sink) -> Result<u64> {
         if opts.incremental {
             if opts.compress || opts.images.is_some() {
                 return Err(Error::new(
@@ -69,7 +80,7 @@ impl Document {
                     "an incremental save cannot compress or recompress images",
                 ));
             }
-            return self.save_incremental();
+            return self.save_incremental(sink);
         }
         // Pages recovered by scanning, and blank stand-ins for missing page
         // objects, are not reachable through the catalog's `/Pages`; writing
@@ -83,7 +94,7 @@ impl Document {
                 doc: self,
                 pages: None,
             };
-            return crate::merge::merge(&[input])?.save(opts);
+            return crate::merge::merge(&[input])?.save_to(opts, sink);
         }
         let root = self
             .xref()
@@ -160,14 +171,6 @@ impl Document {
         let version = self.output_version(opts.xref_stream);
 
         let mut w = Writer::new(version);
-        let data_len: usize = prepared
-            .iter()
-            .map(|p| match p {
-                Prepared::Stream { data, .. } => data.len().saturating_add(128),
-                Prepared::Plain(_) => 64,
-            })
-            .fold(0, usize::saturating_add);
-        w.out.reserve(data_len);
         let count = u32::try_from(prepared.len())
             .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?;
         if opts.xref_stream {
@@ -179,18 +182,18 @@ impl Document {
                 opts.compress,
             );
         } else {
-            for (i, p) in prepared.iter().enumerate() {
+            for (i, p) in prepared.into_iter().enumerate() {
                 let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
                 w.write_indirect(num, p, map);
             }
         }
         let first_id = self.first_id();
         w.finish(new_root, new_info, first_id, opts.xref_stream);
-        Ok(w.out)
+        w.out.emit(sink)
     }
 
     /// Original bytes plus changed and new objects (D29).
-    fn save_incremental(&self) -> Result<Vec<u8>> {
+    fn save_incremental(&self, sink: &mut dyn Sink) -> Result<u64> {
         let unsupported = |m: &str| Err(Error::new(ErrorKind::Unsupported, m.to_owned()));
         let data = self.data();
         if data.is_empty() {
@@ -211,19 +214,19 @@ impl Document {
                 "incremental save of a document with recovered pages is not supported",
             );
         }
-        let mut out = data.to_vec();
+        let mut out = Out::new();
+        out.data(Cow::Borrowed(data));
         if self.overlay().is_empty() {
-            return Ok(out);
+            return out.emit(sink);
         }
         let prev = last_startxref(data)
             .ok_or_else(|| Error::new(ErrorKind::Xref, "no startxref to chain from"))?;
         let stream_xref = !data
             .get(prev..)
             .is_some_and(|d| d.trim_ascii_start().starts_with(b"xref"));
-        if !out.ends_with(b"\n") && !out.ends_with(b"\r") {
-            out.push(b'\n');
+        if !data.ends_with(b"\n") && !data.ends_with(b"\r") {
+            out.cur.push(b'\n');
         }
-        let pos = |out: &Vec<u8>| u64::try_from(out.len()).unwrap_or(u64::MAX);
         // num → (offset, generation)
         let mut written: BTreeMap<u32, (u64, u16)> = BTreeMap::new();
         for (num, obj) in self.overlay() {
@@ -231,20 +234,23 @@ impl Document {
                 Some(XrefEntry::InUse { generation, .. }) => generation,
                 _ => 0,
             };
-            written.insert(*num, (pos(&out), generation));
-            out.extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
+            written.insert(*num, (out.offset(), generation));
+            out.cur
+                .extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
             match obj {
                 Object::Stream(st) => {
                     let (dict, bytes) = self.prepare_stream(st, false)?;
-                    write_dict(&mut out, &dict);
-                    out.extend_from_slice(b"\nstream\n");
-                    out.extend_from_slice(&bytes);
-                    out.extend_from_slice(b"\nendstream");
+                    write_dict(&mut out.cur, &dict);
+                    out.cur.extend_from_slice(b"\nstream\n");
+                    out.data(bytes);
+                    out.cur.extend_from_slice(b"\nendstream");
                 }
-                other => write_object(&mut out, other),
+                other => write_object(&mut out.cur, other),
             }
-            out.extend_from_slice(b"\nendobj\n");
+            out.cur.extend_from_slice(b"\nendobj\n");
         }
+        // The second /ID hashes everything up to here.
+        out.hash_mark();
         let old_size = match self.trailer().get(b"Size") {
             Some(Object::Integer(n)) => u32::try_from(*n).unwrap_or(0),
             _ => 0,
@@ -258,20 +264,7 @@ impl Document {
         let first = self
             .first_id()
             .unwrap_or_else(|| idhash::digest(data).to_vec());
-        let second = idhash::digest(&out).to_vec();
-        trailer.insert(
-            Name::from("ID"),
-            Object::Array(vec![
-                Object::String(PdfString {
-                    bytes: first,
-                    hex: true,
-                }),
-                Object::String(PdfString {
-                    bytes: second,
-                    hex: true,
-                }),
-            ]),
-        );
+        trailer.insert(Name::from("ID"), Object::Null);
         trailer.insert(Name::from("Prev"), int(prev));
         // Contiguous runs of object numbers.
         let runs = |nums: Vec<u32>| -> Vec<(u32, u32)> {
@@ -286,7 +279,7 @@ impl Document {
             }
             runs
         };
-        let xref_at = pos(&out);
+        let xref_at = out.offset();
         if stream_xref {
             let me = self.next_object_number().max(old_size);
             let size = me.saturating_add(1);
@@ -311,28 +304,32 @@ impl Document {
                 Object::Name(Name::from("FlateDecode")),
             );
             trailer.insert(Name::from("Length"), int(body.len()));
-            out.extend_from_slice(format!("{me} 0 obj\n").as_bytes());
-            write_dict(&mut out, &trailer);
-            out.extend_from_slice(b"\nstream\n");
-            out.extend_from_slice(&body);
-            out.extend_from_slice(b"\nendstream\nendobj\n");
+            out.cur
+                .extend_from_slice(format!("{me} 0 obj\n").as_bytes());
+            out.id_dict(&trailer, Some(&first));
+            out.cur.extend_from_slice(b"\nstream\n");
+            out.data(Cow::Owned(body));
+            out.cur.extend_from_slice(b"\nendstream\nendobj\n");
         } else {
             let size = self.next_object_number().max(old_size);
-            out.extend_from_slice(b"xref\n");
+            out.cur.extend_from_slice(b"xref\n");
             for (start, len) in runs(written.keys().copied().collect()) {
-                out.extend_from_slice(format!("{start} {len}\n").as_bytes());
+                out.cur
+                    .extend_from_slice(format!("{start} {len}\n").as_bytes());
                 for n in start..start.saturating_add(len) {
                     let (off, generation) = written.get(&n).copied().unwrap_or((0, 0));
-                    out.extend_from_slice(format!("{off:010} {generation:05} n \n").as_bytes());
+                    out.cur
+                        .extend_from_slice(format!("{off:010} {generation:05} n \n").as_bytes());
                 }
             }
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
-            out.extend_from_slice(b"trailer\n");
-            write_dict(&mut out, &trailer);
-            out.push(b'\n');
+            out.cur.extend_from_slice(b"trailer\n");
+            out.id_dict(&trailer, Some(&first));
+            out.cur.push(b'\n');
         }
-        out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
-        Ok(out)
+        out.cur
+            .extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
+        out.emit(sink)
     }
 
     fn enqueue(
@@ -632,16 +629,191 @@ fn write_string(out: &mut Vec<u8>, s: &PdfString) {
     out.push(b')');
 }
 
-struct Writer {
-    out: Vec<u8>,
+/// Where [`Document::save_to`] sends the file (#53).
+pub trait Sink {
+    /// Called once, before any [`Sink::write`], with the exact output size.
+    fn begin(&mut self, total: u64) -> Result<()>;
+    /// The next bytes of the file, in order.
+    fn write(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
+impl Sink for Vec<u8> {
+    fn begin(&mut self, total: u64) -> Result<()> {
+        self.reserve_exact(usize::try_from(total).unwrap_or(0));
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Stream data at least this long is referenced, not copied, until emitted.
+const BORROW_MIN: usize = 4096;
+/// Hex digits of the `/ID` hash.
+const ID_HEX: usize = 32;
+
+enum Piece<'a> {
+    Bytes(Vec<u8>),
+    Data(Cow<'a, [u8]>),
+    /// The second `/ID` element hashes every byte before this mark.
+    HashMark,
+    /// Bytes with holes (offsets) for the `/ID` hash in hex.
+    Id {
+        bytes: Vec<u8>,
+        holes: Vec<usize>,
+    },
+}
+
+/// A file laid out before it is written (#53): every size is known up
+/// front, and large stream data stays where it is until [`Out::emit`].
+struct Out<'a> {
+    pieces: Vec<Piece<'a>>,
+    /// Small bytes not yet moved into `pieces`.
+    cur: Vec<u8>,
+    /// Bytes in `pieces`.
+    done: u64,
+}
+
+impl<'a> Out<'a> {
+    fn new() -> Self {
+        Out {
+            pieces: Vec::new(),
+            cur: Vec::new(),
+            done: 0,
+        }
+    }
+
+    fn offset(&self) -> u64 {
+        self.done
+            .saturating_add(u64::try_from(self.cur.len()).unwrap_or(u64::MAX))
+    }
+
+    fn flush(&mut self) {
+        if !self.cur.is_empty() {
+            let b = std::mem::take(&mut self.cur);
+            self.done = self
+                .done
+                .saturating_add(u64::try_from(b.len()).unwrap_or(u64::MAX));
+            self.pieces.push(Piece::Bytes(b));
+        }
+    }
+
+    fn data(&mut self, d: Cow<'a, [u8]>) {
+        if d.len() < BORROW_MIN {
+            self.cur.extend_from_slice(&d);
+            return;
+        }
+        self.flush();
+        self.done = self
+            .done
+            .saturating_add(u64::try_from(d.len()).unwrap_or(u64::MAX));
+        self.pieces.push(Piece::Data(d));
+    }
+
+    fn hash_mark(&mut self) {
+        self.flush();
+        self.pieces.push(Piece::HashMark);
+    }
+
+    /// A trailer dictionary whose `/ID` entry (any value) becomes
+    /// `[<first> <hash>]`; `first` `None` means the hash too.
+    fn id_dict(&mut self, d: &Dict, first: Option<&[u8]>) {
+        self.flush();
+        let mut bytes = Vec::new();
+        let mut holes = Vec::new();
+        bytes.extend_from_slice(b"<<");
+        for (k, v) in d.iter() {
+            write_name(&mut bytes, k);
+            bytes.push(b' ');
+            if k.as_bytes() == b"ID" {
+                bytes.push(b'[');
+                match first {
+                    Some(f) => write_string(
+                        &mut bytes,
+                        &PdfString {
+                            bytes: f.to_vec(),
+                            hex: true,
+                        },
+                    ),
+                    None => {
+                        bytes.push(b'<');
+                        holes.push(bytes.len());
+                        bytes.resize(bytes.len().saturating_add(ID_HEX), b'0');
+                        bytes.push(b'>');
+                    }
+                }
+                bytes.extend_from_slice(b" <");
+                holes.push(bytes.len());
+                bytes.resize(bytes.len().saturating_add(ID_HEX), b'0');
+                bytes.extend_from_slice(b">]");
+            } else {
+                write_obj(&mut bytes, v, None);
+            }
+        }
+        bytes.extend_from_slice(b">>");
+        self.done = self
+            .done
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        self.pieces.push(Piece::Id { bytes, holes });
+    }
+
+    /// Write every piece to `sink`, filling in the `/ID` hash.
+    fn emit(mut self, sink: &mut dyn Sink) -> Result<u64> {
+        self.flush();
+        let total = self.done;
+        sink.begin(total)?;
+        let mut hasher = Some(idhash::Hasher::new());
+        let mut hash: Option<[u8; 16]> = None;
+        for piece in self.pieces {
+            match piece {
+                Piece::Bytes(b) => {
+                    if let Some(h) = &mut hasher {
+                        h.update(&b);
+                    }
+                    sink.write(&b)?;
+                }
+                Piece::Data(d) => {
+                    if let Some(h) = &mut hasher {
+                        h.update(&d);
+                    }
+                    sink.write(&d)?;
+                }
+                Piece::HashMark => hash = hasher.take().map(idhash::Hasher::finish),
+                Piece::Id { mut bytes, holes } => {
+                    let h = hash
+                        .or_else(|| hasher.clone().map(idhash::Hasher::finish))
+                        .unwrap_or_default();
+                    for at in holes {
+                        if let Some(dst) = bytes.get_mut(at..at.saturating_add(ID_HEX)) {
+                            for (pair, b) in dst.as_chunks_mut::<2>().0.iter_mut().zip(h) {
+                                *pair = [hex_digit(b >> 4), hex_digit(b & 15)];
+                            }
+                        }
+                    }
+                    if let Some(hs) = &mut hasher {
+                        hs.update(&bytes);
+                    }
+                    sink.write(&bytes)?;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+struct Writer<'a> {
+    out: Out<'a>,
     /// Object number → xref entry (type, field2, field3).
     entries: BTreeMap<u32, (u8, u64, u64)>,
 }
 
-impl Writer {
+impl<'a> Writer<'a> {
     fn new((maj, min): (u8, u8)) -> Self {
-        let mut out = format!("%PDF-{maj}.{min}\n").into_bytes();
-        out.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
+        let mut out = Out::new();
+        out.cur = format!("%PDF-{maj}.{min}\n").into_bytes();
+        out.cur.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
         Writer {
             out,
             entries: BTreeMap::new(),
@@ -649,43 +821,43 @@ impl Writer {
     }
 
     fn offset(&self) -> u64 {
-        u64::try_from(self.out.len()).unwrap_or(u64::MAX)
+        self.out.offset()
     }
 
-    fn write_indirect(&mut self, num: u32, p: &Prepared, map: Option<&Renum>) {
+    fn write_indirect(&mut self, num: u32, p: Prepared<'a>, map: Option<&Renum>) {
         self.entries.insert(num, (1, self.offset(), 0));
-        write_int(&mut self.out, i64::from(num));
-        self.out.extend_from_slice(b" 0 obj\n");
+        write_int(&mut self.out.cur, i64::from(num));
+        self.out.cur.extend_from_slice(b" 0 obj\n");
         match p {
-            Prepared::Plain(o) => write_obj(&mut self.out, o, map),
-            Prepared::Stream { dict, data } => self.stream_body(dict, data, map),
+            Prepared::Plain(o) => write_obj(&mut self.out.cur, &o, map),
+            Prepared::Stream { dict, data } => self.stream_body(&dict, data, map),
         }
-        self.out.extend_from_slice(b"\nendobj\n");
+        self.out.cur.extend_from_slice(b"\nendobj\n");
     }
 
-    fn stream_body(&mut self, dict: &Dict, data: &[u8], map: Option<&Renum>) {
-        write_dict_m(&mut self.out, dict, map);
-        self.out.extend_from_slice(b"\nstream\n");
-        self.out.extend_from_slice(data);
-        self.out.extend_from_slice(b"\nendstream");
+    fn stream_body(&mut self, dict: &Dict, data: Cow<'a, [u8]>, map: Option<&Renum>) {
+        write_dict_m(&mut self.out.cur, dict, map);
+        self.out.cur.extend_from_slice(b"\nstream\n");
+        self.out.data(data);
+        self.out.cur.extend_from_slice(b"\nendstream");
     }
 
     /// Streams written directly; every other object packed into object
     /// streams numbered after the content objects.
     fn write_compressed(
         &mut self,
-        prepared: Vec<Prepared>,
+        prepared: Vec<Prepared<'a>>,
         count: u32,
         per: usize,
         map: Option<&Renum>,
         best: bool,
     ) {
-        let mut pending: Vec<(u32, Cow<'_, Object>)> = Vec::new();
+        let mut pending: Vec<(u32, Cow<'a, Object>)> = Vec::new();
         for (i, p) in prepared.into_iter().enumerate() {
             let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
             match p {
                 Prepared::Plain(o) => pending.push((num, o)),
-                s @ Prepared::Stream { .. } => self.write_indirect(num, &s, map),
+                s @ Prepared::Stream { .. } => self.write_indirect(num, s, map),
             }
         }
         let mut next = count.saturating_add(1);
@@ -721,7 +893,7 @@ impl Writer {
             dict.insert(Name::from("Length"), int(data.len()));
             self.write_indirect(
                 stm,
-                &Prepared::Stream {
+                Prepared::Stream {
                     dict,
                     data: Cow::Owned(data),
                 },
@@ -730,23 +902,10 @@ impl Writer {
         }
     }
 
-    fn id_array(&self, first: Option<Vec<u8>>) -> Object {
-        let hash = idhash::digest(&self.out).to_vec();
-        let first = first.unwrap_or_else(|| hash.clone());
-        Object::Array(vec![
-            Object::String(PdfString {
-                bytes: first,
-                hex: true,
-            }),
-            Object::String(PdfString {
-                bytes: hash,
-                hex: true,
-            }),
-        ])
-    }
-
     fn finish(&mut self, root: u32, info: Option<u32>, first_id: Option<Vec<u8>>, stream: bool) {
-        let id = self.id_array(first_id);
+        // The second /ID hashes everything before the cross-reference data.
+        self.out.hash_mark();
+        let first = first_id.as_deref();
         let mut trailer = Dict::new();
         if stream {
             let xref_num = self
@@ -774,17 +933,22 @@ impl Writer {
             trailer.insert(Name::from("Type"), Object::Name(Name::from("XRef")));
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
             trailer.insert(Name::from("W"), Object::Array(vec![int(1), int(4), int(2)]));
-            self.trailer_keys(&mut trailer, root, info, id);
+            Self::trailer_keys(&mut trailer, root, info);
             trailer.insert(
                 Name::from("Filter"),
                 Object::Name(Name::from("FlateDecode")),
             );
             trailer.insert(Name::from("Length"), int(data.len()));
             self.out
+                .cur
                 .extend_from_slice(format!("{xref_num} 0 obj\n").as_bytes());
-            self.stream_body(&trailer, &data, None);
-            self.out.extend_from_slice(b"\nendobj\n");
+            self.out.id_dict(&trailer, first);
+            self.out.cur.extend_from_slice(b"\nstream\n");
+            self.out.data(Cow::Owned(data));
+            self.out.cur.extend_from_slice(b"\nendstream");
+            self.out.cur.extend_from_slice(b"\nendobj\n");
             self.out
+                .cur
                 .extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
         } else {
             let size = self
@@ -802,22 +966,24 @@ impl Writer {
                     _ => table.push_str("0000000000 00000 f \n"),
                 }
             }
-            self.out.extend_from_slice(table.as_bytes());
+            self.out.cur.extend_from_slice(table.as_bytes());
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
-            self.trailer_keys(&mut trailer, root, info, id);
-            self.out.extend_from_slice(b"trailer\n");
-            write_dict(&mut self.out, &trailer);
+            Self::trailer_keys(&mut trailer, root, info);
+            self.out.cur.extend_from_slice(b"trailer\n");
+            self.out.id_dict(&trailer, first);
             self.out
+                .cur
                 .extend_from_slice(format!("\nstartxref\n{xref_off}\n%%EOF\n").as_bytes());
         }
     }
 
-    fn trailer_keys(&self, t: &mut Dict, root: u32, info: Option<u32>, id: Object) {
+    fn trailer_keys(t: &mut Dict, root: u32, info: Option<u32>) {
         t.insert(Name::from("Root"), Object::Ref(ObjId::new(root, 0)));
         if let Some(i) = info {
             t.insert(Name::from("Info"), Object::Ref(ObjId::new(i, 0)));
         }
-        t.insert(Name::from("ID"), id);
+        // Filled in by `Out::id_dict`.
+        t.insert(Name::from("ID"), Object::Null);
     }
 }
 

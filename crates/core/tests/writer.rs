@@ -267,3 +267,88 @@ fn qpdf_accepts_output() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sink that records how it was called (#53).
+#[derive(Default)]
+struct Recorder {
+    total: Option<u64>,
+    chunks: Vec<Vec<u8>>,
+    fail_after: Option<usize>,
+}
+
+impl quire_pdf::Sink for Recorder {
+    fn begin(&mut self, total: u64) -> quire_pdf::Result<()> {
+        assert!(self.total.is_none(), "begin is called once");
+        assert!(self.chunks.is_empty(), "begin comes first");
+        self.total = Some(total);
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> quire_pdf::Result<()> {
+        if self.fail_after == Some(self.chunks.len()) {
+            return Err(quire_pdf::Error::new(
+                quire_pdf::ErrorKind::InvalidArgument,
+                "disk full",
+            ));
+        }
+        self.chunks.push(bytes.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn save_to_streams_exactly_what_save_returns() {
+    for name in [
+        "classic.pdf",
+        "objstm.pdf",
+        "incremental.pdf",
+        "image.pdf",
+        "linearized.pdf",
+    ] {
+        let doc = open(corpus(name));
+        for opts in [
+            SaveOptions::default(),
+            SaveOptions {
+                xref_stream: false,
+                ..SaveOptions::default()
+            },
+            SaveOptions {
+                compress: true,
+                ..SaveOptions::default()
+            },
+            SaveOptions {
+                incremental: true,
+                ..SaveOptions::default()
+            },
+        ] {
+            let whole = doc.save(&opts).unwrap();
+            let mut rec = Recorder::default();
+            let n = doc.save_to(&opts, &mut rec).unwrap();
+            assert_eq!(n, whole.len() as u64, "{name}");
+            assert_eq!(rec.total, Some(n), "{name}: size announced up front");
+            assert_eq!(rec.chunks.concat(), whole, "{name}: same bytes");
+        }
+    }
+    // Large stream data arrives as its own chunk, not copied into a buffer.
+    let doc = open(corpus("image.pdf"));
+    let mut rec = Recorder::default();
+    doc.save_to(&SaveOptions::default(), &mut rec).unwrap();
+    assert!(
+        rec.chunks.len() > 2,
+        "image data is passed through separately"
+    );
+}
+
+#[test]
+fn save_to_stops_at_a_sink_error() {
+    let doc = open(corpus("image.pdf"));
+    let mut rec = Recorder {
+        fail_after: Some(1),
+        ..Recorder::default()
+    };
+    let err = doc.save_to(&SaveOptions::default(), &mut rec).unwrap_err();
+    assert!(err.to_string().contains("disk full"));
+    assert_eq!(rec.chunks.len(), 1);
+    // The document is unaffected.
+    assert!(doc.save(&SaveOptions::default()).is_ok());
+}
