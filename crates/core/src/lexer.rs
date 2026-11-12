@@ -273,6 +273,19 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_name(&mut self, diag: &mut Diagnostics) -> Result<Name> {
+        // Fast path: a name without `#` escapes is its raw bytes, copied in
+        // one allocation.
+        let rest = self.data.get(self.pos..).unwrap_or_default();
+        let run = rest
+            .iter()
+            .position(|&b| !is_regular(b))
+            .unwrap_or(rest.len());
+        if let Some(raw) = rest.get(..run)
+            && !raw.contains(&b'#')
+        {
+            self.pos = self.pos.saturating_add(run);
+            return Ok(Name::new(raw));
+        }
         let mut out = Vec::new();
         while let Some(b) = self.peek_byte() {
             if !is_regular(b) {

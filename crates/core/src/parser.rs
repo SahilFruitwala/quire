@@ -253,13 +253,15 @@ impl<'a, 'd> Parser<'a, 'd> {
             value: Object,
             at: usize,
         ) -> Result<()> {
-            let shown = format!("{key:?}");
-            if dict.insert(key, value).is_some() {
+            if let Some(slot) = dict.get_mut(key.as_bytes()) {
+                *slot = value;
                 p.warn(
                     WarningCode::DuplicateKey,
                     at,
-                    format!("duplicate key {shown}; last value kept"),
+                    format!("duplicate key {key:?}; last value kept"),
                 )?;
+            } else {
+                dict.push_new(key, value);
             }
             Ok(())
         }

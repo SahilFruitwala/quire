@@ -82,6 +82,11 @@ impl Dict {
         }
     }
 
+    /// Append an entry the caller knows is not present yet.
+    pub(crate) fn push_new(&mut self, key: Name, value: Object) {
+        self.0.push((key, value));
+    }
+
     pub fn remove(&mut self, key: &[u8]) -> Option<Object> {
         let idx = self.0.iter().position(|(k, _)| k.as_bytes() == key)?;
         Some(self.0.remove(idx).1)
