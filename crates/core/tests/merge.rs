@@ -1103,3 +1103,213 @@ fn attachments_once_per_source() {
     );
     assert!(!codes(&m).contains(&WarningCode::RenamedAttachments));
 }
+
+#[test]
+fn signed_fields_are_cleared() {
+    let w = "/Type /Annot /Subtype /Widget /Rect [10 10 100 40] /P 3 0 R";
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R 5 0 R 7 0 R] /SigFlags 3>> /Perms <</DocMDP 6 0 R>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 8 0 R]>>",
+        &format!("<<{w} /FT /Sig /T (signed) /V 6 0 R /AP <</N 9 0 R>>>>"),
+        &format!("<<{w} /FT /Sig /T (empty) /AP <</N 9 0 R>>>>"),
+        "<</Type /Sig /Filter /Adobe.PPKLite /Contents <00>>>",
+        "<</FT /Sig /T (parent) /V 6 0 R /Kids [8 0 R]>>",
+        &format!("<<{w} /Parent 7 0 R /AP <</N 9 0 R>>>>"),
+        "<</Type /XObject /Subtype /Form /BBox [0 0 90 30] /Length 0>>\nstream\n\nendstream",
+    ]));
+    let m = merge(&[whole(&a)]).unwrap();
+    assert!(codes(&m).contains(&WarningCode::ClearedSignatures));
+    let back = round_trip(&m);
+    assert!(back.catalog().unwrap().get(b"Perms").is_none());
+    let f = acroform(&back);
+    assert!(f.get(b"SigFlags").is_none());
+    let info: Vec<(String, Vec<String>)> = back
+        .fields()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.name, f.value))
+        .collect();
+    assert_eq!(
+        info,
+        [
+            ("signed".to_owned(), vec![]),
+            ("empty".to_owned(), vec![]),
+            ("parent".to_owned(), vec![])
+        ]
+    );
+    let p = &back.pages().unwrap()[0];
+    let Object::Array(annots) = back.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let has_ap: Vec<bool> = annots
+        .iter()
+        .map(|x| {
+            back.resolve(x)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"AP")
+                .is_some()
+        })
+        .collect();
+    assert_eq!(has_ap, [false, true, false]);
+}
+
+/// Two tagged pages: Document → [P (page 1, MCID 0), P (page 2, MCID 0 +
+/// MCR 1), Link (OBJR → annotation on page 1), Figure (MCR on page 2)].
+fn tagged() -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0 /Annots [11 0 R]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 2>>",
+        "<</Type /StructTreeRoot /K [6 0 R] /ParentTree 12 0 R /ParentTreeNextKey 3 /RoleMap <</Custom /P>>>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R 10 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0>>",
+        "<</Type /StructElem /S /Custom /P 6 0 R /Pg 4 0 R /K [0 <</Type /MCR /MCID 1>>]>>",
+        "<</Type /StructElem /S /Link /P 6 0 R /K <</Type /OBJR /Obj 11 0 R /Pg 3 0 R>>>>",
+        "<</Type /StructElem /S /Figure /P 6 0 R /K <</Type /MCR /Pg 4 0 R /MCID 2>>>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1 /A <</S /URI /URI (https://example.com)>>>>",
+        "<</Nums [0 [7 0 R] 1 9 0 R 2 [8 0 R 8 0 R 10 0 R]]>>",
+    ])
+}
+
+fn struct_root(doc: &Document) -> Dict {
+    doc.get_key(doc.catalog().unwrap(), b"StructTreeRoot")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone()
+}
+
+/// Element types below `d`, depth first.
+fn elems(doc: &Document, d: &Dict) -> Vec<String> {
+    let mut out = Vec::new();
+    let k = match doc.get_key(d, b"K") {
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(o) => vec![o.clone()],
+        Err(_) => Vec::new(),
+    };
+    for x in k {
+        if let Ok(Object::Dict(c)) = doc.resolve(&x)
+            && let Some(s) = c.get(b"S").and_then(Object::as_name)
+        {
+            out.push(String::from_utf8_lossy(s).into_owned());
+            out.extend(elems(doc, c));
+        }
+    }
+    out
+}
+
+fn parent_tree_keys(doc: &Document, root: &Dict) -> Vec<i64> {
+    let pt = doc.get_key(root, b"ParentTree").unwrap().as_dict().unwrap();
+    let Ok(Object::Array(n)) = doc.get_key(pt, b"Nums") else {
+        panic!()
+    };
+    n.iter()
+        .step_by(2)
+        .map(|k| match k {
+            Object::Integer(i) => *i,
+            _ => panic!(),
+        })
+        .collect()
+}
+
+fn struct_parents(doc: &Document) -> Vec<Option<i64>> {
+    doc.pages()
+        .unwrap()
+        .iter()
+        .map(|p| match p.dict.get(b"StructParents") {
+            Some(Object::Integer(i)) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn struct_tree_carried_whole() {
+    let a = open(tagged());
+    let m = merge(&[whole(&a)]).unwrap();
+    assert!(!codes(&m).contains(&WarningCode::DroppedStructTree));
+    let back = round_trip(&m);
+    let root = struct_root(&back);
+    assert_eq!(
+        elems(&back, &root),
+        ["Document", "P", "Custom", "Link", "Figure"]
+    );
+    assert_eq!(parent_tree_keys(&back, &root), [0, 1, 2]);
+    assert_eq!(root.get(b"ParentTreeNextKey"), Some(&Object::Integer(3)));
+    assert_eq!(struct_parents(&back), [Some(0), Some(2)]);
+    let p = &back.pages().unwrap()[0];
+    let Object::Array(annots) = back.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let annot = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
+    assert_eq!(annot.get(b"StructParent"), Some(&Object::Integer(1)));
+    // The document element's parent is the new root.
+    let Object::Array(k) = root.get(b"K").unwrap() else {
+        panic!()
+    };
+    let doc_elem = back.resolve(&k[0]).unwrap().as_dict().unwrap();
+    let cat = back.catalog().unwrap();
+    assert_eq!(doc_elem.get(b"P"), cat.get(b"StructTreeRoot"));
+    let mi = back.get_key(cat, b"MarkInfo").unwrap().as_dict().unwrap();
+    assert_eq!(mi.get(b"Marked"), Some(&Object::Bool(true)));
+    assert!(
+        back.get_key(&root, b"RoleMap")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Custom")
+            .is_some()
+    );
+}
+
+#[test]
+fn struct_tree_pruned_to_selection() {
+    let a = open(tagged());
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[1]),
+    }])
+    .unwrap();
+    let back = round_trip(&m);
+    let root = struct_root(&back);
+    assert_eq!(elems(&back, &root), ["Document", "Custom", "Figure"]);
+    assert_eq!(parent_tree_keys(&back, &root), [0]);
+    assert_eq!(struct_parents(&back), [Some(0)]);
+}
+
+#[test]
+fn struct_trees_of_several_inputs() {
+    let a = open(tagged());
+    let plain = open(linked());
+    let m = merge(&[
+        whole(&a),
+        MergeInput {
+            doc: &a,
+            pages: Some(&[0, 0]),
+        },
+        whole(&plain),
+    ])
+    .unwrap();
+    let back = round_trip(&m);
+    let root = struct_root(&back);
+    assert_eq!(
+        elems(&back, &root),
+        [
+            "Document", "P", "Custom", "Link", "Figure", "Document", "P", "Link"
+        ]
+    );
+    let Object::Array(k) = root.get(b"K").unwrap() else {
+        panic!()
+    };
+    assert_ne!(k[0], k[1], "each input gets its own element copies");
+    assert_eq!(parent_tree_keys(&back, &root), [0, 1, 2, 3, 4]);
+    // Page 0 of the second input appears twice; only its first copy is tagged.
+    let sp = struct_parents(&back);
+    assert_eq!(&sp[..4], [Some(0), Some(2), Some(3), None]);
+    // Not every input is tagged.
+    assert!(back.catalog().unwrap().get(b"MarkInfo").is_none());
+}

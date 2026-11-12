@@ -209,3 +209,123 @@ test("images: lossy recompression shrinks image pages and validates options", ()
   }
 });
 
+
+import { deflateSync } from "node:zlib";
+import { imagesToPdf } from "../pkg/node.js";
+
+function crc32(buf) {
+  let c, crc = 0xffffffff;
+  for (const b of buf) {
+    c = (crc ^ b) & 0xff;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** w × h 8-bit RGB PNG, filter 0. */
+function png(w, h) {
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const raw = Buffer.alloc(h * (1 + 3 * w));
+  for (let i = 0; i < raw.length; i++) raw[i] = i % (1 + 3 * w) === 0 ? 0 : (i * 7) & 255;
+  return new Uint8Array(Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+test("images to PDF (D27): handle, one-shot and options", () => {
+  using pdf = Pdf.fromImages([png(4, 3), png(2, 2).buffer], { pageSize: "a4", margin: 10 });
+  assert.equal(pdf.pageCount, 2);
+  const again = Pdf.open(pdf.save());
+  assert.equal(again.pageCount, 2);
+  again.free();
+  const { bytes, warnings } = imagesToPdf([png(3, 3)], { compress: true, dpi: 300 });
+  assert.equal(Pdf.open(bytes).pageCount, 1);
+  assert.deepEqual(warnings, []);
+  assert.throws(() => Pdf.fromImages([]), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([png(1, 1)], { pageSize: "b9" }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([png(1, 1)], { colour: 1 }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.fromImages([new Uint8Array([1, 2, 3])]), { code: "unsupported" });
+});
+
+function buildPdf(bodies) {
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  bodies.forEach((b, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${b}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${bodies.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
+test("form fields: list, set, fill (D28)", () => {
+  const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R 5 0 R] /DA (/Helv 0 Tf 0 g)>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R]>>",
+    `<<${w} /FT /Tx /T (name)>>`,
+    `<<${w} /FT /Btn /T (ok) /AP <</N <</Yes 6 0 R /Off 6 0 R>>>>>>`,
+    "<</Length 0>>\nstream\n\nendstream",
+  ]));
+  assert.deepEqual(pdf.fields.map((f) => [f.name, f.kind]), [["name", "text"], ["ok", "checkbox"]]);
+  pdf.fill({ name: "Quire", ok: true });
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.fields.map((f) => f.value), [["Quire"], ["Yes"]]);
+  assert.throws(() => back.setField("nope", "y"), { code: "invalid-argument" });
+  assert.throws(() => back.setField("name", 3), { code: "invalid-argument" });
+  assert.throws(() => back.setField("name", true), { code: "invalid-argument" });
+  assert.throws(() => back.flatten({ fields: ["nope"] }), { code: "invalid-argument" });
+  assert.deepEqual(back.flatten({ fields: ["name"] }), { drawn: 1, removed: 0 });
+  assert.deepEqual(back.fields.map((f) => f.name), ["ok"]);
+  assert.deepEqual(back.flatten(), { drawn: 0, removed: 1 });
+  using flat = Pdf.open(back.save());
+  assert.deepEqual(flat.fields, []);
+});
+
+test("incremental save keeps the original bytes (D29)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [4 0 R]>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R]>>",
+    "<</Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R /FT /Tx /T (name)>>",
+  ]);
+  using pdf = Pdf.open(orig);
+  pdf.setField("name", "Ada");
+  const out = pdf.save({ incremental: true });
+  assert.deepEqual(out.subarray(0, orig.length), orig);
+  using back = Pdf.open(out);
+  assert.deepEqual(back.fields[0].value, ["Ada"]);
+  assert.throws(() => pdf.save({ incremental: true, compress: true }), { code: "invalid-argument" });
+});
+
+test("add annotations (D32)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]>>",
+  ]));
+  pdf.addAnnotation(0, { type: "note", at: [10, 10], contents: "hi", author: "Ada", date: new Date(Date.UTC(2026, 10, 11)) });
+  pdf.addAnnotation(0, { type: "highlight", rects: [[20, 20, 120, 32]], opacity: 0.5 });
+  pdf.addAnnotation(0, { type: "ink", paths: [[[0, 0], [10, 10]], [[5, 5]]], color: [0, 0, 1], width: 2 });
+  pdf.addAnnotation(0, { type: "circle", rect: [50, 50, 90, 80], fill: [1, 0, 0] });
+  pdf.addAnnotation(0, { type: "line", from: [0, 0], to: [100, 100] });
+  pdf.addAnnotation(0, { type: "polygon", points: [[0, 0], [10, 0], [5, 9]] });
+  pdf.addAnnotation(0, { type: "freetext", rect: [100, 100, 200, 140], text: "Hello", fontSize: 10 });
+  const out = Buffer.from(pdf.save({ xref: "classic" })).toString("latin1");
+  for (const t of ["Text", "Highlight", "Ink", "Circle", "Line", "Polygon", "FreeText"]) assert.ok(out.includes(`/Subtype /${t}`), t);
+  assert.ok(out.includes("(D:20261111000000Z)"));
+  assert.throws(() => pdf.addAnnotation(1, { type: "note", at: [0, 0] }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "blob" }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "note", at: [NaN, 0] }), { code: "invalid-argument" });
+  assert.throws(() => pdf.addAnnotation(0, { type: "square", rect: [0, 0, 1] }), { code: "invalid-argument" });
+});

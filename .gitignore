@@ -7,3 +7,5 @@ node_modules/
 /fuzz/corpus/
 /fuzz/artifacts/
 /tests/corpus/third-party/
+/tests/corpus/tier-c/
+/tests/corpus/.tier-c.zip

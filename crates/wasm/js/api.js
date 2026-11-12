@@ -49,7 +49,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress", "images"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental"];
 const IMAGE_KEYS = ["quality", "maxDpi"];
 
 function toBytes(data) {
@@ -85,8 +85,11 @@ function saveArg(opts) {
   if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
   // images: false/undefined = never touch image data; true = defaults;
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
+  const incremental = opts?.incremental ?? false;
+  if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
   const images = opts?.images ?? false;
-  if (images === false) return [x === "classic", compress, undefined, 0];
+  if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi? }");
   }
@@ -98,7 +101,7 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false];
 }
 
 function pagesArgs(pages) {
@@ -111,6 +114,35 @@ function pagesArgs(pages) {
     return [undefined, new Uint32Array(pages)];
   }
   throw invalid("pages must be a range string or an array of page numbers");
+}
+
+const PAPER = { a4: [595.276, 841.89], letter: [612, 792], legal: [612, 1008], a3: [841.89, 1190.551], a5: [419.528, 595.276] };
+const IMAGES_KEYS = ["pageSize", "margin", "dpi", "strict", "limits"];
+
+function imagesArgs(images, opts) {
+  if (!Array.isArray(images) || images.length === 0) throw invalid("images must be a non-empty array");
+  checkKeys(opts, IMAGES_KEYS, "images-to-pdf option");
+  const { pageSize = "image", margin = 0, dpi = 96, ...open } = opts ?? {};
+  let pw = NaN, ph = NaN;
+  if (Array.isArray(pageSize)) {
+    if (pageSize.length !== 2 || !pageSize.every((v) => typeof v === "number" && Number.isFinite(v) && v > 0)) {
+      throw invalid("pageSize must be [width, height] in points");
+    }
+    [pw, ph] = pageSize;
+  } else if (pageSize !== "image") {
+    const p = PAPER[pageSize];
+    if (!p) throw invalid(`pageSize must be "image", ${Object.keys(PAPER).map((k) => `"${k}"`).join(", ")} or [width, height]`);
+    [pw, ph] = p;
+  }
+  if (typeof margin !== "number" || !Number.isFinite(margin) || margin < 0) throw invalid("margin must be a non-negative number");
+  if (typeof dpi !== "number" || !Number.isFinite(dpi) || dpi <= 0) throw invalid("dpi must be a positive number");
+  const parts = images.map(toBytes);
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const data = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) { data.set(p, at); at += p.length; }
+  const [strict, limits] = openArgs(open);
+  return [data, new Uint32Array(parts.map((p) => p.length)), pw, ph, margin, dpi, strict, limits];
 }
 
 export class Pdf {
@@ -158,6 +190,102 @@ export class Pdf {
     }
   }
 
+  /** One page per image (JPEG or PNG), in order (D27). */
+  static fromImages(images, opts) {
+    guard();
+    const [data, lengths, pw, ph, margin, dpi, strict, limits] = imagesArgs(images, opts);
+    return new Pdf(call(() => RawPdf.fromImages(data, lengths, pw, ph, margin, dpi, strict, limits)), TOKEN);
+  }
+
+  /** Interactive form fields (D28). */
+  get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
+
+  /**
+   * Set one form field: a string (text, combo, radio option or one list
+   * option), a boolean (check box; `false` clears a radio group), or an
+   * array of strings (list box / combo choices).
+   */
+  setField(name, value) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("field name must be a string");
+    if (typeof value === "string") call(() => r.setField(name, value, undefined, undefined));
+    else if (typeof value === "boolean") call(() => r.setField(name, undefined, value, undefined));
+    else if (Array.isArray(value) && value.every((v) => typeof v === "string")) call(() => r.setField(name, undefined, undefined, value));
+    else throw invalid("field value must be a string, a boolean or an array of strings");
+  }
+
+  /** Set several fields: `{ name: value, … }` (see `setField`). */
+  fill(values) {
+    if (values === null || typeof values !== "object" || Array.isArray(values)) throw invalid("fill takes { name: value }");
+    for (const [k, v] of Object.entries(values)) this.setField(k, v);
+  }
+
+  /**
+   * Flatten form fields into the page content (D31): every widget, or only
+   * the fields named in `opts.fields`. Returns `{ drawn, removed }`.
+   */
+  flatten(opts = {}) {
+    const r = this.#live();
+    if (opts === null || typeof opts !== "object") throw invalid("flatten takes { fields? }");
+    const names = opts.fields;
+    if (names !== undefined && !(Array.isArray(names) && names.every((n) => typeof n === "string"))) throw invalid("fields must be an array of strings");
+    return JSON.parse(call(() => r.flatten(names)));
+  }
+
+  /**
+   * Add a markup annotation to page `page` (0-based) (D32). Coordinates are
+   * PDF points in the page's default user space. See `AnnotationSpec`.
+   */
+  addAnnotation(page, spec) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
+    const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
+    const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
+    const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
+    const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
+    const color = (c, name) => {
+      if (c === undefined) return undefined;
+      if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
+      return Float64Array.from(c.map(num));
+    };
+    const type = spec.type;
+    let geom = [], lens = [];
+    switch (type) {
+      case "note": geom = pt(spec.at); break;
+      case "highlight": case "underline": case "strikeout": {
+        if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
+        else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
+        else throw invalid(`${type} needs quads or rects`);
+        break;
+      }
+      case "ink":
+        if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
+        for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
+        break;
+      case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
+      case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
+      case "polygon": case "polyline": geom = pts(spec.points); break;
+      default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
+    }
+    const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
+    let date = spec.date;
+    if (date instanceof Date) {
+      if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
+      const z = (n, w = 2) => String(n).padStart(w, "0");
+      date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
+    } else str(date, "date");
+    if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+    call(() => r.addAnnotation(
+      page, type, Float64Array.from(geom), Uint32Array.from(lens),
+      color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
+      spec.opacity === undefined ? 1 : num(spec.opacity),
+      spec.width === undefined ? 1 : num(spec.width),
+      str(spec.author, "author"), str(spec.contents, "contents"), date,
+      spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+    ));
+  }
+
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }
 
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }
@@ -165,8 +293,8 @@ export class Pdf {
   /** Serialise to a fresh Uint8Array. */
   save(opts) {
     const r = this.#live();
-    const [classic, compress, quality, maxDpi] = saveArg(opts);
-    return call(() => r.save(classic, compress, quality, maxDpi));
+    const [classic, compress, quality, maxDpi, incremental] = saveArg(opts);
+    return call(() => r.save(classic, compress, quality, maxDpi, incremental));
   }
 
   free() {
@@ -221,6 +349,21 @@ export function compress(data, opts) {
   const saveOpts = { xref, compress: true, images };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
+  try {
+    return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
+  }
+}
+
+/** One-shot images → PDF: build, save, free. Options: images options plus save options. */
+export function imagesToPdf(images, opts) {
+  guard();
+  const { xref, compress, images: img, ...rest } = opts ?? {};
+  if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
+  const saveOpts = { xref, compress, images: img };
+  saveArg(saveOpts);
+  const pdf = Pdf.fromImages(images, rest);
   try {
     return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
   } finally {

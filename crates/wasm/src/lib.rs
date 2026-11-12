@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    Document, Error, ErrorKind, ImageOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions,
-    SaveOptions, Warning,
+    AnnotKind, Annotation, Document, Error, ErrorKind, FieldValue, ImageOptions, ImagesOptions,
+    LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, SaveOptions, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -59,6 +59,242 @@ impl RawPdf {
         })
     }
 
+    /// One page per image (D27). `data` is every image's bytes back to
+    /// back, split by `lengths`. `page_w`/`page_h` NaN = each page the
+    /// image's size; otherwise the paper size in points.
+    #[wasm_bindgen(js_name = fromImages)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_images(
+        data: Vec<u8>,
+        lengths: Vec<u32>,
+        page_w: f64,
+        page_h: f64,
+        margin: f64,
+        dpi: f64,
+        strict: bool,
+        limits: Option<Vec<f64>>,
+    ) -> Result<RawPdf, JsValue> {
+        let mut images = Vec::with_capacity(lengths.len());
+        let mut rest = data.as_slice();
+        for n in lengths {
+            let (img, tail) = rest.split_at_checked(n as usize).ok_or_else(|| {
+                js_err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "image lengths exceed data",
+                ))
+            })?;
+            images.push(img);
+            rest = tail;
+        }
+        let page = if page_w.is_nan() {
+            PageSize::Image
+        } else {
+            PageSize::Fit {
+                width: page_w,
+                height: page_h,
+            }
+        };
+        let opts = OpenOptions {
+            strict,
+            limits: build_limits(limits.as_deref())?,
+            password: None,
+        };
+        let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)
+            .map_err(js_err)?;
+        Ok(RawPdf {
+            doc: Rc::new(doc),
+            inherited: Rc::from(Vec::new()),
+        })
+    }
+
+    /// Form fields as a JSON array string (D28).
+    #[wasm_bindgen(js_name = fieldsJson)]
+    pub fn fields_json(&self) -> Result<String, JsValue> {
+        let fields = self.doc.fields().map_err(js_err)?;
+        let list = |s: &mut String, v: &[String]| {
+            s.push('[');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                json_str(s, x);
+            }
+            s.push(']');
+        };
+        let mut s = String::from("[");
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"name\":");
+            json_str(&mut s, &f.name);
+            s.push_str(",\"kind\":");
+            json_str(&mut s, f.kind.as_str());
+            s.push_str(",\"value\":");
+            list(&mut s, &f.value);
+            s.push_str(",\"options\":");
+            list(&mut s, &f.options);
+            let _ = write!(
+                s,
+                ",\"readOnly\":{},\"required\":{}",
+                f.read_only, f.required
+            );
+            if let Some(m) = f.max_len {
+                let _ = write!(s, ",\"maxLen\":{m}");
+            }
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Set a field: `text` for text, `checked` for a boolean, `choices`
+    /// for a list (exactly one is given).
+    #[wasm_bindgen(js_name = setField)]
+    pub fn set_field(
+        &mut self,
+        name: String,
+        text: Option<String>,
+        checked: Option<bool>,
+        choices: Option<Vec<String>>,
+    ) -> Result<(), JsValue> {
+        let value = match (text, checked, choices) {
+            (Some(t), None, None) => FieldValue::Text(t),
+            (None, Some(c), None) => FieldValue::Checked(c),
+            (None, None, Some(c)) => FieldValue::Choice(c),
+            _ => {
+                return Err(js_err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "one field value expected",
+                )));
+            }
+        };
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        doc.set_field(&name, value).map_err(js_err)
+    }
+
+    /// Flatten form fields (D31): the named fields, or every widget when
+    /// `names` is absent. Returns `{"drawn":n,"removed":n}`.
+    pub fn flatten(&mut self, names: Option<Vec<String>>) -> Result<String, JsValue> {
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        let r = doc.flatten(names.as_deref()).map_err(js_err)?;
+        Ok(format!(
+            "{{\"drawn\":{},\"removed\":{}}}",
+            r.drawn, r.removed
+        ))
+    }
+
+    /// Add an annotation (D32). `geom` holds the kind's numbers flat
+    /// (see `api.js`); `lens` the point count of each ink stroke.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addAnnotation)]
+    pub fn add_annotation(
+        &mut self,
+        page: u32,
+        kind: String,
+        geom: Vec<f64>,
+        lens: Vec<u32>,
+        color: Vec<f64>,
+        fill: Option<Vec<f64>>,
+        opacity: f64,
+        width: f64,
+        author: Option<String>,
+        contents: Option<String>,
+        modified: Option<String>,
+        text: Option<String>,
+        size: f64,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let pts = |g: &[f64]| -> Vec<(f64, f64)> {
+            g.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y)).collect()
+        };
+        let four = |g: &[f64]| -> Result<[f64; 4], JsValue> {
+            match g {
+                [a, b, c, d] => Ok([*a, *b, *c, *d]),
+                _ => Err(bad("expected 4 numbers")),
+            }
+        };
+        let quads = |g: &[f64]| -> Result<Vec<[(f64, f64); 4]>, JsValue> {
+            if !g.len().is_multiple_of(8) {
+                return Err(bad("quads take 8 numbers each"));
+            }
+            Ok(pts(g).as_chunks::<4>().0.to_vec())
+        };
+        let k = match kind.as_str() {
+            "note" => match geom.as_slice() {
+                [x, y] => AnnotKind::Note((*x, *y)),
+                _ => return Err(bad("note takes [x, y]")),
+            },
+            "highlight" => AnnotKind::Highlight(quads(&geom)?),
+            "underline" => AnnotKind::Underline(quads(&geom)?),
+            "strikeout" => AnnotKind::StrikeOut(quads(&geom)?),
+            "ink" => {
+                let all = pts(&geom);
+                let mut strokes = Vec::new();
+                let mut at = 0usize;
+                for n in lens {
+                    let end = at.saturating_add(n as usize);
+                    strokes.push(
+                        all.get(at..end)
+                            .ok_or_else(|| bad("bad ink paths"))?
+                            .to_vec(),
+                    );
+                    at = end;
+                }
+                AnnotKind::Ink(strokes)
+            }
+            "square" => AnnotKind::Square(four(&geom)?),
+            "circle" => AnnotKind::Circle(four(&geom)?),
+            "line" => match geom.as_slice() {
+                [a, b, c, d] => AnnotKind::Line((*a, *b), (*c, *d)),
+                _ => return Err(bad("line takes from and to")),
+            },
+            "polygon" => AnnotKind::Polygon(pts(&geom)),
+            "polyline" => AnnotKind::PolyLine(pts(&geom)),
+            "freetext" => AnnotKind::FreeText {
+                rect: four(&geom)?,
+                text: text.unwrap_or_default(),
+                size,
+            },
+            _ => return Err(bad("unknown annotation type")),
+        };
+        let rgb = |c: &[f64]| -> Result<[f64; 3], JsValue> {
+            match c {
+                [r, g, b] => Ok([*r, *g, *b]),
+                _ => Err(bad("colours are [r, g, b]")),
+            }
+        };
+        let mut a = Annotation::new(k);
+        if !color.is_empty() {
+            a.color = rgb(&color)?;
+        }
+        a.fill = fill.as_deref().map(rgb).transpose()?;
+        a.opacity = opacity;
+        a.width = width;
+        a.author = author;
+        a.contents = contents;
+        a.modified = modified;
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })?;
+        doc.add_annotation(page as usize, &a)
+            .map(|_| ())
+            .map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();
@@ -93,6 +329,7 @@ impl RawPdf {
         compress: bool,
         image_quality: Option<u8>,
         max_dpi: u32,
+        incremental: bool,
     ) -> Result<Vec<u8>, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
@@ -101,6 +338,7 @@ impl RawPdf {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
             }),
+            incremental,
             ..SaveOptions::default()
         };
         self.doc.save(&opts).map_err(js_err)

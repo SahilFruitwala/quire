@@ -149,6 +149,7 @@ pub enum WarningCode {
     DroppedLinks,
     RenamedFields,
     RenamedAttachments,
+    ClearedSignatures,
     Decrypted,
 }
 
@@ -187,6 +188,7 @@ impl WarningCode {
             WarningCode::DroppedLinks => "dropped-links",
             WarningCode::RenamedFields => "renamed-fields",
             WarningCode::RenamedAttachments => "renamed-attachments",
+            WarningCode::ClearedSignatures => "cleared-signatures",
             WarningCode::Decrypted => "decrypted",
         }
     }
@@ -202,6 +204,7 @@ impl WarningCode {
                 | WarningCode::DroppedLinks
                 | WarningCode::RenamedFields
                 | WarningCode::RenamedAttachments
+                | WarningCode::ClearedSignatures
                 | WarningCode::Decrypted
         )
     }

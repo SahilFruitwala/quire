@@ -4,7 +4,12 @@
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
-// Usage: node run.mjs [--only <substring>] [--scale <n>] [--report <file>]
+// Usage: node run.mjs [--tier ab|c] [--only <substring>] [--scale <n>] [--report <file>]
+//
+// --tier c runs the 1,000-file SafeDocs set (scripts/fetch-tier-c.mjs) instead
+// of tiers A+B. There is no reviewed exclusion list for it: an input that
+// already fails the checks is excluded automatically, and every other
+// problem is a failure (#59, nightly, not a PR gate).
 // Needs: scripts/build-wasm.sh, scripts/fetch-corpus.mjs, `npm ci` here, qpdf.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
@@ -23,12 +28,15 @@ const pdfjsDir = join(here, "node_modules/pdfjs-dist/");
 
 const { values: args } = parseArgs({
   options: {
+    tier: { type: "string", default: "ab" },
     only: { type: "string" },
     scale: { type: "string", default: "0.5" },
     report: { type: "string", default: join(here, "report.json") },
   },
 });
 const SCALE = Number(args.scale);
+const TIER_C = args.tier === "c";
+if (!["ab", "c"].includes(args.tier)) throw new Error(`--tier must be ab or c, not ${args.tier}`);
 
 // ---------- corpus ----------
 
@@ -39,6 +47,11 @@ const DAMAGED_A = {
   "truncated-xref.pdf": "xref-reconstructed",
 };
 const files = [];
+if (TIER_C) {
+  for (const name of readdirSync(join(corpus, "tier-c")).filter((n) => n.endsWith(".pdf")).sort()) {
+    files.push({ id: `C/${name}`, path: join(corpus, "tier-c", name), encrypted: false });
+  }
+} else {
 for (const name of readdirSync(join(corpus, "generated")).filter((n) => n.endsWith(".pdf")).sort()) {
   files.push({
     id: `A/${name}`,
@@ -49,6 +62,7 @@ for (const name of readdirSync(join(corpus, "generated")).filter((n) => n.endsWi
 }
 for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) {
   files.push({ id: `B/${f.path}`, path: join(corpus, "third-party", f.path), encrypted: f.encrypted });
+}
 }
 const exclusions = JSON.parse(readFileSync(join(corpus, "exclusions.json"), "utf8"));
 const PARTNER = readFileSync(join(corpus, "generated/classic.pdf"));
@@ -187,14 +201,16 @@ async function runFile(f) {
 
   if (f.encrypted) {
     // D21: supported encryption is decrypted. Tier-A files use the user
-    // password "user" (encrypted-aes256.pdf has an empty one); other files
+    // password "user" (or the one below) (encrypted-aes256.pdf has an empty one); other files
     // are opened without a password and must either open or throw
     // `password` / `encrypted`. Whatever opens must save to a valid,
     // unencrypted PDF.
     const known = f.id.startsWith("A/") && f.id !== "A/encrypted-aes256.pdf";
+    // encrypted-aes256-unicode.pdf (SASLprep, #57) has user password "café 日本".
+    const password = f.id === "A/encrypted-aes256-unicode.pdf" ? "café 日本" : "user";
     let pdf;
     try {
-      pdf = Pdf.open(bytes, known ? { ...OPEN, password: "user" } : OPEN);
+      pdf = Pdf.open(bytes, known ? { ...OPEN, password } : OPEN);
     } catch (e) {
       if (known) fail(`open with password: ${e.code ?? ""} ${e.message}`);
       else if (!(e instanceof QuireError && (e.code === "password" || e.code === "encrypted"))) fail(`expected password or encrypted, got ${e.code ?? e}`);
@@ -231,7 +247,8 @@ async function runFile(f) {
       inputProblem = `pdf.js page error: ${e?.message || e?.name || e}`;
     }
   }
-  const excluded = exclusions[f.id];
+  // Tier C has no reviewed list: inputs that fail the checks are excluded.
+  const excluded = TIER_C ? (inputProblem ? `input: ${inputProblem}` : undefined) : exclusions[f.id];
 
   let pdf, partner;
   try {
@@ -246,7 +263,7 @@ async function runFile(f) {
 
     if (inputProblem && !f.expectWarning) {
       if (!excluded) fail(`input fails checks and is not excluded: ${inputProblem}`);
-      else r.status = "excluded";
+      else { r.status = "excluded"; r.detail.push(`input: ${inputProblem}`.slice(0, 300)); }
       // Excluded files must still merge and save without throwing; the output
       // is checked with qpdf for information (not gating).
       try {

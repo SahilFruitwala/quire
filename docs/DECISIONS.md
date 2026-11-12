@@ -105,7 +105,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D21 — Encrypted documents (decryption)
 - **Scope:** the Standard security handler, `/V` 1, 2, 4, 5 (`/R` 2–6): RC4 40–128-bit, AES-128 (`AESV2`), AES-256 (`AESV3`, R5 and R6), per-stream `/Crypt` filters, `/EncryptMetadata false`. Public-key and custom handlers stay fatal (`Encrypted`).
-- **Passwords:** `OpenOptions.password` (JS `open(data, { password })`, one-shot `merge` per input) is tried as the user password, then as the owner password; omitted means the empty user password. A wrong or missing password is `ErrorKind::Password` (JS code `password`) so apps can prompt. R2–R4 passwords are encoded as Latin-1; R5/R6 as UTF-8 truncated to 127 bytes, **without SASLprep** for now (rare non-ASCII passwords that need normalization may fail).
+- **Passwords:** `OpenOptions.password` (JS `open(data, { password })`, one-shot `merge` per input) is tried as the user password, then as the owner password; omitted means the empty user password. A wrong or missing password is `ErrorKind::Password` (JS code `password`) so apps can prompt. R2–R4 passwords are encoded as Latin-1; R5/R6 as UTF-8 truncated to 127 bytes (*SASLprep added in D30*).
 - **Where:** objects are decrypted as they load from the file (`crypt.rs`), so parsing, merge and the writer only see plain data. Never decrypted: the `/Encrypt` dictionary, xref streams, a signature's `/Contents`, metadata streams when `/EncryptMetadata false`. If `/Length` is missing or invalid for R3/R4, 40-bit then 128-bit keys are tried.
 - **Output is unencrypted.** Every save of a decrypted document drops encryption, and permission flags (`/P`) are not enforced. Opening reports the notice warning `decrypted` (never fails strict mode). Re-encrypting on save is future work.
 - **Crypto:** AES and SHA-2 from RustCrypto (`aes`, `sha2`, D3); MD5 and RC4 are local. The writer's second `/ID` element uses a fast non-cryptographic hash, not MD5 (D15 only asks for "a hash of the output body").
@@ -146,6 +146,116 @@ Amends D24 (it listed these as later work).
 - **Attachments (`/Names /EmbeddedFiles`):** carried into one output `/EmbeddedFiles` name tree (same layout as D24's `/Dests` tree). Each source document contributes its attachments once, even when it is merged more than once. When a name was already used by an earlier input, it gets the smallest free suffix `_k` (k ≥ 2), the same rule as D25. The file spec's own `/F`/`/UF` (the file name a viewer shows) are not changed. Each input that had names changed gets one `renamed-attachments` notice. Page-level file attachment annotations were already kept as annotations.
 - **Kept dropped, on purpose:** document JavaScript (`/Names /JavaScript`). Scripts from one input cannot run safely against a merged document, and running them is a security risk for a tool that processes files people upload. Also dropped: the other name trees (`/AP`, `/Templates`, `/Pages`, `/IDS`, `/URLS`, `/Renditions`, `/AlternatePresentations`), which are rare and tied to a single document. Each input still gets one `dropped-names` notice naming what it lost. Article threads (`/Threads`, and the page `/B` beads) are still dropped silently. They are rare, and a thread that crosses pages breaks once pages are selected.
 - **Structure tree:** still dropped with `dropped-struct-tree`. Merging it is a separate ticket.
+
+## D27 — Images → PDF
+v1 scope item (D5).
+- **API:** core `images_to_pdf(&[&[u8]], &ImagesOptions { page: PageSize, margin, dpi }, OpenOptions) -> Document`. JS `Pdf.fromImages(images, { pageSize?, margin?, dpi?, strict?, limits? })` and one-shot `imagesToPdf(images, opts & SaveOptions) → { bytes, warnings }`. One page per image, in order. An empty list gives an empty document in core; JS rejects it with `invalid-argument`.
+- **Inputs:** JPEG and PNG, detected by signature. Anything else throws `unsupported`, and errors are prefixed `image N:`. TIFF, GIF, WebP and HEIC are not supported (convert them in the app first).
+  - **JPEG** is embedded byte for byte as `DCTDecode`. Only the header is read: baseline, extended and progressive, 8-bit, 1/3/4 components. An Adobe CMYK JPEG gets `/Decode [1 0 …]`. Lossless, hierarchical, arithmetic-coded and 12-bit JPEGs throw `unsupported`.
+  - **PNG**: non-interlaced gray, RGB or palette images without per-pixel alpha are passed through. The concatenated IDAT becomes `FlateDecode` with `/Predictor 15` (PNG rows are exactly what that predictor reads), any bit depth, and a palette becomes `[/Indexed /DeviceRGB …]`. A gray/RGB `tRNS` becomes a colour-key `/Mask`. All other PNGs (alpha channel, palette with `tRNS`, interlaced) are decoded to 8-bit samples (16-bit keeps the high byte), deflated, and get an `/SMask` when any pixel is not opaque. IDAT is always inflated once (capped at the expected size) to reject truncated or corrupt data up front. CRCs are not checked. Colour profiles (`iCCP`, JPEG ICC) and gamma are not carried yet.
+- **Page size:** `"image"` (default): the image's size at its resolution, from JFIF density or PNG `pHYs`, else `dpi` (default 96), plus margins. A side over 14,400 pt is scaled down. A fixed paper size (`a4`, `a3`, `a5`, `letter`, `legal` or `[w, h]` in points): the image is scaled up or down to fit inside the margins and centred, and the page turns landscape for a landscape image (and portrait for a portrait one).
+- **EXIF orientation** (JPEG `APP1`, PNG `eXIf`) is applied by the image matrix in the page content (no re-encoding), and the page takes the rotated size. All 8 orientations were checked by rendering with pdf.js against reference images rotated in software.
+- **Cost:** no new runtime dependency. The WASM bundle grows by the PNG decoder only.
+
+## D28 — Form filling
+v1 scope item (D5). Flattening and adding annotations are separate tickets.
+- **API:** core `Document::fields() -> Vec<FieldInfo { name, kind, value, options, read_only, required, max_len }>` and `Document::set_field(name, FieldValue::{Text, Checked, Choice})`. JS: `pdf.fields`, `pdf.setField(name, string | boolean | string[])`, and `pdf.fill({ name: value })`. Fields are addressed by fully qualified name. Read-only fields can still be set (the flag is for viewers; apps can check `readOnly`).
+- **Values:** text is truncated to `/MaxLen` and stored as PDFDocEncoding, or UTF-16BE when that cannot hold it. Check boxes use the widget's on state (`/V` and `/AS`). Radio groups take an on-state name; `false` clears the group unless it has NoToggleToOff. Choices accept an export value or a display text and store the export value. List boxes also get `/I`. Multi-select only where the flag allows it. A combo with the Edit flag takes any text. Push buttons and signature fields throw `unsupported`; a wrong value type, an unknown option or an unknown name throws `invalid-argument`.
+- **Appearances:** generated for text fields (single line, multiline with word wrap, comb, password shown as `*`), combo boxes and list boxes (rows from `/TI`, selected rows highlighted), using `/DA` (font, size, colour; size 0 = auto), `/Q` alignment, `/MK` background and border, and `/BS` width. Fonts come from `/DR`; a new standard Helvetica is used when `/DA` names a font `/DR` does not have. Metrics are standard-14 Helvetica widths for every font except Courier (600). Text is encoded as WinAnsi. A character it cannot show is drawn as `?`, and `/NeedAppearances true` is set so viewers regenerate the appearance. The same fallback is used for buttons without named appearance states. Not handled yet: `/MK /R` rotation, embedded/CID fonts' own widths, rich text (`/RV`).
+- **Save:** a full rewrite (D15). Filling a signed document therefore invalidates its signatures until incremental save lands (signing ticket).
+- **Checked:** unit tests for every field kind. Every form in tier B (6 files) was filled field by field, then checked with qpdf `--check` and a pdf.js strict load and render, all clean. A render was inspected by eye.
+
+## D29 — Incremental save
+Step 1 of the signing ticket. Amends D15 (full rewrite only) and D28 (filling a signed document can now keep its signatures).
+- **API:** `SaveOptions.incremental` (JS `save({ incremental: true })`). Cannot be combined with `compress` or `images` (`invalid-argument`). `xref` is ignored.
+- **Output:** the original bytes unchanged (a newline is added only if the file did not end with one). Then every changed or new object, with its own number and its original generation, unfiltered streams Flate-encoded. Then one new cross-reference section and trailer: `/Prev` points at the last `startxref`, `/Size` is the larger of the old size and the next free number, `/Root` and `/Info` are carried over, and `/ID` keeps the first element and gets a new second one. The section matches the file's last one: a classic table (subsections over contiguous numbers) after a table, an xref stream (`/W [1 4 2]`, `/Index`, Flate) after a stream. A document with no changes is returned byte for byte.
+- **Refused (`unsupported`):** documents that were encrypted (new objects would have to be encrypted; output of a normal save is decrypted, D21), documents whose cross-reference table was rebuilt by scanning, documents with recovered or placeholder pages, and documents created in memory (merge, images → PDF). The caller saves normally instead.
+- **Checked:** unit tests (classic and xref-stream originals, a chain of two updates, no-op, refusals). Corpus sweep (`corpus_sweep`, run by hand): every tier-B file had its catalog edited and was saved incrementally. 195 were written, and 40 were refused with `unsupported`. The original bytes are always a prefix of the output, the file reopens, and the edit is visible. All 127 outputs whose input passes `qpdf --check` pass it too.
+
+## D30 — SASLprep for AES-256 passwords
+Amends D21.
+- R5/R6 passwords are first prepared with SASLprep (RFC 4013, via the `stringprep` crate): non-ASCII spaces become a space, characters such as the soft hyphen are removed, the result is NFKC-normalized, and prohibited characters and the bidi rules are checked. The result is UTF-8 encoded and truncated to 127 bytes. If that fails, or SASLprep rejects the password, the password **as given** is tried too, because some tools write files without SASLprep. R2–R4 are unchanged (Latin-1).
+- **Cost:** four MIT/Apache-2.0 crates (`stringprep`, `unicode-normalization`, `unicode-bidi`, `unicode-properties`). The WASM bundle grows 704 → 851 KB raw, 228 → 292 KB brotli (+63 KB), mostly NFKC tables. That is a lot for a rare case. If it matters for filemite, a later option is a cut-down normalizer covering only the compatibility mappings that show up in passwords.
+- **Test:** tier-A `encrypted-aes256-unicode.pdf` (user "café 日本", owner "ABC file", both already NFKC) opens with a decomposed é, a no-break space, full-width letters with the ﬁ ligature, and a soft hyphen with an em space. Near misses still throw `password`.
+
+## D31 — Flatten form fields
+Amends D28.
+- `Document::flatten(names)` / `pdf.flatten({ fields })`: all widgets, or the widgets of the named terminal fields. Each widget's normal appearance (`/AP /N`, or the `/AS` entry of a state dictionary) is drawn as a form XObject with the matrix that maps its `/Matrix`-transformed `/BBox` onto `/Rect`. The page's existing content is wrapped in `q` … `Q` first, so an unbalanced graphics state can't move the drawn widgets.
+- Widgets that are hidden or no-view (`/F` bits 2 and 6), or have no usable appearance (no `/AP`, no `/BBox`, empty box), are removed without drawing. The print flag is not checked: flatten is for what a viewer shows.
+- Annotations that are not widgets stay as they are; flattening markup is left for a later ticket if wanted.
+- Fields: flattening everything removes `/AcroForm`. Flattening a chosen set removes those fields and any parents left with no kids. `/AcroForm` is removed once `/Fields` is empty. Unknown names throw `invalid-argument`.
+- **Check:** all 6 corpus forms filled then flattened pass qpdf and pdf.js. Checked by eye on the LibreOffice form: text, checkboxes and radios are drawn where the widgets were.
+- **Known gap (D28, not flatten):** text in very short fields (under ~12 pt) is placed a little low and clipped.
+
+## D32 — Add markup annotations
+Amends D28.
+- **API:** one entry point, `Document::add_annotation(page, &Annotation)` / `pdf.addAnnotation(page, spec)`, where `spec.type` is one of `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline` or `freetext`. One method keeps the WASM surface small, and the TypeScript union gives per-type checking anyway.
+- **Coordinates** are PDF points in the page's default user space, before `/Rotate`. Converting from viewer pixels is up to the app, which knows its viewport. Text markup takes `quads` (in `/QuadPoints` order) or plain `rects`.
+- **Common fields:**
+  - `color` (`/C`, default yellow) and `fill` (`/IC`, or the background for free text)
+  - `opacity` (`/CA`, plus `/CA` and `/ca` in the appearance's ExtGState)
+  - `width` (`/BS /W`), `author` (`/T`), `contents` (`/Contents`)
+  - `date` (`/M`): a JS `Date` is written as a UTC PDF date. The core takes the string, because WASM has no clock.
+  - Every annotation gets `/F 4` (print) and `/P`.
+- **Appearances:** every annotation gets `/AP /N`, so viewers that don't generate their own still show it.
+  - The BBox equals the Rect and is drawn in page coordinates, with no Matrix.
+  - Highlight fills its quads with blend mode Multiply. Underline and strike-out draw a line at 7% and 50% of the quad height.
+  - Circles are four Béziers.
+  - Free text uses the D28 Helvetica/WinAnsi layout with word wrap, clipped to the box. `/DA` is set and `/Contents` defaults to the text.
+  - The note icon is a small filled square with three lines. It is not a copy of any viewer's icon.
+- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations.
+- **Limits:** numbers must be finite. Colours and opacity are clamped to 0–1, the width to 0–1000 and the font size to 1–500. At most 100,000 points per annotation. An empty quad list, or a polygon with fewer than two points, throws `invalid-argument`.
+- **Check:** every type drawn over a corpus page passes qpdf. pdf.js renders them all as expected, checked by eye.
+
+## D33 — Merge: signed documents and XFA
+Amends D25.
+- **Signatures:** a merged file is new bytes, so every signature from an input would show as broken. Merge removes the value (`/V`) of each signed signature field (`/FT /Sig`, inherited, with a `/V`) and the "signed" appearance (`/AP`) of its widgets. The empty signature field is kept so the merged file can be signed again. Each input with removed signatures gets one `cleared-signatures` notice.
+  - Rejected: keeping the values (viewers show "signature invalid", which looks like tampering) and flattening (draws a signature stamp that nothing backs).
+  - Unsigned signature fields are unchanged.
+  - `/SigFlags` and `/Perms` (DocMDP) are not carried. The merged catalog is built fresh.
+- **XFA:** never carried. Dynamic XFA can't be merged page by page, and static XFA forms already have AcroForm fields, which D25 carries. The existing `dropped-acroform` notice ("XFA form data dropped") stays.
+- **Other saves:** rewriting a signed file in any other way (compress, lossy, plain save) also breaks its signatures. Only `save({ incremental: true })` (D29) keeps them. This is documented and not warned about: the file is still the user's own, unlike a merge.
+
+## D34 — Merge carries the structure tree (tagging)
+Amends D16 and D26.
+- **Pruning:** each tagged input's structure elements are pruned to the output pages.
+  - MCIDs, `/MCR` and `/OBJR` are kept when their page (own `/Pg`, or inherited from the element) is kept.
+  - An element is kept when anything below it is.
+  - An element with no content at all is kept only alongside a kept sibling, never on its own, and is dropped if its own `/Pg` is not kept.
+  - Pruned elements become null wherever else they are referenced.
+- **One root:** the kept top-level elements of every input become kids of one output `/StructTreeRoot`. Each source root maps to it, so `/P` links follow without rewriting. Each input gets its own copies of its elements, and of everything else copied for its tree, even when the same document is merged twice.
+- **ParentTree** is rebuilt with new keys, in output order: `/StructParents` of the first copy of each kept page, then `/StructParent` of its annotations, then `/ParentTreeNextKey`.
+  - A page selected twice shares one content stream, so it shares one set of MCIDs. Only its first copy is tagged; later copies are untagged content.
+  - It is written as a flat `/Nums` array.
+- **`/RoleMap` and `/ClassMap`** are merged. On a clash the first input wins, and the input gets a `dropped-struct-tree` notice naming the count.
+- **`/IDTree` is not rebuilt.** Elements keep their `/ID`, but lookup by ID is lost. It is rarely used, and it can be added if a reader needs it.
+- **`/MarkInfo << /Marked true >>`** is set only when every input is marked as tagged. A partly tagged output is not claimed as tagged.
+- `dropped-struct-tree` now also means an unreadable `/StructTreeRoot`, which is dropped.
+- **Check:** for all 23 tagged files in the corpus, pdf.js's per-page structure tree (`getStructTree`) of a whole merge, an odd-pages merge and a file merged with itself is identical to the original's matching pages. qpdf passes on every output.
+
+## D36 — Lossy compress: CMYK, Indexed and bilevel images
+Amends D23.
+- **CMYK** (DeviceCMYK, or ICCBased with N = 4), 8-bit, from Flate or DCT, is downsampled and re-encoded as CMYK JPEG.
+  - Black-box tests show pdf.js and Ghostscript both take a CMYK JPEG's stored samples as they are, Adobe APP14 marker or not. So the output stores exactly the source's samples: the Flate values, or the source JPEG's stored values. The encoder's own inversion is undone.
+  - A `/Decode` array is linear, so it survives averaging and is kept. This covers Adobe inverted CMYK, which carries `[1 0 1 0 1 0 1 0]`.
+  - Skipped:
+    - YCCK sources (Adobe transform 2), which the decoder can't convert
+    - CMYK JPEGs whose components have different sampling factors, because the decoder asserts on them and D14 forbids panics; checked from the SOF header before decoding
+  - Output is always 4:4:4.
+- **Indexed** over gray, RGB or CMYK bases, 1/2/4/8-bit, Flate only.
+  - Indices are expanded through the lookup table to base colours, then go through the same downsample → JPEG path. `/ColorSpace` becomes the base and `/BitsPerComponent` becomes 8.
+  - The "already compresses well, so it is line art" guard compares against the packed index size.
+  - A custom `/Decode` is still skipped.
+- **Bilevel** (1-bit gray, and image masks), unfiltered or Flate, is re-encoded as CCITT Group 4 (`/K -1`) with Quire's own T.6 encoder (`ccitt.rs`, written from the ITU-T recommendation).
+  - Sample 0 is coded as black (the `/BlackIs1 false` default), so samples and any `/Decode` are unchanged. The encoding is lossless.
+  - It is kept only when smaller than the current data.
+  - Bilevel images are never resampled, because downsampling a scan to fewer 1-bit pixels loses legibility for little gain.
+  - JBIG2 is not written: the generic-region arithmetic coder is a much larger job for a further ~2× on scans.
+- **Check:**
+  - The G4 encoder round-trips 300 random images (runs 1 to 3000, many repeated rows) exactly through libtiff (via PIL).
+  - A synthetic page with all four kinds renders identically in Ghostscript and pdf.js for the bilevel images. CMYK has mean error under 3/255, and Indexed differs only where the palette is noisy.
+  - On tier A+B, three files shrink (a CMYK sample 444 → 225 KB, a 1-bit grayscale sample 40 → 14 KB), lossy output is 3.4% smaller overall, and the D19 visual and text checks still pass.
+- **pdf.js note:** pdf.js decodes CCITT through its JBIG2 WASM module, so an app must pass `wasmUrl` (the harness already does) or CCITT images, including ones Quire didn't write, render blank.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

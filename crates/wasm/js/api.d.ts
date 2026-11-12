@@ -52,12 +52,21 @@ export interface SaveOptions {
    */
   compress?: boolean;
   /**
-   * Lossy image recompression (D23). Images drawn at more than `maxDpi`
-   * are downsampled, and photo-like images are re-encoded as JPEG at
-   * `quality`, each only when the result is smaller. `true` uses the
-   * defaults. Default false (image data is never changed).
+   * Lossy image recompression (D23, D36). Images drawn at more than
+   * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
+   * Indexed over those) are re-encoded as JPEG at `quality`, each only
+   * when the result is smaller. 1-bit images and image masks are
+   * re-encoded losslessly as CCITT G4 when smaller, never resampled.
+   * `true` uses the defaults. Default false (image data is never changed).
    */
   images?: boolean | ImageOptions;
+  /**
+   * Incremental update: the original bytes are kept and only changed or
+   * new objects are appended (keeps existing signatures intact). Cannot be
+   * combined with `compress` or `images`; `xref` is ignored. Encrypted or
+   * repaired files throw `unsupported` (save without it instead).
+   */
+  incremental?: boolean;
 }
 
 export interface ImageOptions {
@@ -81,9 +90,43 @@ export class Pdf implements Disposable {
    * top-level field whose name an earlier input already used is renamed
    * `name_2`, `name_3`, … (`renamed-fields` notice). Attachments are kept
    * (clashing names get the same suffix, `renamed-attachments` notice).
-   * Document JavaScript and the structure tree are dropped with notices.
+   * Signed signature fields are kept empty, since merging invalidates the
+   * signatures (`cleared-signatures` notice); XFA data is dropped.
+   * Document JavaScript is dropped with a notice. The structure tree
+   * (tagging) is kept, pruned to the selected pages.
    */
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
+  /**
+   * One page per image (JPEG or PNG), in order. JPEGs are embedded as they
+   * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
+   */
+  static fromImages(images: (Uint8Array | ArrayBuffer)[], opts?: ImagesToPdfOptions): Pdf;
+  /** Interactive form fields, in form order. */
+  readonly fields: Field[];
+  /**
+   * Set a form field and regenerate its appearance. Text fields and combo
+   * boxes take a string, check boxes a boolean, radio groups the option
+   * name (or `false` to clear), list boxes a string or an array.
+   * Unknown names, wrong value types and unknown options throw
+   * `invalid-argument`; push buttons and signatures throw `unsupported`.
+   */
+  setField(name: string, value: string | boolean | string[]): void;
+  /** `setField` for each entry. */
+  fill(values: Record<string, string | boolean | string[]>): void;
+  /**
+   * Draw form widgets' appearances into the page content and remove the
+   * widgets and fields: all of them, or the fields named in `fields`.
+   * Hidden widgets and widgets without an appearance are removed without
+   * drawing. Other annotations are untouched; `/AcroForm` goes when no
+   * field is left. Unknown names throw `invalid-argument`.
+   */
+  flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
+  /**
+   * Add a markup annotation with a generated appearance to page `page`
+   * (0-based). Coordinates are PDF points in the page's default user
+   * space (origin bottom-left of the media box, before rotation).
+   */
+  addAnnotation(page: number, spec: AnnotationSpec): void;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -101,6 +144,73 @@ export function merge(
 export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions },
+): { bytes: Uint8Array; warnings: Warning[] };
+
+type Pt = [number, number];
+type Rect = [number, number, number, number];
+
+/** Options shared by every annotation type. */
+export interface AnnotationCommon {
+  /** Stroke/text colour, `[r, g, b]` 0–1. Default yellow `[1, 0.82, 0]`. */
+  color?: [number, number, number];
+  /** Interior colour (square, circle, polygon; background for freetext). */
+  fill?: [number, number, number];
+  /** 0–1, default 1. */
+  opacity?: number;
+  /** Border width in points, default 1. */
+  width?: number;
+  author?: string;
+  /** Comment text shown in the viewer's popup. */
+  contents?: string;
+  /** Modification date: a `Date` (written in UTC) or a PDF date string. */
+  date?: Date | string;
+}
+
+export type AnnotationSpec = AnnotationCommon & (
+  | { type: "note"; at: Pt }
+  /** `quads`: 8 numbers each (upper-left, upper-right, lower-left, lower-right), or axis-aligned `rects`. */
+  | { type: "highlight" | "underline" | "strikeout"; quads?: number[][]; rects?: Rect[] }
+  | { type: "ink"; paths: Pt[][] }
+  | { type: "square" | "circle"; rect: Rect }
+  | { type: "line"; from: Pt; to: Pt }
+  | { type: "polygon" | "polyline"; points: Pt[] }
+  /** Helvetica, wrapped to the box; `fontSize` default 12. */
+  | { type: "freetext"; rect: Rect; text: string; fontSize?: number }
+);
+
+export interface Field {
+  /** Fully qualified name (`parent.child`). */
+  name: string;
+  kind: "text" | "checkbox" | "radio" | "button" | "combo" | "list" | "signature" | "unknown";
+  /** Text, selected option(s), or the on-state of a checked box / chosen radio. Empty when unset. */
+  value: string[];
+  /** Choice export values, or the on-state names of a check box / radio group. */
+  options: string[];
+  readOnly: boolean;
+  required: boolean;
+  maxLen?: number;
+}
+
+export interface ImagesToPdfOptions {
+  /**
+   * `"image"` (default): each page is the image's size at its resolution.
+   * A paper name or `[width, height]` in points: the image is scaled to fit
+   * inside the margins and centred, and the page turns to match the
+   * image's orientation.
+   */
+  pageSize?: "image" | "a4" | "a3" | "a5" | "letter" | "legal" | [width: number, height: number];
+  /** Margin on every side, in points. Default 0. */
+  margin?: number;
+  /** Resolution for images that do not state one (pixels per inch). Default 96. */
+  dpi?: number;
+  strict?: boolean;
+  limits?: Partial<Limits>;
+}
+
+/** One-shot images → PDF (`Pdf.fromImages`, save, free). */
+export function imagesToPdf(
+  images: (Uint8Array | ArrayBuffer)[],
+  opts?: ImagesToPdfOptions & SaveOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 export function version(): string;
