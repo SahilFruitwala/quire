@@ -11,7 +11,7 @@ Use **`wasm-bindgen` 0.2.130 with `wasm-bindgen-cli` called directly from a smal
 - Vite 8 and webpack 5 both bundle this layout with zero configuration (verified by building).
 - `free()` and `[Symbol.dispose]` are generated for every exported struct by default; `using` works (verified in Node 26).
 - Size: `opt-level = "s"`, fat LTO, `codegen-units = 1`, then `wasm-opt`. Never set `strip = true` (it breaks `wasm-opt`, verified).
-- **Update (v0.9.x, #85):** the build now uses `opt-level = 2` and `wasm-opt -O3`. On 28 ebooks, compress was 15% faster than with `"s"` + `-Oz` (536 vs 632 ms), and the wasm grew from 1,108,235 to 1,273,682 bytes (+15%; 461 → 513 KB gzipped). `opt-level = 3` was no faster and 41 KB larger, and `"s"` + `-O3` gained only 1%.
+- **Update (v0.9.x, #85):** the build now uses `opt-level = 2` and `wasm-opt -O3`. On 28 ebooks, compress was 15% faster than with `"s"` + `-Oz` (536 vs 632 ms), and the wasm grew from 1,108,235 to 1,273,682 bytes (+15%; 461 → 513 KB gzipped). `opt-level = 3` was no faster and 41 KB larger, and `"s"` + `-O3` gained only 1%. Adding the miniz decoder back as a redo path for corrupt streams (#86) makes it 1,291,600 bytes.
 
 Why not `wasm-pack`: it is maintained again, but it builds one target per run and generates a single-target `package.json`. A package that serves Node, bundlers and browsers needs a hand-written `package.json` anyway, so `wasm-pack` only adds an extra version-coupled tool that downloads `wasm-bindgen` and `wasm-opt` behind the scenes.
 
