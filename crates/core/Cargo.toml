@@ -16,6 +16,7 @@ zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 zune-core = { version = "0.4", default-features = false, features = ["std"] }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 stringprep = { version = "0.1", default-features = false }
+zlib-rs = { version = "0.6.8", optional = true, default-features = false, features = ["rust-allocator"] }
 
 [dev-dependencies]
 sha2 = { version = "0.10", default-features = false }
@@ -28,3 +29,7 @@ expect_used = "deny"
 indexing_slicing = "deny"
 panic = "deny"
 arithmetic_side_effects = "warn"
+
+[features]
+# Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
+zlib-rs = ["dep:zlib-rs"]

@@ -18,6 +18,7 @@ v1: Structure (merge, split, extract, organize), Writing (images→PDF, sign, fi
 ## D6 — Success criteria (benchmarked vs MuPDF-WASM on a fixed corpus)
 Release blockers: correctness 100% on corpus (opens cleanly in Acrobat/Chrome/pdf.js, pages & content preserved); robustness ≥ MuPDF on malformed files.
 Tracked goals: speed ≤ MuPDF on merge/split/extract (500 pages); compress ratio within 5% at equal quality; WASM bundle < 2 MB (MuPDF ≈ 10 MB).
+  - *Amended 2026-11-13 (#85):* compress speed is tracked too: lossless compress (open + save) ≤ MuPDF `garbage=deduplicate,compress,objstms` time, per file and in total. It was measured in wasm (Node, best of 3) on a 28-ebook set, with MuPDF 1.28.6 as a black box (D7). With font subsetting off, Quire takes 540 ms in total against MuPDF's 3920 ms, and MuPDF is faster on 0 of 28 books; sizes are 83.0% vs 83.2%. With subsetting on, Quire takes 808 ms, and MuPDF is still faster on most small books, because the subset walk reads every page's content. The bundle trade for speed (opt-level 2, `wasm-opt -O3`, zlib-rs inflate with a miniz redo for corrupt streams: 1.29 MB) stays inside the 2 MB goal.
 
 ## D7 — Clean-room policy
 See `CLEAN_ROOM.md`. No reading copyleft PDF engine source; spec + permissive code only; `cargo deny` license gate in CI.

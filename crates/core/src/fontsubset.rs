@@ -348,6 +348,8 @@ impl<'d> Walker<'d> {
         // Array being built (TJ), and nesting of dictionaries.
         let mut arr: Option<Vec<RawStr<'_>>> = None;
         let mut dict_depth = 0usize;
+        // Decoded text string, reused across operators.
+        let mut text: Vec<u8> = Vec::new();
         loop {
             let Some(tok) = sc.next() else {
                 self.unsafe_all(&fonts, font);
@@ -411,14 +413,15 @@ impl<'d> Walker<'d> {
                             if font.is_some_and(|f| !self.candidates.contains(&f)) => {}
                         b"Tj" | b"'" | b"\"" => {
                             if let Some(Operand::Str(s)) = ops.last() {
-                                let s = s.decode();
-                                self.show(font, &s, &fonts);
+                                s.decode_into(&mut text);
+                                self.show(font, &text, &fonts);
                             }
                         }
                         b"TJ" => {
                             if let Some(Operand::Strs(a)) = ops.last() {
-                                for s in a.iter().map(RawStr::decode).collect::<Vec<_>>() {
-                                    self.show(font, &s, &fonts);
+                                for s in a {
+                                    s.decode_into(&mut text);
+                                    self.show(font, &text, &fonts);
                                 }
                             }
                         }
@@ -491,10 +494,12 @@ enum RawStr<'a> {
 }
 
 impl RawStr<'_> {
-    fn decode(&self) -> Vec<u8> {
+    /// Decoded bytes, into `out` (cleared first) to reuse its allocation.
+    fn decode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
         match self {
-            RawStr::Lit(b) => decode_literal(b),
-            RawStr::Hex(b) => decode_hex(b),
+            RawStr::Lit(b) => decode_literal_into(b, out),
+            RawStr::Hex(b) => decode_hex_into(b, out),
         }
     }
 }
@@ -702,21 +707,21 @@ fn hex_val(c: u8) -> Option<u8> {
 }
 
 /// Hex string body: whitespace ignored, an odd last digit padded with 0.
-fn decode_hex(raw: &[u8]) -> Vec<u8> {
-    let digits: Vec<u8> = raw.iter().filter_map(|c| hex_val(*c)).collect();
-    digits
-        .chunks(2)
-        .map(|p| match p {
-            [h, l] => (h << 4) | l,
-            [h] => h << 4,
-            _ => 0,
-        })
-        .collect()
+fn decode_hex_into(raw: &[u8], out: &mut Vec<u8>) {
+    let mut high: Option<u8> = None;
+    for d in raw.iter().filter_map(|c| hex_val(*c)) {
+        match high.take() {
+            Some(h) => out.push((h << 4) | d),
+            None => high = Some(d),
+        }
+    }
+    if let Some(h) = high {
+        out.push(h << 4);
+    }
 }
 
 /// Literal string body with escapes resolved (ISO 32000 7.3.4.2).
-fn decode_literal(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
+fn decode_literal_into(raw: &[u8], out: &mut Vec<u8>) {
     let mut i = 0usize;
     while let Some(&b) = raw.get(i) {
         i = i.saturating_add(1);
@@ -764,7 +769,6 @@ fn decode_literal(raw: &[u8]) -> Vec<u8> {
             other => out.push(other),
         }
     }
-    out
 }
 
 /// Glyphs a simple TrueType font can draw for `code`: the union of every
@@ -952,6 +956,10 @@ fn worth_subsetting(font: &ttf::Font<'_>, keep: &BTreeSet<u16>, len: usize) -> b
 
 /// Content walked between checks for programs that can no longer shrink.
 const PRUNE_EVERY: usize = 1 << 20;
+/// Pages between the ones walked first (see `plan`).
+const PAGE_STRIDE: usize = 16;
+/// Content walked before the first such check.
+const FIRST_PRUNE: usize = 64 << 10;
 /// Most content bytes walked per font byte that subsetting could still
 /// save, once that saving is under 1% of the file. A saving that matters
 /// for the file is always worth the walk; a few kilobytes of a long book
@@ -1088,14 +1096,27 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         blocked: HashSet::new(),
         candidates,
     };
-    let mut next_prune = PRUNE_EVERY;
-    for page in &tree.pages {
+    // Checks start early and double up to `PRUNE_EVERY`: most books show
+    // every glyph of their fonts within the first few pages, and a short
+    // book never reaches the first check otherwise.
+    let mut next_prune = FIRST_PRUNE;
+    // Every PAGE_STRIDE-th page first, then the rest: the sets collected
+    // are the same in any order, but a sample spread over the whole book
+    // finds a font's rarer glyphs (chapter titles, front and back matter)
+    // early, so programs that cannot shrink are dropped sooner.
+    let n = tree.pages.len();
+    let order = (0..n)
+        .step_by(PAGE_STRIDE)
+        .chain((0..n).filter(|i| i % PAGE_STRIDE != 0));
+    for page in order.filter_map(|i| tree.pages.get(i)) {
         // Glyph sets only grow and unsafe fonts stay unsafe, so a program
         // that cannot shrink now never will: stop walking for it, and stop
         // the whole walk once none is left (most books use nearly every
         // glyph of their embedded subsets).
         if w.walked >= next_prune {
-            next_prune = w.walked.saturating_add(PRUNE_EVERY);
+            next_prune = w
+                .walked
+                .saturating_add(w.walked.clamp(FIRST_PRUNE, PRUNE_EVERY));
             let mut still = 0usize;
             for (prog, fonts) in &users {
                 if blocked.contains(prog) {
@@ -1134,13 +1155,10 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         }
         let res = w.dict(page.dict.get(b"Resources"));
         let relevant = w.relevant(res.as_ref(), None, &w.font_ids(res.as_ref()));
-        let mut content = Vec::new();
+        let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut add = |o: &Object, ok: &mut bool| match doc.resolve(o) {
             Ok(Object::Stream(s)) => match doc.decoded(s) {
-                Ok(d) => {
-                    content.extend_from_slice(&d);
-                    content.push(b'\n');
-                }
+                Ok(d) => parts.push(d),
                 Err(_) => *ok = false,
             },
             Ok(Object::Null) => {}
@@ -1154,21 +1172,35 @@ pub(crate) fn plan(doc: &Document) -> Plan {
             .filter(|_| relevant)
         {
             Some(Ok(Object::Array(a))) => {
-                for o in a.clone() {
-                    add(&o, &mut ok);
+                for o in a {
+                    add(o, &mut ok);
                 }
             }
-            Some(Ok(other)) => {
-                let other = other.clone();
-                add(&other, &mut ok);
-            }
+            Some(Ok(other)) => add(other, &mut ok),
             _ => {}
         }
         if !ok {
             let fonts = w.fonts_of(res.as_ref());
             w.unsafe_all(&fonts, None);
         }
-        w.walk(&content, res.as_ref(), None, 0);
+        // The parts are walked as one stream, each ended by a newline (a
+        // token may not span two parts). A single part, the common case,
+        // is walked in place: no trailing whitespace changes its tokens.
+        match parts.as_slice() {
+            [one] => {
+                w.walked = w.walked.saturating_add(1);
+                w.walk(one, res.as_ref(), None, 0);
+            }
+            _ => {
+                let len = parts.iter().map(|p| p.len().saturating_add(1)).sum();
+                let mut content = Vec::with_capacity(len);
+                for p in &parts {
+                    content.extend_from_slice(p);
+                    content.push(b'\n');
+                }
+                w.walk(&content, res.as_ref(), None, 0);
+            }
+        }
         // Annotation appearances (every state of N, R and D).
         if let Ok(Object::Array(annots)) =
             doc.resolve(page.dict.get(b"Annots").unwrap_or(&Object::Null))

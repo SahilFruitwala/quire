@@ -16,7 +16,9 @@ quire-pdf = { path = "crates/core" }
 
 [profile.wasm-release]
 inherits = "release"
-opt-level = "s"
+# Speed over size (#85): on 28 books, opt-level 2 + wasm-opt -O3 compresses
+# ~15% faster than "s" + -Oz for ~15% more wasm (3 is no faster, 41 KB larger).
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "abort"

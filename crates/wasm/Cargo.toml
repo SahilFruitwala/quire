@@ -12,5 +12,6 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-quire-pdf.workspace = true
+# zlib-rs inflate: ~7% faster compress in wasm for +21 KB (#86).
+quire-pdf = { workspace = true, features = ["zlib-rs"] }
 wasm-bindgen = "=0.2.130" # must equal the wasm-bindgen-cli version exactly
