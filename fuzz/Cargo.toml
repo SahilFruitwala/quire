@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-quire-pdf = { path = "../crates/core" }
+quire-pdf = { path = "../crates/core", features = ["zlib-rs"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [[bin]]
 name = "parse_object"
@@ -42,6 +43,13 @@ bench = false
 [[bin]]
 name = "merge"
 path = "fuzz_targets/merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
 test = false
 doc = false
 bench = false

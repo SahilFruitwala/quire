@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge]
+        target: [parse_object, xref, document, save, merge, inflate]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)

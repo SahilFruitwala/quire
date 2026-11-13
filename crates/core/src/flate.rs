@@ -1,14 +1,13 @@
-//! Capped Flate (zlib) decoding over `miniz_oxide`, or `zlib-rs` with the
-//! `zlib-rs` feature (#86; deflate always uses miniz) (research: flate-crate).
+//! Capped Flate (zlib) decoding over `miniz_oxide` (research: flate-crate).
+//! With the `zlib-rs` feature (#86), zlib-rs decodes first (faster) and
+//! miniz_oxide only redoes streams zlib-rs finds corrupt; deflate always
+//! uses miniz.
 //!
 //! Memory is bounded by `cap` plus one 32 KiB chunk whatever the input
 //! claims, and truncated or corrupt input still yields partial output.
 
-use miniz_oxide::DataFormat;
-#[cfg(not(feature = "zlib-rs"))]
 use miniz_oxide::inflate::stream::{InflateState, inflate};
-#[cfg(not(feature = "zlib-rs"))]
-use miniz_oxide::{MZError, MZFlush, MZStatus};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 /// How decoding ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +23,14 @@ pub enum End {
 
 const CHUNK: usize = 32 * 1024;
 
+/// zlib-rs decoding of a zlib stream. Agrees with `miniz_format` on valid
+/// and truncated streams; on corrupt data it can stop earlier (it is
+/// stricter, e.g. about distances before the start of the output), so
+/// `inflate_capped` redoes those with miniz.
 #[cfg(feature = "zlib-rs")]
-fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
+fn zlib_rs_format(input: &[u8], cap: usize) -> (Vec<u8>, End) {
     use zlib_rs::{Inflate, InflateFlush, Status};
-    let mut state = Inflate::new(matches!(format, DataFormat::Zlib), 15);
+    let mut state = Inflate::new(true, 15);
     let mut out = Vec::new();
     let mut chunk = vec![0u8; CHUNK];
     let mut rest = input;
@@ -56,8 +59,7 @@ fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End
     }
 }
 
-#[cfg(not(feature = "zlib-rs"))]
-fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
+fn miniz_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
     let mut state = InflateState::new_boxed(format);
     let mut out = Vec::new();
     let mut chunk = vec![0u8; CHUNK];
@@ -87,9 +89,21 @@ fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End
 /// Inflate zlib data, falling back to raw deflate when the zlib header is
 /// broken and nothing was produced (a known real-world deviation).
 pub fn inflate_capped(input: &[u8], cap: usize) -> (Vec<u8>, End) {
-    let (out, end) = inflate_format(input, DataFormat::Zlib, cap);
+    #[cfg(feature = "zlib-rs")]
+    {
+        // Redone with miniz: corrupt streams, and streams that produced
+        // nothing before running out (where miniz may report Corrupt), so
+        // results match the miniz-only build exactly.
+        let fast = zlib_rs_format(input, cap);
+        match fast.1 {
+            End::Corrupt => {}
+            End::Truncated if fast.0.is_empty() => {}
+            _ => return fast,
+        }
+    }
+    let (out, end) = miniz_format(input, DataFormat::Zlib, cap);
     if end == End::Corrupt && out.is_empty() {
-        let (raw, raw_end) = inflate_format(input, DataFormat::Raw, cap);
+        let (raw, raw_end) = miniz_format(input, DataFormat::Raw, cap);
         if !raw.is_empty() {
             return (raw, raw_end);
         }
