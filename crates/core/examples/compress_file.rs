@@ -1,15 +1,15 @@
-//! `compress_file <in.pdf> <out.pdf> [nofonts]`: lossless compress (D22, D41).
+//! `compress_file <in.pdf> <out.pdf> [fonts]`: lossless compress (D22, D41).
 use quire_pdf::{Document, OpenOptions, SaveOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (Some(input), Some(output)) = (args.get(1), args.get(2)) else {
-        eprintln!("usage: compress_file <in.pdf> <out.pdf> [nofonts]");
+        eprintln!("usage: compress_file <in.pdf> <out.pdf> [fonts]");
         std::process::exit(2);
     };
     let opts = SaveOptions {
         compress: true,
-        subset_fonts: args.get(3).map(String::as_str) != Some("nofonts"),
+        subset_fonts: args.get(3).map(String::as_str) == Some("fonts"),
         ..SaveOptions::default()
     };
     let data = std::fs::read(input).unwrap_or_default();

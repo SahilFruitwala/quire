@@ -364,17 +364,19 @@ test("saveTo: begin is optional, incremental works, errors pass through", () => 
   assert.ok(pdf.save().length > 0);
 });
 
-test("compress subsets embedded TrueType fonts; subsetFonts: false keeps them (D41)", () => {
+test("compress keeps fonts by default; subsetFonts: true subsets them (D41)", () => {
   const input = corpus("fonts-truetype-simple.pdf");
-  const on = compress(input).bytes;
-  const off = compress(input, { subsetFonts: false }).bytes;
+  const on = compress(input, { subsetFonts: true }).bytes;
+  const off = compress(input).bytes;
+  assert.equal(compress(input, { subsetFonts: false }).bytes.length, off.length);
   assert.ok(on.length * 2 < off.length, `${on.length} vs ${off.length}`);
   using pdf = Pdf.open(input);
-  assert.equal(pdf.save({ compress: true, subsetFonts: false }).length, off.length);
+  assert.equal(pdf.save({ compress: true }).length, off.length);
+  assert.equal(pdf.save({ compress: true, subsetFonts: true }).length, on.length);
   throwsCode(() => pdf.save({ compress: true, subsetFonts: "yes" }), "invalid-argument");
   // The form's font is never subset.
   const form = corpus("fonts-truetype-acroform.pdf");
-  assert.equal(compress(form).bytes.length, compress(form, { subsetFonts: false }).bytes.length);
+  assert.equal(compress(form, { subsetFonts: true }).bytes.length, compress(form).bytes.length);
 });
 
 test("rotate and delete pages in place (D42)", () => {
