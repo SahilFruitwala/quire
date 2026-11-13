@@ -542,7 +542,15 @@ pub(super) fn unique_name(base: &[u8], taken: impl Fn(&[u8]) -> bool) -> Vec<u8>
 
 /// Build a balanced page tree under object 2 and write the leaves.
 pub(crate) fn build_tree(out: &mut Document, leaves: Vec<(ObjId, Dict)>) -> Result<()> {
-    let root = ObjId::new(2, 0);
+    build_tree_at(out, ObjId::new(2, 0), leaves)
+}
+
+/// [`build_tree`] with the root at `root` (an existing or new object).
+pub(crate) fn build_tree_at(
+    out: &mut Document,
+    root: ObjId,
+    leaves: Vec<(ObjId, Dict)>,
+) -> Result<()> {
     // Each level: (node id, leaf count).
     let mut level: Vec<(ObjId, usize)> = leaves.iter().map(|(id, _)| (*id, 1)).collect();
     let mut parent_of: BTreeMap<ObjId, ObjId> = BTreeMap::new();

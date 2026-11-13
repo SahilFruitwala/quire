@@ -135,6 +135,19 @@ export class Pdf implements Disposable {
    */
   addAnnotation(page: number, spec: AnnotationSpec): void;
   /**
+   * Rotate the selected pages clockwise by `degrees` (a multiple of 90;
+   * negative turns counter-clockwise), added to each page's current
+   * rotation. A page listed twice turns once.
+   */
+  rotate(pages: PageSelection, degrees: number): void;
+  /**
+   * Delete the selected pages; at least one must remain. Links, outline
+   * entries and named destinations that pointed at a deleted page go
+   * nowhere afterwards; content only deleted pages used drops out of the
+   * next save.
+   */
+  deletePages(pages: PageSelection): void;
+  /**
    * Sign (PAdES B-B, or B-T with `timestamp`) as an incremental update, so
    * earlier signatures stay valid. Resolves to the signed file; this Pdf is
    * unchanged. Throws `unsupported` for encrypted or repaired files, which

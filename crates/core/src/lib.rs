@@ -24,6 +24,7 @@ mod md5;
 pub mod merge;
 pub mod object;
 pub mod objstm;
+pub mod organize;
 pub mod pagetree;
 pub mod parser;
 pub mod sign;
