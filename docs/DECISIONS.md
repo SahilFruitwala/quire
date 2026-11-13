@@ -402,5 +402,16 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
   - In single-process benchmark runs, MuPDF sometimes fails to reopen outputs late in the run, in both modes. A fresh MuPDF process reopens every subset output (996 of 997; the other has no pages in the original either).
 - **Size:** +83 KB raw WASM (1,087 KB).
 
+## D42 — Organize: rotate and delete pages in place (#45)
+- **API:** `pdf.rotate(pages, degrees)` and `pdf.deletePages(pages)` on the handle; core `Document::rotate_pages` and `Document::delete_pages` (0-based indices). `pages` is a `PageSelection`, 1-based like merge's (`"1,3-5"` or `[1, 3]`). Reordering stays with merge's page selection.
+- **In place, not a rebuild.** Both are ordinary overlay edits, like fill and annotate. Later edits, a full save and an incremental save or signature (D29, D38) all see them, and the original bytes stay the prefix of an incremental save. Building a new document through merge would have lost the original bytes, so `sign()` and incremental save would no longer work on the handle.
+- **Rotate:** `degrees` must be a multiple of 90; negative turns counter-clockwise. The turn adds to the page's current rotation, inherited or not, and the result (0, 90, 180 or 270) is written on the page itself. An off-grid `/Rotate` (invalid, §7.7.3.3) is read as the multiple of 90 below it. A page listed twice turns once.
+- **Delete:**
+  - At least one page must remain.
+  - The kept pages get a new balanced page tree (merge's builder), and inherited attributes are copied onto each kept page, since the old intermediate nodes become unreachable and drop out of the save (D15).
+  - Each deleted page object becomes null. References to it from outline entries, links, named destinations or structure elements then resolve to null: a destination that goes nowhere, which viewers ignore. A form field whose only widget was on a deleted page keeps its value but has no visible widget.
+  - Content used only by deleted pages drops out of the next save.
+- **Checked on:** every unencrypted file with 2+ pages among the 1,284 corpus files, 28 books and 9 tax forms (797 files): rotate the first and last pages, delete a middle one, save and reopen. All page counts are correct, and `qpdf --check` reports no errors. The same 7 files warn with or without the edits (problems already in the source files).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

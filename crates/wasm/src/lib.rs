@@ -364,6 +364,31 @@ impl RawPdf {
         Ok(RawSignature { inner: Some(p) })
     }
 
+    /// Rotate the selected pages (1-based `spec` or `list`, see
+    /// [`selection`]) clockwise by `degrees`, a multiple of 90 (D42).
+    pub fn rotate(
+        &mut self,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        degrees: i32,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        self.doc_mut()?
+            .rotate_pages(&pages, i64::from(degrees))
+            .map_err(js_err)
+    }
+
+    /// Delete the selected pages (1-based `spec` or `list`) (D42).
+    #[wasm_bindgen(js_name = deletePages)]
+    pub fn delete_pages(
+        &mut self,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        self.doc_mut()?.delete_pages(&pages).map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();
@@ -549,25 +574,7 @@ impl RawMerge {
         spec: Option<String>,
         list: Option<Vec<u32>>,
     ) -> Result<(), JsValue> {
-        let pages = match (spec, list) {
-            (Some(spec), _) => {
-                let count = pdf.doc.page_tree().map_err(js_err)?.pages.len();
-                Some(quire_pdf::parse_page_ranges(&spec, count).map_err(js_err)?)
-            }
-            (None, Some(list)) => Some(
-                list.iter()
-                    .map(|&n| {
-                        (n as usize).checked_sub(1).ok_or_else(|| {
-                            js_err(Error::new(
-                                ErrorKind::InvalidArgument,
-                                "page numbers are 1-based",
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            (None, None) => None,
-        };
+        let pages = selection(&pdf.doc, spec, list)?;
         self.inputs
             .push((Rc::clone(&pdf.doc), Rc::clone(&pdf.inherited), pages));
         Ok(())
@@ -593,6 +600,51 @@ impl RawMerge {
             inherited: Rc::from(inherited),
         })
     }
+}
+
+impl RawPdf {
+    /// The document for an edit; fails while a pending merge holds it.
+    fn doc_mut(&mut self) -> Result<&mut Document, JsValue> {
+        Rc::get_mut(&mut self.doc).ok_or_else(|| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "this Pdf is in use by a pending merge",
+            ))
+        })
+    }
+}
+
+fn no_pages() -> JsValue {
+    js_err(Error::new(ErrorKind::InvalidArgument, "no pages selected"))
+}
+
+/// A page selection from JS: `spec` a 1-based range string, `list` 1-based
+/// page numbers, at most one given; `None` when neither is (all pages).
+/// Returns 0-based indices.
+fn selection(
+    doc: &Document,
+    spec: Option<String>,
+    list: Option<Vec<u32>>,
+) -> Result<Option<Vec<usize>>, JsValue> {
+    Ok(match (spec, list) {
+        (Some(spec), _) => {
+            let count = doc.page_tree().map_err(js_err)?.pages.len();
+            Some(quire_pdf::parse_page_ranges(&spec, count).map_err(js_err)?)
+        }
+        (None, Some(list)) => Some(
+            list.iter()
+                .map(|&n| {
+                    (n as usize).checked_sub(1).ok_or_else(|| {
+                        js_err(Error::new(
+                            ErrorKind::InvalidArgument,
+                            "page numbers are 1-based",
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        (None, None) => None,
+    })
 }
 
 fn build_limits(v: Option<&[f64]>) -> Result<Limits, JsValue> {

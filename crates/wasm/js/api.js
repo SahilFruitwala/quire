@@ -137,6 +137,11 @@ function pagesArgs(pages) {
   throw invalid("pages must be a range string or an array of page numbers");
 }
 
+function requiredPages(pages) {
+  if (pages === undefined) throw invalid("pages are required");
+  return pagesArgs(pages);
+}
+
 const PAPER = { a4: [595.276, 841.89], letter: [612, 792], legal: [612, 1008], a3: [841.89, 1190.551], a5: [419.528, 595.276] };
 const IMAGES_KEYS = ["pageSize", "margin", "dpi", "strict", "limits"];
 
@@ -305,6 +310,31 @@ export class Pdf {
       str(spec.author, "author"), str(spec.contents, "contents"), date,
       spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
     ));
+  }
+
+  /**
+   * Rotate the selected pages clockwise by `degrees`, a multiple of 90
+   * (negative turns counter-clockwise), on top of their current rotation
+   * (D42). `pages` is a 1-based range string ("1,3-5") or array.
+   */
+  rotate(pages, degrees) {
+    const r = this.#live();
+    if (!Number.isInteger(degrees) || degrees % 90 !== 0 || Math.abs(degrees) > 0x7fffffff) {
+      throw invalid("degrees must be an integer multiple of 90");
+    }
+    const [spec, list] = requiredPages(pages);
+    call(() => r.rotate(spec, list, degrees));
+  }
+
+  /**
+   * Delete the selected pages (D42). `pages` is a 1-based range string or
+   * array; at least one page must remain. Links, outline entries and named
+   * destinations that pointed at a deleted page go nowhere afterwards.
+   */
+  deletePages(pages) {
+    const r = this.#live();
+    const [spec, list] = requiredPages(pages);
+    call(() => r.deletePages(spec, list));
   }
 
   /**

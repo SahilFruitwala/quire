@@ -376,3 +376,47 @@ test("compress subsets embedded TrueType fonts; subsetFonts: false keeps them (D
   const form = corpus("fonts-truetype-acroform.pdf");
   assert.equal(compress(form).bytes.length, compress(form, { subsetFonts: false }).bytes.length);
 });
+
+test("rotate and delete pages in place (D42)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 6 0 R] /Count 3 /MediaBox [0 0 300 400]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Page /Parent 6 0 R /Contents 7 0 R>>",
+    "<</Type /Page /Parent 6 0 R>>",
+    "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 /Rotate 90>>",
+    "<</Length 0>>\nstream\n\nendstream",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  using pdf = Pdf.open(orig);
+  assert.equal(pdf.pageCount, 3);
+
+  // Page 2 inherits /Rotate 90; a quarter turn makes it 180. Page 1 had none.
+  pdf.rotate([2, 2], 90);
+  pdf.rotate("1", -90);
+  const rotated = text(pdf.save({ xref: "classic" }));
+  assert.match(rotated, /\/Rotate 180/);
+  assert.match(rotated, /\/Rotate 270/);
+
+  pdf.deletePages("3");
+  assert.equal(pdf.pageCount, 2);
+  // Page 2 moved out of the node that carried /Rotate and /MediaBox: both
+  // are now on the page itself.
+  using back = Pdf.open(pdf.save(), { strict: true });
+  assert.equal(back.pageCount, 2);
+  const flat = text(pdf.save({ xref: "classic" }));
+  assert.equal((flat.match(/\/MediaBox \[0 0 300 400\]/g) ?? []).length >= 2, true);
+
+  // Still an ordinary edit: an incremental save keeps the original bytes.
+  const inc = pdf.save({ incremental: true });
+  assert.deepEqual(inc.subarray(0, orig.length), orig);
+  using inc2 = Pdf.open(inc);
+  assert.equal(inc2.pageCount, 2);
+
+  throwsCode(() => pdf.rotate("1", 45), "invalid-argument");
+  throwsCode(() => pdf.rotate(undefined, 90), "invalid-argument");
+  throwsCode(() => pdf.rotate([3], 90), "invalid-argument");
+  throwsCode(() => pdf.deletePages("1-2"), "invalid-argument");
+  throwsCode(() => pdf.deletePages([0]), "invalid-argument");
+  assert.equal(pdf.pageCount, 2);
+});
