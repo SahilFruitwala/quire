@@ -39,7 +39,7 @@ pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::FlattenReport;
-pub use images::ImageOptions;
+pub use images::{ImageJob, ImageOptions, run_image_job};
 pub use limits::Limits;
 pub use merge::{MergeInput, merge};
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};

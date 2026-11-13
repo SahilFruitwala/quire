@@ -8,9 +8,9 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageOptions,
-    ImagesOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize, PreparedSignature,
-    SaveOptions, SignOptions, Sink, Warning,
+    AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageJob,
+    ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize,
+    PreparedSignature, SaveOptions, SignOptions, Sink, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -173,7 +173,7 @@ impl RawPdf {
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge",
+                "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
         doc.set_field(&name, value).map_err(js_err)
@@ -185,7 +185,7 @@ impl RawPdf {
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge",
+                "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
         let r = doc.flatten(names.as_deref()).map_err(js_err)?;
@@ -288,7 +288,7 @@ impl RawPdf {
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge",
+                "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
         doc.add_annotation(page as usize, &a)
@@ -357,7 +357,7 @@ impl RawPdf {
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge",
+                "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
         let p = doc.prepare_signature(&opts).map_err(js_err)?;
@@ -415,6 +415,63 @@ impl RawPdf {
         s
     }
 
+    /// The lossy image work of a save with these image options, as jobs
+    /// to run anywhere with [`run_image_job`] (#54).
+    #[wasm_bindgen(js_name = imageJobs)]
+    pub fn image_jobs(&self, image_quality: u8, max_dpi: u32) -> RawImageJobs {
+        let io = ImageOptions {
+            quality: image_quality,
+            max_dpi: (max_dpi > 0).then_some(max_dpi),
+        };
+        let jobs = self.doc.image_jobs(&io);
+        let results = vec![None; jobs.len()];
+        RawImageJobs {
+            _doc: Rc::clone(&self.doc),
+            jobs,
+            results,
+        }
+    }
+
+    /// [`RawPdf::save_to`] with the image work done by `jobs` (#54): each
+    /// job's result, or "keep" where none was set.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = saveToWithImages)]
+    pub fn save_to_with_images(
+        &self,
+        classic: bool,
+        compress: bool,
+        image_quality: u8,
+        max_dpi: u32,
+        subset_fonts: bool,
+        jobs: &RawImageJobs,
+        sink: &JsSink,
+    ) -> Result<f64, JsValue> {
+        let opts = SaveOptions {
+            xref_stream: !classic,
+            compress,
+            images: Some(ImageOptions {
+                quality: image_quality,
+                max_dpi: (max_dpi > 0).then_some(max_dpi),
+            }),
+            subset_fonts,
+            ..SaveOptions::default()
+        };
+        let results: std::collections::HashMap<_, _> = jobs
+            .jobs
+            .iter()
+            .zip(&jobs.results)
+            .filter_map(|(j, r)| Some((j.id, r.clone()?)))
+            .collect();
+        let mut bridge = Bridge {
+            js: sink,
+            err: None,
+        };
+        match self.doc.save_to_with_images(&opts, &mut bridge, &results) {
+            Ok(n) => Ok(n as f64),
+            Err(e) => Err(bridge.err.take().unwrap_or_else(|| js_err(e))),
+        }
+    }
+
     /// Serialize into `sink` (#53): `sink.begin(total)` once with the exact
     /// size, then `sink.write(chunk)` in order. Each chunk is a view into
     /// WASM memory, valid only during the call. `image_quality` enables
@@ -453,6 +510,50 @@ impl RawPdf {
             Err(e) => Err(bridge.err.take().unwrap_or_else(|| js_err(e))),
         }
     }
+}
+
+/// Image jobs of one save (#54) and the results collected for them.
+#[wasm_bindgen]
+pub struct RawImageJobs {
+    /// Keeps the document shared while the jobs run, so edits to it fail
+    /// until they are done (the jobs describe its images as they were).
+    _doc: Rc<Document>,
+    jobs: Vec<ImageJob>,
+    results: Vec<Option<Vec<u8>>>,
+}
+
+#[wasm_bindgen]
+impl RawImageJobs {
+    pub fn count(&self) -> u32 {
+        u32::try_from(self.jobs.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Job `i`, encoded; pass it to `runImageJob` (here or in a worker).
+    pub fn job(&self, i: u32) -> Result<Vec<u8>, JsValue> {
+        self.jobs
+            .get(i as usize)
+            .map(|j| j.data.clone())
+            .ok_or_else(|| js_err(Error::new(ErrorKind::InvalidArgument, "no such image job")))
+    }
+
+    /// Record job `i`'s result from `runImageJob`.
+    #[wasm_bindgen(js_name = setResult)]
+    pub fn set_result(&mut self, i: u32, result: Vec<u8>) -> Result<(), JsValue> {
+        let slot = self
+            .results
+            .get_mut(i as usize)
+            .ok_or_else(|| js_err(Error::new(ErrorKind::InvalidArgument, "no such image job")))?;
+        *slot = Some(result);
+        Ok(())
+    }
+}
+
+/// Run one image job (#54). Pure: the same bytes give the same result in
+/// any instance of this module, which is what lets a pool of workers share
+/// a save's image work.
+#[wasm_bindgen(js_name = runImageJob)]
+pub fn run_image_job(job: &[u8]) -> Vec<u8> {
+    quire_pdf::run_image_job(job)
 }
 
 #[wasm_bindgen]
@@ -608,7 +709,7 @@ impl RawPdf {
         Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge",
+                "this Pdf is in use by a pending merge or saveAsync",
             ))
         })
     }

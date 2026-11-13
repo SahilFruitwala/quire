@@ -373,9 +373,54 @@ fn expand_indexed(px: &[u8], w: usize, h: usize, bpc: usize, ix: &Indexed) -> Op
     Some(out)
 }
 
+/// One image's lossy work, self-contained so it can run away from the
+/// document (another thread or Web Worker, #54): everything that needs the
+/// document (colour spaces, palettes, limits, Flate decoding) is done by
+/// [`prepare`]; [`run`] only decodes, resamples and encodes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Job {
+    /// Re-encode JPEG data (`DCTDecode`).
+    Jpeg(Pixels, Vec<u8>),
+    /// Re-encode decoded samples (`FlateDecode`): direct `comps`-channel
+    /// samples, or packed `/Indexed` indices with their lookup table.
+    Raw(Pixels, Option<Vec<u8>>, Vec<u8>),
+    /// Re-encode decoded 1-bit samples as CCITT G4 when smaller than
+    /// `keep_below` bytes.
+    Bilevel {
+        w: usize,
+        h: usize,
+        keep_below: usize,
+        data: Vec<u8>,
+    },
+}
+
+/// Geometry and targets shared by the JPEG jobs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pixels {
+    w: usize,
+    h: usize,
+    /// Output components (the base space's for Indexed).
+    comps: usize,
+    /// Bits per index; 8 for direct samples.
+    bpc: usize,
+    tw: usize,
+    th: usize,
+    quality: u8,
+    /// The new data is kept only when smaller than this many bytes.
+    keep_below: f64,
+}
+
+/// What [`run`] produced.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outcome {
+    Keep,
+    Jpeg { w: usize, h: usize, data: Vec<u8> },
+    G4(Vec<u8>),
+}
+
 /// Re-encode a bilevel image (1-bit gray or an image mask) as CCITT G4,
 /// sample for sample, when that is smaller.
-fn bilevel(doc: &Document, s: &Stream, raw: &[u8]) -> Option<(Dict, Vec<u8>)> {
+fn bilevel_job(doc: &Document, s: &Stream, raw: &[u8]) -> Option<Job> {
     let d = &s.dict;
     match d.get(b"Filter") {
         None => {}
@@ -395,33 +440,22 @@ fn bilevel(doc: &Document, s: &Stream, raw: &[u8]) -> Option<(Dict, Vec<u8>)> {
         return None;
     }
     let data = doc.decoded(s).ok()?;
-    let g4 = crate::ccitt::encode_g4(&data, w, h)?;
-    if g4.len() >= raw.len() {
-        return None;
-    }
-    let mut nd = d.clone();
-    nd.remove(b"DP");
-    nd.insert(
-        Name::from("Filter"),
-        Object::Name(Name::from("CCITTFaxDecode")),
-    );
-    let mut parms = Dict::new();
-    parms.insert(Name::from("K"), Object::Integer(-1));
-    parms.insert(Name::from("Columns"), int(w));
-    parms.insert(Name::from("Rows"), int(h));
-    nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
-    Some((nd, g4))
+    Some(Job::Bilevel {
+        w,
+        h,
+        keep_below: raw.len(),
+        data,
+    })
 }
 
-/// Recompress one image stream. Returns the new dictionary (without
-/// `/Length`) and the new data, or `None` to keep the stream as it is.
-pub(crate) fn recompress(
+/// The work for one image stream, or `None` to keep it as it is.
+pub(crate) fn prepare(
     doc: &Document,
     s: &Stream,
     raw: &[u8],
     place: Placement,
     opts: &ImageOptions,
-) -> Option<(Dict, Vec<u8>)> {
+) -> Option<Job> {
     let d = &s.dict;
     let truthy = |k: &[u8]| matches!(d.get(k), Some(Object::Bool(true)));
     if matches!(d.get(b"Mask"), Some(Object::Array(_))) || d.get(b"F").is_some() {
@@ -430,7 +464,7 @@ pub(crate) fn recompress(
     let bpc = int_of(doc, d.get(b"BitsPerComponent"));
     let cs = d.get(b"ColorSpace");
     if truthy(b"ImageMask") || (bpc == Some(1) && components(doc, cs) == Some(1)) {
-        return bilevel(doc, s, raw);
+        return bilevel_job(doc, s, raw);
     }
     if let Some(sm) = d.get(b"SMask")
         && let Ok(Object::Stream(sm)) = doc.resolve(sm)
@@ -468,37 +502,7 @@ pub(crate) fn recompress(
         return None;
     }
     let filter = single_filter(d)?;
-    let pixels = match filter {
-        b"DCTDecode" | b"DCT" if ix.is_none() => {
-            if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() {
-                return None; // ColorTransform overrides
-            }
-            decode_jpeg(raw, w, h, comps)?
-        }
-        b"FlateDecode" | b"Fl" => {
-            let px = doc.decoded(s).ok()?;
-            // Indexed data is judged against its packed size.
-            let unpacked = match &ix {
-                Some(_) => (w.checked_mul(bpc)?.checked_add(7)? / 8).checked_mul(h)?,
-                None => samples,
-            };
-            if (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64 {
-                return None;
-            }
-            match &ix {
-                Some(ix) => expand_indexed(&px, w, h, bpc, ix)?,
-                None => {
-                    if px.len() < samples {
-                        return None;
-                    }
-                    let mut px = px;
-                    px.truncate(samples);
-                    px
-                }
-            }
-        }
-        _ => return None,
-    };
+    let is_jpeg = matches!(filter, b"DCTDecode" | b"DCT");
 
     // Target size from the largest drawn size.
     let (mut tw, mut th) = (w, h);
@@ -512,31 +516,388 @@ pub(crate) fn recompress(
         }
     }
     let resized = (tw, th) != (w, h);
-    let pixels = if resized {
-        downsample(&pixels, w, h, comps, tw, th)
-    } else {
-        pixels
-    };
-    let jpeg = encode_jpeg(&pixels, tw, th, comps, opts.quality.clamp(1, 100))?;
-    let keep_below = if resized || !matches!(filter, b"DCTDecode" | b"DCT") {
+    let keep_below = if resized || !is_jpeg {
         raw.len() as f64
     } else {
         raw.len() as f64 * (1.0 - MIN_JPEG_SAVING)
     };
-    if jpeg.len() as f64 >= keep_below {
-        return None;
+    let px = Pixels {
+        w,
+        h,
+        comps,
+        bpc,
+        tw,
+        th,
+        quality: opts.quality.clamp(1, 100),
+        keep_below,
+    };
+    match filter {
+        b"DCTDecode" | b"DCT" if ix.is_none() => {
+            if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() {
+                return None; // ColorTransform overrides
+            }
+            Some(Job::Jpeg(px, raw.to_vec()))
+        }
+        b"FlateDecode" | b"Fl" => {
+            let data = doc.decoded(s).ok()?;
+            // Indexed data is judged against its packed size.
+            let unpacked = match &ix {
+                Some(_) => (w.checked_mul(bpc)?.checked_add(7)? / 8).checked_mul(h)?,
+                None => samples,
+            };
+            if (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64 {
+                return None;
+            }
+            match ix {
+                Some(ix) => Some(Job::Raw(px, Some(ix.lookup), data)),
+                None => {
+                    if data.len() < samples {
+                        return None;
+                    }
+                    let mut data = data;
+                    data.truncate(samples);
+                    Some(Job::Raw(px, None, data))
+                }
+            }
+        }
+        _ => None,
     }
-    let mut nd = d.clone();
-    nd.remove(b"DecodeParms");
-    nd.remove(b"DP");
-    nd.insert(Name::from("Filter"), Object::Name(Name::from("DCTDecode")));
-    nd.insert(Name::from("Width"), int(tw));
-    nd.insert(Name::from("Height"), int(th));
-    if let Some(ix) = ix {
-        nd.insert(Name::from("ColorSpace"), ix.base);
-        nd.insert(Name::from("BitsPerComponent"), int(8));
+}
+
+/// Do one job. Pure: needs no document, so it can run on any thread or in
+/// any Web Worker with the same result.
+pub(crate) fn run(job: &Job) -> Outcome {
+    run_inner(job).unwrap_or(Outcome::Keep)
+}
+
+fn run_inner(job: &Job) -> Option<Outcome> {
+    let (p, pixels) = match job {
+        Job::Bilevel {
+            w,
+            h,
+            keep_below,
+            data,
+        } => {
+            let g4 = crate::ccitt::encode_g4(data, *w, *h)?;
+            return (g4.len() < *keep_below).then_some(Outcome::G4(g4));
+        }
+        Job::Jpeg(p, raw) => (p, decode_jpeg(raw, p.w, p.h, p.comps)?),
+        Job::Raw(p, Some(lookup), data) => {
+            let ix = Indexed {
+                base: Object::Null,
+                comps: p.comps,
+                lookup: lookup.clone(),
+            };
+            (p, expand_indexed(data, p.w, p.h, p.bpc, &ix)?)
+        }
+        Job::Raw(p, None, data) => (p, data.clone()),
+    };
+    let pixels = if (p.tw, p.th) != (p.w, p.h) {
+        downsample(&pixels, p.w, p.h, p.comps, p.tw, p.th)
+    } else {
+        pixels
+    };
+    let jpeg = encode_jpeg(&pixels, p.tw, p.th, p.comps, p.quality)?;
+    if jpeg.len() as f64 >= p.keep_below {
+        return Some(Outcome::Keep);
     }
-    Some((nd, jpeg))
+    Some(Outcome::Jpeg {
+        w: p.tw,
+        h: p.th,
+        data: jpeg,
+    })
+}
+
+/// The new dictionary (without `/Length`) and data for an outcome, or
+/// `None` to keep the stream as it is.
+pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, Vec<u8>)> {
+    let d = &s.dict;
+    match out {
+        Outcome::Keep => None,
+        Outcome::G4(g4) => {
+            let (w, h) = (
+                int_of(doc, d.get(b"Width"))?,
+                int_of(doc, d.get(b"Height"))?,
+            );
+            let mut nd = d.clone();
+            nd.remove(b"DP");
+            nd.insert(
+                Name::from("Filter"),
+                Object::Name(Name::from("CCITTFaxDecode")),
+            );
+            let mut parms = Dict::new();
+            parms.insert(Name::from("K"), Object::Integer(-1));
+            parms.insert(Name::from("Columns"), int(w));
+            parms.insert(Name::from("Rows"), int(h));
+            nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
+            Some((nd, g4))
+        }
+        Outcome::Jpeg { w, h, data } => {
+            let mut nd = d.clone();
+            nd.remove(b"DecodeParms");
+            nd.remove(b"DP");
+            nd.insert(Name::from("Filter"), Object::Name(Name::from("DCTDecode")));
+            nd.insert(Name::from("Width"), int(w));
+            nd.insert(Name::from("Height"), int(h));
+            if let Some(ix) = indexed(doc, d.get(b"ColorSpace")) {
+                nd.insert(Name::from("ColorSpace"), ix.base);
+                nd.insert(Name::from("BitsPerComponent"), int(8));
+            }
+            Some((nd, data))
+        }
+    }
+}
+
+/// Recompress one image stream. Returns the new dictionary (without
+/// `/Length`) and the new data, or `None` to keep the stream as it is.
+pub(crate) fn recompress(
+    doc: &Document,
+    s: &Stream,
+    raw: &[u8],
+    place: Placement,
+    opts: &ImageOptions,
+) -> Option<(Dict, Vec<u8>)> {
+    let job = prepare(doc, s, raw, place, opts)?;
+    finish(doc, s, run(&job))
+}
+
+// Wire format for jobs and outcomes crossing into a worker: a tag byte,
+// little-endian u32 sizes, then the data. Malformed input decodes to None.
+
+const JOB_TAG: [u8; 3] = *b"QJ1";
+
+fn put(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = (self.0.get(..n)?, self.0.get(n..)?);
+        self.0 = b;
+        Some(a)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+    fn size(&mut self) -> Option<usize> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        usize::try_from(u32::from_le_bytes(b)).ok()
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.size()?;
+        Some(self.take(n)?.to_vec())
+    }
+}
+
+impl Job {
+    /// Serialize for another thread or worker ([`Job::decode`]).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = JOB_TAG.to_vec();
+        let pix = |out: &mut Vec<u8>, p: &Pixels| {
+            for n in [p.w, p.h, p.comps, p.bpc, p.tw, p.th] {
+                put(out, n);
+            }
+            out.push(p.quality);
+            out.extend_from_slice(&p.keep_below.to_le_bytes());
+        };
+        let blob = |out: &mut Vec<u8>, b: &[u8]| {
+            put(out, b.len());
+            out.extend_from_slice(b);
+        };
+        match self {
+            Job::Jpeg(p, raw) => {
+                out.push(0);
+                pix(&mut out, p);
+                blob(&mut out, raw);
+            }
+            Job::Raw(p, lookup, data) => {
+                out.push(1);
+                pix(&mut out, p);
+                out.push(u8::from(lookup.is_some()));
+                blob(&mut out, lookup.as_deref().unwrap_or_default());
+                blob(&mut out, data);
+            }
+            Job::Bilevel {
+                w,
+                h,
+                keep_below,
+                data,
+            } => {
+                out.push(2);
+                for n in [*w, *h, *keep_below] {
+                    put(&mut out, n);
+                }
+                blob(&mut out, data);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Job> {
+        let mut r = Reader(bytes);
+        if r.take(3)? != JOB_TAG {
+            return None;
+        }
+        let kind = r.byte()?;
+        let pix = |r: &mut Reader<'_>| -> Option<Pixels> {
+            let (w, h, comps, bpc, tw, th) = (
+                r.size()?,
+                r.size()?,
+                r.size()?,
+                r.size()?,
+                r.size()?,
+                r.size()?,
+            );
+            let quality = r.byte()?;
+            let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            Some(Pixels {
+                w,
+                h,
+                comps,
+                bpc,
+                tw,
+                th,
+                quality,
+                keep_below,
+            })
+        };
+        let job = match kind {
+            0 => {
+                let p = pix(&mut r)?;
+                Job::Jpeg(p, r.bytes()?)
+            }
+            1 => {
+                let p = pix(&mut r)?;
+                let has = r.byte()? == 1;
+                let lookup = r.bytes()?;
+                Job::Raw(p, has.then_some(lookup), r.bytes()?)
+            }
+            2 => Job::Bilevel {
+                w: r.size()?,
+                h: r.size()?,
+                keep_below: r.size()?,
+                data: r.bytes()?,
+            },
+            _ => return None,
+        };
+        r.0.is_empty().then_some(job)
+    }
+}
+
+impl Outcome {
+    /// Serialize for the trip back from a worker ([`Outcome::decode`]).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Outcome::Keep => out.push(0),
+            Outcome::Jpeg { w, h, data } => {
+                out.push(1);
+                put(&mut out, *w);
+                put(&mut out, *h);
+                out.extend_from_slice(data);
+            }
+            Outcome::G4(data) => {
+                out.push(2);
+                out.extend_from_slice(data);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Outcome> {
+        let mut r = Reader(bytes);
+        Some(match r.byte()? {
+            0 if r.0.is_empty() => Outcome::Keep,
+            1 => {
+                let (w, h) = (r.size()?, r.size()?);
+                Outcome::Jpeg {
+                    w,
+                    h,
+                    data: r.0.to_vec(),
+                }
+            }
+            2 => Outcome::G4(r.0.to_vec()),
+            _ => return None,
+        })
+    }
+}
+
+/// One image's lossy work for [`Document::image_jobs`]: the image's id and
+/// the job, encoded for another thread or Web Worker (#54).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageJob {
+    pub id: ObjId,
+    pub data: Vec<u8>,
+}
+
+/// Run one job from [`Document::image_jobs`]. Pure and deterministic, so
+/// a pool of threads or workers gives exactly the single-threaded result.
+/// The output goes back to [`Document::save_with_images`]; malformed input
+/// yields "keep the image".
+pub fn run_image_job(job: &[u8]) -> Vec<u8> {
+    Job::decode(job).map_or(Outcome::Keep, |j| run(&j)).encode()
+}
+
+impl Document {
+    /// The lossy image work a save with `images: Some(opts)` would do, as
+    /// independent jobs (#54). Run each with [`run_image_job`], on any
+    /// thread or worker, then pass the results to
+    /// [`Document::save_with_images`]. Empty when there is nothing to do,
+    /// and for repaired files whose save rebuilds the page tree (those are
+    /// saved single-threaded).
+    pub fn image_jobs(&self, opts: &ImageOptions) -> Vec<ImageJob> {
+        if let Ok(tree) = self.page_tree()
+            && (tree.recovered || tree.placeholders > 0)
+        {
+            return Vec::new();
+        }
+        let mut places: Vec<(ObjId, Placement)> = placements(self).into_iter().collect();
+        places.sort_by_key(|(id, _)| *id);
+        places
+            .into_iter()
+            .filter_map(|(id, place)| {
+                let Ok(Object::Stream(s)) = self.get(id) else {
+                    return None;
+                };
+                let raw = self.raw(s).ok()?;
+                let job = prepare(self, s, raw, place, opts)?;
+                Some(ImageJob {
+                    id,
+                    data: job.encode(),
+                })
+            })
+            .collect()
+    }
+
+    /// Save as [`Document::save`] would with `opts.images` set, using the
+    /// outcomes of [`Document::image_jobs`] (`id` → [`run_image_job`]
+    /// output) instead of recompressing here. Images without an outcome are
+    /// kept. Repaired files, for which `image_jobs` is empty, recompress
+    /// here as usual.
+    pub fn save_with_images(
+        &self,
+        opts: &crate::SaveOptions,
+        results: &HashMap<ObjId, Vec<u8>>,
+    ) -> crate::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.save_to_with_images(opts, &mut out, results)?;
+        Ok(out)
+    }
+
+    /// [`Document::save_with_images`] into a sink, as [`Document::save_to`].
+    pub fn save_to_with_images(
+        &self,
+        opts: &crate::SaveOptions,
+        sink: &mut dyn crate::Sink,
+        results: &HashMap<ObjId, Vec<u8>>,
+    ) -> crate::Result<u64> {
+        let repaired = self
+            .page_tree()
+            .is_ok_and(|t| t.recovered || t.placeholders > 0);
+        self.save_to_with(opts, sink, (!repaired).then_some(results))
+    }
 }
 
 fn int(n: usize) -> Object {
@@ -692,6 +1053,81 @@ fn downsample(px: &[u8], w: usize, h: usize, c: usize, tw: usize, th: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixels() -> Pixels {
+        Pixels {
+            w: 4,
+            h: 2,
+            comps: 1,
+            bpc: 8,
+            tw: 2,
+            th: 1,
+            quality: 70,
+            keep_below: 1e9,
+        }
+    }
+
+    #[test]
+    fn jobs_round_trip_their_wire_format() {
+        let px = [0u8, 100, 200, 255, 50, 150, 0, 255].to_vec();
+        let jobs = [
+            Job::Raw(pixels(), None, px.clone()),
+            Job::Raw(pixels(), Some(vec![0, 255]), vec![0b1010_0000, 0b0101_0000]),
+            Job::Jpeg(pixels(), vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            Job::Bilevel {
+                w: 8,
+                h: 1,
+                keep_below: 100,
+                data: vec![0xF0],
+            },
+        ];
+        for job in &jobs {
+            let bytes = job.encode();
+            assert_eq!(Job::decode(&bytes).as_ref(), Some(job));
+            // Truncated or padded input is rejected, never misread.
+            assert_eq!(
+                Job::decode(bytes.get(..bytes.len() - 1).unwrap_or_default()),
+                None
+            );
+            let mut long = bytes.clone();
+            long.push(0);
+            assert_eq!(Job::decode(&long), None);
+        }
+        for out in [
+            Outcome::Keep,
+            Outcome::G4(vec![1, 2, 3]),
+            Outcome::Jpeg {
+                w: 3,
+                h: 4,
+                data: vec![9; 10],
+            },
+        ] {
+            assert_eq!(Outcome::decode(&out.encode()), Some(out));
+        }
+        assert_eq!(Outcome::decode(&[7]), None);
+    }
+
+    #[test]
+    fn running_a_job_is_deterministic_and_safe_on_garbage() {
+        let job = Job::Raw(
+            pixels(),
+            None,
+            [0u8, 100, 200, 255, 50, 150, 0, 255].to_vec(),
+        );
+        let a = run_image_job(&job.encode());
+        assert_eq!(a, run_image_job(&job.encode()));
+        assert!(matches!(
+            Outcome::decode(&a),
+            Some(Outcome::Jpeg { w: 2, h: 1, .. })
+        ));
+        // A job whose output would not be smaller keeps the image.
+        let mut p = pixels();
+        p.keep_below = 1.0;
+        assert_eq!(run(&Job::Raw(p, None, vec![0; 8])), Outcome::Keep);
+        // Malformed bytes keep the image instead of failing.
+        assert_eq!(run_image_job(b"not a job"), Outcome::Keep.encode());
+        assert_eq!(run_image_job(&[]), Outcome::Keep.encode());
+    }
 
     #[test]
     fn downsample_averages_areas() {
