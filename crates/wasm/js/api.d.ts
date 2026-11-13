@@ -55,7 +55,9 @@ export interface SaveOptions {
    * With `compress`: subset embedded TrueType fonts to the glyphs the
    * document draws (D41). Glyph IDs are kept, so rendering and text
    * extraction are unchanged; fonts that a form field may draw with, or
-   * whose use cannot be fully traced, are left alone. Default true.
+   * whose use cannot be fully traced, are left alone. Off by default
+   * because it walks every content stream; worth turning on after a split
+   * or page extraction. Default false.
    */
   subsetFonts?: boolean;
   /**

@@ -106,7 +106,7 @@ function saveArg(opts) {
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
   const incremental = opts?.incremental ?? false;
   if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
-  const fonts = opts?.subsetFonts ?? true;
+  const fonts = opts?.subsetFonts ?? false;
   if (typeof fonts !== "boolean") throw invalid("subsetFonts must be a boolean");
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");

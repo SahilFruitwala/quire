@@ -135,3 +135,19 @@ fn split_output_keeps_only_its_pages_glyphs() {
     let page2 = compress(one, true);
     assert!(programs(&page2)[0].1 < programs(&whole)[0].1);
 }
+
+/// Subsetting is opt-in: a default compress keeps every font program.
+#[test]
+fn compress_default_keeps_fonts() {
+    assert!(!SaveOptions::default().subset_fonts);
+    let data = corpus("fonts-truetype-simple.pdf");
+    let doc = Document::open(data.clone(), OpenOptions::default()).unwrap();
+    let default = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    assert_eq!(default, compress(data.clone(), false));
+    assert!(compress(data, true).len() * 2 < default.len());
+}

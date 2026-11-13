@@ -36,7 +36,9 @@ pub struct SaveOptions {
     /// be combined with `compress` or `images`.
     pub incremental: bool,
     /// With `compress`: subset embedded TrueType fonts to the glyphs the
-    /// document draws (D41). Rendering is unchanged.
+    /// document draws (D41). Rendering is unchanged. Off by default: it
+    /// costs a walk of every content stream and pays off mostly after a
+    /// split or extraction, where fonts keep glyphs no page draws.
     pub subset_fonts: bool,
 }
 
@@ -48,7 +50,7 @@ impl Default for SaveOptions {
             compress: false,
             images: None,
             incremental: false,
-            subset_fonts: true,
+            subset_fonts: false,
         }
     }
 }
