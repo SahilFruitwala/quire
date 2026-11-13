@@ -6,7 +6,7 @@
 //! Output is deterministic: identical input and options give identical bytes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -79,6 +79,18 @@ impl Document {
     /// input, or a recompressed buffer) without an intermediate copy.
     /// Returns the number of bytes written.
     pub fn save_to(&self, opts: &SaveOptions, sink: &mut dyn Sink) -> Result<u64> {
+        self.save_to_with(opts, sink, None)
+    }
+
+    /// [`Document::save_to`] with lossy image work already done elsewhere
+    /// (#54): `images` maps each image's id to its encoded outcome from
+    /// [`crate::run_image_job`]. An image without an entry is kept.
+    pub(crate) fn save_to_with(
+        &self,
+        opts: &SaveOptions,
+        sink: &mut dyn Sink,
+        images: Option<&HashMap<ObjId, Vec<u8>>>,
+    ) -> Result<u64> {
         if opts.incremental {
             if opts.compress || opts.images.is_some() {
                 return Err(Error::new(
@@ -133,8 +145,12 @@ impl Document {
             let mut refs = Vec::new();
             let p = match obj {
                 Object::Stream(s) => {
-                    let lossy = match (&opts.images, placements.get(&id)) {
-                        (Some(io), Some(place)) => self
+                    let lossy = match (&opts.images, placements.get(&id), images) {
+                        (Some(_), Some(_), Some(done)) => done.get(&id).and_then(|out| {
+                            let out = crate::images::Outcome::decode(out)?;
+                            crate::images::finish(self, s, out)
+                        }),
+                        (Some(io), Some(place), None) => self
                             .raw(s)
                             .ok()
                             .and_then(|raw| crate::images::recompress(self, s, raw, *place, io)),

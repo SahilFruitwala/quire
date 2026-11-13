@@ -5,7 +5,7 @@
   "publishConfig": { "registry": "https://npm.pkg.github.com" },
   "type": "module",
   "types": "./api.d.ts",
-  "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js"],
+  "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js", "./worker.js"],
   "exports": {
     ".": { "types": "./api.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_bg.wasm": "./quire_bg.wasm"

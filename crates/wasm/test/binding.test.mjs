@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import init, { Pdf, QuireError, merge, compress } from "../pkg/node.js";
+import init, { Pdf, QuireError, merge, compress, compressAsync } from "../pkg/node.js";
 
 const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
 const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
@@ -421,4 +421,29 @@ test("rotate and delete pages in place (D42)", () => {
   throwsCode(() => pdf.deletePages("1-2"), "invalid-argument");
   throwsCode(() => pdf.deletePages([0]), "invalid-argument");
   assert.equal(pdf.pageCount, 2);
+});
+
+test("saveAsync: image work on workers gives the bytes save gives (#54)", async () => {
+  // Four separate inputs, so the merged file has four images to share out.
+  const parts = [0, 1, 2, 3].map(() => Pdf.open(corpus("image.pdf")));
+  using pdf = Pdf.merge(parts);
+  for (const p of parts) p.free();
+  const opts = { compress: true, images: { quality: 60, maxDpi: 100 } };
+  const want = pdf.save(opts);
+  for (const workers of [1, 3, 8]) {
+    const got = await pdf.saveAsync({ ...opts, workers });
+    assert.deepEqual(got, want, `workers: ${workers}`);
+  }
+  // Without images it is a plain save.
+  assert.deepEqual(await pdf.saveAsync({ compress: true }), pdf.save({ compress: true }));
+
+  // The Pdf cannot be edited while the work is pending.
+  const pending = pdf.saveAsync({ ...opts, workers: 2 });
+  throwsCode(() => pdf.rotate("1", 90), "invalid-argument");
+  assert.deepEqual(await pending, want);
+  pdf.rotate("1", 90); // fine again afterwards
+
+  const one = await compressAsync(corpus("image.pdf"), { images: true, workers: 2 });
+  assert.deepEqual(one.bytes, compress(corpus("image.pdf"), { images: true }).bytes);
+  await assert.rejects(pdf.saveAsync({ images: true, workers: 0 }), { code: "invalid-argument" });
 });

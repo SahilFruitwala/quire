@@ -166,6 +166,14 @@ export class Pdf implements Disposable {
    * (e.g. `fs.writeSync`, an OPFS `FileSystemSyncAccessHandle`). Returns the size.
    */
   saveTo(sink: { begin?(total: number): void; write(chunk: Uint8Array): void }, opts?: SaveOptions): number;
+  /**
+   * Like `save`, but the lossy image work (`images`) runs on a pool of Web
+   * Workers (worker_threads in Node). Resolves to the same bytes as
+   * `save(opts)`. `workers` defaults to the core count (at most 8); with 1,
+   * without `images`, or where workers cannot start, the work runs on this
+   * thread. Edits to this Pdf throw until the promise settles.
+   */
+  saveAsync(opts?: SaveOptions & { workers?: number }): Promise<Uint8Array>;
   free(): void;
   [Symbol.dispose](): void;
 }
@@ -181,6 +189,12 @@ export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
+
+/** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
+export function compressAsync(
+  data: Uint8Array | ArrayBuffer,
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; workers?: number },
+): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 type Pt = [number, number];
 type Rect = [number, number, number, number];

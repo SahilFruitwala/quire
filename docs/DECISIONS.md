@@ -414,5 +414,30 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
   - Content used only by deleted pages drops out of the next save.
 - **Checked on:** every unencrypted file with 2+ pages among the 1,284 corpus files, 28 books and 9 tax forms (797 files): rotate the first and last pages, delete a middle one, save and reopen. All page counts are correct, and `qpdf --check` reports no errors. The same 7 files warn with or without the edits (problems already in the source files).
 
+## D43 — Lossy compress on a worker pool (#54)
+- **Option B of #54:** a pool of Web Workers (worker_threads in Node), each running the normal wasm build. Shared-memory threads (`wasm-bindgen-rayon`) were rejected: they need cross-origin isolation (COOP/COEP) on every page that loads Quire, a nightly toolchain, and a second wasm build.
+- **Engine split (D23):** per image, `prepare` (needs the document: colour spaces, palettes, limits, Flate decoding) makes a self-contained job; `run` (pure: JPEG decode, palette expansion, downsampling, JPEG or CCITT G4 encode) makes an outcome; `finish` writes the new dictionary. A plain lossy save runs the three in sequence, so pooled and single-threaded saves give the same bytes.
+- **API:**
+  - Core: `Document::image_jobs`, `run_image_job` (bytes in, bytes out), `Document::save_with_images` / `save_to_with_images`.
+  - JS: `pdf.saveAsync({ ...saveOptions, workers })` and one-shot `compressAsync`. `workers` defaults to the core count, capped at 8. With 1 worker, without `images`, or where workers cannot start, jobs run on the calling thread (same bytes). The sync API is unchanged (D9).
+  - While jobs are pending the job set holds the document, so edits to that `Pdf` throw until the promise settles; the jobs describe its images as they were.
+- **Wire format:** jobs and outcomes cross into workers as a small versioned binary encoding. Malformed bytes decode to "keep the image", never to a misread.
+- **Repaired files** (page tree recovered by scanning, or placeholder pages) save through a rebuilt page tree with new object numbers, so `image_jobs` returns none for them and they recompress single-threaded.
+- **Checked:**
+  - Byte-identical on 1,287 files (corpus, 28 books, 9 tax forms; 10,456 image jobs): the refactored single-threaded save matches the code before it, and the job path matches the single-threaded save.
+  - JS: `saveAsync` with 1, 3 and 8 workers equals `save`.
+- **Speed (wasm in Node, 8 cores of which 4 are performance cores), `images: true` with `compress`:**
+
+  | file | images | save | 2 workers | 4 workers | 8 workers |
+  |---|---|---|---|---|---|
+  | tier-C 0000849 | 1,478 | 6.80 s | 4.33 s | 3.13 s | **2.77 s (2.5×)** |
+  | tier-C 0000826 | 226 | 1.15 s | 0.82 s | 0.71 s | 0.69 s (1.7×) |
+  | tier-C 0000328 | 1,013 | 0.27 s | 0.22 s | 0.16 s | 0.15 s (1.8×) |
+  | tier-C 0000333 | 9 (huge) | 0.88 s | 0.82 s | 0.78 s | 0.77 s (1.1×) |
+
+  - The rest is serial. For 0000849 it is mostly the final save's lossless compress of the other streams (about 1 s natively). For 0000333 it is preparing the jobs, which inflates its large Flate images on the main thread.
+  - Moving Flate decoding into the job would help files like 0000333, but it would bypass the document-wide decode budget and decode warnings, so it is left for later.
+- **Size:** 1.32 MB raw wasm (+20 KB), plus `worker.js`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

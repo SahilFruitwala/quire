@@ -1,5 +1,5 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
-import { RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks } from "./quire.js";
+import { RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob } from "./quire.js";
 
 let ready = false;
 /** @internal Called by the entry points once the WASM module is initialised. */
@@ -435,6 +435,37 @@ export class Pdf {
     }
   }
 
+  /**
+   * Like `save`, but the lossy image work (`images`, D23) runs on a pool of
+   * `workers` Web Workers (worker_threads in Node) (#54). Resolves to the
+   * same bytes `save(opts)` returns. `workers` defaults to the number of
+   * cores (at most 8); with 1, without `images`, or where workers cannot
+   * start, the work runs on this thread. This Pdf cannot be edited until
+   * the promise settles.
+   */
+  async saveAsync(opts) {
+    const r = this.#live();
+    const { workers, ...saveOpts } = opts ?? {};
+    const [classic, compress, quality, maxDpi, , fonts] = saveArg(saveOpts);
+    const n = workers === undefined ? defaultWorkers() : workers;
+    if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
+    if (quality === undefined) return this.save(saveOpts);
+    const jobs = call(() => r.imageJobs(quality, maxDpi));
+    try {
+      await runJobs(jobs, n);
+      const live = this.#live();
+      let out, at = 0;
+      const sink = {
+        begin(total) { out = new Uint8Array(total); },
+        write(chunk) { out.set(chunk, at); at += chunk.length; },
+      };
+      call(() => live.saveToWithImages(classic, compress, quality, maxDpi, fonts, jobs, sink));
+      return out;
+    } finally {
+      jobs.free();
+    }
+  }
+
   free() {
     if (this.#raw) { this.#raw.free(); this.#raw = undefined; }
   }
@@ -491,6 +522,94 @@ export function compress(data, opts) {
     return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
   } finally {
     pdf.free();
+  }
+}
+
+/**
+ * One-shot `compress` whose image work runs on a worker pool (#54); see
+ * `Pdf.saveAsync`. Same options as `compress`, plus `workers`.
+ */
+export async function compressAsync(data, opts) {
+  guard();
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "workers"], "compress option");
+  const { xref, images, subsetFonts, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: true, images, subsetFonts };
+  saveArg(saveOpts);
+  const pdf = Pdf.open(data, openOpts);
+  try {
+    return { bytes: await pdf.saveAsync({ ...saveOpts, workers }), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
+  }
+}
+
+const NODE = typeof process !== "undefined" && !!process.versions?.node;
+
+function defaultWorkers() {
+  const cores = globalThis.navigator?.hardwareConcurrency ?? 4;
+  return Math.max(1, Math.min(8, cores));
+}
+
+/** One worker with a promise per job; `null` when it cannot start. */
+async function startWorker() {
+  let w;
+  try {
+    if (NODE) {
+      const { Worker } = await import("node:worker_threads");
+      w = new Worker(new URL("./worker.js", import.meta.url));
+    } else if (typeof Worker !== "undefined") {
+      w = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const on = (ev, fn) => (NODE ? w.on(ev, fn) : w.addEventListener(ev, (e) => fn(ev === "message" ? e.data : e)));
+  let waiting = null;
+  const ready = new Promise((resolve) => {
+    on("message", (m) => {
+      if (m === "ready") return resolve(true);
+      const p = waiting; waiting = null; p?.resolve(m);
+    });
+    on("error", (e) => {
+      resolve(false);
+      const p = waiting; waiting = null; p?.reject(e);
+    });
+  });
+  if (!(await ready)) { w.terminate(); return null; }
+  return {
+    run(job) {
+      return new Promise((resolve, reject) => {
+        waiting = { resolve, reject };
+        w.postMessage(job, [job.buffer]);
+      });
+    },
+    terminate() { w.terminate(); },
+  };
+}
+
+/** Fill every job's result, on `n` workers when possible. */
+async function runJobs(jobs, n) {
+  const count = jobs.count();
+  const size = Math.min(n, count);
+  const pool = size > 1 ? (await Promise.all(Array.from({ length: size }, startWorker))).filter(Boolean) : [];
+  try {
+    if (pool.length === 0) {
+      for (let i = 0; i < count; i++) jobs.setResult(i, rawRunImageJob(jobs.job(i)));
+      return;
+    }
+    let next = 0;
+    await Promise.all(pool.map(async (w) => {
+      while (next < count) {
+        const i = next++;
+        let out;
+        try { out = await w.run(jobs.job(i)); } catch { out = rawRunImageJob(jobs.job(i)); }
+        jobs.setResult(i, out);
+      }
+    }));
+  } finally {
+    for (const w of pool) w.terminate();
   }
 }
 
