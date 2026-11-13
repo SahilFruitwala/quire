@@ -439,5 +439,12 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
   - Moving Flate decoding into the job would help files like 0000333, but it would bypass the document-wide decode budget and decode warnings, so it is left for later.
 - **Size:** 1.32 MB raw wasm (+20 KB), plus `worker.js`.
 
+## D44 — v1.0.0: the v1 scope is complete (#45)
+- **Scope (D5) shipped:** merge, split, extract and organize (rotate, delete); images to PDF; fill, flatten and annotate; incremental save and signing (PAdES B-B, B-T); decryption; lossless and lossy compress, including font subsetting (opt-in, D41) and a worker pool (D43); rendering through stock pdf.js (D39).
+- **D6 scorecard:** passes on every criterion at 0.12.0 (quire-bench `results/D6-quire-0.12.0.md`). On tiers A + B: merge / split / extract take 0.25× / 0.77× / 0.59× of MuPDF's time, real files 0.59×, lossless compress 0.90× at the same size. Valid output on damaged files is 1,068 vs 837. Quire also completes the large scans that MuPDF runs out of memory on.
+- **Full corpus, run one chunk per process** (quire-bench #11, tiers A + B + C): merge-with-self takes 1.04× MuPDF's time, and lossless compress is 0.946× MuPDF's size at 1.35× its time. Tier C is not part of the D6 gate. It is where speed work after v1 should look.
+- **Stability:** from 1.0.0 the JS API (D9) and the `quire-pdf` public API follow semver. Breaking changes need a major version.
+- **Not in v1:** redaction (D5: v1.1), a rendering worker (#79), re-encrypting on save, CFF/Type 1 subsetting, content-stream rewriting, the C ABI and Python bindings (D11). The package license is still open (below).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

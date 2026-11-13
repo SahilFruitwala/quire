@@ -2,6 +2,8 @@
 
 A from-scratch PDF engine in Rust, shipped to JS/TS as WASM. See `docs/DECISIONS.md`.
 
+Status: v1. The D5 v1 scope is complete, and the API follows semver (D44).
+
 ## Layout
 
 | Path | What |
