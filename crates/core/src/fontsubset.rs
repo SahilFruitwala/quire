@@ -956,6 +956,8 @@ fn worth_subsetting(font: &ttf::Font<'_>, keep: &BTreeSet<u16>, len: usize) -> b
 
 /// Content walked between checks for programs that can no longer shrink.
 const PRUNE_EVERY: usize = 1 << 20;
+/// Pages between the ones walked first (see `plan`).
+const PAGE_STRIDE: usize = 16;
 /// Content walked before the first such check.
 const FIRST_PRUNE: usize = 64 << 10;
 /// Most content bytes walked per font byte that subsetting could still
@@ -1098,7 +1100,15 @@ pub(crate) fn plan(doc: &Document) -> Plan {
     // every glyph of their fonts within the first few pages, and a short
     // book never reaches the first check otherwise.
     let mut next_prune = FIRST_PRUNE;
-    for page in &tree.pages {
+    // Every PAGE_STRIDE-th page first, then the rest: the sets collected
+    // are the same in any order, but a sample spread over the whole book
+    // finds a font's rarer glyphs (chapter titles, front and back matter)
+    // early, so programs that cannot shrink are dropped sooner.
+    let n = tree.pages.len();
+    let order = (0..n)
+        .step_by(PAGE_STRIDE)
+        .chain((0..n).filter(|i| i % PAGE_STRIDE != 0));
+    for page in order.filter_map(|i| tree.pages.get(i)) {
         // Glyph sets only grow and unsafe fonts stay unsafe, so a program
         // that cannot shrink now never will: stop walking for it, and stop
         // the whole walk once none is left (most books use nearly every
