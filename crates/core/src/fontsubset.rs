@@ -406,6 +406,10 @@ impl<'d> Walker<'d> {
                                 }
                             }
                         }
+                        // Codes shown with a font no candidate uses do not
+                        // matter: skip decoding them.
+                        b"Tj" | b"'" | b"\"" | b"TJ"
+                            if font.is_some_and(|f| !self.candidates.contains(&f)) => {}
                         b"Tj" | b"'" | b"\"" => {
                             if let Some(Operand::Str(s)) = ops.last() {
                                 let s = s.decode();
