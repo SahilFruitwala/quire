@@ -1,10 +1,14 @@
-//! Capped Flate (zlib) decoding over `miniz_oxide` (research: flate-crate).
+//! Capped Flate (zlib) decoding over `miniz_oxide`, or `zlib-rs` with the
+//! `zlib-rs` feature (#86; deflate always uses miniz) (research: flate-crate).
 //!
 //! Memory is bounded by `cap` plus one 32 KiB chunk whatever the input
 //! claims, and truncated or corrupt input still yields partial output.
 
+use miniz_oxide::DataFormat;
+#[cfg(not(feature = "zlib-rs"))]
 use miniz_oxide::inflate::stream::{InflateState, inflate};
-use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+#[cfg(not(feature = "zlib-rs"))]
+use miniz_oxide::{MZError, MZFlush, MZStatus};
 
 /// How decoding ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +24,39 @@ pub enum End {
 
 const CHUNK: usize = 32 * 1024;
 
+#[cfg(feature = "zlib-rs")]
+fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
+    use zlib_rs::{Inflate, InflateFlush, Status};
+    let mut state = Inflate::new(matches!(format, DataFormat::Zlib), 15);
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    let mut rest = input;
+    loop {
+        let (in0, out0) = (state.total_in(), state.total_out());
+        let r = state.decompress(rest, &mut chunk, InflateFlush::NoFlush);
+        let consumed = usize::try_from(state.total_in().saturating_sub(in0)).unwrap_or(0);
+        let produced = usize::try_from(state.total_out().saturating_sub(out0)).unwrap_or(0);
+        rest = rest.get(consumed..).unwrap_or_default();
+
+        let room = cap.saturating_sub(out.len());
+        let written = chunk.get(..produced).unwrap_or_default();
+        if written.len() > room {
+            out.extend_from_slice(written.get(..room).unwrap_or_default());
+            return (out, End::LimitExceeded);
+        }
+        out.extend_from_slice(written);
+
+        match r {
+            Ok(Status::StreamEnd) => return (out, End::Complete),
+            Ok(_) if produced == 0 && consumed == 0 => return (out, End::Truncated),
+            Ok(Status::BufError) if rest.is_empty() => return (out, End::Truncated),
+            Ok(_) => {}
+            Err(_) => return (out, End::Corrupt),
+        }
+    }
+}
+
+#[cfg(not(feature = "zlib-rs"))]
 fn inflate_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
     let mut state = InflateState::new_boxed(format);
     let mut out = Vec::new();

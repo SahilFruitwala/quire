@@ -137,6 +137,7 @@ dependencies = [
  "miniz_oxide",
  "sha2",
  "stringprep",
+ "zlib-rs",
  "zune-core",
  "zune-jpeg",
 ]
@@ -285,6 +286,12 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zune-core"
