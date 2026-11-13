@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aes",
  "jpeg-encoder",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
