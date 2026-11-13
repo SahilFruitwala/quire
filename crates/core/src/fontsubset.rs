@@ -52,7 +52,7 @@ enum Kind {
 struct Walker<'d> {
     doc: &'d Document,
     /// Font dictionary → codes shown with it.
-    codes: HashMap<ObjId, BTreeSet<u32>>,
+    codes: HashMap<ObjId, CodeSet>,
     /// Font dictionaries in any walked `/Font` resource dictionary.
     seen: HashSet<ObjId>,
     unsafe_fonts: HashSet<ObjId>,
@@ -166,16 +166,15 @@ impl<'d> Walker<'d> {
         match self.kind(f) {
             Kind::Simple => {
                 let set = self.codes.entry(f).or_default();
-                set.extend(s.iter().map(|b| u32::from(*b)));
+                for b in s {
+                    set.insert(u16::from(*b));
+                }
             }
             Kind::Identity => {
                 let set = self.codes.entry(f).or_default();
-                set.extend(
-                    s.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u32::from(u16::from_be_bytes(*c))),
-                );
+                for c in s.as_chunks::<2>().0 {
+                    set.insert(u16::from_be_bytes(*c));
+                }
                 // An odd trailing byte: unclear what a viewer does.
                 if !s.len().is_multiple_of(2) {
                     self.unsafe_fonts.insert(f);
@@ -446,6 +445,35 @@ impl<'d> Walker<'d> {
                 }
             }
         }
+    }
+}
+
+/// Character codes shown with one font: one bit per possible code (codes
+/// are one or two bytes). Insertion is the walk's hottest operation.
+struct CodeSet(Box<[u64; 1024]>);
+
+impl Default for CodeSet {
+    fn default() -> Self {
+        CodeSet(Box::new([0; 1024]))
+    }
+}
+
+impl CodeSet {
+    fn insert(&mut self, c: u16) {
+        if let Some(w) = self.0.get_mut(usize::from(c >> 6)) {
+            *w |= 1 << (c & 63);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        (0u16..1024)
+            .zip(self.0.iter())
+            .filter(|(_, w)| **w != 0)
+            .flat_map(|(i, w)| {
+                (0u16..64)
+                    .filter(move |b| w >> b & 1 == 1)
+                    .map(move |b| i << 6 | b)
+            })
     }
 }
 
@@ -864,6 +892,68 @@ fn collect_refs(o: &Object, out: &mut Vec<ObjId>, depth: usize) {
     }
 }
 
+/// Font dictionaries using one TrueType program: (font dict, descriptor,
+/// descendant CIDFont).
+type Users = Vec<(ObjId, ObjId, Option<Dict>)>;
+
+/// Glyph IDs of `font` shown through `fonts`, from the codes collected so
+/// far. `None` when a code cannot be mapped (the program is then kept).
+fn used_glyphs(
+    doc: &Document,
+    font: &ttf::Font<'_>,
+    fonts: &Users,
+    codes: &HashMap<ObjId, CodeSet>,
+) -> Option<BTreeSet<u16>> {
+    let empty = CodeSet::default();
+    let mut glyphs: BTreeSet<u16> = BTreeSet::new();
+    for (f, _, cid) in fonts {
+        let codes = codes.get(f).unwrap_or(&empty);
+        match cid {
+            Some(cd) => match doc.resolve(cd.get(b"CIDToGIDMap").unwrap_or(&Object::Null)) {
+                Ok(Object::Null) => glyphs.extend(codes.iter()),
+                Ok(Object::Name(n)) if n.as_bytes() == b"Identity" => {
+                    glyphs.extend(codes.iter());
+                }
+                Ok(Object::Stream(m)) => {
+                    let map = doc.decoded(m).ok()?;
+                    for c in codes.iter() {
+                        let at = usize::from(c).saturating_mul(2);
+                        if let Some(&[a, b]) = map.get(at..at.saturating_add(2)) {
+                            glyphs.insert(u16::from_be_bytes([a, b]));
+                        }
+                    }
+                }
+                _ => return None,
+            },
+            None => {
+                let Ok(Object::Dict(fd)) = doc.get(*f) else {
+                    return None;
+                };
+                let names = differences(doc, fd);
+                for c in codes.iter() {
+                    simple_glyphs(font, u32::from(c), &names, &mut glyphs)?;
+                }
+            }
+        }
+    }
+    Some(glyphs)
+}
+
+/// Re-encoding costs more than it saves when subsetting removes little
+/// (fonts that are already subsets).
+fn worth_subsetting(font: &ttf::Font<'_>, keep: &BTreeSet<u16>, len: usize) -> bool {
+    let removed = font.removable(keep);
+    removed >= MIN_SAVING && removed.saturating_mul(20) >= len
+}
+
+/// Content walked between checks for programs that can no longer shrink.
+const PRUNE_EVERY: usize = 1 << 20;
+/// Most content bytes walked per font byte that subsetting could still
+/// save, once that saving is under 1% of the file. A saving that matters
+/// for the file is always worth the walk; a few kilobytes of a long book
+/// are not.
+const WALK_PER_BYTE_SAVED: usize = 64;
+
 /// Work out which TrueType programs can shrink, and the replacement objects.
 pub(crate) fn plan(doc: &Document) -> Plan {
     let mut plan = Plan::default();
@@ -874,7 +964,7 @@ pub(crate) fn plan(doc: &Document) -> Plan {
     // scanning all objects: a program is only subset when all of them were
     // seen in walked resources and none is unsafe.
     // program → [(font dict, descriptor, descendant CIDFont)]
-    let mut users: HashMap<ObjId, Vec<(ObjId, ObjId, Option<Dict>)>> = HashMap::new();
+    let mut users: HashMap<ObjId, Users> = HashMap::new();
     // descriptor → objects allowed to refer to it (the font dictionaries
     // and referenced CIDFonts above).
     let mut holders: HashMap<ObjId, HashSet<ObjId>> = HashMap::new();
@@ -994,7 +1084,50 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         blocked: HashSet::new(),
         candidates,
     };
+    let mut next_prune = PRUNE_EVERY;
     for page in &tree.pages {
+        // Glyph sets only grow and unsafe fonts stay unsafe, so a program
+        // that cannot shrink now never will: stop walking for it, and stop
+        // the whole walk once none is left (most books use nearly every
+        // glyph of their embedded subsets).
+        if w.walked >= next_prune {
+            next_prune = w.walked.saturating_add(PRUNE_EVERY);
+            let mut still = 0usize;
+            for (prog, fonts) in &users {
+                if blocked.contains(prog) {
+                    continue;
+                }
+                // Bytes this program could still save; `None` = it cannot.
+                let saving = if fonts.iter().any(|(f, _, _)| w.unsafe_fonts.contains(f)) {
+                    None
+                } else {
+                    decoded.get(prog).and_then(|b| {
+                        let font = ttf::Font::parse(b)?;
+                        let g = used_glyphs(doc, &font, fonts, &w.codes)?;
+                        worth_subsetting(&font, &g, b.len()).then(|| font.removable(&g))
+                    })
+                };
+                match saving {
+                    Some(n) => still = still.saturating_add(n),
+                    None => {
+                        blocked.insert(*prog);
+                        for (f, _, _) in fonts {
+                            w.candidates.remove(f);
+                        }
+                    }
+                }
+            }
+            // Nothing left to gain, or what is left is negligible next to
+            // the file while the walk already cost far more (a font gaining
+            // its last glyphs slowly over a long book): keep every program
+            // as it is.
+            let negligible = still.saturating_mul(100) < doc.data().len();
+            if w.candidates.is_empty()
+                || (negligible && w.walked > still.saturating_mul(WALK_PER_BYTE_SAVED))
+            {
+                return plan;
+            }
+        }
         let res = w.dict(page.dict.get(b"Resources"));
         let relevant = w.relevant(res.as_ref(), None, &w.font_ids(res.as_ref()));
         let mut content = Vec::new();
@@ -1099,57 +1232,12 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         let Some(font) = ttf::Font::parse(&bytes) else {
             continue;
         };
-        let mut glyphs: BTreeSet<u16> = BTreeSet::new();
-        let mut ok = true;
-        for (f, _, cid) in &fonts {
-            let codes = w.codes.get(f).cloned().unwrap_or_default();
-            match cid {
-                Some(cd) => match doc.resolve(cd.get(b"CIDToGIDMap").unwrap_or(&Object::Null)) {
-                    Ok(Object::Null) => {
-                        glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()))
-                    }
-                    Ok(Object::Name(n)) if n.as_bytes() == b"Identity" => {
-                        glyphs.extend(codes.iter().filter_map(|c| u16::try_from(*c).ok()));
-                    }
-                    Ok(Object::Stream(m)) => {
-                        let Ok(map) = doc.decoded(m) else {
-                            ok = false;
-                            break;
-                        };
-                        for c in &codes {
-                            let at = usize::try_from(*c).unwrap_or(usize::MAX).saturating_mul(2);
-                            if let Some(&[a, b]) = map.get(at..at.saturating_add(2)) {
-                                glyphs.insert(u16::from_be_bytes([a, b]));
-                            }
-                        }
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                },
-                None => {
-                    let Ok(Object::Dict(fd)) = doc.get(*f) else {
-                        ok = false;
-                        break;
-                    };
-                    let names = differences(doc, fd);
-                    for c in &codes {
-                        if simple_glyphs(&font, *c, &names, &mut glyphs).is_none() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !ok {
+        let Some(glyphs) = used_glyphs(doc, &font, &fonts, &w.codes) else {
             continue;
-        }
+        };
         // Re-encoding costs more than it saves when subsetting removes
         // little (fonts that are already subsets): decide before building.
-        let removed = font.removable(&glyphs);
-        if removed < MIN_SAVING || removed.saturating_mul(20) < bytes.len() {
+        if !worth_subsetting(&font, &glyphs, bytes.len()) {
             continue;
         }
         let Some(small) = font.subset(&glyphs) else {
