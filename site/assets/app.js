@@ -42,6 +42,7 @@
     var fade = reduce ? 1 : clamp(1 - p / .09, 0, 1);
     intro.style.opacity = fade; intro.style.transform = "translateY(" + (-(1 - fade) * 36) + "px)";
     intro.style.pointerEvents = fade < .3 ? "none" : "auto";
+    pile.style.opacity = reduce ? 1 : clamp(1 - fade * 1.15, 0, 1);
     hint.style.opacity = p < .03 ? 1 : 0;
     var idx = p < .09 ? 0 : Math.min(4, Math.max(1, Math.round(pos + .0001)));
     if (reduce) idx = 0;
@@ -72,11 +73,15 @@
       ticking = false;
       paint(storyProgress());
       var h = document.documentElement.scrollHeight - window.innerHeight;
-      progress.style.transform = "scaleX(" + (h > 0 ? clamp(window.scrollY / h, 0, 1) : 0) + ")";
+      var y = window.scrollY, f = h > 0 ? clamp(y / h, 0, 1) : 0;
+      if (h - y <= 4) f = 1;
+      progress.style.transform = "scaleX(" + f + ")";
     });
   }
   window.addEventListener("scroll", onScroll, { passive: true });
   window.addEventListener("resize", onScroll);
+  window.addEventListener("load", onScroll);
+  if (window.ResizeObserver) new ResizeObserver(onScroll).observe(document.body);
   paint(0); onScroll();
 
   /* ---------- reveal, counters, size bars ---------- */
