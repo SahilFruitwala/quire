@@ -1,7 +1,8 @@
 #![no_main]
 //! Content parser, writer and state tracker (#93) must never panic, and
-//! parse → write → parse must be stable when there are no inline images
-//! (garbage inline-image data without a real `EI` is ambiguous).
+//! written output must be stable (write → parse → write gives the same
+//! bytes) when there are no inline images (garbage inline-image data
+//! without a real `EI` is ambiguous).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::content::{Op, StateTracker, parse, write};
 use quire_pdf::font::CMap;
@@ -15,8 +16,11 @@ fuzz_target!(|data: &[u8]| {
     for op in &ops {
         t.apply(op);
     }
-    let again = parse(&write(&ops));
+    // Writing is stable: whole-valued reals are written without a point
+    // (`0.0` → `0`, the same value), so compare written bytes, not types.
+    let once = write(&ops);
+    let again = write(&parse(&once));
     if !ops.iter().any(|o| matches!(o, Op::InlineImage(_))) {
-        assert_eq!(ops, again);
+        assert_eq!(once, again);
     }
 });

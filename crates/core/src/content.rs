@@ -1257,6 +1257,16 @@ mod tests {
     }
 
     #[test]
+    fn whole_reals_write_as_the_same_value() {
+        // Fuzz find: `0.` is Real(0.0), written as `0`, read back as
+        // Integer(0). Same value; the written bytes are stable.
+        let ops = parse(b"0. 11 0.0 -3.0 Td");
+        let once = write(&ops);
+        assert_eq!(once, b"0 11 0 -3 Td\n");
+        assert_eq!(write(&parse(&once)), once);
+    }
+
+    #[test]
     fn keeps_junk_and_stray_closers() {
         let ops = parse(b"1 2 junk ] >> q");
         assert_eq!(parse(&write(&ops)), ops);
