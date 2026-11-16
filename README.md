@@ -26,9 +26,11 @@ cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2 MB
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
+(cd tests/harness && node glyphs.mjs)    # glyph geometry gate: positions vs pdf.js (D47)
 (cd fuzz && cargo fuzz run parse_object -- -max_total_time=60)
 (cd fuzz && cargo fuzz run xref ../tests/corpus/generated -- -max_total_time=60)
 python3 scripts/gen-corpus.py   # regenerate tests/corpus/generated (needs qpdf)
+python3 scripts/gen-std14.py <afm-dir>   # regenerate standard-14 metrics (needs fonttools)
 cargo run --release -p quire-pdf --example xref_dump -- f.pdf   # diff with qpdf --show-xref
 ```
 

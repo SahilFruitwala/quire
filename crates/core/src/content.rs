@@ -11,10 +11,11 @@
 //! graphics and text state through a list of operations, and [`walk_page`]
 //! runs it over a page, recursing into form XObjects.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
+use crate::font::{Font, GlyphBox};
 use crate::lexer::{Lexer, Token, is_delimiter, is_whitespace};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::pagetree::Page;
@@ -518,6 +519,9 @@ impl Rect {
 pub struct TextState {
     /// `/F1` from `Tf`.
     pub font: Option<Name>,
+    /// The font object set by an ExtGState `/Font [font size]` entry; `Tf`
+    /// clears it. Takes precedence over `font` when set.
+    pub font_object: Option<Object>,
     pub size: f64,
     /// `Tc`.
     pub char_spacing: f64,
@@ -531,9 +535,9 @@ pub struct TextState {
     pub render_mode: i64,
     /// `Ts`.
     pub rise: f64,
-    /// `Tm`, updated by positioning operators. Showing text does not
-    /// advance it here: glyph widths need the font, so callers that know
-    /// them call [`StateTracker::advance_text`].
+    /// `Tm`, updated by positioning operators. [`StateTracker::apply`]
+    /// does not advance it past shown text, since glyph widths need the
+    /// font: [`crate::font::show`] and [`walk_page`] do.
     pub matrix: Matrix,
     /// The text line matrix.
     pub line_matrix: Matrix,
@@ -543,6 +547,7 @@ impl Default for TextState {
     fn default() -> Self {
         TextState {
             font: None,
+            font_object: None,
             size: 0.0,
             char_spacing: 0.0,
             word_spacing: 0.0,
@@ -674,11 +679,11 @@ impl StateTracker {
         self.in_text
     }
 
-    /// Move the text matrix by `tx` horizontally in text space, as showing
-    /// a glyph does (§9.4.4): `Tm = [1 0 0 1 tx 0] × Tm`.
-    pub fn advance_text(&mut self, tx: f64) {
+    /// Move the text matrix by `(tx, ty)` in text space, as showing a glyph
+    /// does (§9.4.4): `Tm = [1 0 0 1 tx ty] × Tm`.
+    pub fn advance_text(&mut self, tx: f64, ty: f64) {
         let t = &mut self.state.text;
-        t.matrix = concat(&[1.0, 0.0, 0.0, 1.0, tx, 0.0], &t.matrix);
+        t.matrix = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &t.matrix);
     }
 
     /// Apply the entries of an ExtGState dictionary that the tracker
@@ -703,9 +708,11 @@ impl StateTracker {
             s.dash = Some((arr.clone(), number(phase).unwrap_or(0.0)));
         }
         if let Some(Object::Array(f)) = gs.get(b"Font")
-            && let Some(size) = f.get(1).and_then(number)
+            && let [font, size] = f.as_slice()
+            && let Some(size) = number(size)
         {
             s.text.size = size;
+            s.text.font_object = Some(font.clone());
         }
     }
 
@@ -892,6 +899,7 @@ impl StateTracker {
             b"Tf" => {
                 if let (Some(n), Some(size)) = (name(0), op.num(1)) {
                     self.state.text.font = Some(n);
+                    self.state.text.font_object = None;
                     self.state.text.size = size;
                 }
             }
@@ -1057,100 +1065,163 @@ impl Document {
     }
 }
 
+/// One operation seen by [`walk_page`].
+#[derive(Debug)]
+pub struct Visit<'a> {
+    pub op: &'a Op,
+    /// The state the operation runs under (before it applies).
+    pub state: &'a GraphicsState,
+    pub location: Location,
+    /// For a text-showing operation, the glyphs it shows, in the walk's
+    /// starting space; empty otherwise.
+    pub glyphs: &'a [GlyphBox],
+    /// The font of a text-showing operation ([`Font::fallback`] when the
+    /// page's font can't be read); `None` for other operations.
+    pub font: Option<&'a Font>,
+}
+
 /// Run `visit` over every operation on a page, with the state each one runs
 /// under, recursing into form XObjects (their `Do` is visited first, then
 /// their content under `/Matrix` and clipped to `/BBox`). ExtGState
-/// entries named by `gs` are applied. Forms are guarded against cycles and
-/// nested at most [`MAX_FORM_DEPTH`] deep. Fails if the page's content
-/// can't be decoded; a form whose content can't be decoded is skipped (its
-/// `Do` is still visited).
-pub fn walk_page(
-    doc: &Document,
-    page: &Page,
-    visit: &mut dyn FnMut(&Op, &GraphicsState, Location),
-) -> Result<()> {
+/// entries named by `gs` are applied, and text-showing operations get their
+/// glyph boxes (#94), with the text matrix advanced past them. Forms are
+/// guarded against cycles and nested at most [`MAX_FORM_DEPTH`] deep.
+/// Fails if the page's content can't be decoded; a form whose content
+/// can't be decoded is skipped (its `Do` is still visited).
+pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
     let ops = doc.page_ops(page)?;
     let res = doc.resolved_dict(page.dict.get(b"Resources"));
-    let mut active = HashSet::new();
-    walk_ops(
+    let mut w = Walk {
         doc,
-        &ops,
-        res,
-        GraphicsState::default(),
-        None,
-        0,
-        &mut active,
-        visit,
-    );
+        active: HashSet::new(),
+        fonts: HashMap::new(),
+    };
+    w.ops(&ops, res, GraphicsState::default(), None, 0, visit);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_ops(
-    doc: &Document,
-    ops: &[Op],
-    res: Option<&Dict>,
-    start: GraphicsState,
-    form: Option<ObjId>,
-    depth: usize,
-    active: &mut HashSet<ObjId>,
-    visit: &mut dyn FnMut(&Op, &GraphicsState, Location),
-) {
-    let mut t = StateTracker::with_state(start);
-    let xobjects = doc.resource_dict(res, b"XObject");
-    let gstates = doc.resource_dict(res, b"ExtGState");
-    for (index, op) in ops.iter().enumerate() {
-        visit(op, t.state(), Location { form, depth, index });
-        t.apply(op);
-        let Some(Object::Name(n)) = op.operands().first() else {
-            continue;
+struct Walk<'d> {
+    doc: &'d Document,
+    active: HashSet<ObjId>,
+    /// Fonts by object; direct font dictionaries are loaded each time.
+    fonts: HashMap<ObjId, Font>,
+}
+
+impl Walk<'_> {
+    /// The font for `name`; [`Font::fallback`] when it's missing or
+    /// unreadable, so shown text always gets boxes.
+    fn font(&mut self, fonts: Option<&Dict>, text: &TextState) -> Font {
+        let named = || {
+            fonts
+                .zip(text.font.as_ref())
+                .and_then(|(f, n)| f.get(n.as_bytes()))
         };
-        match op.operator() {
-            b"gs" => {
-                if let Some(gs) = doc.resolved_dict(gstates.and_then(|g| g.get(n.as_bytes()))) {
-                    t.apply_ext_gstate(gs);
-                }
+        let Some(o) = text.font_object.as_ref().or_else(named) else {
+            return Font::fallback();
+        };
+        if let Object::Ref(id) = o
+            && let Some(f) = self.fonts.get(id)
+        {
+            return f.clone();
+        }
+        let f = match self.doc.resolved_dict(Some(o)) {
+            Some(d) => Font::load(self.doc, d),
+            None => Font::fallback(),
+        };
+        if let Object::Ref(id) = o {
+            self.fonts.insert(*id, f.clone());
+        }
+        f
+    }
+
+    fn ops(
+        &mut self,
+        ops: &[Op],
+        res: Option<&Dict>,
+        start: GraphicsState,
+        form: Option<ObjId>,
+        depth: usize,
+        visit: &mut dyn FnMut(&Visit<'_>),
+    ) {
+        let doc = self.doc;
+        let mut t = StateTracker::with_state(start);
+        let xobjects = doc.resource_dict(res, b"XObject");
+        let gstates = doc.resource_dict(res, b"ExtGState");
+        let fonts = doc.resource_dict(res, b"Font");
+        for (index, op) in ops.iter().enumerate() {
+            let location = Location { form, depth, index };
+            if crate::font::shows_text(op) {
+                let before = t.state().clone();
+                // `'` and `"` move to the next line before showing; the
+                // glyphs are computed on a copy so `visit` sees the state
+                // the operation started under.
+                let font = self.font(fonts, &before.text);
+                let glyphs = crate::font::show(&font, &mut t, op);
+                visit(&Visit {
+                    op,
+                    state: &before,
+                    location,
+                    glyphs: &glyphs,
+                    font: Some(&font),
+                });
+                continue;
             }
-            b"Do" if depth < MAX_FORM_DEPTH => {
-                let Some(Object::Ref(id)) = xobjects.and_then(|x| x.get(n.as_bytes())) else {
-                    continue;
-                };
-                let Ok(Object::Stream(s)) = doc.get(*id) else {
-                    continue;
-                };
-                if s.dict.get(b"Subtype").and_then(Object::as_name) != Some(b"Form")
-                    || !active.insert(*id)
-                {
-                    continue;
+            visit(&Visit {
+                op,
+                state: t.state(),
+                location,
+                glyphs: &[],
+                font: None,
+            });
+            t.apply(op);
+            let Some(Object::Name(n)) = op.operands().first() else {
+                continue;
+            };
+            match op.operator() {
+                b"gs" => {
+                    if let Some(gs) = doc.resolved_dict(gstates.and_then(|g| g.get(n.as_bytes()))) {
+                        t.apply_ext_gstate(gs);
+                    }
                 }
-                let mut inner = t.state().clone();
-                inner.ctm = concat(&matrix_of(s.dict.get(b"Matrix")), &inner.ctm);
-                if let Some(bbox) = Rect::from_array(s.dict.get(b"BBox")) {
-                    let b = bbox.transform(&inner.ctm);
-                    inner.clip = Some(match inner.clip {
-                        None => b,
-                        Some(c) => c.intersect(&b).unwrap_or(Rect::point(c.x0, c.y0)),
-                    });
+                b"Do" if depth < MAX_FORM_DEPTH => {
+                    let Some(Object::Ref(id)) = xobjects.and_then(|x| x.get(n.as_bytes())) else {
+                        continue;
+                    };
+                    let Ok(Object::Stream(s)) = doc.get(*id) else {
+                        continue;
+                    };
+                    if s.dict.get(b"Subtype").and_then(Object::as_name) != Some(b"Form")
+                        || !self.active.insert(*id)
+                    {
+                        continue;
+                    }
+                    let mut inner = t.state().clone();
+                    inner.ctm = concat(&matrix_of(s.dict.get(b"Matrix")), &inner.ctm);
+                    if let Some(bbox) = Rect::from_array(s.dict.get(b"BBox")) {
+                        let b = bbox.transform(&inner.ctm);
+                        inner.clip = Some(match inner.clip {
+                            None => b,
+                            Some(c) => c.intersect(&b).unwrap_or(Rect::point(c.x0, c.y0)),
+                        });
+                    }
+                    let Ok(content) = doc.decoded(s) else {
+                        self.active.remove(id);
+                        continue;
+                    };
+                    let form_ops = parse(&content);
+                    let own = doc.resolved_dict(s.dict.get(b"Resources"));
+                    self.ops(
+                        &form_ops,
+                        own.or(res),
+                        inner,
+                        Some(*id),
+                        depth.saturating_add(1),
+                        visit,
+                    );
+                    self.active.remove(id);
                 }
-                let Ok(content) = doc.decoded(s) else {
-                    active.remove(id);
-                    continue;
-                };
-                let form_ops = parse(&content);
-                let own = doc.resolved_dict(s.dict.get(b"Resources"));
-                walk_ops(
-                    doc,
-                    &form_ops,
-                    own.or(res),
-                    inner,
-                    Some(*id),
-                    depth.saturating_add(1),
-                    active,
-                    visit,
-                );
-                active.remove(id);
+                _ => {}
             }
-            _ => {}
         }
     }
 }

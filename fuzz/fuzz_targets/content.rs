@@ -4,8 +4,12 @@
 //! (garbage inline-image data without a real `EI` is ambiguous).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::content::{Op, StateTracker, parse, write};
+use quire_pdf::font::CMap;
 
 fuzz_target!(|data: &[u8]| {
+    // The same bytes as a CMap program (#94).
+    let cmap = CMap::parse(data);
+    let _ = cmap.codes(data);
     let ops = parse(data);
     let mut t = StateTracker::new();
     for op in &ops {
