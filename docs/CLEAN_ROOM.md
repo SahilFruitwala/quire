@@ -14,6 +14,13 @@ Copyright protects code, not ideas or the PDF format. This policy keeps the engi
 - Porting filemite's MuPDF engine-layer code.
 - Applies equally to human and AI-generated code.
 
+## Closed-source use
+Quire is not open source and may stay proprietary, so every reference and dependency must allow use in a closed-source product.
+- Reading or borrowing code is limited to licences that allow that: MIT, MIT-0, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, BSL-1.0, CC0, IJG, Unicode (the `deny.toml` allowlist). Bundled fonts: OFL-1.1 or Apache-2.0 only.
+- Never read code under GPL, AGPL, LGPL, MPL, EPL, CDDL, SSPL, "source-available" or unclear licences, including forks, ports and snippets copied from them (e.g. forum answers quoting MuPDF or Poppler).
+- MuPDF is used only as a black box (run it, compare outputs). Not its source, not ports of it.
+- Renderer, font, colour and decoder work cites specs (ISO 32000, ITU T.4/T.6/T.88/T.800, OpenType, CFF, Type 1, ICC) or papers and blogs in the decision that records it.
+
 ## Enforcement
 - CI runs `cargo deny` with a license allowlist; any GPL/AGPL/LGPL crate fails the build.
 - New dependencies are recorded in `THIRD_PARTY_NOTICES` with their license.
