@@ -446,5 +446,43 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
 - **Stability:** from 1.0.0 the JS API (D9) and the `quire-pdf` public API follow semver. Breaking changes need a major version.
 - **Not in v1:** redaction (D5: v1.1), a rendering worker (#79), re-encrypting on save, CFF/Type 1 subsetting, content-stream rewriting, the C ABI and Python bindings (D11). The package license is still open (below).
 
+## D45 — Scope after v1: a full MuPDF replacement (#147)
+Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
+- **Goal:** a library that can replace MuPDF directly, not only filemite's ten tools.
+- **Rendering:** Quire gets its own renderer (umbrella #79, design in #112). This replaces D39's "stock pdf.js" for rendering. pdf.js and MuPDF stay black-box references in the render gate (#124), never dependencies (D7).
+- **Input formats:** PDF, plus CBZ and single or multi-frame image files opened as documents (#143).
+- **Output formats:** PDF, PNG, JPEG, SVG and text (plain, HTML, JSON) (#123, #127, #144).
+- **Out of scope:** XPS, EPUB, FB2, MOBI, OCR, HTML layout, printer outputs (PCL, PWG, PostScript), and executing PDF JavaScript (calculation order is honoured, scripts are not run; #137).
+- **Order:** the content-stream parser and rewriter (#93) comes first: redaction, the render interpreter (#113), cleaning (#141) and vector trimming (#108) all build on it. Redaction still closes D5's v1.1 item.
+
+## D46 — Content-stream parser and rewriter (#93)
+- **Module:** `quire_pdf::content`. `parse` turns content bytes into `Vec<Op>` (operator plus operands, or an inline image with its dictionary and raw data), and `write` turns them back into bytes. `StateTracker` follows the graphics state (CTM, line style, colours, a conservative clip box) and the text state (Tf, Tc, Tw, Tz, TL, Tr, Ts, Tm and Tlm). `walk_page` runs the tracker over a page, recurses into form XObjects (cycle-guarded, at most 12 deep, clipped to `/BBox`) and applies ExtGState line and font entries. `Document::page_ops` and `set_page_ops` read and replace a page's content.
+- **Lenient (D14):** junk and stray `]` or `>>` are kept as operators, trailing operands become an operation with an empty operator, unbalanced `q`/`Q` are written back as they were (the tracker ignores an extra `Q`). An inline image ends at its computed length when the image is unfiltered or has `/L`; otherwise it ends at the first whitespace-`EI`-delimiter followed by text that looks like content.
+- **Fail safe:** a content stream that can't be decoded makes `page_ops` and `walk_page` return an error rather than empty content, so no rewrite can drop what it couldn't read. A form that can't be decoded is skipped by the walk.
+- **Text advance:** showing text doesn't move Tm in the tracker, because glyph widths need the font (#94). Callers call `advance_text`.
+- **Filters:** ASCIIHexDecode, ASCII85Decode, RunLengthDecode and LZWDecode (with predictors and `/EarlyChange`) are now decoded, written from §7.4 (D8: build). Image codecs are still `Unsupported` in `filters::decode`.
+- **Gate:** `tests/harness/content.mjs` saves each tier-A and tier-B file twice, once as is and once with every page parsed and written back, then compares pdf.js text and pixels (threshold 0). Result: 248 pass, 0 fail, 32 skipped (files Quire or pdf.js can't open, or that have no pages). Tier C runs with `--tier c`. Cargo tests cover parse → write → parse on every tier-A page plus a random token soup, and there is a `content` fuzz target.
+
+## D47 — Glyph geometry: font metrics and encodings (#94)
+- **Module:** `quire_pdf::font`. `Font::load` reads a font dictionary into what geometry needs: how a string splits into codes, each code's advance, the glyph's vertical extent and the font matrix. `font::show` turns a `Tj`, `TJ`, `'` or `"` into `GlyphBox`es in page space and advances the text matrix (§9.4.4). Each box has a quad, a bounding box, the baseline origin, the pen position after the glyph, the code, and its source (which operand or `TJ` element, and which bytes), so redaction can split strings (#95). `walk_page` now passes each operation as a `Visit` with its glyphs and font, keeping Tm correct across operations and forms.
+- **Simple fonts:** `/Widths` from `/FirstChar`, with `/MissingWidth` for other codes. Without `/Widths`, standard-14 metrics are used through `/Encoding` (Standard, WinAnsi or MacRoman base, plus `/Differences`). Symbol and ZapfDingbats use their built-in encodings. Subset tags and the metric-compatible aliases (Arial, Times New Roman, Courier New, with style suffixes) map to the standard fonts.
+- **Composite fonts:** `/W` and `/DW`, `/W2` and `/DW2` (default `[880 -1000]`, `vx = w0/2`), Identity-H/V, and embedded CMaps (`codespacerange` for code lengths, `cidrange`/`cidchar`/`notdef*`, `WMode`, `usecmap` of Identity). The CMap parser reuses the content tokenizer (D46).
+- **Type 3:** `/Widths` in glyph space through `/FontMatrix`, extent from `/FontBBox`.
+- **Text state:** advance is `(w0·Tfs + Tc + Tw) · Th` horizontally and `w1·Tfs + Tc + Tw` vertically. Tw applies only to a single-byte code 32. `TJ` numbers move by `-n/1000 · Tfs` (times Th horizontally). Ts raises the box. A negative Tfs mirrors the glyphs and runs the pen backwards.
+- **Extent:** descriptor `/Ascent` and `/Descent`, else `/FontBBox`, else standard-14 ascender and descender. Vertical boxes are offset by the position vector v.
+- **Never fails, flags guesses:** `Font::approximate` is set for guessed widths (no `/Widths` and no standard match, or a loose name such as `Times-Italics`), unbundled predefined CMaps (read as 2 bytes with CID = code until #125 brings the CMap data), missing extents and broken dictionaries. A font that's missing or unreadable falls back to approximate Helvetica, so shown text always gets boxes. An ExtGState `/Font` entry sets the font too.
+- **Data:** `std14.rs` is generated by `scripts/gen-std14.py` from Adobe's Core14 AFMs (notice in `THIRD_PARTY_NOTICES`).
+- **Gate:** `tests/harness/glyphs.mjs` checks that every pdf.js text item starts at one of Quire's glyph origins and ends at one of its pen positions, within max(0.5 pt, 5% of the size). On tiers A and B: 36,267 of 36,271 items on 244 files (99.99%), with no misses outside three reviewed exclusions:
+  - NegativeFontSize: viewers disagree, and Quire's negative run mirrors its positive one.
+  - UnknownFilter-Linearized: pdf.js loses the font, while Quire's rebuild scan finds its real `/Widths`.
+  - bad34: Quire reads the page as null, an xref recovery gap and not geometry.
+
+  Pages with approximate or vertical fonts are reported but don't gate. An item may end at a glyph's far edge, at the pen after it, or at the next origin: pdf.js leaves out the trailing Tc/Tw, and a following `TJ` number can cancel Tc.
+- **Tier C (`--tier c`, nightly, not a gate):** 1,420,025 of 1,423,517 items on 996 files (99.75%). Misses are in 35 files. Every one traced (five files) is pdf.js departing from the PDF while Quire follows it:
+  - in a form XObject, pdf.js uses the page's font of the same name instead of the form's own `/Resources` (§8.10.1);
+  - pdf.js takes widths from the embedded font program instead of `/Widths`, `/W` or the default `/DW 1000` (§9.7.4.3).
+
+  Where `/W` is missing, Quire's spec width is the wider one, which is the safe side for redaction. Items ending in whitespace (pdf.js-inserted spaces) check only their start. Item ends allow half the font size of drift across the line, because pdf.js merges raised glyphs into baseline items.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -1,0 +1,1392 @@
+//! Content streams: parse into operations, track graphics and text state,
+//! write operations back (ISO 32000-1 §7.8, §8, §9).
+//!
+//! The parser is lenient (D10, D14): junk is kept as an operator so a
+//! round trip writes it back, operands left at the end of a stream become an
+//! operation with an empty operator, and unbalanced `q`/`Q` are left as they
+//! are. Inline images keep their dictionary and their data byte for byte.
+//!
+//! [`parse`] → edit the `Vec<Op>` → [`write`] is the rewriter used by
+//! redaction, cleaning and vector trimming. [`StateTracker`] follows the
+//! graphics and text state through a list of operations, and [`walk_page`]
+//! runs it over a page, recursing into form XObjects.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::document::Document;
+use crate::error::{Diagnostics, Result};
+use crate::font::{Font, GlyphBox};
+use crate::lexer::{Lexer, Token, is_delimiter, is_whitespace};
+use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
+use crate::pagetree::Page;
+use crate::writer::write_object;
+
+/// Nesting limit for arrays and dictionaries inside operands.
+const MAX_OPERAND_DEPTH: usize = 64;
+/// Form XObject nesting limit for [`walk_page`].
+pub const MAX_FORM_DEPTH: usize = 12;
+/// Graphics state stack limit. Deeper `q` are still written back, but
+/// the tracker stops saving state for them.
+const MAX_STATE_DEPTH: usize = 256;
+
+/// One content-stream operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// Operands followed by an operator such as `cm` or `Tj`. The operator
+    /// is empty for operands left over at the end of the stream.
+    Op {
+        operator: Box<[u8]>,
+        operands: Vec<Object>,
+    },
+    /// `BI <dict> ID <data> EI`.
+    InlineImage(InlineImage),
+}
+
+/// An inline image: its dictionary as written (abbreviated keys kept) and
+/// its raw, still-encoded data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineImage {
+    pub dict: Dict,
+    pub data: Vec<u8>,
+}
+
+impl Op {
+    /// Make an operation from an operator and its operands.
+    pub fn new(operator: &[u8], operands: Vec<Object>) -> Op {
+        Op::Op {
+            operator: operator.into(),
+            operands,
+        }
+    }
+
+    /// The operator; `BI` for an inline image.
+    pub fn operator(&self) -> &[u8] {
+        match self {
+            Op::Op { operator, .. } => operator,
+            Op::InlineImage(_) => b"BI",
+        }
+    }
+
+    /// The operands; empty for an inline image.
+    pub fn operands(&self) -> &[Object] {
+        match self {
+            Op::Op { operands, .. } => operands,
+            Op::InlineImage(_) => &[],
+        }
+    }
+
+    /// Operand `i` as a number.
+    pub fn num(&self, i: usize) -> Option<f64> {
+        self.operands().get(i).and_then(number)
+    }
+
+    /// All operands as numbers, or `None` if any isn't one.
+    fn nums<const N: usize>(&self) -> Option<[f64; N]> {
+        let ops = self.operands();
+        // Extra leading operands are tolerated: take the last N.
+        let start = ops.len().checked_sub(N)?;
+        let mut out = [0.0; N];
+        for (slot, o) in out.iter_mut().zip(ops.get(start..)?) {
+            *slot = number(o)?;
+        }
+        Some(out)
+    }
+}
+
+/// A number operand as `f64`.
+pub fn number(o: &Object) -> Option<f64> {
+    match o {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) if r.is_finite() => Some(*r),
+        _ => None,
+    }
+}
+
+// ---- parsing ---------------------------------------------------------------
+
+/// Parse content-stream bytes into operations. Never fails; problems are
+/// recorded in `diag` when given (lenient, never strict).
+pub fn parse(data: &[u8]) -> Vec<Op> {
+    let mut diag = Diagnostics::new(false, 0);
+    parse_with(data, &mut diag)
+}
+
+/// [`parse`], keeping the lexer's warnings in `diag`.
+pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
+    let mut lx = Lexer::new(data);
+    let mut ops = Vec::new();
+    let mut operands: Vec<Object> = Vec::new();
+    loop {
+        let start = lx.pos();
+        let Ok(tok) = lx.next_token(diag) else {
+            // Only strict diagnostics fail; ours never are. Stop safely.
+            break;
+        };
+        match tok {
+            Token::Eof => break,
+            Token::Keyword(b"BI") => {
+                if !operands.is_empty() {
+                    ops.push(Op::new(b"", std::mem::take(&mut operands)));
+                }
+                ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag)));
+            }
+            Token::Keyword(k) => match keyword_value(k) {
+                Some(v) => operands.push(v),
+                None => ops.push(Op::new(k, std::mem::take(&mut operands))),
+            },
+            // Stray closers have no operand meaning: keep them as operators
+            // so the bytes survive a round trip.
+            Token::ArrayClose => ops.push(Op::new(b"]", std::mem::take(&mut operands))),
+            Token::DictClose => ops.push(Op::new(b">>", std::mem::take(&mut operands))),
+            other => match operand(&mut lx, other, diag, 0) {
+                Some(v) => operands.push(v),
+                None => {
+                    // Unterminated array or dict at end of data.
+                    if lx.pos() == start {
+                        break;
+                    }
+                }
+            },
+        }
+    }
+    if !operands.is_empty() {
+        ops.push(Op::new(b"", operands));
+    }
+    ops
+}
+
+fn keyword_value(k: &[u8]) -> Option<Object> {
+    match k {
+        b"true" => Some(Object::Bool(true)),
+        b"false" => Some(Object::Bool(false)),
+        b"null" => Some(Object::Null),
+        _ => None,
+    }
+}
+
+/// Build one operand from `tok`, reading nested arrays and dictionaries.
+fn operand(
+    lx: &mut Lexer<'_>,
+    tok: Token<'_>,
+    diag: &mut Diagnostics,
+    depth: usize,
+) -> Option<Object> {
+    match tok {
+        Token::Integer(i) => Some(Object::Integer(i)),
+        Token::Real(r) => Some(Object::Real(r)),
+        Token::Name(n) => Some(Object::Name(n)),
+        Token::String(s) => Some(Object::String(s)),
+        Token::ArrayOpen => {
+            let mut items = Vec::new();
+            loop {
+                match lx.next_token(diag).ok()? {
+                    Token::ArrayClose => return Some(Object::Array(items)),
+                    Token::Eof => return Some(Object::Array(items)),
+                    Token::Keyword(k) => {
+                        // An operator inside an array is junk; keep reading.
+                        if let Some(v) = keyword_value(k) {
+                            items.push(v);
+                        }
+                    }
+                    t if depth < MAX_OPERAND_DEPTH => {
+                        if let Some(v) = operand(lx, t, diag, depth.saturating_add(1)) {
+                            items.push(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Token::DictOpen => {
+            let mut d = Dict::new();
+            let mut key: Option<Name> = None;
+            loop {
+                let t = lx.next_token(diag).ok()?;
+                let value = match t {
+                    Token::DictClose | Token::Eof => return Some(Object::Dict(d)),
+                    Token::Name(n) if key.is_none() => {
+                        key = Some(n);
+                        continue;
+                    }
+                    Token::Keyword(k) => keyword_value(k),
+                    t if depth < MAX_OPERAND_DEPTH => operand(lx, t, diag, depth.saturating_add(1)),
+                    _ => None,
+                };
+                if let (Some(k), Some(v)) = (key.take(), value) {
+                    d.insert(k, v);
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Read an inline image after its `BI`. The lexer ends after `EI`.
+fn parse_inline_image(lx: &mut Lexer<'_>, diag: &mut Diagnostics) -> InlineImage {
+    let mut dict = Dict::new();
+    let mut key: Option<Name> = None;
+    while let Ok(t) = lx.next_token(diag) {
+        match t {
+            Token::Eof => {
+                return InlineImage {
+                    dict,
+                    data: Vec::new(),
+                };
+            }
+            Token::Keyword(b"ID") => break,
+            Token::Name(n) if key.is_none() => key = Some(n),
+            Token::Keyword(k) => {
+                if let (Some(name), Some(v)) = (key.take(), keyword_value(k)) {
+                    dict.insert(name, v);
+                }
+            }
+            t => {
+                let v = operand(lx, t, diag, 0);
+                if let (Some(name), Some(v)) = (key.take(), v) {
+                    dict.insert(name, v);
+                }
+            }
+        }
+    }
+    let data = lx.data();
+    let mut start = lx.pos();
+    // Exactly one whitespace byte separates ID from the data.
+    if data.get(start).copied().is_some_and(is_whitespace) {
+        start = start.saturating_add(1);
+    }
+    let (end, resume) = inline_data_end(data, start, &dict);
+    lx.set_pos(resume);
+    InlineImage {
+        dict,
+        data: data.get(start..end).unwrap_or_default().to_vec(),
+    }
+}
+
+/// Where an inline image's data ends, and where parsing resumes (after
+/// `EI`). Uses the data length when the dictionary gives or implies one,
+/// else searches for `EI` between whitespace and a delimiter, followed by
+/// text that looks like content.
+fn inline_data_end(data: &[u8], start: usize, dict: &Dict) -> (usize, usize) {
+    if let Some(len) = inline_length(dict)
+        && let Some(end) = start.checked_add(len)
+        && let Some(resume) = ei_after(data, end)
+    {
+        return (end, resume);
+    }
+    let mut i = start;
+    while let Some(w) = data.get(i..i.saturating_add(3)) {
+        if w.first().copied().is_some_and(is_whitespace) && w.get(1..3) == Some(b"EI") {
+            let after = i.saturating_add(3);
+            let ends = data
+                .get(after)
+                .is_none_or(|&b| is_whitespace(b) || is_delimiter(b));
+            if ends && looks_like_content(data.get(after..).unwrap_or_default()) {
+                return (i, after);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    (data.len(), data.len())
+}
+
+/// `EI` after optional whitespace at `pos`; returns the position after it.
+fn ei_after(data: &[u8], pos: usize) -> Option<usize> {
+    let mut i = pos;
+    while data.get(i).copied().is_some_and(is_whitespace) {
+        i = i.saturating_add(1);
+    }
+    if data.get(i..i.saturating_add(2)) != Some(b"EI") {
+        return None;
+    }
+    let after = i.saturating_add(2);
+    data.get(after)
+        .is_none_or(|&b| is_whitespace(b) || is_delimiter(b))
+        .then_some(after)
+}
+
+/// The next few bytes are printable text or whitespace, as content after
+/// a real `EI` is; binary image data rarely is.
+fn looks_like_content(rest: &[u8]) -> bool {
+    rest.iter()
+        .take(32)
+        .all(|&b| is_whitespace(b) || (0x20..0x7f).contains(&b))
+}
+
+/// Data length from `/L` (`/Length`), or from the size of an unfiltered
+/// image.
+fn inline_length(dict: &Dict) -> Option<usize> {
+    let get = |short: &[u8], long: &[u8]| dict.get(short).or_else(|| dict.get(long));
+    if let Some(Object::Integer(l)) = get(b"L", b"Length") {
+        return usize::try_from(*l).ok();
+    }
+    let filtered = match get(b"F", b"Filter") {
+        None => false,
+        Some(Object::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    };
+    if filtered {
+        return None;
+    }
+    let int = |short: &[u8], long: &[u8]| match get(short, long) {
+        Some(Object::Integer(i)) => usize::try_from(*i).ok(),
+        _ => None,
+    };
+    let w = int(b"W", b"Width")?;
+    let h = int(b"H", b"Height")?;
+    let mask = matches!(get(b"IM", b"ImageMask"), Some(Object::Bool(true)));
+    let (bpc, comps) = if mask {
+        (1, 1)
+    } else {
+        let comps = match get(b"CS", b"ColorSpace") {
+            Some(Object::Name(n)) => match n.as_bytes() {
+                b"G" | b"DeviceGray" | b"CalGray" => 1,
+                b"RGB" | b"DeviceRGB" | b"CalRGB" => 3,
+                b"CMYK" | b"DeviceCMYK" => 4,
+                // A named resource could be anything.
+                _ => return None,
+            },
+            Some(Object::Array(a)) => match a.first().and_then(Object::as_name) {
+                Some(b"I" | b"Indexed") => 1,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (int(b"BPC", b"BitsPerComponent")?, comps)
+    };
+    let row_bits = w.checked_mul(bpc)?.checked_mul(comps)?;
+    row_bits.div_ceil(8).checked_mul(h)
+}
+
+// ---- writing ---------------------------------------------------------------
+
+/// Write operations back as content-stream bytes, one per line.
+pub fn write(ops: &[Op]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in ops {
+        write_op(&mut out, op);
+    }
+    out
+}
+
+/// Append one operation and a newline.
+pub fn write_op(out: &mut Vec<u8>, op: &Op) {
+    match op {
+        Op::Op { operator, operands } => {
+            for (i, o) in operands.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                write_object(out, o);
+            }
+            if !operator.is_empty() {
+                if !operands.is_empty() {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(operator);
+            }
+        }
+        Op::InlineImage(img) => {
+            out.extend_from_slice(b"BI");
+            for (k, v) in img.dict.iter() {
+                out.push(b' ');
+                write_object(out, &Object::Name(k.clone()));
+                out.push(b' ');
+                write_object(out, v);
+            }
+            out.extend_from_slice(b" ID ");
+            out.extend_from_slice(&img.data);
+            out.extend_from_slice(b"\nEI");
+        }
+    }
+    out.push(b'\n');
+}
+
+// ---- geometry --------------------------------------------------------------
+
+/// An affine matrix `[a b c d e f]`.
+pub type Matrix = [f64; 6];
+/// The identity matrix.
+pub const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// `m` applied first, then `n` (PDF's `m × n`).
+pub fn concat(m: &Matrix, n: &Matrix) -> Matrix {
+    let [a, b, c, d, e, f] = *m;
+    let [a2, b2, c2, d2, e2, f2] = *n;
+    [
+        a * a2 + b * c2,
+        a * b2 + b * d2,
+        c * a2 + d * c2,
+        c * b2 + d * d2,
+        e * a2 + f * c2 + e2,
+        e * b2 + f * d2 + f2,
+    ]
+}
+
+/// Apply `m` to the point `(x, y)`.
+pub fn transform(m: &Matrix, x: f64, y: f64) -> (f64, f64) {
+    let [a, b, c, d, e, f] = *m;
+    (a * x + c * y + e, b * x + d * y + f)
+}
+
+/// A matrix from a 6-number array, identity otherwise.
+pub fn matrix_of(o: Option<&Object>) -> Matrix {
+    let Some(Object::Array(a)) = o else {
+        return IDENTITY;
+    };
+    let v: Vec<f64> = a.iter().filter_map(number).collect();
+    match v.as_slice() {
+        [a, b, c, d, e, f] => [*a, *b, *c, *d, *e, *f],
+        _ => IDENTITY,
+    }
+}
+
+/// An axis-aligned rectangle, `x0 <= x1`, `y0 <= y1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl Rect {
+    /// The rectangle spanning two corners in any order.
+    pub fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Rect {
+        Rect {
+            x0: x0.min(x1),
+            y0: y0.min(y1),
+            x1: x0.max(x1),
+            y1: y0.max(y1),
+        }
+    }
+
+    /// The rectangle from a 4-number array (`/BBox`, `/Rect`).
+    pub fn from_array(o: Option<&Object>) -> Option<Rect> {
+        let Some(Object::Array(a)) = o else {
+            return None;
+        };
+        let v: Vec<f64> = a.iter().filter_map(number).collect();
+        match v.as_slice() {
+            [a, b, c, d] => Some(Rect::new(*a, *b, *c, *d)),
+            _ => None,
+        }
+    }
+
+    fn point(x: f64, y: f64) -> Rect {
+        Rect {
+            x0: x,
+            y0: y,
+            x1: x,
+            y1: y,
+        }
+    }
+
+    /// Grow to include `(x, y)`.
+    pub fn include(&mut self, x: f64, y: f64) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+    }
+
+    /// The overlap of two rectangles, or `None` if they don't touch.
+    pub fn intersect(&self, o: &Rect) -> Option<Rect> {
+        let r = Rect {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        };
+        (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
+    }
+
+    /// The bounding box of this rectangle mapped through `m`.
+    pub fn transform(&self, m: &Matrix) -> Rect {
+        let (x, y) = transform(m, self.x0, self.y0);
+        let mut r = Rect::point(x, y);
+        for (px, py) in [(self.x1, self.y0), (self.x0, self.y1), (self.x1, self.y1)] {
+            let (x, y) = transform(m, px, py);
+            r.include(x, y);
+        }
+        r
+    }
+}
+
+// ---- state -----------------------------------------------------------------
+
+/// Text state (§9.3) plus the text and line matrices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextState {
+    /// `/F1` from `Tf`.
+    pub font: Option<Name>,
+    /// The font object set by an ExtGState `/Font [font size]` entry; `Tf`
+    /// clears it. Takes precedence over `font` when set.
+    pub font_object: Option<Object>,
+    pub size: f64,
+    /// `Tc`.
+    pub char_spacing: f64,
+    /// `Tw`.
+    pub word_spacing: f64,
+    /// `Tz`, as a fraction (100 → 1.0).
+    pub horizontal_scale: f64,
+    /// `TL`.
+    pub leading: f64,
+    /// `Tr`.
+    pub render_mode: i64,
+    /// `Ts`.
+    pub rise: f64,
+    /// `Tm`, updated by positioning operators. [`StateTracker::apply`]
+    /// does not advance it past shown text, since glyph widths need the
+    /// font: [`crate::font::show`] and [`walk_page`] do.
+    pub matrix: Matrix,
+    /// The text line matrix.
+    pub line_matrix: Matrix,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        TextState {
+            font: None,
+            font_object: None,
+            size: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scale: 1.0,
+            leading: 0.0,
+            render_mode: 0,
+            rise: 0.0,
+            matrix: IDENTITY,
+            line_matrix: IDENTITY,
+        }
+    }
+}
+
+/// A colour: its space name and components, plus a pattern name for
+/// `scn /P1`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Colour {
+    pub space: Option<Name>,
+    pub components: Vec<f64>,
+    pub pattern: Option<Name>,
+}
+
+/// The graphics state tracked through content (§8.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsState {
+    /// Maps the stream's user space to the space the walk started in
+    /// (page default user space for [`walk_page`]).
+    pub ctm: Matrix,
+    pub line_width: f64,
+    pub line_cap: i64,
+    pub line_join: i64,
+    pub miter_limit: f64,
+    /// `[array phase]` from `d`, as written.
+    pub dash: Option<(Vec<Object>, f64)>,
+    pub stroke: Colour,
+    pub fill: Colour,
+    /// Bounding box of the clip in the walk's starting space; `None` is
+    /// unclipped. Paths are bounded by their control points, so it is
+    /// conservative (never smaller than the true clip).
+    pub clip: Option<Rect>,
+    /// Text render modes 4–7 add glyphs to the clip; their boxes need font
+    /// metrics, so the clip is not narrowed for them.
+    pub text: TextState,
+    /// ExtGState resource names applied with `gs`, in order.
+    pub ext_gstates: Vec<Name>,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        GraphicsState {
+            ctm: IDENTITY,
+            line_width: 1.0,
+            line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
+            dash: None,
+            stroke: gray(),
+            fill: gray(),
+            clip: None,
+            text: TextState::default(),
+            ext_gstates: Vec::new(),
+        }
+    }
+}
+
+fn gray() -> Colour {
+    Colour {
+        space: Some(Name::from("DeviceGray")),
+        components: vec![0.0],
+        pattern: None,
+    }
+}
+
+/// Follows the graphics and text state through operations.
+#[derive(Debug, Clone, Default)]
+pub struct StateTracker {
+    state: GraphicsState,
+    stack: Vec<GraphicsState>,
+    /// `q` not saved because the stack was full; their `Q` are ignored.
+    overflow: usize,
+    /// Bounds of the current path in the starting space.
+    path: Option<Rect>,
+    /// Current point in user space.
+    current: (f64, f64),
+    /// Start of the current subpath in user space.
+    subpath_start: (f64, f64),
+    /// `W`/`W*` seen; applies at the next painting operator.
+    pending_clip: bool,
+    in_text: bool,
+}
+
+impl StateTracker {
+    /// A tracker starting from the default state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A tracker starting from `state` (e.g. inside a form XObject).
+    pub fn with_state(state: GraphicsState) -> Self {
+        StateTracker {
+            state,
+            ..Self::default()
+        }
+    }
+
+    /// The current state.
+    pub fn state(&self) -> &GraphicsState {
+        &self.state
+    }
+
+    /// The current state, for callers that apply things the tracker can't
+    /// see (e.g. an ExtGState's entries, see [`StateTracker::apply_ext_gstate`]).
+    pub fn state_mut(&mut self) -> &mut GraphicsState {
+        &mut self.state
+    }
+
+    /// `q` depth (saved states).
+    pub fn depth(&self) -> usize {
+        self.stack.len().saturating_add(self.overflow)
+    }
+
+    /// Bounds of the path under construction, in the starting space.
+    pub fn path_bounds(&self) -> Option<Rect> {
+        self.path
+    }
+
+    /// Inside `BT … ET`.
+    pub fn in_text(&self) -> bool {
+        self.in_text
+    }
+
+    /// Move the text matrix by `(tx, ty)` in text space, as showing a glyph
+    /// does (§9.4.4): `Tm = [1 0 0 1 tx ty] × Tm`.
+    pub fn advance_text(&mut self, tx: f64, ty: f64) {
+        let t = &mut self.state.text;
+        t.matrix = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &t.matrix);
+    }
+
+    /// Apply the entries of an ExtGState dictionary that the tracker
+    /// models (`LW`, `LC`, `LJ`, `ML`, `D`, `Font`).
+    pub fn apply_ext_gstate(&mut self, gs: &Dict) {
+        let s = &mut self.state;
+        if let Some(v) = gs.get(b"LW").and_then(number) {
+            s.line_width = v;
+        }
+        if let Some(Object::Integer(v)) = gs.get(b"LC") {
+            s.line_cap = *v;
+        }
+        if let Some(Object::Integer(v)) = gs.get(b"LJ") {
+            s.line_join = *v;
+        }
+        if let Some(v) = gs.get(b"ML").and_then(number) {
+            s.miter_limit = v;
+        }
+        if let Some(Object::Array(d)) = gs.get(b"D")
+            && let [Object::Array(arr), phase] = d.as_slice()
+        {
+            s.dash = Some((arr.clone(), number(phase).unwrap_or(0.0)));
+        }
+        if let Some(Object::Array(f)) = gs.get(b"Font")
+            && let [font, size] = f.as_slice()
+            && let Some(size) = number(size)
+        {
+            s.text.size = size;
+            s.text.font_object = Some(font.clone());
+        }
+    }
+
+    fn add_point(&mut self, x: f64, y: f64) {
+        let (px, py) = transform(&self.state.ctm, x, y);
+        match &mut self.path {
+            Some(r) => r.include(px, py),
+            None => self.path = Some(Rect::point(px, py)),
+        }
+    }
+
+    fn end_path(&mut self) {
+        if self.pending_clip {
+            self.pending_clip = false;
+            // An empty path clips everything away: a zero-size box.
+            let bounds = self.path.unwrap_or(Rect::point(0.0, 0.0));
+            self.state.clip = Some(match self.state.clip {
+                None => bounds,
+                Some(c) => c.intersect(&bounds).unwrap_or(Rect::point(c.x0, c.y0)),
+            });
+        }
+        self.path = None;
+    }
+
+    fn set_text_line(&mut self, m: Matrix) {
+        self.state.text.line_matrix = m;
+        self.state.text.matrix = m;
+    }
+
+    fn next_line(&mut self, tx: f64, ty: f64) {
+        let m = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &self.state.text.line_matrix);
+        self.set_text_line(m);
+    }
+
+    /// Update the state for `op`. Call it after looking at the state
+    /// `op` runs under.
+    pub fn apply(&mut self, op: &Op) {
+        let Op::Op { operator, operands } = op else {
+            return;
+        };
+        let name = |i: usize| match operands.get(i) {
+            Some(Object::Name(n)) => Some(n.clone()),
+            _ => None,
+        };
+        match &**operator {
+            b"q" => {
+                if self.stack.len() < MAX_STATE_DEPTH {
+                    self.stack.push(self.state.clone());
+                } else {
+                    self.overflow = self.overflow.saturating_add(1);
+                }
+            }
+            b"Q" => {
+                if self.overflow > 0 {
+                    self.overflow = self.overflow.saturating_sub(1);
+                } else if let Some(s) = self.stack.pop() {
+                    self.state = s;
+                }
+                // Unbalanced Q: ignored, as viewers do.
+            }
+            b"cm" => {
+                if let Some(m) = op.nums::<6>() {
+                    self.state.ctm = concat(&m, &self.state.ctm);
+                }
+            }
+            b"w" => {
+                if let Some([v]) = op.nums() {
+                    self.state.line_width = v;
+                }
+            }
+            b"J" => {
+                if let Some([v]) = op.nums() {
+                    self.state.line_cap = v as i64;
+                }
+            }
+            b"j" => {
+                if let Some([v]) = op.nums() {
+                    self.state.line_join = v as i64;
+                }
+            }
+            b"M" => {
+                if let Some([v]) = op.nums() {
+                    self.state.miter_limit = v;
+                }
+            }
+            b"d" => {
+                if let [Object::Array(arr), phase] = operands.as_slice() {
+                    self.state.dash = Some((arr.clone(), number(phase).unwrap_or(0.0)));
+                }
+            }
+            b"gs" => {
+                if let Some(n) = name(0) {
+                    self.state.ext_gstates.push(n);
+                }
+            }
+            // Colour.
+            b"CS" => set_space(&mut self.state.stroke, name(0)),
+            b"cs" => set_space(&mut self.state.fill, name(0)),
+            b"SC" | b"SCN" => set_colour(&mut self.state.stroke, operands, None),
+            b"sc" | b"scn" => set_colour(&mut self.state.fill, operands, None),
+            b"G" => set_colour(&mut self.state.stroke, operands, Some("DeviceGray")),
+            b"g" => set_colour(&mut self.state.fill, operands, Some("DeviceGray")),
+            b"RG" => set_colour(&mut self.state.stroke, operands, Some("DeviceRGB")),
+            b"rg" => set_colour(&mut self.state.fill, operands, Some("DeviceRGB")),
+            b"K" => set_colour(&mut self.state.stroke, operands, Some("DeviceCMYK")),
+            b"k" => set_colour(&mut self.state.fill, operands, Some("DeviceCMYK")),
+            // Path construction.
+            b"m" => {
+                if let Some([x, y]) = op.nums() {
+                    self.add_point(x, y);
+                    self.current = (x, y);
+                    self.subpath_start = (x, y);
+                }
+            }
+            b"l" => {
+                if let Some([x, y]) = op.nums() {
+                    self.add_point(x, y);
+                    self.current = (x, y);
+                }
+            }
+            b"c" => {
+                if let Some([x1, y1, x2, y2, x3, y3]) = op.nums() {
+                    self.add_point(x1, y1);
+                    self.add_point(x2, y2);
+                    self.add_point(x3, y3);
+                    self.current = (x3, y3);
+                }
+            }
+            b"v" => {
+                if let Some([x2, y2, x3, y3]) = op.nums() {
+                    self.add_point(x2, y2);
+                    self.add_point(x3, y3);
+                    self.current = (x3, y3);
+                }
+            }
+            b"y" => {
+                if let Some([x1, y1, x3, y3]) = op.nums() {
+                    self.add_point(x1, y1);
+                    self.add_point(x3, y3);
+                    self.current = (x3, y3);
+                }
+            }
+            b"h" => self.current = self.subpath_start,
+            b"re" => {
+                if let Some([x, y, w, h]) = op.nums() {
+                    self.add_point(x, y);
+                    self.add_point(x + w, y);
+                    self.add_point(x, y + h);
+                    self.add_point(x + w, y + h);
+                    self.current = (x, y);
+                    self.subpath_start = (x, y);
+                }
+            }
+            b"W" | b"W*" => self.pending_clip = true,
+            b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
+                self.end_path();
+            }
+            // Text objects and state.
+            b"BT" => {
+                self.in_text = true;
+                self.set_text_line(IDENTITY);
+            }
+            b"ET" => self.in_text = false,
+            b"Tc" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.char_spacing = v;
+                }
+            }
+            b"Tw" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.word_spacing = v;
+                }
+            }
+            b"Tz" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.horizontal_scale = v / 100.0;
+                }
+            }
+            b"TL" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.leading = v;
+                }
+            }
+            b"Tf" => {
+                if let (Some(n), Some(size)) = (name(0), op.num(1)) {
+                    self.state.text.font = Some(n);
+                    self.state.text.font_object = None;
+                    self.state.text.size = size;
+                }
+            }
+            b"Tr" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.render_mode = v as i64;
+                }
+            }
+            b"Ts" => {
+                if let Some([v]) = op.nums() {
+                    self.state.text.rise = v;
+                }
+            }
+            b"Td" => {
+                if let Some([tx, ty]) = op.nums() {
+                    self.next_line(tx, ty);
+                }
+            }
+            b"TD" => {
+                if let Some([tx, ty]) = op.nums() {
+                    self.state.text.leading = -ty;
+                    self.next_line(tx, ty);
+                }
+            }
+            b"Tm" => {
+                if let Some(m) = op.nums::<6>() {
+                    self.set_text_line(m);
+                }
+            }
+            b"T*" | b"'" => {
+                let tl = self.state.text.leading;
+                self.next_line(0.0, -tl);
+            }
+            b"\"" => {
+                if let [aw, ac, _] = operands.as_slice() {
+                    if let Some(v) = number(aw) {
+                        self.state.text.word_spacing = v;
+                    }
+                    if let Some(v) = number(ac) {
+                        self.state.text.char_spacing = v;
+                    }
+                }
+                let tl = self.state.text.leading;
+                self.next_line(0.0, -tl);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_space(c: &mut Colour, space: Option<Name>) {
+    // Initial values per §8.6.8: zeros for most spaces; callers that need
+    // the exact initial colour of a named space resolve it themselves.
+    let n = match space.as_ref().map(Name::as_bytes) {
+        Some(b"DeviceRGB" | b"CalRGB" | b"Lab") => 3,
+        Some(b"DeviceCMYK") => 4,
+        Some(b"Pattern") => 0,
+        _ => 1,
+    };
+    let components = vec![0.0; n];
+    *c = Colour {
+        space,
+        components,
+        pattern: None,
+    };
+}
+
+fn set_colour(c: &mut Colour, operands: &[Object], space: Option<&str>) {
+    if let Some(s) = space {
+        c.space = Some(Name::from(s));
+    }
+    c.components = operands.iter().filter_map(number).collect();
+    c.pattern = match operands.last() {
+        Some(Object::Name(n)) => Some(n.clone()),
+        _ => None,
+    };
+}
+
+// ---- pages -----------------------------------------------------------------
+
+/// Where an operation seen by [`walk_page`] lives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Location {
+    /// The form XObject whose content holds the operation; `None` for the
+    /// page's own content.
+    pub form: Option<ObjId>,
+    /// Form nesting depth (0 for page content).
+    pub depth: usize,
+    /// Index of the operation in its stream's parsed list.
+    pub index: usize,
+}
+
+impl Document {
+    /// A page's content: its `/Contents` streams decoded and joined with
+    /// newlines (§7.8.2). Missing or null entries are skipped; a stream
+    /// that can't be decoded is an error, so a rewrite never drops content
+    /// it couldn't read.
+    pub fn page_content(&self, page: &Page) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut add = |o: &Object| -> Result<()> {
+            if let Object::Stream(s) = self.resolve(o)? {
+                out.extend_from_slice(&self.decoded(s)?);
+                out.push(b'\n');
+            }
+            Ok(())
+        };
+        match page
+            .dict
+            .get(b"Contents")
+            .map(|o| self.resolve(o))
+            .transpose()?
+        {
+            Some(Object::Array(a)) => a.iter().try_for_each(&mut add)?,
+            Some(other) => add(other)?,
+            None => {}
+        }
+        Ok(out)
+    }
+
+    /// A page's content parsed into operations.
+    pub fn page_ops(&self, page: &Page) -> Result<Vec<Op>> {
+        Ok(parse(&self.page_content(page)?))
+    }
+
+    /// Replace a page's content with `ops`, as one new stream (Flate
+    /// encoded on save). The old streams are left to garbage collection.
+    pub fn set_page_ops(&mut self, page: ObjId, ops: &[Op]) -> Result<()> {
+        let stream = Object::Stream(Stream {
+            dict: Dict::new(),
+            data: StreamData::Owned {
+                bytes: write(ops),
+                encoded: false,
+            },
+        });
+        let mut dict = match self.get(page)? {
+            Object::Dict(d) => d.clone(),
+            _ => {
+                return Err(crate::error::Error::new(
+                    crate::error::ErrorKind::InvalidArgument,
+                    "page object is not a dictionary",
+                ));
+            }
+        };
+        let id = self.add(stream)?;
+        dict.insert(Name::from("Contents"), Object::Ref(id));
+        self.set(page, Object::Dict(dict));
+        Ok(())
+    }
+
+    fn resource_dict<'a>(&'a self, res: Option<&'a Dict>, kind: &[u8]) -> Option<&'a Dict> {
+        match self.resolve(res?.get(kind)?).ok()? {
+            Object::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn resolved_dict<'a>(&'a self, o: Option<&'a Object>) -> Option<&'a Dict> {
+        match self.resolve(o?).ok()? {
+            Object::Dict(d) => Some(d),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        }
+    }
+}
+
+/// One operation seen by [`walk_page`].
+#[derive(Debug)]
+pub struct Visit<'a> {
+    pub op: &'a Op,
+    /// The state the operation runs under (before it applies).
+    pub state: &'a GraphicsState,
+    pub location: Location,
+    /// For a text-showing operation, the glyphs it shows, in the walk's
+    /// starting space; empty otherwise.
+    pub glyphs: &'a [GlyphBox],
+    /// The font of a text-showing operation ([`Font::fallback`] when the
+    /// page's font can't be read); `None` for other operations.
+    pub font: Option<&'a Font>,
+}
+
+/// Run `visit` over every operation on a page, with the state each one runs
+/// under, recursing into form XObjects (their `Do` is visited first, then
+/// their content under `/Matrix` and clipped to `/BBox`). ExtGState
+/// entries named by `gs` are applied, and text-showing operations get their
+/// glyph boxes (#94), with the text matrix advanced past them. Forms are
+/// guarded against cycles and nested at most [`MAX_FORM_DEPTH`] deep.
+/// Fails if the page's content can't be decoded; a form whose content
+/// can't be decoded is skipped (its `Do` is still visited).
+pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
+    let ops = doc.page_ops(page)?;
+    let res = doc.resolved_dict(page.dict.get(b"Resources"));
+    let mut w = Walk {
+        doc,
+        active: HashSet::new(),
+        fonts: HashMap::new(),
+    };
+    w.ops(&ops, res, GraphicsState::default(), None, 0, visit);
+    Ok(())
+}
+
+struct Walk<'d> {
+    doc: &'d Document,
+    active: HashSet<ObjId>,
+    /// Fonts by object; direct font dictionaries are loaded each time.
+    fonts: HashMap<ObjId, Font>,
+}
+
+impl Walk<'_> {
+    /// The font for `name`; [`Font::fallback`] when it's missing or
+    /// unreadable, so shown text always gets boxes.
+    fn font(&mut self, fonts: Option<&Dict>, text: &TextState) -> Font {
+        let named = || {
+            fonts
+                .zip(text.font.as_ref())
+                .and_then(|(f, n)| f.get(n.as_bytes()))
+        };
+        let Some(o) = text.font_object.as_ref().or_else(named) else {
+            return Font::fallback();
+        };
+        if let Object::Ref(id) = o
+            && let Some(f) = self.fonts.get(id)
+        {
+            return f.clone();
+        }
+        let f = match self.doc.resolved_dict(Some(o)) {
+            Some(d) => Font::load(self.doc, d),
+            None => Font::fallback(),
+        };
+        if let Object::Ref(id) = o {
+            self.fonts.insert(*id, f.clone());
+        }
+        f
+    }
+
+    fn ops(
+        &mut self,
+        ops: &[Op],
+        res: Option<&Dict>,
+        start: GraphicsState,
+        form: Option<ObjId>,
+        depth: usize,
+        visit: &mut dyn FnMut(&Visit<'_>),
+    ) {
+        let doc = self.doc;
+        let mut t = StateTracker::with_state(start);
+        let xobjects = doc.resource_dict(res, b"XObject");
+        let gstates = doc.resource_dict(res, b"ExtGState");
+        let fonts = doc.resource_dict(res, b"Font");
+        for (index, op) in ops.iter().enumerate() {
+            let location = Location { form, depth, index };
+            if crate::font::shows_text(op) {
+                let before = t.state().clone();
+                // `'` and `"` move to the next line before showing; the
+                // glyphs are computed on a copy so `visit` sees the state
+                // the operation started under.
+                let font = self.font(fonts, &before.text);
+                let glyphs = crate::font::show(&font, &mut t, op);
+                visit(&Visit {
+                    op,
+                    state: &before,
+                    location,
+                    glyphs: &glyphs,
+                    font: Some(&font),
+                });
+                continue;
+            }
+            visit(&Visit {
+                op,
+                state: t.state(),
+                location,
+                glyphs: &[],
+                font: None,
+            });
+            t.apply(op);
+            let Some(Object::Name(n)) = op.operands().first() else {
+                continue;
+            };
+            match op.operator() {
+                b"gs" => {
+                    if let Some(gs) = doc.resolved_dict(gstates.and_then(|g| g.get(n.as_bytes()))) {
+                        t.apply_ext_gstate(gs);
+                    }
+                }
+                b"Do" if depth < MAX_FORM_DEPTH => {
+                    let Some(Object::Ref(id)) = xobjects.and_then(|x| x.get(n.as_bytes())) else {
+                        continue;
+                    };
+                    let Ok(Object::Stream(s)) = doc.get(*id) else {
+                        continue;
+                    };
+                    if s.dict.get(b"Subtype").and_then(Object::as_name) != Some(b"Form")
+                        || !self.active.insert(*id)
+                    {
+                        continue;
+                    }
+                    let mut inner = t.state().clone();
+                    inner.ctm = concat(&matrix_of(s.dict.get(b"Matrix")), &inner.ctm);
+                    if let Some(bbox) = Rect::from_array(s.dict.get(b"BBox")) {
+                        let b = bbox.transform(&inner.ctm);
+                        inner.clip = Some(match inner.clip {
+                            None => b,
+                            Some(c) => c.intersect(&b).unwrap_or(Rect::point(c.x0, c.y0)),
+                        });
+                    }
+                    let Ok(content) = doc.decoded(s) else {
+                        self.active.remove(id);
+                        continue;
+                    };
+                    let form_ops = parse(&content);
+                    let own = doc.resolved_dict(s.dict.get(b"Resources"));
+                    self.ops(
+                        &form_ops,
+                        own.or(res),
+                        inner,
+                        Some(*id),
+                        depth.saturating_add(1),
+                        visit,
+                    );
+                    self.active.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops_of(src: &[u8]) -> Vec<Op> {
+        parse(src)
+    }
+
+    #[test]
+    fn parses_operators_and_operands() {
+        let ops = ops_of(b"q 1 0 0 1 10 20 cm /F1 12 Tf [(A) -120 (B)] TJ Q");
+        let names: Vec<&[u8]> = ops.iter().map(Op::operator).collect();
+        assert_eq!(names, [&b"q"[..], b"cm", b"Tf", b"TJ", b"Q"]);
+        assert_eq!(ops.get(1).map(|o| o.operands().len()), Some(6));
+        assert!(
+            matches!(ops.get(3).and_then(|o| o.operands().first()), Some(Object::Array(a)) if a.len() == 3)
+        );
+    }
+
+    #[test]
+    fn round_trips() {
+        let src: &[u8] = b"BT /F1 12 Tf 72 700 Td (Hello \\(world\\)) Tj <00410042> Tj ET\n\
+            /OC /oc1 BDC /P <</MCID 3 /ActualText (x)>> BDC EMC EMC\n\
+            0.5 g 10 10 100 50 re f* true false null 1 2";
+        let ops = parse(src);
+        let again = parse(&write(&ops));
+        assert_eq!(ops, again);
+        assert_eq!(ops.last().map(Op::operator), Some(&b""[..]));
+    }
+
+    #[test]
+    fn whole_reals_write_as_the_same_value() {
+        // Fuzz find: `0.` is Real(0.0), written as `0`, read back as
+        // Integer(0). Same value; the written bytes are stable.
+        let ops = parse(b"0. 11 0.0 -3.0 Td");
+        let once = write(&ops);
+        assert_eq!(once, b"0 11 0 -3 Td\n");
+        assert_eq!(write(&parse(&once)), once);
+    }
+
+    #[test]
+    fn keeps_junk_and_stray_closers() {
+        let ops = parse(b"1 2 junk ] >> q");
+        assert_eq!(parse(&write(&ops)), ops);
+        assert_eq!(ops.first().map(Op::operator), Some(&b"junk"[..]));
+    }
+
+    #[test]
+    fn inline_image_by_size() {
+        // 2x2 RGB, 8 bpc: 12 bytes, containing a fake " EI ".
+        let mut src = b"q BI /W 2 /H 2 /CS /RGB /BPC 8 ID ".to_vec();
+        src.extend_from_slice(b"\x01 EI \x02\x03\x04\x05\x06\x07\x08");
+        src.extend_from_slice(b"\nEI Q");
+        let ops = parse(&src);
+        assert_eq!(ops.len(), 3);
+        let Some(Op::InlineImage(img)) = ops.get(1) else {
+            panic!("no inline image");
+        };
+        assert_eq!(img.data.len(), 12);
+        assert_eq!(parse(&write(&ops)), ops);
+    }
+
+    #[test]
+    fn inline_image_filtered() {
+        let src = b"BI /W 4 /H 4 /F /AHx /CS /G /BPC 8 ID 00ff00ff> EI 1 0 0 RG";
+        let ops = parse(src);
+        let Some(Op::InlineImage(img)) = ops.first() else {
+            panic!("no inline image");
+        };
+        assert_eq!(img.data, b"00ff00ff>");
+        assert_eq!(ops.get(1).map(Op::operator), Some(&b"RG"[..]));
+    }
+
+    #[test]
+    fn unterminated_input_is_safe() {
+        for src in [
+            &b"[1 2 (abc"[..],
+            b"<< /A [",
+            b"BI /W 1 ID \xff\xfe",
+            b"(",
+            b"<",
+        ] {
+            let ops = parse(src);
+            let _ = write(&ops);
+        }
+    }
+
+    #[test]
+    fn tracks_ctm_and_text() {
+        let mut t = StateTracker::new();
+        for op in parse(b"q 2 0 0 2 10 10 cm BT /F1 9 Tf 14 TL 5 6 Td T* ET Q 3 w") {
+            t.apply(&op);
+            if op.operator() == b"ET" {
+                assert_eq!(t.state().ctm, [2.0, 0.0, 0.0, 2.0, 10.0, 10.0]);
+                assert_eq!(t.state().text.matrix, [1.0, 0.0, 0.0, 1.0, 5.0, -8.0]);
+                assert_eq!(t.state().text.size, 9.0);
+            }
+        }
+        assert_eq!(t.state().ctm, IDENTITY);
+        assert_eq!(t.state().line_width, 3.0);
+        assert_eq!(t.depth(), 0);
+    }
+
+    #[test]
+    fn unbalanced_q_is_lenient() {
+        let mut t = StateTracker::new();
+        for op in parse(b"Q Q 2 0 0 2 0 0 cm") {
+            t.apply(&op);
+        }
+        assert_eq!(t.state().ctm, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn tracks_clip() {
+        let mut t = StateTracker::new();
+        for op in parse(b"q 10 10 100 100 re W n 50 50 200 200 re W n") {
+            t.apply(&op);
+        }
+        assert_eq!(t.state().clip, Some(Rect::new(50.0, 50.0, 110.0, 110.0)));
+        t.apply(&Op::new(b"Q", vec![]));
+        assert_eq!(t.state().clip, None);
+    }
+
+    #[test]
+    fn colours() {
+        let mut t = StateTracker::new();
+        for op in parse(b"1 0 0 rg /Pattern cs /P1 scn 0 0 0 1 K") {
+            t.apply(&op);
+        }
+        assert_eq!(t.state().fill.pattern, Some(Name::from("P1")));
+        assert_eq!(t.state().stroke.components, vec![0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn random_token_soup_round_trips() {
+        // Deterministic xorshift over a token alphabet, as a cheap stand-in
+        // for the `content` fuzz target.
+        let alphabet: [&[u8]; 24] = [
+            b"q", b"Q", b"1", b"-2.5", b"/N", b"(s\\)", b"<0a>", b"[", b"]", b"<<", b">>", b"BI",
+            b"ID", b"EI", b"cm", b"Tj", b"BT", b"ET", b"re", b"W", b"n", b"true", b"%c\n", b"\xff",
+        ];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..5000 {
+            let mut src = Vec::new();
+            for _ in 0..(x % 40) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                src.extend_from_slice(alphabet.get((x % 24) as usize).copied().unwrap_or_default());
+                src.push(if x & 64 == 0 { b' ' } else { b'\n' });
+            }
+            x = x.wrapping_add(1);
+            let ops = parse(&src);
+            let mut t = StateTracker::new();
+            ops.iter().for_each(|o| t.apply(o));
+            let again = parse(&write(&ops));
+            // Garbage inline-image data without a real `EI` is ambiguous to
+            // every reader; only require that it doesn't panic.
+            if !ops.iter().any(|o| matches!(o, Op::InlineImage(_))) {
+                assert_eq!(again, ops, "{}", String::from_utf8_lossy(&src));
+            }
+        }
+    }
+}
