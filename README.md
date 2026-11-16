@@ -25,6 +25,7 @@ cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2 MB
 node scripts/smoke.mjs          # Node calls into the built package
+(cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
 (cd fuzz && cargo fuzz run parse_object -- -max_total_time=60)
 (cd fuzz && cargo fuzz run xref ../tests/corpus/generated -- -max_total_time=60)
 python3 scripts/gen-corpus.py   # regenerate tests/corpus/generated (needs qpdf)

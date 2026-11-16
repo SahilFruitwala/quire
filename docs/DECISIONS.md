@@ -446,5 +446,22 @@ Closes #56 for TrueType; amends D22. Written from the OpenType specification and
 - **Stability:** from 1.0.0 the JS API (D9) and the `quire-pdf` public API follow semver. Breaking changes need a major version.
 - **Not in v1:** redaction (D5: v1.1), a rendering worker (#79), re-encrypting on save, CFF/Type 1 subsetting, content-stream rewriting, the C ABI and Python bindings (D11). The package license is still open (below).
 
+## D45 — Scope after v1: a full MuPDF replacement (#147)
+Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
+- **Goal:** a library that can replace MuPDF directly, not only filemite's ten tools.
+- **Rendering:** Quire gets its own renderer (umbrella #79, design in #112). This replaces D39's "stock pdf.js" for rendering. pdf.js and MuPDF stay black-box references in the render gate (#124), never dependencies (D7).
+- **Input formats:** PDF, plus CBZ and single or multi-frame image files opened as documents (#143).
+- **Output formats:** PDF, PNG, JPEG, SVG and text (plain, HTML, JSON) (#123, #127, #144).
+- **Out of scope:** XPS, EPUB, FB2, MOBI, OCR, HTML layout, printer outputs (PCL, PWG, PostScript), and executing PDF JavaScript (calculation order is honoured, scripts are not run; #137).
+- **Order:** the content-stream parser and rewriter (#93) comes first: redaction, the render interpreter (#113), cleaning (#141) and vector trimming (#108) all build on it. Redaction still closes D5's v1.1 item.
+
+## D46 — Content-stream parser and rewriter (#93)
+- **Module:** `quire_pdf::content`. `parse` turns content bytes into `Vec<Op>` (operator plus operands, or an inline image with its dictionary and raw data), and `write` turns them back into bytes. `StateTracker` follows the graphics state (CTM, line style, colours, a conservative clip box) and the text state (Tf, Tc, Tw, Tz, TL, Tr, Ts, Tm and Tlm). `walk_page` runs the tracker over a page, recurses into form XObjects (cycle-guarded, at most 12 deep, clipped to `/BBox`) and applies ExtGState line and font entries. `Document::page_ops` and `set_page_ops` read and replace a page's content.
+- **Lenient (D14):** junk and stray `]` or `>>` are kept as operators, trailing operands become an operation with an empty operator, unbalanced `q`/`Q` are written back as they were (the tracker ignores an extra `Q`). An inline image ends at its computed length when the image is unfiltered or has `/L`; otherwise it ends at the first whitespace-`EI`-delimiter followed by text that looks like content.
+- **Fail safe:** a content stream that can't be decoded makes `page_ops` and `walk_page` return an error rather than empty content, so no rewrite can drop what it couldn't read. A form that can't be decoded is skipped by the walk.
+- **Text advance:** showing text doesn't move Tm in the tracker, because glyph widths need the font (#94). Callers call `advance_text`.
+- **Filters:** ASCIIHexDecode, ASCII85Decode, RunLengthDecode and LZWDecode (with predictors and `/EarlyChange`) are now decoded, written from §7.4 (D8: build). Image codecs are still `Unsupported` in `filters::decode`.
+- **Gate:** `tests/harness/content.mjs` saves each tier-A and tier-B file twice, once as is and once with every page parsed and written back, then compares pdf.js text and pixels (threshold 0). Result: 248 pass, 0 fail, 32 skipped (files Quire or pdf.js can't open, or that have no pages). Tier C runs with `--tier c`. Cargo tests cover parse → write → parse on every tier-A page plus a random token soup, and there is a `content` fuzz target.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

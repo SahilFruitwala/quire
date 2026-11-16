@@ -4,6 +4,7 @@ pub mod annots;
 mod ccitt;
 pub mod cms;
 mod compress;
+pub mod content;
 pub mod create;
 pub mod crypt;
 mod deflate_small;
