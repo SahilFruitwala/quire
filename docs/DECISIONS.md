@@ -14,6 +14,7 @@ First (and only) v1 binding is WASM published to npm, to replace MuPDF in filemi
 
 ## D5 — v1 scope
 v1: Structure (merge, split, extract, organize), Writing (images→PDF, sign, fill & annotate), Optimize (compress), plus rendering via a temporary permissive renderer (pdf.js, Apache-2.0) behind the `Renderer` interface. Redact deferred to v1.1. Note: while any filemite tool still uses MuPDF, filemite remains AGPL — full relicensing happens once Redact moves off MuPDF.
+  - *Amended 2026-11-18 (#99):* the v1.1 Redact item is done (D48–D52): `Document::redact` and JS `pdf.redact` replace MuPDF's redaction for filemite.
 
 ## D6 — Success criteria (benchmarked vs MuPDF-WASM on a fixed corpus)
 Release blockers: correctness 100% on corpus (opens cleanly in Acrobat/Chrome/pdf.js, pages & content preserved); robustness ≥ MuPDF on malformed files.
@@ -483,6 +484,78 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - pdf.js takes widths from the embedded font program instead of `/Widths`, `/W` or the default `/DW 1000` (§9.7.4.3).
 
   Where `/W` is missing, Quire's spec width is the wider one, which is the safe side for redaction. Items ending in whitespace (pdf.js-inserted spaces) check only their start. Item ends allow half the font size of drift across the line, because pdf.js merges raised glyphs into baseline items.
+
+## D48 — Redact text under a rectangle (#95)
+- **What:** `redact::redact_text` (and `Document::redact_page_text`) drops every glyph whose box (D47) overlaps a redaction rect, including boxes that only touch it, from the page's own content. Each shown string is split and every removed glyph's advance (width × size + Tc, + Tw for a single-byte space) becomes a `TJ` number, so the rest of the line keeps its position. `'` and `"` become `T*` (after `Tw`/`Tc` for `"`) followed by `TJ`. The removed bytes are gone from the output. A `BDC` span that held removed text loses `/ActualText`, `/Alt` and `/E`; a named property list is inlined as a stripped copy. A page with nothing to remove isn't rewritten.
+- **Not yet:** text inside form XObjects and annotation or widget appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 via PyMuPDF, run outside this repo per D18):** text-only redaction of a 40–60% height band on every page of tiers A and B (239 unencrypted files), counted with one extractor on the original and both outputs. Times are open + redact + save, best of 3.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | files processed | 235 | 228 |
+  | total time (227 shared files) | 482 ms | 1066 ms |
+  | median per file | 0.09 ms | 1.39 ms |
+  | text left in the band (files / chars) | 5 / 97 | 2 / 92 |
+  | text lost or moved outside the band (files / chars) | 2 / 11 | 5 / 286 |
+
+  - Quire's leaks are text in form XObjects (DefaultRGBColourSpaces ×2, ocg_map_test, GeoTopo) and form fields (form-bad-fields-array, where MuPDF leaks the same 7 chars). All of them are #98 scope.
+  - Quire's losses are bad34 (xref recovery gap, see D47) and PatternTextInsideText (MuPDF loses the same 5 chars).
+  - MuPDF's worst files are test_fontArialNotEmbedded (85 left, 185 lost), NegativeFontSize (70 lost) and cropped-rotated-scaled (25 lost).
+  - Quire fails on two files whose page content it can't decode (it won't drop content it can't read). MuPDF is faster only on GeoTopo (283 vs 317 ms).
+
+## D49 — Redact image pixels under a rectangle (#96)
+- **What:** `redact::redact_images` maps each rect through the inverse of an image's matrix to a pixel region and paints it, for image XObjects and inline images in the page's own content. The bounding box of the mapped rect is used, so a rotated or skewed image is painted on the safe side.
+- **Paint:** black for Gray/RGB/CMYK (Cal and ICC-based count by `/N`), mapped through `/Decode`. For Indexed it's the darkest palette entry. Image masks are left unpainted. A soft mask is painted opaque over the same region, scaled to its own size, so the black shows.
+- **Copy, not edit:** the painted image is a new object drawn under a fresh `/QRedactN` name, and the page gets its own `/Resources` copy. Other pages and other draws of the same image keep the original. `/Alternates` and `/OPI` are dropped from the copy.
+- **Encoding:** Flate, LZW, RunLength and ASCII data (1–16 bpc) is decoded, painted and written raw, then Flate encoded on save. DCT data, alone or behind other filters, is decoded and re-encoded as plain `DCTDecode` at quality 92. A DCT `ColorTransform` override is refused.
+- **Fail safe:** an image drawn under a rect is removed whole if it can't be painted exactly. That covers CCITT, JBIG2 and JPX data until the decoders exist (#118), unknown filters, JPEG whose size disagrees with `/Width`/`/Height` or that won't decode, Lab/Separation/DeviceN, external `/F` data, a stencil `/Mask`, a `/Matte` soft mask, and a colour key that would make the paint transparent.
+- **Not yet:** images inside form XObjects, patterns and annotation appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions(images=PIXELS)` via PyMuPDF, outside this repo per D18):** the 34 tier-A/B files with an image under a 40–60% height band on any page, images only. Times are open + redact + save, best of 3. Pages were rendered with MuPDF and compared with the original.
+  - Both tools process all 34. Quire totals 397 ms against MuPDF's 1242 ms; MuPDF is faster on 6, mostly large JPEG and Flate images that Quire re-encodes.
+  - Quire paints 51 images and removes 13. Every removal is CCITT, JPX, an unknown filter (MuPDF removes it too), a JPEG with a wrong `/Height`, or a corrupt JPEG.
+  - The painted regions match MuPDF's. MuPDF fills them with white or the annotation's colour, Quire with black.
+  - MuPDF leaves the band of scan-bad unredacted (no pixel changes); Quire paints it.
+  - Outside the band, both change at most about 2% of pixels on normal pages. Quire's changes come from JPEG re-encoding (scan-bad 0.9%), and MuPDF's from colour conversion. MuPDF also rewrites some 8-bit gray images as 1-bit (imagemagick set).
+
+## D50 — Remove line art touching a rectangle (#97)
+- **What:** `redact::redact_line_art` removes each path-painting op (`S s f F f* B B* b b*`) whose path bounds touch a rect, along with the construction ops that built that path. The bounds include Bézier control points. For stroking ops they also include half the line width, mapped through the CTM and multiplied by √2 to cover square caps and bevel joins. Long miter spikes aren't covered, which is a known approximation. A path that also sets a clip (`W`/`W*`) keeps its construction and the clip, and is painted with `n` instead, so later content is clipped as before.
+- **Shadings:** an `sh` is bounded by the current clip, narrowed by the shading's `/BBox`. With neither it covers the whole page, so it touches every rect and is removed.
+- `walk_page`'s `Visit` now carries `path`, the bounds of the path under construction.
+- **Not yet:** form XObjects, patterns and annotation appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions(graphics=REMOVE_IF_TOUCHED)` via PyMuPDF, outside this repo per D18):** the 34 tier-A/B files with vector drawings under a 40–60% height band, line art only. Pages were rendered with MuPDF and compared.
+  - Both tools process all 34. Quire takes 270 ms in total against MuPDF's 454 ms, and MuPDF is faster on none.
+  - On 24 files the two outputs render identically, inside and outside the band.
+  - ColorBurn, ColorDodge, GeoTopo and ocg_map_test: Quire keeps paths that are inside form XObjects (#98).
+  - LineCap-Degenerate: MuPDF removes table borders well outside the band.
+  - CompactedPDFSyntaxTest: MuPDF drops the squares' transparency and removes one that doesn't touch the band.
+  - OverlappingGlyphClipping: MuPDF thins the strokes it keeps.
+  - TextClippingModeChanges: the two differ on fills clipped by text.
+
+## D51 — Whole-page redaction: forms, annotations, black boxes (#98)
+- **What:** `redact::redact_page` (and `Document::redact_page`) runs the text, image and line-art passes (D48–D50) over the page's content. It then recurses into every form XObject a rect touches: the form's `/BBox` under its matrix, within the clip, or any form with no bounds. A touched form is redacted as a copy: a new object, unfiltered (Flate on save), with its own direct `/Resources`, drawn under a fresh `/QRedactN` name. Other pages and other draws keep the original. A form that can't be redacted safely (undecodable content, deeper than `MAX_FORM_DEPTH`, a cycle) is dropped from the stream that draws it.
+- **Passes per stream:** the three passes now run on a `Target` (ops, owned resources, starting state), so a page and a form are handled alike. `content::walk_ops` walks any stream from a given state.
+- **Annotations:** every annotation whose `/Rect` touches a rect is removed, along with its popup (by `/Popup` or `/Parent`). That includes links and widgets. Removed widgets' fields leave the field tree through `prune_fields` (parents left empty go too, D-flatten) and leave `/AcroForm /CO`, so their values aren't written.
+- **Black boxes:** after the content, open `q` levels and a text object are closed, then `q r g b rg <rects> re f Q` is drawn. `RedactOptions { fill: None }` skips the boxes.
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions()` with text, image pixels and line art via PyMuPDF, outside this repo per D18):** the same 239-file band test as D48, both tools with no fill.
+  - Quire now leaves no text in the band, down from 97 chars on 5 files with page content only. MuPDF leaves 92 chars on 2 files.
+  - Text lost outside the band: Quire 12 chars on 3 files (bad34, PatternTextInsideText, and one char of a widget that reaches past the band), MuPDF 286 chars on 5 files.
+  - Quire takes 777 ms in total against MuPDF's 1801 ms on 227 shared files; MuPDF is faster on 11.
+  - qpdf `--check` finds no new errors in any of Quire's 235 outputs.
+
+## D52 — Redaction API and corpus gate (#99)
+- **API:** Rust `Document::redact(page, &[Rect])` and `redact_with(page, rects, &RedactOptions)`. JS `pdf.redact(page, rects, { fill })` returns a `RedactionReport`. Pages are 0-based, like `addAnnotation`. `fill` is the box colour; it defaults to black, and `null` draws no box. `Rect` and `RedactOptions`/`Redaction` are re-exported at the crate root. `redact_page` (D51) stays for rects in default user space.
+- **Coordinates:** displayed-page coordinates, as a viewer shows the page at scale 1 (a pdf.js viewport). Units are points, the origin is the top-left of the visible area (CropBox within MediaBox) after `/Rotate`, y points down, and everything is scaled by `/UserUnit`. `redact::DisplayFrame` maps between this and default user space (`of`, `size`, `to_user`, `to_display`). filemite's boxes weren't available to check against; this matches what pdf.js reports. A file with `/UserUnit 10` (LineCap-Degenerate) showed that the unit must be included.
+- **Gate:** `tests/harness/redact.mjs`, in CI after the corpus gate. On every tier-A/B file, `examples/redact_file.rs` redacts a band across 40–60% of each displayed page with black boxes. Checks:
+  - No text is left in the band. This is checked twice: pdf.js text items whose centre is inside the band, and Quire's glyph boxes over the saved output's decoded content and forms.
+  - qpdf `--check` finds no error the plain save doesn't have.
+  - Outside the band, pixels are unchanged (pixelmatch threshold 0.1, at most 0.5% of pixels). This is checked on pages where only glyphs were removed or pixels painted; the compared rows leave out the glyphs that overlap the band, since those go whole. MuPDF removes the same glyphs (checked on Dialect-ContentStreams, whose heading's ascent reaches into the band). Pages with whole paths, images, forms or annotations removed are counted, not gated: that removal reaches outside the band by design (D50, D51).
+- **Result:** 248 files pass, 0 fail. 32 are skipped: 29 need a password (the example passes none), 2 have a non-dictionary page and 1 has page content in an unknown filter, which Quire refuses to redact rather than drop. Pixels are gated on 1,001 pages; 164 pages have whole-object removals.
+
+## D53 — Place an image on a page (#100)
+- **What:** `Document::place_image(page, bytes, rect, &ImageStamp)` and JS `pdf.placeImage(page, bytes, rect, { fit, mode, opacity })` place a JPEG or PNG for filemite's ImageMark and visible signature pictures. Decoding is the images → PDF path (D27): JPEG passes through, PNG alpha becomes an `/SMask`, EXIF orientation is applied.
+- **Coordinates:** `rect` is in displayed-page coordinates, like `redact` (D52). The unit square is mapped so the picture shows upright on any `/Rotate` and `/UserUnit`, then the EXIF orientation is applied inside it. `fit: contain` (default) keeps the aspect ratio, using the image's dpi, and centres it; `fill` stretches it.
+- **Modes:** `content` (default) draws `q [gs] cm /QImN Do Q` at the end of the page content, after closing any open `q`/`BT` (`content::closers`). The page gets direct `/Resources` with the image and, for opacity below 1, an ExtGState with `/ca /CA`. `annotation` adds a printable `/Stamp` (`/F 4`) whose `/N` appearance draws the image, with `/CA` for opacity; the page content is untouched. filemite draws its overlays into content (#101), so content is the default; whether annotations are acceptable there remains #101's decision.
+- **Check:** unit tests cover PNG with alpha, contain fit and closing an unbalanced `q`, the 90° matrix, the stamp's appearance and `Rect`, and bad input. JS binding tests cover both modes. Placements on 0/90/180/270° pages rendered upright in MuPDF.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -447,3 +447,34 @@ test("saveAsync: image work on workers gives the bytes save gives (#54)", async 
   assert.deepEqual(one.bytes, compress(corpus("image.pdf"), { images: true }).bytes);
   await assert.rejects(pdf.saveAsync({ images: true, workers: 0 }), { code: "invalid-argument" });
 });
+
+test("redact removes text under display rects and reports it", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const before = pdf.save();
+  const r = pdf.redact(0, [[0, 0, 10000, 10000]]);
+  assert.equal(typeof r.text.glyphs, "number");
+  assert.ok(r.text.glyphs > 0 || r.lineArt.paths > 0 || r.images.painted > 0, JSON.stringify(r));
+  const after = pdf.save();
+  assert.notDeepEqual(after, before);
+  using again = Pdf.open(after, { strict: true });
+  assert.equal(again.pageCount, pdf.pageCount);
+  throwsCode(() => pdf.redact(0, [[1, 2, 3]]), "invalid-argument");
+  throwsCode(() => pdf.redact(0, [], { fill: [1, 2] }), "invalid-argument");
+  const none = pdf.redact(0, [[0, 0, 1, 1]], { fill: null });
+  assert.equal(none.annotations, 0);
+});
+
+test("placeImage draws an image into the page, or as a stamp annotation", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const img = png(4, 3);
+  const before = pdf.save();
+  pdf.placeImage(0, img, [10, 10, 110, 60]);
+  pdf.placeImage(0, img.buffer, [10, 100, 60, 150], { mode: "annotation", opacity: 0.5, fit: "fill" });
+  const after = pdf.save();
+  assert.ok(after.length > before.length);
+  using again = Pdf.open(after, { strict: true });
+  assert.equal(again.pageCount, pdf.pageCount);
+  throwsCode(() => pdf.placeImage(0, img, [0, 0, 1]), "invalid-argument");
+  throwsCode(() => pdf.placeImage(0, img, [0, 0, 1, 1], { fit: "cover" }), "invalid-argument");
+  throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
+});

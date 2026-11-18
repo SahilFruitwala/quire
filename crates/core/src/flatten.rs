@@ -295,7 +295,7 @@ impl Document {
 
     /// Remove `fields` from the hierarchy; parents left without kids go
     /// too. `/AcroForm` goes when `/Fields` empties.
-    fn prune_fields(&mut self, fields: &[ObjId]) -> Result<()> {
+    pub(crate) fn prune_fields(&mut self, fields: &[ObjId]) -> Result<()> {
         let mut gone: BTreeSet<ObjId> = BTreeSet::new();
         for f in fields {
             let mut at = *f;

@@ -267,7 +267,7 @@ pub(crate) fn placements(doc: &Document) -> HashMap<ObjId, Placement> {
 }
 
 /// Colour components of an image colour space this module can keep as is.
-fn components(doc: &Document, cs: Option<&Object>) -> Option<usize> {
+pub(crate) fn components(doc: &Document, cs: Option<&Object>) -> Option<usize> {
     let cs = doc.resolve(cs?).ok()?;
     match cs {
         Object::Name(n) => match n.as_bytes() {
@@ -309,7 +309,7 @@ fn single_filter(dict: &Dict) -> Option<&[u8]> {
     }
 }
 
-fn int_of(doc: &Document, o: Option<&Object>) -> Option<usize> {
+pub(crate) fn int_of(doc: &Document, o: Option<&Object>) -> Option<usize> {
     match doc.resolve(o?).ok()? {
         Object::Integer(i) => usize::try_from(*i).ok(),
         _ => None,
@@ -318,13 +318,13 @@ fn int_of(doc: &Document, o: Option<&Object>) -> Option<usize> {
 
 /// An `/Indexed` colour space: its base (as written), the base's
 /// component count and the lookup table.
-struct Indexed {
-    base: Object,
-    comps: usize,
-    lookup: Vec<u8>,
+pub(crate) struct Indexed {
+    pub(crate) base: Object,
+    pub(crate) comps: usize,
+    pub(crate) lookup: Vec<u8>,
 }
 
-fn indexed(doc: &Document, cs: Option<&Object>) -> Option<Indexed> {
+pub(crate) fn indexed(doc: &Document, cs: Option<&Object>) -> Option<Indexed> {
     let Object::Array(a) = doc.resolve(cs?).ok()? else {
         return None;
     };
@@ -929,7 +929,7 @@ fn jpeg_sampling(raw: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
+pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
@@ -970,7 +970,13 @@ fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> 
     (px.len() == w.checked_mul(h)?.checked_mul(comps)?).then_some(px)
 }
 
-fn encode_jpeg(px: &[u8], w: usize, h: usize, comps: usize, quality: u8) -> Option<Vec<u8>> {
+pub(crate) fn encode_jpeg(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    quality: u8,
+) -> Option<Vec<u8>> {
     use jpeg_encoder::{ColorType, Encoder};
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
     let mut out = Vec::new();

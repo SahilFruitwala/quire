@@ -978,6 +978,28 @@ fn set_colour(c: &mut Colour, operands: &[Object], space: Option<&str>) {
     };
 }
 
+/// Operations that close whatever `ops` leave open (a text object, `q`
+/// levels), so content appended after them starts from the stream's
+/// initial state. Extra `Q`s in `ops` are ignored, as readers do.
+pub fn closers(ops: &[Op]) -> Vec<Op> {
+    let (mut depth, mut in_text) = (0usize, false);
+    for op in ops {
+        match op.operator() {
+            b"q" => depth = depth.saturating_add(1),
+            b"Q" => depth = depth.saturating_sub(1),
+            b"BT" => in_text = true,
+            b"ET" => in_text = false,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if in_text {
+        out.push(Op::new(b"ET", vec![]));
+    }
+    out.extend(std::iter::repeat_n(Op::new(b"Q", vec![]), depth));
+    out
+}
+
 // ---- pages -----------------------------------------------------------------
 
 /// Where an operation seen by [`walk_page`] lives.
@@ -1078,6 +1100,9 @@ pub struct Visit<'a> {
     /// The font of a text-showing operation ([`Font::fallback`] when the
     /// page's font can't be read); `None` for other operations.
     pub font: Option<&'a Font>,
+    /// Bounds of the path under construction (control points included),
+    /// in the walk's starting space, before the operation applies.
+    pub path: Option<Rect>,
 }
 
 /// Run `visit` over every operation on a page, with the state each one runs
@@ -1098,6 +1123,24 @@ pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>))
     };
     w.ops(&ops, res, GraphicsState::default(), None, 0, visit);
     Ok(())
+}
+
+/// Like [`walk_page`], for any content stream: `ops` run under `res`
+/// starting from `start` (its matrix and clip in the walk's starting
+/// space). Operations of the stream itself have `location.form == None`.
+pub fn walk_ops(
+    doc: &Document,
+    ops: &[Op],
+    res: Option<&Dict>,
+    start: GraphicsState,
+    visit: &mut dyn FnMut(&Visit<'_>),
+) {
+    let mut w = Walk {
+        doc,
+        active: HashSet::new(),
+        fonts: HashMap::new(),
+    };
+    w.ops(ops, res, start, None, 0, visit);
 }
 
 struct Walk<'d> {
@@ -1163,6 +1206,7 @@ impl Walk<'_> {
                     location,
                     glyphs: &glyphs,
                     font: Some(&font),
+                    path: None,
                 });
                 continue;
             }
@@ -1172,6 +1216,7 @@ impl Walk<'_> {
                 location,
                 glyphs: &[],
                 font: None,
+                path: t.path_bounds(),
             });
             t.apply(op);
             let Some(Object::Name(n)) = op.operands().first() else {

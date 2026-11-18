@@ -29,7 +29,9 @@ pub mod objstm;
 pub mod organize;
 pub mod pagetree;
 pub mod parser;
+pub mod redact;
 pub mod sign;
+pub mod stamp;
 mod std14;
 mod ttf;
 pub mod writer;
@@ -37,6 +39,7 @@ pub mod xref;
 
 pub use annots::{AnnotKind, Annotation, Point};
 pub use cms::{DigestAlgorithm, KeyType};
+pub use content::Rect;
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
@@ -48,7 +51,9 @@ pub use merge::{MergeInput, merge};
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};
 pub use pagetree::{Page, parse_page_ranges};
 pub use parser::Parser;
+pub use redact::{RedactOptions, Redaction};
 pub use sign::{PreparedSignature, SignOptions};
+pub use stamp::{ImageFit, ImageStamp, StampMode};
 pub use writer::{SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 

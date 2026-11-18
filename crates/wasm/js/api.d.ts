@@ -131,6 +131,28 @@ export class Pdf implements Disposable {
    */
   flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
   /**
+   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * (`[x0, y0, x1, y1]` in displayed-page coordinates, as for `redact`),
+   * upright as the page is shown. JPEG data is embedded as is, PNG alpha
+   * becomes a soft mask, EXIF orientation is honoured. `fit`: "contain"
+   * (default; keeps the aspect ratio, centred) or "fill". `mode`:
+   * "content" (default; drawn into the page) or "annotation" (a /Stamp
+   * annotation). `opacity`: 0–1, default 1.
+   */
+  placeImage(page: number, image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill"; mode?: "content" | "annotation"; opacity?: number }): void;
+  /**
+   * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
+   * displayed-page coordinates: PDF points, origin at the top-left of the
+   * visible page (CropBox) as shown after rotation, y down — a pdf.js
+   * viewport at scale 1. Text, image pixels and line art under the rects
+   * are removed from the page and from the form XObjects it draws (as
+   * copies); annotations, links and widgets touching them are removed
+   * with their fields; then a box is drawn over each rect (`fill`, default
+   * black; `null` for none). Images that can't be decoded are removed
+   * whole.
+   */
+  redact(page: number, rects: [number, number, number, number][], opts?: { fill?: [number, number, number] | null }): RedactionReport;
+  /**
    * Add a markup annotation with a generated appearance to page `page`
    * (0-based). Coordinates are PDF points in the page's default user
    * space (origin bottom-left of the media box, before rotation).
@@ -214,6 +236,16 @@ export interface AnnotationCommon {
   contents?: string;
   /** Modification date: a `Date` (written in UTC) or a PDF date string. */
   date?: Date | string;
+}
+
+/** What `Pdf.redact` removed. */
+export interface RedactionReport {
+  text: { glyphs: number; markedContent: number };
+  images: { painted: number; removed: number };
+  lineArt: { paths: number; shadings: number };
+  forms: { copied: number; removed: number };
+  annotations: number;
+  fields: number;
 }
 
 export type AnnotationSpec = AnnotationCommon & (
