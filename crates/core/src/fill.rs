@@ -933,6 +933,19 @@ pub(crate) fn decode_text(b: &[u8]) -> String {
             })
             .collect();
         String::from_utf16_lossy(&units)
+    } else if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        // Not allowed by ISO 32000, but some writers emit UTF-16LE with a
+        // BOM, and viewers accept it.
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .map(|c| {
+                u16::from_le_bytes([
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                ])
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
     } else if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(rest).into_owned()
     } else {

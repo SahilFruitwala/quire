@@ -646,6 +646,11 @@ mod tests {
     }
 
     #[test]
+    fn utf16le_text() {
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'B', 0, b'y', 0]), "By");
+    }
+
+    #[test]
     fn xmp_read_forms() {
         let x = r#"<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" pdf:Producer="P &amp; Q">
 <dc:title><rdf:Alt><rdf:li xml:lang="de">Hallo</rdf:li><rdf:li xml:lang="x-default">Hi</rdf:li></rdf:Alt></dc:title>
