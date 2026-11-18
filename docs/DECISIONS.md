@@ -516,5 +516,19 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF leaves the band of scan-bad unredacted (no pixel changes); Quire paints it.
   - Outside the band, both change at most about 2% of pixels on normal pages. Quire's changes come from JPEG re-encoding (scan-bad 0.9%), and MuPDF's from colour conversion. MuPDF also rewrites some 8-bit gray images as 1-bit (imagemagick set).
 
+## D50 — Remove line art touching a rectangle (#97)
+- **What:** `redact::redact_line_art` removes each path-painting op (`S s f F f* B B* b b*`) whose path bounds touch a rect, along with the construction ops that built that path. The bounds include Bézier control points. For stroking ops they also include half the line width, mapped through the CTM and multiplied by √2 to cover square caps and bevel joins. Long miter spikes aren't covered, which is a known approximation. A path that also sets a clip (`W`/`W*`) keeps its construction and the clip, and is painted with `n` instead, so later content is clipped as before.
+- **Shadings:** an `sh` is bounded by the current clip, narrowed by the shading's `/BBox`. With neither it covers the whole page, so it touches every rect and is removed.
+- `walk_page`'s `Visit` now carries `path`, the bounds of the path under construction.
+- **Not yet:** form XObjects, patterns and annotation appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions(graphics=REMOVE_IF_TOUCHED)` via PyMuPDF, outside this repo per D18):** the 34 tier-A/B files with vector drawings under a 40–60% height band, line art only. Pages were rendered with MuPDF and compared.
+  - Both tools process all 34. Quire takes 270 ms in total against MuPDF's 454 ms, and MuPDF is faster on none.
+  - On 24 files the two outputs render identically, inside and outside the band.
+  - ColorBurn, ColorDodge, GeoTopo and ocg_map_test: Quire keeps paths that are inside form XObjects (#98).
+  - LineCap-Degenerate: MuPDF removes table borders well outside the band.
+  - CompactedPDFSyntaxTest: MuPDF drops the squares' transparency and removes one that doesn't touch the band.
+  - OverlappingGlyphClipping: MuPDF thins the strokes it keeps.
+  - TextClippingModeChanges: the two differ on fills clipped by text.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

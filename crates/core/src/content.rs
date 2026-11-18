@@ -1078,6 +1078,9 @@ pub struct Visit<'a> {
     /// The font of a text-showing operation ([`Font::fallback`] when the
     /// page's font can't be read); `None` for other operations.
     pub font: Option<&'a Font>,
+    /// Bounds of the path under construction (control points included),
+    /// in the walk's starting space, before the operation applies.
+    pub path: Option<Rect>,
 }
 
 /// Run `visit` over every operation on a page, with the state each one runs
@@ -1163,6 +1166,7 @@ impl Walk<'_> {
                     location,
                     glyphs: &glyphs,
                     font: Some(&font),
+                    path: None,
                 });
                 continue;
             }
@@ -1172,6 +1176,7 @@ impl Walk<'_> {
                 location,
                 glyphs: &[],
                 font: None,
+                path: t.path_bounds(),
             });
             t.apply(op);
             let Some(Object::Name(n)) = op.operands().first() else {

@@ -10,11 +10,16 @@
 //! Images (#96) are in [`image`]: covered pixels are painted, and an image
 //! that can't be decoded is removed whole.
 //!
-//! Form XObjects, line art and annotations are later steps.
+//! Line art (#97) is in [`line_art`]: paths and shadings whose bounds
+//! touch a rect are removed.
+//!
+//! Form XObjects and annotations are later steps.
 
 pub mod image;
+pub mod line_art;
 
 pub use image::{ImageRedaction, redact_images};
+pub use line_art::{LineArtRedaction, redact_line_art};
 
 use std::collections::{HashMap, HashSet};
 
