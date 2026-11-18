@@ -421,8 +421,112 @@ pub fn redact_page(
     Ok(rep)
 }
 
+/// The frame displayed-page coordinates are measured in: the visible
+/// area (CropBox within MediaBox, default user space), the rotation (0,
+/// 90, 180 or 270, clockwise) and `/UserUnit` (points per user unit), as
+/// a viewer such as pdf.js shows the page at scale 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayFrame {
+    pub crop: Rect,
+    pub rotate: i64,
+    pub unit: f64,
+}
+
+impl DisplayFrame {
+    /// The frame of `page`.
+    pub fn of(doc: &Document, page: &Page) -> DisplayFrame {
+        let get = |k: &[u8]| page.dict.get(k).and_then(|o| doc.resolve(o).ok());
+        let rect_of = |k: &[u8]| get(k).and_then(|o| Rect::from_array(Some(o)));
+        let media = rect_of(b"MediaBox").unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let crop = rect_of(b"CropBox")
+            .and_then(|c| c.intersect(&media))
+            .unwrap_or(media);
+        let rotate = match get(b"Rotate")
+            .and_then(Object::as_integer)
+            .unwrap_or(0)
+            .rem_euclid(360)
+        {
+            r @ (90 | 180 | 270) => r,
+            _ => 0,
+        };
+        let unit = get(b"UserUnit")
+            .and_then(crate::content::number)
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(1.0);
+        DisplayFrame { crop, rotate, unit }
+    }
+
+    /// The displayed width and height in points.
+    pub fn size(&self) -> (f64, f64) {
+        let (w, h) = (self.crop.x1 - self.crop.x0, self.crop.y1 - self.crop.y0);
+        let (w, h) = if self.rotate % 180 == 0 {
+            (w, h)
+        } else {
+            (h, w)
+        };
+        (w * self.unit, h * self.unit)
+    }
+
+    /// A point in default user space, in displayed-page coordinates.
+    pub fn to_display(&self, x: f64, y: f64) -> (f64, f64) {
+        let c = &self.crop;
+        let (u, v) = match self.rotate {
+            90 => (y - c.y0, x - c.x0),
+            180 => (c.x1 - x, y - c.y0),
+            270 => (c.y1 - y, c.x1 - x),
+            _ => (x - c.x0, c.y1 - y),
+        };
+        (u * self.unit, v * self.unit)
+    }
+
+    /// A rect in displayed-page coordinates, in default user space.
+    pub fn to_user(&self, r: &Rect) -> Rect {
+        let c = &self.crop;
+        let map = |u: f64, v: f64| {
+            let (u, v) = (u / self.unit, v / self.unit);
+            match self.rotate {
+                90 => (c.x0 + v, c.y0 + u),
+                180 => (c.x1 - u, c.y0 + v),
+                270 => (c.x1 - v, c.y1 - u),
+                _ => (c.x0 + u, c.y1 - v),
+            }
+        };
+        let (ax, ay) = map(r.x0, r.y0);
+        let (bx, by) = map(r.x1, r.y1);
+        Rect::new(ax, ay, bx, by)
+    }
+}
+
 impl Document {
-    /// Redact page `index` (0-based). See [`redact_page`].
+    /// Redact everything under `rects` on page `index` (0-based), drawing
+    /// black boxes over them. Rects are in displayed-page coordinates:
+    /// points with the origin at the top-left of the visible page
+    /// (CropBox) as shown after `/Rotate`, y down, scaled by `/UserUnit`
+    /// (a pdf.js viewport at scale 1; see [`DisplayFrame`]). See [`redact_page`] for what is removed.
+    pub fn redact(&mut self, index: usize, rects: &[Rect]) -> Result<Redaction> {
+        self.redact_with(index, rects, &RedactOptions::default())
+    }
+
+    /// [`Document::redact`] with options.
+    pub fn redact_with(
+        &mut self,
+        index: usize,
+        rects: &[Rect],
+        opts: &RedactOptions,
+    ) -> Result<Redaction> {
+        let pages = self.pages()?;
+        let page = pages.get(index).ok_or_else(|| {
+            crate::error::Error::new(
+                crate::error::ErrorKind::InvalidArgument,
+                "page index out of range",
+            )
+        })?;
+        let frame = DisplayFrame::of(self, page);
+        let user: Vec<Rect> = rects.iter().map(|r| frame.to_user(r)).collect();
+        redact_page(self, page, &user, opts)
+    }
+
+    /// Redact page `index` (0-based), rects in default user space. See [`redact_page`].
     pub fn redact_page(
         &mut self,
         index: usize,
@@ -634,6 +738,57 @@ mod tests {
         assert_eq!((r.forms_removed, r.forms_copied), (1, 0));
         let c = content(&d, 0);
         assert!(!c.contains("/Fm0") && c.contains("/Fm1 Do"), "{c}");
+    }
+
+    #[test]
+    fn display_coordinates_follow_crop_rotation_and_unit() {
+        let crop = Rect::new(10.0, 20.0, 110.0, 220.0); // 100 wide, 200 tall
+        let r = Rect::new(0.0, 0.0, 10.0, 5.0);
+        let f = |rotate, unit| DisplayFrame { crop, rotate, unit };
+        // Top-left corner of what is shown, for each rotation.
+        assert_eq!(f(0, 1.0).to_user(&r), Rect::new(10.0, 215.0, 20.0, 220.0));
+        assert_eq!(f(90, 1.0).to_user(&r), Rect::new(10.0, 20.0, 15.0, 30.0));
+        assert_eq!(f(180, 1.0).to_user(&r), Rect::new(100.0, 20.0, 110.0, 25.0));
+        assert_eq!(
+            f(270, 1.0).to_user(&r),
+            Rect::new(105.0, 210.0, 110.0, 220.0)
+        );
+        assert_eq!(
+            f(0, 10.0).to_user(&Rect::new(0.0, 0.0, 100.0, 50.0)),
+            Rect::new(10.0, 215.0, 20.0, 220.0)
+        );
+        assert_eq!(f(90, 2.0).size(), (400.0, 200.0));
+        for rot in [0, 90, 180, 270] {
+            let fr = f(rot, 3.0);
+            let (u, v) = fr.to_display(30.0, 50.0);
+            let back = fr.to_user(&Rect::new(u, v, u, v));
+            assert!(
+                (back.x0 - 30.0).abs() < 1e-9 && (back.y0 - 50.0).abs() < 1e-9,
+                "{rot}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_uses_display_coordinates() {
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /Rotate 90 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /CropBox [0 0 200 100] \
+             /Contents 4 0 R /Resources << >> >>"
+                .to_string(),
+            stream("", "0 0 10 10 re f 190 90 10 10 re f"),
+        ];
+        let mut d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+        // Rotated 90°: user (0,0) shows at the top-left.
+        let r = d.redact(0, &[Rect::new(0.0, 0.0, 20.0, 20.0)]).unwrap();
+        assert_eq!(r.line_art.paths, 1);
+        let c = content(&d, 0);
+        assert!(
+            !c.contains("0 0 10 10 re") && c.contains("190 90 10 10 re"),
+            "{c}"
+        );
+        assert!(c.contains("0 0 20 20 re"), "{c}");
     }
 
     #[test]

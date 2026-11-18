@@ -259,6 +259,32 @@ export class Pdf {
   }
 
   /**
+   * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
+   * displayed-page coordinates (D52): text, image pixels, line art, forms,
+   * annotations and widgets under them are removed and a box is drawn over
+   * each. `opts.fill` is the box colour `[r, g, b]` (default black), or
+   * `null` for no boxes.
+   */
+  redact(page, rects, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!Array.isArray(rects)) throw invalid("rects must be an array of [x0, y0, x1, y1]");
+    if (opts === null || typeof opts !== "object") throw invalid("redact takes { fill? }");
+    const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("redaction numbers must be finite"); return v; };
+    const flat = rects.flatMap((q) => {
+      if (!Array.isArray(q) || q.length !== 4) throw invalid("each rect is [x0, y0, x1, y1]");
+      return q.map(num);
+    });
+    let fill = [0, 0, 0];
+    if (opts.fill === null) fill = [];
+    else if (opts.fill !== undefined) {
+      if (!Array.isArray(opts.fill) || opts.fill.length !== 3) throw invalid("fill must be [r, g, b] with 0–1 components, or null");
+      fill = opts.fill.map(num);
+    }
+    return JSON.parse(call(() => r.redact(page, Float64Array.from(flat), Float64Array.from(fill))));
+  }
+
+  /**
    * Add a markup annotation to page `page` (0-based) (D32). Coordinates are
    * PDF points in the page's default user space. See `AnnotationSpec`.
    */

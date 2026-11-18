@@ -447,3 +447,19 @@ test("saveAsync: image work on workers gives the bytes save gives (#54)", async 
   assert.deepEqual(one.bytes, compress(corpus("image.pdf"), { images: true }).bytes);
   await assert.rejects(pdf.saveAsync({ images: true, workers: 0 }), { code: "invalid-argument" });
 });
+
+test("redact removes text under display rects and reports it", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const before = pdf.save();
+  const r = pdf.redact(0, [[0, 0, 10000, 10000]]);
+  assert.equal(typeof r.text.glyphs, "number");
+  assert.ok(r.text.glyphs > 0 || r.lineArt.paths > 0 || r.images.painted > 0, JSON.stringify(r));
+  const after = pdf.save();
+  assert.notDeepEqual(after, before);
+  using again = Pdf.open(after, { strict: true });
+  assert.equal(again.pageCount, pdf.pageCount);
+  throwsCode(() => pdf.redact(0, [[1, 2, 3]]), "invalid-argument");
+  throwsCode(() => pdf.redact(0, [], { fill: [1, 2] }), "invalid-argument");
+  const none = pdf.redact(0, [[0, 0, 1, 1]], { fill: null });
+  assert.equal(none.annotations, 0);
+});

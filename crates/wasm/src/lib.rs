@@ -195,6 +195,53 @@ impl RawPdf {
         ))
     }
 
+    /// Redact page `page` (0-based) under `rects` (flat `x0 y0 x1 y1`
+    /// quadruples in displayed-page coordinates, D52). `fill` is the box
+    /// colour `[r, g, b]`, or empty for no boxes. Returns the report as
+    /// JSON.
+    pub fn redact(
+        &mut self,
+        page: u32,
+        rects: Vec<f64>,
+        fill: Vec<f64>,
+    ) -> Result<String, JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        if !rects.len().is_multiple_of(4) {
+            return Err(bad("rects take 4 numbers each"));
+        }
+        let rects: Vec<quire_pdf::Rect> = rects
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|[a, b, c, d]| quire_pdf::Rect::new(*a, *b, *c, *d))
+            .collect();
+        let fill = match fill.as_slice() {
+            [] => None,
+            [r, g, b] => Some([*r, *g, *b]),
+            _ => return Err(bad("fill is [r, g, b]")),
+        };
+        let page = usize::try_from(page).map_err(|_| bad("page out of range"))?;
+        let r = self
+            .doc_mut()?
+            .redact_with(page, &rects, &quire_pdf::RedactOptions { fill })
+            .map_err(js_err)?;
+        Ok(format!(
+            "{{\"text\":{{\"glyphs\":{},\"markedContent\":{}}},\"images\":{{\"painted\":{},\"removed\":{}}},\
+             \"lineArt\":{{\"paths\":{},\"shadings\":{}}},\"forms\":{{\"copied\":{},\"removed\":{}}},\
+             \"annotations\":{},\"fields\":{}}}",
+            r.text.glyphs,
+            r.text.marked_content,
+            r.images.painted,
+            r.images.removed,
+            r.line_art.paths,
+            r.line_art.shadings,
+            r.forms_copied,
+            r.forms_removed,
+            r.annotations,
+            r.fields
+        ))
+    }
+
     /// Add an annotation (D32). `geom` holds the kind's numbers flat
     /// (see `api.js`); `lens` the point count of each ink stroke.
     #[allow(clippy::too_many_arguments)]

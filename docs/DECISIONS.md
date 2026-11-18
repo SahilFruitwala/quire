@@ -14,6 +14,7 @@ First (and only) v1 binding is WASM published to npm, to replace MuPDF in filemi
 
 ## D5 — v1 scope
 v1: Structure (merge, split, extract, organize), Writing (images→PDF, sign, fill & annotate), Optimize (compress), plus rendering via a temporary permissive renderer (pdf.js, Apache-2.0) behind the `Renderer` interface. Redact deferred to v1.1. Note: while any filemite tool still uses MuPDF, filemite remains AGPL — full relicensing happens once Redact moves off MuPDF.
+  - *Amended 2026-11-18 (#99):* the v1.1 Redact item is done (D48–D52): `Document::redact` and JS `pdf.redact` replace MuPDF's redaction for filemite.
 
 ## D6 — Success criteria (benchmarked vs MuPDF-WASM on a fixed corpus)
 Release blockers: correctness 100% on corpus (opens cleanly in Acrobat/Chrome/pdf.js, pages & content preserved); robustness ≥ MuPDF on malformed files.
@@ -540,6 +541,15 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - Text lost outside the band: Quire 12 chars on 3 files (bad34, PatternTextInsideText, and one char of a widget that reaches past the band), MuPDF 286 chars on 5 files.
   - Quire takes 777 ms in total against MuPDF's 1801 ms on 227 shared files; MuPDF is faster on 11.
   - qpdf `--check` finds no new errors in any of Quire's 235 outputs.
+
+## D52 — Redaction API and corpus gate (#99)
+- **API:** Rust `Document::redact(page, &[Rect])` and `redact_with(page, rects, &RedactOptions)`. JS `pdf.redact(page, rects, { fill })` returns a `RedactionReport`. Pages are 0-based, like `addAnnotation`. `fill` is the box colour; it defaults to black, and `null` draws no box. `Rect` and `RedactOptions`/`Redaction` are re-exported at the crate root. `redact_page` (D51) stays for rects in default user space.
+- **Coordinates:** displayed-page coordinates, as a viewer shows the page at scale 1 (a pdf.js viewport). Units are points, the origin is the top-left of the visible area (CropBox within MediaBox) after `/Rotate`, y points down, and everything is scaled by `/UserUnit`. `redact::DisplayFrame` maps between this and default user space (`of`, `size`, `to_user`, `to_display`). filemite's boxes weren't available to check against; this matches what pdf.js reports. A file with `/UserUnit 10` (LineCap-Degenerate) showed that the unit must be included.
+- **Gate:** `tests/harness/redact.mjs`, in CI after the corpus gate. On every tier-A/B file, `examples/redact_file.rs` redacts a band across 40–60% of each displayed page with black boxes. Checks:
+  - No text is left in the band. This is checked twice: pdf.js text items whose centre is inside the band, and Quire's glyph boxes over the saved output's decoded content and forms.
+  - qpdf `--check` finds no error the plain save doesn't have.
+  - Outside the band, pixels are unchanged (pixelmatch threshold 0.1, at most 0.5% of pixels). This is checked on pages where only glyphs were removed or pixels painted; the compared rows leave out the glyphs that overlap the band, since those go whole. MuPDF removes the same glyphs (checked on Dialect-ContentStreams, whose heading's ascent reaches into the band). Pages with whole paths, images, forms or annotations removed are counted, not gated: that removal reaches outside the band by design (D50, D51).
+- **Result:** 248 files pass, 0 fail. 32 are skipped: 29 need a password (the example passes none), 2 have a non-dictionary page and 1 has page content in an unknown filter, which Quire refuses to redact rather than drop. Pixels are gated on 1,001 pages; 164 pages have whole-object removals.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
