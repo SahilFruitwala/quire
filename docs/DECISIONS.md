@@ -484,5 +484,23 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 
   Where `/W` is missing, Quire's spec width is the wider one, which is the safe side for redaction. Items ending in whitespace (pdf.js-inserted spaces) check only their start. Item ends allow half the font size of drift across the line, because pdf.js merges raised glyphs into baseline items.
 
+## D48 — Redact text under a rectangle (#95)
+- **What:** `redact::redact_text` (and `Document::redact_page_text`) drops every glyph whose box (D47) overlaps a redaction rect, including boxes that only touch it, from the page's own content. Each shown string is split and every removed glyph's advance (width × size + Tc, + Tw for a single-byte space) becomes a `TJ` number, so the rest of the line keeps its position. `'` and `"` become `T*` (after `Tw`/`Tc` for `"`) followed by `TJ`. The removed bytes are gone from the output. A `BDC` span that held removed text loses `/ActualText`, `/Alt` and `/E`; a named property list is inlined as a stripped copy. A page with nothing to remove isn't rewritten.
+- **Not yet:** text inside form XObjects and annotation or widget appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 via PyMuPDF, run outside this repo per D18):** text-only redaction of a 40–60% height band on every page of tiers A and B (239 unencrypted files), counted with one extractor on the original and both outputs. Times are open + redact + save, best of 3.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | files processed | 235 | 228 |
+  | total time (227 shared files) | 482 ms | 1066 ms |
+  | median per file | 0.09 ms | 1.39 ms |
+  | text left in the band (files / chars) | 5 / 97 | 2 / 92 |
+  | text lost or moved outside the band (files / chars) | 2 / 11 | 5 / 286 |
+
+  - Quire's leaks are text in form XObjects (DefaultRGBColourSpaces ×2, ocg_map_test, GeoTopo) and form fields (form-bad-fields-array, where MuPDF leaks the same 7 chars). All of them are #98 scope.
+  - Quire's losses are bad34 (xref recovery gap, see D47) and PatternTextInsideText (MuPDF loses the same 5 chars).
+  - MuPDF's worst files are test_fontArialNotEmbedded (85 left, 185 lost), NegativeFontSize (70 lost) and cropped-rotated-scaled (25 lost).
+  - Quire fails on two files whose page content it can't decode (it won't drop content it can't read). MuPDF is faster only on GeoTopo (283 vs 317 ms).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
