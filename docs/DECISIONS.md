@@ -580,6 +580,7 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - Quire's 251 outputs read back correctly in MuPDF. Quire reads 236 of MuPDF's 242 outputs correctly; on the other 6 (bad25, bad26, bad27, bad32, bad34, bad-xref-entry), MuPDF's save left out `/Info`.
   - MuPDF fails to save 9 files Quire saves (5 with zero pages after its repair, 3 with unknown filters or a null `/Metadata` it rejects, and a damaged encrypted file it won't open). MuPDF is faster on 9 reads and 1 write.
   - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
+  - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
