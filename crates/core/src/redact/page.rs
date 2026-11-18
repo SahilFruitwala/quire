@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use super::image::{ImageRedaction, image_pass};
 use super::line_art::{LineArtRedaction, line_art_pass};
 use super::{Target, TextRedaction, add_xobject, set_resources, text_pass};
-use crate::content::{GraphicsState, MAX_FORM_DEPTH, Op, Rect, concat, matrix_of, parse, write};
+use crate::content::{
+    GraphicsState, MAX_FORM_DEPTH, Op, Rect, closers, concat, matrix_of, parse, write,
+};
 use crate::document::Document;
 use crate::error::Result;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
@@ -227,27 +229,6 @@ fn redact_form(
         },
     }))?;
     Ok(FormOutcome::Copy(add_xobject(doc, &mut t.res, copy)))
-}
-
-/// Close whatever `ops` leave open (`q` levels, a text object), so the
-/// boxes drawn after them start from the page's initial state.
-fn closers(ops: &[Op]) -> Vec<Op> {
-    let (mut depth, mut in_text) = (0usize, false);
-    for op in ops {
-        match op.operator() {
-            b"q" => depth = depth.saturating_add(1),
-            b"Q" => depth = depth.saturating_sub(1),
-            b"BT" => in_text = true,
-            b"ET" => in_text = false,
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    if in_text {
-        out.push(Op::new(b"ET", vec![]));
-    }
-    out.extend(std::iter::repeat_n(Op::new(b"Q", vec![]), depth));
-    out
 }
 
 fn num(v: f64) -> Object {

@@ -259,6 +259,27 @@ export class Pdf {
   }
 
   /**
+   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * (`[x0, y0, x1, y1]`, displayed-page coordinates as for `redact`), upright
+   * as the page is shown (D53). `opts.fit`: "contain" (default) or "fill";
+   * `opts.mode`: "content" (default, drawn into the page) or "annotation"
+   * (a /Stamp annotation); `opts.opacity`: 0–1, default 1.
+   */
+  placeImage(page, image, rect, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    const bytes = image instanceof Uint8Array ? image : image instanceof ArrayBuffer ? new Uint8Array(image) : null;
+    if (!bytes) throw invalid("image must be a Uint8Array or ArrayBuffer");
+    if (!Array.isArray(rect) || rect.length !== 4 || !rect.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("rect is [x0, y0, x1, y1]");
+    if (opts === null || typeof opts !== "object") throw invalid("placeImage takes { fit?, mode?, opacity? }");
+    const fit = opts.fit ?? "contain", mode = opts.mode ?? "content", opacity = opts.opacity ?? 1;
+    if (fit !== "contain" && fit !== "fill") throw invalid('fit is "contain" or "fill"');
+    if (mode !== "content" && mode !== "annotation") throw invalid('mode is "content" or "annotation"');
+    if (typeof opacity !== "number" || !(opacity >= 0 && opacity <= 1)) throw invalid("opacity must be between 0 and 1");
+    call(() => r.placeImage(page, bytes, Float64Array.from(rect), fit, mode, opacity));
+  }
+
+  /**
    * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
    * displayed-page coordinates (D52): text, image pixels, line art, forms,
    * annotations and widgets under them are removed and a box is drawn over

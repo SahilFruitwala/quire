@@ -978,6 +978,28 @@ fn set_colour(c: &mut Colour, operands: &[Object], space: Option<&str>) {
     };
 }
 
+/// Operations that close whatever `ops` leave open (a text object, `q`
+/// levels), so content appended after them starts from the stream's
+/// initial state. Extra `Q`s in `ops` are ignored, as readers do.
+pub fn closers(ops: &[Op]) -> Vec<Op> {
+    let (mut depth, mut in_text) = (0usize, false);
+    for op in ops {
+        match op.operator() {
+            b"q" => depth = depth.saturating_add(1),
+            b"Q" => depth = depth.saturating_sub(1),
+            b"BT" => in_text = true,
+            b"ET" => in_text = false,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if in_text {
+        out.push(Op::new(b"ET", vec![]));
+    }
+    out.extend(std::iter::repeat_n(Op::new(b"Q", vec![]), depth));
+    out
+}
+
 // ---- pages -----------------------------------------------------------------
 
 /// Where an operation seen by [`walk_page`] lives.

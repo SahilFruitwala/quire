@@ -463,3 +463,18 @@ test("redact removes text under display rects and reports it", () => {
   const none = pdf.redact(0, [[0, 0, 1, 1]], { fill: null });
   assert.equal(none.annotations, 0);
 });
+
+test("placeImage draws an image into the page, or as a stamp annotation", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const img = png(4, 3);
+  const before = pdf.save();
+  pdf.placeImage(0, img, [10, 10, 110, 60]);
+  pdf.placeImage(0, img.buffer, [10, 100, 60, 150], { mode: "annotation", opacity: 0.5, fit: "fill" });
+  const after = pdf.save();
+  assert.ok(after.length > before.length);
+  using again = Pdf.open(after, { strict: true });
+  assert.equal(again.pageCount, pdf.pageCount);
+  throwsCode(() => pdf.placeImage(0, img, [0, 0, 1]), "invalid-argument");
+  throwsCode(() => pdf.placeImage(0, img, [0, 0, 1, 1], { fit: "cover" }), "invalid-argument");
+  throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
+});

@@ -242,6 +242,41 @@ impl RawPdf {
         ))
     }
 
+    /// Place a JPEG or PNG image on page `page` (0-based) in `rect`
+    /// (`x0 y0 x1 y1`, displayed-page coordinates, D53). `fit` is
+    /// `"contain"` or `"fill"`, `mode` `"content"` or `"annotation"`.
+    #[wasm_bindgen(js_name = placeImage)]
+    pub fn place_image(
+        &mut self,
+        page: u32,
+        image: &[u8],
+        rect: Vec<f64>,
+        fit: String,
+        mode: String,
+        opacity: f64,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let [x0, y0, x1, y1] = rect.as_slice() else {
+            return Err(bad("rect is [x0, y0, x1, y1]"));
+        };
+        let fit = match fit.as_str() {
+            "contain" => quire_pdf::ImageFit::Contain,
+            "fill" => quire_pdf::ImageFit::Fill,
+            _ => return Err(bad("fit is \"contain\" or \"fill\"")),
+        };
+        let mode = match mode.as_str() {
+            "content" => quire_pdf::StampMode::Content,
+            "annotation" => quire_pdf::StampMode::Annotation,
+            _ => return Err(bad("mode is \"content\" or \"annotation\"")),
+        };
+        let page = usize::try_from(page).map_err(|_| bad("page out of range"))?;
+        let opts = quire_pdf::ImageStamp { fit, mode, opacity };
+        self.doc_mut()?
+            .place_image(page, image, quire_pdf::Rect::new(*x0, *y0, *x1, *y1), &opts)
+            .map_err(js_err)?;
+        Ok(())
+    }
+
     /// Add an annotation (D32). `geom` holds the kind's numbers flat
     /// (see `api.js`); `lens` the point count of each ink stroke.
     #[allow(clippy::too_many_arguments)]

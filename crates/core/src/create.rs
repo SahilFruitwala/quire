@@ -48,15 +48,15 @@ impl Default for ImagesOptions {
 const MAX_SIDE: f64 = 14_400.0;
 
 /// An image ready to embed.
-struct Image {
-    dict: Dict,
-    data: Vec<u8>,
-    smask: Option<(Dict, Vec<u8>)>,
-    w: u32,
-    h: u32,
-    dpi: (f64, f64),
+pub(crate) struct Image {
+    pub(crate) dict: Dict,
+    pub(crate) data: Vec<u8>,
+    pub(crate) smask: Option<(Dict, Vec<u8>)>,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) dpi: (f64, f64),
     /// EXIF orientation, 1–8.
-    orient: u8,
+    pub(crate) orient: u8,
 }
 
 /// Build a document with one page per image, in order.
@@ -97,7 +97,8 @@ pub fn images_to_pdf(
     Ok(out)
 }
 
-fn read(data: &[u8], max: u64) -> Result<Image> {
+/// Decode a JPEG (passed through) or PNG (alpha split into a soft mask).
+pub(crate) fn read(data: &[u8], max: u64) -> Result<Image> {
     if data.starts_with(&[0xFF, 0xD8]) {
         jpeg(data)
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -649,7 +650,7 @@ fn num(v: f64) -> String {
     }
 }
 
-fn stream(dict: Dict, bytes: Vec<u8>) -> Object {
+pub(crate) fn stream(dict: Dict, bytes: Vec<u8>) -> Object {
     Object::Stream(Stream {
         dict,
         data: StreamData::Owned {

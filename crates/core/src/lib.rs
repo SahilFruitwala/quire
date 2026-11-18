@@ -31,6 +31,7 @@ pub mod pagetree;
 pub mod parser;
 pub mod redact;
 pub mod sign;
+pub mod stamp;
 mod std14;
 mod ttf;
 pub mod writer;
@@ -52,6 +53,7 @@ pub use pagetree::{Page, parse_page_ranges};
 pub use parser::Parser;
 pub use redact::{RedactOptions, Redaction};
 pub use sign::{PreparedSignature, SignOptions};
+pub use stamp::{ImageFit, ImageStamp, StampMode};
 pub use writer::{SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 

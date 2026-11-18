@@ -131,6 +131,16 @@ export class Pdf implements Disposable {
    */
   flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
   /**
+   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * (`[x0, y0, x1, y1]` in displayed-page coordinates, as for `redact`),
+   * upright as the page is shown. JPEG data is embedded as is, PNG alpha
+   * becomes a soft mask, EXIF orientation is honoured. `fit`: "contain"
+   * (default; keeps the aspect ratio, centred) or "fill". `mode`:
+   * "content" (default; drawn into the page) or "annotation" (a /Stamp
+   * annotation). `opacity`: 0–1, default 1.
+   */
+  placeImage(page: number, image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill"; mode?: "content" | "annotation"; opacity?: number }): void;
+  /**
    * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
    * displayed-page coordinates: PDF points, origin at the top-left of the
    * visible page (CropBox) as shown after rotation, y down — a pdf.js
