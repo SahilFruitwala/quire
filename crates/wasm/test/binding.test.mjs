@@ -267,6 +267,23 @@ function buildPdf(bodies) {
   return new TextEncoder().encode(out);
 }
 
+test("metadata: read, set, round trip (D54)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+  ]));
+  assert.deepEqual(pdf.metadata, {});
+  pdf.metadata = { title: "Café 日本", author: "Ada", creationDate: new Date("2024-05-01T10:20:30Z") };
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.metadata, { title: "Café 日本", author: "Ada", creationDate: "2024-05-01T10:20:30Z" });
+  back.metadata = { ...back.metadata, title: undefined, modDate: "2024-06-01T00:00:00+02:00" };
+  assert.deepEqual(back.metadata, { author: "Ada", creationDate: "2024-05-01T10:20:30Z", modDate: "2024-06-01T00:00:00+02:00" });
+  assert.throws(() => { back.metadata = { modDate: "soon" }; }, { code: "invalid-argument" });
+  assert.throws(() => { back.metadata = { colour: "red" }; }, { code: "invalid-argument" });
+  assert.throws(() => { back.metadata = { title: 3 }; }, { code: "invalid-argument" });
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

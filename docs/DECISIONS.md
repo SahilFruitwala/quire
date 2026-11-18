@@ -557,5 +557,13 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 - **Modes:** `content` (default) draws `q [gs] cm /QImN Do Q` at the end of the page content, after closing any open `q`/`BT` (`content::closers`). The page gets direct `/Resources` with the image and, for opacity below 1, an ExtGState with `/ca /CA`. `annotation` adds a printable `/Stamp` (`/F 4`) whose `/N` appearance draws the image, with `/CA` for opacity; the page content is untouched. filemite draws its overlays into content (#101), so content is the default; whether annotations are acceptable there remains #101's decision.
 - **Check:** unit tests cover PNG with alpha, contain fit and closing an unbalanced `q`, the 90° matrix, the stamp's appearance and `Rect`, and bad input. JS binding tests cover both modes. Placements on 0/90/180/270° pages rendered upright in MuPDF.
 
+## D54 — Document metadata: Info and XMP (#128)
+- **What:** `Document::metadata()` and `set_metadata(&Metadata)`; JS `pdf.metadata` get/set. Fields: title, author, subject, keywords, creator, producer, creation and modification dates.
+- **Read:** `/Info` first; a field `/Info` lacks is taken from the catalog's XMP packet (`dc:title`, `dc:creator`, `dc:description`, `pdf:Keywords`, `xmp:CreatorTool`, `pdf:Producer`, `xmp:CreateDate`, `xmp:ModifyDate`). Empty values count as absent.
+- **Write replaces:** every `Some` field is set and every `None` removed. Other `/Info` keys (custom ones, `/Trapped`) are kept. In JS, fields left out are removed, so changing one is `pdf.metadata = { ...pdf.metadata, title }`.
+- **XMP sync:** when the document already has a readable UTF-8 packet, the managed properties (element or attribute form) and `xmp:MetadataDate` are removed and one new `rdf:Description` with the current values is inserted before `</rdf:RDF>`, reusing the packet's `rdf:about`. Everything else (PDF/A identification, other schemas, padding) is kept. No packet is created where none existed. A packet without `</rdf:RDF>` is replaced by a fresh one; one that isn't UTF-8 is left alone. Prefixes are matched as written (`dc:`, `pdf:`, `xmp:`), which is how the files we've seen write them.
+- **Dates:** ISO 8601 on the API (`2024-05-01T10:20:30+02:00`, `Z`, trailing parts optional, fractional seconds dropped); stored as PDF dates (`D:20240501102030+02'00'`). An unparseable stored date is returned as written; an unparseable date to set is an `InvalidArgument`.
+- **Not automatic:** saving does not touch `/ModDate` or `/Producer`; callers set them.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

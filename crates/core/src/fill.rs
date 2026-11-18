@@ -921,7 +921,7 @@ pub(crate) fn text_string(s: &str) -> Object {
     Object::String(PdfString { bytes, hex: false })
 }
 
-fn decode_text(b: &[u8]) -> String {
+pub(crate) fn decode_text(b: &[u8]) -> String {
     if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
             .chunks(2)
