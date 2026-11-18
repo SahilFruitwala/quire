@@ -7,7 +7,14 @@
 //! marked-content spans that held removed text lose `/ActualText`, `/Alt`
 //! and `/E` (§14.9), which would otherwise repeat it.
 //!
-//! Form XObjects, images, line art and annotations are later steps.
+//! Images (#96) are in [`image`]: covered pixels are painted, and an image
+//! that can't be decoded is removed whole.
+//!
+//! Form XObjects, line art and annotations are later steps.
+
+pub mod image;
+
+pub use image::{ImageRedaction, redact_images};
 
 use std::collections::{HashMap, HashSet};
 

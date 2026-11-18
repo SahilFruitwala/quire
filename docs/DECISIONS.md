@@ -502,5 +502,18 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF's worst files are test_fontArialNotEmbedded (85 left, 185 lost), NegativeFontSize (70 lost) and cropped-rotated-scaled (25 lost).
   - Quire fails on two files whose page content it can't decode (it won't drop content it can't read). MuPDF is faster only on GeoTopo (283 vs 317 ms).
 
+## D49 — Redact image pixels under a rectangle (#96)
+- **What:** `redact::redact_images` maps each rect through the inverse of an image's matrix to a pixel region and paints it, for image XObjects and inline images in the page's own content. The bounding box of the mapped rect is used, so a rotated or skewed image is painted on the safe side.
+- **Paint:** black for Gray/RGB/CMYK (Cal and ICC-based count by `/N`), mapped through `/Decode`. For Indexed it's the darkest palette entry. Image masks are left unpainted. A soft mask is painted opaque over the same region, scaled to its own size, so the black shows.
+- **Copy, not edit:** the painted image is a new object drawn under a fresh `/QRedactN` name, and the page gets its own `/Resources` copy. Other pages and other draws of the same image keep the original. `/Alternates` and `/OPI` are dropped from the copy.
+- **Encoding:** Flate, LZW, RunLength and ASCII data (1–16 bpc) is decoded, painted and written raw, then Flate encoded on save. DCT data, alone or behind other filters, is decoded and re-encoded as plain `DCTDecode` at quality 92. A DCT `ColorTransform` override is refused.
+- **Fail safe:** an image drawn under a rect is removed whole if it can't be painted exactly. That covers CCITT, JBIG2 and JPX data until the decoders exist (#118), unknown filters, JPEG whose size disagrees with `/Width`/`/Height` or that won't decode, Lab/Separation/DeviceN, external `/F` data, a stencil `/Mask`, a `/Matte` soft mask, and a colour key that would make the paint transparent.
+- **Not yet:** images inside form XObjects, patterns and annotation appearances (#98).
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions(images=PIXELS)` via PyMuPDF, outside this repo per D18):** the 34 tier-A/B files with an image under a 40–60% height band on any page, images only. Times are open + redact + save, best of 3. Pages were rendered with MuPDF and compared with the original.
+  - Both tools process all 34. Quire totals 397 ms against MuPDF's 1242 ms; MuPDF is faster on 6, mostly large JPEG and Flate images that Quire re-encodes.
+  - Quire paints 51 images and removes 13. Every removal is CCITT, JPX, an unknown filter (MuPDF removes it too), a JPEG with a wrong `/Height`, or a corrupt JPEG.
+  - The painted regions match MuPDF's. MuPDF fills them with white or the annotation's colour, Quire with black.
+  - Outside the band, both change at most about 2% of pixels on normal pages. Quire's changes come from JPEG re-encoding (scan-bad 0.9%), and MuPDF's from colour conversion. MuPDF also rewrites some 8-bit gray images as 1-bit (imagemagick set).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
