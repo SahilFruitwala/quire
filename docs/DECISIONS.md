@@ -530,5 +530,16 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - OverlappingGlyphClipping: MuPDF thins the strokes it keeps.
   - TextClippingModeChanges: the two differ on fills clipped by text.
 
+## D51 — Whole-page redaction: forms, annotations, black boxes (#98)
+- **What:** `redact::redact_page` (and `Document::redact_page`) runs the text, image and line-art passes (D48–D50) over the page's content. It then recurses into every form XObject a rect touches: the form's `/BBox` under its matrix, within the clip, or any form with no bounds. A touched form is redacted as a copy: a new object, unfiltered (Flate on save), with its own direct `/Resources`, drawn under a fresh `/QRedactN` name. Other pages and other draws keep the original. A form that can't be redacted safely (undecodable content, deeper than `MAX_FORM_DEPTH`, a cycle) is dropped from the stream that draws it.
+- **Passes per stream:** the three passes now run on a `Target` (ops, owned resources, starting state), so a page and a form are handled alike. `content::walk_ops` walks any stream from a given state.
+- **Annotations:** every annotation whose `/Rect` touches a rect is removed, along with its popup (by `/Popup` or `/Parent`). That includes links and widgets. Removed widgets' fields leave the field tree through `prune_fields` (parents left empty go too, D-flatten) and leave `/AcroForm /CO`, so their values aren't written.
+- **Black boxes:** after the content, open `q` levels and a text object are closed, then `q r g b rg <rects> re f Q` is drawn. `RedactOptions { fill: None }` skips the boxes.
+- **Benchmark (black box, D7; MuPDF 1.28.6 `apply_redactions()` with text, image pixels and line art via PyMuPDF, outside this repo per D18):** the same 239-file band test as D48, both tools with no fill.
+  - Quire now leaves no text in the band, down from 97 chars on 5 files with page content only. MuPDF leaves 92 chars on 2 files.
+  - Text lost outside the band: Quire 12 chars on 3 files (bad34, PatternTextInsideText, and one char of a widget that reaches past the band), MuPDF 286 chars on 5 files.
+  - Quire takes 777 ms in total against MuPDF's 1801 ms on 227 shared files; MuPDF is faster on 11.
+  - qpdf `--check` finds no new errors in any of Quire's 235 outputs.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

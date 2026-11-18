@@ -1103,6 +1103,24 @@ pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>))
     Ok(())
 }
 
+/// Like [`walk_page`], for any content stream: `ops` run under `res`
+/// starting from `start` (its matrix and clip in the walk's starting
+/// space). Operations of the stream itself have `location.form == None`.
+pub fn walk_ops(
+    doc: &Document,
+    ops: &[Op],
+    res: Option<&Dict>,
+    start: GraphicsState,
+    visit: &mut dyn FnMut(&Visit<'_>),
+) {
+    let mut w = Walk {
+        doc,
+        active: HashSet::new(),
+        fonts: HashMap::new(),
+    };
+    w.ops(ops, res, start, None, 0, visit);
+}
+
 struct Walk<'d> {
     doc: &'d Document,
     active: HashSet<ObjId>,

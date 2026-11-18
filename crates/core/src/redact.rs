@@ -13,21 +13,25 @@
 //! Line art (#97) is in [`line_art`]: paths and shadings whose bounds
 //! touch a rect are removed.
 //!
-//! Form XObjects and annotations are later steps.
+//! [`redact_page`] (#98) runs all three over the page and the form
+//! XObjects a rect touches (as copies), removes touching annotations,
+//! widgets and links, and draws the black boxes.
 
 pub mod image;
 pub mod line_art;
+pub mod page;
 
 pub use image::{ImageRedaction, redact_images};
 pub use line_art::{LineArtRedaction, redact_line_art};
+pub use page::{RedactOptions, Redaction, redact_page};
 
 use std::collections::{HashMap, HashSet};
 
-use crate::content::{Op, Rect, walk_page};
+use crate::content::{GraphicsState, Op, Rect, walk_ops};
 use crate::document::Document;
 use crate::error::Result;
 use crate::font::Font;
-use crate::object::{Dict, Object, PdfString};
+use crate::object::{Dict, Name, Object, PdfString};
 use crate::pagetree::Page;
 
 /// What [`redact_text`] removed.
@@ -56,15 +60,110 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
 }
 
+/// One content stream to redact: its operations, its resources (resolved
+/// and owned, so passes can add to them) and the state it starts under,
+/// in default user space.
+#[derive(Debug, Clone)]
+pub(crate) struct Target {
+    pub(crate) ops: Vec<Op>,
+    pub(crate) res: Dict,
+    pub(crate) start: GraphicsState,
+}
+
+impl Target {
+    /// A page's own content.
+    pub(crate) fn of_page(doc: &Document, page: &Page) -> Result<Target> {
+        Ok(Target {
+            ops: doc.page_ops(page)?,
+            res: page
+                .dict
+                .get(b"Resources")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default(),
+            start: GraphicsState::default(),
+        })
+    }
+
+    /// A resolved resource category (`XObject`, `Font`, ...).
+    pub(crate) fn sub(&self, doc: &Document, key: &[u8]) -> Option<Dict> {
+        self.res
+            .get(key)
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(Object::as_dict)
+            .cloned()
+    }
+
+    /// Walk the stream (and the forms it draws).
+    pub(crate) fn walk(&self, doc: &Document, visit: &mut dyn FnMut(&crate::content::Visit<'_>)) {
+        walk_ops(doc, &self.ops, Some(&self.res), self.start.clone(), visit);
+    }
+}
+
+/// Add `id` to `res`'s `/XObject` under a fresh `QRedactN` name. The
+/// category is copied into `res` as a direct dictionary, so a shared
+/// resource object is never edited.
+pub(crate) fn add_xobject(doc: &Document, res: &mut Dict, id: crate::object::ObjId) -> Name {
+    let mut xo = res
+        .get(b"XObject")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(Object::as_dict)
+        .cloned()
+        .unwrap_or_default();
+    let mut n = 0usize;
+    let name = loop {
+        n = n.saturating_add(1);
+        let name = format!("QRedact{n}");
+        if xo.get(name.as_bytes()).is_none() {
+            break Name::from(name.as_str());
+        }
+    };
+    xo.insert(name.clone(), Object::Ref(id));
+    res.insert(Name::from("XObject"), Object::Dict(xo));
+    name
+}
+
+/// Give a page its own (direct) resources dictionary.
+pub(crate) fn set_resources(
+    doc: &mut Document,
+    page: crate::object::ObjId,
+    res: Dict,
+) -> Result<()> {
+    if let Object::Dict(pd) = doc.get(page)? {
+        let mut pd = pd.clone();
+        pd.insert(Name::from("Resources"), Object::Dict(res));
+        doc.set(page, Object::Dict(pd));
+    }
+    Ok(())
+}
+
 /// Remove the text under `rects` (default user space) from `page`'s own
 /// content. Leaves the page untouched when nothing overlaps.
 pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<TextRedaction> {
+    let t = Target::of_page(doc, page)?;
+    match text_pass(doc, &t, rects) {
+        Some((ops, report)) => {
+            doc.set_page_ops(page.id, &ops)?;
+            Ok(report)
+        }
+        None => Ok(TextRedaction::default()),
+    }
+}
+
+/// The text pass over one stream's own operations: the new operations,
+/// or `None` when nothing overlaps.
+pub(crate) fn text_pass(
+    doc: &Document,
+    t: &Target,
+    rects: &[Rect],
+) -> Option<(Vec<Op>, TextRedaction)> {
     let mut report = TextRedaction::default();
     if rects.is_empty() {
-        return Ok(report);
+        return None;
     }
     let mut plans: HashMap<usize, Plan> = HashMap::new();
-    walk_page(doc, page, &mut |v| {
+    t.walk(doc, &mut |v| {
         if v.location.form.is_some() || v.glyphs.is_empty() {
             return;
         }
@@ -78,8 +177,8 @@ pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<Te
         if removed.is_empty() {
             return;
         }
-        let t = &v.state.text;
-        let (mut tc, mut tw) = (t.char_spacing, t.word_spacing);
+        let ts = &v.state.text;
+        let (mut tc, mut tw) = (ts.char_spacing, ts.word_spacing);
         if v.op.operator() == b"\"" {
             tw = v.op.num(0).unwrap_or(tw);
             tc = v.op.num(1).unwrap_or(tc);
@@ -89,25 +188,24 @@ pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<Te
             v.location.index,
             Plan {
                 font: font.clone(),
-                size: t.size,
+                size: ts.size,
                 char_spacing: tc,
                 word_spacing: tw,
                 removed,
             },
         );
-    })?;
+    });
     if plans.is_empty() {
-        return Ok(report);
+        return None;
     }
 
-    let ops = doc.page_ops(page)?;
-    let properties = page_properties(doc, page);
-    let mut out = Vec::with_capacity(ops.len());
+    let properties = t.sub(doc, b"Properties");
+    let mut out = Vec::with_capacity(t.ops.len());
     // Indices in `out` of the open marked-content operators, and whether
     // each has held removed text.
     let mut open: Vec<(usize, bool)> = Vec::new();
     let mut touched: Vec<usize> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    for (index, op) in t.ops.iter().enumerate() {
         match op.operator() {
             b"BMC" | b"BDC" => open.push((out.len(), false)),
             b"EMC" => {
@@ -134,15 +232,7 @@ pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<Te
             report.marked_content = report.marked_content.saturating_add(1);
         }
     }
-    doc.set_page_ops(page.id, &out)?;
-    Ok(report)
-}
-
-/// The page's `/Resources /Properties` dictionary, resolved.
-fn page_properties(doc: &Document, page: &Page) -> Option<Dict> {
-    let res = doc.resolve(page.dict.get(b"Resources")?).ok()?;
-    let props = doc.resolve(res.as_dict()?.get(b"Properties")?).ok()?;
-    props.as_dict().cloned()
+    Some((out, report))
 }
 
 /// A `BDC` without the property-list keys that repeat its text; a named

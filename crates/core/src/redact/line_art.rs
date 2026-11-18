@@ -14,7 +14,8 @@
 
 use std::collections::HashSet;
 
-use crate::content::{Matrix, Op, Rect, walk_page};
+use super::Target;
+use crate::content::{Matrix, Op, Rect};
 use crate::document::Document;
 use crate::error::Result;
 use crate::object::Object;
@@ -59,22 +60,24 @@ pub fn redact_line_art(
     page: &Page,
     rects: &[Rect],
 ) -> Result<LineArtRedaction> {
+    let mut t = Target::of_page(doc, page)?;
+    let report = line_art_pass(doc, &mut t, rects);
+    if report != LineArtRedaction::default() {
+        doc.set_page_ops(page.id, &t.ops)?;
+    }
+    Ok(report)
+}
+
+/// The line-art pass over one stream's own operations, updating `t`.
+pub(crate) fn line_art_pass(doc: &Document, t: &mut Target, rects: &[Rect]) -> LineArtRedaction {
     let mut report = LineArtRedaction::default();
     if rects.is_empty() {
-        return Ok(report);
+        return report;
     }
-    let shadings = page
-        .dict
-        .get(b"Resources")
-        .and_then(|o| doc.resolve(o).ok())
-        .and_then(Object::as_dict)
-        .and_then(|r| r.get(b"Shading"))
-        .and_then(|o| doc.resolve(o).ok())
-        .and_then(Object::as_dict)
-        .cloned();
+    let shadings = t.sub(doc, b"Shading");
     let touches = |b: &Rect| rects.iter().any(|r| b.intersect(r).is_some());
     let mut removed: HashSet<usize> = HashSet::new();
-    walk_page(doc, page, &mut |v| {
+    t.walk(doc, &mut |v| {
         if v.location.form.is_some() {
             return;
         }
@@ -119,12 +122,12 @@ pub fn redact_line_art(
         if bounds.is_some_and(|b| touches(&b)) {
             removed.insert(v.location.index);
         }
-    })?;
+    });
     if removed.is_empty() {
-        return Ok(report);
+        return report;
     }
 
-    let ops = doc.page_ops(page)?;
+    let ops = std::mem::take(&mut t.ops);
     let mut out: Vec<Option<Op>> = Vec::with_capacity(ops.len());
     // Positions in `out` of the current path's construction, and whether
     // it sets a clip.
@@ -166,9 +169,8 @@ pub fn redact_line_art(
             clip = false;
         }
     }
-    let out: Vec<Op> = out.into_iter().flatten().collect();
-    doc.set_page_ops(page.id, &out)?;
-    Ok(report)
+    t.ops = out.into_iter().flatten().collect();
+    report
 }
 
 #[cfg(test)]

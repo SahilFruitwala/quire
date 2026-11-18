@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 
-use crate::content::{InlineImage, Matrix, Op, Rect, transform, walk_page};
+use super::{Target, add_xobject, set_resources};
+use crate::content::{InlineImage, Matrix, Op, Rect, transform};
 use crate::document::Document;
 use crate::error::Result;
 use crate::images::{components, decode_jpeg, encode_jpeg, indexed, int_of};
@@ -575,29 +576,32 @@ enum Change {
 /// Paint the image pixels under `rects` (default user space) in images
 /// drawn by `page`'s own content.
 pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<ImageRedaction> {
+    let mut t = Target::of_page(doc, page)?;
+    let report = image_pass(doc, &mut t, rects)?;
+    if report != ImageRedaction::default() {
+        doc.set_page_ops(page.id, &t.ops)?;
+        set_resources(doc, page.id, t.res)?;
+    }
+    Ok(report)
+}
+
+/// The image pass over one stream's own operations, updating `t` in
+/// place (painted copies are added to its `/XObject` resources).
+pub(crate) fn image_pass(
+    doc: &mut Document,
+    t: &mut Target,
+    rects: &[Rect],
+) -> Result<ImageRedaction> {
     let mut report = ImageRedaction::default();
     if rects.is_empty() {
         return Ok(report);
     }
-    let res = page
-        .dict
-        .get(b"Resources")
-        .and_then(|o| doc.resolve(o).ok())
-        .and_then(Object::as_dict)
-        .cloned();
-    let sub = |key: &[u8]| -> Option<Dict> {
-        res.as_ref()
-            .and_then(|r| r.get(key))
-            .and_then(|o| doc.resolve(o).ok())
-            .and_then(Object::as_dict)
-            .cloned()
-    };
-    let xobjects = sub(b"XObject");
-    let colour_spaces = sub(b"ColorSpace");
+    let xobjects = t.sub(doc, b"XObject");
+    let colour_spaces = t.sub(doc, b"ColorSpace");
 
     let mut changes: HashMap<usize, Change> = HashMap::new();
     let mut cache: Cache = HashMap::new();
-    walk_page(doc, page, &mut |v| {
+    t.walk(doc, &mut |v| {
         if v.location.form.is_some() {
             return;
         }
@@ -674,19 +678,13 @@ pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<
             }
             _ => {}
         }
-    })?;
+    });
     if changes.is_empty() {
         return Ok(report);
     }
 
-    let ops = doc.page_ops(page)?;
+    let ops = std::mem::take(&mut t.ops);
     let mut out = Vec::with_capacity(ops.len());
-    let mut new_xobjects: Vec<(Name, ObjId)> = Vec::new();
-    let mut taken: std::collections::HashSet<Vec<u8>> = xobjects
-        .as_ref()
-        .map(|x| x.iter().map(|(k, _)| k.as_bytes().to_vec()).collect())
-        .unwrap_or_default();
-    let mut next = 0usize;
     for (index, op) in ops.into_iter().enumerate() {
         match changes.remove(&index) {
             None => out.push(op),
@@ -701,33 +699,13 @@ pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<
                     img.dict.insert(Name::from("SMask"), Object::Ref(sid));
                 }
                 let id = doc.add(Object::Stream(img))?;
-                let name = loop {
-                    next = next.saturating_add(1);
-                    let n = format!("QRedact{next}");
-                    if taken.insert(n.clone().into_bytes()) {
-                        break Name::from(n.as_str());
-                    }
-                };
-                new_xobjects.push((name.clone(), id));
+                let name = add_xobject(doc, &mut t.res, id);
                 report.painted = report.painted.saturating_add(1);
                 out.push(Op::new(b"Do", vec![Object::Name(name)]));
             }
         }
     }
-    doc.set_page_ops(page.id, &out)?;
-    if !new_xobjects.is_empty() {
-        let mut res = res.unwrap_or_default();
-        let mut xo = xobjects.unwrap_or_default();
-        for (n, id) in new_xobjects {
-            xo.insert(n, Object::Ref(id));
-        }
-        res.insert(Name::from("XObject"), Object::Dict(xo));
-        if let Ok(Object::Dict(pd)) = doc.get(page.id) {
-            let mut pd = pd.clone();
-            pd.insert(Name::from("Resources"), Object::Dict(res));
-            doc.set(page.id, Object::Dict(pd));
-        }
-    }
+    t.ops = out;
     Ok(report)
 }
 
