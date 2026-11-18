@@ -513,6 +513,7 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - Both tools process all 34. Quire totals 397 ms against MuPDF's 1242 ms; MuPDF is faster on 6, mostly large JPEG and Flate images that Quire re-encodes.
   - Quire paints 51 images and removes 13. Every removal is CCITT, JPX, an unknown filter (MuPDF removes it too), a JPEG with a wrong `/Height`, or a corrupt JPEG.
   - The painted regions match MuPDF's. MuPDF fills them with white or the annotation's colour, Quire with black.
+  - MuPDF leaves the band of scan-bad unredacted (no pixel changes); Quire paints it.
   - Outside the band, both change at most about 2% of pixels on normal pages. Quire's changes come from JPEG re-encoding (scan-bad 0.9%), and MuPDF's from colour conversion. MuPDF also rewrites some 8-bit gray images as 1-bit (imagemagick set).
 
 ## Open — Package license
