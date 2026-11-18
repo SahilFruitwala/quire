@@ -29,6 +29,7 @@ pub mod objstm;
 pub mod organize;
 pub mod pagetree;
 pub mod parser;
+pub mod redact;
 pub mod sign;
 mod std14;
 mod ttf;
