@@ -104,7 +104,7 @@ export class Pdf implements Disposable {
    * Document JavaScript is dropped with a notice. The structure tree
    * (tagging) is kept, pruned to the selected pages.
    */
-  static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection })[]): Pdf;
+  static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection; title?: string })[], opts?: MergeOptions): Pdf;
   /**
    * One page per image (JPEG or PNG), in order. JPEGs are embedded as they
    * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
@@ -223,9 +223,20 @@ export class Pdf implements Disposable {
 
 /** One-shot merge (open each input, `Pdf.merge`, save, free); see `Pdf.merge`. */
 export function merge(
-  inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string })[],
-  opts?: OpenOptions & SaveOptions,
+  inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string; title?: string })[],
+  opts?: OpenOptions & SaveOptions & MergeOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
+
+/** Merge options (D58). */
+export interface MergeOptions {
+  /**
+   * One top-level outline item per input that has a page in the output,
+   * titled with the input's `title` (else its metadata title, else
+   * "Document N"), pointing at its first page (`/Fit`). The input's own
+   * outline is nested under it, closed. Default false.
+   */
+  bookmarks?: boolean;
+}
 
 /** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(

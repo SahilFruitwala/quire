@@ -48,7 +48,7 @@ pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::FlattenReport;
 pub use images::{ImageJob, ImageOptions, run_image_job};
 pub use limits::Limits;
-pub use merge::{MergeInput, merge};
+pub use merge::{MergeInput, MergeOptions, merge, merge_with};
 pub use metadata::Metadata;
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};
 pub use pagetree::{Page, PageInfo, parse_page_ranges};

@@ -638,5 +638,20 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 - **Benchmark (WASM in Node 22, this change against the v1.3.0 build, both in one process, alternating, best of 5 opens and best of 3 saves):** open of all 1,248 files 402.6 ms before, 402.9 ms after (+0.07%, noise; per-file median −0.1 µs). Open + metadata edit + incremental save on the 1,172 files that allow it: 1,138.2 ms before, 1,139.0 ms after (+0.07%). The only changed outcome is 0000838's incremental save (2.4 ms before, now `Unsupported`). MuPDF opens the same 1,248 files in 402 ms (PyMuPDF, best of 5).
 - **Check:** an integration test builds a valid form plus an update marking object 0 in use: lenient open with the warning, strict open fails, incremental save refused, full save reopens strictly, an ordinary update still saves incrementally.
 
+## D58 — Merge: one bookmark per input (#103)
+- **What:** `merge_with(inputs, &MergeOptions)` with `bookmarks: true` adds one top-level outline item per input; JS `Pdf.merge(inputs, { bookmarks: true })` and the one-shot `merge(inputs, { bookmarks: true })`, with an optional `title` per input. `merge()` is unchanged (it is `merge_with` with default options, byte for byte). `MergeOptions` is `#[non_exhaustive]` (built from `Default`), so later options are not breaking; `MergeInput` was left alone because adding a field to it would be.
+- **The item:** titled with the input's `title`, else its metadata title (D54), else `Document N`; blank titles count as missing. It points at the input's first page in the output (`[page /Fit]`). The input's own outline, after D24's pruning to the selected pages, is nested under it with parents and siblings rewired, and the item is closed (`/Count` negative), so the top level shows one line per file. An input with no page in the output gets no item. `/PageMode` still comes from the first input.
+- **Check:** unit tests cover titles (given, Unicode, metadata fallback, blank), first-page destinations, nesting and counts, page selections (pruned outline, input with no pages) and that default options give the same bytes as `merge`. A JS binding test covers both entry points and bad options.
+- **Comparison (black box, D7/D18; pdf.js from the harness, MuPDF 1.28.6 via PyMuPDF outside this repo):** the 135 corpus and tier-C files with an outline (5,594 items), merged in 45 groups of three with bookmarks. MuPDF has no such option, so it was given the usual equivalent: `insert_pdf` for each input, then `set_toc` with a level-1 entry per input over its `get_toc` shifted one level down. Outputs were read back with pdf.js.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Merges written | 45 | 43 (malformed page tree; stack overflow) |
+  | Top-level items, right title and first page | 135 of 135 | 129 of 129 |
+  | Nested items carried | 5,491 of 5,594 | 4,857 of 4,957 |
+
+  - Quire's nested items are exactly a plain merge's outline in all 45 merges, so bookmarks lose nothing. The 103 items a merge drops are D24 behaviour: 50 have no destination and no kept children; 34 are wkhtmltopdf page-number destinations (`[0 /XYZ …]`, see D56), which merge's destination resolver treats as lost; 19 point at page objects outside the page tree (0000485: an orphaned page under a `/Pages` node that is not in the tree), which pdf.js resolves through `/Parent` and Quire does not. 6 items that look misplaced are matching artefacts on repeated titles ("Sheet1") in tier-C 0000522.
+- **Benchmark (45 merges of three, open + merge + full save, best of 3; Quire WASM in Node 22, MuPDF native through Python), on the 43 both write:** Quire 2,493 ms without bookmarks and 2,481 ms with them (no measurable cost); MuPDF 3,143 ms without and 3,478 ms with `set_toc`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -504,6 +504,41 @@ test("reorder pages in place (#102)", () => {
   assert.equal(pdf.pageCount, 3);
 });
 
+test("merge with one bookmark per input (#103)", () => {
+  const withOutline = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Outlines 4 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Outlines /First 5 0 R /Last 5 0 R /Count 1>>",
+    "<</Title (Inner) /Parent 4 0 R /Dest [3 0 R /Fit]>>",
+  ]);
+  const plain = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  using a = Pdf.open(withOutline);
+  using b = Pdf.open(plain);
+  using m = Pdf.merge([{ pdf: a, title: "first.pdf" }, b], { bookmarks: true });
+  assert.equal(m.pageCount, 2);
+  const out = text(m.save({ xref: "classic" }));
+  assert.match(out, /\/Title \(first\.pdf\)/);
+  assert.match(out, /\/Title \(Document 2\)/);
+  assert.match(out, /\/Title \(Inner\)/);
+  assert.match(out, /\/Count -1/);
+  // Without the option, the outline is just the inputs' own items.
+  using n = Pdf.merge([{ pdf: a, title: "ignored" }, b]);
+  const plainOut = text(n.save({ xref: "classic" }));
+  assert.doesNotMatch(plainOut, /first\.pdf|ignored|Document 2/);
+  // One-shot form.
+  const r = merge([{ data: withOutline, title: "x.pdf" }, { data: plain, title: "y.pdf" }], { bookmarks: true, xref: "classic" });
+  assert.match(text(r.bytes), /\/Title \(x\.pdf\)[^]*\/Title \(y\.pdf\)|\/Title \(y\.pdf\)[^]*\/Title \(x\.pdf\)/);
+  throwsCode(() => Pdf.merge([a], { bookmarks: "yes" }), "invalid-argument");
+  throwsCode(() => Pdf.merge([{ pdf: a, title: 3 }], { bookmarks: true }), "invalid-argument");
+  throwsCode(() => Pdf.merge([a], { outline: true }), "invalid-argument");
+});
+
 test("saveAsync: image work on workers gives the bytes save gives (#54)", async () => {
   // Four separate inputs, so the merged file has four images to share out.
   const parts = [0, 1, 2, 3].map(() => Pdf.open(corpus("image.pdf")));
