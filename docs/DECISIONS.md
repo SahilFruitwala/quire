@@ -582,6 +582,54 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
   - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
 
+## D55 — Page geometry (#110)
+- **What:** `Document::page_info(i)` returns a `PageInfo`; JS `pdf.pageInfo(i)` (0-based, like `redact` and `addAnnotation`) returns `{ mediaBox, cropBox, bleedBox, trimBox, artBox, rotate, userUnit, width, height }`. filemite gets page sizes for previews and overlay coordinates without a renderer.
+- **Boxes (ISO 32000-1 §14.11.2):** in default user space, normalised so x0 ≤ x1 and y0 ≤ y1. A box is exactly four numbers, each possibly an indirect reference, with positive area; anything else is ignored, as pdf.js does. A missing or unusable `/MediaBox` reads as US Letter. The crop, bleed, trim and art boxes are clipped to the media box. The crop box defaults to the media box, and the other three default to the crop box, as does any box whose clipped area is empty.
+- **Rotation and size:** `rotate` is the inherited `/Rotate` normalised to 0/90/180/270. A whole-number real (`90.0`) counts; off-grid values read as 0, as in pdf.js. `width`/`height` are the frame `redact` and `placeImage` measure in (`DisplayFrame`, D52): crop box after rotation, times `/UserUnit`, as pdf.js shows it at scale 1. The zero-area crop box, indirect box numbers and real `/Rotate` rules were added to `DisplayFrame` itself, so redaction and image placement get them too; the redaction gate is unchanged (248 pass, 0 fail).
+- **Check:** unit tests cover defaults, inheritance from the parent node, clipping, a box outside the media box, negative and real rotation, malformed and indirect boxes, and `/UserUnit`. A JS binding test covers the same, plus a size change after `rotate`.
+- **Comparison (black box, D7; pdf.js from the harness, MuPDF 1.28.6 via PyMuPDF outside this repo per D18):**
+  - Corpus (generated plus tier B, 280 files): Quire reads 251, MuPDF 243 (the other 8 have no pages after MuPDF's repair, or it won't open them). On the 1,099 pages of the 242 files where both find the same page count, all five boxes, rotation and size agree on every page. The corpus has few interesting pages (4 crop boxes, 7 rotated, 2 with `/UserUnit`, no bleed/trim/art), so 44 generated edge cases were run as well.
+  - Edge cases: Quire matches pdf.js on all 44 (rotation, displayed size and crop box). It differs from MuPDF on 10, each a MuPDF quirk Quire doesn't copy: MuPDF reports boxes unclipped (crop/bleed/trim beyond the media box), falls back to Letter rather than the media box for a crop box outside the media box or with no area, reads a 3-number box, swaps width and height for `/Rotate 45` while reporting rotation 0, and applies `/UserUnit 0` and `-2` (sizes 0×0 and 600×800).
+  - One file, xref-compressed-in-compressed, has a page tree that lists one kid twice: Quire skips the repeat (29 pages), MuPDF and qpdf copy it (30). That is page-tree recovery, not geometry, and is unchanged here.
+- **Benchmark (same 243 files, 1,128 pages, best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Open + geometry of every page, total | 48 ms | 318 ms |
+  | Geometry only (document already open), total | 10.6 ms | 162 ms |
+  | Geometry per page | 9.4 µs | 144 µs |
+  | Median file, open + geometry | 26 µs | 257 µs |
+
+  - MuPDF is faster on 2 files for open + geometry (single pages, under 0.05 ms apart) and on none for geometry alone. Quire's page tree is walked once and cached, so `pageInfo` is a lookup plus a few box reads; MuPDF loads each page object. The MuPDF numbers include PyMuPDF's Python overhead per call, so the per-page gap overstates the engines' difference; the totals with open show the order of magnitude.
+
+## D56 — Reorder pages in place (#102)
+- **What:** `Document::reorder_pages(order)` (0-based) and JS `pdf.reorder(order)`, a 1-based `PageSelection` like `rotate` and `deletePages` (`"3-1"`, `[3, 1, 2]`). This replaces D42's "reordering stays with merge's page selection": merging a file with itself lost the original bytes, so incremental save and `sign()` no longer worked on the handle.
+- **Order must be a permutation:** every page exactly once. A missing, repeated or out-of-range page is an `InvalidArgument`; dropping pages stays explicit with `deletePages`, and repeating one needs a page copy (#133). The current order is a no-op (no edit, so an incremental save stays empty).
+- **How:** the pages get a new balanced page tree in the new order, built by the same code as delete (D42, now `rebuild_tree`), with inherited attributes copied onto each page. Page objects keep their ids, so outline entries, links, named destinations, structure elements and form widgets still point at the same pages. Old intermediate nodes become unreachable and drop out of a full save.
+- **Page-number destinations:** some writers (wkhtmltopdf) give local destinations as a page *number* (`[0 /XYZ …]`), which ISO 32000-1 §12.3.2.2 allows only for remote GoTo; viewers read it as a page index, so it would point at whatever page moved into that slot. Before the tree is rebuilt, reorder and delete rewrite these to reference the page object they name now, in outline items, link annotations, GoTo actions (not GoToR), `/OpenAction`, catalog `/Dests` and the `/Names /Dests` tree, including indirect arrays. Out-of-range numbers are left alone. After a delete, those pointing at a deleted page go nowhere, like reference destinations (D42). 2 of 703 tier-C files have them (29 outline entries); MuPDF drops these outlines.
+- **Known limit:** an incremental save over a source whose later xref sections are malformed (e.g. a `0 1` subsection marking object 0 in use) can be misread by pdf.js, which stops at the bad section; Quire's reader repairs it silently. This applies to every edit that rewrites the catalog (delete as well as reorder; 1 of 682 tier-C files saved incrementally). Full saves are unaffected. Fixed by D57: such files now refuse incremental save.
+- **Check (black box, D7/D18; pdf.js from the harness, qpdf 11.9.0, MuPDF 1.28.6 via PyMuPDF outside this repo):** every multi-page file in the corpus and tier C, reversed with Quire (full and incremental save) and with MuPDF (`select` + `tobytes`). Each output's pages are compared with the original's in reverse in pdf.js (pixels at scale 0.5 and text, first 30 pages), outline entries are resolved to page indexes, and `qpdf --check` is compared with the original's.
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus (52 files, 934 pages): correct | 52 | 37 (15 repaired or encrypted: unsupported) | 50 |
+  | Tier C (703 files, 15,955 pages): correct | 703 | 681 (21 unsupported, 1 misread by pdf.js) | 699 |
+  | Outline entries on the right page (corpus + tier C) | 5,535 of 5,535 | 5,436 of 5,436 | 5,416 of 5,524 |
+  | New `qpdf --check` problems | 0 | 0 | 0 |
+
+  - Quire's one wrong incremental file is the malformed-xref case above. Before page-number destinations were rewritten, 29 outline entries (both saves) were wrong.
+  - Delete, which now shares that rewrite, rechecked the same way without rendering: page 1 deleted from all 755 multi-page files, every page count right, all 5,276 outline entries to remaining pages on the right page, no new `qpdf --check` problems.
+  - MuPDF: no output for 2 files, pages render differently on 4 (form widgets on form-bad-fields-array and tier-C 0000045, 0000073, 0000737), and the outline is dropped on 6 files (108 entries).
+- **Benchmark (open + reverse + save, best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus, 51 files both reorder | 94 ms | 23 ms (37 files) | 276 ms |
+  | Tier C, 702 files both reorder | 5.14 s | 1.41 s (681 files) | 13.46 s |
+  | Output size, tier C | 1,081 MB | — | 1,146 MB |
+
+  - MuPDF is faster on 0 corpus files and 25 tier-C files (at most 11 ms on one file, tier-C 0000524; median 0.8 ms). On all 25, Quire's full save writes a smaller file than MuPDF's, as in D54. On 12 of the 25, Quire's incremental save of the same edit is faster than MuPDF's full save.
+
 ## D57 — No incremental update over an xref that marks object 0 in use
 - **Problem:** ISO 32000-1 §7.5.4 says object 0 is always free. Quire's reader already treats a classic xref entry marking it in use as free, silently. pdf.js instead rejects such a section ("Invalid XRef table: unexpected first object") and stops following `/Prev`, losing every older section. On the source alone it then falls back to scanning the file, because the catalog is unreachable. But an incremental update whose own section defines the catalog (delete, reorder) makes pdf.js trust the chain, so pages whose content sits in older sections render empty. Found by the reorder check (D56) on tier-C 0000838, whose writer emits `0 1 / … n` subsections pointing at a `0 0 obj`.
 - **Rule:** such an entry now raises a `bad-xref-entry` warning ("xref section marks object 0 in use; read as free"), so strict mode rejects the file, and incremental save is refused with `Unsupported`, as for repaired (rebuilt) and encrypted files (D29). Full saves write a clean table and are unaffected. Signing, which needs an incremental update, is refused for these files too. Only classic tables are checked; that is where pdf.js rejects it.

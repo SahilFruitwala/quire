@@ -1,10 +1,10 @@
-//! Organize pages in place (D42): rotate and delete.
+//! Organize pages in place (D42, D56): rotate, delete and reorder.
 //!
 //! Both are ordinary edits of the open document, like filling or
 //! annotating: they go through the overlay, so later edits, a full save or
 //! an incremental signature all see them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -44,6 +44,294 @@ fn own_dict(doc: &Document, page: &Page) -> Dict {
         Ok(Object::Dict(d)) => d.clone(),
         _ => page.dict.clone(),
     }
+}
+
+/// Give `pages` a new balanced page tree in the given order and point the
+/// catalog at it. Inherited attributes are copied onto each page, since
+/// the old intermediate nodes become unreachable and drop out of the save.
+fn rebuild_tree(doc: &mut Document, pages: &[Page]) -> Result<()> {
+    let leaves: Vec<(ObjId, Dict)> = pages
+        .iter()
+        .map(|p| {
+            let mut d = own_dict(doc, p);
+            for key in INHERITABLE {
+                if d.get(key).is_none()
+                    && let Some(v) = p.dict.get(key)
+                {
+                    d.insert(Name::new(key), v.clone());
+                }
+            }
+            (p.id, d)
+        })
+        .collect();
+    let root = doc.add(Object::Null)?;
+    crate::merge::build_tree_at(doc, root, leaves)?;
+    // Point the catalog at the new tree.
+    match doc.trailer().get(b"Root") {
+        Some(Object::Ref(cat_id)) => {
+            let cat_id = *cat_id;
+            let mut cat = doc.catalog()?.clone();
+            cat.insert(Name::from("Pages"), Object::Ref(root));
+            doc.set(cat_id, Object::Dict(cat));
+        }
+        _ => {
+            let mut cat = doc.catalog()?.clone();
+            cat.insert(Name::from("Pages"), Object::Ref(root));
+            doc.trailer_mut()
+                .insert(Name::from("Root"), Object::Dict(cat));
+        }
+    }
+    Ok(())
+}
+
+/// Most outline items and name-tree nodes visited when pinning
+/// destinations (loops are cut by a visited set as well).
+const MAX_DEST_HOLDERS: usize = 1_000_000;
+
+/// Edits collected while pinning destinations: object id → new value.
+type Edits = BTreeMap<ObjId, Object>;
+
+/// Rewrite destinations that name a page by number (`[3 /XYZ …]`) into
+/// ones naming the page object (`[12 0 R /XYZ …]`), so they keep pointing
+/// at the same page when pages move (D56). ISO 32000-1 §12.3.2.2 allows a
+/// page number only for remote GoTo, but some writers (wkhtmltopdf) use
+/// it for local destinations and viewers read it as a page index. Covers
+/// outline items, link annotations, GoTo actions, `/OpenAction` and named
+/// destinations (catalog `/Dests` and the `/Names /Dests` tree). Returns
+/// how many objects were rewritten.
+fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
+    let ids: Vec<ObjId> = pages.iter().map(|p| p.id).collect();
+    let mut edits = Edits::new();
+    let cat_id = match doc.trailer().get(b"Root") {
+        Some(Object::Ref(id)) => Some(*id),
+        _ => None,
+    };
+    let mut cat = doc.catalog()?.clone();
+    let mut cat_changed = false;
+
+    // /OpenAction: a destination array or an action.
+    if let Some(v) = cat.get(b"OpenAction").cloned() {
+        let new = match doc.resolve(&v).ok() {
+            Some(Object::Array(_)) => pin_dest(doc, &ids, &mut edits, &v),
+            Some(Object::Dict(_)) => pin_action(doc, &ids, &mut edits, &v),
+            _ => None,
+        };
+        if let Some(new) = new {
+            cat.insert(Name::from("OpenAction"), new);
+            cat_changed = true;
+        }
+    }
+    // Catalog /Dests (PDF 1.1).
+    if let Some(v) = cat.get(b"Dests").cloned() {
+        let holder = match &v {
+            Object::Ref(id) => Some(*id),
+            _ => None,
+        };
+        if let Some(d) = doc.resolve(&v).ok().and_then(Object::as_dict).cloned() {
+            let mut d2 = d.clone();
+            let mut changed = false;
+            for (k, val) in d.iter() {
+                if let Some(new) = pin_dest(doc, &ids, &mut edits, val) {
+                    d2.insert(k.clone(), new);
+                    changed = true;
+                }
+            }
+            if changed {
+                match holder {
+                    Some(id) => {
+                        edits.insert(id, Object::Dict(d2));
+                    }
+                    None => {
+                        cat.insert(Name::from("Dests"), Object::Dict(d2));
+                        cat_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    // /Names /Dests name tree (PDF 1.2). Nodes are normally indirect; a
+    // direct root is left alone unless its own /Names change.
+    let tree_root = doc
+        .get_key(&cat, b"Names")
+        .ok()
+        .and_then(Object::as_dict)
+        .and_then(|n| n.get(b"Dests"))
+        .cloned();
+    if let Some(root) = tree_root {
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        let mut visited = 0usize;
+        while let Some(node) = stack.pop() {
+            visited = visited.saturating_add(1);
+            if visited > MAX_DEST_HOLDERS {
+                break;
+            }
+            let Object::Ref(id) = node else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(d) = doc.get(id).ok().and_then(Object::as_dict).cloned() else {
+                continue;
+            };
+            if let Some(Object::Array(kids)) = d.get(b"Kids") {
+                stack.extend(kids.iter().rev().cloned());
+            }
+            if let Some(Object::Array(pairs)) = d.get(b"Names") {
+                let mut pairs2 = pairs.clone();
+                let mut changed = false;
+                for (i, v) in pairs.iter().enumerate() {
+                    if i % 2 == 1
+                        && let Some(new) = pin_dest(doc, &ids, &mut edits, v)
+                        && let Some(slot) = pairs2.get_mut(i)
+                    {
+                        *slot = new;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mut d2 = d.clone();
+                    d2.insert(Name::from("Names"), Object::Array(pairs2));
+                    edits.insert(id, Object::Dict(d2));
+                }
+            }
+        }
+    }
+    // Outline items.
+    if let Some(Object::Ref(root)) = doc
+        .get_key(&cat, b"Outlines")
+        .ok()
+        .and_then(Object::as_dict)
+        .and_then(|o| o.get(b"First"))
+        .cloned()
+    {
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if seen.len() >= MAX_DEST_HOLDERS || !seen.insert(id) {
+                continue;
+            }
+            let Some(d) = doc.get(id).ok().and_then(Object::as_dict).cloned() else {
+                continue;
+            };
+            for key in [b"Next".as_slice(), b"First"] {
+                if let Some(Object::Ref(k)) = d.get(key) {
+                    stack.push(*k);
+                }
+            }
+            if let Some(new) = pin_holder(doc, &ids, &mut edits, &d) {
+                edits.insert(id, Object::Dict(new));
+            }
+        }
+    }
+    // Link annotations on every page.
+    for page in pages {
+        let annots = match page.dict.get(b"Annots").map(|a| doc.resolve(a)) {
+            Some(Ok(Object::Array(a))) => a.clone(),
+            _ => continue,
+        };
+        for a in annots.iter() {
+            let Object::Ref(aid) = a else { continue };
+            let Some(d) = doc.get(*aid).ok().and_then(Object::as_dict).cloned() else {
+                continue;
+            };
+            if d.get(b"Subtype").and_then(Object::as_name) != Some(b"Link") {
+                continue;
+            }
+            if let Some(new) = pin_holder(doc, &ids, &mut edits, &d) {
+                edits.insert(*aid, Object::Dict(new));
+            }
+        }
+    }
+
+    let n = edits.len().saturating_add(usize::from(cat_changed));
+    for (id, obj) in edits {
+        doc.set(id, obj);
+    }
+    if cat_changed {
+        match cat_id {
+            Some(id) => doc.set(id, Object::Dict(cat)),
+            None => {
+                doc.trailer_mut()
+                    .insert(Name::from("Root"), Object::Dict(cat));
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// A destination value (`[n …]`, a reference to one, or a destination
+/// dictionary with `/D`) pinned to its page object. Returns the new value
+/// when the holder must change; an indirect array or dictionary is
+/// rewritten through `edits` instead and `None` is returned.
+fn pin_dest(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> Option<Object> {
+    match v {
+        Object::Ref(id) => {
+            let obj = doc.get(*id).ok()?;
+            if let Some(new) = pin_inline(doc, ids, edits, obj) {
+                edits.insert(*id, new);
+            }
+            None
+        }
+        other => pin_inline(doc, ids, edits, other),
+    }
+}
+
+fn pin_inline(doc: &Document, ids: &[ObjId], edits: &mut Edits, o: &Object) -> Option<Object> {
+    match o {
+        Object::Array(a) => {
+            let Some(Object::Integer(k)) = a.first() else {
+                return None;
+            };
+            let page = usize::try_from(*k).ok().and_then(|k| ids.get(k))?;
+            let mut a2 = a.clone();
+            if let Some(first) = a2.get_mut(0) {
+                *first = Object::Ref(*page);
+            }
+            Some(Object::Array(a2))
+        }
+        Object::Dict(d) => {
+            let new = pin_dest(doc, ids, edits, d.get(b"D")?)?;
+            let mut d2 = d.clone();
+            d2.insert(Name::from("D"), new);
+            Some(Object::Dict(d2))
+        }
+        _ => None,
+    }
+}
+
+/// A GoTo action (direct or indirect) with its `/D` pinned.
+fn pin_action(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> Option<Object> {
+    let (holder, action) = match v {
+        Object::Ref(id) => (Some(*id), doc.get(*id).ok()?.as_dict()?),
+        Object::Dict(d) => (None, d),
+        _ => return None,
+    };
+    if action.get(b"S").and_then(Object::as_name) != Some(b"GoTo") {
+        return None;
+    }
+    let new = pin_dest(doc, ids, edits, action.get(b"D")?)?;
+    let mut a2 = action.clone();
+    a2.insert(Name::from("D"), new);
+    match holder {
+        Some(id) => {
+            edits.insert(id, Object::Dict(a2));
+            None
+        }
+        None => Some(Object::Dict(a2)),
+    }
+}
+
+/// An outline item or link annotation with its `/Dest` or GoTo `/A`
+/// pinned, when the dictionary itself must change.
+fn pin_holder(doc: &Document, ids: &[ObjId], edits: &mut Edits, d: &Dict) -> Option<Dict> {
+    let (key, new) = if let Some(dest) = d.get(b"Dest") {
+        (b"Dest".as_slice(), pin_dest(doc, ids, edits, dest)?)
+    } else {
+        (b"A".as_slice(), pin_action(doc, ids, edits, d.get(b"A")?)?)
+    };
+    let mut d2 = d.clone();
+    d2.insert(Name::new(key), new);
+    Some(d2)
 }
 
 impl Document {
@@ -96,41 +384,48 @@ impl Document {
         if kept.is_empty() {
             return Err(invalid("cannot delete every page"));
         }
-        let leaves: Vec<(ObjId, Dict)> = kept
-            .iter()
-            .map(|p| {
-                let mut d = own_dict(self, p);
-                for key in INHERITABLE {
-                    if d.get(key).is_none()
-                        && let Some(v) = p.dict.get(key)
-                    {
-                        d.insert(Name::new(key), v.clone());
-                    }
-                }
-                (p.id, d)
-            })
-            .collect();
-        let root = self.add(Object::Null)?;
-        crate::merge::build_tree_at(self, root, leaves)?;
+        pin_page_numbers(self, &tree.pages)?;
+        rebuild_tree(self, &kept)?;
         for id in &gone {
             self.set(*id, Object::Null);
         }
-        // Point the catalog at the new tree.
-        match self.trailer().get(b"Root") {
-            Some(Object::Ref(cat_id)) => {
-                let cat_id = *cat_id;
-                let mut cat = self.catalog()?.clone();
-                cat.insert(Name::from("Pages"), Object::Ref(root));
-                self.set(cat_id, Object::Dict(cat));
-            }
-            _ => {
-                let mut cat = self.catalog()?.clone();
-                cat.insert(Name::from("Pages"), Object::Ref(root));
-                self.trailer_mut()
-                    .insert(Name::from("Root"), Object::Dict(cat));
-            }
-        }
         Ok(())
+    }
+
+    /// Put the pages in a new order: `order` lists every 0-based page
+    /// index exactly once, the new first page first. Page objects keep
+    /// their ids, so outline entries, links, named destinations and form
+    /// widgets still point at the same pages. The pages get a new balanced
+    /// page tree, as for [`Document::delete_pages`]. The current order is
+    /// a no-op.
+    pub fn reorder_pages(&mut self, order: &[usize]) -> Result<()> {
+        let tree = self.page_tree()?;
+        let count = tree.pages.len();
+        if order.len() != count {
+            return Err(invalid(format!(
+                "order lists {} pages; the document has {count} (each page exactly once; \
+                 use delete_pages to remove pages)",
+                order.len()
+            )));
+        }
+        let mut seen = vec![false; count];
+        let mut pages = Vec::with_capacity(count);
+        for &i in order {
+            let (Some(slot), Some(page)) = (seen.get_mut(i), tree.pages.get(i)) else {
+                return Err(invalid(format!(
+                    "page index {i} out of range (document has {count})"
+                )));
+            };
+            if std::mem::replace(slot, true) {
+                return Err(invalid(format!("page index {i} listed twice")));
+            }
+            pages.push(page.clone());
+        }
+        if order.iter().enumerate().all(|(k, &i)| k == i) {
+            return Ok(());
+        }
+        pin_page_numbers(self, &tree.pages)?;
+        rebuild_tree(self, &pages)
     }
 }
 
@@ -226,6 +521,309 @@ mod tests {
             doc.delete_pages(&all).is_err(),
             "deleting every page must fail"
         );
+    }
+
+    fn ids(doc: &Document) -> Vec<crate::object::ObjId> {
+        doc.page_tree()
+            .map(|t| t.pages.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Three pages, each drawing its own marker (`(A)`, `(B)`, `(C)`);
+    /// pages 2 and 3 sit under a node that carries /MediaBox and /Rotate.
+    fn three_pages() -> Option<Document> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 /MediaBox [0 0 300 400] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+            "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 9 0 R] /Count 2 /Rotate 90 /MediaBox [0 0 100 200] >>",
+            "<< /Type /Page /Parent 4 0 R /Contents 7 0 R >>",
+            "<< /Length 6 >>\nstream\n(A) Tj\nendstream",
+            "<< /Length 6 >>\nstream\n(B) Tj\nendstream",
+            "<< /Length 6 >>\nstream\n(C) Tj\nendstream",
+            "<< /Type /Page /Parent 4 0 R /Contents 8 0 R >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i.saturating_add(1)).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(b"xref\n0 10\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Document::open(out, OpenOptions::default()).ok()
+    }
+
+    /// Each page's marker, size and rotation, in page order.
+    fn summary(doc: &Document) -> Vec<(String, Option<Object>, Option<Object>)> {
+        let Ok(t) = doc.page_tree() else {
+            return Vec::new();
+        };
+        t.pages
+            .iter()
+            .map(|p| {
+                let text = p
+                    .dict
+                    .get(b"Contents")
+                    .and_then(|c| doc.resolve(c).ok())
+                    .and_then(|c| match c {
+                        Object::Stream(s) => doc.decoded(s).ok(),
+                        _ => None,
+                    })
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
+                (
+                    text,
+                    p.dict.get(b"MediaBox").cloned(),
+                    p.dict.get(b"Rotate").cloned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reorders_pages_and_survives_save() {
+        let doc = three_pages();
+        assert!(doc.is_some());
+        let Some(mut doc) = doc else { return };
+        let before = summary(&doc);
+        let ids_before = ids(&doc);
+        assert_eq!(before.len(), 3);
+        assert!(doc.reorder_pages(&[2, 0, 1]).is_ok());
+        let want: Vec<_> = [2, 0, 1]
+            .iter()
+            .filter_map(|&i| before.get(i).cloned())
+            .collect();
+        assert_eq!(summary(&doc), want);
+        // Same page objects, just moved.
+        let ids_want: Vec<_> = [2, 0, 1]
+            .iter()
+            .filter_map(|&i| ids_before.get(i).copied())
+            .collect();
+        assert_eq!(ids(&doc), ids_want);
+        // Full save: markers, inherited sizes and rotations move with
+        // their pages.
+        assert_eq!(reopen(&doc).as_ref().map(summary), Some(want.clone()));
+        // Incremental save: original bytes kept as the prefix, ids kept.
+        let orig = doc.data().to_vec();
+        let inc = doc
+            .save(&SaveOptions {
+                incremental: true,
+                ..SaveOptions::default()
+            })
+            .ok();
+        assert_eq!(inc.as_ref().map(|b| b.starts_with(&orig)), Some(true));
+        let inc = inc.and_then(|b| {
+            Document::open(
+                b,
+                OpenOptions {
+                    strict: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .ok()
+        });
+        assert_eq!(inc.as_ref().map(ids), Some(ids_want));
+        assert_eq!(inc.as_ref().map(summary), Some(want));
+    }
+
+    /// A three-page file whose destinations name pages by number: an
+    /// outline item (`/Dest [2 …]`), a named destination through catalog
+    /// `/Dests` to an indirect array (`[1 …]`), a link on page 1 with a
+    /// GoTo action (`[2 …]`), `/OpenAction [1 …]`, plus a remote GoTo and an
+    /// out-of-range number that must stay as they are.
+    fn numbered_dests() -> Option<Document> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests 8 0 R /OpenAction [1 /Fit] >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 100 100] >>",
+            "<< /Type /Page /Parent 2 0 R /Annots [10 0 R 11 0 R 12 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>",
+            "<< /Title (C) /Parent 6 0 R /Dest [2 /XYZ 0 100 0] >>",
+            "<< /b 9 0 R >>",
+            "[1 /XYZ 0 50 0]",
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /GoTo /D [2 /Fit] >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /GoToR /F (x.pdf) /D [0 /Fit] >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [7 /Fit] >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i.saturating_add(1)).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(b"xref\n0 13\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size 13 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Document::open(out, OpenOptions::default()).ok()
+    }
+
+    /// The first element of the destination array at `path` from object
+    /// `id` (each step a dictionary key; indirect values followed).
+    fn dest_head(doc: &Document, id: u32, path: &[&[u8]]) -> Option<Object> {
+        let mut o = doc
+            .get(crate::object::ObjId {
+                num: id,
+                generation: 0,
+            })
+            .ok()?
+            .clone();
+        for k in path {
+            o = doc.resolve(o.as_dict()?.get(k)?).ok()?.clone();
+        }
+        match o {
+            Object::Array(a) => a.first().cloned(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn reorder_pins_page_number_destinations() {
+        let Some(mut doc) = numbered_dests() else {
+            panic!("fixture did not open");
+        };
+        let page = |n: u32| {
+            Some(Object::Ref(crate::object::ObjId {
+                num: n,
+                generation: 0,
+            }))
+        };
+        assert!(doc.reorder_pages(&[2, 1, 0]).is_ok());
+        for d in [Some(&doc), reopen_incremental(&doc).as_ref()] {
+            let Some(d) = d else {
+                panic!("incremental save failed")
+            };
+            assert_eq!(dest_head(d, 7, &[b"Dest"]), page(5), "outline");
+            assert_eq!(dest_head(d, 8, &[b"b"]), page(4), "named");
+            assert_eq!(dest_head(d, 10, &[b"A", b"D"]), page(5), "GoTo link");
+            assert_eq!(dest_head(d, 1, &[b"OpenAction"]), page(4), "OpenAction");
+            assert_eq!(
+                dest_head(d, 11, &[b"A", b"D"]),
+                Some(Object::Integer(0)),
+                "GoToR"
+            );
+            assert_eq!(
+                dest_head(d, 12, &[b"Dest"]),
+                Some(Object::Integer(7)),
+                "out of range"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_pins_page_number_destinations() {
+        let Some(mut doc) = numbered_dests() else {
+            panic!("fixture did not open");
+        };
+        // Deleting page 2 must not shift `[2 …]` onto the old page 3's
+        // neighbour, nor `[1 …]` onto page 3.
+        assert!(doc.delete_pages(&[1]).is_ok());
+        let page = |n: u32| {
+            Some(Object::Ref(crate::object::ObjId {
+                num: n,
+                generation: 0,
+            }))
+        };
+        assert_eq!(dest_head(&doc, 7, &[b"Dest"]), page(5));
+        assert_eq!(dest_head(&doc, 8, &[b"b"]), page(4));
+        assert_eq!(
+            doc.get(crate::object::ObjId {
+                num: 4,
+                generation: 0
+            })
+            .ok(),
+            Some(&Object::Null)
+        );
+    }
+
+    fn reopen_incremental(doc: &Document) -> Option<Document> {
+        let b = doc
+            .save(&SaveOptions {
+                incremental: true,
+                ..SaveOptions::default()
+            })
+            .ok()?;
+        Document::open(
+            b,
+            OpenOptions {
+                strict: true,
+                ..OpenOptions::default()
+            },
+        )
+        .ok()
+    }
+
+    #[test]
+    fn reorder_then_delete_and_rotate() {
+        let Some(mut doc) = three_pages() else { return };
+        assert!(doc.reorder_pages(&[1, 2, 0]).is_ok());
+        assert!(doc.delete_pages(&[0]).is_ok());
+        assert!(doc.rotate_pages(&[0], 90).is_ok());
+        let got = summary(&doc);
+        let marks: Vec<_> = got.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(marks, ["(C) Tj", "(A) Tj"]);
+        assert_eq!(
+            got.first().and_then(|g| g.2.clone()),
+            Some(Object::Integer(180))
+        );
+    }
+
+    #[test]
+    fn reorder_rejects_bad_orders_and_skips_identity() {
+        let fx = multi_page();
+        assert!(fx.is_some(), "no unencrypted fixture with 3+ pages");
+        let Some((mut doc, count)) = fx else { return };
+        let all: Vec<usize> = (0..count).collect();
+        let mut dup = all.clone();
+        dup[1] = 0;
+        let mut out = all.clone();
+        out[0] = count;
+        for bad in [&all[1..], &dup[..], &out[..], &[][..]] {
+            assert!(doc.reorder_pages(bad).is_err(), "{bad:?}");
+        }
+        let next = doc.next_object_number();
+        assert!(doc.reorder_pages(&all).is_ok());
+        assert_eq!(doc.next_object_number(), next, "identity must not edit");
+    }
+
+    #[test]
+    fn reorder_keeps_inherited_attributes() {
+        let fx = multi_page();
+        assert!(fx.is_some(), "no unencrypted fixture with 3+ pages");
+        let Some((mut doc, count)) = fx else { return };
+        let attrs = |d: &Document| -> Vec<(Option<Object>, Option<Object>, bool)> {
+            d.page_tree()
+                .map(|t| {
+                    t.pages
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.dict.get(b"MediaBox").cloned(),
+                                p.dict.get(b"Rotate").cloned(),
+                                p.dict.get(b"Resources").is_some(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let before = attrs(&doc);
+        let order: Vec<usize> = (0..count).rev().collect();
+        assert!(doc.reorder_pages(&order).is_ok());
+        let want: Vec<_> = before.into_iter().rev().collect();
+        assert_eq!(reopen(&doc).as_ref().map(attrs), Some(want));
     }
 
     #[test]

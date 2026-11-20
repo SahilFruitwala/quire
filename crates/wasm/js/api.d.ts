@@ -180,12 +180,25 @@ export class Pdf implements Disposable {
    */
   deletePages(pages: PageSelection): void;
   /**
+   * Put the pages in a new order: `order` names every page exactly once
+   * (1-based, new first page first), e.g. `"3-1"` or `[3, 1, 2]`. Page
+   * objects keep their identity, so outline entries, links, named
+   * destinations and form widgets still point at the same pages. Throws
+   * `invalid-argument` if a page is missing, repeated or out of range.
+   */
+  reorder(order: PageSelection): void;
+  /**
    * Sign (PAdES B-B, or B-T with `timestamp`) as an incremental update, so
    * earlier signatures stay valid. Resolves to the signed file; this Pdf is
    * unchanged. Throws `unsupported` for encrypted or repaired files, which
    * cannot be updated incrementally.
    */
   sign(opts: SignOptions): Promise<Uint8Array>;
+  /**
+   * Geometry of page `page` (0-based): boxes, rotation and displayed size,
+   * without rendering. Throws `invalid-argument` for an index out of range.
+   */
+  pageInfo(page: number): PageInfo;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -375,3 +388,25 @@ export interface Metadata {
 export type MetadataInput = {
   [K in keyof Metadata]?: K extends "creationDate" | "modDate" ? string | Date | null : string | null;
 };
+
+/** A page box `[x0, y0, x1, y1]` in PDF points, default user space (origin bottom-left, before rotation). */
+export type Box = [number, number, number, number];
+
+/** Page geometry (#110). */
+export interface PageInfo {
+  /** `/MediaBox`; US Letter when missing. */
+  mediaBox: Box;
+  /** `/CropBox` clipped to the media box; the visible area. */
+  cropBox: Box;
+  /** `/BleedBox`, `/TrimBox`, `/ArtBox` clipped to the media box; each defaults to the crop box. */
+  bleedBox: Box;
+  trimBox: Box;
+  artBox: Box;
+  /** Clockwise rotation, inherited if needed: 0, 90, 180 or 270. */
+  rotate: 0 | 90 | 180 | 270;
+  /** `/UserUnit`, points per user-space unit (usually 1). */
+  userUnit: number;
+  /** Displayed width and height in points: the crop box after rotation, times `userUnit`. */
+  width: number;
+  height: number;
+}

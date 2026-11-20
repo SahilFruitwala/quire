@@ -528,6 +528,28 @@ impl RawPdf {
         self.doc_mut()?.delete_pages(&pages).map_err(js_err)
     }
 
+    /// Geometry of page `page` (0-based, #110): media, crop, bleed, trim
+    /// and art boxes (4 numbers each), then rotate, user unit, displayed
+    /// width and height.
+    #[wasm_bindgen(js_name = pageInfo)]
+    pub fn page_info(&self, page: u32) -> Result<Vec<f64>, JsValue> {
+        let i = self.doc.page_info(page as usize).map_err(js_err)?;
+        let mut v = Vec::with_capacity(24);
+        for r in [i.media_box, i.crop_box, i.bleed_box, i.trim_box, i.art_box] {
+            v.extend([r.x0, r.y0, r.x1, r.y1]);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        v.extend([i.rotate as f64, i.user_unit, i.width, i.height]);
+        Ok(v)
+    }
+
+    /// Put the pages in a new order (#102): 1-based `spec` or `list`
+    /// naming every page exactly once.
+    pub fn reorder(&mut self, spec: Option<String>, list: Option<Vec<u32>>) -> Result<(), JsValue> {
+        let order = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        self.doc_mut()?.reorder_pages(&order).map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();

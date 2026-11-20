@@ -415,6 +415,18 @@ export class Pdf {
   }
 
   /**
+   * Put the pages in a new order (D56): `order` names every page exactly
+   * once, 1-based, new first page first, as a range string ("3-1") or
+   * array ([3, 1, 2]). Outlines, links and form fields still point at the
+   * same pages. To drop pages, call `deletePages` first.
+   */
+  reorder(order) {
+    const r = this.#live();
+    const [spec, list] = requiredPages(order);
+    call(() => r.reorder(spec, list));
+  }
+
+  /**
    * Sign the document (D38): PAdES B-B, or B-T with `timestamp`. The
    * signature is appended as an incremental update, so earlier signatures
    * stay valid; edits already made to this Pdf are part of the update.
@@ -466,6 +478,24 @@ export class Pdf {
     } finally {
       prep.free();
     }
+  }
+
+  /**
+   * Geometry of page `page` (0-based, #110): the five page boxes as
+   * `[x0, y0, x1, y1]` in default user space, the inherited `/Rotate`
+   * (0, 90, 180 or 270), `/UserUnit`, and the displayed `width` and
+   * `height` in points (crop box after rotation, as pdf.js shows it at
+   * scale 1).
+   */
+  pageInfo(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
+    const v = call(() => r.pageInfo(page));
+    const box = (i) => Array.from(v.subarray(i * 4, i * 4 + 4));
+    return {
+      mediaBox: box(0), cropBox: box(1), bleedBox: box(2), trimBox: box(3), artBox: box(4),
+      rotate: v[20], userUnit: v[21], width: v[22], height: v[23],
+    };
   }
 
   get pageCount() { const r = this.#live(); return call(() => r.pageCount()); }

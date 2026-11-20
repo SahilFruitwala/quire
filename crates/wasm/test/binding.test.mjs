@@ -440,6 +440,70 @@ test("rotate and delete pages in place (D42)", () => {
   assert.equal(pdf.pageCount, 2);
 });
 
+test("pageInfo: boxes, inherited rotation, displayed size (#110)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] /Rotate 90>>",
+    "<</Type /Page /Parent 2 0 R /CropBox [10 20 210 420] /TrimBox [15 25 205 395] /UserUnit 2>>",
+    "<</Type /Page /Parent 2 0 R /Rotate 0>>",
+  ]);
+  using pdf = Pdf.open(orig);
+  assert.deepEqual(pdf.pageInfo(0), {
+    mediaBox: [0, 0, 300, 400], cropBox: [10, 20, 210, 400], bleedBox: [10, 20, 210, 400],
+    trimBox: [15, 25, 205, 395], artBox: [10, 20, 210, 400],
+    rotate: 90, userUnit: 2, width: 760, height: 400,
+  });
+  const p2 = pdf.pageInfo(1);
+  assert.deepEqual([p2.rotate, p2.width, p2.height], [0, 300, 400]);
+  // Tracks in-place edits.
+  pdf.rotate("2", 90);
+  assert.deepEqual([pdf.pageInfo(1).width, pdf.pageInfo(1).height], [400, 300]);
+  throwsCode(() => pdf.pageInfo(2), "invalid-argument");
+  throwsCode(() => pdf.pageInfo(-1), "invalid-argument");
+  throwsCode(() => pdf.pageInfo(1.5), "invalid-argument");
+});
+
+test("reorder pages in place (#102)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Outlines 9 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 6 0 R] /Count 3 /MediaBox [0 0 300 400]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 7 0 R>>",
+    "<</Type /Page /Parent 6 0 R /Contents 8 0 R>>",
+    "<</Type /Page /Parent 6 0 R /Contents 11 0 R>>",
+    "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 /Rotate 90 /MediaBox [0 0 100 200]>>",
+    "<</Length 6>>\nstream\n(A) Tj\nendstream",
+    "<</Length 6>>\nstream\n(B) Tj\nendstream",
+    "<</Type /Outlines /First 10 0 R /Last 10 0 R /Count 1>>",
+    "<</Title (Go to C) /Parent 9 0 R /Dest [5 0 R /Fit]>>",
+    "<</Length 6>>\nstream\n(C) Tj\nendstream",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  using pdf = Pdf.open(orig);
+  pdf.reorder("3-1");
+  const inc = pdf.save({ incremental: true });
+  assert.deepEqual(inc.subarray(0, orig.length), orig);
+  using back = Pdf.open(inc, { strict: true });
+  assert.equal(back.pageCount, 3);
+  // New /Kids order is C, B, A (objects 5, 4, 3); the outline still targets object 5.
+  const tail = text(inc.subarray(orig.length));
+  assert.match(tail, /\/Kids \[5 0 R 4 0 R 3 0 R\]/);
+  assert.doesNotMatch(tail, /10 0 obj/);
+  // Inherited /Rotate and /MediaBox moved onto the pages that had them.
+  const obj = (n) => tail.match(new RegExp(`(?:^|\\n)${n} 0 obj([^]*?)endobj`))?.[1] ?? "";
+  assert.match(obj(4), /\/Rotate 90/);
+  assert.match(obj(4), /\/MediaBox \[0 0 100 200\]/);
+  assert.match(obj(3), /\/MediaBox \[0 0 300 400\]/);
+  assert.doesNotMatch(obj(3), /\/Rotate/);
+
+  throwsCode(() => pdf.reorder([1, 2]), "invalid-argument");
+  throwsCode(() => pdf.reorder([1, 1, 2]), "invalid-argument");
+  throwsCode(() => pdf.reorder([1, 2, 4]), "invalid-argument");
+  throwsCode(() => pdf.reorder([0, 1, 2]), "invalid-argument");
+  throwsCode(() => pdf.reorder(undefined), "invalid-argument");
+  pdf.reorder([1, 2, 3]);
+  assert.equal(pdf.pageCount, 3);
+});
+
 test("saveAsync: image work on workers gives the bytes save gives (#54)", async () => {
   // Four separate inputs, so the merged file has four images to share out.
   const parts = [0, 1, 2, 3].map(() => Pdf.open(corpus("image.pdf")));
