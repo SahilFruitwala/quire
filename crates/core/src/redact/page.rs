@@ -402,6 +402,36 @@ pub fn redact_page(
     Ok(rep)
 }
 
+/// The page size used when `/MediaBox` is missing or unusable: US Letter.
+pub(crate) const LETTER: Rect = Rect {
+    x0: 0.0,
+    y0: 0.0,
+    x1: 612.0,
+    y1: 792.0,
+};
+
+/// Whether `r` has positive width and height.
+pub(crate) fn has_area(r: &Rect) -> bool {
+    r.x1 > r.x0 && r.y1 > r.y0
+}
+
+/// The page box `key` (`/MediaBox`, `/CropBox`, ...) of `page`: exactly
+/// four numbers, each possibly an indirect reference, normalised. `None`
+/// when missing, malformed or without area, which pdf.js also ignores.
+pub(crate) fn page_box(doc: &Document, page: &Page, key: &[u8]) -> Option<Rect> {
+    let Ok(Object::Array(a)) = doc.resolve(page.dict.get(key)?) else {
+        return None;
+    };
+    let v: Vec<f64> = a
+        .iter()
+        .filter_map(|o| doc.resolve(o).ok().and_then(crate::content::number))
+        .collect();
+    match (a.len(), v.as_slice()) {
+        (4, [x0, y0, x1, y1]) => Some(Rect::new(*x0, *y0, *x1, *y1)).filter(has_area),
+        _ => None,
+    }
+}
+
 /// The frame displayed-page coordinates are measured in: the visible
 /// area (CropBox within MediaBox, default user space), the rotation (0,
 /// 90, 180 or 270, clockwise) and `/UserUnit` (points per user unit), as
@@ -417,15 +447,17 @@ impl DisplayFrame {
     /// The frame of `page`.
     pub fn of(doc: &Document, page: &Page) -> DisplayFrame {
         let get = |k: &[u8]| page.dict.get(k).and_then(|o| doc.resolve(o).ok());
-        let rect_of = |k: &[u8]| get(k).and_then(|o| Rect::from_array(Some(o)));
-        let media = rect_of(b"MediaBox").unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-        let crop = rect_of(b"CropBox")
+        let media = page_box(doc, page, b"MediaBox").unwrap_or(LETTER);
+        let crop = page_box(doc, page, b"CropBox")
             .and_then(|c| c.intersect(&media))
+            .filter(has_area)
             .unwrap_or(media);
+        // A whole number, integer or real (pdf.js and MuPDF accept 90.0),
+        // on the 90° grid; anything else reads as 0, as pdf.js does.
         let rotate = match get(b"Rotate")
-            .and_then(Object::as_integer)
-            .unwrap_or(0)
-            .rem_euclid(360)
+            .and_then(crate::content::number)
+            .filter(|r| r.fract() == 0.0 && r.abs() < 1e15)
+            .map_or(0, |r| (r as i64).rem_euclid(360))
         {
             r @ (90 | 180 | 270) => r,
             _ => 0,

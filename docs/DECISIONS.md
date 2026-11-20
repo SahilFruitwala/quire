@@ -582,5 +582,25 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
   - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
 
+## D55 — Page geometry (#110)
+- **What:** `Document::page_info(i)` returns a `PageInfo`; JS `pdf.pageInfo(i)` (0-based, like `redact` and `addAnnotation`) returns `{ mediaBox, cropBox, bleedBox, trimBox, artBox, rotate, userUnit, width, height }`. filemite gets page sizes for previews and overlay coordinates without a renderer.
+- **Boxes (ISO 32000-1 §14.11.2):** in default user space, normalised so x0 ≤ x1 and y0 ≤ y1. A box is exactly four numbers, each possibly an indirect reference, with positive area; anything else is ignored, as pdf.js does. A missing or unusable `/MediaBox` reads as US Letter. The crop, bleed, trim and art boxes are clipped to the media box. The crop box defaults to the media box, and the other three default to the crop box, as does any box whose clipped area is empty.
+- **Rotation and size:** `rotate` is the inherited `/Rotate` normalised to 0/90/180/270. A whole-number real (`90.0`) counts; off-grid values read as 0, as in pdf.js. `width`/`height` are the frame `redact` and `placeImage` measure in (`DisplayFrame`, D52): crop box after rotation, times `/UserUnit`, as pdf.js shows it at scale 1. The zero-area crop box, indirect box numbers and real `/Rotate` rules were added to `DisplayFrame` itself, so redaction and image placement get them too; the redaction gate is unchanged (248 pass, 0 fail).
+- **Check:** unit tests cover defaults, inheritance from the parent node, clipping, a box outside the media box, negative and real rotation, malformed and indirect boxes, and `/UserUnit`. A JS binding test covers the same, plus a size change after `rotate`.
+- **Comparison (black box, D7; pdf.js from the harness, MuPDF 1.28.6 via PyMuPDF outside this repo per D18):**
+  - Corpus (generated plus tier B, 280 files): Quire reads 251, MuPDF 243 (the other 8 have no pages after MuPDF's repair, or it won't open them). On the 1,099 pages of the 242 files where both find the same page count, all five boxes, rotation and size agree on every page. The corpus has few interesting pages (4 crop boxes, 7 rotated, 2 with `/UserUnit`, no bleed/trim/art), so 44 generated edge cases were run as well.
+  - Edge cases: Quire matches pdf.js on all 44 (rotation, displayed size and crop box). It differs from MuPDF on 10, each a MuPDF quirk Quire doesn't copy: MuPDF reports boxes unclipped (crop/bleed/trim beyond the media box), falls back to Letter rather than the media box for a crop box outside the media box or with no area, reads a 3-number box, swaps width and height for `/Rotate 45` while reporting rotation 0, and applies `/UserUnit 0` and `-2` (sizes 0×0 and 600×800).
+  - One file, xref-compressed-in-compressed, has a page tree that lists one kid twice: Quire skips the repeat (29 pages), MuPDF and qpdf copy it (30). That is page-tree recovery, not geometry, and is unchanged here.
+- **Benchmark (same 243 files, 1,128 pages, best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Open + geometry of every page, total | 48 ms | 318 ms |
+  | Geometry only (document already open), total | 10.6 ms | 162 ms |
+  | Geometry per page | 9.4 µs | 144 µs |
+  | Median file, open + geometry | 26 µs | 257 µs |
+
+  - MuPDF is faster on 2 files for open + geometry (single pages, under 0.05 ms apart) and on none for geometry alone. Quire's page tree is walked once and cached, so `pageInfo` is a lookup plus a few box reads; MuPDF loads each page object. The MuPDF numbers include PyMuPDF's Python overhead per call, so the per-page gap overstates the engines' difference; the totals with open show the order of magnitude.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

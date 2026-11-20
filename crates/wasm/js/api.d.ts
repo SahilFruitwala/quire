@@ -186,6 +186,11 @@ export class Pdf implements Disposable {
    * cannot be updated incrementally.
    */
   sign(opts: SignOptions): Promise<Uint8Array>;
+  /**
+   * Geometry of page `page` (0-based): boxes, rotation and displayed size,
+   * without rendering. Throws `invalid-argument` for an index out of range.
+   */
+  pageInfo(page: number): PageInfo;
   readonly pageCount: number;
   readonly warnings: Warning[];
   save(opts?: SaveOptions): Uint8Array;
@@ -375,3 +380,25 @@ export interface Metadata {
 export type MetadataInput = {
   [K in keyof Metadata]?: K extends "creationDate" | "modDate" ? string | Date | null : string | null;
 };
+
+/** A page box `[x0, y0, x1, y1]` in PDF points, default user space (origin bottom-left, before rotation). */
+export type Box = [number, number, number, number];
+
+/** Page geometry (#110). */
+export interface PageInfo {
+  /** `/MediaBox`; US Letter when missing. */
+  mediaBox: Box;
+  /** `/CropBox` clipped to the media box; the visible area. */
+  cropBox: Box;
+  /** `/BleedBox`, `/TrimBox`, `/ArtBox` clipped to the media box; each defaults to the crop box. */
+  bleedBox: Box;
+  trimBox: Box;
+  artBox: Box;
+  /** Clockwise rotation, inherited if needed: 0, 90, 180 or 270. */
+  rotate: 0 | 90 | 180 | 270;
+  /** `/UserUnit`, points per user-space unit (usually 1). */
+  userUnit: number;
+  /** Displayed width and height in points: the crop box after rotation, times `userUnit`. */
+  width: number;
+  height: number;
+}

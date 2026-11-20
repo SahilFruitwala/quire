@@ -440,6 +440,29 @@ test("rotate and delete pages in place (D42)", () => {
   assert.equal(pdf.pageCount, 2);
 });
 
+test("pageInfo: boxes, inherited rotation, displayed size (#110)", () => {
+  const orig = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] /Rotate 90>>",
+    "<</Type /Page /Parent 2 0 R /CropBox [10 20 210 420] /TrimBox [15 25 205 395] /UserUnit 2>>",
+    "<</Type /Page /Parent 2 0 R /Rotate 0>>",
+  ]);
+  using pdf = Pdf.open(orig);
+  assert.deepEqual(pdf.pageInfo(0), {
+    mediaBox: [0, 0, 300, 400], cropBox: [10, 20, 210, 400], bleedBox: [10, 20, 210, 400],
+    trimBox: [15, 25, 205, 395], artBox: [10, 20, 210, 400],
+    rotate: 90, userUnit: 2, width: 760, height: 400,
+  });
+  const p2 = pdf.pageInfo(1);
+  assert.deepEqual([p2.rotate, p2.width, p2.height], [0, 300, 400]);
+  // Tracks in-place edits.
+  pdf.rotate("2", 90);
+  assert.deepEqual([pdf.pageInfo(1).width, pdf.pageInfo(1).height], [400, 300]);
+  throwsCode(() => pdf.pageInfo(2), "invalid-argument");
+  throwsCode(() => pdf.pageInfo(-1), "invalid-argument");
+  throwsCode(() => pdf.pageInfo(1.5), "invalid-argument");
+});
+
 test("saveAsync: image work on workers gives the bytes save gives (#54)", async () => {
   // Four separate inputs, so the merged file has four images to share out.
   const parts = [0, 1, 2, 3].map(() => Pdf.open(corpus("image.pdf")));
