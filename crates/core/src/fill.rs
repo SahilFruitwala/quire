@@ -906,7 +906,7 @@ pub(crate) fn lit(b: &[u8]) -> String {
 pub(crate) fn text_string(s: &str) -> Object {
     let latin = s
         .chars()
-        .all(|c| matches!(c as u32, 0x20..=0x7E | 0x0A | 0x0D | 0x09 | 0xA1..=0xFF));
+        .all(|c| matches!(c as u32, 0x20..=0x7E | 0x0A | 0x0D | 0x09 | 0xA1..=0xAC | 0xAE..=0xFF));
     let bytes = if latin {
         s.chars()
             .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
@@ -949,8 +949,25 @@ pub(crate) fn decode_text(b: &[u8]) -> String {
     } else if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(rest).into_owned()
     } else {
-        b.iter().map(|c| char::from(*c)).collect()
+        b.iter().map(|c| pdf_doc_char(*c)).collect()
     }
+}
+
+/// A PDFDocEncoding byte as a character (ISO 32000-1 Annex D.2). It is
+/// Latin-1 except for 0x18–0x1F and 0x80–0xA0; the undefined codes
+/// (0x7F, 0x9F, 0xAD) are read as Latin-1.
+fn pdf_doc_char(b: u8) -> char {
+    const LOW: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
+    const HIGH: [char; 33] = [
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '\u{9F}', '€',
+    ];
+    match b {
+        0x18..=0x1F => LOW.get(usize::from(b.wrapping_sub(0x18))).copied(),
+        0x80..=0xA0 => HIGH.get(usize::from(b.wrapping_sub(0x80))).copied(),
+        _ => None,
+    }
+    .unwrap_or(char::from(b))
 }
 
 /// WinAnsi bytes for `s`; false when a character had to become `?`.
