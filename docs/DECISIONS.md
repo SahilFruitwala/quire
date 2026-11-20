@@ -602,5 +602,33 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 
   - MuPDF is faster on 2 files for open + geometry (single pages, under 0.05 ms apart) and on none for geometry alone. Quire's page tree is walked once and cached, so `pageInfo` is a lookup plus a few box reads; MuPDF loads each page object. The MuPDF numbers include PyMuPDF's Python overhead per call, so the per-page gap overstates the engines' difference; the totals with open show the order of magnitude.
 
+## D56 — Reorder pages in place (#102)
+- **What:** `Document::reorder_pages(order)` (0-based) and JS `pdf.reorder(order)`, a 1-based `PageSelection` like `rotate` and `deletePages` (`"3-1"`, `[3, 1, 2]`). This replaces D42's "reordering stays with merge's page selection": merging a file with itself lost the original bytes, so incremental save and `sign()` no longer worked on the handle.
+- **Order must be a permutation:** every page exactly once. A missing, repeated or out-of-range page is an `InvalidArgument`; dropping pages stays explicit with `deletePages`, and repeating one needs a page copy (#133). The current order is a no-op (no edit, so an incremental save stays empty).
+- **How:** the pages get a new balanced page tree in the new order, built by the same code as delete (D42, now `rebuild_tree`), with inherited attributes copied onto each page. Page objects keep their ids, so outline entries, links, named destinations, structure elements and form widgets still point at the same pages. Old intermediate nodes become unreachable and drop out of a full save.
+- **Page-number destinations:** some writers (wkhtmltopdf) give local destinations as a page *number* (`[0 /XYZ …]`), which ISO 32000-1 §12.3.2.2 allows only for remote GoTo; viewers read it as a page index, so it would point at whatever page moved into that slot. Before the tree is rebuilt, reorder and delete rewrite these to reference the page object they name now, in outline items, link annotations, GoTo actions (not GoToR), `/OpenAction`, catalog `/Dests` and the `/Names /Dests` tree, including indirect arrays. Out-of-range numbers are left alone. After a delete, those pointing at a deleted page go nowhere, like reference destinations (D42). 2 of 703 tier-C files have them (29 outline entries); MuPDF drops these outlines.
+- **Known limit:** an incremental save over a source whose later xref sections are malformed (e.g. a `0 1` subsection marking object 0 in use) can be misread by pdf.js, which stops at the bad section; Quire's reader repairs it silently. This applies to every edit that rewrites the catalog (delete as well as reorder; 1 of 682 tier-C files saved incrementally). Full saves are unaffected. Fixed separately.
+- **Check (black box, D7/D18; pdf.js from the harness, qpdf 11.9.0, MuPDF 1.28.6 via PyMuPDF outside this repo):** every multi-page file in the corpus and tier C, reversed with Quire (full and incremental save) and with MuPDF (`select` + `tobytes`). Each output's pages are compared with the original's in reverse in pdf.js (pixels at scale 0.5 and text, first 30 pages), outline entries are resolved to page indexes, and `qpdf --check` is compared with the original's.
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus (52 files, 934 pages): correct | 52 | 37 (15 repaired or encrypted: unsupported) | 50 |
+  | Tier C (703 files, 15,955 pages): correct | 703 | 681 (21 unsupported, 1 misread by pdf.js) | 699 |
+  | Outline entries on the right page (corpus + tier C) | 5,535 of 5,535 | 5,436 of 5,436 | 5,416 of 5,524 |
+  | New `qpdf --check` problems | 0 | 0 | 0 |
+
+  - Quire's one wrong incremental file is the malformed-xref case above. Before page-number destinations were rewritten, 29 outline entries (both saves) were wrong.
+  - Delete, which now shares that rewrite, rechecked the same way without rendering: page 1 deleted from all 755 multi-page files, every page count right, all 5,276 outline entries to remaining pages on the right page, no new `qpdf --check` problems.
+  - MuPDF: no output for 2 files, pages render differently on 4 (form widgets on form-bad-fields-array and tier-C 0000045, 0000073, 0000737), and the outline is dropped on 6 files (108 entries).
+- **Benchmark (open + reverse + save, best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus, 51 files both reorder | 94 ms | 23 ms (37 files) | 276 ms |
+  | Tier C, 702 files both reorder | 5.14 s | 1.41 s (681 files) | 13.46 s |
+  | Output size, tier C | 1,081 MB | — | 1,146 MB |
+
+  - MuPDF is faster on 0 corpus files and 25 tier-C files (at most 11 ms on one file, tier-C 0000524; median 0.8 ms). On all 25, Quire's full save writes a smaller file than MuPDF's, as in D54. On 12 of the 25, Quire's incremental save of the same edit is faster than MuPDF's full save.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
