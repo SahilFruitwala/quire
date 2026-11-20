@@ -85,6 +85,9 @@ jobs:
       - name: Outline gate (D60)
         run: node outline.mjs
         working-directory: tests/harness
+      - name: Render gate (D62)
+        run: node render.mjs
+        working-directory: tests/harness
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -98,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge, inflate, content]
+        target: [parse_object, xref, document, save, merge, inflate, content, render]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)

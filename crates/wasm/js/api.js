@@ -585,6 +585,35 @@ export class Pdf {
   }
 
   /**
+   * Render page `page` (0-based) as shown (CropBox, after /Rotate, scaled by
+   * /UserUnit; D62). Size: `scale` (default 1 = 72 dpi), or `dpi`, or
+   * `width` and/or `height` to fit. `format`: "rgba" (default, ready for
+   * `ImageData`), "rgb", "gray" or "graya". `background`: [r, g, b] 0–1,
+   * default white; `transparent: true` leaves it clear (formats with alpha).
+   * Experimental: only paths are drawn so far (#113, #114); text, images,
+   * shadings and annotations follow, and output will change.
+   */
+  renderPage(page, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
+    if (opts === null || typeof opts !== "object") throw invalid("renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const pos = (v, name) => { if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v > 0)) throw invalid(`${name} must be a positive number`); return v; };
+    const px = (v, name) => { if (v !== undefined && !(Number.isInteger(v) && v > 0 && v <= 65535)) throw invalid(`${name} must be a whole number of pixels, 1–65535`); return v; };
+    const scale = pos(opts.scale, "scale") ?? 1, dpi = pos(opts.dpi, "dpi");
+    const width = px(opts.width, "width"), height = px(opts.height, "height");
+    const format = opts.format ?? "rgba";
+    let bg = [];
+    if (opts.background !== undefined) {
+      if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
+      bg = opts.background;
+    }
+    const out = call(() => r.renderPage(page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true));
+    const head = new DataView(out.buffer, out.byteOffset, 12);
+    const w = head.getUint32(0, true), h = head.getUint32(4, true), ch = head.getUint32(8, true);
+    return { width: w, height: h, stride: w * ch, format, data: out.subarray(12) };
+  }
+
+  /**
    * Geometry of page `page` (0-based, #110): the five page boxes as
    * `[x0, y0, x1, y1]` in default user space, the inherited `/Rotate`
    * (0, 90, 180 or 270), `/UserUnit`, and the displayed `width` and

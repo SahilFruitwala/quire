@@ -1,0 +1,227 @@
+//! Rendering pages to pixels (D62; umbrella #79).
+//!
+//! The interpreter ([`interp`], #113) reads a page's content and drives a
+//! [`Device`]; [`draw::DrawDevice`] (#114) rasterises into a pixmap. This
+//! first stage draws paths: fills, strokes, clipping, device, ICC-based,
+//! Lab, Indexed colour, constant alpha, and form XObjects. Text (#115),
+//! images (#117), shadings and patterns (#120), transparency groups and
+//! soft masks (#121) and annotations (#122) are not drawn yet.
+//!
+//! The module depends on the rest of the crate only through `Document`,
+//! the content parser and object types, so it can move to its own WASM
+//! module if the bundle budget calls for it (D62, option 6).
+
+mod colour;
+mod draw;
+mod interp;
+mod path;
+mod raster;
+mod stroke;
+
+use crate::content::Matrix;
+use crate::document::Document;
+use crate::error::{Error, ErrorKind, Result};
+use crate::redact::DisplayFrame;
+
+pub(crate) use colour::DeviceColour;
+pub(crate) use path::Path;
+pub(crate) use raster::FillRule;
+pub(crate) use stroke::StrokeStyle;
+
+/// Default for [`RenderOptions::max_bytes`]: 256 MiB.
+pub const DEFAULT_MAX_RENDER_BYTES: usize = 256 * 1024 * 1024;
+/// Largest output side in pixels.
+const MAX_SIDE: f64 = 65_535.0;
+
+/// Output pixel layout, 8 bits per channel, alpha not premultiplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    #[default]
+    Rgba,
+    Rgb,
+    Gray,
+    GrayAlpha,
+}
+
+impl PixelFormat {
+    /// Bytes per pixel.
+    pub fn channels(self) -> usize {
+        match self {
+            PixelFormat::Rgba => 4,
+            PixelFormat::Rgb => 3,
+            PixelFormat::Gray => 1,
+            PixelFormat::GrayAlpha => 2,
+        }
+    }
+}
+
+/// Options for [`Document::render_page`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RenderOptions {
+    /// Pixels per point (1 = 72 dpi). Ignored when `dpi`, `width` or
+    /// `height` is set.
+    pub scale: f64,
+    /// Dots per inch; overrides `scale`.
+    pub dpi: Option<f64>,
+    /// Fit the displayed page into this many pixels wide (and/or `height`
+    /// high), keeping its aspect ratio; overrides `scale` and `dpi`.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub format: PixelFormat,
+    /// Background colour (RGB, 0–1); white by default.
+    pub background: [f64; 3],
+    /// Start from transparent instead of `background` (formats with alpha).
+    pub transparent: bool,
+    /// Most bytes the page image and its working buffers may use.
+    pub max_bytes: usize,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        RenderOptions {
+            scale: 1.0,
+            dpi: None,
+            width: None,
+            height: None,
+            format: PixelFormat::Rgba,
+            background: [1.0; 3],
+            transparent: false,
+            max_bytes: DEFAULT_MAX_RENDER_BYTES,
+        }
+    }
+}
+
+/// A rendered page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pixmap {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row.
+    pub stride: usize,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+/// How a path is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Paint {
+    pub colour: DeviceColour,
+    /// Constant alpha (`/ca` or `/CA`).
+    pub alpha: f64,
+}
+
+/// What the interpreter draws onto (D62). Paths are in the content's user
+/// space; `ctm` maps them to page default user space.
+pub(crate) trait Device {
+    fn fill_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix, paint: &Paint)
+    -> Result<()>;
+    fn stroke_path(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        ctm: &Matrix,
+        paint: &Paint,
+    ) -> Result<()>;
+    /// Intersect the clip with `path`; undone by [`Device::pop_clip`].
+    fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()>;
+    fn pop_clip(&mut self);
+}
+
+/// Page default user space → displayed page points (y down), and the
+/// displayed size.
+fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
+    let o = frame.to_display(0.0, 0.0);
+    let x = frame.to_display(1.0, 0.0);
+    let y = frame.to_display(0.0, 1.0);
+    let m = [x.0 - o.0, x.1 - o.1, y.0 - o.0, y.1 - o.1, o.0, o.1];
+    let (w, h) = frame.size();
+    (m, w, h)
+}
+
+impl Document {
+    /// Render page `index` (0-based) as shown: the CropBox, after
+    /// `/Rotate`, scaled by `/UserUnit` (D62). Only paths are drawn so far
+    /// (see [`crate::render`]); output will change as rendering fills in.
+    pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
+        let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
+        let page = self
+            .page_tree()?
+            .pages
+            .get(index)
+            .cloned()
+            .ok_or_else(|| bad("page index out of range"))?;
+        let frame = DisplayFrame::of(self, &page);
+        let (to_display, dw, dh) = display_matrix(&frame);
+        if !(dw > 0.0 && dh > 0.0 && dw.is_finite() && dh.is_finite()) {
+            return Err(bad("page has no area"));
+        }
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        let scale = match (opts.width, opts.height) {
+            (Some(w), Some(h)) => (f64::from(w) / dw).min(f64::from(h) / dh),
+            (Some(w), None) => f64::from(w) / dw,
+            (None, Some(h)) => f64::from(h) / dh,
+            (None, None) => match opts.dpi {
+                Some(d) if positive(d) => d / 72.0,
+                Some(_) => return Err(bad("dpi must be positive")),
+                None if positive(opts.scale) => opts.scale,
+                None => return Err(bad("scale must be positive")),
+            },
+        };
+        if !positive(scale) {
+            return Err(bad("width and height must be positive"));
+        }
+        let side = |v: f64| (v * scale - 1e-6).ceil().clamp(1.0, MAX_SIDE) as u32;
+        let (pw, ph) = (side(dw), side(dh));
+        let base = [
+            to_display[0] * scale,
+            to_display[1] * scale,
+            to_display[2] * scale,
+            to_display[3] * scale,
+            to_display[4] * scale,
+            to_display[5] * scale,
+        ];
+        let [r, g, b] = opts.background;
+        let has_alpha = matches!(opts.format, PixelFormat::Rgba | PixelFormat::GrayAlpha);
+        let bg = if opts.transparent && has_alpha {
+            [0.0; 4]
+        } else {
+            [r, g, b, 1.0]
+        };
+        let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
+        interp::run_page(self, &page, &mut dev)?;
+        let mut rgba = std::mem::take(&mut dev.data);
+        draw::unpremultiply(&mut rgba);
+        let channels = opts.format.channels();
+        let data = match opts.format {
+            PixelFormat::Rgba => rgba,
+            fmt => convert(&rgba, fmt, channels),
+        };
+        Ok(Pixmap {
+            width: pw,
+            height: ph,
+            stride: (pw as usize).saturating_mul(channels),
+            format: opts.format,
+            data,
+        })
+    }
+}
+
+/// RGBA → another format.
+fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rgba.len() / 4).saturating_mul(channels));
+    for px in rgba.as_chunks::<4>().0 {
+        let [r, g, b, a] = [0, 1, 2, 3].map(|i| px.get(i).copied().unwrap_or(0));
+        let gray =
+            || (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8;
+        match fmt {
+            PixelFormat::Rgb => out.extend_from_slice(&[r, g, b]),
+            PixelFormat::Gray => out.push(gray()),
+            PixelFormat::GrayAlpha => out.extend_from_slice(&[gray(), a]),
+            PixelFormat::Rgba => out.extend_from_slice(&[r, g, b, a]),
+        }
+    }
+    out
+}
