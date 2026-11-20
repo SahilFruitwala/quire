@@ -582,5 +582,33 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
   - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
 
+## D56 — Reorder pages in place (#102)
+- **What:** `Document::reorder_pages(order)` (0-based) and JS `pdf.reorder(order)`, a 1-based `PageSelection` like `rotate` and `deletePages` (`"3-1"`, `[3, 1, 2]`). This replaces D42's "reordering stays with merge's page selection": merging a file with itself lost the original bytes, so incremental save and `sign()` no longer worked on the handle.
+- **Order must be a permutation:** every page exactly once. A missing, repeated or out-of-range page is an `InvalidArgument`; dropping pages stays explicit with `deletePages`, and repeating one needs a page copy (#133). The current order is a no-op (no edit, so an incremental save stays empty).
+- **How:** the pages get a new balanced page tree in the new order, built by the same code as delete (D42, now `rebuild_tree`), with inherited attributes copied onto each page. Page objects keep their ids, so outline entries, links, named destinations, structure elements and form widgets still point at the same pages. Old intermediate nodes become unreachable and drop out of a full save.
+- **Known limits:**
+  - Destinations written as a page *number* (`[0 /XYZ …]`, allowed by ISO 32000 only for remote GoTo but written by wkhtmltopdf for local ones) are read by viewers as a page index, so after a reorder they point at whatever page is now at that index. 2 of 703 tier-C files have them (29 outline entries). MuPDF drops these outlines entirely.
+  - Incremental save over a source whose later xref sections are malformed (e.g. a `0 1` subsection marking object 0 in use) can be misread by pdf.js, which stops at the bad section; Quire's reader repairs it silently. This applies to every edit that rewrites the catalog (delete as well as reorder; 1 of 681 tier-C files). Full saves are unaffected. Tracked separately.
+- **Check (black box, D7/D18; pdf.js from the harness, qpdf 11.9.0, MuPDF 1.28.6 via PyMuPDF outside this repo):** every multi-page file in the corpus and tier C, reversed with Quire (full and incremental save) and with MuPDF (`select` + `tobytes`). Each output's pages are compared with the original's in reverse in pdf.js (pixels at scale 0.5 and text, first 30 pages), outline entries are resolved to page indexes, and `qpdf --check` is compared with the original's.
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus (52 files, 934 pages): correct | 52 | 37 (15 repaired or encrypted: unsupported) | 50 |
+  | Tier C (703 files, 15,955 pages): correct | 703 | 681 (21 unsupported, 1 misread by pdf.js) | 699 |
+  | Outline entries on the right page (corpus + tier C) | 5,506 of 5,535 | 5,407 of 5,436 | 5,416 of 5,524 |
+  | New `qpdf --check` problems | 0 | 0 | 0 |
+
+  - Quire's 29 wrong outline entries are the page-number destinations above, in both saves. Its one wrong incremental file is the malformed-xref case above.
+  - MuPDF: no output for 2 files, pages render differently on 4 (form widgets on form-bad-fields-array and tier-C 0000045, 0000073, 0000737), and the outline is dropped on 6 files (108 entries).
+- **Benchmark (open + reverse + save, best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire full | Quire incremental | MuPDF |
+  |---|---|---|---|
+  | Corpus, 51 files both reorder | 113 ms | 14 ms (37 files) | 276 ms |
+  | Tier C, 702 files both reorder | 5.38 s | 1.38 s (681 files) | 13.46 s |
+  | Output size, tier C | 1,081 MB | — | 1,146 MB |
+
+  - MuPDF is faster on 0 corpus files and 32 tier-C files (51.7 ms in all; at most 11.9 ms on one file). Those are full saves where Quire Flate-encodes unfiltered data and writes a smaller file, the trade-off in D54; the incremental save of the same edit is faster than MuPDF's full save on each of them.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
