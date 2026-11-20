@@ -8,10 +8,10 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use quire_pdf::{
-    AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageJob,
-    ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, MergeOptions, ObjId, OpenOptions,
-    OutlineItem, OutlineTarget, PageSize, PreparedSignature, SaveOptions, SignOptions, Sink, View,
-    Warning,
+    AnnotFlatten, AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue,
+    FlattenOptions, ImageJob, ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput,
+    MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
+    SaveOptions, SignOptions, Sink, View, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -381,18 +381,32 @@ impl RawPdf {
     }
 
     /// Flatten form fields (D31): the named fields, or every widget when
-    /// `names` is absent. Returns `{"drawn":n,"removed":n}`.
-    pub fn flatten(&mut self, names: Option<Vec<String>>) -> Result<String, JsValue> {
+    /// `names` is absent. `annots` picks other annotations (D61): 0 none,
+    /// 1 all, 2 those whose subtype is in `subtypes`. Returns
+    /// `{"drawn":n,"removed":n,"annotations":{"drawn":n,"removed":n}}`.
+    pub fn flatten(
+        &mut self,
+        names: Option<Vec<String>>,
+        annots: u8,
+        subtypes: Vec<String>,
+    ) -> Result<String, JsValue> {
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
                 "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
-        let r = doc.flatten(names.as_deref()).map_err(js_err)?;
+        let mut opts = FlattenOptions::default();
+        opts.fields = names;
+        opts.annotations = match annots {
+            0 => AnnotFlatten::None,
+            1 => AnnotFlatten::All,
+            _ => AnnotFlatten::Subtypes(subtypes),
+        };
+        let r = doc.flatten_with(&opts).map_err(js_err)?;
         Ok(format!(
-            "{{\"drawn\":{},\"removed\":{}}}",
-            r.drawn, r.removed
+            "{{\"drawn\":{},\"removed\":{},\"annotations\":{{\"drawn\":{},\"removed\":{}}}}}",
+            r.fields.drawn, r.fields.removed, r.annotations.drawn, r.annotations.removed
         ))
     }
 
@@ -497,6 +511,7 @@ impl RawPdf {
         modified: Option<String>,
         text: Option<String>,
         size: f64,
+        content: bool,
     ) -> Result<(), JsValue> {
         let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
         let pts = |g: &[f64]| -> Vec<(f64, f64)> {
@@ -574,9 +589,13 @@ impl RawPdf {
                 "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
-        doc.add_annotation(page as usize, &a)
-            .map(|_| ())
-            .map_err(js_err)
+        if content {
+            doc.draw_annotation(page as usize, &a).map_err(js_err)
+        } else {
+            doc.add_annotation(page as usize, &a)
+                .map(|_| ())
+                .map_err(js_err)
+        }
     }
 
     /// Step 1 of signing (D38). `chain` holds the intermediate

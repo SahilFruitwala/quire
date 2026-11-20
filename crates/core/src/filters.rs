@@ -67,6 +67,27 @@ pub fn decode(
     Ok(data)
 }
 
+/// Whether [`decode`] knows every filter `dict` lists (without decoding).
+pub(crate) fn known(dict: &Dict) -> bool {
+    as_list(dict.get(b"Filter").or_else(|| dict.get(b"F")))
+        .iter()
+        .all(|f| {
+            matches!(
+                f.as_name().unwrap_or_default(),
+                b"FlateDecode"
+                    | b"Fl"
+                    | b"ASCIIHexDecode"
+                    | b"AHx"
+                    | b"ASCII85Decode"
+                    | b"A85"
+                    | b"RunLengthDecode"
+                    | b"RL"
+                    | b"LZWDecode"
+                    | b"LZW"
+            )
+        })
+}
+
 fn limit_error(cap: usize, offset: usize) -> Error {
     Error::limit(
         LimitKind::StreamDecoded,

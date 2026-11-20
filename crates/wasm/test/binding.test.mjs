@@ -350,9 +350,9 @@ test("form fields: list, set, fill (D28)", () => {
   assert.throws(() => back.setField("name", 3), { code: "invalid-argument" });
   assert.throws(() => back.setField("name", true), { code: "invalid-argument" });
   assert.throws(() => back.flatten({ fields: ["nope"] }), { code: "invalid-argument" });
-  assert.deepEqual(back.flatten({ fields: ["name"] }), { drawn: 1, removed: 0 });
+  assert.deepEqual(back.flatten({ fields: ["name"] }), { drawn: 1, removed: 0, annotations: { drawn: 0, removed: 0 } });
   assert.deepEqual(back.fields.map((f) => f.name), ["ok"]);
-  assert.deepEqual(back.flatten(), { drawn: 0, removed: 1 });
+  assert.deepEqual(back.flatten(), { drawn: 0, removed: 1, annotations: { drawn: 0, removed: 0 } });
   using flat = Pdf.open(back.save());
   assert.deepEqual(flat.fields, []);
 });
@@ -393,6 +393,33 @@ test("add annotations (D32)", () => {
   assert.throws(() => pdf.addAnnotation(0, { type: "blob" }), { code: "invalid-argument" });
   assert.throws(() => pdf.addAnnotation(0, { type: "note", at: [NaN, 0] }), { code: "invalid-argument" });
   assert.throws(() => pdf.addAnnotation(0, { type: "square", rect: [0, 0, 1] }), { code: "invalid-argument" });
+});
+
+test("annotations drawn into content, and flattened (D61)", () => {
+  const page = () => Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]>>",
+  ]));
+  {
+    using pdf = page();
+    pdf.addAnnotation(0, { type: "square", rect: [10, 10, 60, 40], mode: "content" });
+    pdf.addAnnotation(0, { type: "freetext", rect: [100, 100, 200, 140], text: "Step 1", mode: "content" });
+    const out = Buffer.from(pdf.save({ xref: "classic" })).toString("latin1");
+    assert.ok(!out.includes("/Annots"));
+    assert.ok(out.includes("/QFlat1 ") && out.includes("/QFlat2 "));
+    assert.throws(() => pdf.addAnnotation(0, { type: "note", at: [0, 0], mode: "stamp" }), { code: "invalid-argument" });
+  }
+  {
+    using pdf = page();
+    pdf.addAnnotation(0, { type: "square", rect: [10, 10, 60, 40] });
+    pdf.addAnnotation(0, { type: "ink", paths: [[[0, 0], [10, 10]]] });
+    assert.deepEqual(pdf.flatten({ annotations: ["Ink"] }), { drawn: 0, removed: 0, annotations: { drawn: 1, removed: 0 } });
+    assert.deepEqual(pdf.flatten({ annotations: true }), { drawn: 0, removed: 0, annotations: { drawn: 1, removed: 0 } });
+    const out = Buffer.from(pdf.save({ xref: "classic" })).toString("latin1");
+    assert.ok(!out.includes("/Annots"));
+    assert.throws(() => pdf.flatten({ annotations: "all" }), { code: "invalid-argument" });
+  }
 });
 
 test("saveTo streams the same bytes save returns, sized up front (#53)", () => {

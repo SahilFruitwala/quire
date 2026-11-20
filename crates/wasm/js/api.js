@@ -376,10 +376,15 @@ export class Pdf {
    */
   flatten(opts = {}) {
     const r = this.#live();
-    if (opts === null || typeof opts !== "object") throw invalid("flatten takes { fields? }");
+    if (opts === null || typeof opts !== "object") throw invalid("flatten takes { fields?, annotations? }");
     const names = opts.fields;
     if (names !== undefined && !(Array.isArray(names) && names.every((n) => typeof n === "string"))) throw invalid("fields must be an array of strings");
-    return JSON.parse(call(() => r.flatten(names)));
+    const a = opts.annotations ?? false;
+    let mode = 0, subtypes = [];
+    if (a === true) mode = 1;
+    else if (Array.isArray(a) && a.every((n) => typeof n === "string")) { mode = 2; subtypes = a; }
+    else if (a !== false) throw invalid("annotations must be a boolean or an array of subtype names");
+    return JSON.parse(call(() => r.flatten(names, mode, subtypes)));
   }
 
   /**
@@ -432,6 +437,8 @@ export class Pdf {
   /**
    * Add a markup annotation to page `page` (0-based) (D32). Coordinates are
    * PDF points in the page's default user space. See `AnnotationSpec`.
+   * `spec.mode`: "annotation" (default) or "content", which draws the same
+   * appearance into the page content and leaves no annotation (D61).
    */
   addAnnotation(page, spec) {
     const r = this.#live();
@@ -473,6 +480,8 @@ export class Pdf {
       date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
     } else str(date, "date");
     if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+    const mode = spec.mode ?? "annotation";
+    if (mode !== "annotation" && mode !== "content") throw invalid('mode is "annotation" or "content"');
     call(() => r.addAnnotation(
       page, type, Float64Array.from(geom), Uint32Array.from(lens),
       color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
@@ -480,6 +489,7 @@ export class Pdf {
       spec.width === undefined ? 1 : num(spec.width),
       str(spec.author, "author"), str(spec.contents, "contents"), date,
       spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+      mode === "content",
     ));
   }
 
