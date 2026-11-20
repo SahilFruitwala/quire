@@ -1,4 +1,4 @@
-//! Organize pages in place (D42): rotate and delete.
+//! Organize pages in place (D42, D56): rotate, delete and reorder.
 //!
 //! Both are ordinary edits of the open document, like filling or
 //! annotating: they go through the overlay, so later edits, a full save or
@@ -44,6 +44,44 @@ fn own_dict(doc: &Document, page: &Page) -> Dict {
         Ok(Object::Dict(d)) => d.clone(),
         _ => page.dict.clone(),
     }
+}
+
+/// Give `pages` a new balanced page tree in the given order and point the
+/// catalog at it. Inherited attributes are copied onto each page, since
+/// the old intermediate nodes become unreachable and drop out of the save.
+fn rebuild_tree(doc: &mut Document, pages: &[Page]) -> Result<()> {
+    let leaves: Vec<(ObjId, Dict)> = pages
+        .iter()
+        .map(|p| {
+            let mut d = own_dict(doc, p);
+            for key in INHERITABLE {
+                if d.get(key).is_none()
+                    && let Some(v) = p.dict.get(key)
+                {
+                    d.insert(Name::new(key), v.clone());
+                }
+            }
+            (p.id, d)
+        })
+        .collect();
+    let root = doc.add(Object::Null)?;
+    crate::merge::build_tree_at(doc, root, leaves)?;
+    // Point the catalog at the new tree.
+    match doc.trailer().get(b"Root") {
+        Some(Object::Ref(cat_id)) => {
+            let cat_id = *cat_id;
+            let mut cat = doc.catalog()?.clone();
+            cat.insert(Name::from("Pages"), Object::Ref(root));
+            doc.set(cat_id, Object::Dict(cat));
+        }
+        _ => {
+            let mut cat = doc.catalog()?.clone();
+            cat.insert(Name::from("Pages"), Object::Ref(root));
+            doc.trailer_mut()
+                .insert(Name::from("Root"), Object::Dict(cat));
+        }
+    }
+    Ok(())
 }
 
 impl Document {
@@ -96,41 +134,46 @@ impl Document {
         if kept.is_empty() {
             return Err(invalid("cannot delete every page"));
         }
-        let leaves: Vec<(ObjId, Dict)> = kept
-            .iter()
-            .map(|p| {
-                let mut d = own_dict(self, p);
-                for key in INHERITABLE {
-                    if d.get(key).is_none()
-                        && let Some(v) = p.dict.get(key)
-                    {
-                        d.insert(Name::new(key), v.clone());
-                    }
-                }
-                (p.id, d)
-            })
-            .collect();
-        let root = self.add(Object::Null)?;
-        crate::merge::build_tree_at(self, root, leaves)?;
+        rebuild_tree(self, &kept)?;
         for id in &gone {
             self.set(*id, Object::Null);
         }
-        // Point the catalog at the new tree.
-        match self.trailer().get(b"Root") {
-            Some(Object::Ref(cat_id)) => {
-                let cat_id = *cat_id;
-                let mut cat = self.catalog()?.clone();
-                cat.insert(Name::from("Pages"), Object::Ref(root));
-                self.set(cat_id, Object::Dict(cat));
-            }
-            _ => {
-                let mut cat = self.catalog()?.clone();
-                cat.insert(Name::from("Pages"), Object::Ref(root));
-                self.trailer_mut()
-                    .insert(Name::from("Root"), Object::Dict(cat));
-            }
-        }
         Ok(())
+    }
+
+    /// Put the pages in a new order: `order` lists every 0-based page
+    /// index exactly once, the new first page first. Page objects keep
+    /// their ids, so outline entries, links, named destinations and form
+    /// widgets still point at the same pages. The pages get a new balanced
+    /// page tree, as for [`Document::delete_pages`]. The current order is
+    /// a no-op.
+    pub fn reorder_pages(&mut self, order: &[usize]) -> Result<()> {
+        let tree = self.page_tree()?;
+        let count = tree.pages.len();
+        if order.len() != count {
+            return Err(invalid(format!(
+                "order lists {} pages; the document has {count} (each page exactly once; \
+                 use delete_pages to remove pages)",
+                order.len()
+            )));
+        }
+        let mut seen = vec![false; count];
+        let mut pages = Vec::with_capacity(count);
+        for &i in order {
+            let (Some(slot), Some(page)) = (seen.get_mut(i), tree.pages.get(i)) else {
+                return Err(invalid(format!(
+                    "page index {i} out of range (document has {count})"
+                )));
+            };
+            if std::mem::replace(slot, true) {
+                return Err(invalid(format!("page index {i} listed twice")));
+            }
+            pages.push(page.clone());
+        }
+        if order.iter().enumerate().all(|(k, &i)| k == i) {
+            return Ok(());
+        }
+        rebuild_tree(self, &pages)
     }
 }
 
@@ -226,6 +269,177 @@ mod tests {
             doc.delete_pages(&all).is_err(),
             "deleting every page must fail"
         );
+    }
+
+    fn ids(doc: &Document) -> Vec<crate::object::ObjId> {
+        doc.page_tree()
+            .map(|t| t.pages.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Three pages, each drawing its own marker (`(A)`, `(B)`, `(C)`);
+    /// pages 2 and 3 sit under a node that carries /MediaBox and /Rotate.
+    fn three_pages() -> Option<Document> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 /MediaBox [0 0 300 400] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+            "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 9 0 R] /Count 2 /Rotate 90 /MediaBox [0 0 100 200] >>",
+            "<< /Type /Page /Parent 4 0 R /Contents 7 0 R >>",
+            "<< /Length 6 >>\nstream\n(A) Tj\nendstream",
+            "<< /Length 6 >>\nstream\n(B) Tj\nendstream",
+            "<< /Length 6 >>\nstream\n(C) Tj\nendstream",
+            "<< /Type /Page /Parent 4 0 R /Contents 8 0 R >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i.saturating_add(1)).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(b"xref\n0 10\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Document::open(out, OpenOptions::default()).ok()
+    }
+
+    /// Each page's marker, size and rotation, in page order.
+    fn summary(doc: &Document) -> Vec<(String, Option<Object>, Option<Object>)> {
+        let Ok(t) = doc.page_tree() else {
+            return Vec::new();
+        };
+        t.pages
+            .iter()
+            .map(|p| {
+                let text = p
+                    .dict
+                    .get(b"Contents")
+                    .and_then(|c| doc.resolve(c).ok())
+                    .and_then(|c| match c {
+                        Object::Stream(s) => doc.decoded(s).ok(),
+                        _ => None,
+                    })
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
+                (
+                    text,
+                    p.dict.get(b"MediaBox").cloned(),
+                    p.dict.get(b"Rotate").cloned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reorders_pages_and_survives_save() {
+        let doc = three_pages();
+        assert!(doc.is_some());
+        let Some(mut doc) = doc else { return };
+        let before = summary(&doc);
+        let ids_before = ids(&doc);
+        assert_eq!(before.len(), 3);
+        assert!(doc.reorder_pages(&[2, 0, 1]).is_ok());
+        let want: Vec<_> = [2, 0, 1]
+            .iter()
+            .filter_map(|&i| before.get(i).cloned())
+            .collect();
+        assert_eq!(summary(&doc), want);
+        // Same page objects, just moved.
+        let ids_want: Vec<_> = [2, 0, 1]
+            .iter()
+            .filter_map(|&i| ids_before.get(i).copied())
+            .collect();
+        assert_eq!(ids(&doc), ids_want);
+        // Full save: markers, inherited sizes and rotations move with
+        // their pages.
+        assert_eq!(reopen(&doc).as_ref().map(summary), Some(want.clone()));
+        // Incremental save: original bytes kept as the prefix, ids kept.
+        let orig = doc.data().to_vec();
+        let inc = doc
+            .save(&SaveOptions {
+                incremental: true,
+                ..SaveOptions::default()
+            })
+            .ok();
+        assert_eq!(inc.as_ref().map(|b| b.starts_with(&orig)), Some(true));
+        let inc = inc.and_then(|b| {
+            Document::open(
+                b,
+                OpenOptions {
+                    strict: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .ok()
+        });
+        assert_eq!(inc.as_ref().map(ids), Some(ids_want));
+        assert_eq!(inc.as_ref().map(summary), Some(want));
+    }
+
+    #[test]
+    fn reorder_then_delete_and_rotate() {
+        let Some(mut doc) = three_pages() else { return };
+        assert!(doc.reorder_pages(&[1, 2, 0]).is_ok());
+        assert!(doc.delete_pages(&[0]).is_ok());
+        assert!(doc.rotate_pages(&[0], 90).is_ok());
+        let got = summary(&doc);
+        let marks: Vec<_> = got.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(marks, ["(C) Tj", "(A) Tj"]);
+        assert_eq!(
+            got.first().and_then(|g| g.2.clone()),
+            Some(Object::Integer(180))
+        );
+    }
+
+    #[test]
+    fn reorder_rejects_bad_orders_and_skips_identity() {
+        let fx = multi_page();
+        assert!(fx.is_some(), "no unencrypted fixture with 3+ pages");
+        let Some((mut doc, count)) = fx else { return };
+        let all: Vec<usize> = (0..count).collect();
+        let mut dup = all.clone();
+        dup[1] = 0;
+        let mut out = all.clone();
+        out[0] = count;
+        for bad in [&all[1..], &dup[..], &out[..], &[][..]] {
+            assert!(doc.reorder_pages(bad).is_err(), "{bad:?}");
+        }
+        let next = doc.next_object_number();
+        assert!(doc.reorder_pages(&all).is_ok());
+        assert_eq!(doc.next_object_number(), next, "identity must not edit");
+    }
+
+    #[test]
+    fn reorder_keeps_inherited_attributes() {
+        let fx = multi_page();
+        assert!(fx.is_some(), "no unencrypted fixture with 3+ pages");
+        let Some((mut doc, count)) = fx else { return };
+        let attrs = |d: &Document| -> Vec<(Option<Object>, Option<Object>, bool)> {
+            d.page_tree()
+                .map(|t| {
+                    t.pages
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.dict.get(b"MediaBox").cloned(),
+                                p.dict.get(b"Rotate").cloned(),
+                                p.dict.get(b"Resources").is_some(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let before = attrs(&doc);
+        let order: Vec<usize> = (0..count).rev().collect();
+        assert!(doc.reorder_pages(&order).is_ok());
+        let want: Vec<_> = before.into_iter().rev().collect();
+        assert_eq!(reopen(&doc).as_ref().map(attrs), Some(want));
     }
 
     #[test]

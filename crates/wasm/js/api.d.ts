@@ -180,6 +180,14 @@ export class Pdf implements Disposable {
    */
   deletePages(pages: PageSelection): void;
   /**
+   * Put the pages in a new order: `order` names every page exactly once
+   * (1-based, new first page first), e.g. `"3-1"` or `[3, 1, 2]`. Page
+   * objects keep their identity, so outline entries, links, named
+   * destinations and form widgets still point at the same pages. Throws
+   * `invalid-argument` if a page is missing, repeated or out of range.
+   */
+  reorder(order: PageSelection): void;
+  /**
    * Sign (PAdES B-B, or B-T with `timestamp`) as an incremental update, so
    * earlier signatures stay valid. Resolves to the signed file; this Pdf is
    * unchanged. Throws `unsupported` for encrypted or repaired files, which

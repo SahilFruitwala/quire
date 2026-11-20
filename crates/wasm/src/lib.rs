@@ -528,6 +528,13 @@ impl RawPdf {
         self.doc_mut()?.delete_pages(&pages).map_err(js_err)
     }
 
+    /// Put the pages in a new order (#102): 1-based `spec` or `list`
+    /// naming every page exactly once.
+    pub fn reorder(&mut self, spec: Option<String>, list: Option<Vec<u32>>) -> Result<(), JsValue> {
+        let order = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        self.doc_mut()?.reorder_pages(&order).map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();

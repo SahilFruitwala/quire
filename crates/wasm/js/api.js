@@ -415,6 +415,18 @@ export class Pdf {
   }
 
   /**
+   * Put the pages in a new order (D56): `order` names every page exactly
+   * once, 1-based, new first page first, as a range string ("3-1") or
+   * array ([3, 1, 2]). Outlines, links and form fields still point at the
+   * same pages. To drop pages, call `deletePages` first.
+   */
+  reorder(order) {
+    const r = this.#live();
+    const [spec, list] = requiredPages(order);
+    call(() => r.reorder(spec, list));
+  }
+
+  /**
    * Sign the document (D38): PAdES B-B, or B-T with `timestamp`. The
    * signature is appended as an incremental update, so earlier signatures
    * stay valid; edits already made to this Pdf are part of the update.
