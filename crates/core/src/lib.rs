@@ -1,5 +1,6 @@
 //! Quire PDF engine core.
 
+mod agl;
 pub mod annots;
 mod ccitt;
 pub mod cms;
@@ -35,6 +36,7 @@ pub mod sign;
 pub mod stamp;
 mod std14;
 mod ttf;
+mod unicode;
 pub mod writer;
 pub mod xref;
 

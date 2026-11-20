@@ -66,6 +66,9 @@ pub struct Document {
     next_num: u32,
     /// Page tree, built on first use; cleared by every mutation.
     page_tree: OnceCell<Arc<PageTree>>,
+    /// Parsed `/ToUnicode` streams by object (#125); cleared with the page
+    /// tree on every mutation.
+    to_unicode: RefCell<BTreeMap<ObjId, Arc<crate::unicode::ToUnicode>>>,
     /// Decryption context when the source file is encrypted.
     crypt: Option<Crypt>,
 }
@@ -338,6 +341,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num,
             page_tree: OnceCell::new(),
+            to_unicode: RefCell::default(),
             crypt: None,
         }
     }
@@ -400,6 +404,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num: 3,
             page_tree: OnceCell::new(),
+            to_unicode: RefCell::default(),
             crypt: None,
         };
         let mut cat = Dict::new();
@@ -417,6 +422,7 @@ impl Document {
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
         self.page_tree = OnceCell::new();
+        self.to_unicode.get_mut().clear();
         &mut self.xref.trailer
     }
 
@@ -649,6 +655,7 @@ impl Document {
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
         self.page_tree = OnceCell::new();
+        self.to_unicode.get_mut().clear();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
@@ -659,6 +666,7 @@ impl Document {
     /// existing number. Generation is 0.
     pub fn add(&mut self, obj: Object) -> Result<ObjId> {
         self.page_tree = OnceCell::new();
+        self.to_unicode.get_mut().clear();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
             return Err(Error::limit(
@@ -684,6 +692,7 @@ impl Document {
 
     pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
         self.page_tree = OnceCell::new();
+        self.to_unicode.get_mut().clear();
         self.overlay = snap.0;
         self.next_num = snap.1;
     }
@@ -901,6 +910,19 @@ impl Document {
 impl Document {
     /// The page tree, walked once and cached until the document changes.
     /// Warnings from the walk are reported on the first call only.
+    /// The parsed `/ToUnicode` stream `id`, parsed once per document.
+    pub(crate) fn to_unicode(&self, id: ObjId) -> Option<Arc<crate::unicode::ToUnicode>> {
+        if let Some(t) = self.to_unicode.borrow().get(&id) {
+            return Some(Arc::clone(t));
+        }
+        let Ok(Object::Stream(s)) = self.get(id) else {
+            return None;
+        };
+        let parsed = Arc::new(crate::unicode::ToUnicode::parse(&self.decoded(s).ok()?));
+        self.to_unicode.borrow_mut().insert(id, Arc::clone(&parsed));
+        Some(parsed)
+    }
+
     pub fn page_tree(&self) -> Result<Arc<PageTree>> {
         if let Some(t) = self.page_tree.get() {
             return Ok(Arc::clone(t));
