@@ -1,19 +1,30 @@
-//! Form flattening (D31): draw widgets' normal appearances into the page
-//! content, then remove the widgets and their fields.
+//! Flattening (D31, D61): draw annotations' normal appearances into the
+//! page content, then remove the annotations.
 //!
-//! Each widget's `/AP /N` (the `/AS` state of a sub-dictionary) is placed as
-//! a form XObject with the matrix that maps its transformed `/BBox` onto
-//! `/Rect` (ISO 32000-1 §12.5.5). The page's existing content is wrapped in
-//! `q`/`Q` so an unbalanced graphics state can't leak into the drawn
-//! appearances. Hidden or no-view widgets (`/F` bits 2 and 6) and widgets
-//! without an appearance are removed without drawing. Annotations that are
-//! not widgets are left alone. `/AcroForm` is removed once no field is left.
+//! Each annotation's `/AP /N` (the `/AS` state of a sub-dictionary) is
+//! placed as a form XObject with the matrix that maps its transformed
+//! `/BBox` onto `/Rect` (ISO 32000-1 §12.5.5). The page's existing content
+//! is wrapped in `q`/`Q` so an unbalanced graphics state can't leak into
+//! the drawn appearances; a page flattened before reuses that wrap rather
+//! than nesting another. Hidden or no-view annotations (`/F` bits 2 and 6)
+//! and annotations without an appearance are removed without drawing.
+//!
+//! Widgets are chosen by field ([`FlattenOptions::fields`]); `/AcroForm`
+//! is removed once no field is left. Other annotations are drawn only when
+//! [`FlattenOptions::annotations`] asks for them (D61): a flattened
+//! annotation's `/Popup` goes with it, and `/Link` and `/Popup`
+//! annotations are never drawn. The annotation's `/CA` is not applied on
+//! top of its appearance, as viewers (pdf.js) don't either; Quire's own
+//! appearances already carry their opacity (D32). An annotation in an
+//! optional-content group keeps it, as `/OC … BDC` marked content.
 
 use std::collections::BTreeSet;
 
+use crate::annots::Annotation;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
+use crate::pagetree::Page;
 
 const F_HIDDEN: i64 = 1 << 1;
 const F_NO_VIEW: i64 = 1 << 5;
@@ -23,18 +34,93 @@ const MAX_DEPTH: usize = 64;
 /// What [`Document::flatten`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlattenReport {
-    /// Widgets drawn into page content.
+    /// Annotations drawn into page content.
     pub drawn: usize,
-    /// Widgets removed without drawing (hidden, or no appearance).
+    /// Annotations removed without drawing (hidden, or no appearance).
     pub removed: usize,
+}
+
+/// Which annotations other than widgets [`Document::flatten_with`] draws.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnnotFlatten {
+    /// None: only widgets are flattened.
+    #[default]
+    None,
+    /// Every annotation except `/Widget`, `/Link` and `/Popup`.
+    All,
+    /// Annotations with these `/Subtype` names (`Square`, `Ink`, …).
+    /// `Widget`, `Link` and `Popup` are ignored.
+    Subtypes(Vec<String>),
+}
+
+/// Options for [`Document::flatten_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FlattenOptions {
+    /// Terminal fields (fully qualified names) whose widgets are drawn, or
+    /// `None` for every widget. `Some(vec![])` leaves forms alone.
+    pub fields: Option<Vec<String>>,
+    /// Other annotations to draw.
+    pub annotations: AnnotFlatten,
+}
+
+/// What [`Document::flatten_with`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FlattenSummary {
+    /// Form widgets.
+    pub fields: FlattenReport,
+    /// Other annotations.
+    pub annotations: FlattenReport,
+}
+
+/// Which non-widget annotations a pass draws.
+enum Sel<'a> {
+    None,
+    All,
+    Subtypes(&'a [String]),
+    Ids(&'a BTreeSet<ObjId>),
+}
+
+impl Sel<'_> {
+    fn matches(&self, id: Option<ObjId>, subtype: &[u8]) -> bool {
+        if matches!(subtype, b"Widget" | b"Link" | b"Popup") {
+            return false;
+        }
+        match self {
+            Sel::None => false,
+            Sel::All => true,
+            Sel::Subtypes(list) => list.iter().any(|s| s.as_bytes() == subtype),
+            Sel::Ids(ids) => id.is_some_and(|id| ids.contains(&id)),
+        }
+    }
+}
+
+/// One appearance to draw: the form, its placement and its `/OC`.
+struct Draw {
+    ap: Object,
+    matrix: [f64; 6],
+    oc: Option<Object>,
 }
 
 impl Document {
     /// Flatten the named terminal fields (fully qualified names), or every
-    /// widget of the document when `names` is `None`.
+    /// widget of the document when `names` is `None`. Other annotations
+    /// are left alone; see [`Document::flatten_with`].
     pub fn flatten(&mut self, names: Option<&[String]>) -> Result<FlattenReport> {
+        let opts = FlattenOptions {
+            fields: names.map(<[String]>::to_vec),
+            annotations: AnnotFlatten::None,
+        };
+        Ok(self.flatten_with(&opts)?.fields)
+    }
+
+    /// Flatten widgets and, per `opts.annotations`, other annotations
+    /// (D61). Unknown field names throw `invalid-argument`.
+    pub fn flatten_with(&mut self, opts: &FlattenOptions) -> Result<FlattenSummary> {
         let located = self.located_fields()?;
-        let (targets, fields): (Option<BTreeSet<ObjId>>, Vec<ObjId>) = match names {
+        let (targets, fields): (Option<BTreeSet<ObjId>>, Vec<ObjId>) = match &opts.fields {
             None => (None, located.iter().map(|(id, _, _)| *id).collect()),
             Some(names) => {
                 let mut widgets = BTreeSet::new();
@@ -56,50 +142,141 @@ impl Document {
                 (Some(widgets), fields)
             }
         };
-
-        let mut report = FlattenReport::default();
+        let sel = match &opts.annotations {
+            AnnotFlatten::None => Sel::None,
+            AnnotFlatten::All => Sel::All,
+            AnnotFlatten::Subtypes(s) => Sel::Subtypes(s),
+        };
         let pages = self.page_tree()?.pages.clone();
-        for page in &pages {
+        let summary = self.flatten_pages(&pages, targets.as_ref(), &sel)?;
+        match (&opts.fields, targets) {
+            (None, _) => self.drop_acroform()?,
+            (Some(names), Some(_)) if !names.is_empty() => self.prune_fields(&fields)?,
+            _ => {}
+        }
+        Ok(summary)
+    }
+
+    /// Add `annot` to page `page` (0-based) and draw it into the page
+    /// content at once, leaving no annotation (D61's content mode). It
+    /// looks exactly as [`Document::add_annotation`] would show it.
+    ///
+    /// A page whose content uses a filter Quire can't decode is refused
+    /// (`unsupported`): viewers stop at such a stream, so a drawing after
+    /// it would not show. Add an annotation instead.
+    pub fn draw_annotation(&mut self, page: usize, annot: &Annotation) -> Result<()> {
+        if let Some(pg) = self.page_tree()?.pages.get(page)
+            && !self.content_decodable(&pg.dict)
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "page content uses a filter Quire can't decode; viewers would hide a drawing \
+                 after it, so add an annotation instead",
+            ));
+        }
+        let id = self.add_annotation(page, annot)?;
+        let pg = self
+            .page_tree()?
+            .pages
+            .get(page)
+            .cloned()
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "page vanished"))?;
+        let ids = BTreeSet::from([id]);
+        self.flatten_pages(&[pg], Some(&BTreeSet::new()), &Sel::Ids(&ids))?;
+        Ok(())
+    }
+
+    /// Whether every stream of the page's `/Contents` uses known filters.
+    fn content_decodable(&self, page: &Dict) -> bool {
+        let streams = match self.get_key(page, b"Contents") {
+            Ok(Object::Array(a)) => a.clone(),
+            Ok(Object::Null) | Err(_) => return true,
+            Ok(other) => vec![other.clone()],
+        };
+        streams.iter().all(|c| match self.resolve(c) {
+            Ok(Object::Stream(s)) => crate::filters::known(&s.dict),
+            _ => true,
+        })
+    }
+
+    /// Draw and remove, on `pages`, the widgets in `widgets` (every widget
+    /// when `None`) and the other annotations `sel` picks.
+    fn flatten_pages(
+        &mut self,
+        pages: &[Page],
+        widgets: Option<&BTreeSet<ObjId>>,
+        sel: &Sel<'_>,
+    ) -> Result<FlattenSummary> {
+        let mut summary = FlattenSummary::default();
+        for page in pages {
             let Ok(Object::Array(annots)) = self.get_key(&page.dict, b"Annots").cloned() else {
                 continue;
             };
-            let mut keep = Vec::with_capacity(annots.len());
-            let mut draws: Vec<(Object, [f64; 6])> = Vec::new();
+            let mut keep: Vec<(Object, Option<Dict>)> = Vec::with_capacity(annots.len());
+            let mut draws: Vec<Draw> = Vec::new();
+            let mut gone: BTreeSet<ObjId> = BTreeSet::new();
+            let mut popups: BTreeSet<ObjId> = BTreeSet::new();
             for a in annots {
                 let id = a.as_ref_id();
                 let Some(d) = self.resolve(&a).ok().and_then(Object::as_dict).cloned() else {
-                    keep.push(a);
+                    keep.push((a, None));
                     continue;
                 };
-                let is_widget = d.get(b"Subtype").and_then(Object::as_name) == Some(b"Widget");
-                let targeted = match (&targets, id) {
-                    (None, _) => is_widget,
-                    (Some(t), Some(id)) => t.contains(&id),
-                    (Some(_), None) => false,
+                let subtype = d
+                    .get(b"Subtype")
+                    .and_then(|s| self.resolve(s).ok())
+                    .and_then(Object::as_name)
+                    .unwrap_or_default()
+                    .to_vec();
+                let is_widget = subtype == b"Widget";
+                let report = if is_widget {
+                    let hit = match (widgets, id) {
+                        (None, _) => true,
+                        (Some(t), Some(id)) => t.contains(&id),
+                        (Some(_), None) => false,
+                    };
+                    hit.then_some(&mut summary.fields)
+                } else {
+                    sel.matches(id, &subtype)
+                        .then_some(&mut summary.annotations)
                 };
-                if !targeted {
-                    keep.push(a);
+                let Some(report) = report else {
+                    keep.push((a, Some(d)));
                     continue;
-                }
+                };
                 match self.placement(&d) {
-                    Some(p) => {
-                        draws.push(p);
+                    Some((ap, matrix)) => {
+                        let oc = d.get(b"OC").cloned();
+                        draws.push(Draw { ap, matrix, oc });
                         report.drawn = report.drawn.saturating_add(1);
                     }
                     None => report.removed = report.removed.saturating_add(1),
                 }
+                if !is_widget {
+                    gone.extend(id);
+                    popups.extend(d.get(b"Popup").and_then(Object::as_ref_id));
+                }
             }
-            if keep.len() == annots_len(self, page.id) {
+            // A flattened annotation's pop-up goes with it.
+            let before = keep.len();
+            keep.retain(|(a, d)| {
+                let id = a.as_ref_id();
+                let parent = d
+                    .as_ref()
+                    .filter(|d| d.get(b"Subtype").and_then(Object::as_name) == Some(b"Popup"))
+                    .and_then(|d| d.get(b"Parent"))
+                    .and_then(Object::as_ref_id);
+                !(id.is_some_and(|id| popups.contains(&id))
+                    || parent.is_some_and(|p| gone.contains(&p)))
+            });
+            let dropped_popups = keep.len() != before;
+            if draws.is_empty() && !dropped_popups && keep.len() == annots_len(self, page.id) {
                 continue;
             }
+            let keep = keep.into_iter().map(|(a, _)| a).collect();
             self.rewrite_page(page.id, &page.dict, keep, draws)?;
         }
-
-        match targets {
-            None => self.drop_acroform()?,
-            Some(_) => self.prune_fields(&fields)?,
-        }
-        Ok(report)
+        Ok(summary)
     }
 
     /// Terminal fields as (id, qualified name, widgets).
@@ -190,7 +367,7 @@ impl Document {
         page: ObjId,
         inherited: &Dict,
         keep: Vec<Object>,
-        draws: Vec<(Object, [f64; 6])>,
+        draws: Vec<Draw>,
     ) -> Result<()> {
         let Some(mut pd) = self.get(page)?.as_dict().cloned() else {
             return Ok(());
@@ -198,7 +375,17 @@ impl Document {
         if keep.is_empty() {
             pd.remove(b"Annots");
         } else {
-            pd.insert(Name::from("Annots"), Object::Array(keep));
+            match pd.get(b"Annots") {
+                // An indirect array is rewritten in place so other
+                // references to it stay valid.
+                Some(Object::Ref(r)) => {
+                    let r = *r;
+                    self.set(r, Object::Array(keep));
+                }
+                _ => {
+                    pd.insert(Name::from("Annots"), Object::Array(keep));
+                }
+            }
         }
         if !draws.is_empty() {
             let mut res = self
@@ -207,48 +394,105 @@ impl Document {
                 .and_then(Object::as_dict)
                 .cloned()
                 .unwrap_or_default();
-            let mut xo = res
-                .get(b"XObject")
-                .and_then(|x| self.resolve(x).ok())
-                .and_then(Object::as_dict)
-                .cloned()
-                .unwrap_or_default();
-            let mut body = String::from("\nQ\n");
-            let mut k = 0u32;
-            for (ap, m) in draws {
-                let ap = self.as_form(ap)?;
-                let name = loop {
-                    k = k.saturating_add(1);
-                    let n = format!("QFlat{k}");
-                    if xo.get(n.as_bytes()).is_none() {
-                        break n;
-                    }
-                };
-                xo.insert(Name::from(name.as_str()), ap);
-                body.push_str("q ");
-                for v in m {
-                    body.push_str(&fmt(v));
-                    body.push(' ');
+            let sub = |doc: &Document, res: &Dict, key: &[u8]| {
+                res.get(key)
+                    .and_then(|x| doc.resolve(x).ok())
+                    .and_then(Object::as_dict)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut xo = sub(self, &res, b"XObject");
+            let mut props = sub(self, &res, b"Properties");
+            let free = |d: &Dict, prefix: &str, k: &mut u32| loop {
+                *k = k.saturating_add(1);
+                let n = format!("{prefix}{k}");
+                if d.get(n.as_bytes()).is_none() {
+                    break n;
                 }
-                body.push_str(&format!("cm /{name} Do Q\n"));
+            };
+
+            let mut contents: Vec<Object> = match pd.get(b"Contents") {
+                Some(c @ Object::Ref(_)) => match self.resolve(c)? {
+                    Object::Array(a) => a.clone(),
+                    _ => vec![c.clone()],
+                },
+                Some(Object::Array(a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            // Reuse an earlier flatten's wrap: the closing `Q` and the
+            // draws after it are the last stream, so new draws join it.
+            let mut body = match self.flattened_tail(&contents) {
+                Some(tail) => {
+                    contents.pop();
+                    tail
+                }
+                None => {
+                    contents.insert(0, Object::Ref(self.add(owned_stream(b"q\n".to_vec()))?));
+                    b"\nQ\n".to_vec()
+                }
+            };
+            let (mut kx, mut kp) = (0u32, 0u32);
+            for Draw { ap, matrix, oc } in draws {
+                let ap = self.as_form(ap)?;
+                let name = free(&xo, "QFlat", &mut kx);
+                xo.insert(Name::from(name.as_str()), ap);
+                let mut line = String::new();
+                let tag = oc.map(|oc| {
+                    let tag = free(&props, "QOC", &mut kp);
+                    props.insert(Name::from(tag.as_str()), oc);
+                    tag
+                });
+                if let Some(tag) = &tag {
+                    line.push_str(&format!("/OC /{tag} BDC "));
+                }
+                line.push_str("q ");
+                for v in matrix {
+                    line.push_str(&fmt(v));
+                    line.push(' ');
+                }
+                line.push_str(&format!("cm /{name} Do Q"));
+                if tag.is_some() {
+                    line.push_str(" EMC");
+                }
+                line.push('\n');
+                body.extend_from_slice(line.as_bytes());
             }
             res.insert(Name::from("XObject"), Object::Dict(xo));
-            pd.insert(Name::from("Resources"), Object::Dict(res));
-
-            let mut contents = vec![Object::Ref(self.add(owned_stream(b"q\n".to_vec()))?)];
-            match pd.get(b"Contents") {
-                Some(c @ Object::Ref(_)) => match self.resolve(c)? {
-                    Object::Array(a) => contents.extend(a.iter().cloned()),
-                    _ => contents.push(c.clone()),
-                },
-                Some(Object::Array(a)) => contents.extend(a.iter().cloned()),
-                _ => {}
+            if !props.is_empty() {
+                res.insert(Name::from("Properties"), Object::Dict(props));
             }
-            contents.push(Object::Ref(self.add(owned_stream(body.into_bytes()))?));
+            pd.insert(Name::from("Resources"), Object::Dict(res));
+            contents.push(Object::Ref(self.add(owned_stream(body))?));
             pd.insert(Name::from("Contents"), Object::Array(contents));
         }
         self.set(page, Object::Dict(pd));
         Ok(())
+    }
+
+    /// The bytes of `contents`' last stream when an earlier flatten wrote
+    /// it: the first stream is `q` alone, and the last is a `Q` followed
+    /// only by appearance draws. New draws can then be appended to it
+    /// without wrapping the page again.
+    fn flattened_tail(&self, contents: &[Object]) -> Option<Vec<u8>> {
+        let (first, last) = (contents.first()?, contents.last()?);
+        if contents.len() < 2 {
+            return None;
+        }
+        let bytes = |o: &Object| match self.resolve(o).ok()? {
+            Object::Stream(s) => self.decoded(s).ok(),
+            _ => None,
+        };
+        if bytes(first)?.trim_ascii() != b"q" {
+            return None;
+        }
+        let tail = bytes(last)?;
+        let ops = crate::content::parse(&tail);
+        let (head, rest) = ops.split_first()?;
+        let ok = head.operator() == b"Q"
+            && rest
+                .iter()
+                .all(|o| matches!(o.operator(), b"q" | b"Q" | b"cm" | b"Do" | b"BDC" | b"EMC"));
+        ok.then_some(tail)
     }
 
     /// `ap` as a reference to a form XObject (adds `/Subtype /Form` where

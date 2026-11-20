@@ -6,7 +6,10 @@
     clippy::arithmetic_side_effects
 )]
 
-use quire_pdf::{AnnotKind, Annotation, Document, ErrorKind, Object, OpenOptions, SaveOptions};
+use quire_pdf::{
+    AnnotFlatten, AnnotKind, Annotation, Document, ErrorKind, FlattenOptions, FlattenReport,
+    FlattenSummary, Object, OpenOptions, SaveOptions,
+};
 
 fn build(bodies: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -195,4 +198,178 @@ fn errors() {
         e(d.add_annotation(0, &Annotation::new(AnnotKind::Polygon(vec![(0.0, 0.0)])))),
         ErrorKind::InvalidArgument
     );
+}
+
+/// The page's content, every stream joined.
+fn content(doc: &Document) -> String {
+    let p = &doc.pages().unwrap()[0];
+    String::from_utf8_lossy(&quire_pdf::content::write(&doc.page_ops(p).unwrap())).into_owned()
+}
+
+fn has_annots(doc: &Document) -> bool {
+    let p = &doc.pages().unwrap()[0];
+    matches!(doc.get_key(&p.dict, b"Annots"), Ok(Object::Array(_)))
+}
+
+#[test]
+fn draw_annotation_into_content() {
+    let mut d = doc("");
+    let mut a = Annotation::new(AnnotKind::Square([10.0, 10.0, 60.0, 40.0]));
+    a.opacity = 0.5;
+    d.draw_annotation(0, &a).unwrap();
+    assert!(!has_annots(&d));
+    let c = content(&d);
+    assert!(c.contains("/QFlat1 Do"), "{c}");
+    // The appearance is the one add_annotation writes, opacity included.
+    let p = &d.pages().unwrap()[0];
+    let res = d.get_key(&p.dict, b"Resources").unwrap().as_dict().unwrap();
+    let xo = d.get_key(res, b"XObject").unwrap().as_dict().unwrap();
+    let Object::Stream(s) = d.get_key(xo, b"QFlat1").unwrap() else {
+        panic!()
+    };
+    let ap = String::from_utf8_lossy(&d.decoded(s).unwrap()).into_owned();
+    assert!(ap.contains("/A0 gs") && ap.contains(" re\n"), "{ap}");
+
+    // Many overlays reuse one wrap instead of nesting `q` per draw.
+    for i in 0..40 {
+        let f = f64::from(i);
+        d.draw_annotation(0, &Annotation::new(AnnotKind::Line((f, 0.0), (f, 100.0))))
+            .unwrap();
+    }
+    let back = reopen(&d);
+    assert!(!has_annots(&back));
+    let c = content(&back);
+    assert_eq!(c.matches("/QFlat").count(), 41);
+    let ops = back.page_ops(&back.pages().unwrap()[0]).unwrap();
+    let (mut depth, mut max) = (0i32, 0i32);
+    for o in &ops {
+        match o.operator() {
+            b"q" => depth += 1,
+            b"Q" => depth -= 1,
+            _ => {}
+        }
+        max = max.max(depth);
+    }
+    assert_eq!(depth, 0);
+    assert!(max <= 2, "q nesting {max}");
+    // A plain annotation added afterwards still works.
+    let mut back = back;
+    back.add_annotation(0, &Annotation::new(AnnotKind::Note((5.0, 5.0))))
+        .unwrap();
+    assert_eq!(annots(&back).len(), 1);
+}
+
+#[test]
+fn draw_annotation_errors() {
+    let mut d = doc("");
+    let a = Annotation::new(AnnotKind::Note((0.0, 0.0)));
+    let e = d.draw_annotation(3, &a).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+    let e = d
+        .draw_annotation(0, &Annotation::new(AnnotKind::Polygon(vec![(0.0, 0.0)])))
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+}
+
+#[test]
+fn draw_annotation_refuses_unknown_filter() {
+    let mut d = Document::open(
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents [4 0 R]>>",
+            "<</Length 3 /Filter /Bogus>>\nstream\nabc\nendstream",
+        ]),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let a = Annotation::new(AnnotKind::Square([0.0, 0.0, 10.0, 10.0]));
+    let e = d.draw_annotation(0, &a).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert!(!has_annots(&d));
+    // Annotation mode still works.
+    d.add_annotation(0, &a).unwrap();
+    assert_eq!(annots(&d).len(), 1);
+}
+
+fn mixed() -> Document {
+    let ap = "0 0 1 rg 0 0 10 10 re f";
+    Document::open(
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R \
+             /Annots [5 0 R 6 0 R 7 0 R 8 0 R 11 0 R]>>",
+            "<</Length 9>>\nstream\n1 0 0 1 0\nendstream",
+            "<</Type /Annot /Subtype /Square /Rect [10 10 30 30] /AP <</N 9 0 R>> \
+             /Popup 6 0 R /OC 10 0 R>>",
+            "<</Type /Annot /Subtype /Popup /Rect [50 50 90 90] /Parent 5 0 R>>",
+            "<</Type /Annot /Subtype /Link /Rect [0 0 5 5] /A <</S /URI /URI (https://example.com)>>>>",
+            "<</Type /Annot /Subtype /Ink /F 2 /Rect [0 0 10 10] /AP <</N 9 0 R>>>>",
+            &format!(
+                "<</Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {}>>\nstream\n{ap}\nendstream",
+                ap.len()
+            ),
+            "<</Type /OCG /Name (Layer)>>",
+            "<</Type /Annot /Subtype /Circle /Rect [100 100 120 120]>>",
+        ]),
+        OpenOptions::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn flatten_all_annotations() {
+    let mut d = mixed();
+    let mut o = FlattenOptions::default();
+    o.annotations = AnnotFlatten::All;
+    let r = d.flatten_with(&o).unwrap();
+    assert_eq!(r.fields, FlattenReport::default());
+    // Square drawn; Ink (hidden) and Circle (no appearance) removed.
+    assert_eq!(
+        r.annotations,
+        FlattenReport {
+            drawn: 1,
+            removed: 2
+        }
+    );
+    let left: Vec<String> = annots(&d).iter().map(subtype).collect();
+    assert_eq!(left, ["Link"]);
+    let c = content(&d);
+    assert!(c.contains("/OC /QOC1 BDC"), "{c}");
+    assert!(c.contains("EMC"), "{c}");
+    let back = reopen(&d);
+    let p = &back.pages().unwrap()[0];
+    let res = back
+        .get_key(&p.dict, b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let props = back.get_key(res, b"Properties").unwrap().as_dict().unwrap();
+    assert!(props.get(b"QOC1").is_some());
+}
+
+#[test]
+fn flatten_by_subtype() {
+    let mut d = mixed();
+    let mut o = FlattenOptions::default();
+    o.annotations = AnnotFlatten::Subtypes(vec!["Ink".into(), "Link".into(), "Widget".into()]);
+    let r = d.flatten_with(&o).unwrap();
+    assert_eq!(
+        r.annotations,
+        FlattenReport {
+            drawn: 0,
+            removed: 1
+        }
+    );
+    let left: Vec<String> = annots(&d).iter().map(subtype).collect();
+    assert_eq!(left, ["Square", "Popup", "Link", "Circle"]);
+    // Nothing drawn: the content is untouched.
+    assert_eq!(content(&d).trim(), "1 0 0 1 0");
+
+    // The default flattens no annotations.
+    let mut d = mixed();
+    let r = d.flatten_with(&FlattenOptions::default()).unwrap();
+    assert_eq!(r, FlattenSummary::default());
+    assert_eq!(annots(&d).len(), 5);
 }

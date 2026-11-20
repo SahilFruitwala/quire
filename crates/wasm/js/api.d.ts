@@ -140,12 +140,17 @@ export class Pdf implements Disposable {
   fill(values: Record<string, string | boolean | string[]>): void;
   /**
    * Draw form widgets' appearances into the page content and remove the
-   * widgets and fields: all of them, or the fields named in `fields`.
-   * Hidden widgets and widgets without an appearance are removed without
-   * drawing. Other annotations are untouched; `/AcroForm` goes when no
-   * field is left. Unknown names throw `invalid-argument`.
+   * widgets and fields: all of them, or the fields named in `fields`
+   * (`[]` for none). Hidden widgets and widgets without an appearance are
+   * removed without drawing; `/AcroForm` goes when no field is left.
+   * Unknown names throw `invalid-argument`.
+   *
+   * `annotations` also flattens other annotations (D61): `true` for all,
+   * or a list of subtypes (`["Square", "Ink"]`); default `false`. A
+   * flattened annotation's pop-up goes with it; links and pop-ups are
+   * never drawn. The top-level counts are widgets.
    */
-  flatten(opts?: { fields?: string[] }): { drawn: number; removed: number };
+  flatten(opts?: { fields?: string[]; annotations?: boolean | string[] }): FlattenReport & { annotations: FlattenReport };
   /**
    * Place a JPEG or PNG image on page `page` (0-based) in `rect`
    * (`[x0, y0, x1, y1]` in displayed-page coordinates, as for `redact`),
@@ -171,7 +176,9 @@ export class Pdf implements Disposable {
   /**
    * Add a markup annotation with a generated appearance to page `page`
    * (0-based). Coordinates are PDF points in the page's default user
-   * space (origin bottom-left of the media box, before rotation).
+   * space (origin bottom-left of the media box, before rotation). With
+   * `mode: "content"` the same appearance is drawn into the page content
+   * and no annotation is left (D61).
    */
   addAnnotation(page: number, spec: AnnotationSpec): void;
   /**
@@ -276,6 +283,16 @@ export interface AnnotationCommon {
   contents?: string;
   /** Modification date: a `Date` (written in UTC) or a PDF date string. */
   date?: Date | string;
+  /** "annotation" (default) adds an annotation; "content" draws it into the page (D61). */
+  mode?: "annotation" | "content";
+}
+
+/** Counts from `Pdf.flatten`. */
+export interface FlattenReport {
+  /** Drawn into the page content. */
+  drawn: number;
+  /** Removed without drawing (hidden, or no appearance). */
+  removed: number;
 }
 
 /** What `Pdf.redact` removed. */

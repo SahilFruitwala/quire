@@ -49,7 +49,7 @@ pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 pub use fill::{FieldInfo, FieldKind, FieldValue};
-pub use flatten::FlattenReport;
+pub use flatten::{AnnotFlatten, FlattenOptions, FlattenReport, FlattenSummary};
 pub use images::{ImageJob, ImageOptions, run_image_job};
 pub use limits::Limits;
 pub use merge::{MergeInput, MergeOptions, merge, merge_with};
