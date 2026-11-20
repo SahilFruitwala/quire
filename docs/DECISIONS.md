@@ -705,5 +705,59 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 
   - Quire is faster on all 134 edits (median 0.33× MuPDF's time, at most 0.69×). Reading is roughly even: the totals are dominated by open, and MuPDF's include PyMuPDF's per-call overhead.
 
+## D61 — Overlays: annotations, with an opt-in content mode (#101)
+Decided 2026-11-20. Amends D31 and D32.
+- **Problem:** filemite draws its overlays (text, check/cross, rectangle and ellipse, highlight, line, pen, step numbers) into the page content. `addAnnotation` (D32) only writes annotations, which viewers let users move or delete and some tools drop.
+- **API:** JS `pdf.addAnnotation(page, { ...spec, mode })` takes `mode: "annotation"` (default, unchanged) or `"content"`. It still returns nothing. `annotation` stays the default because changing it would break 1.x callers (D44). This matches `placeImage`'s modes (D53), but `placeImage` defaults to `content`.
+  - In Rust, `Annotation` isn't `#[non_exhaustive]` and `add_annotation` returns the new `ObjId`, so a field or a mode would be a breaking change. Content mode is a new method instead: `Document::draw_annotation(page, &Annotation) -> Result<()>`.
+- **How content mode works:** it builds the same annotation and `/AP /N` as annotation mode, then flattens it through the same path as below. There is one appearance generator for both modes, so a content overlay looks exactly like the annotation would. Coordinates stay as D32 has them: default user space, before `/Rotate`.
+- **Flatten existing annotations:** flattening (D31) gets an option for annotations that aren't widgets. In Rust, `flatten(names)` is kept and a new `flatten_with(&FlattenOptions)` takes `FlattenOptions { fields, annotations }`, marked `#[non_exhaustive]` with a `Default`. In JS it's `pdf.flatten({ fields, annotations })`. `annotations` is `false` (default, widgets only), `true`, or a list of subtypes. Each annotation's normal appearance (honouring `/AS`) is drawn as a form XObject mapped onto `/Rect`, the same way widgets are (§12.5.5). Hidden or no-view annotations (`/F` bits 2 and 6) and annotations without an appearance are removed without drawing. A flattened annotation's `/Popup` is removed with it. `/Link` annotations are never drawn and are left in place, since they carry behaviour, not marks. The report counts drawn and removed annotations separately from widgets.
+- **Not Quire's job:** check marks, crosses and step numbers aren't PDF annotation types. filemite builds them from existing kinds (ink for check and cross, circle plus free text for step numbers), so Quire's annotation set stays to real PDF types.
+- **Follow-up:** implementing this is a task under #135, which also lists, edits and deletes existing annotations.
+
+## D62 — Render pipeline: device, display list, pixmap (#112)
+Decided 2026-11-20. Design for umbrella #79 under D45; it sets the shape that #113–#124 fill in. Clean room (D7): ISO 32000, papers and permissive code only. MuPDF and pdf.js are black boxes in the gate (#124).
+- **Build, not borrow (D8):** Quire writes its own rasteriser and compositor rather than using tiny-skia. PDF needs nonzero and even-odd fills, dashed strokes, arbitrary clip paths, the 16 blend modes, isolated and knockout groups, luminosity soft masks, and later overprint. Owning all of it avoids working around another library's model and keeps the WASM size under our control (D6, < 2 MB). Existing borrows still apply: `ttf-parser` for TrueType and CFF outlines, and `zune-jpeg` for JPEG.
+- **Layers:**
+  1. **Interpreter** (#113): drives a `Device` from a page's content. It builds on `content::StateTracker` and `walk_page` (D46) and on glyph geometry (D47), adding colour spaces, shadings, patterns, images, groups and soft masks. It resolves resources once (fonts, decoded images, functions) and passes them to the device as shared handles (`Rc`).
+  2. **`Device` trait** in `quire_pdf::render`, with every coordinate given in page space plus a CTM:
+     - `fill_path(path, rule, ctm, paint)` and `stroke_path(path, stroke, ctm, paint)`
+     - `clip_path(path, rule, ctm)`, `clip_stroke`, `clip_text` and `pop_clip`
+     - `fill_text(run, ctm, paint)`: a glyph run with font handle, glyph ids, positions and render mode
+     - `fill_image(image, ctm, alpha)` and `fill_image_mask(mask, ctm, paint)`
+     - `fill_shading(shading, ctm, alpha)`
+     - `begin_group(bbox, isolated, knockout, blend, alpha)` and `end_group`
+     - `begin_mask(bbox, luminosity, backdrop)` and `end_mask`
+     - `begin_tile` and `end_tile` for tiling patterns
+
+     A paint is a colour space and its components plus alpha and blend mode, and the device converts the colour itself. This keeps SVG (#144) and other non-raster devices free of the raster colour pipeline.
+  3. **Devices:** `DrawDevice` renders to a pixmap and `ListDevice` records a display list. Later devices are `SvgDevice` (#144) and a bounds device for hit-testing and the text work in #126.
+- **Display list:** opt-in.
+  - `renderPage` interprets straight into a `DrawDevice`, which is the fastest and lowest-memory path for a one-off render.
+  - A display list records the device calls once (Rust `Document::display_list(page)`, JS `pdf.displayList(page)`, a handle with `render(opts)` and `free()`), shares resource handles, and can be replayed at any scale, rotation or clip. This serves thumbnails, then a preview, then zoom.
+  - The list is immutable and doesn't borrow the `Document`, so editing the document doesn't invalidate it, but it shows the page as it was recorded.
+- **Rasteriser** (#114): anti-aliased coverage with per-cell area accumulation over sparse scanlines, with nonzero and even-odd rules and a fast path for rectangles. Strokes become fill outlines through our own stroker (joins, caps, miter limit, dashes, and hairlines for zero width). Clips are coverage masks, with a rectangle fast path. Groups and soft masks draw into offscreen pixmaps sized to the clipped bbox. Compositing is premultiplied 8-bit. Precision is revisited only if the gate (#124) shows banding.
+- **Pixmap:** `Pixmap { width, height, format, stride, data }`, where `format` is `Gray`, `GrayAlpha`, `Rgb` or `Rgba` (8 bits per channel).
+  - Output is non-premultiplied, so JS `Rgba` goes straight into `ImageData`.
+  - The background is white by default. `transparent: true` keeps alpha instead (formats with alpha only).
+  - CMYK and other device colours are converted to sRGB at paint time: a naive formula until colour management (#119).
+  - CMYK pixmaps and overprint simulation are not planned (D45 leaves printer outputs out). They can be added later as new `format` values without changing the API.
+- **Threading:** each render runs on one thread, and the core stays synchronous (D9). Parallelism comes from rendering different pages in several workers, the same pattern as the D43 pool. Each worker opens its own copy of the document, which costs memory per worker, and hosts need no cross-origin isolation.
+  - *Future alternative:* WASM shared-memory threads (`wasm-bindgen-rayon`), splitting one page into bands. That needs COOP/COEP on every host page, a nightly toolchain and a second threaded build (the reasons D43 rejected it). Revisit if single large renders (600 dpi scans, poster-size pages) dominate the gate's slow cases. Native bindings (#145, #146) may use threads behind a cargo feature without that cost.
+- **Limits** (D10, D14), new fields on `Limits`. Going over a limit is an `ErrorKind::Limit` error, not a silent partial render.
+  - `max_render_bytes`: final plus offscreen pixmaps, default 256 MiB.
+  - `max_display_list_bytes`: default 256 MiB.
+  - Glyph cache: LRU, 32 MiB per document.
+  - `max_group_depth`: default 64.
+  - Tiling pattern cells per fill: default 1,000,000.
+  - Content nesting reuses the form-XObject depth guard (D46).
+- **JS shape:** `pdf.renderPage(page, opts)`, with the same `opts` for `displayList(...).render(opts)`. It returns `{ width, height, stride, format, data: Uint8Array }`.
+  - **Size:** `scale` (default 1, meaning 72 dpi), or `dpi`, or `width` and/or `height` to fit.
+  - **Area:** `clip: [x0, y0, x1, y1]` renders a viewport or tile. It is in displayed-page coordinates, as in D52: CropBox, after `/Rotate`, scaled by `/UserUnit`, y down.
+  - **Appearance:** `rotate` (an extra 0, 90, 180 or 270) and `annotations` (default `true`, meaning normal appearances per #122, with forms drawn as viewers show them).
+  - **Pixels:** `format` (default `"rgba"`), `background` and `transparent`.
+  - **Encoded output** (`encode: "png" | "jpeg"`, `quality`) is #123. There is no progress or cancel inside a render: a sync call in a worker is cancelled by terminating the worker (D9).
+- **Order:** #113 interpreter and #114 rasteriser (path-only pages render, with a `DrawDevice` and a minimal gate); then #115 fonts and #117 images, which make most real pages readable; then #116, #118 and #119–#122; then #123 output and #124 gate.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
