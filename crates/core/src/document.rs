@@ -284,6 +284,12 @@ impl Document {
     }
 
     /// Whether the source file was encrypted (and has been decrypted).
+    /// A classic xref section of the source marked object 0 in use (see
+    /// `Diagnostics::object_zero_in_use`).
+    pub(crate) fn object_zero_in_use(&self) -> bool {
+        self.diag.borrow().object_zero_in_use
+    }
+
     pub fn was_encrypted(&self) -> bool {
         self.crypt.is_some()
     }

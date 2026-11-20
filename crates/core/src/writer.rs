@@ -232,6 +232,11 @@ impl Document {
         if self.was_encrypted() {
             return unsupported("incremental save of an encrypted document is not supported");
         }
+        if self.object_zero_in_use() {
+            return unsupported(
+                "incremental save of a document whose cross-reference table marks object 0 in use is not supported",
+            );
+        }
         if self.xref().reconstructed {
             return unsupported(
                 "incremental save of a document whose cross-reference table was rebuilt is not supported",
