@@ -264,7 +264,7 @@ export class Pdf {
   }
 
   /**
-   * The outline (bookmarks, D59) as a tree of `{ id, title, open, bold,
+   * The outline (bookmarks, D60) as a tree of `{ id, title, open, bold,
    * italic, color?, children }` items, each with `page` (0-based) and
    * `view`, `uri`, `other: true` (a target Quire keeps but does not
    * model), or none of these.

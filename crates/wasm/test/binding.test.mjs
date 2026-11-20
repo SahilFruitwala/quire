@@ -284,7 +284,7 @@ test("metadata: read, set, round trip (D54)", () => {
   assert.throws(() => { back.metadata = { title: 3 }; }, { code: "invalid-argument" });
 });
 
-test("outline: read, edit, round trip (D59)", () => {
+test("outline: read, edit, round trip (D60)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R /Outlines 6 0 R>>",
     "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 300]>>",

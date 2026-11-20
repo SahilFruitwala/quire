@@ -1,4 +1,4 @@
-//! Document outline (bookmarks): read the tree and replace it (D59, #129).
+//! Document outline (bookmarks): read the tree and replace it (D60, #129).
 //!
 //! The tree is read whole and written whole, like metadata (D54): inserting,
 //! deleting, moving or retitling items is an edit of the returned tree

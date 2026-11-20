@@ -166,7 +166,7 @@ impl RawPdf {
         self.doc_mut()?.set_metadata(&m).map_err(js_err)
     }
 
-    /// The outline as a JSON array string (D59): each item has `id`,
+    /// The outline as a JSON array string (D60): each item has `id`,
     /// `title`, `open`, `bold`, `italic`, `children`, optionally `color`,
     /// and one of `page` + `view`, `uri` or `other`.
     #[wasm_bindgen(js_name = outlineJson)]
@@ -177,7 +177,7 @@ impl RawPdf {
         Ok(s)
     }
 
-    /// Replace the outline (D59). Items arrive flattened in preorder:
+    /// Replace the outline (D60). Items arrive flattened in preorder:
     /// `levels` is each item's depth; `ids` the source object number or
     /// NaN; `flags` bit 0 open, 1 bold, 2 italic, 3 has colour; `colors`
     /// three per item; `kinds` 0 none, 1 page, 2 URI, 3 other; `views`
@@ -1177,7 +1177,7 @@ fn json_str(s: &mut String, v: &str) {
     s.push('"');
 }
 
-/// Outline items as a JSON array (D59).
+/// Outline items as a JSON array (D60).
 fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
     let opt = |s: &mut String, v: Option<f64>| match v {
         Some(x) => {

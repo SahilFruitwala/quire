@@ -1,6 +1,6 @@
 #![no_main]
 //! Opening a document and resolving / decoding every object must never panic.
-//! An outline read from it can always be written back (D59).
+//! An outline read from it can always be written back (D60).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, Limits, Object, OpenOptions};
 

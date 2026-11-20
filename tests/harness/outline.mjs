@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Outline gate (D59, #129). For every tier-A and tier-B file (or tier C
+// Outline gate (D60, #129). For every tier-A and tier-B file (or tier C
 // with --tier c) that has an outline:
 //  1. read: Quire's `pdf.outline` against pdf.js `getOutline()`, item by
 //     item in preorder (title, destination page, URI, bold, italic, colour,

@@ -423,7 +423,7 @@ export type OutlineView =
   | { type: "FitBH"; top: number | null }
   | { type: "FitBV"; left: number | null };
 
-/** An outline item (D59). At most one of `page`, `uri` and `other` is set. */
+/** An outline item (D60). At most one of `page`, `uri` and `other` is set. */
 export interface OutlineItem {
   /** The source item (an object number); keep it when writing back. */
   id?: number;
