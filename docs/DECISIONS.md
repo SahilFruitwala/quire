@@ -653,5 +653,37 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - Quire's nested items are exactly a plain merge's outline in all 45 merges, so bookmarks lose nothing. The 103 items a merge drops are D24 behaviour: 50 have no destination and no kept children; 34 are wkhtmltopdf page-number destinations (`[0 /XYZ …]`, see D56), which merge's destination resolver treats as lost; 19 point at page objects outside the page tree (0000485: an orphaned page under a `/Pages` node that is not in the tree), which pdf.js resolves through `/Parent` and Quire does not. 6 items that look misplaced are matching artefacts on repeated titles ("Sheet1") in tier-C 0000522.
 - **Benchmark (45 merges of three, open + merge + full save, best of 3; Quire WASM in Node 22, MuPDF native through Python), on the 43 both write:** Quire 2,493 ms without bookmarks and 2,481 ms with them (no measurable cost); MuPDF 3,143 ms without and 3,478 ms with `set_toc`.
 
+## D59 — Outline read and edit (#129)
+- **What:** `Document::outline()` returns the tree as `OutlineItem`s (title, target, open, bold, italic, colour, children, source `id`); `set_outline(&[OutlineItem])` replaces it, and `[]` removes it. JS `pdf.outline` get/set, the same tree as plain objects. Insert, delete, move, retitle and retarget are edits of the tree that was read, the same pattern as `pdf.metadata` (D54). `OutlineItem` and `OutlineTarget` are `#[non_exhaustive]`, so fields and target kinds can be added later.
+- **Targets:** `Page { page, view }` (0-based, like `pageInfo`; `view` is one of the eight §12.3.2.2 forms in default user space, with `null`s kept), `Uri`, `None`, or `Other`, which covers any other action (named, remote, launch, JavaScript …) or a destination that names no page of the document. A target is read from `/Dest` or a GoTo `/A`, including named destinations (the catalog `/Dests` dictionary and the `/Names /Dests` tree) and page-number destinations (D56). `Other` can't be created; on write it keeps what the item had. In JS, a page target has `page` and `view` (default `Fit`), and the others have `uri` or `other: true`.
+- **Writing keeps what isn't modelled:** an item with an `id` starts from its source dictionary, so `/SE`, other `/F` bits and unknown keys survive. A title, target or colour equal to the source's keeps its original bytes, so a named destination stays named and an untouched title isn't re-encoded. Items reuse their object ids, new items get new ones, and dropped items become unreachable. `/Count` is recomputed (positive when open, only on items with children; `open` is read as false on a leaf). A tree equal to the current one is not an edit, so an incremental save stays empty.
+- **Validation before any edit:** page in range, finite view numbers (zoom ≥ 0), colour in 0–1, an `id` must be an item of this document's outline and used once, `Other` only on an item read with it, depth ≤ 256. A failed call leaves the document unchanged. The reader cuts loops and repeats, reads at most 1,000,000 items and 256 levels, and reads a negative `/XYZ` zoom as `null`, so anything read can be written back (checked by the `document` fuzz target).
+- **PDFDocEncoding (fix, also affects D54 metadata and form values):** text strings without a byte-order mark were decoded as Latin-1. PDFDocEncoding differs at 0x18–0x1F and 0x80–0xA0 (dashes, curly quotes, €, ligatures …), so "Yang–Baxter" came back with a control character. These bytes are now decoded per ISO 32000-1 Annex D.2. When encoding, 0xAD (undefined in PDFDocEncoding) now forces UTF-16. The gate found 6 tier-C files with titles misread this way.
+- **Gate:** `tests/harness/outline.mjs` (in CI on tiers A + B). It compares Quire's read with pdf.js `getOutline()` item by item (title, page, URI, bold, italic, colour, open). Then it reverses the top level, retitles the first item, adds one, and checks that pdf.js reads back exactly that tree after a full and an incremental save, with kept actions unchanged.
+
+  | | Files with an outline | Read matches pdf.js | Full save | Incremental save |
+  |---|---|---|---|---|
+  | Tiers A + B | 28 (294 items) | 28 | 28 | 19 (9 repaired or encrypted: unsupported) |
+  | Tier C | 107 (5,300 items) | 107 | 107 | 106 (1 unsupported) |
+
+  - One tier-C item (0000485) has no destination, only `/SE`. pdf.js goes to the structure element's page, but ISO 32000 gives `/SE` no destination, so Quire reads `None`. The key is kept on write, so pdf.js behaves the same afterwards.
+- **Comparison (black box, D7/D18; MuPDF 1.28.6 via PyMuPDF outside this repo):** the same edit through MuPDF's usual recipe (`get_toc`, then `set_toc` with the top level reversed, one item retitled and one appended), on the 135 corpus and tier-C files with an outline. Outputs were read back with pdf.js and items matched by title and level.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Edits written | 135 | 134 (append-xref-loop: no output) |
+  | Items with the right title, level and page | 5,594 of 5,594 | 5,469 of 5,583 |
+  | Non-page actions kept | 2 of 2 | 0 of 2 |
+
+  - Most of MuPDF's misses are titles changed on the way through, in the 10 files whose read-back differs: a no-break space is written as byte 0xA0, which is € in PDFDocEncoding ("1.€Het Handvest"), and line breaks come back as "·". It also gives items with no destination one to page 1 (0000776: 11 items). Passing `get_toc(simple=False)` entries does worse (5,146 items right): `set_toc` drops their named destinations.
+- **Benchmark (best of 3; Quire WASM in Node 22, MuPDF native through Python):**
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Open + read outline, 1,249 files both open | 530 ms | 497 ms |
+  | Open + edit + full save, 134 files both write | 1,560 ms | 4,332 ms |
+
+  - Quire is faster on all 134 edits (median 0.33× MuPDF's time, at most 0.69×). Reading is roughly even: the totals are dominated by open, and MuPDF's include PyMuPDF's per-call overhead.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

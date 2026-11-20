@@ -118,6 +118,14 @@ export class Pdf implements Disposable {
    */
   get metadata(): Metadata;
   set metadata(m: MetadataInput);
+  /**
+   * The outline (bookmarks) as a tree. Setting it replaces the whole
+   * outline (`[]` removes it): insert, delete, move or retitle items by
+   * editing the tree you read. Items keep their `id` so what Quire does
+   * not model (other actions, structure links) is kept.
+   */
+  get outline(): OutlineItem[];
+  set outline(items: OutlineItemInput[]);
   /** Interactive form fields, in form order. */
   readonly fields: Field[];
   /**
@@ -399,6 +407,57 @@ export interface Metadata {
 export type MetadataInput = {
   [K in keyof Metadata]?: K extends "creationDate" | "modDate" ? string | Date | null : string | null;
 };
+
+/**
+ * How a destination page is shown (ISO 32000-1 Table 151). Coordinates are
+ * PDF points in the page's default user space; `null` keeps the viewer's
+ * current value. `zoom` 1 is 100%.
+ */
+export type OutlineView =
+  | { type: "XYZ"; left: number | null; top: number | null; zoom: number | null }
+  | { type: "Fit" }
+  | { type: "FitH"; top: number | null }
+  | { type: "FitV"; left: number | null }
+  | { type: "FitR"; left: number; bottom: number; right: number; top: number }
+  | { type: "FitB" }
+  | { type: "FitBH"; top: number | null }
+  | { type: "FitBV"; left: number | null };
+
+/** An outline item (D59). At most one of `page`, `uri` and `other` is set. */
+export interface OutlineItem {
+  /** The source item (an object number); keep it when writing back. */
+  id?: number;
+  title: string;
+  /** Destination page, 0-based. */
+  page?: number;
+  view?: OutlineView;
+  /** A URI action. */
+  uri?: string;
+  /** A target Quire keeps but does not model (named or remote action, JavaScript, a destination outside the page tree). Needs `id` on write. */
+  other?: true;
+  /** Children shown when the outline opens. */
+  open: boolean;
+  bold: boolean;
+  italic: boolean;
+  /** RGB in 0–1; absent is black. */
+  color?: [number, number, number];
+  children: OutlineItem[];
+}
+
+/** An outline item to set: `view` defaults to `Fit`, style to false, children to none; view values may be left out (null). */
+export interface OutlineItemInput {
+  id?: number | null;
+  title: string;
+  page?: number | null;
+  view?: { type: OutlineView["type"]; left?: number | null; top?: number | null; zoom?: number | null; bottom?: number; right?: number } | null;
+  uri?: string | null;
+  other?: boolean | null;
+  open?: boolean | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  color?: [number, number, number] | null;
+  children?: OutlineItemInput[] | null;
+}
 
 /** A page box `[x0, y0, x1, y1]` in PDF points, default user space (origin bottom-left, before rotation). */
 export type Box = [number, number, number, number];
