@@ -247,6 +247,10 @@ pub struct Diagnostics {
     kept_per_code: usize,
     warnings: Vec<Warning>,
     counts: BTreeMap<WarningCode, usize>,
+    /// A classic xref section marked object 0 in use. The reader treats it
+    /// as free (§7.5.4), but pdf.js rejects such a section and everything
+    /// older than it, so an update appended after it may be misread.
+    pub(crate) object_zero_in_use: bool,
 }
 
 impl Diagnostics {
@@ -256,6 +260,7 @@ impl Diagnostics {
             kept_per_code,
             warnings: Vec::new(),
             counts: BTreeMap::new(),
+            object_zero_in_use: false,
         }
     }
 

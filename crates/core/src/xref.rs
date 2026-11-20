@@ -333,8 +333,19 @@ fn read_classic(
                             .at(entry_at));
                         }
                     };
+                    // Object 0 is always free (§7.5.4), whatever the file
+                    // claims. Remember a claim otherwise: other readers
+                    // (pdf.js) reject the section, so no incremental update
+                    // may be built on it (D57).
+                    if num == 0 && matches!(entry, XrefEntry::InUse { .. }) {
+                        diag.object_zero_in_use = true;
+                        diag.warn(Warning::new(
+                            WarningCode::BadXrefEntry,
+                            entry_at,
+                            "xref section marks object 0 in use; read as free",
+                        ))?;
+                    }
                     // Duplicates within a section: first one wins (D7).
-                    // Object 0 is always free (§7.5.4), whatever the file claims.
                     local
                         .entry(num)
                         .or_insert(if num == 0 { XrefEntry::Free } else { entry });
