@@ -8,9 +8,10 @@
 //! looked up in the Adobe Glyph List, `uniXXXX`/`uXXXX` names, ligature
 //! names (`f_f_i`) and the Zapf Dingbats list.
 //!
-//! Not covered yet: CID → Unicode for the Adobe CJK collections, the
-//! built-in encoding of embedded font programs and their `cmap` tables.
-//! Codes those would be needed for map to nothing.
+//! Embedded Type 1 and CFF programs supply their built-in encoding where
+//! the PDF defers to it ([`crate::fontprog`]). Not covered yet: CID →
+//! Unicode for the Adobe CJK collections and TrueType `cmap` tables; codes
+//! those would be needed for map to nothing.
 
 use std::sync::Arc;
 
@@ -146,6 +147,12 @@ impl ToUnicode {
         }
     }
 
+    /// True when the CMap maps nothing (some writers emit only a
+    /// codespace).
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty() && !self.identity
+    }
+
     /// The identity map named by `/ToUnicode /Identity-H`.
     fn identity() -> ToUnicode {
         ToUnicode {
@@ -186,6 +193,68 @@ struct Maps {
     to_unicode: Option<Arc<ToUnicode>>,
     /// Per one-byte code, from the encoding's glyph names.
     by_name: Option<Box<[Option<Box<str>>]>>,
+    /// Type 0 with a `Uni…-UCS2-`/`-UTF16-` CMap: codes are UTF-16.
+    ucs2: bool,
+    /// Last resort: code → glyph in the embedded TrueType program, and the
+    /// glyph's text from its `cmap`/`post` tables.
+    glyphs: Option<(ToGlyph, Arc<GlyphText>)>,
+}
+
+/// How a code reaches a glyph of the embedded TrueType program.
+#[derive(Debug, PartialEq, Eq)]
+enum ToGlyph {
+    /// Type 0, Identity encoding and `/CIDToGIDMap /Identity`: glyph = code.
+    Identity,
+    /// Type 0, Identity encoding, `/CIDToGIDMap` stream: glyph = map[code].
+    Cids(Vec<u16>),
+    /// Simple TrueType: glyph per one-byte code from the (3,0)/(1,0) cmap.
+    Codes(Box<[u16]>),
+}
+
+/// Glyph → text of a TrueType program: its Unicode `cmap` inverted, then
+/// `post` glyph names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GlyphText {
+    text: std::collections::BTreeMap<u16, Box<str>>,
+    /// Glyphs reached by a (3,0)/(1,0) code, for simple fonts:
+    /// `[code] = glyph` (0 for none).
+    symbolic_codes: Box<[u16]>,
+}
+
+impl GlyphText {
+    /// From a TrueType program; `None` if it doesn't parse.
+    pub(crate) fn build(data: &[u8]) -> Option<GlyphText> {
+        let f = crate::ttf::Font::parse(data)?;
+        let mut text: std::collections::BTreeMap<u16, Box<str>> = f
+            .unicode_by_glyph()
+            .into_iter()
+            .filter_map(|(g, u)| char::from_u32(u).map(|c| (g, c.to_string().into())))
+            .collect();
+        for (g, name) in f.post_names() {
+            if !text.contains_key(&g)
+                && let Some(t) = name_to_text(name.as_bytes())
+            {
+                text.insert(g, t.into());
+            }
+        }
+        let symbolic_codes = (0u32..256)
+            .map(|c| {
+                [0xF000 | c, 0xF100 | c, 0xF200 | c, c]
+                    .into_iter()
+                    .find_map(|k| f.cmap_lookup(3, 0, k))
+                    .or_else(|| f.cmap_lookup(1, 0, c))
+                    .unwrap_or(0)
+            })
+            .collect();
+        Some(GlyphText {
+            text,
+            symbolic_codes,
+        })
+    }
+
+    fn get(&self, gid: u16) -> Option<&str> {
+        self.text.get(&gid).map(|t| &**t)
+    }
 }
 
 impl TextMap {
@@ -205,12 +274,28 @@ impl TextMap {
             _ => None,
         };
         let by_name = simple.then(|| encoding_text(doc, font)).flatten();
-        if to_unicode.is_none() && by_name.is_none() {
+        let encoding = font.get(b"Encoding").and_then(Object::as_name);
+        let ucs2 = !simple
+            && encoding.is_some_and(|e| {
+                e.starts_with(b"Uni")
+                    && [&b"-UCS2-H"[..], b"-UCS2-V", b"-UTF16-H", b"-UTF16-V"]
+                        .iter()
+                        .any(|s| e.ends_with(s))
+            });
+        let useful_to_unicode = to_unicode.as_ref().is_some_and(|t| !t.is_empty());
+        let glyphs = if useful_to_unicode {
+            None
+        } else {
+            glyph_source(doc, font, simple, encoding, by_name.is_some())
+        };
+        if to_unicode.is_none() && by_name.is_none() && !ucs2 && glyphs.is_none() {
             return TextMap(None);
         }
         TextMap(Some(Arc::new(Maps {
             to_unicode,
             by_name,
+            ucs2,
+            glyphs,
         })))
     }
 
@@ -224,12 +309,84 @@ impl TextMap {
             return Some(t);
         }
         let i = usize::try_from(code).ok()?;
-        maps.by_name
+        if let Some(t) = maps
+            .by_name
             .as_ref()
             .and_then(|t| t.get(i))
             .and_then(|t| t.as_deref())
+        {
+            return Some(t.to_owned());
+        }
+        if maps.ucs2 {
+            return u16::try_from(code).ok().map(|u| utf16_text(&[u]));
+        }
+        let (to, text) = maps.glyphs.as_ref()?;
+        let gid = match to {
+            ToGlyph::Identity => u16::try_from(code).ok()?,
+            ToGlyph::Cids(m) => *m.get(i)?,
+            ToGlyph::Codes(m) => *m.get(i)?,
+        };
+        (gid != 0)
+            .then(|| text.get(gid))
+            .flatten()
             .map(str::to_owned)
     }
+}
+
+/// Where codes of a font without a useful `/ToUnicode` can be looked up in
+/// its embedded TrueType program: Type 0 fonts with an Identity encoding
+/// and a CIDFontType2 descendant, and simple TrueType fonts whose encoding
+/// gave no glyph names.
+fn glyph_source(
+    doc: &Document,
+    font: &Dict,
+    simple: bool,
+    encoding: Option<&[u8]>,
+    has_names: bool,
+) -> Option<(ToGlyph, Arc<GlyphText>)> {
+    let desc_of = |d: &Dict| -> Option<Dict> {
+        doc.resolve(d.get(b"FontDescriptor")?)
+            .ok()?
+            .as_dict()
+            .cloned()
+    };
+    let file_of = |desc: &Dict| match desc.get(b"FontFile2") {
+        Some(Object::Ref(id)) => doc.glyph_text(*id),
+        _ => None,
+    };
+    if simple {
+        if has_names || font.get(b"Subtype").and_then(Object::as_name) != Some(b"TrueType") {
+            return None;
+        }
+        let text = file_of(&desc_of(font)?)?;
+        let codes = text.symbolic_codes.clone();
+        return Some((ToGlyph::Codes(codes), text));
+    }
+    if !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
+        return None;
+    }
+    let desc_font = match doc.resolve(font.get(b"DescendantFonts")?).ok()? {
+        Object::Array(a) => doc.resolve(a.first()?).ok()?.as_dict()?.clone(),
+        _ => return None,
+    };
+    if desc_font.get(b"Subtype").and_then(Object::as_name) != Some(b"CIDFontType2") {
+        return None;
+    }
+    let text = file_of(&desc_of(&desc_font)?)?;
+    let to = match desc_font.get(b"CIDToGIDMap").map(|o| doc.resolve(o)) {
+        Some(Ok(Object::Stream(s))) => ToGlyph::Cids(
+            doc.decoded(s)
+                .ok()?
+                .chunks(2)
+                .map(|c| match c {
+                    [a, b] => u16::from_be_bytes([*a, *b]),
+                    _ => 0,
+                })
+                .collect(),
+        ),
+        _ => ToGlyph::Identity,
+    };
+    Some((to, text))
 }
 
 /// Per-code text from a simple font's encoding, or `None` when the
@@ -260,15 +417,29 @@ fn encoding_text(doc: &Document, font: &Dict) -> Option<Box<[Option<Box<str>>]>>
         .get(b"BaseFont")
         .and_then(Object::as_name)
         .unwrap_or_default();
-    let flags = font
+    let desc = font
         .get(b"FontDescriptor")
         .and_then(|d| doc.resolve(d).ok())
-        .and_then(Object::as_dict)
+        .and_then(Object::as_dict);
+    let flags = desc
         .and_then(|d| d.get(b"Flags"))
         .and_then(|f| doc.resolve(f).ok())
         .and_then(Object::as_integer)
         .unwrap_or(0);
     let symbolic = flags & 4 != 0 && flags & 32 == 0;
+    // The embedded program's own encoding (Type 1, CFF), as text.
+    let program = desc
+        .and_then(|d| crate::fontprog::builtin(doc, d))
+        .map(|names| {
+            names
+                .iter()
+                .map(|n| {
+                    n.as_deref()
+                        .and_then(|n| name_to_text(n.as_bytes()))
+                        .map(Into::into)
+                })
+                .collect::<Vec<Option<Box<str>>>>()
+        });
     // Symbol and ZapfDingbats use their own built-in encodings.
     let builtin = crate::font::std14_builtin(base_font).map(|names| {
         names
@@ -276,8 +447,10 @@ fn encoding_text(doc: &Document, font: &Dict) -> Option<Box<[Option<Box<str>>]>>
             .map(|n| n.and_then(|n| name_to_text(n.as_bytes())).map(Into::into))
             .collect::<Vec<Option<Box<str>>>>()
     });
+    // No `/Encoding`: the font's built-in encoding (§9.6.6.2) if we have
+    // it, else a standard one.
     let default = || -> Option<Vec<Option<Box<str>>>> {
-        if let Some(b) = builtin.clone() {
+        if let Some(b) = builtin.clone().or_else(|| program.clone()) {
             return Some(b);
         }
         match subtype {
@@ -291,11 +464,24 @@ fn encoding_text(doc: &Document, font: &Dict) -> Option<Box<[Option<Box<str>>]>>
     let mut table = match enc {
         Some(Object::Name(n)) => named(n.as_bytes()).or_else(default)?,
         Some(Object::Dict(d)) => {
+            // `/Differences` without `/BaseEncoding` apply to the built-in
+            // encoding of a symbolic font, else to StandardEncoding.
+            let base = || -> Option<Vec<Option<Box<str>>>> {
+                if symbolic || builtin.is_some() {
+                    default()
+                } else {
+                    named(if subtype == Some(b"TrueType") {
+                        b"WinAnsiEncoding"
+                    } else {
+                        b"StandardEncoding"
+                    })
+                }
+            };
             let mut t = d
                 .get(b"BaseEncoding")
                 .and_then(Object::as_name)
                 .and_then(named)
-                .or_else(default)
+                .or_else(base)
                 .unwrap_or_else(|| vec![None; 256]);
             let diffs = match d.get(b"Differences").map(|o| doc.resolve(o)) {
                 Some(Ok(Object::Array(a))) => a.clone(),
@@ -356,14 +542,21 @@ fn component(s: &str) -> Option<String> {
         }
         return Some(out);
     }
-    let find = |table: &[(&str, &str)]| {
-        table
-            .binary_search_by(|(n, _)| n.cmp(&s))
-            .ok()
-            .and_then(|i| table.get(i))
-            .map(|(_, t)| (*t).to_owned())
+    use crate::agl::{
+        AGL_MULTI, AGL_NAMES, AGL_OFFSETS, AGL_VALUES, DINGBATS_MULTI, DINGBATS_NAMES,
+        DINGBATS_OFFSETS, DINGBATS_VALUES,
     };
-    if let Some(t) = find(&crate::agl::AGL) {
+    let find = |names: &str, offsets: &[u16], values: &[u32], multi: &[&str]| {
+        let i = blob_find(names, offsets, s)?;
+        let v = *values.get(i)?;
+        if v & 0x8000_0000 != 0 {
+            let m = usize::try_from(v & 0x7FFF_FFFF).ok()?;
+            multi.get(m).map(|t| (*t).to_owned())
+        } else {
+            char::from_u32(v).map(String::from)
+        }
+    };
+    if let Some(t) = find(AGL_NAMES, &AGL_OFFSETS, &AGL_VALUES, &AGL_MULTI) {
         return Some(t);
     }
     if let Some(hex) = s.strip_prefix('u')
@@ -375,7 +568,34 @@ fn component(s: &str) -> Option<String> {
             .and_then(char::from_u32)
             .map(String::from);
     }
-    find(&crate::agl::DINGBATS)
+    find(
+        DINGBATS_NAMES,
+        &DINGBATS_OFFSETS,
+        &DINGBATS_VALUES,
+        &DINGBATS_MULTI,
+    )
+}
+
+/// Name `i` of a sorted, concatenated name table (see `agl.rs`).
+pub(crate) fn blob_name<'a>(names: &'a str, offsets: &[u16], i: usize) -> Option<&'a str> {
+    let start = usize::from(*offsets.get(i)?);
+    let end = usize::from(*offsets.get(i.checked_add(1)?)?);
+    names.get(start..end)
+}
+
+/// Index of `key` in a sorted, concatenated name table.
+fn blob_find(names: &str, offsets: &[u16], key: &str) -> Option<usize> {
+    let n = offsets.len().checked_sub(1)?;
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        match blob_name(names, offsets, mid)?.cmp(key) {
+            std::cmp::Ordering::Less => lo = mid.saturating_add(1),
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
 }
 
 /// UTF-16BE code units of a CMap value. A one-byte value is one unit; an

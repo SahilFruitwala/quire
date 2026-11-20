@@ -310,6 +310,157 @@ impl<'a> Font<'a> {
         None
     }
 
+    /// Glyph → `post` (format 2) glyph name, for every glyph that has one
+    /// (#125: text for symbolic fonts without a Unicode `cmap`).
+    pub(crate) fn post_names(&self) -> BTreeMap<u16, String> {
+        let mut out = BTreeMap::new();
+        let Some(post) = self.tables.get(b"post").copied() else {
+            return out;
+        };
+        if u32_at(post, 0) != Some(0x0002_0000) {
+            return out;
+        }
+        let Some(n) = u16_at(post, 32) else {
+            return out;
+        };
+        let names_at = 34usize.saturating_add(usize::from(n).saturating_mul(2));
+        let mut custom: Vec<&[u8]> = Vec::new();
+        let mut at = names_at;
+        while let Some(&len) = post.get(at) {
+            let start = at.saturating_add(1);
+            let Some(s) = post.get(start..start.saturating_add(usize::from(len))) else {
+                break;
+            };
+            custom.push(s);
+            at = start.saturating_add(usize::from(len));
+        }
+        for g in 0..n {
+            let Some(idx) = u16_at(
+                post,
+                34usize.saturating_add(usize::from(g).saturating_mul(2)),
+            ) else {
+                break;
+            };
+            let name = if idx < 258 {
+                crate::glyphnames::MAC_GLYPHS
+                    .get(usize::from(idx))
+                    .map(|s| s.as_bytes())
+            } else {
+                usize::from(idx)
+                    .checked_sub(258)
+                    .and_then(|i| custom.get(i).copied())
+            };
+            if let Some(name) = name.and_then(|n| std::str::from_utf8(n).ok()) {
+                out.insert(g, name.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Glyph → code point from the font's Unicode `cmap` subtable ((3,10),
+    /// (3,1) or (0,*); formats 4 and 12), the inverse of the cmap (#125).
+    /// A glyph reached by several code points keeps the lowest one outside
+    /// the Private Use Area.
+    pub(crate) fn unicode_by_glyph(&self) -> BTreeMap<u16, u32> {
+        let mut out: BTreeMap<u16, u32> = BTreeMap::new();
+        let Some(cmap) = self.tables.get(b"cmap").copied() else {
+            return out;
+        };
+        let n = usize::from(u16_at(cmap, 2).unwrap_or(0));
+        let mut best: Option<(u8, usize)> = None;
+        for i in 0..n {
+            let rec = 4usize.saturating_add(i.saturating_mul(8));
+            let (Some(pl), Some(enc), Some(off)) = (
+                u16_at(cmap, rec),
+                u16_at(cmap, rec.saturating_add(2)),
+                u32_at(cmap, rec.saturating_add(4)),
+            ) else {
+                continue;
+            };
+            let rank = match (pl, enc) {
+                (3, 10) => 0,
+                (0, _) => 1,
+                (3, 1) => 2,
+                _ => continue,
+            };
+            if best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, usize::try_from(off).unwrap_or(usize::MAX)));
+            }
+        }
+        let Some(sub) = best.and_then(|(_, off)| cmap.get(off..)) else {
+            return out;
+        };
+        let mut add = |code: u32, gid: u16| {
+            if gid == 0 {
+                return;
+            }
+            let pua = |c: u32| (0xE000..=0xF8FF).contains(&c);
+            match out.get(&gid) {
+                Some(&old) if !(pua(old) && !pua(code)) => {}
+                _ => {
+                    out.insert(gid, code);
+                }
+            }
+        };
+        // At most this many mappings are read, whatever the table claims.
+        let mut budget: u32 = 0x2_0000;
+        match u16_at(sub, 0) {
+            Some(4) => {
+                let segs = usize::from(u16_at(sub, 6).unwrap_or(0) / 2);
+                for s in 0..segs {
+                    let end_at = 14usize.saturating_add(s.saturating_mul(2));
+                    let start_at = end_at
+                        .saturating_add(segs.saturating_mul(2))
+                        .saturating_add(2);
+                    let (Some(end), Some(start)) = (u16_at(sub, end_at), u16_at(sub, start_at))
+                    else {
+                        break;
+                    };
+                    if start > end {
+                        continue;
+                    }
+                    for code in start..=end {
+                        if budget == 0 {
+                            return out;
+                        }
+                        budget = budget.saturating_sub(1);
+                        if let Some(g) = format4(sub, u32::from(code)) {
+                            add(u32::from(code), g);
+                        }
+                        if code == u16::MAX {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(12) => {
+                let groups = usize::try_from(u32_at(sub, 12).unwrap_or(0)).unwrap_or(0);
+                for g in 0..groups {
+                    let at = 16usize.saturating_add(g.saturating_mul(12));
+                    let (Some(start), Some(end), Some(gid)) = (
+                        u32_at(sub, at),
+                        u32_at(sub, at.saturating_add(4)),
+                        u32_at(sub, at.saturating_add(8)),
+                    ) else {
+                        break;
+                    };
+                    for code in start..=end.min(0x10_FFFF) {
+                        if budget == 0 {
+                            return out;
+                        }
+                        budget = budget.saturating_sub(1);
+                        if let Ok(g) = u16::try_from(gid.saturating_add(code.saturating_sub(start)))
+                        {
+                            add(code, g);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
     /// Glyph and table bytes subsetting to `keep` would remove, without
     /// building the font: the part of the saving that survives compression.
     pub(crate) fn removable(&self, keep: &BTreeSet<u16>) -> usize {

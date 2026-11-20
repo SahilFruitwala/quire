@@ -17,6 +17,7 @@ pub mod filters;
 pub mod flate;
 pub mod flatten;
 pub mod font;
+mod fontprog;
 mod fontsubset;
 mod glyphnames;
 mod idhash;
