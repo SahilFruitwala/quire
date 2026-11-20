@@ -210,6 +210,17 @@ export class Pdf implements Disposable {
    */
   sign(opts: SignOptions): Promise<Uint8Array>;
   /**
+   * Render page `page` (0-based) as shown: CropBox, after rotation, scaled
+   * by /UserUnit. Size from `scale` (default 1 = 72 dpi), `dpi`, or
+   * `width`/`height` to fit. `format` "rgba" (default; straight alpha, ready
+   * for `new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset,
+   * data.length), width, height)`), "rgb", "gray" or "graya".
+   *
+   * Experimental (D62): only paths are drawn so far; text, images, shadings
+   * and annotations come next, and output will change.
+   */
+  renderPage(page: number, opts?: RenderOptions): RenderedPage;
+  /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
    */
@@ -285,6 +296,27 @@ export interface AnnotationCommon {
   date?: Date | string;
   /** "annotation" (default) adds an annotation; "content" draws it into the page (D61). */
   mode?: "annotation" | "content";
+}
+
+export interface RenderOptions {
+  scale?: number;
+  dpi?: number;
+  width?: number;
+  height?: number;
+  format?: "rgba" | "rgb" | "gray" | "graya";
+  /** [r, g, b], 0–1; default white. */
+  background?: [number, number, number];
+  /** Start from transparent (formats with alpha). */
+  transparent?: boolean;
+}
+
+export interface RenderedPage {
+  width: number;
+  height: number;
+  /** Bytes per row. */
+  stride: number;
+  format: "rgba" | "rgb" | "gray" | "graya";
+  data: Uint8Array;
 }
 
 /** Counts from `Pdf.flatten`. */

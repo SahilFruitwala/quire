@@ -13,6 +13,7 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, View, Warning,
 };
+use quire_pdf::{PixelFormat, RenderOptions};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -694,6 +695,56 @@ impl RawPdf {
     /// Geometry of page `page` (0-based, #110): media, crop, bleed, trim
     /// and art boxes (4 numbers each), then rotate, user unit, displayed
     /// width and height.
+    /// Render page `page` (0-based, D62). `scale` applies unless `dpi`,
+    /// `width` or `height` is given; `format` is `rgba`, `rgb`, `gray` or
+    /// `graya`; `background` is `[r, g, b]` (0–1) or empty for white.
+    /// Returns a 12-byte header (width, height, channels as little-endian
+    /// u32) followed by the pixels.
+    #[wasm_bindgen(js_name = renderPage)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page(
+        &self,
+        page: u32,
+        scale: f64,
+        dpi: Option<f64>,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: String,
+        background: Vec<f64>,
+        transparent: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let mut o = RenderOptions::default();
+        o.scale = scale;
+        o.dpi = dpi;
+        o.width = width;
+        o.height = height;
+        o.format = match format.as_str() {
+            "rgba" => PixelFormat::Rgba,
+            "rgb" => PixelFormat::Rgb,
+            "gray" => PixelFormat::Gray,
+            "graya" => PixelFormat::GrayAlpha,
+            _ => return Err(bad("format is \"rgba\", \"rgb\", \"gray\" or \"graya\"")),
+        };
+        match background.as_slice() {
+            [] => {}
+            [r, g, b] => o.background = [*r, *g, *b],
+            _ => return Err(bad("background is [r, g, b]")),
+        }
+        o.transparent = transparent;
+        let p = self.doc.render_page(page as usize, &o).map_err(js_err)?;
+        let mut out = Vec::with_capacity(p.data.len().saturating_add(12));
+        out.extend_from_slice(&p.width.to_le_bytes());
+        out.extend_from_slice(&p.height.to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(p.format.channels())
+                .unwrap_or(4)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&p.data);
+        Ok(out)
+    }
+
     #[wasm_bindgen(js_name = pageInfo)]
     pub fn page_info(&self, page: u32) -> Result<Vec<f64>, JsValue> {
         let i = self.doc.page_info(page as usize).map_err(js_err)?;

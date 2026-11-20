@@ -422,6 +422,28 @@ test("annotations drawn into content, and flattened (D61)", () => {
   }
 });
 
+test("renderPage draws paths (D62, #113, #114)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  const p = pdf.renderPage(0);
+  assert.deepEqual([p.width, p.height, p.stride, p.format, p.data.length], [100, 50, 400, "rgba", 20000]);
+  const at = (x, y) => Array.from(p.data.subarray((y * 100 + x) * 4, (y * 100 + x) * 4 + 4));
+  assert.deepEqual(at(10, 40), [255, 0, 0, 255]);
+  assert.deepEqual(at(10, 10), [255, 255, 255, 255]);
+  const g = pdf.renderPage(0, { width: 50, format: "gray" });
+  assert.deepEqual([g.width, g.height, g.stride, g.data.length], [50, 25, 50, 1250]);
+  const t = pdf.renderPage(0, { scale: 0.5, format: "graya", transparent: true });
+  assert.deepEqual(Array.from(t.data.subarray(0, 2)), [0, 0]);
+  assert.throws(() => pdf.renderPage(1), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPage(0, { scale: 0 }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPage(0, { format: "cmyk" }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
+});
+
 test("saveTo streams the same bytes save returns, sized up front (#53)", () => {
   for (const name of [...valid, "image.pdf"]) {
     using pdf = Pdf.open(corpus(name));

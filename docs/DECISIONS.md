@@ -766,6 +766,38 @@ Decided 2026-11-20. Design for umbrella #79 under D45; it sets the shape that #1
   - **Pixels:** `format` (default `"rgba"`), `background` and `transparent`.
   - **Encoded output** (`encode: "png" | "jpeg"`, `quality`) is #123. There is no progress or cancel inside a render: a sync call in a worker is cancelled by terminating the worker (D9).
 - **Order:** #113 interpreter and #114 rasteriser (path-only pages render, with a `DrawDevice` and a minimal gate); then #115 fonts and #117 images, which make most real pages readable; then #116, #118 and #119–#122; then #123 output and #124 gate.
+- *Amended 2026-11-20 (#113, #114):*
+  - **Bundle budget (option 6 of four weighed):** rendering is built inside the one WASM module for now, and the growth is measured with each stage. The other options were a separate render module loaded on first use, a higher single budget, or a build-time feature. The split is decided when the bundle nears D6's 2 MB, most likely at fonts (#115) or the image decoders (#118). To keep the split cheap, `quire_pdf::render` depends on the rest of the crate only through `Document`, the content parser and the object types.
+  - **Limits:** they live on `RenderOptions` (`max_bytes`, default 256 MiB, covering the pixmap and clip masks), not on `Limits`. `Limits` and `LimitKind` aren't `#[non_exhaustive]`, so a new field or variant would break 1.x callers (D44). Going over the limit is an `invalid-argument` error. The glyph cache, group depth and pattern-cell caps come with the stages that need them.
+  - **Device trait:** a paint arrives as a device colour (gray, RGB or CMYK, after the content's colour space is resolved) plus alpha, rather than the raw space and components. The device still does the sRGB conversion, so ICC (#119) attaches there. `Device`, paths and paints are crate-internal until the display list and SVG output (#123, #144) settle their shape. The public surface is `Document::render_page`, `RenderOptions`, `Pixmap` and `PixelFormat`.
+
+## D63 — Render paths: interpreter and rasteriser (#113, #114)
+First stage of D62.
+- **API:** Rust `Document::render_page(index, &RenderOptions) -> Pixmap`. JS `pdf.renderPage(page, { scale, dpi, width, height, format, background, transparent })` returns `{ width, height, stride, format, data }`. It is marked experimental: only paths are drawn so far, and output will change as text (#115), images (#117), shadings and patterns (#120), groups and soft masks (#121) and annotations (#122) arrive.
+  - The page is shown as viewers show it: CropBox, after `/Rotate`, scaled by `/UserUnit` (the D52 frame).
+  - The size is `ceil(points × scale)`. `width`/`height` fit the page inside those bounds, keeping its aspect ratio.
+- **Interpreter** (`render::interp`): handles graphics state (`q Q cm w J j M d gs`) and path construction and painting (`m l c v y h re`, `S s f F f* B B* b b* n`). Clipping (`W W*`) applies after painting, as §8.5.4 says.
+  - **Colour:** device spaces, Cal*, ICCBased (by `/N`, else `/Alternate`), Lab (to sRGB), Indexed (string or stream lookup).
+  - **Separation/DeviceN:** these still have no tint transform (functions come with #120). Process colorant names map onto CMYK, other spot colours show as gray darkness of their tint, `/All` shows as gray and `/None` paints nothing.
+  - **ExtGState:** `LW LC LJ ML D CA ca` are applied. `BM` and `SMask` are ignored until #121.
+  - **Form XObjects:** honour `/Matrix`, are clipped to `/BBox`, fall back to the parent's resources, are cycle-guarded and nest at most 12 deep (D46).
+  - **Damaged content:** a content stream that can't be decoded ends the page there, as pdf.js does; earlier streams still draw. Bad operands skip their operator.
+- **Rasteriser** (`render::raster`): exact-area anti-aliasing by signed-area accumulation. A row's running sum is the winding number, so nonzero coverage is `min(|w|, 1)` and even-odd folds `|w|` into a triangle wave.
+  - Rows are processed in 16-row bands, so memory follows the width, not the area.
+  - Edges are cut at the box: parts to the left become vertical at x = 0, parts to the right are dropped. Non-finite and huge coordinates are harmless.
+  - Curves are flattened to 0.2 px (Wang's bound, at most 256 segments each).
+- **Stroker** (`render::stroke`): each segment quad, join and cap is a separate, positively oriented polygon, and the nonzero fill of all of them is the stroke. This is simple and robust, and the gaps between pieces stay below the tolerance.
+  - Joins are miter (to the miter limit, else bevel), round or bevel. Caps are butt, round or square, and zero-length subpaths draw dots with round and square caps.
+  - Dashes are cut along the flattened path. Odd-length patterns repeat with on and off swapped. Patterns that are all zero or negative draw solid. A dash due exactly at the path's end is not drawn, as in canvas renderers.
+  - Round shapes are polygons whose area equals the circle's.
+  - Strokes are built in user space, so non-uniform scaling shapes the pen. Lines thinner than one device pixel (and `0 w`) are drawn one pixel wide, as viewers do.
+- **Compositing:** a premultiplied RGBA canvas with normal source-over blending. Clips are coverage masks over their bounding box, intersected with the enclosing clip. Output is unpremultiplied. Gray is Rec. 601 luma.
+- **Gate:** `tests/harness/render.mjs`, in CI after the outline gate. It compares against pdf.js at scale 2 with annotations off, using pixelmatch at threshold 0.1.
+  - **Fixtures:** 16 vector fixtures built in the script (fills and rules, curves, caps, joins, miter limit, dashes, hairlines, transforms, nested and even-odd clips, alpha, colour spaces, forms, a rotated page and a cropped page). Each may differ on at most 1% of pixels. Result: all 16 at 0.000–0.001%. Eight of them were also checked by eye side by side and with a strict per-channel diff: at most 1.6% of pixels differ by more than 8 levels, all on anti-aliased edges and dash corners.
+  - **Corpus:** the first 3 pages of every tier-A/B file must render without throwing. 359 pages of 251 files render, none throw, taking 10 s at scale 2 in WASM (text and images aren't drawn yet, so this is not a speed result; #124 benchmarks against MuPDF). Pages pdf.js draws with paths alone (no text, images, shadings, patterns, groups or soft masks in its operator list) are compared, gated at 2%. 18 such pages: median 0.000%, p90 0.264%, max 1.326%.
+  - **Miter limit:** the worst corpus page is pdf-differences LargeMitreLimit. With `333 M` and a join whose miter ratio is about 166, ISO 32000 §8.4.3.5 draws the miter. Quire draws the long spikes the test is built to show (its marker line is at the limit), while pdf.js clips them.
+- **Fuzzing:** a `render` target feeds the input as page content (with a self-referencing form and a dashed, translucent ExtGState) and as a whole document. 27,344 runs over 3 minutes found no crash; CI runs it for 60 s like the other targets.
+- **Size:** the WASM build grows from 1,759,859 to 1,825,251 bytes (+65 KB), leaving about 270 KB under D6's 2 MiB (measured with binaryen 124; CI uses 133).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
