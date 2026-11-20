@@ -11,7 +11,7 @@ use crate::content::Rect;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result, Warning, WarningCode};
 use crate::object::{Dict, Name, ObjId, Object};
-use crate::redact::DisplayFrame;
+use crate::redact::{DisplayFrame, LETTER, has_area, page_box};
 
 /// Attributes a page may inherit from its ancestors.
 pub const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
@@ -203,9 +203,11 @@ impl Document {
 /// it at scale 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageInfo {
-    /// `/MediaBox`, or US Letter when missing or malformed.
+    /// `/MediaBox`, or US Letter when missing, malformed or without area.
+    /// A box is exactly four numbers (each may be indirect).
     pub media_box: Rect,
-    /// `/CropBox` clipped to the media box; the media box by default.
+    /// `/CropBox` clipped to the media box; the media box by default or
+    /// when the clipped box has no area.
     pub crop_box: Rect,
     /// `/BleedBox` clipped to the media box; the crop box by default.
     pub bleed_box: Rect,
@@ -214,7 +216,8 @@ pub struct PageInfo {
     /// `/ArtBox` clipped to the media box; the crop box by default.
     pub art_box: Rect,
     /// Clockwise rotation, inherited if not on the page: 0, 90, 180 or
-    /// 270. Values off the 90° grid read as 0, as in [`DisplayFrame`].
+    /// 270. A whole-number real counts; values off the 90° grid read as 0,
+    /// as in pdf.js and [`DisplayFrame`].
     pub rotate: i64,
     /// `/UserUnit`, points per user-space unit (default 1).
     pub user_unit: f64,
@@ -229,11 +232,11 @@ impl PageInfo {
     /// The geometry of `page`.
     pub fn of(doc: &Document, page: &Page) -> PageInfo {
         let frame = DisplayFrame::of(doc, page);
-        let get = |k: &[u8]| page.dict.get(k).and_then(|o| doc.resolve(o).ok());
-        let media = Rect::from_array(get(b"MediaBox")).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let media = page_box(doc, page, b"MediaBox").unwrap_or(LETTER);
         let boxed = |k: &[u8]| {
-            Rect::from_array(get(k))
+            page_box(doc, page, k)
                 .and_then(|r| r.intersect(&media))
+                .filter(has_area)
                 .unwrap_or(frame.crop)
         };
         let (width, height) = frame.size();
@@ -362,6 +365,61 @@ mod tests {
             Some((0, 1.0, 200.0, 100.0))
         );
         assert!(d.page_info(1).is_err());
+    }
+
+    #[test]
+    fn page_info_matches_pdfjs_edge_cases() {
+        // A zero-area crop box is ignored (pdf.js uses the media box).
+        let i = doc("", "/MediaBox [0 0 300 400] /CropBox [10 10 10 100]")
+            .page_info(0)
+            .ok();
+        assert_eq!(i.map(|i| (i.width, i.height)), Some((300.0, 400.0)));
+        // A whole-number real rotation counts; 45 and 90.5 don't.
+        for (rot, want) in [
+            ("90.0", 90),
+            ("-90.0", 270),
+            ("45", 0),
+            ("90.5", 0),
+            ("/R90", 0),
+        ] {
+            let i = doc("", &format!("/MediaBox [0 0 300 400] /Rotate {rot}"))
+                .page_info(0)
+                .ok();
+            assert_eq!(i.map(|i| i.rotate), Some(want), "{rot}");
+        }
+        // Too few numbers, or a non-number, makes the box unusable.
+        let i = doc("", "/MediaBox [0 0 300 400 5]").page_info(0).ok();
+        assert_eq!(i.map(|i| i.width), Some(612.0));
+        let i = doc("", "/MediaBox [0 0 300 /x]").page_info(0).ok();
+        assert_eq!(i.map(|i| i.width), Some(612.0));
+    }
+
+    #[test]
+    fn page_info_resolves_indirect_box_numbers() {
+        // Numbers inside the array may be indirect: object 4 is `250`.
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 0 R 150] >>",
+            "250",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i.saturating_add(1)).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(b"xref\n0 5\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let d = Document::open(out, OpenOptions::default()).ok();
+        let i = d.and_then(|d| d.page_info(0).ok());
+        assert_eq!(i.map(|i| (i.width, i.height)), Some((250.0, 150.0)));
     }
 
     #[test]

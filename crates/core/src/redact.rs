@@ -24,6 +24,7 @@ pub mod page;
 pub use image::{ImageRedaction, redact_images};
 pub use line_art::{LineArtRedaction, redact_line_art};
 pub use page::{DisplayFrame, RedactOptions, Redaction, redact_page};
+pub(crate) use page::{LETTER, has_area, page_box};
 
 use std::collections::{HashMap, HashSet};
 
