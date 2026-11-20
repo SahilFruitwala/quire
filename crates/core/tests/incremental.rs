@@ -145,6 +145,67 @@ fn refused_where_it_cannot_be_exact() {
     );
 }
 
+/// `form()` plus an update whose xref section marks object 0 in use,
+/// pointing at a `0 0 obj` (as one tier-C file's writer does, D57).
+fn object_zero_update() -> Vec<u8> {
+    let mut out = form();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let prev: usize = text
+        .rsplit("startxref")
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let zero = out.len();
+    out.extend_from_slice(b"0 0 obj\n<</Size 5>>\nendobj\n");
+    let x = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref\n0 1\n{zero:010} 00000 n \ntrailer\n<</Size 5 /Root 1 0 R /Prev {prev}>>\nstartxref\n{x}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn refused_after_object_zero_in_use() {
+    let bytes = object_zero_update();
+    // Read leniently, object 0 as free, with a warning.
+    let doc = Document::open(bytes.clone(), OpenOptions::default()).unwrap();
+    assert_eq!(doc.page_tree().unwrap().pages.len(), 1);
+    assert!(
+        doc.warnings()
+            .iter()
+            .any(|w| w.code == quire_pdf::WarningCode::BadXrefEntry && w.msg.contains("object 0"))
+    );
+    // pdf.js would drop the section and everything older, so no update
+    // is appended after it; a full save is fine.
+    let err = doc.save(&incremental()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert!(err.to_string().contains("object 0"), "{err:?}");
+    let full = doc.save(&SaveOptions::default()).unwrap();
+    assert_eq!(strict(full).page_tree().unwrap().pages.len(), 1);
+    // Strict mode rejects the file.
+    assert!(
+        Document::open(
+            bytes,
+            OpenOptions {
+                strict: true,
+                ..OpenOptions::default()
+            }
+        )
+        .is_err()
+    );
+    // An ordinary update still saves incrementally.
+    let mut ok = strict(form());
+    ok.set_field("name", FieldValue::Text("x".into())).unwrap();
+    assert!(ok.save(&incremental()).is_ok());
+}
+
 /// Run by hand: `QUIRE_INC_OUT=dir cargo test --test incremental -- --ignored`.
 /// Edits the catalog of every tier-B file, saves incrementally into `dir`.
 #[test]
