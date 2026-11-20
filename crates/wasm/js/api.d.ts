@@ -110,6 +110,14 @@ export class Pdf implements Disposable {
    * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
    */
   static fromImages(images: (Uint8Array | ArrayBuffer)[], opts?: ImagesToPdfOptions): Pdf;
+  /**
+   * Document metadata from `/Info`, with XMP filling gaps. Setting it
+   * replaces every field (missing ones are removed) in `/Info` and, if the
+   * document has one, the XMP packet. Dates are ISO 8601; setting also
+   * accepts `Date` objects.
+   */
+  get metadata(): Metadata;
+  set metadata(m: MetadataInput);
   /** Interactive form fields, in form order. */
   readonly fields: Field[];
   /**
@@ -350,3 +358,20 @@ export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;
+
+/** Document metadata (D54). Dates are ISO 8601 strings. */
+export interface Metadata {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+  creationDate?: string;
+  modDate?: string;
+}
+
+/** Metadata to set; `Date` objects are accepted for the dates. */
+export type MetadataInput = {
+  [K in keyof Metadata]?: K extends "creationDate" | "modDate" ? string | Date | null : string | null;
+};

@@ -108,6 +108,63 @@ impl RawPdf {
         })
     }
 
+    /// Document metadata as a JSON object string (D54); absent fields are
+    /// left out.
+    #[wasm_bindgen(js_name = metadataJson)]
+    pub fn metadata_json(&self) -> Result<String, JsValue> {
+        let m = self.doc.metadata().map_err(js_err)?;
+        let mut s = String::from("{");
+        for (key, v) in [
+            ("title", &m.title),
+            ("author", &m.author),
+            ("subject", &m.subject),
+            ("keywords", &m.keywords),
+            ("creator", &m.creator),
+            ("producer", &m.producer),
+            ("creationDate", &m.creation_date),
+            ("modDate", &m.mod_date),
+        ] {
+            if let Some(v) = v {
+                if s.len() > 1 {
+                    s.push(',');
+                }
+                json_str(&mut s, key);
+                s.push(':');
+                json_str(&mut s, v);
+            }
+        }
+        s.push('}');
+        Ok(s)
+    }
+
+    /// Replace the metadata (D54): each given field is set, each missing
+    /// one removed. Dates are ISO 8601.
+    #[wasm_bindgen(js_name = setMetadata)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_metadata(
+        &mut self,
+        title: Option<String>,
+        author: Option<String>,
+        subject: Option<String>,
+        keywords: Option<String>,
+        creator: Option<String>,
+        producer: Option<String>,
+        creation_date: Option<String>,
+        mod_date: Option<String>,
+    ) -> Result<(), JsValue> {
+        let m = quire_pdf::Metadata {
+            title,
+            author,
+            subject,
+            keywords,
+            creator,
+            producer,
+            creation_date,
+            mod_date,
+        };
+        self.doc_mut()?.set_metadata(&m).map_err(js_err)
+    }
+
     /// Form fields as a JSON array string (D28).
     #[wasm_bindgen(js_name = fieldsJson)]
     pub fn fields_json(&self) -> Result<String, JsValue> {

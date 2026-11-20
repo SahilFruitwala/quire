@@ -921,12 +921,25 @@ pub(crate) fn text_string(s: &str) -> Object {
     Object::String(PdfString { bytes, hex: false })
 }
 
-fn decode_text(b: &[u8]) -> String {
+pub(crate) fn decode_text(b: &[u8]) -> String {
     if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
             .chunks(2)
             .map(|c| {
                 u16::from_be_bytes([
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                ])
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        // Not allowed by ISO 32000, but some writers emit UTF-16LE with a
+        // BOM, and viewers accept it.
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .map(|c| {
+                u16::from_le_bytes([
                     c.first().copied().unwrap_or(0),
                     c.get(1).copied().unwrap_or(0),
                 ])

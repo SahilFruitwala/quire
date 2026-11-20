@@ -557,5 +557,30 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 - **Modes:** `content` (default) draws `q [gs] cm /QImN Do Q` at the end of the page content, after closing any open `q`/`BT` (`content::closers`). The page gets direct `/Resources` with the image and, for opacity below 1, an ExtGState with `/ca /CA`. `annotation` adds a printable `/Stamp` (`/F 4`) whose `/N` appearance draws the image, with `/CA` for opacity; the page content is untouched. filemite draws its overlays into content (#101), so content is the default; whether annotations are acceptable there remains #101's decision.
 - **Check:** unit tests cover PNG with alpha, contain fit and closing an unbalanced `q`, the 90° matrix, the stamp's appearance and `Rect`, and bad input. JS binding tests cover both modes. Placements on 0/90/180/270° pages rendered upright in MuPDF.
 
+## D54 — Document metadata: Info and XMP (#128)
+- **What:** `Document::metadata()` and `set_metadata(&Metadata)`; JS `pdf.metadata` get/set. Fields: title, author, subject, keywords, creator, producer, creation and modification dates.
+- **Read:** `/Info` first; a field `/Info` lacks is taken from the catalog's XMP packet (`dc:title`, `dc:creator`, `dc:description`, `pdf:Keywords`, `xmp:CreatorTool`, `pdf:Producer`, `xmp:CreateDate`, `xmp:ModifyDate`). Empty values count as absent.
+- **Write replaces:** every `Some` field is set and every `None` removed. Other `/Info` keys (custom ones, `/Trapped`) are kept. In JS, fields left out are removed, so changing one is `pdf.metadata = { ...pdf.metadata, title }`.
+- **XMP sync:** when the document already has a readable UTF-8 packet, the managed properties (element or attribute form) and `xmp:MetadataDate` are removed and one new `rdf:Description` with the current values is inserted before `</rdf:RDF>`, reusing the packet's `rdf:about`. Everything else (PDF/A identification, other schemas, padding) is kept. No packet is created where none existed. A packet without `</rdf:RDF>` is replaced by a fresh one; one that isn't UTF-8 is left alone. Prefixes are matched as written (`dc:`, `pdf:`, `xmp:`), which is how the files we've seen write them.
+- **Dates:** ISO 8601 on the API (`2024-05-01T10:20:30+02:00`, `Z`, trailing parts optional, fractional seconds dropped); stored as PDF dates (`D:20240501102030+02'00'`). An unparseable stored date is returned as written; an unparseable date to set is an `InvalidArgument`.
+- **Not automatic:** saving does not touch `/ModDate` or `/Producer`; callers set them.
+- **Text strings:** a UTF-16LE string with an `FF FE` mark is decoded too (not allowed by ISO 32000, but written by some tools and accepted by MuPDF).
+- **Benchmark (black box, D7; MuPDF 1.28.6 via PyMuPDF, outside this repo per D18):** every corpus file (281: generated plus tier B). Read = open + read metadata; write = open + set title, author and ModDate + full save. Best of 3.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Read OK | 251 | 250 |
+  | Write OK | 251 | 242 |
+  | Read time, total (250 shared) | 16 ms | 145 ms |
+  | Write + save time, total (242 shared) | 159 ms | 597 ms |
+  | XMP packets updated (45 writable) | 45 | 0 |
+  | PDF/A `pdfaid` kept (7) | 7 | 7 |
+
+  - Read values agree on 240 of 250 files (239 before the UTF-16LE fix, utf16LE-test). 8 of the other 10 are PDF 2.0 files with metadata only in XMP: Quire reads it there, MuPDF returns nothing. Two more (UnknownFilter-xrefstm, wrong-references) have an `/Info` MuPDF can't reach.
+  - Quire's 251 outputs read back correctly in MuPDF. Quire reads 236 of MuPDF's 242 outputs correctly; on the other 6 (bad25, bad26, bad27, bad32, bad34, bad-xref-entry), MuPDF's save left out `/Info`.
+  - MuPDF fails to save 9 files Quire saves (5 with zero pages after its repair, 3 with unknown filters or a null `/Metadata` it rejects, and a damaged encrypted file it won't open). MuPDF is faster on 9 reads and 1 write.
+  - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
+  - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

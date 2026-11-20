@@ -223,6 +223,36 @@ export class Pdf {
     return new Pdf(call(() => RawPdf.fromImages(data, lengths, pw, ph, margin, dpi, strict, limits)), TOKEN);
   }
 
+  /**
+   * Document metadata (D54): `{ title, author, subject, keywords, creator,
+   * producer, creationDate, modDate }`, absent fields left out. Dates are
+   * ISO 8601 strings.
+   */
+  get metadata() { const r = this.#live(); return JSON.parse(call(() => r.metadataJson())); }
+
+  /**
+   * Replace the metadata: fields given are set, fields left out (or
+   * `undefined`/`null`) are removed. To change one field, spread the
+   * current value: `pdf.metadata = { ...pdf.metadata, title: "New" }`.
+   */
+  set metadata(m) {
+    const r = this.#live();
+    if (m === null || typeof m !== "object" || Array.isArray(m)) throw invalid("metadata must be an object");
+    const keys = ["title", "author", "subject", "keywords", "creator", "producer", "creationDate", "modDate"];
+    for (const k of Object.keys(m)) if (!keys.includes(k)) throw invalid(`unknown metadata field: ${k}`);
+    const vals = keys.map((k) => {
+      const v = m[k];
+      if (v === undefined || v === null) return undefined;
+      if (v instanceof Date) {
+        if (Number.isNaN(v.getTime())) throw invalid(`${k} is an invalid Date`);
+        return v.toISOString();
+      }
+      if (typeof v !== "string") throw invalid(`${k} must be a string`);
+      return v;
+    });
+    call(() => r.setMetadata(...vals));
+  }
+
   /** Interactive form fields (D28). */
   get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
 
