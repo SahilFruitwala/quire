@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use quire_pdf::{
     AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageJob,
-    ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, ObjId, OpenOptions, PageSize,
-    PreparedSignature, SaveOptions, SignOptions, Sink, Warning,
+    ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, MergeOptions, ObjId, OpenOptions,
+    PageSize, PreparedSignature, SaveOptions, SignOptions, Sink, Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -812,7 +812,12 @@ impl RawSignature {
 }
 
 /// One merge input: document, its inherited warnings, 0-based page selection.
-type Input = (Rc<Document>, Rc<[Warning]>, Option<Vec<usize>>);
+type Input = (
+    Rc<Document>,
+    Rc<[Warning]>,
+    Option<Vec<usize>>,
+    Option<String>,
+);
 
 /// Collects merge inputs; `run` produces the merged handle.
 #[wasm_bindgen]
@@ -829,31 +834,37 @@ impl RawMerge {
     }
 
     /// Add `pdf`. `spec` is a 1-based range string; `list` is a 1-based page
-    /// list; at most one is given (neither = all pages).
+    /// list; at most one is given (neither = all pages). `title` names its
+    /// bookmark when `run` is asked for bookmarks (D58).
     pub fn add(
         &mut self,
         pdf: &RawPdf,
         spec: Option<String>,
         list: Option<Vec<u32>>,
+        title: Option<String>,
     ) -> Result<(), JsValue> {
         let pages = selection(&pdf.doc, spec, list)?;
         self.inputs
-            .push((Rc::clone(&pdf.doc), Rc::clone(&pdf.inherited), pages));
+            .push((Rc::clone(&pdf.doc), Rc::clone(&pdf.inherited), pages, title));
         Ok(())
     }
 
-    pub fn run(&self) -> Result<RawPdf, JsValue> {
+    /// Merge the inputs; with `bookmarks`, one outline item per input (D58).
+    pub fn run(&self, bookmarks: bool) -> Result<RawPdf, JsValue> {
         let inputs: Vec<MergeInput<'_>> = self
             .inputs
             .iter()
-            .map(|(doc, _, pages)| MergeInput {
+            .map(|(doc, _, pages, _)| MergeInput {
                 doc,
                 pages: pages.as_deref(),
             })
             .collect();
-        let out = quire_pdf::merge(&inputs).map_err(js_err)?;
+        let mut opts = MergeOptions::default();
+        opts.bookmarks = bookmarks;
+        opts.titles = self.inputs.iter().map(|i| i.3.clone()).collect();
+        let out = quire_pdf::merge_with(&inputs, &opts).map_err(js_err)?;
         let mut inherited = Vec::new();
-        for (doc, inh, _) in &self.inputs {
+        for (doc, inh, _, _) in &self.inputs {
             inherited.extend(inh.iter().cloned());
             inherited.extend(doc.warnings());
         }
