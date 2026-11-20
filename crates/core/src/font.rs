@@ -69,6 +69,8 @@ pub struct Font {
     pub approximate: bool,
     simple_widths: Box<[f64; 256]>,
     cid: Option<CidMetrics>,
+    /// Code → Unicode (#125).
+    text: crate::unicode::TextMap,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +283,25 @@ fn std14_match(base: &[u8]) -> Option<(&'static Std14, bool)> {
     Some((f, exact))
 }
 
+/// The built-in encoding of Symbol or ZapfDingbats (code → glyph name), when
+/// `base` names one of them; other fonts use a standard encoding by default.
+pub(crate) fn std14_builtin(base: &[u8]) -> Option<Vec<Option<&'static str>>> {
+    let (f, exact) = std14_match(base)?;
+    if !exact || !matches!(f.name, "Symbol" | "ZapfDingbats") {
+        return None;
+    }
+    Some(
+        f.builtin
+            .iter()
+            .map(|&g| {
+                (g != NONE)
+                    .then(|| GLYPH_NAMES.get(usize::from(g)).copied())
+                    .flatten()
+            })
+            .collect(),
+    )
+}
+
 /// Drop a subset tag "ABCDEF+".
 fn strip_subset(base: &[u8]) -> &[u8] {
     match base.get(6) {
@@ -388,11 +409,21 @@ impl Font {
     /// Load a font dictionary. Never fails; see [`Font::approximate`].
     pub fn load(doc: &Document, dict: &Dict) -> Font {
         let subtype = dict.get(b"Subtype").and_then(Object::as_name);
-        match subtype {
+        let mut f = match subtype {
             Some(b"Type0") => Self::load_type0(doc, dict),
             Some(b"Type3") => Self::load_type3(doc, dict),
             _ => Self::load_simple(doc, dict),
-        }
+        };
+        f.text = crate::unicode::TextMap::load(doc, dict, subtype != Some(b"Type0"));
+        f
+    }
+
+    /// The text a character code shows (#125): from the font's
+    /// `/ToUnicode`, else (simple and Type 3 fonts) the glyph name its
+    /// encoding gives it. `None` when neither says; several characters
+    /// for ligatures.
+    pub fn unicode(&self, code: u32) -> Option<String> {
+        self.text.get(code)
     }
 
     /// Stand-in for a font that can't be read or isn't set: Helvetica
@@ -424,6 +455,7 @@ impl Font {
             approximate: false,
             simple_widths: Box::new([0.0; 256]),
             cid: None,
+            text: crate::unicode::TextMap::default(),
         }
     }
 
