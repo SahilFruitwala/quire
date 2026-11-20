@@ -51,7 +51,7 @@ pub use limits::Limits;
 pub use merge::{MergeInput, merge};
 pub use metadata::Metadata;
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};
-pub use pagetree::{Page, parse_page_ranges};
+pub use pagetree::{Page, PageInfo, parse_page_ranges};
 pub use parser::Parser;
 pub use redact::{RedactOptions, Redaction};
 pub use sign::{PreparedSignature, SignOptions};

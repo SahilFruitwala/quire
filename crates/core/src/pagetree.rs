@@ -7,9 +7,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::content::Rect;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result, Warning, WarningCode};
 use crate::object::{Dict, Name, ObjId, Object};
+use crate::redact::DisplayFrame;
 
 /// Attributes a page may inherit from its ancestors.
 pub const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
@@ -196,6 +198,76 @@ impl Document {
     }
 }
 
+/// A page's geometry (ISO 32000-1 §14.11.2, §7.7.3.3): its boxes in
+/// default user space, rotation and user unit, and the size a viewer shows
+/// it at scale 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageInfo {
+    /// `/MediaBox`, or US Letter when missing or malformed.
+    pub media_box: Rect,
+    /// `/CropBox` clipped to the media box; the media box by default.
+    pub crop_box: Rect,
+    /// `/BleedBox` clipped to the media box; the crop box by default.
+    pub bleed_box: Rect,
+    /// `/TrimBox` clipped to the media box; the crop box by default.
+    pub trim_box: Rect,
+    /// `/ArtBox` clipped to the media box; the crop box by default.
+    pub art_box: Rect,
+    /// Clockwise rotation, inherited if not on the page: 0, 90, 180 or
+    /// 270. Values off the 90° grid read as 0, as in [`DisplayFrame`].
+    pub rotate: i64,
+    /// `/UserUnit`, points per user-space unit (default 1).
+    pub user_unit: f64,
+    /// Displayed width in points: the crop box after rotation, times the
+    /// user unit.
+    pub width: f64,
+    /// Displayed height in points.
+    pub height: f64,
+}
+
+impl PageInfo {
+    /// The geometry of `page`.
+    pub fn of(doc: &Document, page: &Page) -> PageInfo {
+        let frame = DisplayFrame::of(doc, page);
+        let get = |k: &[u8]| page.dict.get(k).and_then(|o| doc.resolve(o).ok());
+        let media = Rect::from_array(get(b"MediaBox")).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let boxed = |k: &[u8]| {
+            Rect::from_array(get(k))
+                .and_then(|r| r.intersect(&media))
+                .unwrap_or(frame.crop)
+        };
+        let (width, height) = frame.size();
+        PageInfo {
+            media_box: media,
+            crop_box: frame.crop,
+            bleed_box: boxed(b"BleedBox"),
+            trim_box: boxed(b"TrimBox"),
+            art_box: boxed(b"ArtBox"),
+            rotate: frame.rotate,
+            user_unit: frame.unit,
+            width,
+            height,
+        }
+    }
+}
+
+impl Document {
+    /// The geometry of page `index` (0-based); see [`PageInfo`].
+    pub fn page_info(&self, index: usize) -> Result<PageInfo> {
+        let tree = self.page_tree()?;
+        let page = tree.pages.get(index).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "page index {index} out of range (document has {})",
+                    tree.pages.len()
+                ),
+            )
+        })?;
+        Ok(PageInfo::of(self, page))
+    }
+}
+
 /// Parse a 1-based page selection such as `"1, 3-5, 9-7"` into 0-based
 /// indices (ranges may run backwards). `count` is the document's page count.
 pub fn parse_page_ranges(spec: &str, count: usize) -> Result<Vec<usize>> {
@@ -237,6 +309,93 @@ pub fn parse_page_ranges(spec: &str, count: usize) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::parse_page_ranges;
+    use crate::content::Rect;
+    use crate::document::{Document, OpenOptions};
+
+    /// A one-page file; `parent` and `page` are extra entries for the
+    /// /Pages node and the page.
+    fn doc(parent: &str, page: &str) -> Document {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {parent} >>"),
+            format!("<< /Type /Page /Parent 2 0 R {page} >>"),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i.saturating_add(1)).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(
+            format!(
+                "xref\n0 {}\n0000000000 65535 f \n",
+                objs.len().saturating_add(1)
+            )
+            .as_bytes(),
+        );
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len().saturating_add(1)
+            )
+            .as_bytes(),
+        );
+        Document::open(out, OpenOptions::default())
+            .unwrap_or_else(|_| Document::empty(OpenOptions::default()))
+    }
+
+    #[test]
+    fn page_info_defaults() {
+        let d = doc("", "/MediaBox [0 0 200 100]");
+        let i = d.page_info(0).ok();
+        let m = Rect::new(0.0, 0.0, 200.0, 100.0);
+        assert_eq!(
+            i.map(|i| (i.crop_box, i.bleed_box, i.trim_box, i.art_box)),
+            Some((m, m, m, m))
+        );
+        assert_eq!(
+            i.map(|i| (i.rotate, i.user_unit, i.width, i.height)),
+            Some((0, 1.0, 200.0, 100.0))
+        );
+        assert!(d.page_info(1).is_err());
+    }
+
+    #[test]
+    fn page_info_missing_media_box_is_letter() {
+        let i = doc("", "").page_info(0).ok();
+        assert_eq!(i.map(|i| (i.width, i.height)), Some((612.0, 792.0)));
+    }
+
+    #[test]
+    fn page_info_inherits_and_clips() {
+        // MediaBox and Rotate come from the parent; boxes are clipped to
+        // the media box; the trim box defaults to the crop box.
+        let d = doc(
+            "/MediaBox [0 0 300 200] /Rotate -90",
+            "/CropBox [10 10 400 150] /BleedBox [5 5 290 190] /ArtBox [500 500 600 600] /UserUnit 2",
+        );
+        let i = d.page_info(0).ok();
+        let crop = Rect::new(10.0, 10.0, 300.0, 150.0);
+        assert_eq!(
+            i.map(|i| i.media_box),
+            Some(Rect::new(0.0, 0.0, 300.0, 200.0))
+        );
+        assert_eq!(i.map(|i| i.crop_box), Some(crop));
+        assert_eq!(
+            i.map(|i| i.bleed_box),
+            Some(Rect::new(5.0, 5.0, 290.0, 190.0))
+        );
+        assert_eq!(i.map(|i| i.trim_box), Some(crop));
+        // Outside the media box entirely: falls back to the crop box.
+        assert_eq!(i.map(|i| i.art_box), Some(crop));
+        assert_eq!(i.map(|i| (i.rotate, i.user_unit)), Some((270, 2.0)));
+        // Rotated: width is the crop height, scaled by UserUnit.
+        assert_eq!(i.map(|i| (i.width, i.height)), Some((280.0, 580.0)));
+    }
 
     #[test]
     fn ranges() {

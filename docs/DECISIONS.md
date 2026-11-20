@@ -582,5 +582,11 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
   - MuPDF doesn't update XMP, so 30 of its outputs keep the old `dc:title` next to the new `/Title`.
   - MuPDF's one faster write, base64image (13 vs 56 ms), is a trade-off: the file has about 2 MB of unfiltered stream data, which Quire's full save Flate-encodes (1.78 MB out) and MuPDF copies (2.27 MB). An incremental save of the same edit takes 2.2 ms and touches only `/Info` and the XMP stream, so it is the mode to use for metadata-only edits. Its 9 faster reads are each under 0.25 ms apart.
 
+## D55 — Page geometry (#110)
+- **What:** `Document::page_info(i)` returns a `PageInfo`; JS `pdf.pageInfo(i)` (0-based, like `redact` and `addAnnotation`) returns `{ mediaBox, cropBox, bleedBox, trimBox, artBox, rotate, userUnit, width, height }`. filemite gets page sizes for previews and overlay coordinates without a renderer.
+- **Boxes (ISO 32000-1 §14.11.2):** in default user space, normalised so x0 ≤ x1 and y0 ≤ y1. A missing or malformed `/MediaBox` reads as US Letter, as elsewhere (merge, `DisplayFrame`). The crop, bleed, trim and art boxes are clipped to the media box. The crop box defaults to the media box, and the other three default to the crop box, as does any box lying wholly outside the media box.
+- **Rotation and size:** `rotate` is the inherited `/Rotate` normalised to 0/90/180/270; off-grid values read as 0, matching `DisplayFrame` (D52), so `width`/`height` are exactly the frame `redact` and `placeImage` measure in: crop box after rotation, times `/UserUnit`, as pdf.js shows it at scale 1.
+- **Check:** unit tests cover defaults, inheritance from the parent node, clipping, a box outside the media box, negative rotation and `/UserUnit`. A JS binding test covers the same, plus a size change after `rotate`. Against pdf.js's `getViewport({ scale: 1 })` and `page.rotate` (black box) on every generated and tier-B file both open (244 files, first 50 pages each): width, height and rotation agree on all 1,080 pages.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
