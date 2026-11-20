@@ -82,6 +82,9 @@ jobs:
       - name: Redaction gate (D52)
         run: node redact.mjs
         working-directory: tests/harness
+      - name: Outline gate (D60)
+        run: node outline.mjs
+        working-directory: tests/harness
       - uses: actions/upload-artifact@v4
         if: always()
         with:

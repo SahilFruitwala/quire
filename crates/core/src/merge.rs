@@ -11,7 +11,7 @@
 //! dropped with notices.
 
 mod form;
-mod nav;
+pub(crate) mod nav;
 mod structure;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

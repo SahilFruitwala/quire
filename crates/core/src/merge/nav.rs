@@ -28,7 +28,7 @@ const NAME_LEAF: usize = 64;
 /// (PDF 1.2) and the catalog `/Dests` dictionary (PDF 1.1), as explicit
 /// destination arrays in source terms. Broken entries are skipped; the tree
 /// wins over the dictionary on a duplicate name.
-pub(super) fn named_dests(src: &Document) -> BTreeMap<Vec<u8>, Vec<Object>> {
+pub(crate) fn named_dests(src: &Document) -> BTreeMap<Vec<u8>, Vec<Object>> {
     let mut out = BTreeMap::new();
     let Ok(cat) = src.catalog() else {
         return out;

@@ -284,6 +284,54 @@ test("metadata: read, set, round trip (D54)", () => {
   assert.throws(() => { back.metadata = { title: 3 }; }, { code: "invalid-argument" });
 });
 
+test("outline: read, edit, round trip (D60)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Outlines 6 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Outlines /First 7 0 R /Last 9 0 R /Count 3>>",
+    "<</Title (One) /Parent 6 0 R /Next 9 0 R /First 8 0 R /Last 8 0 R /Count 1 /Dest [3 0 R /XYZ 0 300 null] /F 2 /C [1 0 0]>>",
+    "<</Title (Next) /Parent 7 0 R /A <</S /Named /N /NextPage>>>>",
+    "<</Title (Web) /Parent 6 0 R /Prev 7 0 R /A <</S /URI /URI (https://example.com/)>>>>",
+  ]));
+  const o = pdf.outline;
+  assert.deepEqual(o, [
+    { id: 7, title: "One", page: 0, view: { type: "XYZ", left: 0, top: 300, zoom: null }, open: true, bold: true, italic: false, color: [1, 0, 0],
+      children: [{ id: 8, title: "Next", other: true, open: false, bold: false, italic: false, children: [] }] },
+    { id: 9, title: "Web", uri: "https://example.com/", open: false, bold: false, italic: false, children: [] },
+  ]);
+  pdf.outline = o; // unchanged: no edit
+  // Retitle, move the named-action item to the top, add a new item.
+  const [one, web] = o;
+  const next = one.children.pop();
+  one.title = "Chapter 1 — 日本";
+  pdf.outline = [one, next, web, { title: "Appendix", page: 2, view: { type: "FitH", top: 100 }, italic: true,
+    children: [{ title: "Leaf", page: 1 }] }];
+  using back = Pdf.open(pdf.save({ xref: "classic" }));
+  const strip = (items) => items.map(({ id, children, ...rest }) => ({ ...rest, children: strip(children) }));
+  assert.deepEqual(strip(back.outline), [
+    { title: "Chapter 1 — 日本", page: 0, view: { type: "XYZ", left: 0, top: 300, zoom: null }, open: false, bold: true, italic: false, color: [1, 0, 0], children: [] },
+    { title: "Next", other: true, open: false, bold: false, italic: false, children: [] },
+    { title: "Web", uri: "https://example.com/", open: false, bold: false, italic: false, children: [] },
+    { title: "Appendix", page: 2, view: { type: "FitH", top: 100 }, open: false, bold: false, italic: true, children: [
+      { title: "Leaf", page: 1, view: { type: "Fit" }, open: false, bold: false, italic: false, children: [] }] },
+  ]);
+  back.outline = [];
+  assert.deepEqual(back.outline, []);
+
+  throwsCode(() => { pdf.outline = [{ title: "x", page: 3 }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", other: true }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", page: 0, uri: "a" }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", page: 0, view: { type: "Zoom" } }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", page: 0, view: { type: "FitR", left: 0 } }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", colour: [1, 0, 0] }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: 1 }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = [{ title: "x", id: 3 }]; }, "invalid-argument");
+  throwsCode(() => { pdf.outline = "x"; }, "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

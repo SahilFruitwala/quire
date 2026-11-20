@@ -10,7 +10,8 @@ use std::rc::Rc;
 use quire_pdf::{
     AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue, ImageJob,
     ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput, MergeOptions, ObjId, OpenOptions,
-    PageSize, PreparedSignature, SaveOptions, SignOptions, Sink, Warning,
+    OutlineItem, OutlineTarget, PageSize, PreparedSignature, SaveOptions, SignOptions, Sink, View,
+    Warning,
 };
 use wasm_bindgen::prelude::*;
 
@@ -163,6 +164,149 @@ impl RawPdf {
             mod_date,
         };
         self.doc_mut()?.set_metadata(&m).map_err(js_err)
+    }
+
+    /// The outline as a JSON array string (D60): each item has `id`,
+    /// `title`, `open`, `bold`, `italic`, `children`, optionally `color`,
+    /// and one of `page` + `view`, `uri` or `other`.
+    #[wasm_bindgen(js_name = outlineJson)]
+    pub fn outline_json(&self) -> Result<String, JsValue> {
+        let items = self.doc.outline().map_err(js_err)?;
+        let mut s = String::new();
+        outline_items_json(&mut s, &items);
+        Ok(s)
+    }
+
+    /// Replace the outline (D60). Items arrive flattened in preorder:
+    /// `levels` is each item's depth; `ids` the source object number or
+    /// NaN; `flags` bit 0 open, 1 bold, 2 italic, 3 has colour; `colors`
+    /// three per item; `kinds` 0 none, 1 page, 2 URI, 3 other; `views`
+    /// the view kind (0 XYZ, 1 Fit, 2 FitH, 3 FitV, 4 FitR, 5 FitB,
+    /// 6 FitBH, 7 FitBV) with four `nums` per item (NaN is null).
+    #[wasm_bindgen(js_name = setOutline)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_outline(
+        &mut self,
+        titles: Vec<String>,
+        levels: Vec<u32>,
+        ids: Vec<f64>,
+        flags: Vec<u8>,
+        colors: Vec<f64>,
+        kinds: Vec<u8>,
+        pages: Vec<u32>,
+        views: Vec<u8>,
+        nums: Vec<f64>,
+        uris: Vec<String>,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+        let n = titles.len();
+        if [
+            levels.len(),
+            ids.len(),
+            flags.len(),
+            kinds.len(),
+            pages.len(),
+            views.len(),
+            uris.len(),
+        ]
+        .iter()
+        .any(|l| *l != n)
+            || colors.len() != n * 3
+            || nums.len() != n * 4
+        {
+            return Err(bad("outline arrays differ in length"));
+        }
+        // Object numbers back to ids (generation from the current outline).
+        let mut known = std::collections::BTreeMap::new();
+        let mut stack: Vec<&OutlineItem> = Vec::new();
+        let current = self.doc.outline().map_err(js_err)?;
+        stack.extend(current.iter());
+        while let Some(i) = stack.pop() {
+            if let Some(id) = i.id {
+                known.insert(id.num, id);
+            }
+            stack.extend(i.children.iter());
+        }
+        // `path[d]` is the open item at depth d; finished items move into
+        // their parent's children (or `tops`).
+        let mut tops: Vec<OutlineItem> = Vec::new();
+        let mut path: Vec<OutlineItem> = Vec::new();
+        fn close(path: &mut Vec<OutlineItem>, tops: &mut Vec<OutlineItem>) {
+            if let Some(done) = path.pop() {
+                match path.last_mut() {
+                    Some(p) => p.children.push(done),
+                    None => tops.push(done),
+                }
+            }
+        }
+        for (i, title) in titles.into_iter().enumerate() {
+            let level = levels[i] as usize;
+            if level > path.len() {
+                return Err(bad("outline levels skip a level"));
+            }
+            while path.len() > level {
+                close(&mut path, &mut tops);
+            }
+            let num = |k: usize| {
+                let x = nums[i * 4 + k];
+                (!x.is_nan()).then_some(x)
+            };
+            let req =
+                |k: usize| num(k).ok_or_else(|| bad("FitR needs left, bottom, right and top"));
+            let target = match kinds[i] {
+                0 => OutlineTarget::None,
+                1 => OutlineTarget::Page {
+                    page: pages[i] as usize,
+                    view: match views[i] {
+                        0 => View::Xyz {
+                            left: num(0),
+                            top: num(1),
+                            zoom: num(2),
+                        },
+                        1 => View::Fit,
+                        2 => View::FitH { top: num(0) },
+                        3 => View::FitV { left: num(0) },
+                        4 => View::FitR {
+                            left: req(0)?,
+                            bottom: req(1)?,
+                            right: req(2)?,
+                            top: req(3)?,
+                        },
+                        5 => View::FitB,
+                        6 => View::FitBH { top: num(0) },
+                        7 => View::FitBV { left: num(0) },
+                        _ => return Err(bad("unknown outline view")),
+                    },
+                },
+                2 => OutlineTarget::Uri(uris[i].clone()),
+                3 => OutlineTarget::Other,
+                _ => return Err(bad("unknown outline target")),
+            };
+            let mut item = OutlineItem::new(title, target);
+            let f = flags[i];
+            item.open = f & 1 != 0;
+            item.bold = f & 2 != 0;
+            item.italic = f & 4 != 0;
+            if f & 8 != 0 {
+                item.color = Some([colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]]);
+            }
+            let id = ids[i];
+            if !id.is_nan() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let num = id as u32;
+                item.id = Some(
+                    known
+                        .get(&num)
+                        .copied()
+                        .unwrap_or(ObjId { num, generation: 0 }),
+                );
+            }
+            path.push(item);
+        }
+        while !path.is_empty() {
+            close(&mut path, &mut tops);
+        }
+        self.doc_mut()?.set_outline(&tops).map_err(js_err)
     }
 
     /// Form fields as a JSON array string (D28).
@@ -1031,4 +1175,78 @@ fn json_str(s: &mut String, v: &str) {
         }
     }
     s.push('"');
+}
+
+/// Outline items as a JSON array (D60).
+fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
+    let opt = |s: &mut String, v: Option<f64>| match v {
+        Some(x) => {
+            let _ = write!(s, "{x}");
+        }
+        None => s.push_str("null"),
+    };
+    s.push('[');
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('{');
+        if let Some(id) = it.id {
+            let _ = write!(s, "\"id\":{},", id.num);
+        }
+        s.push_str("\"title\":");
+        json_str(s, &it.title);
+        match &it.target {
+            OutlineTarget::Page { page, view } => {
+                let _ = write!(s, ",\"page\":{page},\"view\":{{\"type\":");
+                let (name, keys, vals): (&str, &[&str], [Option<f64>; 4]) = match *view {
+                    View::Xyz { left, top, zoom } => {
+                        ("XYZ", &["left", "top", "zoom"], [left, top, zoom, None])
+                    }
+                    View::Fit => ("Fit", &[], [None; 4]),
+                    View::FitH { top } => ("FitH", &["top"], [top, None, None, None]),
+                    View::FitV { left } => ("FitV", &["left"], [left, None, None, None]),
+                    View::FitR {
+                        left,
+                        bottom,
+                        right,
+                        top,
+                    } => (
+                        "FitR",
+                        &["left", "bottom", "right", "top"],
+                        [Some(left), Some(bottom), Some(right), Some(top)],
+                    ),
+                    View::FitB => ("FitB", &[], [None; 4]),
+                    View::FitBH { top } => ("FitBH", &["top"], [top, None, None, None]),
+                    View::FitBV { left } => ("FitBV", &["left"], [left, None, None, None]),
+                };
+                json_str(s, name);
+                for (k, v) in keys.iter().zip(vals) {
+                    s.push(',');
+                    json_str(s, k);
+                    s.push(':');
+                    opt(s, v);
+                }
+                s.push('}');
+            }
+            OutlineTarget::Uri(u) => {
+                s.push_str(",\"uri\":");
+                json_str(s, u);
+            }
+            OutlineTarget::Other => s.push_str(",\"other\":true"),
+            _ => {}
+        }
+        let _ = write!(
+            s,
+            ",\"open\":{},\"bold\":{},\"italic\":{}",
+            it.open, it.bold, it.italic
+        );
+        if let Some([r, g, b]) = it.color {
+            let _ = write!(s, ",\"color\":[{r},{g},{b}]");
+        }
+        s.push_str(",\"children\":");
+        outline_items_json(s, &it.children);
+        s.push('}');
+    }
+    s.push(']');
 }

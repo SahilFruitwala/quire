@@ -26,6 +26,7 @@ cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2 MB
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
+(cd tests/harness && node outline.mjs)   # outline gate: read and edit vs pdf.js (D60)
 (cd tests/harness && node glyphs.mjs)    # glyph geometry gate: positions vs pdf.js (D47)
 (cd fuzz && cargo fuzz run parse_object -- -max_total_time=60)
 (cd fuzz && cargo fuzz run xref ../tests/corpus/generated -- -max_total_time=60)

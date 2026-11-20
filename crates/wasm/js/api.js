@@ -263,6 +263,90 @@ export class Pdf {
     call(() => r.setMetadata(...vals));
   }
 
+  /**
+   * The outline (bookmarks, D60) as a tree of `{ id, title, open, bold,
+   * italic, color?, children }` items, each with `page` (0-based) and
+   * `view`, `uri`, `other: true` (a target Quire keeps but does not
+   * model), or none of these.
+   */
+  get outline() { const r = this.#live(); return JSON.parse(call(() => r.outlineJson())); }
+
+  /**
+   * Replace the outline with a tree shaped like the one `outline` returns;
+   * `[]` removes it. Insert, delete, move and retitle by editing that tree.
+   * Keep `id` on items read from this document so they keep what Quire
+   * does not model; leave it out on new items. `view` defaults to
+   * `{ type: "Fit" }`.
+   */
+  set outline(items) {
+    const r = this.#live();
+    const a = { titles: [], levels: [], ids: [], flags: [], colors: [], kinds: [], pages: [], views: [], nums: [], uris: [] };
+    const viewTypes = ["XYZ", "Fit", "FitH", "FitV", "FitR", "FitB", "FitBH", "FitBV"];
+    const viewKeys = { XYZ: ["left", "top", "zoom"], FitH: ["top"], FitV: ["left"], FitR: ["left", "bottom", "right", "top"], FitBH: ["top"], FitBV: ["left"] };
+    const itemKeys = ["id", "title", "page", "view", "uri", "other", "open", "bold", "italic", "color", "children"];
+    const num = (v, what) => {
+      if (v === undefined || v === null) return NaN;
+      if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${what} must be a finite number or null`);
+      return v;
+    };
+    // Depth-first with an explicit stack (deep trees must not overflow JS).
+    if (!Array.isArray(items)) throw invalid("outline must be an array");
+    const stack = items.map((it) => [it, 0]).reverse();
+    while (stack.length) {
+      const [it, level] = stack.pop();
+      if (it === null || typeof it !== "object" || Array.isArray(it)) throw invalid("outline items must be objects");
+      for (const k of Object.keys(it)) if (!itemKeys.includes(k)) throw invalid(`unknown outline item field: ${k}`);
+      if (typeof it.title !== "string") throw invalid("outline item title must be a string");
+      const targets = ["page", "uri", "other"].filter((k) => it[k] !== undefined && it[k] !== null && it[k] !== false);
+      if (targets.length > 1) throw invalid("an outline item has at most one of page, uri and other");
+      a.titles.push(it.title);
+      a.levels.push(level);
+      if (it.id === undefined || it.id === null) a.ids.push(NaN);
+      else if (Number.isInteger(it.id) && it.id > 0) a.ids.push(it.id);
+      else throw invalid("outline item id must be a positive integer");
+      let flags = 0;
+      for (const [k, bit] of [["open", 1], ["bold", 2], ["italic", 4]]) {
+        if (it[k] === undefined || it[k] === null) continue;
+        if (typeof it[k] !== "boolean") throw invalid(`outline item ${k} must be a boolean`);
+        if (it[k]) flags |= bit;
+      }
+      if (it.color !== undefined && it.color !== null) {
+        if (!Array.isArray(it.color) || it.color.length !== 3) throw invalid("outline item color must be [r, g, b]");
+        for (const c of it.color) a.colors.push(num(c, "color component"));
+        if (a.colors.slice(-3).some(Number.isNaN)) throw invalid("outline item color must be [r, g, b]");
+        flags |= 8;
+      } else a.colors.push(0, 0, 0);
+      a.flags.push(flags);
+      let kind = 0, page = 0, view = 0, nums = [NaN, NaN, NaN, NaN], uri = "";
+      if (targets[0] === "page") {
+        if (!Number.isInteger(it.page) || it.page < 0) throw invalid("outline item page must be a 0-based page index");
+        kind = 1; page = it.page;
+        const v = it.view ?? { type: "Fit" };
+        if (v === null || typeof v !== "object") throw invalid("outline item view must be an object");
+        view = viewTypes.indexOf(v.type);
+        if (view < 0) throw invalid(`unknown outline view type: ${v.type}`);
+        const keys = viewKeys[v.type] ?? [];
+        for (const k of Object.keys(v)) if (k !== "type" && !keys.includes(k)) throw invalid(`unknown ${v.type} view field: ${k}`);
+        keys.forEach((k, i) => { nums[i] = num(v[k], `view ${k}`); });
+      } else if (it.view !== undefined && it.view !== null) {
+        throw invalid("outline item view needs page");
+      } else if (targets[0] === "uri") {
+        if (typeof it.uri !== "string") throw invalid("outline item uri must be a string");
+        kind = 2; uri = it.uri;
+      } else if (targets[0] === "other") {
+        if (it.other !== true) throw invalid("outline item other must be true");
+        kind = 3;
+      }
+      a.kinds.push(kind); a.pages.push(page); a.views.push(view); a.nums.push(...nums); a.uris.push(uri);
+      const kids = it.children ?? [];
+      if (!Array.isArray(kids)) throw invalid("outline item children must be an array");
+      for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], level + 1]);
+    }
+    call(() => r.setOutline(a.titles, Uint32Array.from(a.levels), Float64Array.from(a.ids), Uint8Array.from(a.flags),
+      Float64Array.from(a.colors), Uint8Array.from(a.kinds), Uint32Array.from(a.pages), Uint8Array.from(a.views),
+      Float64Array.from(a.nums), a.uris));
+  }
+
   /** Interactive form fields (D28). */
   get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
 
