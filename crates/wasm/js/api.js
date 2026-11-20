@@ -192,25 +192,35 @@ export class Pdf {
     return new Pdf(call(() => RawPdf.open(bytes, strict, limits, password)), TOKEN);
   }
 
-  /** Merge inputs into a new Pdf; inputs are left untouched. */
-  static merge(inputs) {
+  /**
+   * Merge inputs into a new Pdf; inputs are left untouched. With
+   * `{ bookmarks: true }`, each input gets a top-level outline item (its
+   * `title`, else its metadata title, else "Document N") pointing at its
+   * first page, with its own outline nested under it (D58).
+   */
+  static merge(inputs, opts) {
     guard();
     if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
+    checkKeys(opts, ["bookmarks"], "merge option");
+    const bookmarks = opts?.bookmarks ?? false;
+    if (typeof bookmarks !== "boolean") throw invalid("bookmarks must be a boolean");
     const m = new RawMerge();
     try {
       for (const input of inputs) {
-        let pdf = input, pages;
+        let pdf = input, pages, title;
         if (!(input instanceof Pdf)) {
-          checkKeys(input, ["pdf", "pages"], "merge input");
+          checkKeys(input, ["pdf", "pages", "title"], "merge input");
           pdf = input?.pdf;
           pages = input.pages;
-          if (!(pdf instanceof Pdf)) throw invalid("merge input must be a Pdf or { pdf, pages? }");
+          title = input.title;
+          if (!(pdf instanceof Pdf)) throw invalid("merge input must be a Pdf or { pdf, pages?, title? }");
+          if (title !== undefined && typeof title !== "string") throw invalid("title must be a string");
         }
         const [spec, list] = pagesArgs(pages);
         const raw = pdf.#live();
-        call(() => m.add(raw, spec, list));
+        call(() => m.add(raw, spec, list, title));
       }
-      return new Pdf(call(() => m.run()), TOKEN);
+      return new Pdf(call(() => m.run(bookmarks)), TOKEN);
     } finally {
       m.free();
     }
@@ -585,27 +595,28 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, ...openOpts } = opts ?? {};
+  const { xref, compress, images, bookmarks, ...openOpts } = opts ?? {};
   const saveOpts = xref === undefined && compress === undefined && images === undefined
     ? undefined : { xref, compress, images };
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS], "merge option");
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks"], "merge option");
   saveArg(saveOpts);
   const opened = [];
   let out;
   try {
     const mergeInputs = inputs.map((input) => {
-      let data = input, pages, password;
+      let data = input, pages, password, title;
       if (!(input instanceof Uint8Array) && !(input instanceof ArrayBuffer)) {
-        checkKeys(input, ["data", "pages", "password"], "merge input");
+        checkKeys(input, ["data", "pages", "password", "title"], "merge input");
         data = input?.data;
         pages = input.pages;
         password = input.password;
+        title = input.title;
       }
       const pdf = Pdf.open(data, password === undefined ? openOpts : { ...openOpts, password });
       opened.push(pdf);
-      return pages === undefined ? pdf : { pdf, pages };
+      return pages === undefined && title === undefined ? pdf : { pdf, pages, title };
     });
-    out = Pdf.merge(mergeInputs);
+    out = Pdf.merge(mergeInputs, bookmarks === undefined ? undefined : { bookmarks });
     return { bytes: out.save(saveOpts), warnings: out.warnings };
   } finally {
     out?.free();

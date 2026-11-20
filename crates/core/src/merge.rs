@@ -42,9 +42,29 @@ const CARRIED: [&[u8]; 6] = [
     b"Metadata",
 ];
 
+/// Options for [`merge_with`]. Build from `MergeOptions::default()` and
+/// set fields; new options may be added in minor versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergeOptions {
+    /// Add one top-level outline item per input (that has a page in the
+    /// output), pointing at its first page, with the input's own outline
+    /// nested under it, closed (D58).
+    pub bookmarks: bool,
+    /// Titles for those items, by input index. A missing, `None` or empty
+    /// title falls back to the input's metadata title, then `Document N`.
+    pub titles: Vec<Option<String>>,
+}
+
 /// Merge `inputs` in order into a new document. Limits and strictness come
 /// from the first input.
 pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
+    merge_with(inputs, &MergeOptions::default())
+}
+
+/// [`merge`] with options.
+pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Document> {
+    let merge_opts = opts;
     let opts = inputs
         .first()
         .map_or_else(OpenOptions::default, |i| OpenOptions {
@@ -99,6 +119,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
             copier.page_map.entry(page.id).or_insert(id);
             page_ids.push(id);
         }
+        let first_page = page_ids.first().copied();
         let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
         let splan = structure::plan(&mut copier, &mut out, &selected, &page_ids, &mut tagged)?;
         for (page, new_id) in selected.iter().zip(page_ids) {
@@ -179,7 +200,26 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
         let cat = src.catalog()?;
         let (tops, dropped_items) = nav::copy_outlines(&mut copier, &mut out, cat)?;
         copier.drain(&mut out)?;
-        outline_tops.extend(tops);
+        match first_page {
+            Some(first) if merge_opts.bookmarks => {
+                let given = merge_opts
+                    .titles
+                    .get(n)
+                    .and_then(Option::as_deref)
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_owned);
+                let title = given
+                    .or_else(|| {
+                        src.metadata()
+                            .ok()
+                            .and_then(|m| m.title)
+                            .filter(|t| !t.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| format!("Document {}", n.saturating_add(1)));
+                outline_tops.push(nav::wrap_input(&mut out, &title, first, tops)?);
+            }
+            _ => outline_tops.extend(tops),
+        }
         if dropped_items > 0 {
             out.warn(Warning::about(
                 WarningCode::DroppedOutlines,

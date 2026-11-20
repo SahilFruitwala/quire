@@ -418,6 +418,47 @@ pub(super) fn copy_outlines(
     Ok((tops, dropped))
 }
 
+/// One outline item titled `title`, pointing at `page` (`/Fit`), with
+/// `kids` (an input's top-level items) nested under it, closed (D58).
+pub(super) fn wrap_input(
+    out: &mut Document,
+    title: &str,
+    page: ObjId,
+    kids: Vec<TopItem>,
+) -> Result<TopItem> {
+    let id = out.add(Object::Null)?;
+    let mut d = Dict::new();
+    d.insert(Name::from("Title"), crate::fill::text_string(title));
+    d.insert(
+        Name::from("Dest"),
+        Object::Array(vec![Object::Ref(page), Object::Name(Name::from("Fit"))]),
+    );
+    let ids: Vec<ObjId> = kids.iter().map(|k| k.id).collect();
+    let mut below = 0i64;
+    for (i, mut k) in kids.into_iter().enumerate() {
+        below = below.saturating_add(k.visible);
+        k.dict.insert(Name::from("Parent"), Object::Ref(id));
+        if let Some(prev) = i.checked_sub(1).and_then(|p| ids.get(p)) {
+            k.dict.insert(Name::from("Prev"), Object::Ref(*prev));
+        }
+        if let Some(next) = ids.get(i.saturating_add(1)) {
+            k.dict.insert(Name::from("Next"), Object::Ref(*next));
+        }
+        out.set(k.id, Object::Dict(k.dict));
+    }
+    if let (Some(f), Some(l)) = (ids.first(), ids.last()) {
+        d.insert(Name::from("First"), Object::Ref(*f));
+        d.insert(Name::from("Last"), Object::Ref(*l));
+        // Closed: the input's items stay hidden until the reader opens it.
+        d.insert(Name::from("Count"), Object::Integer(below.saturating_neg()));
+    }
+    Ok(TopItem {
+        id,
+        dict: d,
+        visible: 1,
+    })
+}
+
 /// Write the output outline root over the top-level items of all inputs, in
 /// order. Returns its id, or `None` when there are no items.
 pub(super) fn write_outline_root(out: &mut Document, tops: Vec<TopItem>) -> Result<Option<ObjId>> {

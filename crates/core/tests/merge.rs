@@ -7,8 +7,8 @@
 )]
 
 use quire_pdf::{
-    Dict, Document, MergeInput, Object, OpenOptions, SaveOptions, WarningCode, merge,
-    parse_page_ranges,
+    Dict, Document, MergeInput, MergeOptions, Metadata, Object, OpenOptions, SaveOptions,
+    WarningCode, merge, merge_with, parse_page_ranges,
 };
 
 fn corpus(name: &str) -> Vec<u8> {
@@ -1312,4 +1312,126 @@ fn struct_trees_of_several_inputs() {
     assert_eq!(&sp[..4], [Some(0), Some(2), Some(3), None]);
     // Not every input is tagged.
     assert!(back.catalog().unwrap().get(b"MarkInfo").is_none());
+}
+
+/// A two-page file without an outline.
+fn plain() -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 100]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /Page /Parent 2 0 R>>",
+    ])
+}
+
+fn bookmarks(titles: &[Option<&str>]) -> MergeOptions {
+    let mut o = MergeOptions::default();
+    o.bookmarks = true;
+    o.titles = titles.iter().map(|t| t.map(str::to_owned)).collect();
+    o
+}
+
+#[test]
+fn bookmark_per_input_wraps_its_outline() {
+    let a = open(navigated());
+    let b = open(plain());
+    let mut c = open(plain());
+    c.set_metadata(&Metadata {
+        title: Some("From metadata".into()),
+        ..Metadata::default()
+    })
+    .unwrap();
+    let d = open(plain());
+    let m = merge_with(
+        &[whole(&a), whole(&b), whole(&c), whole(&d)],
+        &bookmarks(&[Some("a.pdf"), Some("Café 日本"), None, Some("  ")]),
+    )
+    .unwrap();
+    let back = round_trip(&m);
+    let pages: Vec<_> = back.pages().unwrap().iter().map(|p| p.id).collect();
+    assert_eq!(pages.len(), 9);
+    let root = outline_root(&back);
+    let top = outline_items(&back, &root);
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(titles[0], "a.pdf");
+    assert_eq!(titles[2], "From metadata", "metadata title as fallback");
+    assert_eq!(titles[3], "Document 4", "blank title falls back");
+    // Non-Latin titles are UTF-16BE with a byte-order mark.
+    let Some(Object::String(s)) = top[1].1.get(b"Title") else {
+        panic!()
+    };
+    assert_eq!(&s.bytes[..2], &[0xFE, 0xFF]);
+    // Each points at its input's first page.
+    for (item, page) in top.iter().zip([0, 3, 5, 7]) {
+        assert_eq!(dest_page(&back, &item.1), Some(pages[page]), "{}", item.0);
+    }
+    // The first input's outline sits under its item, closed, with parents
+    // and siblings rewired.
+    let wrapper_id = root.get(b"First").and_then(Object::as_ref_id).unwrap();
+    // Closed; opening it shows Ch1 (open, with Sec1.1), Ch2 and Ch3.
+    assert_eq!(top[0].1.get(b"Count"), Some(&Object::Integer(-4)));
+    let kids = outline_items(&back, &top[0].1);
+    let kid_titles: Vec<_> = kids.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(kid_titles, ["Ch1", "Ch2", "Ch3"]);
+    for (_, k) in &kids {
+        assert_eq!(
+            k.get(b"Parent").and_then(Object::as_ref_id),
+            Some(wrapper_id)
+        );
+    }
+    assert!(kids[0].1.get(b"Prev").is_none() && kids[2].1.get(b"Next").is_none());
+    assert_eq!(dest_page(&back, &kids[2].1), Some(pages[2]));
+    assert_eq!(
+        outline_items(&back, &kids[0].1).len(),
+        1,
+        "Sec1.1 still nested"
+    );
+    // Inputs without an outline get a childless item; the root counts the
+    // four visible top-level items.
+    assert!(top[1].1.get(b"First").is_none() && top[1].1.get(b"Count").is_none());
+    assert_eq!(root.get(b"Count"), Some(&Object::Integer(4)));
+}
+
+#[test]
+fn bookmarks_follow_page_selection() {
+    let a = open(navigated());
+    let b = open(plain());
+    // Input 1 keeps only its page 3; input 2 keeps nothing, so it gets no item.
+    let m = merge_with(
+        &[
+            MergeInput {
+                doc: &a,
+                pages: Some(&[2]),
+            },
+            MergeInput {
+                doc: &b,
+                pages: Some(&[]),
+            },
+            whole(&b),
+        ],
+        &bookmarks(&[Some("one"), Some("none"), Some("two")]),
+    )
+    .unwrap();
+    let back = round_trip(&m);
+    let pages: Vec<_> = back.pages().unwrap().iter().map(|p| p.id).collect();
+    let top = outline_items(&back, &outline_root(&back));
+    let titles: Vec<_> = top.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["one", "two"]);
+    assert_eq!(dest_page(&back, &top[0].1), Some(pages[0]));
+    assert_eq!(dest_page(&back, &top[1].1), Some(pages[1]));
+    let kids = outline_items(&back, &top[0].1);
+    let kid_titles: Vec<_> = kids.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(kid_titles, ["Ch3"], "pruned to the selection, then wrapped");
+}
+
+#[test]
+fn merge_without_bookmarks_is_unchanged() {
+    let a = open(navigated());
+    let b = open(plain());
+    let plain_merge = merge(&[whole(&a), whole(&b)]).unwrap();
+    let with_default = merge_with(&[whole(&a), whole(&b)], &MergeOptions::default()).unwrap();
+    assert_eq!(
+        plain_merge.save(&SaveOptions::default()).unwrap(),
+        with_default.save(&SaveOptions::default()).unwrap()
+    );
 }
