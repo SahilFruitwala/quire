@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::colour::ColourSpace;
-use super::fonts::RenderFont;
+use super::fonts::{FontSet, RenderFont};
 use super::path::Path;
 use super::raster::FillRule;
 use super::stroke::{Cap, Join, StrokeStyle};
@@ -107,7 +107,12 @@ impl GState {
 }
 
 /// Run page `page`'s content against `dev`.
-pub(crate) fn run_page(doc: &Document, page: &Page, dev: &mut dyn Device) -> Result<()> {
+pub(crate) fn run_page(
+    doc: &Document,
+    page: &Page,
+    dev: &mut dyn Device,
+    sub_fonts: &FontSet,
+) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
     let mut it = Interp {
@@ -115,6 +120,7 @@ pub(crate) fn run_page(doc: &Document, page: &Page, dev: &mut dyn Device) -> Res
         dev,
         active: HashSet::new(),
         fonts: HashMap::new(),
+        sub_fonts,
     };
     it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
 }
@@ -158,6 +164,8 @@ struct Interp<'a> {
     active: HashSet<ObjId>,
     /// Fonts loaded by object.
     fonts: HashMap<ObjId, Rc<RenderFont>>,
+    /// Substitutes for fonts that aren't embedded (#116).
+    sub_fonts: &'a FontSet,
 }
 
 impl Interp<'_> {
@@ -548,8 +556,8 @@ impl Interp<'_> {
             return Rc::clone(f);
         }
         let f = Rc::new(match dict_of(self.doc, Some(o)) {
-            Some(d) => RenderFont::load(self.doc, d),
-            None => RenderFont::load(self.doc, &Dict::new()),
+            Some(d) => RenderFont::load(self.doc, d, self.sub_fonts),
+            None => RenderFont::load(self.doc, &Dict::new(), self.sub_fonts),
         });
         if let Some(id) = id {
             self.fonts.insert(id, Rc::clone(&f));
@@ -598,7 +606,7 @@ impl Interp<'_> {
                     if fill || stroke {
                         self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
                     }
-                } else if let Some(outline) = font.outline(g.code, g.len) {
+                } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
                     let user = outline.transform(&gm);
                     if fill && let Some(p) = gs.paint(false) {
                         self.dev.fill_path(&user, FillRule::NonZero, &gs.ctm, &p)?;

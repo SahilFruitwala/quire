@@ -216,9 +216,10 @@ export class Pdf implements Disposable {
    * for `new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset,
    * data.length), width, height)`), "rgb", "gray" or "graya".
    *
-   * Experimental (D62): paths and text in embedded fonts are drawn so far;
-   * fonts that aren't embedded, images, shadings and annotations come
-   * next, and output will change.
+   * Experimental (D62): paths and text are drawn so far. Text in fonts that
+   * aren't embedded is drawn with fonts from `registerFonts` (#116), or
+   * not at all. Images, shadings and annotations come next, and output
+   * will change.
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
   /**
@@ -437,6 +438,28 @@ export function webCryptoSigner(key: CryptoKey, subtle?: SubtleCrypto): SignOpti
 
 export function version(): string;
 export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;
+
+/** Where a substitute font is used (#116, D66). */
+export type FontSlot =
+  | "sans" | "sans-bold" | "sans-italic" | "sans-bolditalic"
+  | "serif" | "serif-bold" | "serif-italic" | "serif-bolditalic"
+  | "mono" | "mono-bold" | "mono-italic" | "mono-bolditalic"
+  | "symbol" | "dingbats"
+  | "cjk-japanese" | "cjk-korean" | "cjk-simplified" | "cjk-traditional";
+
+/**
+ * Add a substitute font (`.ttf`/`.otf` bytes) for text whose font isn't
+ * embedded. A slot can hold several fonts, tried in order. Applies to every
+ * later render in this WASM instance; each worker registers its own.
+ * Throws `invalid-argument` for an unknown slot or unreadable font.
+ */
+export function registerFont(slot: FontSlot, data: Uint8Array | ArrayBuffer): void;
+/** `registerFont` for each entry, e.g. what `loadFonts()` from @sahilfruitwala/quire-fonts gives. */
+export function registerFonts(fonts: Partial<Record<FontSlot, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>>): void;
+/** Remove every registered substitute font. */
+export function clearFonts(): void;
+/** The slots holding at least one registered font. */
+export function fontSlots(): FontSlot[];
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

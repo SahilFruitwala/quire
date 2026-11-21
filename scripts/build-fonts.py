@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Build the substitute-font npm packages (#116, D66) into target/fonts/.
+
+  target/fonts/quire-fonts      Liberation Sans/Serif/Mono 2.1.5 (unmodified),
+                                and Noto Sans Math, Symbols and Symbols 2,
+                                cut down to the symbol ranges Symbol and
+                                ZapfDingbats need
+  target/fonts/quire-fonts-cjk  Noto Sans JP/KR/SC/TC 2.004 (unmodified)
+
+All fonts are OFL-1.1 (docs/CLEAN_ROOM.md). Sources are pinned by URL and
+SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
+the Liberation .deb) and fontTools (MIT, for subsetting:
+pip install fonttools==4.60.1).
+
+Re-run: python3 scripts/build-fonts.py [--latin-only]
+"""
+import hashlib
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CACHE = ROOT / "target/fonts-cache"
+OUT = ROOT / "target/fonts"
+
+NOTO = "https://raw.githubusercontent.com/notofonts/notofonts.github.io/noto-monthly-release-2024.12.01/fonts"
+CJK = "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004"
+SOURCES = {
+    # Ubuntu 24.04's build of upstream Liberation 2.1.5.
+    "fonts-liberation_2.1.5-3_all.deb": (
+        "http://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/fonts-liberation_2.1.5-3_all.deb",
+        "065c2ab1abc9108b17d401016dc594b79750904390f095845c93bb06e1153acc",
+    ),
+    "NotoSansMath-Regular.ttf": (
+        f"{NOTO}/NotoSansMath/hinted/ttf/NotoSansMath-Regular.ttf",
+        "d51afd5739c7ba6c44fcab35a88160e25dfb69a2d4ad0bd99533f8d894af1f96",
+    ),
+    "NotoSansSymbols-Regular.ttf": (
+        f"{NOTO}/NotoSansSymbols/hinted/ttf/NotoSansSymbols-Regular.ttf",
+        "d0e98e9a2c046594c5021437273943be7e79e0fd980fde125279e22302212595",
+    ),
+    "NotoSansSymbols2-Regular.ttf": (
+        f"{NOTO}/NotoSansSymbols2/hinted/ttf/NotoSansSymbols2-Regular.ttf",
+        "c4a0a80f0041ce4be81e2478faad22776d23edb98ae3f0d19bd37044820ecf9d",
+    ),
+    # The OFL text, as Noto CJK ships it.
+    "LICENSE-noto-cjk.txt": (
+        f"{CJK}/LICENSE",
+        "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    ),
+}
+CJK_SOURCES = {
+    f"NotoSans{r}-Regular.otf": (f"{CJK}/Sans/SubsetOTF/{r}/NotoSans{r}-Regular.otf", h)
+    for r, h in [
+        ("JP", "dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073"),
+        ("KR", "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68"),
+        ("SC", "faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9"),
+        ("TC", "5bab0cb3c1cf89dde07c4a95a4054b195afbcfe784d69d75c340780712237537"),
+    ]
+}
+
+LIBERATION = [
+    f"Liberation{f}-{s}.ttf"
+    for f in ("Sans", "Serif", "Mono")
+    for s in ("Regular", "Bold", "Italic", "BoldItalic")
+]
+
+# What Symbol and ZapfDingbats reach through the Adobe Glyph List and the
+# Zapf Dingbats list, with room to spare: Latin-1, Greek, punctuation,
+# letterlike, arrows, mathematical operators, technical (bracket pieces),
+# enclosed numbers, shapes, miscellaneous symbols, dingbats and math A.
+SYMBOL_RANGES = [
+    (0x20, 0x7E), (0xA0, 0xFF), (0x370, 0x3FF), (0x2000, 0x206F),
+    (0x2100, 0x214F), (0x2190, 0x21FF), (0x2200, 0x22FF), (0x2300, 0x23FF),
+    (0x2460, 0x24FF), (0x25A0, 0x25FF), (0x2600, 0x26FF), (0x2700, 0x27BF),
+    (0x27C0, 0x27EF),
+]
+
+
+def fetch(name, url, sha):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / name
+    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+        print(f"fetch {url}")
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(path), url], check=True)
+    got = hashlib.sha256(path.read_bytes()).hexdigest()
+    if got != sha:
+        sys.exit(f"{name}: SHA-256 {got}, expected {sha}")
+    return path
+
+
+def copyright_of(path):
+    from fontTools.ttLib import TTFont
+
+    names = TTFont(path, lazy=True)["name"]
+    return names.getDebugName(0), names.getDebugName(5)
+
+
+def subset(src, dst):
+    from fontTools import subset as fts
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(src, recalcTimestamp=False)
+    opts = fts.Options()
+    opts.layout_features = []     # Quire positions glyphs from the PDF
+    opts.hinting = False          # outlines are drawn unhinted
+    opts.notdef_outline = True
+    opts.name_IDs = ["*"]         # keep the copyright and licence records
+    opts.name_languages = ["*"]
+    s = fts.Subsetter(opts)
+    s.populate(unicodes=[u for a, b in SYMBOL_RANGES for u in range(a, b + 1)])
+    s.subset(font)
+    font.save(dst)
+
+
+def package(name, src_dir, fonts, notes):
+    out = OUT / name
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts"):
+        shutil.copy(ROOT / "fonts" / src_dir / f, out / f)
+    for f in fonts:
+        shutil.copy(f, out / f.name)
+    ofl = (CACHE / "LICENSE-noto-cjk.txt").read_text()
+    (out / "OFL.txt").write_text(ofl)
+    (out / "NOTICE.txt").write_text(notes)
+    manifest = (out / "manifest.js").read_text()
+    for f in fonts:
+        if f'"{f.name}"' not in manifest:
+            sys.exit(f"{name}: {f.name} is not in manifest.js")
+    total = sum(f.stat().st_size for f in fonts)
+    print(f"{out.relative_to(ROOT)}: {len(fonts)} fonts, {total:,} bytes")
+
+
+def main():
+    for name, (url, sha) in SOURCES.items():
+        fetch(name, url, sha)
+    work = pathlib.Path(tempfile.mkdtemp())
+    deb = CACHE / "fonts-liberation_2.1.5-3_all.deb"
+    subprocess.run(["dpkg-deb", "-x", str(deb), str(work / "deb")], check=True)
+    lib_dir = work / "deb/usr/share/fonts/truetype/liberation"
+    latin = [lib_dir / f for f in LIBERATION]
+    notes = [
+        "Fonts in this package are licensed under the SIL Open Font License 1.1",
+        "(OFL.txt). They are used by Quire to draw text whose font a PDF does",
+        "not embed (#116).",
+        "",
+    ]
+    _, lib_version = copyright_of(latin[0])
+    notes += [
+        f"Liberation Sans, Serif and Mono ({lib_version}), unmodified, from",
+        f"  {SOURCES['fonts-liberation_2.1.5-3_all.deb'][0]}",
+        "  Digitized data copyright (c) 2010 Google Corporation with Reserved Font",
+        "  Arimo, Tinos and Cousine.",
+        "  Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.",
+        "",
+    ]
+    for src in ("NotoSansMath", "NotoSansSymbols", "NotoSansSymbols2"):
+        path = CACHE / f"{src}-Regular.ttf"
+        dst = work / f"{src}-Regular.subset.ttf"
+        subset(path, dst)
+        latin.append(dst)
+        c, v = copyright_of(path)
+        notes += [
+            f"{src}-Regular.subset.ttf: {src.replace('NotoSans', 'Noto Sans ')} ({v}),",
+            "  a Modified Version under the OFL: cut down to symbol ranges, without",
+            "  hinting or layout tables, by scripts/build-fonts.py. From",
+            f"  {SOURCES[src + '-Regular.ttf'][0]}",
+            f"  {c}",
+            "",
+        ]
+    package("quire-fonts", "latin", latin, "\n".join(notes))
+
+    if "--latin-only" in sys.argv:
+        return
+    cjk = [fetch(n, u, h) for n, (u, h) in CJK_SOURCES.items()]
+    notes = [
+        "Fonts in this package are licensed under the SIL Open Font License 1.1",
+        "(OFL.txt). They are used by Quire to draw CJK text whose font a PDF",
+        "does not embed (#116).",
+        "",
+    ]
+    for f in cjk:
+        c, v = copyright_of(f)
+        notes += [f"{f.name} ({v}), unmodified, from", f"  {CJK_SOURCES[f.name][0]}", f"  {c}", ""]
+    package("quire-fonts-cjk", "cjk", cjk, "\n".join(notes))
+
+
+if __name__ == "__main__":
+    main()

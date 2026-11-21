@@ -1,0 +1,16 @@
+{
+  "name": "@sahilfruitwala/quire-fonts",
+  "version": "1.0.0",
+  "description": "Substitute fonts for Quire rendering: Liberation Sans/Serif/Mono (metric-compatible with Helvetica, Times, Courier) and Noto symbols",
+  "license": "OFL-1.1",
+  "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "fonts/latin" },
+  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "type": "module",
+  "types": "./index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
+    "./*.ttf": "./*.ttf"
+  },
+  "files": ["*.js", "*.d.ts", "*.ttf", "OFL.txt", "NOTICE.txt"]
+}

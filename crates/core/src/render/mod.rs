@@ -4,9 +4,10 @@
 //! [`Device`]; [`draw::DrawDevice`] (#114) rasterises into a pixmap. This
 //! first stage draws paths: fills, strokes, clipping, device, ICC-based,
 //! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
-//! embedded fonts and Type 3 fonts (#115). Fonts that aren't embedded
-//! (#116), images (#117), shadings and patterns (#120), transparency groups and
-//! soft masks (#121) and annotations (#122) are not drawn yet.
+//! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
+//! embedded through substitutes the caller registers in a [`FontSet`]
+//! (#116, D66). Images (#117), shadings and patterns (#120), transparency
+//! groups and soft masks (#121) and annotations (#122) are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -19,6 +20,8 @@ mod interp;
 mod path;
 mod raster;
 mod stroke;
+
+pub use fonts::{FontSet, FontSlot};
 
 use crate::content::Matrix;
 use crate::document::Document;
@@ -78,6 +81,9 @@ pub struct RenderOptions {
     pub transparent: bool,
     /// Most bytes the page image and its working buffers may use.
     pub max_bytes: usize,
+    /// Substitutes for fonts that aren't embedded (#116). Empty by
+    /// default, so such text isn't drawn.
+    pub fonts: FontSet,
 }
 
 impl Default for RenderOptions {
@@ -91,6 +97,7 @@ impl Default for RenderOptions {
             background: [1.0; 3],
             transparent: false,
             max_bytes: DEFAULT_MAX_RENDER_BYTES,
+            fonts: FontSet::default(),
         }
     }
 }
@@ -145,8 +152,9 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
 
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
-    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths and text in embedded
-    /// fonts are drawn so far (see [`crate::render`]); output will change
+    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths and text are drawn so
+    /// far (see [`crate::render`]); text in a font that isn't embedded
+    /// needs a substitute in [`RenderOptions::fonts`]. Output will change
     /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
         let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
@@ -194,7 +202,7 @@ impl Document {
             [r, g, b, 1.0]
         };
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
-        interp::run_page(self, &page, &mut dev)?;
+        interp::run_page(self, &page, &mut dev, &opts.fonts)?;
         let mut rgba = std::mem::take(&mut dev.data);
         // Over an opaque background every pixel stays opaque, so there is
         // nothing to unpremultiply.

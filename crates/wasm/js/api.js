@@ -1,5 +1,8 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
-import { RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob } from "./quire.js";
+import {
+  RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
+  registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
+} from "./quire.js";
 
 let ready = false;
 /** @internal Called by the entry points once the WASM module is initialised. */
@@ -590,9 +593,9 @@ export class Pdf {
    * `width` and/or `height` to fit. `format`: "rgba" (default, ready for
    * `ImageData`), "rgb", "gray" or "graya". `background`: [r, g, b] 0–1,
    * default white; `transparent: true` leaves it clear (formats with alpha).
-   * Experimental: paths and text in embedded fonts are drawn (#113–#115);
-   * fonts that aren't embedded, images, shadings and annotations follow,
-   * and output will change.
+   * Experimental: paths and text are drawn (#113–#116); text in fonts that
+   * aren't embedded needs substitutes from `registerFonts`. Images,
+   * shadings and annotations follow, and output will change.
    */
   renderPage(page, opts = {}) {
     const r = this.#live();
@@ -871,6 +874,42 @@ export function imagesToPdf(images, opts) {
 }
 
 export function version() { guard(); return rawVersion(); }
+
+const FONT_SLOTS = [
+  "sans", "sans-bold", "sans-italic", "sans-bolditalic",
+  "serif", "serif-bold", "serif-italic", "serif-bolditalic",
+  "mono", "mono-bold", "mono-italic", "mono-bolditalic",
+  "symbol", "dingbats", "cjk-japanese", "cjk-korean", "cjk-simplified", "cjk-traditional",
+];
+
+/**
+ * Add a substitute font for text whose font isn't embedded (#116, D66):
+ * `.ttf`/`.otf` bytes for one slot. A slot can hold several fonts, tried
+ * in order. Applies to every later render in this WASM instance (each
+ * worker registers its own).
+ */
+export function registerFont(slot, data) {
+  if (!FONT_SLOTS.includes(slot)) throw invalid(`unknown font slot '${slot}'; one of ${FONT_SLOTS.join(", ")}`);
+  const bytes = toBytes(data);
+  call(() => rawRegisterFont(slot, bytes));
+}
+
+/**
+ * `registerFont` for each entry of `{ slot: bytes | bytes[] }`, e.g. what
+ * `loadFonts()` from @sahilfruitwala/quire-fonts resolves to.
+ */
+export function registerFonts(fonts) {
+  if (fonts === null || typeof fonts !== "object") throw invalid("registerFonts takes { slot: Uint8Array | Uint8Array[] }");
+  for (const [slot, v] of Object.entries(fonts)) {
+    for (const data of Array.isArray(v) ? v : [v]) registerFont(slot, data);
+  }
+}
+
+/** Remove every registered substitute font. */
+export function clearFonts() { call(() => rawClearFonts()); }
+
+/** The slots holding at least one registered font. */
+export function fontSlots() { return call(() => JSON.parse(rawFontSlots())); }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 
 /**

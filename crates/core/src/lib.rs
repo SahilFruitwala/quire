@@ -60,7 +60,7 @@ pub use outline::{OutlineItem, OutlineTarget, View};
 pub use pagetree::{Page, PageInfo, parse_page_ranges};
 pub use parser::Parser;
 pub use redact::{RedactOptions, Redaction};
-pub use render::{PixelFormat, Pixmap, RenderOptions};
+pub use render::{FontSet, FontSlot, PixelFormat, Pixmap, RenderOptions};
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
 pub use writer::{SaveOptions, Sink};

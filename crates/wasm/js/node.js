@@ -6,6 +6,8 @@ import { markReady } from "./api.js";
 initSync({ module: readFileSync(new URL("./quire_bg.wasm", import.meta.url)) });
 markReady();
 
-export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner } from "./api.js";
+export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
+  registerFont, registerFonts, clearFonts, fontSlots,
+} from "./api.js";
 /** No-op in Node: the module is initialised synchronously at import. */
 export default async function init() {}

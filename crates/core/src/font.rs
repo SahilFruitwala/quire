@@ -303,7 +303,7 @@ pub(crate) fn std14_builtin(base: &[u8]) -> Option<Vec<Option<&'static str>>> {
 }
 
 /// Drop a subset tag "ABCDEF+".
-fn strip_subset(base: &[u8]) -> &[u8] {
+pub(crate) fn strip_subset(base: &[u8]) -> &[u8] {
     match base.get(6) {
         Some(b'+')
             if base

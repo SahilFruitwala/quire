@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import init, { Pdf, QuireError, merge, compress, compressAsync } from "../pkg/node.js";
+import init, { Pdf, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots } from "../pkg/node.js";
 
 const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
 const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
@@ -210,7 +210,7 @@ test("images: lossy recompression shrinks image pages and validates options", ()
 });
 
 
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { imagesToPdf } from "../pkg/node.js";
 
 function crc32(buf) {
@@ -442,6 +442,45 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { scale: 0 }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { format: "cmyk" }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
+});
+
+/** The DejaVu Sans subset embedded in the font corpus (a TrueType program). */
+function corpusTrueType() {
+  const b = corpus("fonts-truetype-simple.pdf");
+  for (let i = b.indexOf("stream"); i >= 0; i = b.indexOf("stream", i + 6)) {
+    let at = i + 6;
+    if (b[at] === 13) at++;
+    if (b[at] !== 10) continue;
+    const end = b.indexOf("endstream", at);
+    try {
+      const data = inflateSync(b.subarray(at + 1, end));
+      if (data[0] === 0 && data[1] === 1 && data[2] === 0 && data[3] === 0) return new Uint8Array(data);
+    } catch { /* not Flate */ }
+  }
+  throw new Error("no TrueType program in the corpus file");
+}
+
+test("registerFonts draws text in fonts that aren't embedded (#116, D66)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Font <</H 5 0 R>>>>>>",
+    "<</Length 30>>\nstream\nBT /H 30 Tf 5 15 Td (Hi) Tj ET\nendstream",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+  ]));
+  const ink = (p) => { let n = 0; for (let i = 0; i < p.data.length; i += 4) if (p.data[i] < 128) n++; return n; };
+  clearFonts();
+  assert.deepEqual(fontSlots(), []);
+  assert.equal(ink(pdf.renderPage(0)), 0);
+  const ttf = corpusTrueType();
+  registerFonts({ sans: ttf, serif: [ttf] });
+  assert.deepEqual(fontSlots(), ["sans", "serif"]);
+  assert.ok(ink(pdf.renderPage(0)) > 50);
+  assert.throws(() => registerFont("cursive", ttf), { code: "invalid-argument" });
+  assert.throws(() => registerFont("sans", new Uint8Array(8)), { code: "invalid-argument" });
+  assert.throws(() => registerFonts(null), { code: "invalid-argument" });
+  clearFonts();
+  assert.equal(ink(pdf.renderPage(0)), 0);
 });
 
 test("saveTo streams the same bytes save returns, sized up front (#53)", () => {

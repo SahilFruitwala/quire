@@ -2,16 +2,21 @@
 //! Type 1 programs, code → glyph mapping, and an outline cache per font.
 //!
 //! A font whose program is missing (not embedded) or unreadable draws
-//! nothing for now; fallback fonts are #116. Type 3 glyphs are content
-//! streams, run by the interpreter.
+//! with a registered substitute ([`substitute`], #116), or not at all when
+//! none is registered. Type 3 glyphs are content streams, run by the
+//! interpreter.
 
 mod cff;
+mod substitute;
 mod truetype;
 mod type1;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+
+pub use substitute::{FontSet, FontSlot};
 
 use crate::document::Document;
 use crate::font::{Font, FontKind};
@@ -57,6 +62,10 @@ pub(crate) struct RenderFont {
     pub type3: Option<Type3>,
     program: Program,
     map: Map,
+    /// Substitute faces, best first, when the program is missing (#116).
+    sub: Vec<Arc<substitute::Face>>,
+    /// The substitute is found by code, not by glyph name.
+    sub_by_code: bool,
     cache: RefCell<HashMap<u32, Option<Rc<Path>>>>,
 }
 
@@ -236,15 +245,21 @@ fn truetype_gids(data: &[u8], names: &[Option<String>], symbolic: bool) -> Vec<O
 }
 
 impl RenderFont {
-    pub(crate) fn load(doc: &Document, dict: &Dict) -> RenderFont {
+    pub(crate) fn load(doc: &Document, dict: &Dict, fonts: &FontSet) -> RenderFont {
         let geom = Font::load(doc, dict);
         let mut f = RenderFont {
             geom,
             type3: None,
             program: Program::None,
             map: Map::Cid { to_gid: None },
+            sub: Vec::new(),
+            sub_by_code: false,
             cache: RefCell::new(HashMap::new()),
         };
+        let base = dict
+            .get(b"BaseFont")
+            .and_then(Object::as_name)
+            .unwrap_or_default();
         match f.geom.kind {
             FontKind::Type3 => {
                 let names = simple_names(doc, dict, None, false);
@@ -259,8 +274,28 @@ impl RenderFont {
             FontKind::Simple => {
                 let desc = dict_of(doc, dict.get(b"FontDescriptor"));
                 let (program, data) = desc.map_or((Program::None, None), |d| program(doc, d));
-                let truetype = matches!(program, Program::TrueType(_));
+                // A TrueType font that isn't embedded still defaults to
+                // WinAnsi, as viewers do.
+                let truetype = match program {
+                    Program::None => {
+                        dict.get(b"Subtype").and_then(Object::as_name) == Some(b"TrueType")
+                    }
+                    _ => matches!(program, Program::TrueType(_)),
+                };
                 let names = simple_names(doc, dict, desc, truetype);
+                if matches!(program, Program::None) && !fonts.is_empty() {
+                    let w = substitute::wanted(doc, base, desc, None);
+                    f.sub = substitute::chain(fonts, w);
+                    // A symbolic font that isn't Symbol or ZapfDingbats and
+                    // names no glyphs is drawn by code.
+                    f.sub_by_code = !w.symbolic
+                        && desc
+                            .and_then(|d| d.get(b"Flags"))
+                            .and_then(|o| doc.resolve(o).ok())
+                            .and_then(Object::as_integer)
+                            .is_some_and(|fl| fl & 4 != 0)
+                        && dict.get(b"Encoding").is_none();
+                }
                 let gids = match (&program, &data) {
                     (Program::TrueType(_), Some(data)) => {
                         let flags = desc
@@ -285,6 +320,19 @@ impl RenderFont {
                 };
                 let desc = desc_font.and_then(|d| dict_of(doc, d.get(b"FontDescriptor")));
                 f.program = desc.map_or(Program::None, |d| program(doc, d).0);
+                if matches!(f.program, Program::None) && !fonts.is_empty() {
+                    let ordering = desc_font
+                        .and_then(|d| dict_of(doc, d.get(b"CIDSystemInfo")))
+                        .and_then(|i| i.get(b"Ordering"))
+                        .and_then(|o| doc.resolve(o).ok())
+                        .and_then(|o| match o {
+                            Object::String(s) => Some(s.bytes.clone()),
+                            Object::Name(n) => Some(n.as_bytes().to_vec()),
+                            _ => None,
+                        });
+                    let w = substitute::wanted(doc, base, desc, ordering.as_deref());
+                    f.sub = substitute::chain(fonts, w);
+                }
                 let to_gid = match desc_font
                     .and_then(|d| d.get(b"CIDToGIDMap"))
                     .map(|o| doc.resolve(o))
@@ -310,22 +358,71 @@ impl RenderFont {
     /// Whether glyphs can be drawn at all (an embedded, readable program,
     /// or Type 3 procedures).
     pub(crate) fn drawable(&self) -> bool {
-        self.type3.is_some() || !matches!(self.program, Program::None)
+        self.type3.is_some() || !matches!(self.program, Program::None) || !self.sub.is_empty()
     }
 
     /// The outline for a code, in 1000-unit glyph space; `None` draws
-    /// nothing.
-    pub(crate) fn outline(&self, code: u32, len: usize) -> Option<Rc<Path>> {
+    /// nothing. `width` is the code's advance from the PDF, which a
+    /// substitute glyph is stretched to.
+    pub(crate) fn outline(&self, code: u32, len: usize, width: f64) -> Option<Rc<Path>> {
         if let Some(hit) = self.cache.borrow().get(&code) {
             return hit.clone();
         }
-        let out = self.lookup(code, len).map(Rc::new);
+        let out = if self.sub.is_empty() {
+            self.lookup(code, len)
+        } else {
+            self.substitute(code, width)
+        }
+        .map(Rc::new);
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= MAX_CACHED {
             cache.clear();
         }
         cache.insert(code, out.clone());
         out
+    }
+
+    /// A glyph from the substitute chain, found by the Unicode value of
+    /// the code's glyph name, else its `/ToUnicode` text, else (a symbolic
+    /// font drawn by code) the code itself.
+    fn substitute(&self, code: u32, width: f64) -> Option<Path> {
+        let name = match &self.map {
+            Map::Simple { names, .. } => names
+                .get(usize::try_from(code).ok()?)
+                .and_then(Option::as_deref),
+            Map::Cid { .. } => None,
+        };
+        let single = |s: String| {
+            let mut c = s.chars();
+            match (c.next(), c.next()) {
+                (Some(ch), None) => Some(u32::from(ch)),
+                _ => None,
+            }
+        };
+        let by_name = || {
+            let n = name?;
+            crate::glyphnames::to_unicode(n.as_bytes())
+                .or_else(|| crate::unicode::name_to_text(n.as_bytes()).and_then(single))
+        };
+        let u = if self.sub_by_code {
+            Some(code)
+        } else {
+            by_name()
+                .or_else(|| self.geom.unicode(code).and_then(single))
+                .or_else(|| matches!(self.map, Map::Simple { .. }).then_some(code))
+        }?;
+        let (path, advance) = substitute::find(&self.sub, u)?;
+        // Stretch to the PDF's width (horizontal text with known widths).
+        match advance {
+            Some(a) if a > 0.0 && width > 0.0 && !self.geom.vertical => {
+                let sx = width / a;
+                if (sx - 1.0).abs() > 1e-3 && sx.is_finite() {
+                    return Some(path.transform(&[sx, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                }
+                Some(path)
+            }
+            _ => Some(path),
+        }
     }
 
     fn lookup(&self, code: u32, len: usize) -> Option<Path> {

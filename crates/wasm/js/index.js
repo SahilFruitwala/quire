@@ -2,7 +2,9 @@ import "./dispose-polyfill.js";
 import rawInit from "./quire.js";
 import { markReady } from "./api.js";
 
-export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner } from "./api.js";
+export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
+  registerFont, registerFonts, clearFonts, fontSlots,
+} from "./api.js";
 
 let pending;
 /** Initialise the WASM module once; later calls are cheap. */

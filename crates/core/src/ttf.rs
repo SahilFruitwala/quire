@@ -267,55 +267,7 @@ impl<'a> Font<'a> {
     /// Character code (or code point) → glyph for one `cmap` subtable,
     /// `(platform, encoding)`. Formats 0, 4, 6 and 12.
     pub(crate) fn cmap_lookup(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
-        let cmap = *self.tables.get(b"cmap")?;
-        let n = usize::from(u16_at(cmap, 2)?);
-        for i in 0..n {
-            let rec = 4usize.checked_add(i.checked_mul(8)?)?;
-            if u16_at(cmap, rec)? != platform || u16_at(cmap, rec.checked_add(2)?)? != encoding {
-                continue;
-            }
-            let off = usize::try_from(u32_at(cmap, rec.checked_add(4)?)?).ok()?;
-            let sub = cmap.get(off..)?;
-            return match u16_at(sub, 0)? {
-                0 => {
-                    let c = usize::try_from(code).ok()?;
-                    if c > 255 {
-                        return None;
-                    }
-                    sub.get(6usize.checked_add(c)?).map(|g| u16::from(*g))
-                }
-                4 => format4(sub, code),
-                6 => {
-                    let first = u32::from(u16_at(sub, 6)?);
-                    let count = u32::from(u16_at(sub, 8)?);
-                    let i = code.checked_sub(first)?;
-                    if i >= count {
-                        return None;
-                    }
-                    u16_at(
-                        sub,
-                        10usize.checked_add(usize::try_from(i).ok()?.checked_mul(2)?)?,
-                    )
-                }
-                12 => {
-                    let groups = usize::try_from(u32_at(sub, 12)?).ok()?;
-                    for g in 0..groups {
-                        let at = 16usize.checked_add(g.checked_mul(12)?)?;
-                        let (start, end, gid) = (
-                            u32_at(sub, at)?,
-                            u32_at(sub, at.checked_add(4)?)?,
-                            u32_at(sub, at.checked_add(8)?)?,
-                        );
-                        if (start..=end).contains(&code) {
-                            return u16::try_from(gid.checked_add(code.checked_sub(start)?)?).ok();
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            };
-        }
-        None
+        cmap_lookup_in(self.tables.get(b"cmap")?, platform, encoding, code)
     }
 
     /// Glyph for a `post` (format 2) glyph name.
@@ -660,6 +612,59 @@ fn write_sfnt(version: u32, tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Option<Vec<u
             .copy_from_slice(&adj.to_be_bytes());
     }
     Some(out)
+}
+
+/// Character code (or code point) → glyph in a `cmap` table, for one
+/// `(platform, encoding)` subtable. Formats 0, 4, 6 and 12.
+pub(crate) fn cmap_lookup_in(cmap: &[u8], platform: u16, encoding: u16, code: u32) -> Option<u16> {
+    let n = usize::from(u16_at(cmap, 2)?);
+    for i in 0..n {
+        let rec = 4usize.checked_add(i.checked_mul(8)?)?;
+        if u16_at(cmap, rec)? != platform || u16_at(cmap, rec.checked_add(2)?)? != encoding {
+            continue;
+        }
+        let off = usize::try_from(u32_at(cmap, rec.checked_add(4)?)?).ok()?;
+        let sub = cmap.get(off..)?;
+        return match u16_at(sub, 0)? {
+            0 => {
+                let c = usize::try_from(code).ok()?;
+                if c > 255 {
+                    return None;
+                }
+                sub.get(6usize.checked_add(c)?).map(|g| u16::from(*g))
+            }
+            4 => format4(sub, code),
+            6 => {
+                let first = u32::from(u16_at(sub, 6)?);
+                let count = u32::from(u16_at(sub, 8)?);
+                let i = code.checked_sub(first)?;
+                if i >= count {
+                    return None;
+                }
+                u16_at(
+                    sub,
+                    10usize.checked_add(usize::try_from(i).ok()?.checked_mul(2)?)?,
+                )
+            }
+            12 => {
+                let groups = usize::try_from(u32_at(sub, 12)?).ok()?;
+                for g in 0..groups {
+                    let at = 16usize.checked_add(g.checked_mul(12)?)?;
+                    let (start, end, gid) = (
+                        u32_at(sub, at)?,
+                        u32_at(sub, at.checked_add(4)?)?,
+                        u32_at(sub, at.checked_add(8)?)?,
+                    );
+                    if (start..=end).contains(&code) {
+                        return u16::try_from(gid.checked_add(code.checked_sub(start)?)?).ok();
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 #[cfg(test)]
