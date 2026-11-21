@@ -216,8 +216,9 @@ export class Pdf implements Disposable {
    * for `new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset,
    * data.length), width, height)`), "rgb", "gray" or "graya".
    *
-   * Experimental (D62): only paths are drawn so far; text, images, shadings
-   * and annotations come next, and output will change.
+   * Experimental (D62): paths and text in embedded fonts are drawn so far;
+   * fonts that aren't embedded, images, shadings and annotations come
+   * next, and output will change.
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
   /**

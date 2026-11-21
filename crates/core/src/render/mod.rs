@@ -3,8 +3,9 @@
 //! The interpreter ([`interp`], #113) reads a page's content and drives a
 //! [`Device`]; [`draw::DrawDevice`] (#114) rasterises into a pixmap. This
 //! first stage draws paths: fills, strokes, clipping, device, ICC-based,
-//! Lab, Indexed colour, constant alpha, and form XObjects. Text (#115),
-//! images (#117), shadings and patterns (#120), transparency groups and
+//! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
+//! embedded fonts and Type 3 fonts (#115). Fonts that aren't embedded
+//! (#116), images (#117), shadings and patterns (#120), transparency groups and
 //! soft masks (#121) and annotations (#122) are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
@@ -13,6 +14,7 @@
 
 mod colour;
 mod draw;
+mod fonts;
 mod interp;
 mod path;
 mod raster;
@@ -143,8 +145,9 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
 
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
-    /// `/Rotate`, scaled by `/UserUnit` (D62). Only paths are drawn so far
-    /// (see [`crate::render`]); output will change as rendering fills in.
+    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths and text in embedded
+    /// fonts are drawn so far (see [`crate::render`]); output will change
+    /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
         let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
         let page = self
@@ -193,7 +196,11 @@ impl Document {
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
         interp::run_page(self, &page, &mut dev)?;
         let mut rgba = std::mem::take(&mut dev.data);
-        draw::unpremultiply(&mut rgba);
+        // Over an opaque background every pixel stays opaque, so there is
+        // nothing to unpremultiply.
+        if bg[3] < 1.0 {
+            draw::unpremultiply(&mut rgba);
+        }
         let channels = opts.format.channels();
         let data = match opts.format {
             PixelFormat::Rgba => rgba,

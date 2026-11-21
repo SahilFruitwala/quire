@@ -45,6 +45,17 @@ pub(crate) struct Font<'a> {
 impl<'a> Font<'a> {
     /// `None` for anything but a well-formed glyf-based sfnt.
     pub(crate) fn parse(data: &'a [u8]) -> Option<Font<'a>> {
+        Self::parse_with(data, true)
+    }
+
+    /// Like [`Font::parse`], but for drawing: tables that overrun their
+    /// headers are tolerated, and `loca` entries past `glyf` or out of
+    /// order make those glyphs empty instead of rejecting the font.
+    pub(crate) fn parse_lenient(data: &'a [u8]) -> Option<Font<'a>> {
+        Self::parse_with(data, false)
+    }
+
+    fn parse_with(data: &'a [u8], strict: bool) -> Option<Font<'a>> {
         let version = u32_at(data, 0)?;
         if version != 0x0001_0000 && version != u32::from_be_bytes(*b"true") {
             return None;
@@ -56,8 +67,13 @@ impl<'a> Font<'a> {
             let tag: [u8; 4] = data.get(rec..rec.checked_add(4)?)?.try_into().ok()?;
             let off = usize::try_from(u32_at(data, rec.checked_add(8)?)?).ok()?;
             let len = usize::try_from(u32_at(data, rec.checked_add(12)?)?).ok()?;
-            let body = data.get(off..off.checked_add(len)?)?;
-            if tables.insert(tag, body).is_some() {
+            let body = match data.get(off..off.checked_add(len)?) {
+                Some(b) => b,
+                // A table running past the end: keep what is there.
+                None if !strict => data.get(off..).unwrap_or(&[]),
+                None => return None,
+            };
+            if tables.insert(tag, body).is_some() && strict {
                 return None;
             }
         }
@@ -83,7 +99,13 @@ impl<'a> Font<'a> {
                 u32::from(u16_at(loca_raw, i.checked_mul(2)?)?).checked_mul(2)?
             };
             if loca.last().is_some_and(|prev| v < *prev) || usize::try_from(v).ok()? > glyf.len() {
-                return None;
+                if strict {
+                    return None;
+                }
+                // Lenient: an empty glyph here.
+                let prev = loca.last().copied().unwrap_or(0);
+                loca.push(prev);
+                continue;
             }
             loca.push(v);
         }
@@ -95,7 +117,7 @@ impl<'a> Font<'a> {
         };
         // A table that reads past its own end makes viewers read whatever
         // follows it, which a rebuilt font changes: leave such fonts alone.
-        font.tables_consistent().then_some(font)
+        (!strict || font.tables_consistent()).then_some(font)
     }
 
     /// The tables kept as they are must hold everything their headers
@@ -154,7 +176,26 @@ impl<'a> Font<'a> {
         true
     }
 
-    fn glyph(&self, gid: u16) -> &'a [u8] {
+    /// A table's bytes.
+    pub(crate) fn table(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        self.tables.get(tag).copied()
+    }
+
+    /// Glyph offsets into `glyf` (`num_glyphs + 1` entries).
+    pub(crate) fn loca(&self) -> &[u32] {
+        &self.loca
+    }
+
+    /// Font units per em (`head`), 1000 when unreadable or out of range.
+    pub(crate) fn units_per_em(&self) -> f64 {
+        match self.table(b"head").and_then(|h| u16_at(h, 18)) {
+            Some(u) if (16..=16384).contains(&u) => f64::from(u),
+            _ => 1000.0,
+        }
+    }
+
+    /// The `glyf` data of glyph `gid` (empty for an empty glyph).
+    pub(crate) fn glyph(&self, gid: u16) -> &'a [u8] {
         let g = usize::from(gid);
         let (Some(&a), Some(&b)) = (self.loca.get(g), self.loca.get(g.saturating_add(1))) else {
             return &[];

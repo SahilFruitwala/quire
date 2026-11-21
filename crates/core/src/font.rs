@@ -779,6 +779,14 @@ impl Font {
         }
     }
 
+    /// The CID of a code (composite fonts); the code itself otherwise.
+    pub(crate) fn cid(&self, code: u32, len: usize) -> u32 {
+        match &self.cid {
+            Some(c) => c.cmap.cid(code, len),
+            None => code,
+        }
+    }
+
     /// Glyph space → text space for a displacement vector (no translation).
     pub fn to_text(&self, x: f64, y: f64) -> (f64, f64) {
         let [a, b, c, d, ..] = self.matrix;

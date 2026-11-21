@@ -1,5 +1,12 @@
 //! The raster device (D62): paths into a premultiplied RGBA canvas, with
-//! clip masks.
+//! clips.
+//!
+//! An axis-aligned rectangle clip (the common `x y w h re W n`) is kept as
+//! its fractional edges, on top of whatever mask it narrows, so it costs
+//! no allocation; only other shapes rasterise a mask, which later clips
+//! share rather than copy.
+
+use std::rc::Rc;
 
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill};
@@ -11,11 +18,77 @@ use crate::error::{Error, ErrorKind, Result};
 /// Flattening tolerance in device pixels.
 const TOL: f64 = 0.2;
 
-/// A clip: coverage over `rect`, 0 outside it.
+/// A rasterised clip: coverage over `rect`, 0 outside it.
 #[derive(Debug, Clone)]
 struct Mask {
     rect: IRect,
     data: Vec<u8>,
+}
+
+/// The current clip.
+#[derive(Debug, Clone)]
+enum Clip {
+    /// An axis-aligned rectangle `[x0 y0 x1 y1]` in device pixels
+    /// (fractional edges anti-aliased), within `base` when it narrows a
+    /// mask.
+    Rect {
+        r: [f64; 4],
+        pix: IRect,
+        base: Option<Rc<Mask>>,
+    },
+    Mask(Rc<Mask>),
+}
+
+/// How much of `[i, i + 1)` lies in `[a, b)`.
+fn span(i: i32, a: f64, b: f64) -> f64 {
+    let x = f64::from(i);
+    ((x + 1.0).min(b) - x.max(a)).clamp(0.0, 1.0)
+}
+
+impl Clip {
+    fn rect(&self) -> IRect {
+        match self {
+            Clip::Rect { pix, .. } => *pix,
+            Clip::Mask(m) => m.rect,
+        }
+    }
+
+    /// Coverage at pixel `(x, y)`, 0–1.
+    fn at(&self, x: i32, y: i32) -> f32 {
+        match self {
+            Clip::Rect { r, base, .. } => {
+                let c = (span(x, r[0], r[2]) * span(y, r[1], r[3])) as f32;
+                match base {
+                    Some(m) if c > 0.0 => c * f32::from(m.at(x, y)) / 255.0,
+                    _ => c,
+                }
+            }
+            Clip::Mask(m) => f32::from(m.at(x, y)) / 255.0,
+        }
+    }
+}
+
+/// The rectangle `polys` outline, when it is one axis-aligned rectangle.
+fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
+    let [poly] = polys else { return None };
+    let mut pts: Vec<P> = poly.clone();
+    if pts.len() == 5 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    let [a, b, c, d] = pts.as_slice() else {
+        return None;
+    };
+    let eq = |u: f64, v: f64| (u - v).abs() < 1e-9;
+    let aligned = (eq(a.0, b.0) && eq(b.1, c.1) && eq(c.0, d.0) && eq(d.1, a.1))
+        || (eq(a.1, b.1) && eq(b.0, c.0) && eq(c.1, d.1) && eq(d.0, a.0));
+    if !aligned
+        || ![a, b, c, d]
+            .iter()
+            .all(|p| p.0.is_finite() && p.1.is_finite())
+    {
+        return None;
+    }
+    Some([a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)])
 }
 
 impl Mask {
@@ -43,7 +116,7 @@ pub struct DrawDevice {
     /// Page default user space → pixels (y down).
     base: Matrix,
     /// Effective clips, innermost last; `None` is unclipped.
-    clips: Vec<Option<Mask>>,
+    clips: Vec<Option<Clip>>,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -81,8 +154,11 @@ impl DrawDevice {
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
-        for _ in 0..px {
-            data.extend_from_slice(&px4);
+        if px4.iter().all(|b| *b == px4[0]) {
+            // White or clear: one memset.
+            data.resize(bytes, px4[0]);
+        } else {
+            data.extend_from_slice(&px4.repeat(px));
         }
         Ok(DrawDevice {
             width,
@@ -104,14 +180,14 @@ impl DrawDevice {
         )
     }
 
-    fn clip(&self) -> Option<&Mask> {
+    fn clip(&self) -> Option<&Clip> {
         self.clips.last().and_then(Option::as_ref)
     }
 
     /// The area drawing can reach.
     fn area(&self) -> IRect {
         match self.clip() {
-            Some(m) => m.rect,
+            Some(c) => c.rect(),
             None => self.full(),
         }
     }
@@ -132,8 +208,17 @@ impl DrawDevice {
         }
         let w = self.width as usize;
         let src = colour.map(|c| c as f32);
+        // An opaque, fully covered pixel is just the colour.
+        let solid = [
+            (src[0] * 255.0 + 0.5) as u8,
+            (src[1] * 255.0 + 0.5) as u8,
+            (src[2] * 255.0 + 0.5) as u8,
+            255,
+        ];
         let alpha = alpha as f32;
-        let clip = self.clips.last().cloned().flatten();
+        // Borrow the clip and the canvas separately: cloning a page-sized
+        // mask per fill would cost more than the fill.
+        let clip = self.clips.last().and_then(Option::as_ref);
         let data = &mut self.data;
         fill(polys, rule, area, &mut |y, x0, cov| {
             let Ok(yu) = usize::try_from(y) else { return };
@@ -144,7 +229,7 @@ impl DrawDevice {
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 let mut a = f32::from(*c) / 255.0 * alpha;
                 if let Some(m) = &clip {
-                    a *= f32::from(m.at(x, y)) / 255.0;
+                    a *= m.at(x, y);
                     if a <= 0.0 {
                         continue;
                     }
@@ -154,6 +239,10 @@ impl DrawDevice {
                 let Some(px) = data.get_mut(at..at.saturating_add(4)) else {
                     continue;
                 };
+                if a >= 1.0 {
+                    px.copy_from_slice(&solid);
+                    continue;
+                }
                 let inv = 1.0 - a;
                 for (d, s) in px
                     .iter_mut()
@@ -233,13 +322,37 @@ impl Device for DrawDevice {
 
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()> {
         let polys = self.device_polys(path, ctm);
+        if let Some(r) = as_rect(&polys) {
+            // Narrow the current clip without rasterising anything.
+            let (r, base) = match self.clip() {
+                None => (r, None),
+                Some(Clip::Rect { r: p, base, .. }) => (
+                    [
+                        r[0].max(p[0]),
+                        r[1].max(p[1]),
+                        r[2].min(p[2]),
+                        r[3].min(p[3]),
+                    ],
+                    base.clone(),
+                ),
+                Some(Clip::Mask(m)) => (r, Some(Rc::clone(m))),
+            };
+            let pix = bounds(&[vec![(r[0], r[1]), (r[2], r[3])]], self.area());
+            let pix = if r[2] > r[0] && r[3] > r[1] {
+                pix
+            } else {
+                IRect::default()
+            };
+            self.clips.push(Some(Clip::Rect { r, pix, base }));
+            return Ok(());
+        }
         let rect = bounds(&polys, self.area());
         let size = rect.width().saturating_mul(rect.height());
         if self.mask_bytes.saturating_add(size) > self.max_bytes {
             return Err(too_big("clipping", self.max_bytes));
         }
         let mut data = vec![0u8; size];
-        let prev = self.clip().cloned();
+        let prev = self.clips.last().and_then(Option::as_ref);
         let w = rect.width();
         fill(&polys, rule, rect, &mut |y, x0, cov| {
             let row = usize::try_from(i64::from(y).saturating_sub(i64::from(rect.y0))).unwrap_or(0);
@@ -252,18 +365,19 @@ impl Device for DrawDevice {
             for (i, (d, c)) in dst.iter_mut().zip(cov).enumerate() {
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 *d = match &prev {
-                    Some(m) => (f32::from(*c) * f32::from(m.at(x, y)) / 255.0 + 0.5) as u8,
+                    Some(m) => (f32::from(*c) * m.at(x, y) + 0.5) as u8,
                     None => *c,
                 };
             }
         });
         self.mask_bytes = self.mask_bytes.saturating_add(size);
-        self.clips.push(Some(Mask { rect, data }));
+        self.clips
+            .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
         Ok(())
     }
 
     fn pop_clip(&mut self) {
-        if let Some(Some(m)) = self.clips.pop() {
+        if let Some(Some(Clip::Mask(m))) = self.clips.pop() {
             self.mask_bytes = self.mask_bytes.saturating_sub(m.data.len());
         }
     }

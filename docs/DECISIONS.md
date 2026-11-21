@@ -799,5 +799,56 @@ First stage of D62.
 - **Fuzzing:** a `render` target feeds the input as page content (with a self-referencing form and a dashed, translucent ExtGState) and as a whole document. 27,344 runs over 3 minutes found no crash; CI runs it for 60 s like the other targets.
 - **Size:** the WASM build grows from 1,759,859 to 1,825,251 bytes (+65 KB), leaving about 270 KB under D6's 2 MiB (measured with binaryen 124; CI uses 133).
 
+## D64 — Render text: embedded font outlines (#115)
+Second stage of D62, following D63.
+- **Programs** (`render::fonts`), each written from its specification. A program is recognised by its first bytes rather than the key it's filed under, because fonts are often filed under the wrong one.
+  - **TrueType** (`glyf`): simple and composite glyphs, quadratic splines converted exactly to cubics. It reuses the D41 table reader in a new lenient mode: tables that overrun their headers are tolerated, and `loca` entries that are out of order or past the end become empty glyphs rather than rejecting the font, as viewers do. The subsetter stays strict.
+  - **CFF** (TN 5176/5177): bare, or as the `CFF ` table of OpenType. Both name-keyed and CID-keyed (FDArray, FDSelect, per-FD Private subroutines and font matrices). Type 2 charstrings: every path operator including flex, the arithmetic and storage operators, hint masks skipped by stem count, and `endchar` accents. DICT reals are read (the D59 encoding reader treated them as 0).
+  - **Type 1:** eexec (binary or hex, PFB segments stripped), `/lenIV`, `/Subrs`, `/CharStrings` (with `RD` or `-|`), `/FontMatrix`. Charstrings include `hsbw`/`sbw`, flex through othersubrs 0–2, hint replacement (othersubr 3) and `seac`.
+  - **Type 3:** glyph procedures run through the interpreter under FontMatrix × text matrix, cycle-guarded and nested at most 12 deep with forms. A `d1` glyph ignores colour operators and takes the text's fill colour.
+  - Hints are never applied, and outlines are not grid-fitted.
+- **Code → glyph:**
+  - **Simple Type 1 and CFF:** the glyph name from `/Encoding`, a base name or `/Differences` over the program's built-in encoding (Symbol and ZapfDingbats use theirs), then by name in the program. A CFF without a usable charset takes the code as the glyph index.
+  - **Simple TrueType** (§9.6.6.4 plus viewers' fallbacks): the glyph name through AGL to the (3,1) cmap, then `post`; then the code through (3,0), also at 0xF000/0xF100/0xF200 + code, (1,0) and (3,1). The code goes first for a symbolic font without `/Differences`.
+  - **Composite:** CMap → CID (D47). CIDFontType2 maps through `/CIDToGIDMap` (a stream, or Identity). CIDFontType0 maps through the charset of a CID-keyed CFF, otherwise CID = glyph index.
+- **Text state:** `Tc Tw Tz TL Tf Tr Ts Td TD Tm T* Tj TJ ' "` follow §9.3–9.4, with the advances and vertical origins of `font::show` (D47).
+  - Glyphs are built in user space (glyph → FontMatrix → `[Tfs·Th 0 0 Tfs 0 Ts]` → Tm) and then filled or stroked under the CTM, so text strokes use the line width in user space, as §9.3.6 says.
+  - **Render modes:** 0–2 fill and/or stroke. 3 is invisible. 4–7 add glyph outlines to a clip applied at `ET`. A clipping mode in a font Quire can't draw clips to nothing rather than not at all: viewers draw such text and clip to it, so nothing is closer than everything. Type 3 glyphs don't add to the clip yet.
+  - An ExtGState `/Font` entry isn't applied yet.
+- **Not embedded:** text in a font without a readable embedded program advances but isn't drawn. The standard 14 and CJK substitutes are #116.
+- **Glyph cache:** outlines are cached per font and code, in glyph space and scale-free, at most 4,096 per font before the cache is cleared. Fonts are cached per page by object. #115's "glyph, font and scale" bitmap cache was left out: outlines were enough for the speed seen here, and #124 will measure whether coverage bitmaps are worth adding.
+- **Gate** (`tests/harness/render.mjs`): pages are now also compared when they add text in fonts that are all embedded. That is judged on a second pdf.js document opened without its standard-font data, so fonts that aren't embedded show up as `missingFile`. The gate is 2%.
+  - On tiers A/B, 61 such pages give median 0.006%, p90 0.078%, max 0.225%. The path pages are unchanged (18 pages, max 1.326%).
+  - Checked by eye side by side: TrueType (simple, Identity-H), CFF (pdfLaTeX Type1C), Type 1 (pdfTeX), Type 3 (pdf-differences Type3WordSpacing; nested Type 3) and text clip modes.
+- **Fuzzing:** the `render` target also files its input as a TrueType, Type1C, Type 1, CIDFontType2 and CIDFontType0C program and shows every code with fill + stroke and a clipping mode. Seeded with 85 font programs from the corpus, it ran 8,646 times over 200 s, coverage went from 5.5k to 10.1k edges, and there were no crashes.
+- **Size:** WASM 1,825,251 → 1,909,857 bytes (+85 KB), about 187 KB under D6's 2 MiB (binaryen 124). Per D62, the split decision is now close: #116's substitute fonts, if bundled, won't fit in one module.
+
+## D65 — Render benchmark against MuPDF and pdf.js; clip and canvas fast paths (#115)
+- **Method** (black box, D7/D18; the script runs outside this repo):
+  - **Engines:** Quire's WASM build, pdf.js 6.5.438 on @napi-rs/canvas, and MuPDF.js 1.28.6 (MuPDF's own WASM build, what D6 measures against), all in Node 24. MuPDF draws with annotations off.
+  - **Pages:** the render gate's 79 comparable pages from tiers A/B: 18 path-only pages and 61 with text all in embedded fonts. Quire draws everything on these pages, so the times compare like with like.
+  - **Timing:** each page is timed warm (document already open), best of 3, at thumbnail (0.25×) and preview (1.5×) scale as in D39.
+  - **Correctness:** pixelmatch at threshold 0.1 against MuPDF's pixels, for Quire and, as a yardstick, for pdf.js.
+- **First run** (at #115): correct, but slow at preview scale. All 79 pages took 3,848 ms in Quire, 903 ms in pdf.js and 323 ms in MuPDF. One page, safedocs CompactedPDFSyntaxMatrix, took 2.8 s: it wraps every text run in `q … re W* n … Q`, and each such clip rasterised and allocated a page-sized mask. Every fill also cloned the current mask.
+- **Fixes:**
+  - **Rectangle clips:** an axis-aligned rectangle clip is kept as its fractional edges (anti-aliased by area), on top of the mask it narrows, if any. It allocates nothing, and two rectangles intersect exactly. Other shapes still rasterise a mask, now shared by reference rather than copied. CompactedPDFSyntaxMatrix: 1,680 → 32 ms natively.
+  - **Solid pixels:** an opaque, fully covered pixel is written directly instead of blended.
+  - **Canvas:** a white or clear background is a single memset. Unpremultiplying is skipped over an opaque background, where every pixel stays opaque. The JS binding prepends its header in place instead of copying the image.
+  - The render gate is pixel-for-pixel unchanged, and its corpus pass (359 pages at 2×) went from 11.1 s to 3.0 s.
+- **Result** (ms; totals, then per-page medians):
+
+  | pages | scale | Quire | pdf.js | MuPDF | Quire faster than pdf.js | Quire faster than MuPDF |
+  |---|---|---|---|---|---|---|
+  | 18 paths | 0.25 | 5 (0.03) | 5 (0.21) | 7 (0.12) | 15 | 13 |
+  | 61 text | 0.25 | 206 (1.49) | 367 (2.00) | 64 (0.23) | 47 | 5 |
+  | 18 paths | 1.5 | 114 (0.85) | 55 (1.23) | 97 (0.80) | 10 | 4 |
+  | 61 text | 1.5 | 475 (3.62) | 586 (4.76) | 158 (1.54) | 56 | 7 |
+  | all 79 | 1.5 | 590 (3.54) | 641 (4.29) | 255 (1.27) | 66 | 11 |
+
+  - **Speed:** Quire is now faster than pdf.js on most pages and in total at both scales. It is 2–3× behind MuPDF on text, about level on path-only pages at thumbnail size, and behind on most of them at preview size.
+  - **Where the gap is:** what remains is per glyph. Quire rasterises every glyph's outline each time, while MuPDF caches glyph bitmaps. #115's bitmap cache (keyed by font, glyph and scale) is therefore the next speed step, for #124 to gate. The fixed costs per page (canvas, transfer) are now small.
+  - **Correctness against MuPDF:** Quire and pdf.js differ from MuPDF by similar amounts. At 1.5×: Quire median 0.053%, p90 0.93%; pdf.js median 0.055%, p90 1.02%. The largest differences are at 0.25×, on a few tiny thumbnails: GeoTopo, where pdf.js also differs by 12.5%, the Type 3 word-spacing test and LargeMitreLimit-Beziers, all small images where anti-aliasing of thin lines dominates.
+- **Size:** 1,913,098 bytes (+3 KB).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

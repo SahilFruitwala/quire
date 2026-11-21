@@ -590,8 +590,9 @@ export class Pdf {
    * `width` and/or `height` to fit. `format`: "rgba" (default, ready for
    * `ImageData`), "rgb", "gray" or "graya". `background`: [r, g, b] 0–1,
    * default white; `transparent: true` leaves it clear (formats with alpha).
-   * Experimental: only paths are drawn so far (#113, #114); text, images,
-   * shadings and annotations follow, and output will change.
+   * Experimental: paths and text in embedded fonts are drawn (#113–#115);
+   * fonts that aren't embedded, images, shadings and annotations follow,
+   * and output will change.
    */
   renderPage(page, opts = {}) {
     const r = this.#live();

@@ -1,0 +1,376 @@
+//! Fonts for drawing (#115): embedded TrueType, CFF (bare or OpenType) and
+//! Type 1 programs, code → glyph mapping, and an outline cache per font.
+//!
+//! A font whose program is missing (not embedded) or unreadable draws
+//! nothing for now; fallback fonts are #116. Type 3 glyphs are content
+//! streams, run by the interpreter.
+
+mod cff;
+mod truetype;
+mod type1;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::document::Document;
+use crate::font::{Font, FontKind};
+use crate::object::{Dict, Object};
+use crate::render::path::Path;
+
+/// Outlines kept per font before the cache is cleared.
+const MAX_CACHED: usize = 4096;
+
+#[derive(Debug, Clone)]
+enum Program {
+    TrueType(truetype::TrueType),
+    Cff(cff::Cff),
+    Type1(type1::Type1),
+    None,
+}
+
+/// How codes find glyphs.
+#[derive(Debug, Clone)]
+enum Map {
+    /// Simple font: code → glyph name (Type 1, CFF) and, for TrueType,
+    /// code → glyph index worked out at load.
+    Simple {
+        names: Vec<Option<String>>,
+        gids: Vec<Option<u16>>,
+    },
+    /// CIDFontType2: CID → GID (`/CIDToGIDMap`); `None` is Identity.
+    Cid { to_gid: Option<Vec<u16>> },
+}
+
+/// A Type 3 font's glyph procedures.
+#[derive(Debug, Clone)]
+pub(crate) struct Type3 {
+    pub char_procs: Dict,
+    pub resources: Option<Dict>,
+    pub names: Vec<Option<String>>,
+}
+
+/// A font ready to draw.
+#[derive(Debug)]
+pub(crate) struct RenderFont {
+    pub geom: Font,
+    pub type3: Option<Type3>,
+    program: Program,
+    map: Map,
+    cache: RefCell<HashMap<u32, Option<Rc<Path>>>>,
+}
+
+fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
+    match doc.resolve(o?).ok()? {
+        Object::Dict(d) => Some(d),
+        Object::Stream(s) => Some(&s.dict),
+        _ => None,
+    }
+}
+
+/// Strip PFB segment headers (`0x80 type len32le`).
+fn unpfb(data: &[u8]) -> Vec<u8> {
+    if data.first() != Some(&0x80) {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0usize;
+    while let (Some(0x80), Some(&kind)) = (data.get(i), data.get(i.saturating_add(1))) {
+        if kind == 3 {
+            break;
+        }
+        let len = data
+            .get(i.saturating_add(2)..i.saturating_add(6))
+            .map_or(0, |b| {
+                b.iter()
+                    .rev()
+                    .fold(0usize, |a, x| (a << 8) | usize::from(*x))
+            });
+        let start = i.saturating_add(6);
+        let end = start.saturating_add(len).min(data.len());
+        out.extend_from_slice(data.get(start..end).unwrap_or_default());
+        i = end;
+    }
+    out
+}
+
+/// Read the embedded program from a font descriptor, by its content
+/// rather than its key (fonts are often filed under the wrong one).
+fn program(doc: &Document, desc: &Dict) -> (Program, Option<Vec<u8>>) {
+    let stream = [b"FontFile2".as_slice(), b"FontFile3", b"FontFile"]
+        .iter()
+        .find_map(|k| match desc.get(k).map(|o| doc.resolve(o)) {
+            Some(Ok(Object::Stream(s))) => Some(s),
+            _ => None,
+        });
+    let Some(s) = stream else {
+        return (Program::None, None);
+    };
+    let Ok(data) = doc.decoded(s) else {
+        return (Program::None, None);
+    };
+    let data = unpfb(&data);
+    let head = data.get(..4).unwrap_or_default();
+    let prog = if head == [0, 1, 0, 0] || head == b"true" {
+        crate::ttf::Font::parse_lenient(&data)
+            .map(|f| Program::TrueType(truetype::TrueType::new(&f)))
+            .unwrap_or(Program::None)
+    } else if head == b"OTTO" || head.first() == Some(&1) {
+        cff::Cff::parse(&data).map_or(Program::None, Program::Cff)
+    } else {
+        type1::Type1::parse(&data).map_or(Program::None, Program::Type1)
+    };
+    (prog, Some(data))
+}
+
+/// Code → glyph name for a simple font (§9.6.6): `/Encoding` (a name, or
+/// a dictionary with `/BaseEncoding` and `/Differences`) over the font's
+/// built-in encoding.
+fn simple_names(
+    doc: &Document,
+    font: &Dict,
+    desc: Option<&Dict>,
+    truetype: bool,
+) -> Vec<Option<String>> {
+    use crate::std14::{GLYPH_NAMES, MAC_ROMAN, NONE, STANDARD, WIN_ANSI};
+    let table = |t: &[u16; 256]| -> Vec<Option<String>> {
+        t.iter()
+            .map(|g| {
+                (*g != NONE)
+                    .then(|| GLYPH_NAMES.get(usize::from(*g)).map(|s| (*s).to_owned()))
+                    .flatten()
+            })
+            .collect()
+    };
+    let named = |n: &[u8]| match n {
+        b"WinAnsiEncoding" => Some(table(&WIN_ANSI)),
+        b"MacRomanEncoding" => Some(table(&MAC_ROMAN)),
+        b"StandardEncoding" => Some(table(&STANDARD)),
+        _ => None,
+    };
+    let base_font = font
+        .get(b"BaseFont")
+        .and_then(Object::as_name)
+        .unwrap_or_default();
+    let builtin = crate::font::std14_builtin(base_font)
+        .map(|v| {
+            v.into_iter()
+                .map(|n| n.map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .or_else(|| desc.and_then(|d| crate::fontprog::builtin(doc, d)));
+    let default = || {
+        builtin.clone().unwrap_or_else(|| {
+            if truetype {
+                table(&WIN_ANSI)
+            } else {
+                table(&STANDARD)
+            }
+        })
+    };
+    let mut names = match font.get(b"Encoding").and_then(|o| doc.resolve(o).ok()) {
+        Some(Object::Name(n)) => named(n.as_bytes()).unwrap_or_else(default),
+        Some(Object::Dict(d)) => {
+            let mut t = d
+                .get(b"BaseEncoding")
+                .and_then(Object::as_name)
+                .and_then(named)
+                .unwrap_or_else(default);
+            let diffs = match d.get(b"Differences").map(|o| doc.resolve(o)) {
+                Some(Ok(Object::Array(a))) => a.clone(),
+                _ => Vec::new(),
+            };
+            let mut code: Option<usize> = None;
+            for item in &diffs {
+                match doc.resolve(item).unwrap_or(item) {
+                    Object::Integer(c) => code = usize::try_from(*c).ok(),
+                    Object::Name(n) => {
+                        if let Some(c) = code {
+                            if let Some(slot) = t.get_mut(c) {
+                                *slot = Some(String::from_utf8_lossy(n.as_bytes()).into_owned());
+                            }
+                            code = c.checked_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            t
+        }
+        _ => default(),
+    };
+    names.resize(256, None);
+    names
+}
+
+/// Code → glyph for a simple TrueType font (§9.6.6.4, with the fallbacks
+/// viewers use): the glyph name through the (3,1) cmap and `post`, then
+/// the code through the (3,0) cmap (also at 0xF000–0xF2FF) and (1,0).
+fn truetype_gids(data: &[u8], names: &[Option<String>], symbolic: bool) -> Vec<Option<u16>> {
+    let Some(f) = crate::ttf::Font::parse_lenient(data) else {
+        return vec![None; 256];
+    };
+    (0u32..256)
+        .map(|code| {
+            let by_name = || {
+                let name = names.get(code as usize)?.as_deref()?;
+                crate::glyphnames::to_unicode(name.as_bytes())
+                    .and_then(|u| f.cmap_lookup(3, 1, u))
+                    .or_else(|| f.post_glyph(name.as_bytes()))
+            };
+            let by_code = || {
+                [code, 0xF000 | code, 0xF100 | code, 0xF200 | code]
+                    .iter()
+                    .find_map(|c| f.cmap_lookup(3, 0, *c))
+                    .or_else(|| f.cmap_lookup(1, 0, code))
+                    .or_else(|| f.cmap_lookup(3, 1, code))
+            };
+            let g = if symbolic {
+                by_code().or_else(by_name)
+            } else {
+                by_name().or_else(by_code)
+            };
+            g.filter(|g| *g != 0)
+        })
+        .collect()
+}
+
+impl RenderFont {
+    pub(crate) fn load(doc: &Document, dict: &Dict) -> RenderFont {
+        let geom = Font::load(doc, dict);
+        let mut f = RenderFont {
+            geom,
+            type3: None,
+            program: Program::None,
+            map: Map::Cid { to_gid: None },
+            cache: RefCell::new(HashMap::new()),
+        };
+        match f.geom.kind {
+            FontKind::Type3 => {
+                let names = simple_names(doc, dict, None, false);
+                f.type3 = Some(Type3 {
+                    char_procs: dict_of(doc, dict.get(b"CharProcs"))
+                        .cloned()
+                        .unwrap_or_default(),
+                    resources: dict_of(doc, dict.get(b"Resources")).cloned(),
+                    names,
+                });
+            }
+            FontKind::Simple => {
+                let desc = dict_of(doc, dict.get(b"FontDescriptor"));
+                let (program, data) = desc.map_or((Program::None, None), |d| program(doc, d));
+                let truetype = matches!(program, Program::TrueType(_));
+                let names = simple_names(doc, dict, desc, truetype);
+                let gids = match (&program, &data) {
+                    (Program::TrueType(_), Some(data)) => {
+                        let flags = desc
+                            .and_then(|d| d.get(b"Flags"))
+                            .and_then(|o| doc.resolve(o).ok())
+                            .and_then(Object::as_integer)
+                            .unwrap_or(0);
+                        let symbolic = flags & 4 != 0;
+                        // A symbolic font with `/Differences` still names
+                        // its glyphs.
+                        truetype_gids(data, &names, symbolic && !has_differences(doc, dict))
+                    }
+                    _ => Vec::new(),
+                };
+                f.program = program;
+                f.map = Map::Simple { names, gids };
+            }
+            FontKind::Composite => {
+                let desc_font = match dict.get(b"DescendantFonts").map(|o| doc.resolve(o)) {
+                    Some(Ok(Object::Array(a))) => a.first().and_then(|o| dict_of(doc, Some(o))),
+                    _ => None,
+                };
+                let desc = desc_font.and_then(|d| dict_of(doc, d.get(b"FontDescriptor")));
+                f.program = desc.map_or(Program::None, |d| program(doc, d).0);
+                let to_gid = match desc_font
+                    .and_then(|d| d.get(b"CIDToGIDMap"))
+                    .map(|o| doc.resolve(o))
+                {
+                    Some(Ok(Object::Stream(s))) => doc.decoded(s).ok().map(|b| {
+                        b.chunks(2)
+                            .map(|p| {
+                                u16::from_be_bytes([
+                                    p.first().copied().unwrap_or(0),
+                                    p.get(1).copied().unwrap_or(0),
+                                ])
+                            })
+                            .collect()
+                    }),
+                    _ => None,
+                };
+                f.map = Map::Cid { to_gid };
+            }
+        }
+        f
+    }
+
+    /// Whether glyphs can be drawn at all (an embedded, readable program,
+    /// or Type 3 procedures).
+    pub(crate) fn drawable(&self) -> bool {
+        self.type3.is_some() || !matches!(self.program, Program::None)
+    }
+
+    /// The outline for a code, in 1000-unit glyph space; `None` draws
+    /// nothing.
+    pub(crate) fn outline(&self, code: u32, len: usize) -> Option<Rc<Path>> {
+        if let Some(hit) = self.cache.borrow().get(&code) {
+            return hit.clone();
+        }
+        let out = self.lookup(code, len).map(Rc::new);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MAX_CACHED {
+            cache.clear();
+        }
+        cache.insert(code, out.clone());
+        out
+    }
+
+    fn lookup(&self, code: u32, len: usize) -> Option<Path> {
+        match (&self.map, &self.program) {
+            (Map::Simple { names, gids }, prog) => {
+                let name = names
+                    .get(usize::try_from(code).ok()?)
+                    .and_then(Option::as_deref);
+                match prog {
+                    Program::TrueType(t) => t.outline(gids.get(code as usize).copied().flatten()?),
+                    Program::Type1(t) => t.outline(name?),
+                    Program::Cff(c) => {
+                        let gid = name.and_then(|n| c.gid_for_name(n)).or_else(|| {
+                            // A CID-keyed or unnamed program used as a
+                            // simple font: the code is the glyph.
+                            (!c.has_charset() || c.cid_keyed)
+                                .then(|| c.gid_for_cid(code))
+                                .flatten()
+                        })?;
+                        c.outline(gid)
+                    }
+                    Program::None => None,
+                }
+            }
+            (Map::Cid { to_gid }, prog) => {
+                let cid = self.geom.cid(code, len);
+                match prog {
+                    Program::TrueType(t) => {
+                        let gid = match to_gid {
+                            Some(m) => *m.get(usize::try_from(cid).ok()?)?,
+                            None => u16::try_from(cid).ok()?,
+                        };
+                        t.outline(gid)
+                    }
+                    Program::Cff(c) => c.outline(c.gid_for_cid(cid)?),
+                    Program::Type1(_) | Program::None => None,
+                }
+            }
+        }
+    }
+}
+
+fn has_differences(doc: &Document, font: &Dict) -> bool {
+    matches!(
+        font.get(b"Encoding").and_then(|o| doc.resolve(o).ok()),
+        Some(Object::Dict(d)) if d.get(b"Differences").is_some()
+    )
+}

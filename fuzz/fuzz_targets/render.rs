@@ -1,9 +1,57 @@
 #![no_main]
-//! Rendering (#113, #114) must never panic: the fuzz input is used as a
-//! page's content stream (so operators reach the interpreter directly), and
-//! also opened as a whole document whose first page is rendered.
+//! Rendering (#113, #114, #115) must never panic: the fuzz input is used as
+//! a page's content stream (so operators reach the interpreter directly),
+//! as an embedded font program of each kind (so the TrueType, CFF and
+//! Type 1 parsers and charstring interpreters see it), and as a whole
+//! document whose first page is rendered.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, OpenOptions, RenderOptions};
+
+/// Objects into a PDF; object `i` is numbered `i + 1`.
+fn pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<</Size {} /Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// A page showing every byte value in font `/F`, whose program is `font`
+/// filed under `key` (with `sub` as the stream's /Subtype, if any).
+fn font_page(font: &[u8], kind: &str, key: &str, sub: &str) -> Vec<u8> {
+    let all: String = (0u8..=255).map(|b| format!("{b:02x}")).collect();
+    let content = format!("BT /F 24 Tf 2 Tr 5 20 Td <{all}> Tj 7 Tr <41424344> Tj ET 0 g 0 0 9 9 re f");
+    let font_dict = match kind {
+        "Type0" => b"<</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [7 0 R]>>".to_vec(),
+        k => format!("<</Type /Font /Subtype /{k} /BaseFont /X /FirstChar 0 /LastChar 255 /FontDescriptor 6 0 R>>").into_bytes(),
+    };
+    let cid_kind = if key == "FontFile2" { "CIDFontType2" } else { "CIDFontType0" };
+    pdf(&[
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Contents 4 0 R /Resources <</Font <</F 5 0 R>>>>>>".to_vec(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        font_dict,
+        format!("<</Type /FontDescriptor /FontName /X /Flags 4 /{key} 8 0 R>>").into_bytes(),
+        format!("<</Type /Font /Subtype /{cid_kind} /BaseFont /X /CIDSystemInfo <</Registry (A) /Ordering (B) /Supplement 0>> /FontDescriptor 6 0 R>>").into_bytes(),
+        [
+            format!("<</Length {} {sub}>>\nstream\n", font.len()).into_bytes(),
+            font.to_vec(),
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+    ])
+}
 
 fn page_with(content: &[u8]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -42,6 +90,17 @@ fuzz_target!(|data: &[u8]| {
     opts.max_bytes = 16 << 20;
     if let Ok(doc) = Document::open(page_with(data), OpenOptions::default()) {
         let _ = doc.render_page(0, &opts);
+    }
+    for (kind, key, sub) in [
+        ("TrueType", "FontFile2", ""),
+        ("Type1", "FontFile3", "/Subtype /Type1C"),
+        ("Type1", "FontFile", ""),
+        ("Type0", "FontFile2", ""),
+        ("Type0", "FontFile3", "/Subtype /CIDFontType0C"),
+    ] {
+        if let Ok(doc) = Document::open(font_page(data, kind, key, sub), OpenOptions::default()) {
+            let _ = doc.render_page(0, &opts);
+        }
     }
     opts.width = Some(64);
     opts.height = Some(64);

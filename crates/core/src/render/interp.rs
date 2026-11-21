@@ -4,16 +4,20 @@
 //! Handled: graphics state (`q Q cm w J j M d gs`), path construction and
 //! painting, clipping, colour operators and spaces, constant alpha from
 //! ExtGStates, and form XObjects (cycle-guarded, at most
-//! [`MAX_FORM_DEPTH`] deep, clipped to `/BBox`). Text, images, inline
-//! images, shadings and patterns are skipped for now.
+//! [`MAX_FORM_DEPTH`] deep, clipped to `/BBox`), and text (#115): text
+//! state and positioning, every render mode (clipping ones add the glyphs
+//! to the clip at `ET`), embedded fonts through [`RenderFont`] and Type 3
+//! glyph procedures. Images, inline images, shadings and patterns are
+//! skipped for now.
 //!
 //! Lenient (D10, D14): bad operands skip the operator; a content stream
 //! that can't be decoded ends the page there, as viewers do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::colour::ColourSpace;
+use super::fonts::RenderFont;
 use super::path::Path;
 use super::raster::FillRule;
 use super::stroke::{Cap, Join, StrokeStyle};
@@ -39,6 +43,29 @@ struct GState {
     style: StrokeStyle,
     /// Device clips pushed at this save level.
     clips: usize,
+    font: Option<Rc<RenderFont>>,
+    font_size: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    /// `Tz` as a fraction.
+    h_scale: f64,
+    leading: f64,
+    render_mode: i64,
+    rise: f64,
+    /// Inside a `d1` Type 3 glyph: colour operators are ignored.
+    uncoloured: bool,
+}
+
+/// Text objects' matrices and the clip their glyphs build.
+#[derive(Debug, Clone, Default)]
+struct TextRun {
+    tm: Matrix,
+    tlm: Matrix,
+    /// Glyph outlines in page space, for clipping render modes.
+    clip: Path,
+    /// A clipping render mode showed text in this object: `ET` clips,
+    /// even to nothing when no glyph could be drawn.
+    clipping: bool,
 }
 
 impl GState {
@@ -54,6 +81,15 @@ impl GState {
             stroke_alpha: 1.0,
             style: StrokeStyle::default(),
             clips: 0,
+            font: None,
+            font_size: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            h_scale: 1.0,
+            leading: 0.0,
+            render_mode: 0,
+            rise: 0.0,
+            uncoloured: false,
         }
     }
 
@@ -78,6 +114,7 @@ pub(crate) fn run_page(doc: &Document, page: &Page, dev: &mut dyn Device) -> Res
         doc,
         dev,
         active: HashSet::new(),
+        fonts: HashMap::new(),
     };
     it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
 }
@@ -117,8 +154,10 @@ fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
 struct Interp<'a> {
     doc: &'a Document,
     dev: &'a mut dyn Device,
-    /// Forms being run, for cycle detection.
+    /// Forms and glyph procedures being run, for cycle detection.
     active: HashSet<ObjId>,
+    /// Fonts loaded by object.
+    fonts: HashMap<ObjId, Rc<RenderFont>>,
 }
 
 impl Interp<'_> {
@@ -130,6 +169,12 @@ impl Interp<'_> {
         let mut cur = (0.0, 0.0);
         let mut start_pt = (0.0, 0.0);
         let mut clip: Option<FillRule> = None;
+        let mut text = TextRun {
+            tm: crate::content::IDENTITY,
+            tlm: crate::content::IDENTITY,
+            clip: Path::default(),
+            clipping: false,
+        };
         let result = self.run_ops(
             ops,
             res,
@@ -141,6 +186,7 @@ impl Interp<'_> {
             &mut cur,
             &mut start_pt,
             &mut clip,
+            &mut text,
         );
         // Undo clips left by unbalanced `q`.
         for _ in 0..gs.clips {
@@ -167,10 +213,30 @@ impl Interp<'_> {
         cur: &mut (f64, f64),
         start_pt: &mut (f64, f64),
         clip: &mut Option<FillRule>,
+        text: &mut TextRun,
     ) -> Result<()> {
         for op in ops {
             let n = |i: usize| op.num(i);
             let operands = op.operands();
+            if gs.uncoloured
+                && matches!(
+                    op.operator(),
+                    b"CS"
+                        | b"cs"
+                        | b"SC"
+                        | b"SCN"
+                        | b"sc"
+                        | b"scn"
+                        | b"G"
+                        | b"g"
+                        | b"RG"
+                        | b"rg"
+                        | b"K"
+                        | b"k"
+                )
+            {
+                continue;
+            }
             let nums = || -> Vec<f64> { operands.iter().filter_map(number).collect() };
             match op.operator() {
                 b"q" => {
@@ -341,6 +407,10 @@ impl Interp<'_> {
                         }
                     }
                 }
+                b"BT" | b"ET" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf" | b"Tr" | b"Ts" | b"Td"
+                | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => {
+                    self.text_op(op, res, depth, gs, text)?;
+                }
                 b"Do" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let xo = res
@@ -356,6 +426,254 @@ impl Interp<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Text operators (§9.3, §9.4).
+    fn text_op(
+        &mut self,
+        op: &Op,
+        res: Option<&Dict>,
+        depth: usize,
+        gs: &mut GState,
+        text: &mut TextRun,
+    ) -> Result<()> {
+        let n = |i: usize| op.num(i);
+        let operands = op.operands();
+        let nums: Vec<f64> = operands.iter().filter_map(number).collect();
+        let translate = |t: &mut TextRun, x: f64, y: f64| {
+            t.tlm = concat(&[1.0, 0.0, 0.0, 1.0, x, y], &t.tlm);
+            t.tm = t.tlm;
+        };
+        match op.operator() {
+            b"BT" => {
+                text.tm = crate::content::IDENTITY;
+                text.tlm = crate::content::IDENTITY;
+                text.clip = Path::default();
+                text.clipping = false;
+            }
+            b"ET" => {
+                // Clipping render modes add their glyphs to the clip now.
+                if std::mem::take(&mut text.clipping) {
+                    let p = std::mem::take(&mut text.clip);
+                    self.dev
+                        .clip_path(&p, FillRule::NonZero, &crate::content::IDENTITY)?;
+                    gs.clips = gs.clips.saturating_add(1);
+                }
+            }
+            b"Tc" => gs.char_spacing = n(0).unwrap_or(gs.char_spacing),
+            b"Tw" => gs.word_spacing = n(0).unwrap_or(gs.word_spacing),
+            b"Tz" => gs.h_scale = n(0).map_or(gs.h_scale, |v| v / 100.0),
+            b"TL" => gs.leading = n(0).unwrap_or(gs.leading),
+            b"Ts" => gs.rise = n(0).unwrap_or(gs.rise),
+            b"Tr" => gs.render_mode = n(0).map_or(gs.render_mode, |v| v as i64),
+            b"Tf" => {
+                if let (Some(Object::Name(name)), Some(size)) = (operands.first(), n(1)) {
+                    gs.font_size = size;
+                    gs.font = res
+                        .and_then(|r| dict_of(self.doc, r.get(b"Font")))
+                        .and_then(|f| f.get(name.as_bytes()))
+                        .cloned()
+                        .map(|o| self.font(&o));
+                }
+            }
+            b"Td" => {
+                if let [x, y] = nums.as_slice() {
+                    translate(text, *x, *y);
+                }
+            }
+            b"TD" => {
+                if let [x, y] = nums.as_slice() {
+                    gs.leading = -*y;
+                    translate(text, *x, *y);
+                }
+            }
+            b"Tm" => {
+                if let [a, b, c, d, e, f] = nums.as_slice() {
+                    text.tlm = [*a, *b, *c, *d, *e, *f];
+                    text.tm = text.tlm;
+                }
+            }
+            b"T*" => translate(text, 0.0, -gs.leading),
+            b"Tj" => {
+                if let Some(Object::String(st)) = operands.first() {
+                    self.show(&st.bytes, res, depth, gs, text)?;
+                }
+            }
+            b"'" => {
+                translate(text, 0.0, -gs.leading);
+                if let Some(Object::String(st)) = operands.first() {
+                    self.show(&st.bytes, res, depth, gs, text)?;
+                }
+            }
+            b"\"" => {
+                if let (Some(aw), Some(ac), Some(Object::String(st))) =
+                    (n(0), n(1), operands.get(2))
+                {
+                    gs.word_spacing = aw;
+                    gs.char_spacing = ac;
+                    translate(text, 0.0, -gs.leading);
+                    self.show(&st.bytes, res, depth, gs, text)?;
+                }
+            }
+            b"TJ" => {
+                if let Some(Object::Array(items)) = operands.first() {
+                    let vertical = gs.font.as_ref().is_some_and(|f| f.geom.vertical);
+                    for it in items {
+                        match it {
+                            Object::String(st) => self.show(&st.bytes, res, depth, gs, text)?,
+                            o => {
+                                if let Some(v) = number(o) {
+                                    let d = -v / 1000.0 * gs.font_size;
+                                    let (x, y) = if vertical {
+                                        (0.0, d)
+                                    } else {
+                                        (d * gs.h_scale, 0.0)
+                                    };
+                                    text.tm = concat(&[1.0, 0.0, 0.0, 1.0, x, y], &text.tm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Load (or reuse) the font an object names.
+    fn font(&mut self, o: &Object) -> Rc<RenderFont> {
+        let id = o.as_ref_id();
+        if let Some(f) = id.and_then(|id| self.fonts.get(&id)) {
+            return Rc::clone(f);
+        }
+        let f = Rc::new(match dict_of(self.doc, Some(o)) {
+            Some(d) => RenderFont::load(self.doc, d),
+            None => RenderFont::load(self.doc, &Dict::new()),
+        });
+        if let Some(id) = id {
+            self.fonts.insert(id, Rc::clone(&f));
+        }
+        f
+    }
+
+    /// Show a string: draw each glyph per the render mode and advance the
+    /// text matrix (§9.4.4).
+    fn show(
+        &mut self,
+        bytes: &[u8],
+        res: Option<&Dict>,
+        depth: usize,
+        gs: &mut GState,
+        text: &mut TextRun,
+    ) -> Result<()> {
+        let Some(font) = gs.font.clone() else {
+            return Ok(());
+        };
+        let geom = &font.geom;
+        let (size, th) = (gs.font_size, gs.h_scale);
+        let mode = gs.render_mode;
+        let (fill, stroke, clip) = (
+            matches!(mode, 0 | 2 | 4 | 6),
+            matches!(mode, 1 | 2 | 5 | 6),
+            (4..=7).contains(&mode),
+        );
+        let draw = (fill || stroke || clip) && font.drawable() && size != 0.0;
+        // Type 3 glyphs don't add to the clip yet; other fonts clip even
+        // when their glyphs can't be drawn.
+        if clip && !bytes.is_empty() && font.type3.is_none() {
+            text.clipping = true;
+        }
+        for g in geom.glyphs(bytes) {
+            if draw {
+                let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], &text.tm);
+                let pre = if geom.vertical {
+                    [1.0, 0.0, 0.0, 1.0, -g.origin.0, -g.origin.1]
+                } else {
+                    crate::content::IDENTITY
+                };
+                // Glyph space → user space.
+                let gm = concat(&concat(&pre, &geom.matrix), &trm);
+                if let Some(t3) = &font.type3 {
+                    if fill || stroke {
+                        self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
+                    }
+                } else if let Some(outline) = font.outline(g.code, g.len) {
+                    let user = outline.transform(&gm);
+                    if fill && let Some(p) = gs.paint(false) {
+                        self.dev.fill_path(&user, FillRule::NonZero, &gs.ctm, &p)?;
+                    }
+                    if stroke && let Some(p) = gs.paint(true) {
+                        self.dev.stroke_path(&user, &gs.style, &gs.ctm, &p)?;
+                    }
+                    if clip {
+                        text.clip.segs.extend(user.transform(&gs.ctm).segs);
+                    }
+                }
+            }
+            let ws = if g.word_space { gs.word_spacing } else { 0.0 };
+            let (tx, ty) = if geom.vertical {
+                let (_, w1) = geom.to_text(0.0, g.vertical_advance);
+                (0.0, w1 * size + gs.char_spacing + ws)
+            } else {
+                let (w0, _) = geom.to_text(g.width, 0.0);
+                ((w0 * size + gs.char_spacing + ws) * th, 0.0)
+            };
+            text.tm = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &text.tm);
+        }
+        Ok(())
+    }
+
+    /// Run a Type 3 glyph procedure with glyph space mapped by `gm`.
+    fn type3_glyph(
+        &mut self,
+        t3: &super::fonts::Type3,
+        code: u32,
+        gm: &Matrix,
+        res: Option<&Dict>,
+        depth: usize,
+        gs: &GState,
+    ) -> Result<()> {
+        if depth >= MAX_FORM_DEPTH {
+            return Ok(());
+        }
+        let Some(name) = t3.names.get(code as usize).and_then(Option::as_deref) else {
+            return Ok(());
+        };
+        let Some(proc_obj) = t3.char_procs.get(name.as_bytes()).cloned() else {
+            return Ok(());
+        };
+        let id = proc_obj.as_ref_id();
+        if id.is_some_and(|id| self.active.contains(&id)) {
+            return Ok(());
+        }
+        let doc = self.doc;
+        let Ok(Object::Stream(s)) = doc.resolve(&proc_obj) else {
+            return Ok(());
+        };
+        let Ok(bytes) = doc.decoded(s) else {
+            return Ok(());
+        };
+        let ops = parse(&bytes);
+        let mut inner = gs.clone();
+        inner.ctm = concat(gm, &gs.ctm);
+        inner.clips = 0;
+        inner.render_mode = 0;
+        // `d1` glyphs take their colour from the text's fill colour.
+        inner.uncoloured = ops
+            .iter()
+            .find(|o| !o.operator().is_empty())
+            .is_some_and(|o| o.operator() == b"d1");
+        let res_owned = t3.resources.clone();
+        let res = res_owned.as_ref().or(res);
+        if let Some(id) = id {
+            self.active.insert(id);
+        }
+        let r = self.run(&ops, res, inner, depth.saturating_add(1));
+        if let Some(id) = id {
+            self.active.remove(&id);
+        }
+        r
     }
 
     fn ext_gstate(&self, gs: &mut GState, ext: &Dict) {
