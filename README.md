@@ -1,8 +1,66 @@
 # Quire
 
-A from-scratch PDF engine in Rust, shipped to JS/TS as WASM. See `docs/DECISIONS.md`.
+A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScript as WebAssembly. It parses, edits, signs, compresses and renders PDFs in Node and in the browser, with no native dependencies and no copyleft code anywhere in the tree.
 
-Status: v1. The D5 v1 scope is complete, and the API follows semver (D44).
+- **Small:** the WASM binary stays under a hard 2 MB gate (`scripts/build-wasm.sh` fails above it).
+- **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
+- **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
+- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
+
+## What it does
+
+| Area | Capabilities |
+|---|---|
+| Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages |
+| Writing | Images → PDF (JPEG, PNG), place images, fill form fields, add annotations, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
+| Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
+| Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
+| Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree |
+| Rendering | `renderPage` draws text, paths, shading, and images and inline images to RGBA/RGB/gray pixels (experimental) |
+
+**Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
+
+Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY.md`.
+
+## Install
+
+The package is published to GitHub Packages, so point the scope at that registry first:
+
+```sh
+echo "@sahilfruitwala:registry=https://npm.pkg.github.com" >> .npmrc
+npm install @sahilfruitwala/quire
+```
+
+You need a token with `read:packages` in your npm config to install from GitHub Packages.
+
+## Quick start
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { Pdf } from "@sahilfruitwala/quire";
+
+// Open, edit, save
+const pdf = Pdf.open(await readFile("in.pdf"));
+pdf.rotate([1], 90);
+pdf.deletePages([3]);
+pdf.fill({ name: "Ada Lovelace", agree: true });
+await writeFile("out.pdf", pdf.save());
+pdf.free();
+
+// Merge selected pages of several documents
+const a = Pdf.open(await readFile("a.pdf"));
+const b = Pdf.open(await readFile("b.pdf"));
+const merged = Pdf.merge([a, { pdf: b, pages: [1, 2] }]);
+await writeFile("merged.pdf", merged.save());
+
+// Images to PDF
+const album = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")]);
+
+// Render page 1 to pixels
+const { width, height, data } = pdf.renderPage(1, { scale: 2 });
+```
+
+`Pdf` implements `Disposable`, so `using pdf = Pdf.open(bytes)` frees it automatically. Errors are `QuireError` with a stable `code` (`syntax`, `xref`, `password`, `encrypted`, `limit:*`, …). Non-fatal problems are collected as warnings, and `strict: true` turns them into errors. See [`docs/GUIDE.md`](docs/GUIDE.md) for every task; the full API is typed in `crates/wasm/js/api.d.ts`.
 
 ## Layout
 
@@ -16,7 +74,7 @@ Status: v1. The D5 v1 scope is complete, and the API follows semver (D44).
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D67). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D67). Vector paths, text and images are drawn; CMYK uses a naive conversion until colour management lands, and optional content (`/OC`) is not applied yet. Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";
@@ -34,7 +92,7 @@ registerFont("mono", await readFile("/usr/share/fonts/…/cour.ttf"));
 
 Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. Several fonts in one slot are tried in the order registered.
 
-## Commands
+## Development
 
 ```sh
 cargo test                      # unit tests
@@ -54,3 +112,7 @@ cargo run --release -p quire-pdf --example xref_dump -- f.pdf   # diff with qpdf
 ```
 
 Tools: Rust 1.99.1 with `wasm32-unknown-unknown` (pinned in `rust-toolchain.toml`), nightly for fuzzing, `wasm-bindgen-cli` 0.2.130 (must match the crate pin), Binaryen `wasm-opt`, `cargo-deny`, `cargo-fuzz`.
+
+## Licence
+
+Proprietary, all rights reserved (`UNLICENSED` in `Cargo.toml`). Bundled substitute fonts are OFL; see `THIRD_PARTY_NOTICES`.

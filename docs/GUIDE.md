@@ -1,0 +1,402 @@
+# Using `@sahilfruitwala/quire`
+
+A task-oriented guide to the JavaScript / TypeScript package. The complete, typed reference is [`crates/wasm/js/api.d.ts`](../crates/wasm/js/api.d.ts); your editor shows it as you type. Design rationale lives in [`DECISIONS.md`](DECISIONS.md).
+
+- [Install](#install)
+- [Setup: Node and browsers](#setup-node-and-browsers)
+- [Core concepts](#core-concepts)
+- [Recipes](#recipes)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Encrypted files](#encrypted-files) · [Render](#render)
+- [Errors, warnings and limits](#errors-warnings-and-limits)
+- [Performance](#performance)
+- [Gotchas](#gotchas)
+
+## Install
+
+The package is on GitHub Packages. Point the scope at that registry and authenticate with a token that has `read:packages`:
+
+```ini
+# .npmrc
+@sahilfruitwala:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+```sh
+npm install @sahilfruitwala/quire
+# optional substitute fonts for rendering (see "Render")
+npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
+```
+
+The package is ESM only and ships its own types. There are no native dependencies.
+
+## Setup: Node and browsers
+
+**Node** loads the WASM synchronously, so there is nothing to initialise:
+
+```js
+import { Pdf } from "@sahilfruitwala/quire";
+```
+
+**Browsers and bundlers** must initialise once before any other call. `init()` is idempotent, so calling it from several places is fine:
+
+```js
+import init, { Pdf } from "@sahilfruitwala/quire";
+import wasmUrl from "@sahilfruitwala/quire/quire_bg.wasm?url"; // Vite; use your bundler's asset syntax
+
+await init(wasmUrl);   // or await init() to let the package locate the file
+const pdf = Pdf.open(bytes);
+```
+
+Calling the API before `init()` throws `QuireError` with code `not-initialized`.
+
+## Core concepts
+
+**`Pdf` is a handle into WASM memory.** Free it when done, either explicitly or with `using` (TypeScript 5.2+ / modern runtimes):
+
+```js
+using pdf = Pdf.open(bytes);          // freed at end of scope
+// or
+const pdf = Pdf.open(bytes); try { /* … */ } finally { pdf.free(); }
+```
+
+Using a `Pdf` after `free()` throws code `freed`.
+
+**Input is bytes.** `Uint8Array` or `ArrayBuffer`. Quire does no file or network I/O; you read and write the bytes (`fs`, `fetch`, `File.arrayBuffer()`, …). `looksLikePdf(bytes)` is a cheap header check.
+
+**Pdf objects are mutable.** Edit methods change the document in place; `save()` serialises it. `sign()` is the exception: it returns a new file and leaves the `Pdf` unchanged.
+
+**Page numbers differ by method.** This is the most common source of off-by-one bugs:
+
+| Convention | Methods |
+|---|---|
+| **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `sign({ page })`, and `OutlineItem.page` |
+
+**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation` uses *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
+
+## Recipes
+
+### Open and save
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { Pdf } from "@sahilfruitwala/quire";
+
+using pdf = Pdf.open(await readFile("in.pdf"));
+console.log(pdf.pageCount, pdf.warnings);
+await writeFile("out.pdf", pdf.save());
+```
+
+`save(opts)` options:
+
+| Option | Meaning |
+|---|---|
+| `xref: "stream" \| "classic"` | Cross-reference format. Default is a stream with object streams (PDF 1.5+); `"classic"` for old readers |
+| `compress` | Lossless recompression and duplicate-object merging |
+| `subsetFonts` | With `compress`: subset embedded TrueType fonts |
+| `images` | Lossy image recompression (see [Compress](#compress)) |
+| `incremental` | Append changes and keep the original bytes (keeps existing signatures valid). Cannot combine with `compress` or `images` |
+
+To write without building the whole file in memory, use `saveTo` with a synchronous sink; it returns the size:
+
+```js
+import { openSync, writeSync, closeSync } from "node:fs";
+const fd = openSync("out.pdf", "w");
+pdf.saveTo({ write: (chunk) => writeSync(fd, chunk) });
+closeSync(fd);
+```
+
+Chunks are views into engine memory and are valid only during the `write` call; copy them if you keep them.
+
+### Page operations
+
+```js
+pdf.rotate("1-2", 90);        // clockwise, added to current rotation; negative = counter-clockwise
+pdf.deletePages([3, 5]);      // at least one page must remain
+pdf.reorder("3-1");           // must name every page exactly once: also [3, 1, 2]
+const info = pdf.pageInfo(0); // { mediaBox, cropBox, rotate, width, height, userUnit, … }
+```
+
+Reordering keeps page identity, so outline entries, links, named destinations and form widgets still point at the right pages.
+
+### Merge, split, extract
+
+There is no separate split API; `merge` with a page selection does all three.
+
+```js
+// Merge whole files, or parts of them, in order
+using a = Pdf.open(await readFile("a.pdf"));
+using b = Pdf.open(await readFile("b.pdf"));
+using out = Pdf.merge([a, { pdf: b, pages: "2-4,9", title: "Appendix" }], { bookmarks: true });
+await writeFile("merged.pdf", out.save());
+
+// Extract pages 5-8
+using one = Pdf.open(bytes);
+using part = Pdf.merge([{ pdf: one, pages: "5-8" }]);
+
+// Split into one file per page
+for (let p = 1; p <= one.pageCount; p++) {
+  using single = Pdf.merge([{ pdf: one, pages: [p] }]);
+  await writeFile(`page-${p}.pdf`, single.save());
+}
+```
+
+What survives a merge: outlines, named destinations and internal links (re-pointed at the copied pages; those whose page was dropped are removed with a warning), form fields with a widget on a kept page, attachments, and the tagging structure. Clashing field or attachment names are renamed `name_2`, `name_3`, … Signed signature fields are kept empty, since merging invalidates signatures. Document JavaScript and XFA data are dropped. Each of these emits a notice in `warnings`. `bookmarks: true` adds one top-level outline item per input.
+
+One-shot form that opens, merges, saves and frees for you:
+
+```js
+import { merge } from "@sahilfruitwala/quire";
+const { bytes, warnings } = merge([
+  await readFile("a.pdf"),
+  { data: await readFile("b.pdf"), pages: "1-2", password: "secret" },
+]);
+```
+
+After a split or extraction, add `compress: true, subsetFonts: true` to `save()` to drop what the removed pages used.
+
+### Images to PDF
+
+JPEGs are embedded as-is (EXIF orientation honoured); PNG alpha becomes a soft mask.
+
+```js
+const pdf = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")], {
+  pageSize: "a4",   // "image" (default), a paper name, or [widthPt, heightPt]
+  margin: 36,       // points
+  dpi: 96,          // for images that don't state a resolution
+});
+await writeFile("album.pdf", pdf.save());
+
+// One-shot:
+import { imagesToPdf } from "@sahilfruitwala/quire";
+const { bytes } = imagesToPdf(images, { pageSize: "letter" });
+```
+
+### Compress
+
+```js
+// Lossless: Flate recompressed at the highest level, duplicates merged, images untouched
+pdf.save({ compress: true });
+
+// Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
+pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
+pdf.save({ compress: true, images: true });   // same defaults
+
+// One-shot, from bytes
+import { compress, compressAsync } from "@sahilfruitwala/quire";
+const { bytes, warnings } = compress(input, { images: true, subsetFonts: true });
+```
+
+Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
+
+### Forms
+
+```js
+for (const f of pdf.fields) console.log(f.name, f.kind, f.value, f.options);
+
+pdf.setField("email", "ada@example.com");   // text / combo: string
+pdf.setField("agree", true);                // checkbox: boolean
+pdf.setField("plan", "Pro");                // radio: option name, or false to clear
+pdf.setField("langs", ["en", "fr"]);        // list box: string or string[]
+
+pdf.fill({ name: "Ada", agree: true });     // several at once
+```
+
+Appearances are regenerated. Unknown names, wrong value types and unknown options throw `invalid-argument`; push buttons and signature fields throw `unsupported`.
+
+To make filled values permanent and remove the interactive fields:
+
+```js
+pdf.flatten();                                   // all fields
+pdf.flatten({ fields: ["name"] });               // only these
+pdf.flatten({ annotations: true });              // also flatten annotations
+pdf.flatten({ annotations: ["Square", "Ink"] }); // only these subtypes
+// → { drawn, removed, annotations: { drawn, removed } }
+```
+
+Links and pop-ups are never drawn.
+
+### Annotations
+
+Coordinates are PDF user space (origin bottom-left). Every type accepts `color`, `fill`, `opacity`, `width`, `author`, `contents`, `date` and `mode`.
+
+```js
+pdf.addAnnotation(0, { type: "note", at: [72, 700], contents: "Check this", author: "Ada" });
+pdf.addAnnotation(0, { type: "highlight", rects: [[72, 600, 300, 620]] });
+pdf.addAnnotation(0, { type: "square", rect: [100, 100, 200, 160], color: [1, 0, 0], width: 2 });
+pdf.addAnnotation(0, { type: "line", from: [72, 500], to: [300, 520] });
+pdf.addAnnotation(0, { type: "ink", paths: [[[10, 10], [40, 60], [80, 20]]] });
+pdf.addAnnotation(0, { type: "freetext", rect: [72, 400, 300, 440], text: "Draft", fontSize: 14 });
+```
+
+Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left.
+
+### Place images
+
+```js
+pdf.placeImage(0, await readFile("logo.png"), [40, 30, 160, 90], {
+  fit: "contain",       // "contain" (keeps aspect, centred) or "fill"
+  mode: "content",      // "content" (default) or "annotation" (a Stamp)
+  opacity: 0.9,
+});
+```
+
+The rect is in displayed-page coordinates (top-left origin, y down).
+
+### Redact
+
+Redaction removes the underlying content, not just covers it: text, image pixels and line art under each rect are stripped from the page and from the form XObjects it draws, and annotations, links and widgets touching the rect are removed.
+
+```js
+const report = pdf.redact(0, [[72, 100, 300, 130]], { fill: [0, 0, 0] }); // fill: null for no box
+console.log(report.text.glyphs, report.images, report.lineArt);
+await writeFile("redacted.pdf", pdf.save({ compress: true }));
+```
+
+Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole. Save with a full save (not `incremental`) so removed content does not remain in the file.
+
+### Sign
+
+PAdES B-B, or B-T with a timestamp, written as an incremental update so earlier signatures stay valid. `sign()` returns the signed bytes; the `Pdf` is not modified. Quire does no networking and holds no keys: you provide the certificate and a `signer` callback.
+
+```js
+import { Pdf, webCryptoSigner } from "@sahilfruitwala/quire";
+
+const key = await crypto.subtle.importKey("pkcs8", pkcs8Der,
+  { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+
+const signed = await pdf.sign({
+  certificate: certPem,                   // PEM string or DER bytes
+  chain: [intermediatePem],               // intermediates, not the root
+  signer: webCryptoSigner(key),
+  digest: "SHA-256",
+  reason: "Approved",
+  location: "Berlin",
+  page: 0,
+  rect: [50, 50, 250, 100],               // visible box in points; omit for invisible
+  timestamp: async (req) =>               // optional → B-T
+    new Uint8Array(await (await fetch(tsaUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/timestamp-query" },
+      body: req,
+    })).arrayBuffer()),
+});
+await writeFile("signed.pdf", signed);
+```
+
+Notes:
+- RSA must be PKCS#1 v1.5. ECDSA keys work too (`r || s` or DER).
+- To use a non-WebCrypto key (HSM, KMS), write your own `signer(data, { digestAlgorithm, keyType })` returning the raw signature. You hash `data` yourself unless your API hashes for you, as WebCrypto does.
+- `field: "Sig1"` signs an existing empty signature field instead of adding one.
+- Encrypted or repaired files throw `unsupported`; save a clean copy first.
+
+### Metadata and outline
+
+```js
+pdf.metadata = { ...pdf.metadata, title: "Report", author: "Ada", modDate: new Date() };
+```
+
+Setting `metadata` **replaces every field**; keys you omit are removed. Spread the current value to keep them. Dates are ISO 8601 strings on read and also accept `Date` on write.
+
+The outline (bookmarks) is a tree you read, edit and assign back:
+
+```js
+const outline = pdf.outline;                       // OutlineItem[]
+outline.push({ title: "Appendix", page: 9, open: false, bold: true, children: [] });
+pdf.outline = outline;                             // [] removes the outline
+```
+
+Keep each item's `id` when writing back so actions Quire does not model are preserved. `page` is 0-based.
+
+### Encrypted files
+
+```js
+const pdf = Pdf.open(bytes, { password: "secret" });
+```
+
+Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A wrong or missing password throws `password`; an unsupported handler throws `encrypted`. With no password, the empty user password is tried. Saved output is always **decrypted**.
+
+### Render
+
+Rendering is experimental. It draws paths, text, shadings and images (including inline images) to a pixel buffer.
+
+```js
+const page = pdf.renderPage(0, { scale: 2 });       // 72 dpi × 2
+// or { dpi: 150 }, { width: 800 }, { height: 600 }
+// { format: "rgba" | "rgb" | "gray" | "graya", background: [1, 1, 1], transparent: true }
+```
+
+Result: `{ width, height, stride, format, data }`. Draw it on a canvas:
+
+```js
+const img = new ImageData(new Uint8ClampedArray(page.data.buffer, page.data.byteOffset, page.data.length), page.width, page.height);
+ctx.putImageData(img, 0, 0);
+```
+
+Or encode it with any PNG encoder in Node (`pngjs`, `sharp`, …).
+
+**Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:
+
+```js
+import { registerFonts } from "@sahilfruitwala/quire";
+import { loadFonts } from "@sahilfruitwala/quire-fonts";
+registerFonts(await loadFonts());   // once per WASM instance
+
+// CJK on demand:
+const cjk = await import("@sahilfruitwala/quire-fonts-cjk");
+registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
+```
+
+Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
+
+Known limits: CMYK uses a naive conversion (no colour management yet) and optional content (`/OC`) is not applied, so layers that should be hidden may show.
+
+## Errors, warnings and limits
+
+Failures throw `QuireError` with a stable `code`, and where known `objId` and `offset`:
+
+| Code | Meaning |
+|---|---|
+| `syntax`, `xref` | Malformed file that could not be recovered |
+| `unsupported` | Valid but not supported (e.g. incremental save of an encrypted file) |
+| `encrypted`, `password` | Unsupported security handler; wrong or missing password |
+| `invalid-argument` | Bad input from your code (page out of range, unknown field, …) |
+| `limit:*` | A resource limit was hit (`file-size`, `objects`, `decoded-per-stream`, `decoded-per-document`, `nesting-depth`, `ref-chain-depth`, `xref-sections`) |
+| `freed`, `not-initialized` | Use after `free()`; browser used before `init()` |
+| `internal` | A bug. Please report it |
+
+```js
+try { Pdf.open(bytes); }
+catch (e) {
+  if (e instanceof QuireError && e.code === "password") askForPassword();
+  else throw e;
+}
+```
+
+Quire repairs damaged files where it can and reports what it fixed in `pdf.warnings` (`{ code, msg, objId?, offset? }`), capped per code. `Pdf.open(bytes, { strict: true })` turns warnings into errors.
+
+**Limits protect against hostile input.** Override them for trusted large files:
+
+```js
+Pdf.open(bytes, { limits: { maxFileSize: 2 ** 30, maxDecodedPerDocument: 4 * 2 ** 30 } });
+```
+
+The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`.
+
+## Performance
+
+- **Reuse the `Pdf`** for several edits; opening parses the file each time.
+- **Lossy image work is the slow part.** `saveAsync` and `compressAsync` run it on Web Workers (`worker_threads` in Node). `workers` defaults to the core count, up to 8; with `1`, without `images`, or where workers can't start, it runs on the calling thread. The result is byte-identical to `save()`. Edits to the `Pdf` throw until the promise settles.
+- **Large outputs:** `saveTo` streams into a sink instead of holding the file twice.
+- **Browsers:** run Quire in a Web Worker so the UI thread stays responsive; each worker needs its own `init()` and its own `registerFonts()`.
+- **Binary size** is under 2 MB. Fonts are separate packages loaded only when you render.
+
+## Gotchas
+
+- **Free your `Pdf`.** Prefer `using`. Leaked handles keep their memory.
+- **Mind 0- vs 1-based pages** (see [Core concepts](#core-concepts)).
+- **Setting `metadata` replaces everything**, so spread the existing value.
+- **`incremental` save** keeps the original bytes, including anything you redacted. Use a full save after `redact`.
+- **Output is decrypted** when the input was encrypted. Re-encrypt downstream if needed.
+- **Merging invalidates signatures**, so signed fields come out empty. Sign after merging.
+- **Warnings are not errors.** Check `pdf.warnings` for repairs and dropped features after `open` and `merge`.
