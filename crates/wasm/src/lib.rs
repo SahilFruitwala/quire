@@ -733,15 +733,18 @@ impl RawPdf {
         }
         o.transparent = transparent;
         let p = self.doc.render_page(page as usize, &o).map_err(js_err)?;
-        let mut out = Vec::with_capacity(p.data.len().saturating_add(12));
-        out.extend_from_slice(&p.width.to_le_bytes());
-        out.extend_from_slice(&p.height.to_le_bytes());
-        out.extend_from_slice(
+        let mut head = Vec::with_capacity(12);
+        head.extend_from_slice(&p.width.to_le_bytes());
+        head.extend_from_slice(&p.height.to_le_bytes());
+        head.extend_from_slice(
             &u32::try_from(p.format.channels())
                 .unwrap_or(4)
                 .to_le_bytes(),
         );
-        out.extend_from_slice(&p.data);
+        // Prepend in place (one memmove) rather than copying into a new
+        // buffer.
+        let mut out = p.data;
+        out.splice(0..0, head);
         Ok(out)
     }
 

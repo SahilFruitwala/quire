@@ -823,5 +823,32 @@ Second stage of D62, following D63.
 - **Fuzzing:** the `render` target also files its input as a TrueType, Type1C, Type 1, CIDFontType2 and CIDFontType0C program and shows every code with fill + stroke and a clipping mode. Seeded with 85 font programs from the corpus, it ran 8,646 times over 200 s, coverage went from 5.5k to 10.1k edges, and there were no crashes.
 - **Size:** WASM 1,825,251 → 1,909,857 bytes (+85 KB), about 187 KB under D6's 2 MiB (binaryen 124). Per D62, the split decision is now close: #116's substitute fonts, if bundled, won't fit in one module.
 
+## D65 — Render benchmark against MuPDF and pdf.js; clip and canvas fast paths (#115)
+- **Method** (black box, D7/D18; the script runs outside this repo):
+  - **Engines:** Quire's WASM build, pdf.js 6.5.438 on @napi-rs/canvas, and MuPDF.js 1.28.6 (MuPDF's own WASM build, what D6 measures against), all in Node 24. MuPDF draws with annotations off.
+  - **Pages:** the render gate's 79 comparable pages from tiers A/B: 18 path-only pages and 61 with text all in embedded fonts. Quire draws everything on these pages, so the times compare like with like.
+  - **Timing:** each page is timed warm (document already open), best of 3, at thumbnail (0.25×) and preview (1.5×) scale as in D39.
+  - **Correctness:** pixelmatch at threshold 0.1 against MuPDF's pixels, for Quire and, as a yardstick, for pdf.js.
+- **First run** (at #115): correct, but slow at preview scale. All 79 pages took 3,848 ms in Quire, 903 ms in pdf.js and 323 ms in MuPDF. One page, safedocs CompactedPDFSyntaxMatrix, took 2.8 s: it wraps every text run in `q … re W* n … Q`, and each such clip rasterised and allocated a page-sized mask. Every fill also cloned the current mask.
+- **Fixes:**
+  - **Rectangle clips:** an axis-aligned rectangle clip is kept as its fractional edges (anti-aliased by area), on top of the mask it narrows, if any. It allocates nothing, and two rectangles intersect exactly. Other shapes still rasterise a mask, now shared by reference rather than copied. CompactedPDFSyntaxMatrix: 1,680 → 32 ms natively.
+  - **Solid pixels:** an opaque, fully covered pixel is written directly instead of blended.
+  - **Canvas:** a white or clear background is a single memset. Unpremultiplying is skipped over an opaque background, where every pixel stays opaque. The JS binding prepends its header in place instead of copying the image.
+  - The render gate is pixel-for-pixel unchanged, and its corpus pass (359 pages at 2×) went from 11.1 s to 3.0 s.
+- **Result** (ms; totals, then per-page medians):
+
+  | pages | scale | Quire | pdf.js | MuPDF | Quire faster than pdf.js | Quire faster than MuPDF |
+  |---|---|---|---|---|---|---|
+  | 18 paths | 0.25 | 5 (0.03) | 5 (0.21) | 7 (0.12) | 15 | 13 |
+  | 61 text | 0.25 | 206 (1.49) | 367 (2.00) | 64 (0.23) | 47 | 5 |
+  | 18 paths | 1.5 | 114 (0.85) | 55 (1.23) | 97 (0.80) | 10 | 4 |
+  | 61 text | 1.5 | 475 (3.62) | 586 (4.76) | 158 (1.54) | 56 | 7 |
+  | all 79 | 1.5 | 590 (3.54) | 641 (4.29) | 255 (1.27) | 66 | 11 |
+
+  - **Speed:** Quire is now faster than pdf.js on most pages and in total at both scales. It is 2–3× behind MuPDF on text, about level on path-only pages at thumbnail size, and behind on most of them at preview size.
+  - **Where the gap is:** what remains is per glyph. Quire rasterises every glyph's outline each time, while MuPDF caches glyph bitmaps. #115's bitmap cache (keyed by font, glyph and scale) is therefore the next speed step, for #124 to gate. The fixed costs per page (canvas, transfer) are now small.
+  - **Correctness against MuPDF:** Quire and pdf.js differ from MuPDF by similar amounts. At 1.5×: Quire median 0.053%, p90 0.93%; pdf.js median 0.055%, p90 1.02%. The largest differences are at 0.25×, on a few tiny thumbnails: GeoTopo, where pdf.js also differs by 12.5%, the Type 3 word-spacing test and LargeMitreLimit-Beziers, all small images where anti-aliasing of thin lines dominates.
+- **Size:** 1,913,098 bytes (+3 KB).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

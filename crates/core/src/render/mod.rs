@@ -196,7 +196,11 @@ impl Document {
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
         interp::run_page(self, &page, &mut dev)?;
         let mut rgba = std::mem::take(&mut dev.data);
-        draw::unpremultiply(&mut rgba);
+        // Over an opaque background every pixel stays opaque, so there is
+        // nothing to unpremultiply.
+        if bg[3] < 1.0 {
+            draw::unpremultiply(&mut rgba);
+        }
         let channels = opts.format.channels();
         let data = match opts.format {
             PixelFormat::Rgba => rgba,
