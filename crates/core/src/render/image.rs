@@ -191,15 +191,9 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let (out, n) = match input {
         ColorSpace::Luma => (ColorSpace::Luma, 1),
         ColorSpace::YCbCr | ColorSpace::RGB => (ColorSpace::RGB, 3),
-        ColorSpace::CMYK | ColorSpace::YCCK => {
-            // The decoder can't upsample four subsampled components (it
-            // asserts); only take them when all share one factor.
-            let s = crate::images::jpeg_sampling(raw)?;
-            if s.len() != 4 || s.iter().any(|f| Some(f) != s.first()) {
-                return None;
-            }
-            (input, 4)
-        }
+        // Subsampled CMYK and YCCK (Photoshop's usual output) decode in
+        // zune-jpeg 0.5; 0.4 asserted on them.
+        ColorSpace::CMYK | ColorSpace::YCCK => (input, 4),
         _ => return None,
     };
     let info = dec.info()?;

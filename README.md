@@ -74,7 +74,7 @@ const { width, height, data } = pdf.renderPage(1, { scale: 2 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D67). Vector paths, text and images are drawn; CMYK uses a naive conversion until colour management lands, and optional content (`/OC`) is not applied yet. Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D69). Vector paths, text, images, shadings and patterns are drawn; CMYK uses a naive conversion until colour management lands, and optional content (`/OC`) is not applied yet. Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";

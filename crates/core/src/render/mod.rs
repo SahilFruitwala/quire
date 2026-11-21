@@ -6,10 +6,10 @@
 //! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
-//! (#116, D66), and images (#117, D67) other than JPX, JBIG2 and CCITT
-//! (#118). Shadings and patterns (#120), transparency groups and soft
-//! masks in the graphics state (#121) and annotations (#122) are not drawn
-//! yet.
+//! (#116, D66), images (#117, D67) other than JPX, JBIG2 and CCITT
+//! (#118), and shadings and patterns (#120, D69). Transparency groups and
+//! soft masks in the graphics state (#121) and annotations (#122) are not
+//! drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -18,10 +18,12 @@
 mod colour;
 mod draw;
 mod fonts;
+mod function;
 mod image;
 mod interp;
 mod path;
 mod raster;
+mod shading;
 mod stroke;
 
 pub use fonts::{FontSet, FontSlot};
@@ -35,6 +37,7 @@ pub(crate) use colour::DeviceColour;
 pub(crate) use image::Raster;
 pub(crate) use path::Path;
 pub(crate) use raster::FillRule;
+pub(crate) use shading::Shading;
 pub(crate) use stroke::StrokeStyle;
 
 /// Default for [`RenderOptions::max_bytes`]: 256 MiB.
@@ -141,6 +144,18 @@ pub(crate) trait Device {
     /// Intersect the clip with `path`; undone by [`Device::pop_clip`].
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()>;
     fn pop_clip(&mut self);
+    /// Intersect the clip with the outline of `path` stroked in `style`.
+    fn clip_stroke(&mut self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Result<()>;
+    /// Paint a shading, in the space `ctm` maps, over the whole clip.
+    fn fill_shading(&mut self, shading: &Shading, ctm: &Matrix, alpha: f64) -> Result<()>;
+    /// Repeat `tile` over the whole clip: `cell` maps the unit square to
+    /// one cell, and the raster wraps in both directions.
+    fn fill_tiles(&mut self, tile: &Raster, cell: &Matrix, alpha: f64) -> Result<()>;
+    /// The area drawing can reach, in device pixels `[x0 y0 x1 y1]`;
+    /// `None` when unknown.
+    fn device_area(&self) -> Option<[f64; 4]> {
+        None
+    }
     /// Draw an image over the unit square that `ctm` maps (§8.9.4), at
     /// constant alpha.
     fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()>;
@@ -170,8 +185,8 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
 
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
-    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths, text and images are
-    /// drawn so far (see [`crate::render`]); text in a font that isn't embedded
+    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths, text, images,
+    /// shadings and patterns are drawn so far (see [`crate::render`]); text in a font that isn't embedded
     /// needs a substitute in [`RenderOptions::fonts`]. Output will change
     /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {

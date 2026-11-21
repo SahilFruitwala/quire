@@ -318,7 +318,7 @@ Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A
 
 ### Render
 
-Rendering is experimental. It draws paths, text, shadings and images (including inline images) to a pixel buffer.
+Rendering is experimental. It draws paths, text, shadings, patterns and images (including inline images) to a pixel buffer.
 
 ```js
 const page = pdf.renderPage(0, { scale: 2 });       // 72 dpi × 2

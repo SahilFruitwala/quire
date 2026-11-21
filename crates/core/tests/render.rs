@@ -657,3 +657,215 @@ fn large_images_are_reduced_and_smoothed() {
     assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
     assert_eq!(px(&p, 5, 5), [255, 255, 255, 255]);
 }
+
+// ---- shadings and patterns (#120) -------------------------------------------
+
+/// Red at t = 0 to blue at t = 1.
+const RED_BLUE: &str = "<</FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1>>";
+
+#[test]
+fn axial_radial_and_function_shadings() {
+    // Axial across the middle half of the 100 × 50 page, not extended.
+    let d = doc(
+        &format!(
+            "/Resources <</Shading <</S <</ShadingType 2 /ColorSpace /DeviceRGB /Coords [25 0 75 0] /Function {RED_BLUE}>>>>>>"
+        ),
+        "/S sh",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 10, 25), [255, 255, 255, 255]); // before the start
+    let l = px(&p, 26, 25);
+    assert!(l[0] > 245 && l[2] < 10, "{l:?}");
+    let m = px(&p, 50, 25);
+    assert!(
+        (120..=135).contains(&m[0]) && (120..=135).contains(&m[2]),
+        "{m:?}"
+    );
+    assert_eq!(px(&p, 90, 25), [255, 255, 255, 255]);
+    // Extended both ways, and clipped by the shading's /BBox.
+    let d = doc(
+        &format!(
+            "/Resources <</Shading <</S <</ShadingType 2 /ColorSpace /DeviceRGB /Coords [25 0 75 0] /Extend [true true] /BBox [0 0 100 25] /Function {RED_BLUE}>>>>>>"
+        ),
+        "/S sh",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 5, 40), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 95, 40), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 50, 10), [255, 255, 255, 255]); // above the BBox
+
+    // Radial: red at the centre, blue at radius 20, nothing beyond.
+    let d = doc(
+        &format!(
+            "/Resources <</Shading <</S <</ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 25 0 50 25 20] /Function {RED_BLUE}>>>>>>"
+        ),
+        "/S sh",
+        &[],
+    );
+    let p = render(&d);
+    let c = px(&p, 50, 25);
+    assert!(c[0] > 240, "{c:?}");
+    let e = px(&p, 68, 25);
+    assert!(e[2] > 200 && e[0] < 60, "{e:?}");
+    assert_eq!(px(&p, 95, 25), [255, 255, 255, 255]);
+
+    // Function-based: gray = x over the page.
+    let d = doc(
+        "/Resources <</Shading <</S <</ShadingType 1 /ColorSpace /DeviceGray /Matrix [100 0 0 50 0 0] /Function 5 0 R>>>>>>",
+        "/S sh",
+        &[stream(
+            "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+            "{ pop }",
+        )],
+    );
+    let p = render(&d);
+    assert!(px(&p, 2, 25)[0] < 10);
+    assert!((120..=135).contains(&px(&p, 50, 25)[0]));
+    assert!(px(&p, 98, 25)[0] > 245);
+}
+
+#[test]
+fn mesh_shadings() {
+    // One free-form triangle over the left of the page, red/green/blue.
+    let data = [
+        0u8, 0, 0, 255, 0, 0, 0, 100, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255,
+    ];
+    let mut objs = vec![format!(
+        "<</ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Length {}>>\nstream\n",
+        data.len()
+    )];
+    // `stream` takes text; build the binary object by hand.
+    let mut body = objs.remove(0).into_bytes();
+    body.extend_from_slice(&data);
+    body.extend_from_slice(b"\nendstream");
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Shading <</S 5 0 R>>>>>>".to_vec(),
+        stream("", "/S sh").into_bytes(),
+        body,
+    ];
+    let mut offs = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        offs.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(b);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let x = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for o in offs {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size 6 /Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n").as_bytes(),
+    );
+    let d = Document::open(pdf, OpenOptions::default()).unwrap();
+    let p = render(&d);
+    let near = px(&p, 2, 47); // by the red corner (0, 0)
+    assert!(near[0] > 200 && near[1] < 40, "{near:?}");
+    // At page (40, 45): weights about 0.42 red, 0.40 green, 0.18 blue.
+    let mid = px(&p, 40, 5);
+    assert!(
+        mid[0] > 80 && mid[1] > 80 && (30..80).contains(&mid[2]),
+        "{mid:?}"
+    );
+    assert_eq!(px(&p, 90, 5), [255, 255, 255, 255]); // outside
+}
+
+#[test]
+fn tiling_patterns() {
+    // A coloured 10 × 10 checker cell: red lower-left, blue upper-right.
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources <<>>",
+        "1 0 0 rg 0 0 5 5 re f 0 0 1 rg 5 5 5 5 re f",
+    );
+    let res = "/Resources <</Pattern <</P 5 0 R>>>>";
+    // Over the whole page: many cells, drawn into a tile and repeated.
+    let d = doc(
+        res,
+        "/Pattern cs /P scn 0 0 100 50 re f",
+        std::slice::from_ref(&cell),
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 72, 47), [255, 0, 0, 255]); // cell (7, 0), lower left
+    assert_eq!(px(&p, 77, 42), [0, 0, 255, 255]); // its upper right
+    assert_eq!(px(&p, 72, 42), [255, 255, 255, 255]);
+    // A small area: a few cells, each drawn straight onto the page.
+    let d = doc(
+        res,
+        "/Pattern cs /P scn 20 0 10 10 re f",
+        std::slice::from_ref(&cell),
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 22, 47), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 27, 42), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 40, 47), [255, 255, 255, 255]); // outside the fill
+    // Stroked with the pattern.
+    let d = doc(res, "/Pattern CS /P SCN 10 w 0 2.5 m 100 2.5 l S", &[cell]);
+    assert_eq!(px(&render(&d), 72, 47), [255, 0, 0, 255]);
+
+    // Uncoloured: shape from the cell, colour from `scn`; colour
+    // operators in the cell are ignored.
+    let d = doc(
+        "/Resources <</ColorSpace <</Pat [/Pattern /DeviceRGB]>> /Pattern <</P 5 0 R>>>>",
+        "/Pat cs 0 1 0 /P scn 0 0 100 50 re f",
+        &[stream(
+            "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources <<>>",
+            "1 0 0 rg 0 0 5 5 re f",
+        )],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 12, 47), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 17, 42), [255, 255, 255, 255]);
+
+    // A pattern whose cell fills with itself stops.
+    let d = doc(
+        res,
+        "/Pattern cs /P scn 0 0 100 50 re f",
+        &[stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources <</Pattern <</P 5 0 R>>>>",
+            "/Pattern cs /P scn 0 0 5 5 re f",
+        )],
+    );
+    let _ = render(&d);
+}
+
+#[test]
+fn shading_patterns_and_tint_transforms() {
+    // A shading pattern fills a path in pattern space (the page's here).
+    let d = doc(
+        &format!(
+            "/Resources <</Pattern <</P <</PatternType 2 /Shading <</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function {RED_BLUE}>>>>>>>>"
+        ),
+        "/Pattern cs /P scn 0 0 50 50 re f",
+        &[],
+    );
+    let p = render(&d);
+    assert!(px(&p, 1, 25)[0] > 245);
+    let m = px(&p, 49, 25);
+    assert!((120..=135).contains(&m[0]), "{m:?}");
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // /Background shows under the pattern; a pattern colour set by `cs`
+    // alone (no name) paints nothing.
+    let d = doc(
+        "/Resources <</Pattern <</P <</PatternType 2 /Shading <</ShadingType 2 /ColorSpace /DeviceRGB /Background [0 1 0] /Coords [0 0 10 0] /Function <</FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1>>>>>>>>>>",
+        "/Pattern cs /P scn 0 0 50 50 re f /Pattern cs 50 0 50 50 re f",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 5, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 30, 25), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+
+    // Separation through its tint transform into DeviceRGB: orange.
+    let d = doc(
+        "/Resources <</ColorSpace <</S [/Separation /Orange /DeviceRGB <</FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0.5 0] /N 1>>]>>>>",
+        "/S cs 1 scn 0 0 100 50 re f",
+        &[],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 128, 0, 255]);
+}

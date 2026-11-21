@@ -4,8 +4,9 @@
 //! as an embedded font program of each kind (so the TrueType, CFF and
 //! Type 1 parsers and charstring interpreters see it), as a substitute font
 //! for fonts that aren't embedded (#116), as image data under several
-//! image dictionaries (#117), and as a whole document whose first page is
-//! rendered.
+//! image dictionaries (#117), as mesh shading data, PostScript functions
+//! and tiling pattern content (#120), and as a whole document whose first
+//! page is rendered.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, FontSet, FontSlot, OpenOptions, RenderOptions};
 
@@ -101,6 +102,34 @@ fn image_page(data: &[u8], dict: &str) -> Vec<u8> {
     ])
 }
 
+/// Shading dictionaries the input is filed under as mesh data (#120).
+const MESH_DICTS: &[&str] = &[
+    "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 64 0 48 0 1 0 1 0 1]",
+    "/ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 4 /BitsPerComponent 4 /BitsPerFlag 2 /Decode [-10 80 -10 60 0 1] /Function <</FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1>>",
+    "/ShadingType 5 /ColorSpace /DeviceCMYK /VerticesPerRow 3 /BitsPerCoordinate 8 /BitsPerComponent 1 /Decode [0 64 0 48 0 1 0 1 0 1 0 1]",
+    "/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 64 0 48 0 1 0 1 0 1]",
+    "/ShadingType 7 /ColorSpace /DeviceGray /BitsPerCoordinate 32 /BitsPerComponent 16 /BitsPerFlag 8 /Decode [-1e5 1e5 -1e5 1e5 0 1]",
+];
+
+/// A page painting the input as mesh data with `sh`, as a shading
+/// pattern, and as the content of a tiling pattern drawn both cell by
+/// cell and as a repeated tile; and running it as a PostScript function
+/// in a tint transform and a function shading.
+fn shading_page(data: &[u8], dict: &str) -> Vec<u8> {
+    let content = "/M sh /Pattern cs /P scn 0 0 30 20 re f /Pattern CS /T SCN 4 w 0 0 m 64 48 l S \
+                   /Pattern cs /T scn 40 30 4 4 re f /Sep cs 0.5 scn 30 0 9 9 re f /F sh";
+    let obj = |d: &str| [format!("<<{d} /Length {}>>\nstream\n", data.len()).into_bytes(), data.to_vec(), b"\nendstream".to_vec()].concat();
+    pdf(&[
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Contents 4 0 R /Resources <</Shading <</M 5 0 R /F <</ShadingType 1 /ColorSpace /DeviceRGB /Matrix [30 0 0 20 30 20] /Function 7 0 R>>>> /Pattern <</P <</PatternType 2 /Shading 5 0 R>> /T 6 0 R>> /ColorSpace <</Sep [/Separation /X /DeviceRGB 7 0 R]>>>>>>".to_vec(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        obj(dict),
+        obj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 3 2] /XStep 3 /YStep 2 /Resources <</Pattern <</T 6 0 R>>>>"),
+        obj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]"),
+    ])
+}
+
 fn page_with(content: &[u8]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
@@ -148,6 +177,15 @@ fuzz_target!(|data: &[u8]| {
     ] {
         if let Ok(doc) = Document::open(font_page(data, kind, key, sub), OpenOptions::default()) {
             let _ = doc.render_page(0, &opts);
+        }
+    }
+    // Random mesh data is mostly page-sized triangles: render small so
+    // the target stays fast; the parsers and the filler see the same work.
+    let mut small = opts.clone();
+    small.scale = 0.25;
+    for dict in MESH_DICTS {
+        if let Ok(doc) = Document::open(shading_page(data, dict), OpenOptions::default()) {
+            let _ = doc.render_page(0, &small);
         }
     }
     for dict in IMAGE_DICTS {
