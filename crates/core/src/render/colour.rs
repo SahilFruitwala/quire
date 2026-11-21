@@ -1,6 +1,11 @@
 //! Colour spaces for rendering (§8.6), reduced to device colours, and the
 //! naive device → sRGB conversion D62 uses until colour management (#119).
+//! Separation and DeviceN colours go through their tint transforms into
+//! the alternate space (#120).
 
+use std::rc::Rc;
+
+use super::function::Function;
 use crate::content::number;
 use crate::document::Document;
 use crate::object::{Dict, Object};
@@ -37,8 +42,8 @@ impl DeviceColour {
     }
 }
 
-/// What a Separation or DeviceN colorant set paints, without its tint
-/// transform (functions arrive with shadings, #120).
+/// What a Separation or DeviceN colorant set paints when its tint
+/// transform can't be used.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Special {
     /// `/All`: every colorant, shown as gray.
@@ -68,9 +73,11 @@ pub enum ColourSpace {
     Special {
         n: usize,
         kind: Special,
+        /// The alternate space and tint transform, when both are readable.
+        tint: Option<(Box<ColourSpace>, Rc<Function>)>,
     },
-    /// Pattern fills aren't drawn yet (#120).
-    Pattern,
+    /// A pattern, with the space of an uncoloured pattern's colour.
+    Pattern(Option<Box<ColourSpace>>),
 }
 
 impl ColourSpace {
@@ -81,7 +88,7 @@ impl ColourSpace {
             ColourSpace::Rgb | ColourSpace::Lab { .. } => 3,
             ColourSpace::Cmyk => 4,
             ColourSpace::Special { n, .. } => *n,
-            ColourSpace::Pattern => 0,
+            ColourSpace::Pattern(base) => base.as_ref().map_or(0, |b| b.components()),
         }
     }
 
@@ -97,7 +104,7 @@ impl ColourSpace {
                 0.0f64.clamp(range[2], range[3]),
             ],
             ColourSpace::Special { n, .. } => vec![1.0; *n],
-            ColourSpace::Pattern => Vec::new(),
+            ColourSpace::Pattern(_) => Vec::new(),
         }
     }
 
@@ -141,8 +148,17 @@ impl ColourSpace {
                 };
                 base.to_device(&comps)
             }
-            ColourSpace::Special { n, kind } => {
+            ColourSpace::Special { n, kind, tint } => {
                 let t: Vec<f64> = (0..*n).map(|i| at(i).clamp(0.0, 1.0)).collect();
+                if *kind == Special::None {
+                    return None;
+                }
+                if let Some((alt, f)) = tint {
+                    let mut out = Vec::new();
+                    f.eval(&t, &mut out);
+                    out.resize(alt.components(), 0.0);
+                    return alt.to_device(&out);
+                }
                 match kind {
                     Special::None => None,
                     Special::All => {
@@ -163,7 +179,7 @@ impl ColourSpace {
                     }
                 }
             }
-            ColourSpace::Pattern => None,
+            ColourSpace::Pattern(_) => None,
         }
     }
 
@@ -190,7 +206,7 @@ fn family(name: &[u8]) -> Option<ColourSpace> {
         b"DeviceGray" | b"G" | b"CalGray" => ColourSpace::Gray,
         b"DeviceRGB" | b"RGB" | b"CalRGB" => ColourSpace::Rgb,
         b"DeviceCMYK" | b"CMYK" | b"CalCMYK" => ColourSpace::Cmyk,
-        b"Pattern" => ColourSpace::Pattern,
+        b"Pattern" => ColourSpace::Pattern(None),
         _ => return None,
     })
 }
@@ -272,7 +288,8 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                         b"None" => Special::None,
                         other => Special::Colorants(vec![process(other)]),
                     };
-                    Some(ColourSpace::Special { n: 1, kind })
+                    let tint = tint(doc, a.get(2), a.get(3), res, depth);
+                    Some(ColourSpace::Special { n: 1, kind, tint })
                 }
                 b"DeviceN" => {
                     let Some(Object::Array(names)) = arg(1) else {
@@ -293,14 +310,35 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                     } else {
                         Special::Colorants(names.iter().map(|n| process(n)).collect())
                     };
-                    Some(ColourSpace::Special { n, kind })
+                    let tint = tint(doc, a.get(2), a.get(3), res, depth);
+                    Some(ColourSpace::Special { n, kind, tint })
                 }
-                b"Pattern" => Some(ColourSpace::Pattern),
+                b"Pattern" => Some(ColourSpace::Pattern(
+                    a.get(1)
+                        .and_then(|b| resolve(doc, b, res, depth.saturating_add(1)))
+                        .map(Box::new),
+                )),
                 other => family(other),
             }
         }
         _ => None,
     }
+}
+
+/// A Separation or DeviceN alternate space and tint transform.
+fn tint(
+    doc: &Document,
+    alt: Option<&Object>,
+    f: Option<&Object>,
+    res: Option<&Dict>,
+    depth: usize,
+) -> Option<(Box<ColourSpace>, Rc<Function>)> {
+    let alt = resolve(doc, alt?, res, depth.saturating_add(1))?;
+    if matches!(alt, ColourSpace::Pattern(_) | ColourSpace::Special { .. }) {
+        return None;
+    }
+    let f = Function::parse(doc, f?)?;
+    Some((Box::new(alt), Rc::new(f)))
 }
 
 /// The CMYK index of a process colorant name.
@@ -373,6 +411,7 @@ mod tests {
         let sep = ColourSpace::Special {
             n: 1,
             kind: Special::Colorants(vec![None]),
+            tint: None,
         };
         assert_eq!(
             sep.to_device(&[0.25]),
@@ -381,6 +420,7 @@ mod tests {
         let none = ColourSpace::Special {
             n: 1,
             kind: Special::None,
+            tint: None,
         };
         assert_eq!(none.to_device(&[1.0]), None);
     }

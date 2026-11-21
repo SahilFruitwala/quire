@@ -10,8 +10,9 @@ use std::rc::Rc;
 
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill};
+use super::shading::{Kind, LUT_SIZE, Vertex};
 use super::stroke::{StrokeStyle, stroke};
-use super::{Device, Paint, Raster};
+use super::{Device, Paint, Raster, Shading};
 use crate::content::{Matrix, concat};
 use crate::error::{Error, ErrorKind, Result};
 
@@ -262,7 +263,14 @@ impl DrawDevice {
     /// centre: bilinearly when the image is reduced or only slightly
     /// enlarged (or asks for `/Interpolate`), else the nearest sample, so
     /// enlarged pixels stay sharp.
-    fn draw_raster(&mut self, img: &Raster, ctm: &Matrix, colour: [f64; 3], alpha: f64) {
+    fn draw_raster(
+        &mut self,
+        img: &Raster,
+        ctm: &Matrix,
+        colour: [f64; 3],
+        alpha: f64,
+        wrap: bool,
+    ) {
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0) as f32
         } else {
@@ -271,18 +279,33 @@ impl DrawDevice {
         if alpha <= 0.0 || img.w == 0 || img.h == 0 {
             return;
         }
-        let m = gridfit(concat(ctm, &self.base));
+        let m = if wrap {
+            concat(ctm, &self.base)
+        } else {
+            gridfit(concat(ctm, &self.base))
+        };
         let det = m[0] * m[3] - m[1] * m[2];
         if !(det.is_finite() && det.abs() > 1e-12) {
             return;
         }
-        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-            .map(|(u, v)| crate::content::transform(&m, u, v));
-        let polys = vec![corners.to_vec()];
         let area = self.area();
         if area.is_empty() {
             return;
         }
+        // A tiling covers the whole clip; an image, its unit square.
+        let polys = if wrap {
+            let (x0, y0, x1, y1) = (
+                f64::from(area.x0),
+                f64::from(area.y0),
+                f64::from(area.x1),
+                f64::from(area.y1),
+            );
+            vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+        } else {
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                .map(|(u, v)| crate::content::transform(&m, u, v));
+            vec![corners.to_vec()]
+        };
         // Device → image pixels: (u, v) in the unit square, then x = u·w,
         // y = (1 − v)·h with row 0 at the top (v = 1).
         let inv = [
@@ -300,15 +323,26 @@ impl DrawDevice {
         // Device pixels per image pixel along each image axis.
         let sx = m[0].hypot(m[1]) / wf;
         let sy = m[2].hypot(m[3]) / hf;
-        let smooth = img.smooth || sx <= 4.0 / 3.0 || sy <= 4.0 / 3.0;
+        // Tiles are drawn at device resolution: take their pixels as they are.
+        let smooth = !wrap && (img.smooth || sx <= 4.0 / 3.0 || sy <= 4.0 / 3.0);
         let src = colour.map(|c| c as f32);
         let (iw, ih) = (img.w, img.h);
         let chans = if img.stencil { 1 } else { 4 };
         let data = &img.data;
         // Premultiplied RGBA of image pixel (x, y), clamped to the edges.
+        let (iwi, ihi) = (
+            isize::try_from(iw).unwrap_or(isize::MAX).max(1),
+            isize::try_from(ih).unwrap_or(isize::MAX).max(1),
+        );
         let texel = |x: isize, y: isize| -> [f32; 4] {
-            let x = x.clamp(0, iw.saturating_sub(1).try_into().unwrap_or(0)) as usize;
-            let y = y.clamp(0, ih.saturating_sub(1).try_into().unwrap_or(0)) as usize;
+            let (x, y) = if wrap {
+                (x.rem_euclid(iwi) as usize, y.rem_euclid(ihi) as usize)
+            } else {
+                (
+                    x.clamp(0, iwi.saturating_sub(1)) as usize,
+                    y.clamp(0, ihi.saturating_sub(1)) as usize,
+                )
+            };
             let at = y.saturating_mul(iw).saturating_add(x).saturating_mul(chans);
             if chans == 1 {
                 let a = f32::from(data.get(at).copied().unwrap_or(0)) / 255.0;
@@ -414,9 +448,274 @@ impl Device for DrawDevice {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()> {
+        let polys = self.stroke_polys(path, style, ctm);
+        self.paint(
+            &polys,
+            FillRule::NonZero,
+            paint.colour.to_srgb(),
+            paint.alpha,
+        );
+        Ok(())
+    }
+
+    fn clip_stroke(&mut self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Result<()> {
+        let polys = self.stroke_polys(path, style, ctm);
+        self.clip_polys(polys, FillRule::NonZero)
+    }
+
+    fn fill_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
+        self.draw_shading(sh, ctm, alpha);
+        Ok(())
+    }
+
+    fn fill_tiles(&mut self, tile: &Raster, cell: &Matrix, alpha: f64) -> Result<()> {
+        self.draw_raster(tile, cell, [0.0; 3], alpha, true);
+        Ok(())
+    }
+
+    fn device_area(&self) -> Option<[f64; 4]> {
+        let a = self.area();
+        Some([
+            f64::from(a.x0),
+            f64::from(a.y0),
+            f64::from(a.x1),
+            f64::from(a.y1),
+        ])
+    }
+
+    fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()> {
+        let polys = self.device_polys(path, ctm);
+        self.clip_polys(polys, rule)
+    }
+
+    fn pop_clip(&mut self) {
+        if let Some(Some(Clip::Mask(m))) = self.clips.pop() {
+            self.mask_bytes = self.mask_bytes.saturating_sub(m.data.len());
+        }
+    }
+
+    fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()> {
+        self.draw_raster(image, ctm, [0.0; 3], alpha, false);
+        Ok(())
+    }
+
+    fn fill_image_mask(&mut self, mask: &Raster, ctm: &Matrix, paint: &Paint) -> Result<()> {
+        self.draw_raster(mask, ctm, paint.colour.to_srgb(), paint.alpha, false);
+        Ok(())
+    }
+
+    fn pixel_matrix(&self) -> Option<Matrix> {
+        Some(self.base)
+    }
+
+    fn spare_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.mask_bytes)
+    }
+}
+
+/// Blend straight `rgb` at coverage `a` over premultiplied pixel `d`.
+fn blend(d: &mut [u8], rgb: [f32; 3], a: f32) {
+    let inv = 1.0 - a;
+    for (d, s) in d.iter_mut().zip(rgb.iter().chain(std::iter::once(&1.0f32))) {
+        let v = s * a * 255.0 + f32::from(*d) * inv;
+        *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Where a point lies along an axial shading (0 to 1 between its ends).
+fn axial_s(coords: &[f64; 4], x: f64, y: f64) -> f64 {
+    let [x0, y0, x1, y1] = *coords;
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let d = dx * dx + dy * dy;
+    if d == 0.0 {
+        return 0.0;
+    }
+    ((x - x0) * dx + (y - y0) * dy) / d
+}
+
+/// The largest `s` whose circle passes through (x, y) with a radius of
+/// at least 0, preferring `s` in 0–1 or on an extended side (§8.7.4.5.4).
+fn radial_s(c: &[f64; 6], ext: (bool, bool), x: f64, y: f64) -> Option<f64> {
+    let [x0, y0, r0, x1, y1, r1] = *c;
+    let (cdx, cdy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+    let (px, py) = (x - x0, y - y0);
+    let a = cdx * cdx + cdy * cdy - dr * dr;
+    let b = px * cdx + py * cdy + r0 * dr;
+    let cc = px * px + py * py - r0 * r0;
+    let ok = |s: f64| {
+        r0 + s * dr >= 0.0 && (0.0..=1.0).contains(&s) || (s < 0.0 && ext.0) || (s > 1.0 && ext.1)
+    };
+    let ok = |s: f64| s.is_finite() && ok(s) && r0 + s * dr >= 0.0;
+    if a.abs() < 1e-12 {
+        if b == 0.0 {
+            return None;
+        }
+        let s = cc / (2.0 * b);
+        return ok(s).then_some(s);
+    }
+    let disc = b * b - a * cc;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let (s1, s2) = ((b + sq) / a, (b - sq) / a);
+    let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
+    if ok(hi) {
+        Some(hi)
+    } else if ok(lo) {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+impl DrawDevice {
+    /// Paint a shading over the clip (#120). Parametric shadings evaluate
+    /// each pixel centre; meshes and patches fill colour triangles by
+    /// pixel centre, without anti-aliasing, so shared edges leave no seams.
+    #[allow(clippy::too_many_lines)]
+    fn draw_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        let area = self.area();
+        if alpha <= 0.0 || area.is_empty() {
+            return;
+        }
+        let m = concat(ctm, &self.base);
+        let det = m[0] * m[3] - m[1] * m[2];
+        if !(det.is_finite() && det.abs() > 1e-12) {
+            return;
+        }
+        let inv = [
+            m[3] / det,
+            -m[1] / det,
+            -m[2] / det,
+            m[0] / det,
+            (m[2] * m[5] - m[3] * m[4]) / det,
+            (m[1] * m[4] - m[0] * m[5]) / det,
+        ];
+        let (t0, t1) = sh.t_range;
+        let lut = if sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }) {
+            sh.lut(t0, t1)
+        } else {
+            Vec::new()
+        };
+        let look = |t: f64| -> Option<[f32; 3]> {
+            let span = t1 - t0;
+            let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
+            let i = (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize;
+            lut.get(i).copied().flatten()
+        };
+        let w = self.width as usize;
+        let clip = self.clips.last().and_then(Option::as_ref);
+        let data = &mut self.data;
+        let mut put = |x: i32, y: i32, rgb: [f32; 3]| {
+            let mut a = alpha;
+            if let Some(c) = &clip {
+                a *= c.at(x, y);
+                if a <= 0.0 {
+                    return;
+                }
+            }
+            let (Ok(xu), Ok(yu)) = (usize::try_from(x), usize::try_from(y)) else {
+                return;
+            };
+            let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+            if let Some(d) = data.get_mut(at..at.saturating_add(4)) {
+                blend(d, rgb, a);
+            }
+        };
+        let per_pixel = |put: &mut dyn FnMut(i32, i32, [f32; 3]),
+                         f: &mut dyn FnMut(f64, f64) -> Option<[f32; 3]>| {
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    let u = inv[0] * px + inv[2] * py + inv[4];
+                    let v = inv[1] * px + inv[3] * py + inv[5];
+                    if let Some(c) = f(u, v) {
+                        put(x, y, c);
+                    }
+                }
+            }
+        };
+        match &sh.kind {
+            Kind::Function { domain, matrix } => {
+                let md = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+                if !(md.is_finite() && md.abs() > 1e-12) {
+                    return;
+                }
+                let mi = [
+                    matrix[3] / md,
+                    -matrix[1] / md,
+                    -matrix[2] / md,
+                    matrix[0] / md,
+                    (matrix[2] * matrix[5] - matrix[3] * matrix[4]) / md,
+                    (matrix[1] * matrix[4] - matrix[0] * matrix[5]) / md,
+                ];
+                let [x0, x1, y0, y1] = *domain;
+                let mut buf = Vec::new();
+                per_pixel(&mut put, &mut |u, v| {
+                    let (a, b) = crate::content::transform(&mi, u, v);
+                    if a < x0.min(x1) || a > x0.max(x1) || b < y0.min(y1) || b > y0.max(y1) {
+                        return None;
+                    }
+                    sh.rgb(&[a, b], &mut buf).map(|c| c.map(|v| v as f32))
+                });
+            }
+            Kind::Axial { coords, t, extend } => {
+                per_pixel(&mut put, &mut |u, v| {
+                    let s = axial_s(coords, u, v);
+                    if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
+                        return None;
+                    }
+                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
+                });
+            }
+            Kind::Radial { coords, t, extend } => {
+                per_pixel(&mut put, &mut |u, v| {
+                    let s = radial_s(coords, *extend, u, v)?;
+                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
+                });
+            }
+            Kind::Triangles(tris) => {
+                let mut buf = Vec::new();
+                for tri in tris {
+                    let dev = tri.map(|v| Vertex {
+                        p: crate::content::transform(&m, v.p.0, v.p.1),
+                        c: v.c,
+                    });
+                    triangle(&dev, area, sh, &look, &mut buf, &mut put);
+                }
+            }
+            Kind::Patches(patches) => {
+                let mut buf = Vec::new();
+                let mut tris = Vec::new();
+                for p in patches {
+                    // About one step per 4 device pixels.
+                    let n = (p.extent(&m) / 4.0).ceil();
+                    let n = if n.is_finite() {
+                        n.clamp(1.0, 64.0) as usize
+                    } else {
+                        1
+                    };
+                    tris.clear();
+                    p.triangles(&m, n, &mut tris);
+                    for t in &tris {
+                        triangle(t, area, sh, &look, &mut buf, &mut put);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stroke's outline in device space, as fill polygons.
+    fn stroke_polys(&self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Vec<Vec<P>> {
         let m = concat(ctm, &self.base);
         let scale = mean_scale(&m);
-        let polys = if style.width * scale < 1.0 {
+        if style.width * scale < 1.0 {
             // Thin lines and hairlines (width 0) are one pixel wide, as in
             // viewers (§10.6.5 leaves the minimum to the device).
             let s = StrokeStyle {
@@ -439,18 +738,11 @@ impl Device for DrawDevice {
                         .collect()
                 })
                 .collect()
-        };
-        self.paint(
-            &polys,
-            FillRule::NonZero,
-            paint.colour.to_srgb(),
-            paint.alpha,
-        );
-        Ok(())
+        }
     }
 
-    fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()> {
-        let polys = self.device_polys(path, ctm);
+    /// Intersect the clip with device-space polygons.
+    fn clip_polys(&mut self, polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
         if let Some(r) = as_rect(&polys) {
             // Narrow the current clip without rasterising anything.
             let (r, base) = match self.clip() {
@@ -504,29 +796,85 @@ impl Device for DrawDevice {
             .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
         Ok(())
     }
+}
 
-    fn pop_clip(&mut self) {
-        if let Some(Some(Clip::Mask(m))) = self.clips.pop() {
-            self.mask_bytes = self.mask_bytes.saturating_sub(m.data.len());
+/// Fill a device-space triangle by pixel centre, interpolating its
+/// vertices' colour inputs (`t` through the table, or components).
+fn triangle(
+    v: &[Vertex; 3],
+    area: IRect,
+    sh: &Shading,
+    look: &dyn Fn(f64) -> Option<[f32; 3]>,
+    buf: &mut Vec<f64>,
+    put: &mut dyn FnMut(i32, i32, [f32; 3]),
+) {
+    let [a, b, c] = v;
+    if ![a, b, c]
+        .iter()
+        .all(|v| v.p.0.is_finite() && v.p.1.is_finite())
+    {
+        return;
+    }
+    let area2 = (b.p.0 - a.p.0) * (c.p.1 - a.p.1) - (b.p.1 - a.p.1) * (c.p.0 - a.p.0);
+    if area2.abs() < 1e-12 {
+        return;
+    }
+    let lo = |f: f64| (f - 0.5).ceil().clamp(-1e9, 1e9) as i32;
+    let hi = |f: f64| ((f - 0.5).floor() + 1.0).clamp(-1e9, 1e9) as i32;
+    let x0 = lo(a.p.0.min(b.p.0).min(c.p.0)).max(area.x0);
+    let x1 = hi(a.p.0.max(b.p.0).max(c.p.0)).min(area.x1);
+    let y0 = lo(a.p.1.min(b.p.1).min(c.p.1)).max(area.y0);
+    let y1 = hi(a.p.1.max(b.p.1).max(c.p.1)).min(area.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let with_fn = sh.function.is_some();
+    let n = sh.comps;
+    // Without a function, interpolate sRGB from the vertices' colours.
+    let rgb_of = |v: &Vertex, buf: &mut Vec<f64>| -> Option<[f32; 3]> {
+        let comps: Vec<f64> = v.c.iter().take(n).map(|c| f64::from(*c)).collect();
+        sh.rgb(&comps, buf).map(|c| c.map(|x| x as f32))
+    };
+    let corner = if with_fn {
+        None
+    } else {
+        match (rgb_of(a, buf), rgb_of(b, buf), rgb_of(c, buf)) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            _ => return,
         }
-    }
-
-    fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()> {
-        self.draw_raster(image, ctm, [0.0; 3], alpha);
-        Ok(())
-    }
-
-    fn fill_image_mask(&mut self, mask: &Raster, ctm: &Matrix, paint: &Paint) -> Result<()> {
-        self.draw_raster(mask, ctm, paint.colour.to_srgb(), paint.alpha);
-        Ok(())
-    }
-
-    fn pixel_matrix(&self) -> Option<Matrix> {
-        Some(self.base)
-    }
-
-    fn spare_bytes(&self) -> usize {
-        self.max_bytes.saturating_sub(self.mask_bytes)
+    };
+    let edge = |p: &Vertex, q: &Vertex, x: f64, y: f64| {
+        (q.p.0 - p.p.0) * (y - p.p.1) - (q.p.1 - p.p.1) * (x - p.p.0)
+    };
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let px = f64::from(x) + 0.5;
+            let wa = edge(b, c, px, py) / area2;
+            let wb = edge(c, a, px, py) / area2;
+            let wc = 1.0 - wa - wb;
+            if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
+                continue;
+            }
+            let rgb = match &corner {
+                Some([ca, cb, cc]) => {
+                    let (wa, wb, wc) = (wa as f32, wb as f32, wc as f32);
+                    [0, 1, 2].map(|k| {
+                        let g = |c: &[f32; 3]| c.get(k).copied().unwrap_or(0.0);
+                        g(ca) * wa + g(cb) * wb + g(cc) * wc
+                    })
+                }
+                None => {
+                    let t =
+                        f64::from(a.c[0]) * wa + f64::from(b.c[0]) * wb + f64::from(c.c[0]) * wc;
+                    match look(t) {
+                        Some(c) => c,
+                        None => continue,
+                    }
+                }
+            };
+            put(x, y, rgb);
+        }
     }
 }
 

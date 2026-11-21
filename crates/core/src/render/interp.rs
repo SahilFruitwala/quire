@@ -9,7 +9,9 @@
 //! to the clip at `ET`), embedded fonts through [`RenderFont`] and Type 3
 //! glyph procedures, and images (#117): image XObjects and inline images,
 //! stencil masks painted in the fill colour, decoded at the size they're
-//! drawn ([`super::image`]). Shadings and patterns are skipped for now.
+//! drawn ([`super::image`]). Shadings (`sh`) and pattern fills and strokes
+//! of paths and text (#120): shading patterns, and tiling patterns drawn
+//! cell by cell or as a repeated tile.
 //!
 //! Lenient (D10, D14): bad operands skip the operator; a content stream
 //! that can't be decoded ends the page there, as viewers do.
@@ -17,23 +19,32 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::colour::ColourSpace;
+use super::colour::{ColourSpace, DeviceColour};
+use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
-use super::image::{self, Data, Raster};
+use super::image::{self, Data};
 use super::path::Path;
 use super::raster::FillRule;
+use super::shading::Shading;
 use super::stroke::{Cap, Join, StrokeStyle};
-use super::{Device, Paint};
+use super::{Device, Paint, Raster};
 use crate::content::{InlineImage, MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse};
 use crate::document::Document;
 use crate::error::Result;
-use crate::object::{Dict, ObjId, Object};
+use crate::object::{Dict, Name, ObjId, Object, Stream};
 use crate::pagetree::Page;
 
 /// Saved graphics states beyond this are not kept (their `Q` is ignored).
 const MAX_STATE_DEPTH: usize = 256;
 /// Most bytes of decoded images kept for reuse on a page.
 const MAX_IMAGE_CACHE: usize = 64 * 1024 * 1024;
+/// Tiling pattern cells drawn one by one, straight onto the page; more
+/// are drawn once into a tile and repeated.
+const MAX_REPLAYED_CELLS: f64 = 64.0;
+/// Most cells replayed when a tile can't be made (D62's cell limit).
+const MAX_CELLS: f64 = 1_000_000.0;
+/// Largest tile side in pixels.
+const MAX_TILE_SIDE: f64 = 8192.0;
 
 #[derive(Debug, Clone)]
 struct GState {
@@ -56,8 +67,15 @@ struct GState {
     leading: f64,
     render_mode: i64,
     rise: f64,
-    /// Inside a `d1` Type 3 glyph: colour operators are ignored.
+    /// Inside a `d1` Type 3 glyph or an uncoloured pattern: colour
+    /// operators are ignored.
     uncoloured: bool,
+    /// The CTM this content stream started with: pattern space is
+    /// relative to it (§8.7.3.1).
+    base: Matrix,
+    /// Pattern names given with `scn` / `SCN`.
+    fill_pattern: Option<Name>,
+    stroke_pattern: Option<Name>,
 }
 
 /// Text objects' matrices and the clip their glyphs build.
@@ -94,6 +112,9 @@ impl GState {
             render_mode: 0,
             rise: 0.0,
             uncoloured: false,
+            base: ctm,
+            fill_pattern: None,
+            stroke_pattern: None,
         }
     }
 
@@ -161,6 +182,28 @@ fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
         Object::Stream(s) => Some(&s.dict),
         _ => None,
     }
+}
+
+/// What a pattern paints through.
+enum Through<'p> {
+    Fill(&'p Path, FillRule),
+    Stroke(&'p Path),
+}
+
+/// The inverse of an affine matrix.
+fn invert(m: &Matrix) -> Option<Matrix> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !(det.is_finite() && det.abs() > 1e-300) {
+        return None;
+    }
+    Some([
+        m[3] / det,
+        -m[1] / det,
+        -m[2] / det,
+        m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det,
+        (m[1] * m[4] - m[0] * m[5]) / det,
+    ])
 }
 
 struct Interp<'a> {
@@ -373,11 +416,21 @@ impl Interp<'_> {
                     };
                     let stroke = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
                     if !path.is_empty() {
-                        if let (Some(rule), Some(p)) = (fill, gs.paint(false)) {
-                            self.dev.fill_path(path, rule, &gs.ctm, &p)?;
+                        if let Some(rule) = fill {
+                            match gs.paint(false) {
+                                Some(p) => self.dev.fill_path(path, rule, &gs.ctm, &p)?,
+                                None => {
+                                    self.pattern(Through::Fill(path, rule), gs, false, res, depth)?
+                                }
+                            }
                         }
-                        if let (true, Some(p)) = (stroke, gs.paint(true)) {
-                            self.dev.stroke_path(path, &gs.style, &gs.ctm, &p)?;
+                        if stroke {
+                            match gs.paint(true) {
+                                Some(p) => self.dev.stroke_path(path, &gs.style, &gs.ctm, &p)?,
+                                None => {
+                                    self.pattern(Through::Stroke(path), gs, true, res, depth)?
+                                }
+                            }
                         }
                     }
                     // The clip changes after painting (§8.5.4).
@@ -392,17 +445,42 @@ impl Interp<'_> {
                     if let Some(o) = operands.first() {
                         let cs = Rc::new(ColourSpace::resolve(self.doc, o, res));
                         let init = cs.initial();
+                        // A pattern space starts with no pattern (§8.6.8).
                         if op.operator() == b"CS" {
                             gs.stroke_cs = cs;
                             gs.stroke = init;
+                            gs.stroke_pattern = None;
                         } else {
                             gs.fill_cs = cs;
                             gs.fill = init;
+                            gs.fill_pattern = None;
                         }
                     }
                 }
-                b"SC" | b"SCN" => gs.stroke = nums(),
-                b"sc" | b"scn" => gs.fill = nums(),
+                b"SC" | b"SCN" | b"sc" | b"scn" => {
+                    let pat = match operands.last() {
+                        Some(Object::Name(n)) => Some(n.clone()),
+                        _ => None,
+                    };
+                    if op.operator().first() == Some(&b'S') {
+                        gs.stroke = nums();
+                        gs.stroke_pattern = pat;
+                    } else {
+                        gs.fill = nums();
+                        gs.fill_pattern = pat;
+                    }
+                }
+                b"sh" => {
+                    if let Some(Object::Name(name)) = operands.first() {
+                        let o = res
+                            .and_then(|r| dict_of(self.doc, r.get(b"Shading")))
+                            .and_then(|d| d.get(name.as_bytes()))
+                            .cloned();
+                        if let Some(sh) = o.and_then(|o| Shading::parse(self.doc, &o, res)) {
+                            self.shade(&sh, &gs.ctm, gs.fill_alpha)?;
+                        }
+                    }
+                }
                 b"G" | b"RG" | b"K" | b"g" | b"rg" | b"k" => {
                     let v = nums();
                     let want = match op.operator() {
@@ -607,6 +685,12 @@ impl Interp<'_> {
         if clip && !bytes.is_empty() && font.type3.is_none() {
             text.clipping = true;
         }
+        // Glyphs shown in a pattern, filled or stroked together at the end.
+        let (pat_fill, pat_stroke) = (
+            fill && gs.paint(false).is_none() && gs.fill_pattern.is_some(),
+            stroke && gs.paint(true).is_none() && gs.stroke_pattern.is_some(),
+        );
+        let mut pat_path = Path::default();
         for g in geom.glyphs(bytes) {
             if draw {
                 let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], &text.tm);
@@ -629,6 +713,9 @@ impl Interp<'_> {
                     if stroke && let Some(p) = gs.paint(true) {
                         self.dev.stroke_path(&user, &gs.style, &gs.ctm, &p)?;
                     }
+                    if pat_fill || pat_stroke {
+                        pat_path.segs.extend(user.segs.iter().cloned());
+                    }
                     if clip {
                         text.clip.segs.extend(user.transform(&gs.ctm).segs);
                     }
@@ -644,7 +731,316 @@ impl Interp<'_> {
             };
             text.tm = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &text.tm);
         }
+        if pat_fill && !pat_path.is_empty() {
+            self.pattern(
+                Through::Fill(&pat_path, FillRule::NonZero),
+                gs,
+                false,
+                res,
+                depth,
+            )?;
+        }
+        if pat_stroke && !pat_path.is_empty() {
+            self.pattern(Through::Stroke(&pat_path), gs, true, res, depth)?;
+        }
         Ok(())
+    }
+
+    /// Paint a shading over the clip, within its `/BBox`.
+    fn shade(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
+        if let Some([x0, y0, x1, y1]) = sh.bbox {
+            let mut p = Path::default();
+            p.rect(x0, y0, x1 - x0, y1 - y0);
+            self.dev.clip_path(&p, FillRule::NonZero, ctm)?;
+            let r = self.dev.fill_shading(sh, ctm, alpha);
+            self.dev.pop_clip();
+            return r;
+        }
+        self.dev.fill_shading(sh, ctm, alpha)
+    }
+
+    /// Paint the current fill (or stroke) pattern through a path's fill or
+    /// stroke (§8.7.3): clip to it, then paint the pattern over the clip.
+    fn pattern(
+        &mut self,
+        through: Through<'_>,
+        gs: &GState,
+        stroke: bool,
+        res: Option<&Dict>,
+        depth: usize,
+    ) -> Result<()> {
+        let (cs, name) = if stroke {
+            (&gs.stroke_cs, &gs.stroke_pattern)
+        } else {
+            (&gs.fill_cs, &gs.fill_pattern)
+        };
+        let (ColourSpace::Pattern(_), Some(name)) = (&**cs, name) else {
+            return Ok(());
+        };
+        let Some(obj) = res
+            .and_then(|r| dict_of(self.doc, r.get(b"Pattern")))
+            .and_then(|d| d.get(name.as_bytes()))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        match through {
+            Through::Fill(p, rule) => self.dev.clip_path(p, rule, &gs.ctm)?,
+            Through::Stroke(p) => self.dev.clip_stroke(p, &gs.style, &gs.ctm)?,
+        }
+        let r = self.paint_pattern(&obj, gs, stroke, res, depth);
+        self.dev.pop_clip();
+        r
+    }
+
+    /// Paint a pattern over the whole clip.
+    fn paint_pattern(
+        &mut self,
+        obj: &Object,
+        gs: &GState,
+        stroke: bool,
+        res: Option<&Dict>,
+        depth: usize,
+    ) -> Result<()> {
+        let doc = self.doc;
+        let id = obj.as_ref_id();
+        if depth >= MAX_FORM_DEPTH || id.is_some_and(|id| self.active.contains(&id)) {
+            return Ok(());
+        }
+        let Some(dict) = dict_of(doc, Some(obj)) else {
+            return Ok(());
+        };
+        let get = |k: &[u8]| dict.get(k).and_then(|o| doc.resolve(o).ok());
+        let alpha = if stroke {
+            gs.stroke_alpha
+        } else {
+            gs.fill_alpha
+        };
+        // Pattern space → page space.
+        let pm = concat(&matrix_of(get(b"Matrix")), &gs.base);
+        match get(b"PatternType").and_then(number).map(|v| v as i64) {
+            Some(2) => {
+                let Some(sh) = dict
+                    .get(b"Shading")
+                    .and_then(|o| Shading::parse(doc, o, res))
+                else {
+                    return Ok(());
+                };
+                if let Some(c) = sh.background.as_ref().and_then(|b| sh.cs.to_device(b)) {
+                    // Everywhere the clip reaches, under the shading.
+                    let mut p = Path::default();
+                    p.rect(-1e7, -1e7, 2e7, 2e7);
+                    let paint = Paint { colour: c, alpha };
+                    self.dev
+                        .fill_path(&p, FillRule::NonZero, &crate::content::IDENTITY, &paint)?;
+                }
+                self.shade(&sh, &pm, alpha)
+            }
+            Some(1) => {
+                let Ok(Object::Stream(st)) = doc.resolve(obj) else {
+                    return Ok(());
+                };
+                let (cs, comps) = if stroke {
+                    (&gs.stroke_cs, &gs.stroke)
+                } else {
+                    (&gs.fill_cs, &gs.fill)
+                };
+                // An uncoloured pattern (PaintType 2) takes its colour
+                // from `scn`, in the pattern space's underlying space.
+                let colour = if get(b"PaintType").and_then(number) == Some(2.0) {
+                    match &**cs {
+                        ColourSpace::Pattern(Some(base)) => match base.to_device(comps) {
+                            Some(c) => Some(c),
+                            None => return Ok(()),
+                        },
+                        _ => return Ok(()),
+                    }
+                } else {
+                    None
+                };
+                if let Some(id) = id {
+                    self.active.insert(id);
+                }
+                let r = self.tiling(st, &pm, colour, alpha, depth);
+                if let Some(id) = id {
+                    self.active.remove(&id);
+                }
+                r
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Tile a pattern cell over the clip (§8.7.3.3). A few cells are each
+    /// drawn straight onto the page; more are drawn once into a raster at
+    /// device resolution, which then repeats.
+    fn tiling(
+        &mut self,
+        st: &Stream,
+        pm: &Matrix,
+        colour: Option<DeviceColour>,
+        alpha: f64,
+        depth: usize,
+    ) -> Result<()> {
+        let doc = self.doc;
+        let get = |k: &[u8]| st.dict.get(k).and_then(|o| doc.resolve(o).ok());
+        let Some(bbox) = crate::content::Rect::from_array(get(b"BBox")) else {
+            return Ok(());
+        };
+        let (Some(xs), Some(ys)) = (
+            get(b"XStep").and_then(number),
+            get(b"YStep").and_then(number),
+        ) else {
+            return Ok(());
+        };
+        let good = |v: f64| v.is_finite() && v.abs() > 1e-9 && v.abs() < 1e9;
+        if !good(xs)
+            || !good(ys)
+            || ![bbox.x0, bbox.y0, bbox.x1, bbox.y1]
+                .iter()
+                .all(|v| v.is_finite())
+        {
+            return Ok(());
+        }
+        let Ok(bytes) = doc.decoded(st) else {
+            return Ok(());
+        };
+        let ops = parse(&bytes);
+        let res_owned = dict_of(doc, st.dict.get(b"Resources")).cloned();
+        let res = res_owned.as_ref();
+        let start = |ctm: Matrix| {
+            let mut g = GState::new(ctm);
+            if let Some(c) = colour {
+                let (cs, v) = match c {
+                    DeviceColour::Gray(g) => (ColourSpace::Gray, vec![g]),
+                    DeviceColour::Rgb(v) => (ColourSpace::Rgb, v.to_vec()),
+                    DeviceColour::Cmyk(v) => (ColourSpace::Cmyk, v.to_vec()),
+                };
+                let cs = Rc::new(cs);
+                g.fill_cs = Rc::clone(&cs);
+                g.stroke_cs = cs;
+                g.fill.clone_from(&v);
+                g.stroke = v;
+                g.uncoloured = true;
+            }
+            g
+        };
+        let mut cell_clip = Path::default();
+        cell_clip.rect(bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+
+        // The cells the clip can reach, in pattern space.
+        let (Some(pix), Some(area)) = (self.dev.pixel_matrix(), self.dev.device_area()) else {
+            return Ok(());
+        };
+        let to_dev = concat(pm, &pix);
+        let Some(inv) = invert(&to_dev) else {
+            return Ok(());
+        };
+        let [ax0, ay0, ax1, ay1] = area;
+        let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y) in [(ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1)] {
+            let (u, v) = crate::content::transform(&inv, x, y);
+            u0 = u0.min(u);
+            v0 = v0.min(v);
+            u1 = u1.max(u);
+            v1 = v1.max(v);
+        }
+        let span = |lo: f64, hi: f64, b0: f64, b1: f64, step: f64| {
+            let (a, b) = ((lo - b1) / step, (hi - b0) / step);
+            (a.min(b).floor(), a.max(b).ceil())
+        };
+        let (i0, i1) = span(u0, u1, bbox.x0, bbox.x1, xs);
+        let (j0, j1) = span(v0, v1, bbox.y0, bbox.y1, ys);
+        let cells = (i1 - i0 + 1.0) * (j1 - j0 + 1.0);
+        if !cells.is_finite() || cells <= 0.0 {
+            return Ok(());
+        }
+        let replay = |it: &mut Self, i0: f64, i1: f64, j0: f64, j1: f64| -> Result<()> {
+            let mut j = j0;
+            while j <= j1 {
+                let mut i = i0;
+                while i <= i1 {
+                    let ctm = concat(&[1.0, 0.0, 0.0, 1.0, i * xs, j * ys], pm);
+                    let mut g = start(ctm);
+                    it.dev.clip_path(&cell_clip, FillRule::NonZero, &ctm)?;
+                    g.clips = 1;
+                    it.run(&ops, res, g, depth.saturating_add(1))?;
+                    i += 1.0;
+                }
+                j += 1.0;
+            }
+            Ok(())
+        };
+        // Device pixels per pattern unit along each axis, and the tile.
+        let (sx, sy) = (to_dev[0].hypot(to_dev[1]), to_dev[2].hypot(to_dev[3]));
+        let (tw, th) = ((xs.abs() * sx).ceil(), (ys.abs() * sy).ceil());
+        let tile_ok = tw.is_finite()
+            && th.is_finite()
+            && (1.0..=MAX_TILE_SIDE).contains(&tw)
+            && (1.0..=MAX_TILE_SIDE).contains(&th)
+            && tw * th * 4.0 <= self.dev.spare_bytes().saturating_sub(self.image_bytes) as f64;
+        if cells <= MAX_REPLAYED_CELLS || (!tile_ok && cells <= MAX_CELLS) {
+            return replay(self, i0, i1, j0, j1);
+        }
+        if !tile_ok {
+            return Ok(());
+        }
+        let (twu, thu) = (tw as u32, th as u32);
+        let base = [tw / xs, 0.0, 0.0, -th / ys, 0.0, th];
+        let budget = self.dev.spare_bytes().saturating_sub(self.image_bytes);
+        let mut tile = DrawDevice::new(twu, thu, base, [0.0; 4], budget)?;
+        {
+            let mut sub = Interp {
+                doc,
+                dev: &mut tile,
+                active: self.active.clone(),
+                fonts: std::mem::take(&mut self.fonts),
+                sub_fonts: self.sub_fonts,
+                images: std::mem::take(&mut self.images),
+                image_bytes: self.image_bytes,
+            };
+            // The cell's content, and its neighbours' where their bounds
+            // reach into the cell.
+            let (cx0, cx1) = (xs.min(0.0), xs.max(0.0));
+            let (cy0, cy1) = (ys.min(0.0), ys.max(0.0));
+            let mut r = Ok(());
+            for l in -8i32..=8 {
+                let dy = f64::from(l) * ys;
+                if bbox.y0 + dy >= cy1 || bbox.y1 + dy <= cy0 {
+                    continue;
+                }
+                for k in -8i32..=8 {
+                    let dx = f64::from(k) * xs;
+                    if bbox.x0 + dx >= cx1 || bbox.x1 + dx <= cx0 {
+                        continue;
+                    }
+                    let ctm = [1.0, 0.0, 0.0, 1.0, dx, dy];
+                    let mut g = start(ctm);
+                    if let Err(e) = sub.dev.clip_path(&cell_clip, FillRule::NonZero, &ctm) {
+                        r = Err(e);
+                        break;
+                    }
+                    g.clips = 1;
+                    if let Err(e) = sub.run(&ops, res, g, depth.saturating_add(1)) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.fonts = std::mem::take(&mut sub.fonts);
+            self.images = std::mem::take(&mut sub.images);
+            self.image_bytes = sub.image_bytes;
+            r?;
+        }
+        let raster = Raster {
+            w: twu as usize,
+            h: thu as usize,
+            data: std::mem::take(&mut tile.data),
+            stencil: false,
+            smooth: false,
+        };
+        let cell = concat(&[xs, 0.0, 0.0, ys, 0.0, 0.0], pm);
+        self.dev.fill_tiles(&raster, &cell, alpha)
     }
 
     /// Run a Type 3 glyph procedure with glyph space mapped by `gm`.
@@ -680,6 +1076,7 @@ impl Interp<'_> {
         let ops = parse(&bytes);
         let mut inner = gs.clone();
         inner.ctm = concat(gm, &gs.ctm);
+        inner.base = inner.ctm;
         inner.clips = 0;
         inner.render_mode = 0;
         // `d1` glyphs take their colour from the text's fill colour.
@@ -870,6 +1267,7 @@ impl Interp<'_> {
         let matrix = matrix_of(s.dict.get(b"Matrix").and_then(|o| doc.resolve(o).ok()));
         let mut inner = gs.clone();
         inner.ctm = concat(&matrix, &gs.ctm);
+        inner.base = inner.ctm;
         inner.clips = 0;
         if let Some(b) =
             crate::content::Rect::from_array(s.dict.get(b"BBox").and_then(|o| doc.resolve(o).ok()))

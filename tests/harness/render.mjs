@@ -13,7 +13,8 @@
 //     drawn by Quire with the quire-fonts substitutes (#116) and by pdf.js
 //     with its standard fonts, are gated at --max-substitute-diff %;
 //     pages that add images (#117) are gated at --max-image-diff %, in
-//     files with no JPX, JBIG2 or CCITT data (#118).
+//     files with no JPX, JBIG2 or CCITT data (#118); pages that add
+//     shadings or patterns (#120) at --max-shading-diff %.
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
@@ -44,6 +45,7 @@ const { values: args } = parseArgs({
     "max-text-diff": { type: "string", default: "2" },
     "max-substitute-diff": { type: "string", default: "4" },
     "max-image-diff": { type: "string", default: "2" },
+    "max-shading-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -53,6 +55,7 @@ const maxCorpusDiff = Number(args["max-corpus-diff"]);
 const maxTextDiff = Number(args["max-text-diff"]);
 const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const maxImageDiff = Number(args["max-image-diff"]);
+const maxShadingDiff = Number(args["max-shading-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -64,10 +67,12 @@ const DESIGN_ONLY = new Map([
 ]);
 
 /**
- * Image pages whose differences come from something other than drawing
- * images; reported, but not gated or counted.
+ * Pages whose differences come from something other than what their kind
+ * tests (or where pdf.js is the one that's off); reported, but not gated
+ * or counted.
  */
-const NOT_IMAGES = new Map([
+const KNOWN = new Map([
+  ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["cmyk-image.pdf", "CMYK photo: naive CMYK → sRGB until colour management (#119)"],
   ["UnknownFilter-ICC.pdf", "an ICC space whose profile has an unknown filter: pdf.js uses /Alternate (#119)"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
@@ -111,7 +116,7 @@ const imageOps = new Set([
   OPS.paintInlineImageXObjectGroup, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectRepeat,
   OPS.paintImageMaskXObjectGroup, OPS.paintSolidColorImageMask, OPS.paintJpegXObject,
 ].filter((v) => v !== undefined));
-const notDrawn = new Set([OPS.shadingFill, OPS.beginGroup, OPS.beginAnnotation].filter((v) => v !== undefined));
+const notDrawn = new Set([OPS.beginGroup, OPS.beginAnnotation].filter((v) => v !== undefined));
 /** Image codecs Quire doesn't decode yet (#118). Image dictionaries are
  * stream dictionaries, never inside object streams, so a byte scan finds
  * them; inline images use the abbreviation. */
@@ -121,11 +126,12 @@ const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
  * How pdf.js draws the page: "paths" (paths alone), "text" (paths and
  * text, every font embedded), "substitute" (some text in fonts that aren't
  * embedded, all of them simple), "image" (any of those plus images, when
- * `images` allows them), or null (anything else; not compared).
+ * `images` allows them), "shading" (any of those plus shadings or
+ * patterns), or null (anything else; not compared).
  */
 async function classify(page, images) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false, image = false;
+  let text = false, missing = false, image = false, shading = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
     if (notDrawn.has(fn)) return null;
@@ -134,6 +140,7 @@ async function classify(page, images) {
       image = true;
     }
     if (textOps.has(fn)) text = true;
+    if (fn === OPS.shadingFill) shading = true;
     if (fn === OPS.setFont) {
       let f;
       try { f = page.commonObjs.get(a[0]); } catch { return null; }
@@ -145,10 +152,10 @@ async function classify(page, images) {
         missing = true;
       }
     }
-    if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") return null; // pattern
+    if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") shading = true; // pattern
     if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
   }
-  return image ? "image" : missing ? "substitute" : text ? "text" : "paths";
+  return shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
@@ -178,6 +185,16 @@ function build(content, { resources = "", extra = [], box = "0 0 200 120" } = {}
   out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
   out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
   return new Uint8Array(Buffer.from(out, "latin1"));
+}
+
+/** A stream object with its data as given. */
+function stream(dict, data) {
+  return `<<${dict} /Length ${data.length}>>\nstream\n${data}\nendstream`;
+}
+
+/** A stream object with binary data, written as latin1. */
+function binStream(dict, bytes) {
+  return stream(dict, String.fromCharCode(...bytes));
 }
 
 /** An image XObject with ASCIIHex data. */
@@ -237,6 +254,54 @@ const fixtures = {
     extra: [imageObj("/Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
       Array.from({ length: 64 * 64 }, (_, i) => ((i % 64) * 4).toString(16).padStart(2, "0")).join(""))],
   }),
+  // Shadings and patterns (#120).
+  "sh-axial": build("q 20 10 160 100 re W n /S sh Q", {
+    resources: "/Resources <</Shading <</S <</ShadingType 2 /ColorSpace /DeviceRGB /Coords [50 0 150 0] /Extend [true true] /Function <</FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1>>>>>>>>",
+  }),
+  "sh-radial": build("/S sh", {
+    resources: "/Resources <</Shading <</S <</ShadingType 3 /ColorSpace /DeviceRGB /Coords [80 50 5 110 60 55] /Extend [false true] " +
+      "/Function <</FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] /Functions [<</FunctionType 2 /Domain [0 1] /C0 [1 1 0] /C1 [0 0.6 0] /N 1>> <</FunctionType 2 /Domain [0 1] /C0 [0 0.6 0] /C1 [0.2 0 0.5] /N 2>>]>>>>>>>>",
+  }),
+  "sh-function": build("/S sh", {
+    resources: "/Resources <</Shading <</S <</ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [200 0 0 120 0 0] /Function 5 0 R>>>>>>",
+    extra: [stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", "{ 2 copy add 2 div }")],
+  }),
+  "sh-mesh": build("/S sh", {
+    resources: "/Resources <</Shading <</S 5 0 R>>>>",
+    extra: [binStream("/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 200 0 120 0 1 0 1 0 1]",
+      [0, 10, 10, 255, 0, 0, 0, 190, 20, 0, 255, 0, 0, 100, 115, 0, 0, 255, 1, 180, 110, 255, 255, 0])],
+  }),
+  "sh-lattice": build("/S sh", {
+    resources: "/Resources <</Shading <</S 5 0 R>>>>",
+    extra: [binStream("/ShadingType 5 /ColorSpace /DeviceGray /VerticesPerRow 3 /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 200 0 120 0 1]",
+      [10, 10, 0, 100, 20, 128, 190, 10, 255, 20, 60, 255, 100, 70, 0, 180, 60, 128, 10, 110, 0, 100, 100, 255, 190, 110, 0])],
+  }),
+  "sh-coons": build("/S sh", {
+    resources: "/Resources <</Shading <</S 5 0 R>>>>",
+    extra: [binStream("/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 200 0 120 0 1 0 1 0 1]",
+      [0, 20, 10, 10, 50, 30, 80, 20, 110, 80, 115, 130, 120, 180, 110, 190, 70, 170, 40, 180, 10, 120, 15, 70, 5,
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])],
+  }),
+  "pattern-tiling": build("/Pattern cs /P scn 100 60 m 100 93 73 110 40 110 c 7 110 -20 93 -20 60 c -20 27 7 10 40 10 c 73 10 100 27 100 60 c f 0 0 1 RG 6 w /Pattern CS /P SCN 120 10 m 190 110 l S", {
+    resources: "/Resources <</Pattern <</P 5 0 R>>>>",
+    extra: [stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources <<>>", "1 0 0 rg 0 0 5 5 re f 0 0 1 rg 5 5 5 5 re f")],
+  }),
+  "pattern-uncoloured": build("/Pat cs 0 0.6 0 /P scn 10 10 80 100 re f 0.8 0 0.8 /Q scn 110 10 80 100 re f", {
+    resources: "/Resources <</ColorSpace <</Pat [/Pattern /DeviceRGB]>> /Pattern <</P 5 0 R /Q 6 0 R>>>>",
+    extra: [
+      stream("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 12 12] /XStep 12 /YStep 12 /Resources <<>>", "2 2 m 10 6 l 2 10 l f"),
+      stream("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 60 60] /XStep 60 /YStep 60 /Matrix [1 0 0 1 110 10] /Resources <<>>", "4 w 0 0 m 60 60 l S"),
+    ],
+  }),
+  "pattern-shading": build("/Pattern cs /P scn 10 10 100 100 re f 12 w /Pattern CS /P SCN 130 20 m 190 100 l S BT /F 40 Tf 2 Tr 1 w 0 g 0 G 20 50 Td (Hi) Tj ET", {
+    resources: "/Resources <</Pattern <</P <</PatternType 2 /Matrix [1 0 0 1 0 0] /Shading <</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 200 120] /Function <</FunctionType 2 /Domain [0 1] /C0 [1 0.5 0] /C1 [0 0.3 1] /N 1>>>>>>>> /Font <</F 6 0 R>>>>",
+    extra: ["<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>"],
+  }),
+  "separation-tint": build("/Sp cs 1 scn 10 10 60 100 re f 0.4 scn 70 10 60 100 re f /Dn cs 1 0.5 scn 130 10 60 100 re f", {
+    resources: "/Resources <</ColorSpace <</Sp [/Separation /Orange /DeviceRGB <</FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0.5 0] /N 1>>] " +
+      "/Dn [/DeviceN [/A /B] /DeviceRGB 5 0 R]>>>>",
+    extra: [stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", "{ exch 0.3 }")],
+  }),
 };
 
 let failed = 0;
@@ -267,6 +332,7 @@ const kinds = {
   text: { diffs: [], over: 0, max: maxTextDiff },
   substitute: { diffs: [], over: 0, max: maxSubstituteDiff },
   image: { diffs: [], over: 0, max: maxImageDiff },
+  shading: { diffs: [], over: 0, max: maxShadingDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
@@ -298,8 +364,8 @@ for (const f of files) {
     let pct;
     try { pct = await compare(bytes, doc, i); } catch { continue; }
     const k = kinds[kind];
-    if (kind === "image" && NOT_IMAGES.has(basename(f))) {
-      console.log(`  known image ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${NOT_IMAGES.get(basename(f))})`);
+    if (KNOWN.has(basename(f))) {
+      console.log(`  known ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${KNOWN.get(basename(f))})`);
       continue;
     }
     k.diffs.push(pct);
