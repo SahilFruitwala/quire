@@ -158,10 +158,13 @@ fn matrix(d: &HashMap<u16, Vec<f64>>) -> Option<Matrix> {
     }
 }
 
-/// A Private DICT's subroutines.
+/// A Private DICT's subroutines and widths.
 #[derive(Debug, Clone, Default)]
 struct Private {
     subrs: Vec<Range<usize>>,
+    /// `defaultWidthX` and `nominalWidthX` (font units).
+    default_width: f64,
+    nominal_width: f64,
 }
 
 fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>) -> Private {
@@ -184,7 +187,11 @@ fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>) -> Private {
         .and_then(|s| index(b, off.checked_add(s)?))
         .map(|(v, _)| v)
         .unwrap_or_default();
-    Private { subrs }
+    Private {
+        subrs,
+        default_width: first(&pd, 20).unwrap_or(0.0),
+        nominal_width: first(&pd, 21).unwrap_or(0.0),
+    }
 }
 
 /// A parsed CFF program (its first font).
@@ -321,6 +328,17 @@ impl Cff {
 
     /// Glyph `gid` as a path in 1000-unit glyph space.
     pub(crate) fn outline(&self, gid: u16) -> Option<Path> {
+        self.outline_and_advance(gid).map(|(p, _)| p)
+    }
+
+    /// Name-keyed glyphs: (name, glyph index).
+    pub(crate) fn glyph_names(&self) -> impl Iterator<Item = (&str, u16)> {
+        self.names.iter().map(|(n, g)| (n.as_str(), *g))
+    }
+
+    /// Glyph `gid` as a path and its advance width (the charstring's
+    /// width, else `defaultWidthX`), both in 1000-unit glyph space.
+    pub(crate) fn outline_and_advance(&self, gid: u16) -> Option<(Path, Option<f64>)> {
         let fd = self
             .fd_select
             .get(usize::from(gid))
@@ -330,6 +348,12 @@ impl Cff {
         let mut run = Run::new(self, fd);
         run.glyph(gid, 0)?;
         run.close();
+        let advance = self.privates.get(fd).map(|p| {
+            let w = run
+                .width_arg
+                .map_or(p.default_width, |w| p.nominal_width + w);
+            w * m[0]
+        });
         for s in run.segs {
             match s {
                 Seg::M(p) => path.move_to(transform(m, p.0, p.1)),
@@ -342,7 +366,7 @@ impl Cff {
                 Seg::Z => path.close(),
             }
         }
-        Some(path)
+        Some((path, advance))
     }
 }
 
@@ -455,6 +479,8 @@ struct Run<'a> {
     open: bool,
     stems: usize,
     seen_width: bool,
+    /// The leading width operand, when the charstring has one.
+    width_arg: Option<f64>,
     segs: Vec<Seg>,
     ops: usize,
     transient: [f64; 32],
@@ -481,6 +507,7 @@ impl<'a> Run<'a> {
             open: false,
             stems: 0,
             seen_width: false,
+            width_arg: None,
             segs: Vec::new(),
             ops: 0,
             transient: [0.0; 32],
@@ -539,7 +566,7 @@ impl<'a> Run<'a> {
             self.stack.len() > expected
         };
         if has && !self.stack.is_empty() {
-            self.stack.remove(0);
+            self.width_arg = Some(self.stack.remove(0));
         }
     }
 
@@ -746,7 +773,7 @@ impl<'a> Run<'a> {
                     if !self.seen_width {
                         self.seen_width = true;
                         if matches!(self.stack.len(), 1 | 5) {
-                            self.stack.remove(0);
+                            self.width_arg = Some(self.stack.remove(0));
                         }
                     }
                     if self.stack.len() >= 4 && depth < MAX_CALL_DEPTH {

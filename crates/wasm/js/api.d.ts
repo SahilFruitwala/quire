@@ -448,10 +448,12 @@ export type FontSlot =
   | "cjk-japanese" | "cjk-korean" | "cjk-simplified" | "cjk-traditional";
 
 /**
- * Add a substitute font (`.ttf`/`.otf` bytes) for text whose font isn't
- * embedded. A slot can hold several fonts, tried in order. Applies to every
- * later render in this WASM instance; each worker registers its own.
- * Throws `invalid-argument` for an unknown slot or unreadable font.
+ * Add a substitute font for text whose font isn't embedded: OpenType
+ * (`.ttf`/`.otf`) or Type 1 (`.pfb`/`.pfa`) bytes, any font you are licensed
+ * to use (`@sahilfruitwala/quire-fonts` is one ready-made set). A slot can
+ * hold several fonts, tried in order. Applies to every later render in this
+ * WASM instance; each worker registers its own. Throws `invalid-argument`
+ * for an unknown slot or unreadable font.
  */
 export function registerFont(slot: FontSlot, data: Uint8Array | ArrayBuffer): void;
 /** `registerFont` for each entry, e.g. what `loadFonts()` from @sahilfruitwala/quire-fonts gives. */

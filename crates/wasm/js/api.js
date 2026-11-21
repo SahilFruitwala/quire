@@ -884,9 +884,9 @@ const FONT_SLOTS = [
 
 /**
  * Add a substitute font for text whose font isn't embedded (#116, D66):
- * `.ttf`/`.otf` bytes for one slot. A slot can hold several fonts, tried
- * in order. Applies to every later render in this WASM instance (each
- * worker registers its own).
+ * `.ttf`/`.otf` or `.pfb`/`.pfa` bytes for one slot. A slot can hold several
+ * fonts, tried in order. Applies to every later render in this WASM
+ * instance (each worker registers its own).
  */
 export function registerFont(slot, data) {
   if (!FONT_SLOTS.includes(slot)) throw invalid(`unknown font slot '${slot}'; one of ${FONT_SLOTS.join(", ")}`);

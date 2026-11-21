@@ -28,7 +28,7 @@ thread_local! {
     static FONTS: RefCell<FontSet> = RefCell::new(FontSet::new());
 }
 
-/// Register a substitute font (`.ttf`/`.otf` bytes) for slot `slot`
+/// Register a substitute font (`.ttf`/`.otf`/`.pfb`/`.pfa` bytes) for slot `slot`
 /// (`sans`, `serif-bold`, `symbol`, `cjk-japanese`, ...).
 #[wasm_bindgen(js_name = registerFont)]
 pub fn register_font(slot: &str, data: &[u8]) -> Result<(), JsValue> {

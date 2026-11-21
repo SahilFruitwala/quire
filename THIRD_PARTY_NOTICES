@@ -85,6 +85,11 @@ Liberation Sans, Serif and Mono 2.1.5 (quire-fonts; unmodified)
   Font Name Liberation.
   License: OFL-1.1
 
+Courier Prime 3.18 (quire-fonts; unmodified, files renamed without spaces)
+  https://github.com/quoteunquoteapps/CourierPrime
+  Copyright (c) 2015 Quote-Unquote Apps
+  License: OFL-1.1
+
 Noto Sans Math 3.000, Noto Sans Symbols 2.003, Noto Sans Symbols 2 2.008
 (quire-fonts; cut down to symbol ranges, without hinting or layout tables)
   https://github.com/notofonts

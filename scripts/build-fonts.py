@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Build the substitute-font npm packages (#116, D66) into target/fonts/.
 
-  target/fonts/quire-fonts      Liberation Sans/Serif/Mono 2.1.5 (unmodified),
-                                and Noto Sans Math, Symbols and Symbols 2,
-                                cut down to the symbol ranges Symbol and
-                                ZapfDingbats need
+  target/fonts/quire-fonts      Liberation Sans/Serif/Mono 2.1.5 and Courier
+                                Prime 3.18 (unmodified), and Noto Sans Math,
+                                Symbols and Symbols 2, cut down to the symbol
+                                ranges Symbol and ZapfDingbats need
   target/fonts/quire-fonts-cjk  Noto Sans JP/KR/SC/TC 2.004 (unmodified)
 
 All fonts are OFL-1.1 (docs/CLEAN_ROOM.md). Sources are pinned by URL and
 SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
-the Liberation .deb) and fontTools (MIT, for subsetting:
+the .debs) and fontTools (MIT, for subsetting:
 pip install fonttools==4.60.1).
 
 Re-run: python3 scripts/build-fonts.py [--latin-only]
@@ -32,6 +32,11 @@ SOURCES = {
     "fonts-liberation_2.1.5-3_all.deb": (
         "http://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/fonts-liberation_2.1.5-3_all.deb",
         "065c2ab1abc9108b17d401016dc594b79750904390f095845c93bb06e1153acc",
+    ),
+    # Ubuntu 24.04's package of upstream Courier Prime (git 2019-01-15).
+    "fonts-courier-prime_0+git20190115-3_all.deb": (
+        "http://archive.ubuntu.com/ubuntu/pool/universe/f/fonts-courier-prime/fonts-courier-prime_0+git20190115-3_all.deb",
+        "6ab97276b313dc34b8229d1d6cad5a10fd4b1dc918d7e89047362f2efa3a63b2",
     ),
     "NotoSansMath-Regular.ttf": (
         f"{NOTO}/NotoSansMath/hinted/ttf/NotoSansMath-Regular.ttf",
@@ -59,6 +64,14 @@ CJK_SOURCES = {
         ("SC", "faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9"),
         ("TC", "5bab0cb3c1cf89dde07c4a95a4054b195afbcfe784d69d75c340780712237537"),
     ]
+}
+
+# Courier Prime file → name in the package (same bytes, no spaces).
+COURIER_PRIME = {
+    "Courier Prime.otf": "CourierPrime-Regular.otf",
+    "Courier Prime Bold.otf": "CourierPrime-Bold.otf",
+    "Courier Prime Italic.otf": "CourierPrime-Italic.otf",
+    "Courier Prime Bold Italic.otf": "CourierPrime-BoldItalic.otf",
 }
 
 LIBERATION = [
@@ -143,6 +156,11 @@ def main():
     subprocess.run(["dpkg-deb", "-x", str(deb), str(work / "deb")], check=True)
     lib_dir = work / "deb/usr/share/fonts/truetype/liberation"
     latin = [lib_dir / f for f in LIBERATION]
+    cp_deb = CACHE / "fonts-courier-prime_0+git20190115-3_all.deb"
+    subprocess.run(["dpkg-deb", "-x", str(cp_deb), str(work / "cp")], check=True)
+    for src, dst in COURIER_PRIME.items():
+        shutil.copy(work / "cp/usr/share/fonts/opentype/courier-prime" / src, work / dst)
+        latin.append(work / dst)
     notes = [
         "Fonts in this package are licensed under the SIL Open Font License 1.1",
         "(OFL.txt). They are used by Quire to draw text whose font a PDF does",
@@ -156,6 +174,15 @@ def main():
         "  Digitized data copyright (c) 2010 Google Corporation with Reserved Font",
         "  Arimo, Tinos and Cousine.",
         "  Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.",
+        "",
+    ]
+    c, v = copyright_of(work / "CourierPrime-Regular.otf")
+    notes += [
+        f"CourierPrime-*.otf: Courier Prime ({v.strip()}), unmodified (files renamed",
+        "  without spaces), from",
+        f"  {SOURCES['fonts-courier-prime_0+git20190115-3_all.deb'][0]}",
+        "  https://github.com/quoteunquoteapps/CourierPrime",
+        f"  {c}",
         "",
     ]
     for src in ("NotoSansMath", "NotoSansSymbols", "NotoSansSymbols2"):

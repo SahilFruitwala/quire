@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use super::{cff, truetype};
+use super::{cff, truetype, type1};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Object};
@@ -131,9 +131,41 @@ enum Family {
 enum Outlines {
     TrueType(truetype::TrueType),
     Cff(Box<cff::Cff>),
+    /// A Type 1 program, with Unicode → glyph name from its glyph names.
+    Type1(Box<type1::Type1>, HashMap<u32, String>),
+    /// A bare (name-keyed) CFF program, with Unicode → glyph from its
+    /// glyph names.
+    NamedCff(Box<cff::Cff>, HashMap<u32, u16>),
 }
 
-/// A registered substitute: its outlines, `cmap` and advance widths.
+/// Unicode for a glyph name (AGL, `uniXXXX`, Zapf Dingbats names); `None`
+/// for names of several characters.
+fn name_unicode(n: &str) -> Option<u32> {
+    crate::glyphnames::to_unicode(n.as_bytes()).or_else(|| {
+        let s = crate::unicode::name_to_text(n.as_bytes())?;
+        let mut c = s.chars();
+        match (c.next(), c.next()) {
+            (Some(ch), None) => Some(u32::from(ch)),
+            _ => None,
+        }
+    })
+}
+
+/// Unicode → glyph for named glyphs. Names are visited in order, so a
+/// value two names share always goes to the same one.
+fn by_unicode<T: Clone>(mut named: Vec<(&str, T)>) -> HashMap<u32, T> {
+    named.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut out = HashMap::new();
+    for (n, g) in named {
+        if let Some(u) = name_unicode(n) {
+            out.entry(u).or_insert(g);
+        }
+    }
+    out
+}
+
+/// A registered substitute: its outlines, `cmap` and advance widths (the
+/// last three are empty for Type 1, which has neither).
 #[derive(Debug)]
 pub(crate) struct Face {
     outlines: Outlines,
@@ -151,7 +183,8 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
 }
 
 impl Face {
-    /// An OpenType font, with TrueType (`glyf`) or CFF outlines.
+    /// An OpenType font, with TrueType (`glyf`) or CFF outlines, a bare
+    /// CFF program, or a Type 1 font (`.pfb` or `.pfa`).
     fn parse(data: &[u8]) -> Option<Face> {
         let head = data.get(..4)?;
         let outlines = if head == [0, 1, 0, 0] || head == b"true" {
@@ -160,6 +193,12 @@ impl Face {
             )?))
         } else if head == b"OTTO" {
             Outlines::Cff(Box::new(cff::Cff::parse(data)?))
+        } else if head.first() == Some(&0x80) || head.starts_with(b"%!") {
+            return Self::parse_type1(&super::unpfb(data));
+        } else if head.first() == Some(&1) {
+            let c = cff::Cff::parse(data)?;
+            let map = by_unicode(c.glyph_names().collect());
+            return (!map.is_empty()).then(|| Face::bare(Outlines::NamedCff(Box::new(c), map)));
         } else {
             return None;
         };
@@ -176,6 +215,35 @@ impl Face {
             num_hmetrics: table(b"hhea").and_then(|h| u16_at(h, 34)).unwrap_or(0),
             scale: 1000.0 / upem,
         })
+    }
+
+    fn parse_type1(data: &[u8]) -> Option<Face> {
+        let t = type1::Type1::parse(data)?;
+        let map = by_unicode(t.names().map(|n| (n, n.to_owned())).collect());
+        (!map.is_empty()).then(|| Face::bare(Outlines::Type1(Box::new(t), map)))
+    }
+
+    /// A face found by glyph names, with no `cmap` or `hmtx`.
+    fn bare(outlines: Outlines) -> Face {
+        Face {
+            outlines,
+            cmap: Vec::new(),
+            hmtx: Vec::new(),
+            num_hmetrics: 0,
+            scale: 1.0,
+        }
+    }
+
+    /// The outline for a Unicode scalar value and its advance width, both
+    /// in 1000-unit glyph space, if the face has the glyph.
+    fn draw(&self, u: u32) -> Option<(Path, Option<f64>)> {
+        match &self.outlines {
+            Outlines::Type1(t, map) => return t.outline_and_advance(map.get(&u)?),
+            Outlines::NamedCff(c, map) => return c.outline_and_advance(*map.get(&u)?),
+            _ => {}
+        }
+        let g = self.glyph(u)?;
+        Some((self.outline(g)?, self.advance(g)))
     }
 
     /// The glyph for a Unicode scalar value, if the face has one.
@@ -206,6 +274,7 @@ impl Face {
         match &self.outlines {
             Outlines::TrueType(t) => t.outline(gid),
             Outlines::Cff(c) => c.outline(gid),
+            Outlines::Type1(..) | Outlines::NamedCff(..) => None,
         }
     }
 }
@@ -222,14 +291,15 @@ impl FontSet {
         FontSet::default()
     }
 
-    /// Add an OpenType font (`.ttf` or `.otf`; not a collection) to a
-    /// slot. A slot can hold several faces, tried in the order added, so a
-    /// face missing a glyph can be backed by another.
+    /// Add a font to a slot: OpenType (`.ttf` or `.otf`; not a
+    /// collection), or Type 1 (`.pfb` or `.pfa`) or bare CFF, whose glyphs
+    /// are found by their names. A slot can hold several faces, tried in the order added, so
+    /// a face missing a glyph can be backed by another.
     pub fn add(&mut self, slot: FontSlot, data: &[u8]) -> Result<()> {
         let face = Face::parse(data).ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidArgument,
-                "not a readable OpenType font (.ttf or .otf)".to_owned(),
+                "not a readable font (OpenType, Type 1 or CFF)".to_owned(),
             )
         })?;
         Arc::make_mut(&mut self.faces)
@@ -436,12 +506,7 @@ fn standard_for(u: u32) -> Option<u32> {
 /// A glyph found in a chain: its outline in 1000-unit glyph space and its
 /// advance width there.
 pub(crate) fn find(chain: &[Arc<Face>], u: u32) -> Option<(Path, Option<f64>)> {
-    let in_chain = |u: u32| {
-        chain.iter().find_map(|f| {
-            let g = f.glyph(u)?;
-            Some((f.outline(g)?, f.advance(g)))
-        })
-    };
+    let in_chain = |u: u32| chain.iter().find_map(|f| f.draw(u));
     in_chain(u).or_else(|| in_chain(standard_for(u)?))
 }
 
@@ -455,6 +520,59 @@ mod tests {
             assert_eq!(FontSlot::from_name(s.name()), Some(s));
         }
         assert_eq!(FontSlot::from_name("cursive"), None);
+    }
+
+    #[test]
+    fn type1_faces_by_glyph_name() {
+        // A .pfb segment header in front works too.
+        let pfa = super::super::type1::box_font("H");
+        let mut pfb = vec![0x80, 1];
+        pfb.extend_from_slice(&u32::try_from(pfa.len()).unwrap().to_le_bytes());
+        pfb.extend_from_slice(&pfa);
+        pfb.extend_from_slice(&[0x80, 3]);
+        for data in [&pfa, &pfb] {
+            let mut set = FontSet::new();
+            set.add(FontSlot::Sans, data).unwrap();
+            let ch = chain(
+                &set,
+                Wanted {
+                    slot: FontSlot::Sans,
+                    symbolic: false,
+                },
+            );
+            let (path, advance) = find(&ch, u32::from('H')).unwrap();
+            assert_eq!(advance, Some(244.0));
+            assert_eq!(path.flatten(0.1)[0].points[0], (100.0, 0.0));
+            assert!(find(&ch, u32::from('I')).is_none());
+        }
+        // Zapf Dingbats names reach the Dingbats block.
+        let mut set = FontSet::new();
+        set.add(FontSlot::Dingbats, &super::super::type1::box_font("a20"))
+            .unwrap();
+        let ch = chain(
+            &set,
+            Wanted {
+                slot: FontSlot::Dingbats,
+                symbolic: true,
+            },
+        );
+        assert!(find(&ch, 0x2714).is_some()); // a20 = heavy check mark
+    }
+
+    /// A bare CFF with one glyph, `H`: a 300×700 box at x = 100, advance
+    /// 600 (defaultWidthX 500). Made with fontTools' FontBuilder and
+    /// T2CharStringPen (setupCFF, then the compiled `CFF ` table).
+    const BOX_CFF: &[u8] = include_bytes!("testdata/box.cff");
+
+    #[test]
+    fn bare_cff_faces_by_glyph_name() {
+        let mut set = FontSet::new();
+        set.add(FontSlot::Serif, BOX_CFF).unwrap();
+        let ch = chain(&set, Wanted { slot: FontSlot::Serif, symbolic: false });
+        let (path, advance) = find(&ch, u32::from('H')).unwrap();
+        assert_eq!(advance, Some(600.0));
+        assert_eq!(path.flatten(0.1)[0].points[0], (100.0, 0.0));
+        assert!(find(&ch, u32::from('I')).is_none());
     }
 
     #[test]

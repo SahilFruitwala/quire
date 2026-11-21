@@ -25,6 +25,15 @@ registerFonts(await loadFonts());                             // once per WASM i
 // CJK: registerFonts(await (await import("@sahilfruitwala/quire-fonts-cjk")).loadFonts({ slots: ["cjk-japanese"] }));
 ```
 
+The packages hold OFL fonts only: Liberation, Courier Prime, Noto. To match the original fonts more closely, register your own instead of them or ahead of them, for example system fonts, licensed Adobe fonts, or pdf.js's Foxit fonts. Accepted formats are `.ttf`, `.otf`, `.pfb`/`.pfa` and bare CFF. You decide whether each font's licence suits your product:
+
+```js
+registerFont("serif", await readFile("FoxitSerif.pfb"));       // tried before anything registered later
+registerFont("mono", await readFile("/usr/share/fonts/…/cour.ttf"));
+```
+
+Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. Several fonts in one slot are tried in the order registered.
+
 ## Commands
 
 ```sh
