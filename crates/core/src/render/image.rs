@@ -1,0 +1,690 @@
+//! Images for drawing (#117, D67): image XObjects, inline images and
+//! stencil masks, decoded into [`Raster`]s that a device samples.
+//!
+//! Every colour space the renderer knows (§8.6), 1–16 bits per component,
+//! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
+//! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
+//! here, and `DCTDecode` data goes through `zune-jpeg`. JPX, JBIG2 and
+//! CCITT data are #118: such images aren't drawn yet.
+//!
+//! An image far larger than the area it's drawn on is box-filtered down
+//! while it's converted, to whole multiples of that area, so a thumbnail
+//! of a scanned page holds a thumbnail-sized raster, not the scan.
+
+use super::colour::ColourSpace;
+use crate::content::number;
+use crate::document::Document;
+use crate::object::{Dict, Name, Object, Stream};
+
+/// Most source pixels an image (or its mask) may have; larger ones are
+/// not drawn.
+const MAX_PIXELS: usize = 1 << 28;
+
+/// A decoded image, ready to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Raster {
+    pub w: usize,
+    pub h: usize,
+    /// Premultiplied RGBA, row-major; or, for a stencil mask, one coverage
+    /// byte per pixel.
+    pub data: Vec<u8>,
+    pub stencil: bool,
+    /// `/Interpolate`: smooth even when enlarged.
+    pub smooth: bool,
+}
+
+impl Raster {
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// Where an image's data is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Data<'a> {
+    Stream(&'a Stream),
+    /// Inline image data (`BI … ID … EI`), still encoded.
+    Inline(&'a [u8]),
+}
+
+/// An image dictionary: an XObject's, or an inline image's with its
+/// abbreviated keys (§8.9.7 table 91).
+#[derive(Clone, Copy)]
+struct Src<'a> {
+    doc: &'a Document,
+    dict: &'a Dict,
+    data: Data<'a>,
+}
+
+impl<'a> Src<'a> {
+    fn get(&self, long: &[u8], short: &[u8]) -> Option<&'a Object> {
+        let o = match self.data {
+            // The abbreviation wins when both are given, as in viewers.
+            Data::Inline(_) => self.dict.get(short).or_else(|| self.dict.get(long)),
+            Data::Stream(_) => self.dict.get(long),
+        }?;
+        self.doc.resolve(o).ok()
+    }
+
+    fn int(&self, long: &[u8], short: &[u8]) -> Option<usize> {
+        let v = number(self.get(long, short)?)?;
+        (v.is_finite() && v >= 0.0).then(|| v.min(1e12) as usize)
+    }
+
+    fn flag(&self, long: &[u8], short: &[u8]) -> bool {
+        matches!(self.get(long, short), Some(Object::Bool(true)))
+    }
+
+    fn nums(&self, long: &[u8], short: &[u8]) -> Option<Vec<f64>> {
+        match self.get(long, short)? {
+            Object::Array(a) => Some(
+                a.iter()
+                    .map(|o| self.doc.resolve(o).ok().and_then(number).unwrap_or(0.0))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Whether an image dictionary is a stencil mask.
+pub(crate) fn is_stencil(doc: &Document, dict: &Dict, data: Data<'_>) -> bool {
+    Src { doc, dict, data }.flag(b"ImageMask", b"IM")
+}
+
+/// An image's samples after its filters.
+struct Samples {
+    w: usize,
+    h: usize,
+    /// Components per pixel, when the data says (JPEG).
+    n: Option<usize>,
+    /// Bits per component, when the data says (JPEG: 8).
+    bpc: Option<usize>,
+    data: Vec<u8>,
+}
+
+/// Names in a `/Filter` or `/DecodeParms` entry, as a list.
+fn list(doc: &Document, o: Option<&Object>) -> Vec<Object> {
+    match o {
+        Some(Object::Array(a)) => a
+            .iter()
+            .map(|o| doc.resolve(o).cloned().unwrap_or(Object::Null))
+            .collect(),
+        Some(Object::Null) | None => Vec::new(),
+        Some(o) => vec![o.clone()],
+    }
+}
+
+/// Decode an image's data: every filter, or the filters ahead of a
+/// trailing `DCTDecode`, then the JPEG. `None` for codecs not handled
+/// yet (#118) and for data that can't be decoded.
+fn samples(src: &Src<'_>, w: usize, h: usize) -> Option<Samples> {
+    let filters = list(src.doc, src.get(b"Filter", b"F"));
+    let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
+    let last = filters.last().and_then(Object::as_name).unwrap_or_default();
+    let codec = match last {
+        b"DCTDecode" | b"DCT" => true,
+        b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF" => return None,
+        _ => false,
+    };
+    let raw: &[u8] = match src.data {
+        Data::Stream(s) => src.doc.raw(s).ok()?,
+        Data::Inline(d) => d,
+    };
+    if !codec {
+        let data = match src.data {
+            Data::Stream(s) => src.doc.decoded(s).ok()?,
+            Data::Inline(_) => {
+                let mut d = Dict::new();
+                d.insert(Name::new(&b"Filter"[..]), Object::Array(filters));
+                d.insert(Name::new(&b"DecodeParms"[..]), Object::Array(parms));
+                src.doc.decode_bytes(raw, &d, 0).ok()?
+            }
+        };
+        return Some(Samples {
+            w,
+            h,
+            n: None,
+            bpc: None,
+            data,
+        });
+    }
+    let k = filters.len().saturating_sub(1);
+    let mut d = Dict::new();
+    d.insert(
+        Name::new(&b"Filter"[..]),
+        Object::Array(filters.get(..k).unwrap_or_default().to_vec()),
+    );
+    d.insert(
+        Name::new(&b"DecodeParms"[..]),
+        Object::Array(parms.get(..k.min(parms.len())).unwrap_or_default().to_vec()),
+    );
+    let jpeg_data = if k == 0 {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
+    };
+    let (jw, jh, n, data) = jpeg(&jpeg_data)?;
+    Some(Samples {
+        w: jw,
+        h: jh,
+        n: Some(n),
+        bpc: Some(8),
+        data,
+    })
+}
+
+/// Decode a JPEG to its own components (gray, RGB or CMYK as stored;
+/// Adobe YCCK becomes CMYK), 8 bits each.
+fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+    let opts = DecoderOptions::default()
+        .set_max_width(65_535)
+        .set_max_height(65_535)
+        .set_strict_mode(false);
+    let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
+    dec.decode_headers().ok()?;
+    let input = dec.input_colorspace()?;
+    let (out, n) = match input {
+        ColorSpace::Luma => (ColorSpace::Luma, 1),
+        ColorSpace::YCbCr | ColorSpace::RGB => (ColorSpace::RGB, 3),
+        ColorSpace::CMYK | ColorSpace::YCCK => {
+            // The decoder can't upsample four subsampled components (it
+            // asserts); only take them when all share one factor.
+            let s = crate::images::jpeg_sampling(raw)?;
+            if s.len() != 4 || s.iter().any(|f| Some(f) != s.first()) {
+                return None;
+            }
+            (input, 4)
+        }
+        _ => return None,
+    };
+    let info = dec.info()?;
+    let (w, h) = (usize::from(info.width), usize::from(info.height));
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
+        return None;
+    }
+    dec.set_options(
+        DecoderOptions::default()
+            .set_max_width(65_535)
+            .set_max_height(65_535)
+            .set_strict_mode(false)
+            .jpeg_set_out_colorspace(out),
+    );
+    let mut px = dec.decode().ok()?;
+    if px.len() != w.checked_mul(h)?.checked_mul(n)? {
+        return None;
+    }
+    if input == ColorSpace::YCCK {
+        // YCbCr of inverted CMY, plus K (as libjpeg's ycck_cmyk_convert).
+        for p in px.as_chunks_mut::<4>().0 {
+            let [y, cb, cr, _] = p.map(f32::from);
+            let (cb, cr) = (cb - 128.0, cr - 128.0);
+            let rgb = [
+                y + 1.402 * cr,
+                y - 0.344_136 * cb - 0.714_136 * cr,
+                y + 1.772 * cb,
+            ];
+            for (o, v) in p.iter_mut().zip(rgb) {
+                *o = !(v.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    Some((w, h, n, px))
+}
+
+/// The largest `bpc`-bit sample value.
+fn max_value(bpc: usize) -> f64 {
+    (2f64).powi(i32::try_from(bpc.min(16)).unwrap_or(16)) - 1.0
+}
+
+/// Unpack one row of `bpc`-bit samples into `out` (missing data is 0).
+fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
+    match bpc {
+        8 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = row.get(i).copied().map_or(0, u16::from);
+            }
+        }
+        16 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let at = i.saturating_mul(2);
+                let hi = row.get(at).copied().unwrap_or(0);
+                let lo = row.get(at.saturating_add(1)).copied().unwrap_or(0);
+                *o = u16::from_be_bytes([hi, lo]);
+            }
+        }
+        _ => {
+            let per = 8usize.checked_div(bpc.clamp(1, 8)).unwrap_or(1);
+            let mask = (1u16 << bpc.clamp(1, 8)).saturating_sub(1);
+            for (i, o) in out.iter_mut().enumerate() {
+                let byte = row
+                    .get(i.checked_div(per).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(0);
+                let slot = i.checked_rem(per).unwrap_or(0);
+                let shift = 8usize
+                    .saturating_sub(bpc.saturating_mul(slot.saturating_add(1)))
+                    .min(7);
+                *o = (u16::from(byte) >> shift) & mask;
+            }
+        }
+    }
+}
+
+/// The `[min, max]` decode range of each component: `/Decode` when it has
+/// two numbers per component, else the space's default (§8.9.5.2).
+fn decode_ranges(
+    given: Option<Vec<f64>>,
+    cs: &ColourSpace,
+    n: usize,
+    bpc: usize,
+) -> Vec<(f64, f64)> {
+    if let Some(d) = given
+        && d.len() >= n.saturating_mul(2)
+    {
+        return d
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(n)
+            .map(|[a, b]| (*a, *b))
+            .collect();
+    }
+    match cs {
+        ColourSpace::Indexed { .. } => {
+            vec![(0.0, max_value(bpc))]
+        }
+        ColourSpace::Lab { range, .. } => {
+            vec![(0.0, 100.0), (range[0], range[1]), (range[2], range[3])]
+        }
+        _ => vec![(0.0, 1.0); n],
+    }
+}
+
+/// A one-component plane (an `/SMask` or an explicit `/Mask`) at its own
+/// size, as 0–255 alpha.
+struct Plane {
+    w: usize,
+    h: usize,
+    a: Vec<u8>,
+}
+
+impl Plane {
+    /// Alpha at image pixel `(x, y)` of a `w × h` image, nearest sample.
+    fn at(&self, x: usize, y: usize, w: usize, h: usize) -> u8 {
+        let px = x.saturating_mul(self.w).checked_div(w).unwrap_or(0);
+        let py = y.saturating_mul(self.h).checked_div(h).unwrap_or(0);
+        self.a
+            .get(py.saturating_mul(self.w).saturating_add(px))
+            .copied()
+            .unwrap_or(255)
+    }
+}
+
+/// Read a mask image into a plane. A soft mask's gray values are its
+/// alpha; a stencil (`/Mask` stream) paints where its decoded sample is 0.
+fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
+    let src = Src {
+        doc,
+        dict: &s.dict,
+        data: Data::Stream(s),
+    };
+    let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
+        return None;
+    }
+    let smp = samples(&src, w, h)?;
+    let (w, h) = (smp.w, smp.h);
+    let bpc = if stencil {
+        1
+    } else {
+        smp.bpc.or(src.int(b"BitsPerComponent", b"BPC"))?
+    };
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) || smp.n.is_some_and(|n| n != 1) {
+        return None;
+    }
+    let max = max_value(bpc);
+    let (d0, d1) = decode_ranges(src.nums(b"Decode", b"D"), &ColourSpace::Gray, 1, bpc)
+        .first()
+        .copied()
+        .unwrap_or((0.0, 1.0));
+    let row_bytes = w.saturating_mul(bpc).div_ceil(8);
+    let mut vals = vec![0u16; w];
+    let mut a = Vec::new();
+    a.try_reserve_exact(w.saturating_mul(h)).ok()?;
+    for y in 0..h {
+        let start = y.saturating_mul(row_bytes);
+        unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+        for v in &vals {
+            let d = d0 + f64::from(*v) * (d1 - d0) / max;
+            a.push(if stencil {
+                if d < 0.5 { 255 } else { 0 }
+            } else {
+                (d.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            });
+        }
+    }
+    Some(Plane { w, h, a })
+}
+
+/// How a sample's components become sRGB.
+enum Conv {
+    /// One component of at most 8 bits: a table by sample value.
+    Table(Vec<[u8; 3]>),
+    /// Decoded components through the colour space, remembering the last
+    /// pixel (flat areas repeat).
+    Space {
+        ranges: Vec<(f64, f64)>,
+        max: f64,
+        last: Option<(Vec<u16>, [u8; 3])>,
+    },
+}
+
+fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
+    let c = cs
+        .to_device(comps)
+        .map_or([0.0; 3], super::colour::DeviceColour::to_srgb);
+    c.map(|v| (v * 255.0 + 0.5) as u8)
+}
+
+impl Conv {
+    fn new(cs: &ColourSpace, ranges: Vec<(f64, f64)>, bpc: usize) -> Conv {
+        let max = max_value(bpc);
+        if ranges.len() == 1 && bpc <= 8 {
+            let (d0, d1) = ranges.first().copied().unwrap_or((0.0, 1.0));
+            let n = 1usize << bpc;
+            let table = (0..n)
+                .map(|v| to_rgb8(cs, &[d0 + v as f64 * (d1 - d0) / max]))
+                .collect();
+            return Conv::Table(table);
+        }
+        Conv::Space {
+            ranges,
+            max,
+            last: None,
+        }
+    }
+
+    fn rgb(&mut self, cs: &ColourSpace, px: &[u16]) -> [u8; 3] {
+        match self {
+            Conv::Table(t) => px
+                .first()
+                .and_then(|v| t.get(usize::from(*v)))
+                .copied()
+                .unwrap_or([0; 3]),
+            Conv::Space { ranges, max, last } => {
+                if let Some((k, c)) = last
+                    && k.as_slice() == px
+                {
+                    return *c;
+                }
+                let mut comps = [0.0f64; 32];
+                for ((o, v), (d0, d1)) in comps.iter_mut().zip(px).zip(ranges.iter()) {
+                    *o = d0 + f64::from(*v) * (d1 - d0) / *max;
+                }
+                let c = to_rgb8(cs, comps.get(..px.len()).unwrap_or_default());
+                match last {
+                    Some((k, lc)) => {
+                        k.clear();
+                        k.extend_from_slice(px);
+                        *lc = c;
+                    }
+                    None => *last = Some((px.to_vec(), c)),
+                }
+                c
+            }
+        }
+    }
+}
+
+/// Integer box-filter factors that bring a `w × h` image down to no less
+/// than `fw × fh` device pixels, raised further until the raster fits in
+/// `budget` bytes. `None` when even a 1×1 raster wouldn't.
+fn reduction(
+    w: usize,
+    h: usize,
+    fit: Option<(f64, f64)>,
+    chans: usize,
+    budget: usize,
+) -> Option<(usize, usize)> {
+    let factor = |n: usize, f: f64| -> usize {
+        if f.is_finite() && f > 0.0 {
+            ((n as f64 / f.max(1.0)).floor() as usize).clamp(1, n.max(1))
+        } else {
+            1
+        }
+    };
+    let (mut fx, mut fy) = match fit {
+        Some((fw, fh)) => (factor(w, fw), factor(h, fh)),
+        None => (1, 1),
+    };
+    loop {
+        let bytes = w
+            .div_ceil(fx)
+            .saturating_mul(h.div_ceil(fy))
+            .saturating_mul(chans);
+        if bytes <= budget {
+            return Some((fx, fy));
+        }
+        if fx >= w && fy >= h {
+            return None;
+        }
+        fx = fx.saturating_mul(2).min(w.max(1));
+        fy = fy.saturating_mul(2).min(h.max(1));
+    }
+}
+
+/// Decode an image for drawing. `fit` is the size it's drawn at in device
+/// pixels (width, height), when known; `budget` bounds the raster's bytes.
+/// `None` when it can't or shouldn't be drawn.
+pub(crate) fn load(
+    doc: &Document,
+    dict: &Dict,
+    data: Data<'_>,
+    res: Option<&Dict>,
+    fit: Option<(f64, f64)>,
+    budget: usize,
+) -> Option<Raster> {
+    let src = Src { doc, dict, data };
+    let stencil = src.flag(b"ImageMask", b"IM");
+    let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
+        return None;
+    }
+    let smp = samples(&src, w, h)?;
+    let (w, h) = (smp.w, smp.h);
+    let bpc = if stencil {
+        1
+    } else {
+        smp.bpc.or(src.int(b"BitsPerComponent", b"BPC"))?
+    };
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    let cs = if stencil {
+        ColourSpace::Gray
+    } else {
+        let given = src
+            .get(b"ColorSpace", b"CS")
+            .map(|o| ColourSpace::resolve(doc, o, res));
+        match (given, smp.n) {
+            (Some(cs), Some(n)) if cs.components() != n => ColourSpace::by_components(n),
+            (Some(cs), _) => cs,
+            (None, Some(n)) => ColourSpace::by_components(n),
+            (None, None) => return None,
+        }
+    };
+    let n = cs.components();
+    if n == 0 || n > 32 {
+        return None;
+    }
+    let ranges = decode_ranges(src.nums(b"Decode", b"D"), &cs, n, bpc);
+    let smooth = src.flag(b"Interpolate", b"I");
+    let chans = if stencil { 1 } else { 4 };
+    let (fx, fy) = reduction(w, h, fit, chans, budget)?;
+    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
+
+    // Alpha: a soft mask, else an explicit mask, else a colour key.
+    let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
+    if !stencil && let Data::Stream(_) = data {
+        if let Some(Object::Stream(s)) = src.get(b"SMask", b"SMask") {
+            soft = plane(doc, s, false);
+            matte = doc
+                .resolve(s.dict.get(b"Matte").unwrap_or(&Object::Null))
+                .ok()
+                .and_then(|o| match o {
+                    Object::Array(a) => {
+                        let v: Vec<f64> = a.iter().filter_map(number).collect();
+                        (v.len() == n).then(|| to_rgb8(&cs, &v))
+                    }
+                    _ => None,
+                });
+        }
+        if soft.is_none() {
+            match src.get(b"Mask", b"Mask") {
+                Some(Object::Stream(s)) => hard = plane(doc, s, true),
+                Some(Object::Array(a)) => {
+                    let v: Vec<u32> = a
+                        .iter()
+                        .filter_map(|o| number(doc.resolve(o).ok()?))
+                        .map(|v| v.clamp(0.0, 65_535.0) as u32)
+                        .collect();
+                    if v.len() >= n.saturating_mul(2) {
+                        key = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
+    let mut vals = vec![0u16; w.saturating_mul(n)];
+    let mut conv = Conv::new(&cs, ranges.clone(), bpc);
+    let mut out = Vec::new();
+    out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
+        .ok()?;
+    let mut acc = vec![0u32; ow.saturating_mul(chans)];
+    let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
+    let mut rows = 0u32;
+    for y in 0..h {
+        let start = y.saturating_mul(row_bytes);
+        unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+        for x in 0..w {
+            let px = vals
+                .get(x.saturating_mul(n)..x.saturating_add(1).saturating_mul(n))
+                .unwrap_or_default();
+            let ox = x.checked_div(fx).unwrap_or(0);
+            if stencil {
+                // Painted where the decoded sample is 0 (§8.9.6.2).
+                let v = f64::from(px.first().copied().unwrap_or(0));
+                let a: u32 = if s0 + v * (s1 - s0) < 0.5 { 255 } else { 0 };
+                if let Some(c) = acc.get_mut(ox) {
+                    *c = c.saturating_add(a);
+                }
+                continue;
+            }
+            let mut a: u8 = 255;
+            if let Some(p) = &soft {
+                a = p.at(x, y, w, h);
+            } else if let Some(p) = &hard {
+                a = p.at(x, y, w, h);
+            } else if let Some(k) = &key {
+                let masked = px.iter().zip(k.as_chunks::<2>().0).all(|(v, [lo, hi])| {
+                    let v = u32::from(*v);
+                    *lo <= v && v <= *hi
+                });
+                if masked {
+                    a = 0;
+                }
+            }
+            if a == 0 {
+                continue;
+            }
+            let mut rgb = conv.rgb(&cs, px);
+            if let Some(m) = matte
+                && a < 255
+            {
+                // Undo premultiplication against the matte (§11.6.5.3).
+                let af = f32::from(a) / 255.0;
+                for (c, m) in rgb.iter_mut().zip(m) {
+                    let (cf, mf) = (f32::from(*c), f32::from(m));
+                    *c = (mf + (cf - mf) / af).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            let a32 = u32::from(a);
+            let at = ox.saturating_mul(4);
+            if let Some(c) = acc.get_mut(at..at.saturating_add(4)) {
+                for (d, v) in c.iter_mut().zip(rgb) {
+                    *d = d
+                        .saturating_add(u32::from(v).saturating_mul(a32).saturating_add(127) / 255);
+                }
+                if let Some(d) = c.get_mut(3) {
+                    *d = d.saturating_add(a32);
+                }
+            }
+        }
+        rows = rows.saturating_add(1);
+        let next = y.saturating_add(1);
+        if next.checked_rem(fy) == Some(0) || next == h {
+            for (i, v) in acc.iter_mut().enumerate() {
+                let ox = i.checked_div(chans).unwrap_or(0);
+                let cols = fx.min(w.saturating_sub(ox.saturating_mul(fx))).max(1);
+                let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
+                let avg = v.saturating_add(count / 2).checked_div(count).unwrap_or(0);
+                out.push(avg.min(255) as u8);
+                *v = 0;
+            }
+            rows = 0;
+        }
+    }
+    Some(Raster {
+        w: ow,
+        h: oh,
+        data: out,
+        stencil,
+        smooth,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacks() {
+        let mut out = [0u16; 8];
+        unpack(&[0b1010_0001], 1, &mut out);
+        assert_eq!(out, [1, 0, 1, 0, 0, 0, 0, 1]);
+        let mut out = [0u16; 3];
+        unpack(&[0x1F, 0xC0], 4, &mut out);
+        assert_eq!(out, [1, 15, 12]);
+        let mut out = [0u16; 4];
+        unpack(&[0b1110_0100], 2, &mut out);
+        assert_eq!(out, [3, 2, 1, 0]);
+        let mut out = [0u16; 2];
+        unpack(&[0x12, 0x34, 0xAB], 16, &mut out);
+        assert_eq!(out, [0x1234, 0xAB00]);
+    }
+
+    #[test]
+    fn reductions() {
+        // A 3000-pixel-wide scan drawn 100 pixels wide: whole multiples.
+        assert_eq!(
+            reduction(3000, 4000, Some((100.0, 120.0)), 4, 1 << 30),
+            Some((30, 33))
+        );
+        // Enlarged: kept.
+        assert_eq!(
+            reduction(10, 10, Some((500.0, 500.0)), 4, 1 << 30),
+            Some((1, 1))
+        );
+        // Over budget: halved until it fits.
+        assert_eq!(reduction(100, 100, None, 4, 10_000), Some((2, 2)));
+        assert_eq!(reduction(100, 100, None, 4, 0), None);
+    }
+}

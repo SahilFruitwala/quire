@@ -127,7 +127,8 @@ fn image_of(doc: &Document) -> (i64, i64, Vec<u8>, usize) {
                         zune_core::colorspace::ColorSpace::RGB
                     },
                 );
-                let mut d = zune_jpeg::JpegDecoder::new_with_options(raw, opts);
+                let mut d =
+                    zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
                 d.decode().unwrap().len()
             } else {
                 doc.decoded(s).unwrap().len()
@@ -272,7 +273,7 @@ fn cmyk_flate_and_jpeg_are_recompressed_as_cmyk() {
     let (_, raw) = decode_stream(&doc);
     let opts = zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::CMYK);
-    let got = zune_jpeg::JpegDecoder::new_with_options(&raw, opts)
+    let got = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(&raw), opts)
         .decode()
         .unwrap();
     // Stored samples follow the source (averaged 2x2), not their inverse.

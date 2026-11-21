@@ -906,7 +906,7 @@ fn int(n: usize) -> Object {
 
 /// Sampling factors (`H << 4 | V`) of each component in a JPEG's frame
 /// header.
-fn jpeg_sampling(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn jpeg_sampling(raw: &[u8]) -> Option<Vec<u8>> {
     let mut i = 2usize;
     while let (Some(&0xFF), Some(&m)) = (raw.get(i), raw.get(i.saturating_add(1))) {
         if m == 0xFF {
@@ -951,12 +951,12 @@ pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Optio
             return None;
         }
     }
-    let mut dec = JpegDecoder::new_with_options(raw, opts);
+    let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
     dec.decode_headers().ok()?;
     // Gray, YCbCr/RGB, or CMYK stored as is (no Adobe colour transform).
     // CMYK comes back as the stored samples, which PDF readers take as is
     // too; YCCK is not decoded.
-    match dec.get_input_colorspace()? {
+    match dec.input_colorspace()? {
         ColorSpace::Luma if comps == 1 => {}
         ColorSpace::YCbCr | ColorSpace::RGB if comps == 3 => {}
         ColorSpace::CMYK if comps == 4 => {}

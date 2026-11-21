@@ -7,8 +7,9 @@
 //! [`MAX_FORM_DEPTH`] deep, clipped to `/BBox`), and text (#115): text
 //! state and positioning, every render mode (clipping ones add the glyphs
 //! to the clip at `ET`), embedded fonts through [`RenderFont`] and Type 3
-//! glyph procedures. Images, inline images, shadings and patterns are
-//! skipped for now.
+//! glyph procedures, and images (#117): image XObjects and inline images,
+//! stencil masks painted in the fill colour, decoded at the size they're
+//! drawn ([`super::image`]). Shadings and patterns are skipped for now.
 //!
 //! Lenient (D10, D14): bad operands skip the operator; a content stream
 //! that can't be decoded ends the page there, as viewers do.
@@ -18,11 +19,12 @@ use std::rc::Rc;
 
 use super::colour::ColourSpace;
 use super::fonts::{FontSet, RenderFont};
+use super::image::{self, Data, Raster};
 use super::path::Path;
 use super::raster::FillRule;
 use super::stroke::{Cap, Join, StrokeStyle};
 use super::{Device, Paint};
-use crate::content::{MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse};
+use crate::content::{InlineImage, MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse};
 use crate::document::Document;
 use crate::error::Result;
 use crate::object::{Dict, ObjId, Object};
@@ -30,6 +32,8 @@ use crate::pagetree::Page;
 
 /// Saved graphics states beyond this are not kept (their `Q` is ignored).
 const MAX_STATE_DEPTH: usize = 256;
+/// Most bytes of decoded images kept for reuse on a page.
+const MAX_IMAGE_CACHE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct GState {
@@ -121,6 +125,8 @@ pub(crate) fn run_page(
         active: HashSet::new(),
         fonts: HashMap::new(),
         sub_fonts,
+        images: HashMap::new(),
+        image_bytes: 0,
     };
     it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
 }
@@ -166,6 +172,10 @@ struct Interp<'a> {
     fonts: HashMap<ObjId, Rc<RenderFont>>,
     /// Substitutes for fonts that aren't embedded (#116).
     sub_fonts: &'a FontSet,
+    /// Decoded image XObjects, by object and drawn size in pixels.
+    images: HashMap<(ObjId, u64, u64), Rc<Raster>>,
+    /// Bytes held by `images`.
+    image_bytes: usize,
 }
 
 impl Interp<'_> {
@@ -426,8 +436,13 @@ impl Interp<'_> {
                             .and_then(|x| x.get(name.as_bytes()))
                             .cloned();
                         if let Some(xo) = xo {
-                            self.form(&xo, res, gs, depth)?;
+                            self.xobject(&xo, res, gs, depth)?;
                         }
+                    }
+                }
+                b"BI" => {
+                    if let Op::InlineImage(ii) = op {
+                        self.inline_image(ii, res, gs)?;
                     }
                 }
                 _ => {}
@@ -712,7 +727,116 @@ impl Interp<'_> {
         }
     }
 
-    /// Run a form XObject (images and others are skipped for now).
+    /// Draw an XObject: a form or an image.
+    fn xobject(
+        &mut self,
+        xo: &Object,
+        parent: Option<&Dict>,
+        gs: &GState,
+        depth: usize,
+    ) -> Result<()> {
+        let doc = self.doc;
+        let Ok(Object::Stream(s)) = doc.resolve(xo) else {
+            return Ok(());
+        };
+        let subtype = s
+            .dict
+            .get(b"Subtype")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(Object::as_name);
+        match subtype {
+            Some(b"Image") => {
+                let fit = self.fit(gs);
+                let key = xo.as_ref_id().map(|id| {
+                    let (w, h) = fit.unwrap_or((0.0, 0.0));
+                    (
+                        id,
+                        w.round().clamp(0.0, 1e15) as u64,
+                        h.round().clamp(0.0, 1e15) as u64,
+                    )
+                });
+                let raster = match key.and_then(|k| self.images.get(&k)) {
+                    Some(r) => Some(Rc::clone(r)),
+                    None => {
+                        let r = self
+                            .load_image(&s.dict, Data::Stream(s), parent, gs)
+                            .map(Rc::new);
+                        if let (Some(k), Some(r)) = (key, &r)
+                            && r.bytes() <= MAX_IMAGE_CACHE
+                        {
+                            if self.image_bytes.saturating_add(r.bytes()) > MAX_IMAGE_CACHE {
+                                self.images.clear();
+                                self.image_bytes = 0;
+                            }
+                            self.image_bytes = self.image_bytes.saturating_add(r.bytes());
+                            self.images.insert(k, Rc::clone(r));
+                        }
+                        r
+                    }
+                };
+                match raster {
+                    Some(r) => self.draw_image(&r, gs),
+                    None => Ok(()),
+                }
+            }
+            Some(b"Form") => self.form(xo, parent, gs, depth),
+            _ => Ok(()),
+        }
+    }
+
+    fn inline_image(&mut self, ii: &InlineImage, res: Option<&Dict>, gs: &GState) -> Result<()> {
+        match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs) {
+            Some(r) => self.draw_image(&Rc::new(r), gs),
+            None => Ok(()),
+        }
+    }
+
+    /// The device size, in pixels, of the unit square the CTM maps.
+    fn fit(&self, gs: &GState) -> Option<(f64, f64)> {
+        let m = concat(&gs.ctm, &self.dev.pixel_matrix()?);
+        Some((m[0].hypot(m[1]), m[2].hypot(m[3])))
+    }
+
+    /// Decode an image within what the render limit leaves, freeing the
+    /// cache first if that's what it takes.
+    fn load_image(
+        &mut self,
+        dict: &Dict,
+        data: Data<'_>,
+        res: Option<&Dict>,
+        gs: &GState,
+    ) -> Option<Raster> {
+        let fit = self.fit(gs);
+        // A stencil mask in a pattern colour isn't drawn yet (#120); skip
+        // decoding it.
+        if gs.paint(false).is_none() && image::is_stencil(self.doc, dict, data) {
+            return None;
+        }
+        let spare = self.dev.spare_bytes();
+        let budget = spare.saturating_sub(self.image_bytes);
+        if let Some(r) = image::load(self.doc, dict, data, res, fit, budget) {
+            return Some(r);
+        }
+        if self.image_bytes == 0 {
+            return None;
+        }
+        self.images.clear();
+        self.image_bytes = 0;
+        image::load(self.doc, dict, data, res, fit, spare)
+    }
+
+    fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {
+        if r.stencil {
+            match gs.paint(false) {
+                Some(p) => self.dev.fill_image_mask(r, &gs.ctm, &p),
+                None => Ok(()),
+            }
+        } else {
+            self.dev.fill_image(r, &gs.ctm, gs.fill_alpha)
+        }
+    }
+
+    /// Run a form XObject.
     fn form(
         &mut self,
         xo: &Object,

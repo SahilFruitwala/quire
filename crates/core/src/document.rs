@@ -611,6 +611,13 @@ impl Document {
             // Offsets in warnings refer to this document's bytes.
             StreamData::Owned { .. } | StreamData::Shared { .. } => 0,
         };
+        self.decode_bytes(raw, &stream.dict, offset)
+    }
+
+    /// Decode `raw` by the filters `dict` lists, under the same limits as
+    /// [`Document::decoded`]. Image code uses it for inline images and for
+    /// the filters ahead of an image codec.
+    pub(crate) fn decode_bytes(&self, raw: &[u8], dict: &Dict, offset: usize) -> Result<Vec<u8>> {
         let remaining = self
             .limits
             .max_total_decoded
@@ -618,7 +625,7 @@ impl Document {
         let per_stream = self.limits.max_stream_decoded;
         let cap = per_stream.min(remaining);
         let mut local = self.local_diag();
-        let res = filters::decode(raw, &stream.dict, cap, offset, &mut local);
+        let res = filters::decode(raw, dict, cap, offset, &mut local);
         self.diag.borrow_mut().merge(local);
         // Unfiltered data is not capped by the filter chain; check here.
         let res = res.and_then(|out| {

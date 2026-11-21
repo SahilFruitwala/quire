@@ -3,8 +3,9 @@
 //! a page's content stream (so operators reach the interpreter directly),
 //! as an embedded font program of each kind (so the TrueType, CFF and
 //! Type 1 parsers and charstring interpreters see it), as a substitute font
-//! for fonts that aren't embedded (#116), and as a whole document whose
-//! first page is rendered.
+//! for fonts that aren't embedded (#116), as image data under several
+//! image dictionaries (#117), and as a whole document whose first page is
+//! rendered.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, FontSet, FontSlot, OpenOptions, RenderOptions};
 
@@ -72,6 +73,34 @@ fn font_page(font: &[u8], kind: &str, key: &str, sub: &str) -> Vec<u8> {
     ])
 }
 
+/// Image dictionaries the input is filed under as data (#117).
+const IMAGE_DICTS: &[&str] = &[
+    "/Width 7 /Height 5 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+    "/Width 9 /Height 3 /ColorSpace [/Indexed /DeviceRGB 3 <ff0000 00ff00 0000ff ffffff>] /BitsPerComponent 2 /Mask [1 2]",
+    "/Width 5 /Height 4 /ColorSpace /DeviceCMYK /BitsPerComponent 16 /Decode [1 0 0 1 1 0 0 1] /Interpolate true",
+    "/Width 33 /Height 9 /ImageMask true /Decode [1 0]",
+    "/Width 6 /Height 6 /ColorSpace /DeviceGray /BitsPerComponent 4 /Mask 6 0 R",
+    "/Width 300 /Height 200 /ColorSpace /DeviceRGB /BitsPerComponent 1",
+    "/Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+    "/Width 8 /Height 8 /ColorSpace /DeviceN /BitsPerComponent 8 /Filter /FlateDecode",
+];
+
+/// A page drawing the input as an image enlarged, reduced, rotated and as
+/// an inline image; the input is also object 6, a soft or stencil mask.
+fn image_page(data: &[u8], dict: &str) -> Vec<u8> {
+    let content = b"q 60 0 0 40 2 4 cm /I Do Q q 3 0 0 2 5 5 cm /I Do Q q 20 20 -20 20 30 0 cm /I Do Q \
+                    q 50 0 0 30 0 0 cm BI /W 4 /H 4 /CS /G /BPC 8 /F /AHx ID 00ff00ff00ff00ff00ff> EI Q";
+    let obj = |d: &str| [format!("<<{d} /Length {}>>\nstream\n", data.len()).into_bytes(), data.to_vec(), b"\nendstream".to_vec()].concat();
+    pdf(&[
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Contents 4 0 R /Resources <</XObject <</I 5 0 R>>>>>>".to_vec(),
+        format!("<</Length {}>>\nstream\n{}\nendstream", content.len(), String::from_utf8_lossy(content)).into_bytes(),
+        obj(&format!("/Type /XObject /Subtype /Image {dict}")),
+        obj("/Type /XObject /Subtype /Image /Width 7 /Height 5 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [0.5 0.5 0.5]"),
+    ])
+}
+
 fn page_with(content: &[u8]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
@@ -118,6 +147,11 @@ fuzz_target!(|data: &[u8]| {
         ("Type0", "FontFile3", "/Subtype /CIDFontType0C"),
     ] {
         if let Ok(doc) = Document::open(font_page(data, kind, key, sub), OpenOptions::default()) {
+            let _ = doc.render_page(0, &opts);
+        }
+    }
+    for dict in IMAGE_DICTS {
+        if let Ok(doc) = Document::open(image_page(data, dict), OpenOptions::default()) {
             let _ = doc.render_page(0, &opts);
         }
     }

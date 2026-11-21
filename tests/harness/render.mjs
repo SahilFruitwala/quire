@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Render gate, first stage (D62, #113, #114). Quire's `renderPage` against
 // pdf.js (black box, D7) at scale 2, with pixelmatch (threshold 0.1):
-//  1. fixtures: vector-only pages built here (fills, strokes, caps, joins,
-//     dashes, curves, clips, forms, alpha, colour spaces); each must differ
+//  1. fixtures: pages built here (fills, strokes, caps, joins, dashes,
+//     curves, clips, forms, alpha, colour spaces, images); each must differ
 //     on at most --max-diff % of pixels;
 //  2. corpus: the first pages of every tier-A/B file (or tier C). Every
 //     page must render without throwing. Pages whose pdf.js operator list
@@ -11,7 +11,9 @@
 //     text, all of it in embedded fonts (#115), are gated at
 //     --max-text-diff %; pages with text in fonts that aren't embedded,
 //     drawn by Quire with the quire-fonts substitutes (#116) and by pdf.js
-//     with its standard fonts, are gated at --max-substitute-diff %.
+//     with its standard fonts, are gated at --max-substitute-diff %;
+//     pages that add images (#117) are gated at --max-image-diff %, in
+//     files with no JPX, JBIG2 or CCITT data (#118).
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
@@ -41,6 +43,7 @@ const { values: args } = parseArgs({
     "max-corpus-diff": { type: "string", default: "2" },
     "max-text-diff": { type: "string", default: "2" },
     "max-substitute-diff": { type: "string", default: "4" },
+    "max-image-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -49,6 +52,7 @@ const maxDiff = Number(args["max-diff"]);
 const maxCorpusDiff = Number(args["max-corpus-diff"]);
 const maxTextDiff = Number(args["max-text-diff"]);
 const maxSubstituteDiff = Number(args["max-substitute-diff"]);
+const maxImageDiff = Number(args["max-image-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -57,6 +61,18 @@ const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const DESIGN_ONLY = new Map([
   ["OverlappingGlyphClipping.pdf", "Times-Bold at 500 pt (Foxit Serif vs Liberation Serif)"],
   ["CutHereExample.pdf", "one ZapfDingbats glyph at 88 pt (Foxit vs Noto Sans Symbols 2)"],
+]);
+
+/**
+ * Image pages whose differences come from something other than drawing
+ * images; reported, but not gated or counted.
+ */
+const NOT_IMAGES = new Map([
+  ["cmyk-image.pdf", "CMYK photo: naive CMYK → sRGB until colour management (#119)"],
+  ["UnknownFilter-ICC.pdf", "an ICC space whose profile has an unknown filter: pdf.js uses /Alternate (#119)"],
+  ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
+  ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
+  ["utf16LE-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
 ]);
 
 /**
@@ -90,24 +106,33 @@ async function pdfjsPixels(page, w, h) {
 }
 
 const textOps = new Set([OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText]);
-const notPaths = new Set([
+const imageOps = new Set([
   OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject,
   OPS.paintInlineImageXObjectGroup, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectRepeat,
-  OPS.paintImageMaskXObjectGroup, OPS.paintSolidColorImageMask, OPS.shadingFill,
-  OPS.beginGroup, OPS.paintJpegXObject, OPS.beginAnnotation,
+  OPS.paintImageMaskXObjectGroup, OPS.paintSolidColorImageMask, OPS.paintJpegXObject,
 ].filter((v) => v !== undefined));
+const notDrawn = new Set([OPS.shadingFill, OPS.beginGroup, OPS.beginAnnotation].filter((v) => v !== undefined));
+/** Image codecs Quire doesn't decode yet (#118). Image dictionaries are
+ * stream dictionaries, never inside object streams, so a byte scan finds
+ * them; inline images use the abbreviation. */
+const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
 
 /**
  * How pdf.js draws the page: "paths" (paths alone), "text" (paths and
  * text, every font embedded), "substitute" (some text in fonts that aren't
- * embedded, all of them simple), or null (anything else; not compared).
+ * embedded, all of them simple), "image" (any of those plus images, when
+ * `images` allows them), or null (anything else; not compared).
  */
-async function classify(page) {
+async function classify(page, images) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false;
+  let text = false, missing = false, image = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
-    if (notPaths.has(fn)) return null;
+    if (notDrawn.has(fn)) return null;
+    if (imageOps.has(fn)) {
+      if (!images) return null;
+      image = true;
+    }
     if (textOps.has(fn)) text = true;
     if (fn === OPS.setFont) {
       let f;
@@ -123,7 +148,7 @@ async function classify(page) {
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") return null; // pattern
     if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
   }
-  return missing ? "substitute" : text ? "text" : "paths";
+  return image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
@@ -155,6 +180,12 @@ function build(content, { resources = "", extra = [], box = "0 0 200 120" } = {}
   return new Uint8Array(Buffer.from(out, "latin1"));
 }
 
+/** An image XObject with ASCIIHex data. */
+function imageObj(dict, hex) {
+  const data = hex.replace(/ /g, "") + ">";
+  return `<</Type /XObject /Subtype /Image ${dict} /Filter /ASCIIHexDecode /Length ${data.length}>>\nstream\n${data}\nendstream`;
+}
+
 const fixtures = {
   "fill-rects": build("1 0 0 rg 10 10 80 40 re f 0 0 1 rg 50 30 100 60 re f 0 0.5 0 rg 120 5 70 110 re f"),
   "fill-rules": build("0 g 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f 1 0 0 rg 0 0 0 0 re 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f*"),
@@ -178,6 +209,34 @@ const fixtures = {
   }),
   "rotated-page": build("1 0 0 rg 10 10 80 40 re f 0 g 4 w 0 0 m 200 120 l S", { resources: "/Rotate 90" }),
   "cropped": build("0 0 1 rg 0 0 200 120 re f 1 0 0 rg 60 30 80 60 re f", { resources: "/CropBox [50 20 150 100]" }),
+  // Images (#117), each as ASCIIHex: a 4 × 2 RGB image enlarged (nearest
+  // samples), a 1-bit stencil in the fill colour, a soft mask, a rotated
+  // image, an inline Indexed image, and a 64 × 64 gradient reduced.
+  "image-rgb": build("q 160 0 0 80 20 20 cm /Im Do Q", {
+    resources: "/Resources <</XObject <</Im 5 0 R>>>>",
+    extra: [imageObj("/Width 4 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", "ff0000 00ff00 0000ff ffff00 00ffff ff00ff 000000 ffffff")],
+  }),
+  "image-stencil": build("0 0.5 0 rg q 160 0 0 80 20 20 cm /Im Do Q", {
+    resources: "/Resources <</XObject <</Im 5 0 R>>>>",
+    extra: [imageObj("/Width 8 /Height 4 /ImageMask true", "a5 5a 0f f0")],
+  }),
+  "image-smask": build("0 0 1 rg 0 0 100 120 re f q 160 0 0 80 20 20 cm /Im Do Q", {
+    resources: "/Resources <</XObject <</Im 5 0 R>>>>",
+    extra: [
+      imageObj("/Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R", "ff0000 ff0000 ff0000 ff0000"),
+      imageObj("/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", "ff 80 00 ff"),
+    ],
+  }),
+  "image-rotated": build("q 60 60 -60 60 100 0 cm /Im Do Q", {
+    resources: "/Resources <</XObject <</Im 5 0 R>>>>",
+    extra: [imageObj("/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", "00 ff ff 00")],
+  }),
+  "image-inline": build("q 160 0 0 80 20 20 cm BI /W 4 /H 1 /CS [/I /RGB 3 <ff0000 00ff00 0000ff 808080>] /BPC 2 /F /AHx ID 1b> EI Q"),
+  "image-reduced": build("q 100 0 0 100 10 10 cm /Im Do Q q 12 0 0 12 150 50 cm /Im Do Q", {
+    resources: "/Resources <</XObject <</Im 5 0 R>>>>",
+    extra: [imageObj("/Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+      Array.from({ length: 64 * 64 }, (_, i) => ((i % 64) * 4).toString(16).padStart(2, "0")).join(""))],
+  }),
 };
 
 let failed = 0;
@@ -207,6 +266,7 @@ const kinds = {
   paths: { diffs: [], over: 0, max: maxCorpusDiff },
   text: { diffs: [], over: 0, max: maxTextDiff },
   substitute: { diffs: [], over: 0, max: maxSubstituteDiff },
+  image: { diffs: [], over: 0, max: maxImageDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
@@ -230,13 +290,18 @@ for (const f of files) {
     doc = await load(new Uint8Array(bytes));
     plain = await load(new Uint8Array(bytes), false);
   } catch { pdf.free(); continue; }
+  const images = !undecoded.test(bytes.toString("latin1"));
   for (let i = 0; i < n; i++) {
     let kind;
-    try { kind = await classify(await plain.getPage(i + 1)); } catch { continue; }
+    try { kind = await classify(await plain.getPage(i + 1), images); } catch { continue; }
     if (!kind) continue;
     let pct;
     try { pct = await compare(bytes, doc, i); } catch { continue; }
     const k = kinds[kind];
+    if (kind === "image" && NOT_IMAGES.has(basename(f))) {
+      console.log(`  known image ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${NOT_IMAGES.get(basename(f))})`);
+      continue;
+    }
     k.diffs.push(pct);
     const max = kind === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : k.max;
     if (pct > max) {

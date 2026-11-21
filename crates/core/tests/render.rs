@@ -371,3 +371,289 @@ fn substitute_font_set_rejects_non_fonts() {
     assert_eq!(e.kind, ErrorKind::InvalidArgument);
     assert!(fonts.is_empty());
 }
+
+// ---- images (#117) ---------------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    s.push('>');
+    s
+}
+
+/// An image XObject (object 5) over the whole 100 × 50 page, with `dict`
+/// entries and `data` written as ASCIIHex ahead of `filter`, and more
+/// objects from 6.
+fn image_doc(dict: &str, filter: &str, data: &[u8], extra: &[String]) -> Document {
+    let mut objs = vec![stream(
+        &format!("/Type /XObject /Subtype /Image /Filter [/AHx {filter}] {dict}"),
+        &hex(data),
+    )];
+    objs.extend_from_slice(extra);
+    doc(
+        "/Resources <</XObject <</Im 5 0 R>>>>",
+        "q 100 0 0 50 0 0 cm /Im Do Q",
+        &objs,
+    )
+}
+
+#[test]
+fn images_in_colour_spaces_and_depths() {
+    // 2 × 2 RGB, 8 bits: row 0 (top) red, green; row 1 blue, white.
+    let rgb = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+    let d = image_doc(
+        "/Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        "",
+        &rgb,
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 12), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 25, 37), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 75, 37), [255, 255, 255, 255]);
+    // Enlarged 50×: the nearest sample, so the edge between pixels is sharp.
+    assert_eq!(px(&p, 49, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]);
+
+    // 1-bit gray, a row padded to a byte: 1 0 / 0 1.
+    let d = image_doc(
+        "/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1",
+        "",
+        &[0x80, 0x40],
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 12), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 12), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 37), [255, 255, 255, 255]);
+
+    // The same with /Decode [1 0] inverts.
+    let d = image_doc(
+        "/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Decode [1 0]",
+        "",
+        &[0x80, 0x40],
+        &[],
+    );
+    assert_eq!(px(&render(&d), 25, 12), [0, 0, 0, 255]);
+
+    // 4-bit Indexed: index 1 then 0.
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceRGB 1 <0000ff ffff00>] /BitsPerComponent 4",
+        "",
+        &[0x10],
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 255, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [0, 0, 255, 255]);
+
+    // 16-bit gray: half, then full.
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 16",
+        "",
+        &[0x80, 0x00, 0xff, 0xff],
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25)[0], 128);
+    assert_eq!(px(&p, 75, 25)[0], 255);
+
+    // CMYK: cyan.
+    let d = image_doc(
+        "/Width 1 /Height 1 /ColorSpace /DeviceCMYK /BitsPerComponent 8",
+        "",
+        &[255, 0, 0, 0],
+        &[],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [0, 255, 255, 255]);
+
+    // Short data: the missing samples are 0.
+    let d = image_doc(
+        "/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "",
+        &[255],
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 12), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 37), [0, 0, 0, 255]);
+
+    // JPX isn't decoded yet (#118): nothing drawn, no error.
+    let d = image_doc(
+        "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "/JPXDecode",
+        &[0],
+        &[],
+    );
+    assert!(render(&d).data.iter().all(|v| *v == 255));
+}
+
+#[test]
+fn image_masks_and_alpha() {
+    let red = [255u8, 0, 0, 255, 0, 0];
+    let rgb2 = "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    // Soft mask: transparent, then opaque.
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+        &hex(&[0, 255]),
+    );
+    let d = image_doc(&format!("{rgb2} /SMask 6 0 R"), "", &red, &[smask]);
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+
+    // Half alpha with a white matte: stored colour (255, 128, 128) is red
+    // premultiplied against white.
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [1 1 1] /Filter /AHx",
+        &hex(&[128]),
+    );
+    let d = image_doc(
+        "/Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+        "",
+        &[255, 128, 128],
+        &[smask],
+    );
+    let m = px(&render(&d), 50, 25);
+    assert!(m[0] == 255 && (125..=131).contains(&m[1]), "{m:?}");
+
+    // Explicit mask: painted where the mask sample is 0.
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ImageMask true /Filter /AHx",
+        &hex(&[0x40]),
+    );
+    let d = image_doc(&format!("{rgb2} /Mask 6 0 R"), "", &red, &[mask]);
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+
+    // Colour key: pure black is masked out.
+    let d = image_doc(
+        &format!("{rgb2} /Mask [0 0 0 0 0 10]"),
+        "",
+        &[0, 0, 5, 0, 255, 0],
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [0, 255, 0, 255]);
+
+    // Constant alpha applies to images.
+    let d = doc(
+        "/Resources <</XObject <</Im 5 0 R>> /ExtGState <</H <</ca 0.5>>>>>>",
+        "/H gs q 100 0 0 50 0 0 cm /Im Do Q",
+        &[stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            &hex(&[0]),
+        )],
+    );
+    assert!((126..=129).contains(&px(&render(&d), 50, 25)[0]));
+}
+
+#[test]
+fn stencil_masks_and_inline_images() {
+    // An inline stencil in the fill colour: bit 0 paints, bit 1 doesn't.
+    let d = doc(
+        "",
+        "1 0 0 rg q 100 0 0 50 0 0 cm BI /W 2 /H 1 /IM true /F /AHx ID 40> EI Q",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // /D [1 0] inverts.
+    let d = doc(
+        "",
+        "0 0 1 rg q 100 0 0 50 0 0 cm BI /W 2 /H 1 /IM true /D [1 0] /F /AHx ID 40> EI Q",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [0, 0, 255, 255]);
+    // Abbreviated inline colour image, with a named colour space.
+    let d = doc(
+        "/Resources <</ColorSpace <</P [/Indexed /RGB 1 <00ff00 ff00ff>]>>>>",
+        "q 100 0 0 50 0 0 cm BI /W 2 /H 1 /CS /P /BPC 8 /F /AHx ID 0100> EI Q",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 0, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [0, 255, 0, 255]);
+    // Degenerate and huge matrices draw nothing and don't fail.
+    let d = doc(
+        "",
+        "q 0 0 0 0 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \0 EI Q q 1e30 0 0 1e30 0 0 cm BI /W 1 /H 1 /IM true ID \0 EI Q",
+        &[],
+    );
+    let _ = render(&d);
+}
+
+#[test]
+fn jpeg_images_decode() {
+    let (w, h) = (16u16, 8u16);
+    let mut px_in = Vec::new();
+    for _ in 0..h {
+        for x in 0..w {
+            px_in.extend_from_slice(if x < 8 { &[255, 0, 0] } else { &[0, 0, 255] });
+        }
+    }
+    let mut jpg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpg, 95)
+        .encode(&px_in, w, h, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    // ASCIIHex ahead of DCT exercises the filters before the codec; the
+    // stated size is wrong and the JPEG's own wins.
+    let d = image_doc(
+        "/Width 3 /Height 3 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        "/DCTDecode",
+        &jpg,
+        &[],
+    );
+    let p = render(&d);
+    let (l, r) = (px(&p, 20, 25), px(&p, 80, 25));
+    assert!(l[0] > 240 && l[2] < 20, "{l:?}");
+    assert!(r[2] > 240 && r[0] < 20, "{r:?}");
+}
+
+#[test]
+fn large_images_are_reduced_and_smoothed() {
+    // A 400 × 200 1-bit checkerboard drawn 100 × 50: averages to mid gray.
+    let mut data = Vec::new();
+    for y in 0..200 {
+        for _ in 0..50 {
+            data.push(if y % 2 == 0 { 0xAA } else { 0x55 });
+        }
+    }
+    let d = image_doc(
+        "/Width 400 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 1",
+        "",
+        &data,
+        &[],
+    );
+    let p = render(&d);
+    for (x, y) in [(10, 10), (50, 25), (90, 40)] {
+        let v = px(&p, x, y)[0];
+        assert!((120..=136).contains(&v), "({x}, {y}) {v}");
+    }
+    // /Interpolate blends neighbours when enlarged.
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true",
+        "",
+        &[0, 255],
+        &[],
+    );
+    let v = px(&render(&d), 50, 25)[0];
+    assert!((100..=155).contains(&v), "{v}");
+    // A rotated image draws with anti-aliased edges inside the page.
+    let d = doc(
+        "/Resources <</XObject <</Im 5 0 R>>>>",
+        "q 20 20 -20 20 50 5 cm /Im Do Q",
+        &[stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            &hex(&[0]),
+        )],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 5, 5), [255, 255, 255, 255]);
+}
