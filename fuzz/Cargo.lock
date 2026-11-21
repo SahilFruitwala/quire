@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "1.8.0"
+version = "1.10.0"
 dependencies = [
  "aes",
  "jpeg-encoder",
