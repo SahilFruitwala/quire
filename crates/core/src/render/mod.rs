@@ -6,8 +6,10 @@
 //! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
-//! (#116, D66). Images (#117), shadings and patterns (#120), transparency
-//! groups and soft masks (#121) and annotations (#122) are not drawn yet.
+//! (#116, D66), and images (#117, D67) other than JPX, JBIG2 and CCITT
+//! (#118). Shadings and patterns (#120), transparency groups and soft
+//! masks in the graphics state (#121) and annotations (#122) are not drawn
+//! yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -16,6 +18,7 @@
 mod colour;
 mod draw;
 mod fonts;
+mod image;
 mod interp;
 mod path;
 mod raster;
@@ -29,6 +32,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::redact::DisplayFrame;
 
 pub(crate) use colour::DeviceColour;
+pub(crate) use image::Raster;
 pub(crate) use path::Path;
 pub(crate) use raster::FillRule;
 pub(crate) use stroke::StrokeStyle;
@@ -137,6 +141,20 @@ pub(crate) trait Device {
     /// Intersect the clip with `path`; undone by [`Device::pop_clip`].
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()>;
     fn pop_clip(&mut self);
+    /// Draw an image over the unit square that `ctm` maps (§8.9.4), at
+    /// constant alpha.
+    fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()>;
+    /// Paint `paint` through a stencil mask over the unit square.
+    fn fill_image_mask(&mut self, mask: &Raster, ctm: &Matrix, paint: &Paint) -> Result<()>;
+    /// Page default user space → device pixels, so images can be decoded
+    /// at the size they're drawn; `None` keeps their full resolution.
+    fn pixel_matrix(&self) -> Option<Matrix> {
+        None
+    }
+    /// Bytes still free under the render limit, for decoded images.
+    fn spare_bytes(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Page default user space → displayed page points (y down), and the
@@ -152,8 +170,8 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
 
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
-    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths and text are drawn so
-    /// far (see [`crate::render`]); text in a font that isn't embedded
+    /// `/Rotate`, scaled by `/UserUnit` (D62). Paths, text and images are
+    /// drawn so far (see [`crate::render`]); text in a font that isn't embedded
     /// needs a substitute in [`RenderOptions::fonts`]. Output will change
     /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
