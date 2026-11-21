@@ -568,7 +568,13 @@ mod tests {
     fn bare_cff_faces_by_glyph_name() {
         let mut set = FontSet::new();
         set.add(FontSlot::Serif, BOX_CFF).unwrap();
-        let ch = chain(&set, Wanted { slot: FontSlot::Serif, symbolic: false });
+        let ch = chain(
+            &set,
+            Wanted {
+                slot: FontSlot::Serif,
+                symbolic: false,
+            },
+        );
         let (path, advance) = find(&ch, u32::from('H')).unwrap();
         assert_eq!(advance, Some(600.0));
         assert_eq!(path.flatten(0.1)[0].points[0], (100.0, 0.0));
