@@ -624,8 +624,10 @@ impl Patch {
         }
     }
 
-    /// The control points' extent in device pixels, for choosing `n`.
-    pub fn extent(&self, m: &Matrix) -> f64 {
+    /// The control points' bounds in device pixels `[x0 y0 x1 y1]`. The
+    /// surface lies inside them (a Bézier patch stays in its control
+    /// points' convex hull).
+    pub fn bounds(&self, m: &Matrix) -> [f64; 4] {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for q in self.p.iter().flatten() {
             let (x, y) = transform(m, q.0, q.1);
@@ -634,7 +636,7 @@ impl Patch {
             x1 = x1.max(x);
             y1 = y1.max(y);
         }
-        (x1 - x0).max(y1 - y0)
+        [x0, y0, x1, y1]
     }
 }
 

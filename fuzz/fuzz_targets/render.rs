@@ -179,9 +179,13 @@ fuzz_target!(|data: &[u8]| {
             let _ = doc.render_page(0, &opts);
         }
     }
+    // Random mesh data is mostly page-sized triangles: render small so
+    // the target stays fast; the parsers and the filler see the same work.
+    let mut small = opts.clone();
+    small.scale = 0.25;
     for dict in MESH_DICTS {
         if let Ok(doc) = Document::open(shading_page(data, dict), OpenOptions::default()) {
-            let _ = doc.render_page(0, &opts);
+            let _ = doc.render_page(0, &small);
         }
     }
     for dict in IMAGE_DICTS {

@@ -18,6 +18,8 @@ use crate::error::{Error, ErrorKind, Result};
 
 /// Flattening tolerance in device pixels.
 const TOL: f64 = 0.2;
+/// Most triangles patch meshes are split into per shading draw.
+const MAX_MESH_TRIANGLES: usize = 1 << 18;
 
 /// A rasterised clip: coverage over `rect`, 0 outside it.
 #[derive(Debug, Clone)]
@@ -693,11 +695,26 @@ impl DrawDevice {
             Kind::Patches(patches) => {
                 let mut buf = Vec::new();
                 let mut tris = Vec::new();
+                let (ax0, ay0, ax1, ay1) = (
+                    f64::from(area.x0),
+                    f64::from(area.y0),
+                    f64::from(area.x1),
+                    f64::from(area.y1),
+                );
+                // At most MAX_MESH_TRIANGLES per draw: many patches get
+                // coarser grids.
+                let per = MAX_MESH_TRIANGLES as f64 / (2.0 * patches.len().max(1) as f64);
+                let n_max = per.sqrt().floor().clamp(1.0, 64.0);
                 for p in patches {
-                    // About one step per 4 device pixels.
-                    let n = (p.extent(&m) / 4.0).ceil();
+                    // Skip patches off the area (meshes can hold many);
+                    // split the rest about every 4 device pixels.
+                    let [x0, y0, x1, y1] = p.bounds(&m);
+                    if !(x1 >= ax0 && x0 <= ax1 && y1 >= ay0 && y0 <= ay1) {
+                        continue;
+                    }
+                    let n = ((x1 - x0).max(y1 - y0) / 4.0).ceil();
                     let n = if n.is_finite() {
-                        n.clamp(1.0, 64.0) as usize
+                        n.clamp(1.0, n_max) as usize
                     } else {
                         1
                     };
@@ -848,7 +865,32 @@ fn triangle(
     };
     for y in y0..y1 {
         let py = f64::from(y) + 0.5;
-        for x in x0..x1 {
+        // The row's span inside all three edges: each weight is linear in
+        // x along the row, so only pixels between the roots are visited
+        // (slivers cost their area, not their bounding box).
+        let (mut lo, mut hi) = (f64::from(x0), f64::from(x1));
+        for (p, q) in [(b, c), (c, a), (a, b)] {
+            let k = -(q.p.1 - p.p.1) / area2;
+            let w0 = edge(p, q, 0.0, py) / area2;
+            if k.abs() < 1e-15 {
+                if w0 < -1e-9 {
+                    hi = lo;
+                }
+                continue;
+            }
+            let root = (-1e-9 - w0) / k;
+            if k > 0.0 {
+                lo = lo.max(root);
+            } else {
+                hi = hi.min(root);
+            }
+        }
+        if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+            continue;
+        }
+        let xs = ((lo - 0.5).ceil().max(f64::from(x0))) as i32;
+        let xe = (((hi - 0.5).floor() + 1.0).min(f64::from(x1))) as i32;
+        for x in xs..xe {
             let px = f64::from(x) + 0.5;
             let wa = edge(b, c, px, py) / area2;
             let wb = edge(c, a, px, py) / area2;
