@@ -9,11 +9,14 @@
 //     has only paths (no text, images, shadings, patterns, groups or soft
 //     masks) are compared, gated at --max-corpus-diff %; pages that add
 //     text, all of it in embedded fonts (#115), are gated at
-//     --max-text-diff %.
+//     --max-text-diff %; pages with text in fonts that aren't embedded,
+//     drawn by Quire with the quire-fonts substitutes (#116) and by pdf.js
+//     with its standard fonts, are gated at --max-substitute-diff %.
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
-// Needs: scripts/build-wasm.sh, scripts/fetch-corpus.mjs, `npm ci` here.
+// Needs: scripts/build-wasm.sh, scripts/build-fonts.py --latin-only,
+// scripts/fetch-corpus.mjs, `npm ci` here.
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +24,8 @@ import { parseArgs } from "node:util";
 import { getDocument, VerbosityLevel, AnnotationMode, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createCanvas } from "@napi-rs/canvas";
 import pixelmatch from "pixelmatch";
-import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { Pdf, registerFonts } from "../../crates/wasm/pkg/node.js";
+import { loadFonts } from "../../target/fonts/quire-fonts/node.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
@@ -36,12 +40,24 @@ const { values: args } = parseArgs({
     "max-diff": { type: "string", default: "1" },
     "max-corpus-diff": { type: "string", default: "2" },
     "max-text-diff": { type: "string", default: "2" },
+    "max-substitute-diff": { type: "string", default: "4" },
   },
 });
+registerFonts(await loadFonts());
 const SCALE = 2;
 const maxDiff = Number(args["max-diff"]);
 const maxCorpusDiff = Number(args["max-corpus-diff"]);
 const maxTextDiff = Number(args["max-text-diff"]);
+const maxSubstituteDiff = Number(args["max-substitute-diff"]);
+/**
+ * Substitute pages where glyph design dominates: a few glyphs drawn very
+ * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
+ * in shape, not placement. Gated at 15% instead.
+ */
+const DESIGN_ONLY = new Map([
+  ["OverlappingGlyphClipping.pdf", "Times-Bold at 500 pt (Foxit Serif vs Liberation Serif)"],
+  ["CutHereExample.pdf", "one ZapfDingbats glyph at 88 pt (Foxit vs Noto Sans Symbols 2)"],
+]);
 
 /**
  * Open in pdf.js. `standardFonts: false` leaves out pdf.js's own copies of
@@ -56,6 +72,7 @@ async function load(data, standardFonts = true) {
       verbosity: VerbosityLevel.ERRORS,
       ...(standardFonts ? { standardFontDataUrl: join(pdfjsDir, "standard_fonts/") } : {}),
       isEvalSupported: false,
+      fontExtraProperties: true, // for `composite` in classify()
     }).promise;
   } finally {
     [console.warn, console.log] = orig;
@@ -82,11 +99,12 @@ const notPaths = new Set([
 
 /**
  * How pdf.js draws the page: "paths" (paths alone), "text" (paths and
- * text, every font embedded), or null (anything else; not compared).
+ * text, every font embedded), "substitute" (some text in fonts that aren't
+ * embedded, all of them simple), or null (anything else; not compared).
  */
 async function classify(page) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false;
+  let text = false, missing = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
     if (notPaths.has(fn)) return null;
@@ -94,12 +112,18 @@ async function classify(page) {
     if (fn === OPS.setFont) {
       let f;
       try { f = page.commonObjs.get(a[0]); } catch { return null; }
-      if (!f || f.missingFile) return null; // not embedded: #116
+      if (!f) return null;
+      if (f.missingFile) {
+        // CJK substitutes come from a separate package, and pdf.js has
+        // none in Node, so composite fonts aren't compared.
+        if (f.composite) return null;
+        missing = true;
+      }
     }
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") return null; // pattern
     if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
   }
-  return text ? "text" : "paths";
+  return missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
@@ -179,7 +203,11 @@ if (args.tier === "c") {
 }
 const maxPages = Number(args.pages);
 const tally = { files: 0, pages: 0, skipped: 0, threw: 0, ms: 0 };
-const kinds = { paths: { diffs: [], over: 0, max: maxCorpusDiff }, text: { diffs: [], over: 0, max: maxTextDiff } };
+const kinds = {
+  paths: { diffs: [], over: 0, max: maxCorpusDiff },
+  text: { diffs: [], over: 0, max: maxTextDiff },
+  substitute: { diffs: [], over: 0, max: maxSubstituteDiff },
+};
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
   let bytes;
@@ -210,7 +238,8 @@ for (const f of files) {
     try { pct = await compare(bytes, doc, i); } catch { continue; }
     const k = kinds[kind];
     k.diffs.push(pct);
-    if (pct > k.max) {
+    const max = kind === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : k.max;
+    if (pct > max) {
       k.over++;
       failed++;
       console.log(`  FAIL ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);

@@ -4,6 +4,7 @@
 //! errors and warnings cross the boundary as JSON strings, and the public JS
 //! API (D17) in `js/api.js` turns them into `QuireError` and plain objects.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -13,13 +14,53 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, View, Warning,
 };
-use quire_pdf::{PixelFormat, RenderOptions};
+use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderOptions};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
 #[wasm_bindgen]
 pub fn version() -> String {
     quire_pdf::version().to_string()
+}
+
+thread_local! {
+    /// Substitute fonts for every render in this instance (#116).
+    static FONTS: RefCell<FontSet> = RefCell::new(FontSet::new());
+}
+
+/// Register a substitute font (`.ttf`/`.otf`/`.pfb`/`.pfa` bytes) for slot `slot`
+/// (`sans`, `serif-bold`, `symbol`, `cjk-japanese`, ...).
+#[wasm_bindgen(js_name = registerFont)]
+pub fn register_font(slot: &str, data: &[u8]) -> Result<(), JsValue> {
+    let slot = FontSlot::from_name(slot).ok_or_else(|| {
+        js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("unknown font slot '{slot}'"),
+        ))
+    })?;
+    FONTS
+        .with(|f| f.borrow_mut().add(slot, data))
+        .map_err(js_err)
+}
+
+/// Remove every registered substitute font.
+#[wasm_bindgen(js_name = clearFonts)]
+pub fn clear_fonts() {
+    FONTS.with(|f| *f.borrow_mut() = FontSet::new());
+}
+
+/// The slots holding a registered font, as a JSON array of names.
+#[wasm_bindgen(js_name = fontSlotsJson)]
+pub fn font_slots_json() -> String {
+    let mut s = String::from("[");
+    for (i, slot) in FONTS.with(|f| f.borrow().slots()).into_iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        json_str(&mut s, slot.name());
+    }
+    s.push(']');
+    s
 }
 
 /// Returns true if `bytes` start with a PDF header.
@@ -732,6 +773,7 @@ impl RawPdf {
             _ => return Err(bad("background is [r, g, b]")),
         }
         o.transparent = transparent;
+        o.fonts = FONTS.with(|f| f.borrow().clone());
         let p = self.doc.render_page(page as usize, &o).map_err(js_err)?;
         let mut head = Vec::with_capacity(12);
         head.extend_from_slice(&p.width.to_le_bytes());

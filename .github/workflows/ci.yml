@@ -85,6 +85,15 @@ jobs:
       - name: Outline gate (D60)
         run: node outline.mjs
         working-directory: tests/harness
+      - name: Cache font sources
+        uses: actions/cache@v4
+        with:
+          path: target/fonts-cache
+          key: fonts-${{ hashFiles('scripts/build-fonts.py') }}
+      - name: Build substitute fonts (D66)
+        run: |
+          pip install --quiet fonttools==4.60.1
+          python3 scripts/build-fonts.py --latin-only
       - name: Render gate (D62)
         run: node render.mjs
         working-directory: tests/harness

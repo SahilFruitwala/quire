@@ -316,3 +316,58 @@ fn text_clip_with_undrawable_font_clips_to_nothing() {
     let d = type3_doc("BT /H 30 Tf 10 10 Td (Hello) Tj ET 0 g 0 0 100 50 re f");
     assert_eq!(ink(&render(&d)), 5000);
 }
+
+// ---- substitute fonts (#116) -----------------------------------------------
+
+/// The DejaVu Sans subset embedded in the font corpus, as a substitute.
+fn corpus_truetype() -> Vec<u8> {
+    let d = corpus("fonts-truetype-simple.pdf");
+    for id in d.object_ids() {
+        if let Ok(quire_pdf::Object::Stream(s)) = d.get(id) {
+            let data = d.decoded(s).unwrap();
+            if data.starts_with(&[0, 1, 0, 0]) {
+                return data;
+            }
+        }
+    }
+    panic!("no TrueType program in the corpus file");
+}
+
+#[test]
+fn substitute_fonts_draw_text_that_isnt_embedded() {
+    let content = "0 g BT /H 30 Tf 5 15 Td (Hi) Tj ET";
+    let d = type3_doc(content);
+    // Nothing registered: not drawn.
+    assert_eq!(ink(&render(&d)), 0);
+    let mut fonts = quire_pdf::FontSet::new();
+    fonts
+        .add(quire_pdf::FontSlot::Sans, &corpus_truetype())
+        .unwrap();
+    let mut o = RenderOptions::default();
+    o.fonts = fonts.clone();
+    let p = d.render_page(0, &o).unwrap();
+    assert!(ink(&p) > 50, "{} dark pixels", ink(&p));
+    // "H" is stretched to Helvetica's 722/1000 em (21.7 pt at 30 pt, from
+    // x = 5), so "i" starts near 26.7 and ends before 34.
+    let col = |x: u32| (0..50).any(|y| px(&p, x, y)[0] < 128);
+    let cols: Vec<u32> = (0..100).filter(|x| col(*x)).collect();
+    assert!(col(9) && col(22) && !col(26) && col(29), "{cols:?}");
+    assert!(!(36..100).any(col), "nothing past the i");
+    // A serif request falls back to the sans face.
+    let serif = "<</Type /Font /Subtype /Type1 /BaseFont /Times-Bold>>".to_string();
+    let res = "/Resources <</Font <</T 5 0 R>>>>";
+    let d = doc(res, "BT /T 30 Tf 5 15 Td (Hi) Tj ET", &[serif]);
+    assert!(ink(&d.render_page(0, &o).unwrap()) > 50);
+    // Clipping text in a substitute clips to its glyphs, not to nothing.
+    let d = type3_doc("BT /H 30 Tf 7 Tr 5 15 Td (Hi) Tj ET 0 g 0 0 100 50 re f");
+    let n = ink(&d.render_page(0, &o).unwrap());
+    assert!(n > 50 && n < 1000, "{n} dark pixels");
+}
+
+#[test]
+fn substitute_font_set_rejects_non_fonts() {
+    let mut fonts = quire_pdf::FontSet::new();
+    let e = fonts.add(quire_pdf::FontSlot::Serif, b"%PDF").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+    assert!(fonts.is_empty());
+}

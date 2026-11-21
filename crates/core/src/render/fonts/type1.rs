@@ -200,10 +200,22 @@ impl Type1 {
         self.charstrings.contains_key(name)
     }
 
+    /// The glyph names the program defines.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.charstrings.keys().map(String::as_str)
+    }
+
     /// The outline of glyph `name`.
     pub(crate) fn outline(&self, name: &str) -> Option<Path> {
+        self.outline_and_advance(name).map(|(p, _)| p)
+    }
+
+    /// The outline of glyph `name` and its advance width (`hsbw`/`sbw`),
+    /// both in 1000-unit glyph space.
+    pub(crate) fn outline_and_advance(&self, name: &str) -> Option<(Path, Option<f64>)> {
         let mut run = Run::new(self);
         run.glyph(name, 0)?;
+        let advance = run.wx.map(|w| w * self.matrix[0]);
         let m = self.matrix;
         let mut path = Path::default();
         for s in run.path.segs {
@@ -218,7 +230,7 @@ impl Type1 {
                 crate::render::path::Seg::Close => path.close(),
             }
         }
-        Some(path)
+        Some((path, advance))
     }
 }
 
@@ -235,6 +247,9 @@ struct Run<'a> {
     ops: usize,
     /// Left sidebearing from `hsbw`/`sbw`.
     sbx: f64,
+    /// Advance width from the glyph's first `hsbw`/`sbw` (an accent's,
+    /// under `seac`, doesn't count).
+    wx: Option<f64>,
 }
 
 impl<'a> Run<'a> {
@@ -250,6 +265,7 @@ impl<'a> Run<'a> {
             path: Path::default(),
             ops: 0,
             sbx: 0.0,
+            wx: None,
         }
     }
 
@@ -347,6 +363,7 @@ impl<'a> Run<'a> {
                 13 => {
                     // hsbw: sbx wx
                     self.sbx = self.arg(0);
+                    self.wx = self.wx.or(Some(self.arg(1)));
                     self.x = self.sbx;
                     self.y = 0.0;
                     self.stack.clear();
@@ -447,6 +464,7 @@ impl<'a> Run<'a> {
             7 => {
                 // sbw: sbx sby wx wy
                 self.sbx = self.arg(0);
+                self.wx = self.wx.or(Some(self.arg(2)));
                 self.x = self.sbx;
                 self.y = self.arg(1);
                 self.stack.clear();
@@ -542,15 +560,11 @@ impl<'a> Run<'a> {
     }
 }
 
+/// A Type 1 program (eexec-encrypted, as fonts ship) with one glyph,
+/// `name`: a 300×400 box at x = 100, advance 244.
 #[cfg(test)]
-#[allow(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    clippy::unwrap_used
-)]
-mod tests {
-    use super::*;
-
+#[allow(clippy::arithmetic_side_effects)]
+pub(crate) fn box_font(name: &str) -> Vec<u8> {
     fn encrypt(data: &[u8], mut r: u16) -> Vec<u8> {
         data.iter()
             .map(|&p| {
@@ -563,44 +577,57 @@ mod tests {
             })
             .collect()
     }
+    // 0 244 hsbw 100 0 rmoveto 300 hlineto 400 vlineto -300 hlineto closepath endchar
+    let cs_plain: Vec<u8> = [
+        vec![0, 0, 0, 0],
+        vec![
+            139,
+            247,
+            136,
+            13,
+            139 + 100,
+            139,
+            21,
+            247,
+            192,
+            6,
+            248,
+            36,
+            7,
+            251,
+            192,
+            6,
+            9,
+            14,
+        ],
+    ]
+    .concat();
+    let cs = encrypt(&cs_plain, 4330);
+    let mut private = b"dup /Private 8 dict dup begin /lenIV 4 def /Subrs 0 array\n2 dict dup begin /CharStrings 2 dict dup begin\n/".to_vec();
+    private.extend_from_slice(format!("{name} {} RD ", cs.len()).as_bytes());
+    private.extend_from_slice(&cs);
+    private.extend_from_slice(b" ND\nend end\nmark currentfile closefile\n");
+    let mut data = b"%!PS-AdobeFont-1.0: Test\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\ncurrentfile eexec\n".to_vec();
+    data.extend_from_slice(&encrypt(&[vec![1, 2, 3, 4], private].concat(), 55665));
+    data
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+mod tests {
+    use super::*;
 
     #[test]
     fn parse_and_draw() {
-        // 0 500 hsbw 100 0 rmoveto 300 hlineto 400 vlineto -300 hlineto closepath endchar
-        let cs_plain: Vec<u8> = [
-            vec![0, 0, 0, 0],
-            vec![
-                139,
-                247,
-                136,
-                13,
-                139 + 100,
-                139,
-                21,
-                247,
-                192,
-                6,
-                248,
-                36,
-                7,
-                251,
-                192,
-                6,
-                9,
-                14,
-            ],
-        ]
-        .concat();
-        let cs = encrypt(&cs_plain, 4330);
-        let mut private = b"dup /Private 8 dict dup begin /lenIV 4 def /Subrs 0 array\n2 dict dup begin /CharStrings 2 dict dup begin\n/box ".to_vec();
-        private.extend_from_slice(format!("{} RD ", cs.len()).as_bytes());
-        private.extend_from_slice(&cs);
-        private.extend_from_slice(b" ND\nend end\nmark currentfile closefile\n");
-        let mut data = b"%!PS-AdobeFont-1.0: Test\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\ncurrentfile eexec\n".to_vec();
-        data.extend_from_slice(&encrypt(&[vec![1, 2, 3, 4], private].concat(), 55665));
-        let f = Type1::parse(&data).unwrap();
+        let f = Type1::parse(&box_font("box")).unwrap();
         assert!(f.has("box"));
-        let p = f.outline("box").unwrap().flatten(0.1);
+        let (p, advance) = f.outline_and_advance("box").unwrap();
+        assert_eq!(advance, Some(244.0));
+        let p = p.flatten(0.1);
         assert_eq!(p.len(), 1);
         assert_eq!(
             p[0].points,

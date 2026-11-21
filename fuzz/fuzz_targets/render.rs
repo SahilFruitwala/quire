@@ -2,10 +2,29 @@
 //! Rendering (#113, #114, #115) must never panic: the fuzz input is used as
 //! a page's content stream (so operators reach the interpreter directly),
 //! as an embedded font program of each kind (so the TrueType, CFF and
-//! Type 1 parsers and charstring interpreters see it), and as a whole
-//! document whose first page is rendered.
+//! Type 1 parsers and charstring interpreters see it), as a substitute font
+//! for fonts that aren't embedded (#116), and as a whole document whose
+//! first page is rendered.
 use libfuzzer_sys::fuzz_target;
-use quire_pdf::{Document, OpenOptions, RenderOptions};
+use quire_pdf::{Document, FontSet, FontSlot, OpenOptions, RenderOptions};
+
+/// A page showing every code in non-embedded Helvetica, Symbol and a
+/// Japan1 composite font, for the substitute path.
+fn substitute_page() -> Vec<u8> {
+    let all: String = (0u8..=255).map(|b| format!("{b:02x}")).collect();
+    let content = format!(
+        "BT /H 24 Tf 2 Tr 5 20 Td <{all}> Tj /S 12 Tf 7 Tr <{all}> Tj /J 12 Tf 0 Tr <{all}> Tj ET 0 g 0 0 9 9 re f"
+    );
+    pdf(&[
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Contents 4 0 R /Resources <</Font <</H 5 0 R /S 6 0 R /J 7 0 R>>>>>>".to_vec(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        b"<</Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold>>".to_vec(),
+        b"<</Type /Font /Subtype /Type1 /BaseFont /Symbol>>".to_vec(),
+        b"<</Type /Font /Subtype /Type0 /BaseFont /J /Encoding /UniJIS-UCS2-H /DescendantFonts [<</Type /Font /Subtype /CIDFontType0 /BaseFont /J /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>> /FontDescriptor <</Type /FontDescriptor /FontName /J /Flags 4>>>>]>>".to_vec(),
+    ])
+}
 
 /// Objects into a PDF; object `i` is numbered `i + 1`.
 fn pdf(objs: &[Vec<u8>]) -> Vec<u8> {
@@ -99,6 +118,18 @@ fuzz_target!(|data: &[u8]| {
         ("Type0", "FontFile3", "/Subtype /CIDFontType0C"),
     ] {
         if let Ok(doc) = Document::open(font_page(data, kind, key, sub), OpenOptions::default()) {
+            let _ = doc.render_page(0, &opts);
+        }
+    }
+    let mut fonts = FontSet::new();
+    for slot in [FontSlot::SansBold, FontSlot::Symbol, FontSlot::CjkJapanese] {
+        if fonts.add(slot, data).is_err() {
+            break;
+        }
+    }
+    if !fonts.is_empty() {
+        opts.fonts = fonts;
+        if let Ok(doc) = Document::open(substitute_page(), OpenOptions::default()) {
             let _ = doc.render_page(0, &opts);
         }
     }
