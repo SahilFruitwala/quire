@@ -904,5 +904,18 @@ Fourth stage of D62, following D66.
 - **Fuzzing:** the `render` target also files its input as the data of eight image dictionaries (RGB with a soft mask and `/Matte`, 2-bit Indexed with a colour key, 16-bit CMYK with `/Decode` and `/Interpolate`, a stencil, 4-bit gray with an explicit mask, a 300 × 200 1-bit image, JPEG, and DeviceN through Flate), drawn enlarged, reduced and rotated, next to an inline image. Seeded with the tier-A corpus and 46 JPEGs taken from tier B, it found the `zune-jpeg` overflow above. After the upgrade, a further 4,020 runs over 300 s took coverage from 9.8k to 10.0k edges with no crashes.
 - **Size:** WASM 1,954,601 → 2,029,464 bytes (binaryen 133): +29 KB for image drawing, +46 KB for `zune-jpeg` 0.5. That leaves about 66 KB under D6's 2 MiB, not enough for #118's JPX, JBIG2 and CCITT decoders in one module, so D62's deferred split (a separate render module, or a separate decoder module loaded on first use) has to be decided at the start of #118.
 
+## D68 — WASM budget: image decoders in a separate, optional module (#118)
+Decided 2026-11-21. Settles D62's deferred split (amended at #113/#114, "option 6"), now due: after D67 the WASM is 2,029,464 bytes, about 66 KB under D6's 2 MiB. What's left of rendering needs roughly 150–270 KB (estimates, not measured): JPX 60–150 KB, JBIG2 about 40 KB and CCITT about 10 KB (#118), shadings, patterns and functions 20–30 KB (#120), colour management 20–40 KB (#119).
+- **Chosen (option 1 of 4):** the JPX and JBIG2 decoders go in a second WASM module, shipped as an optional package (working name `@sahilfruitwala/quire-codecs`), on the D66 pattern: the caller loads it once per WASM instance (working names `registerCodecs(await loadCodecs())`), and each worker registers its own.
+  - **Boundary:** a decoder takes encoded bytes plus its parameters (`/DecodeParms`, a JBIG2 `/JBIG2Globals` stream's bytes) and returns samples. It needs no parsed document, so nothing but bytes crosses between modules. Once the codec module is loaded, the core calls it synchronously through a JS import, so rendering stays synchronous (D9).
+  - **Without it:** pages render as today, and images in those codecs are left blank. Nothing else changes for callers who don't register it.
+  - **CCITT stays in the core:** it's small and its encoder is already there.
+  - **The core keeps** rendering, #119 and #120, each still measured against D6 as it lands. The 2 MiB budget is unchanged.
+  - **Rust callers** get the decoders behind Cargo features; the split concerns only the WASM packages.
+- *Rejected:*
+  - **Rendering as its own module** (D62's first idea): rendering reads the parsed document throughout, and two WASM modules can't share memory, so it would need its own parser or copy large structures across. It's the largest change and duplicates code.
+  - **A larger budget** (2.5–3 MiB): every user would download decoders that most documents never need.
+- *For future reference, option 4: two builds.* One codebase with a Cargo feature, published as a light and a full WASM package, the full one carrying the decoders (and later anything else too big for the light one). It avoids cross-module calls and a second load step, but every feature would be built, tested and size-gated twice, and callers choose a build up front. Worth revisiting if the codec module's JS glue or its per-image call overhead proves costly, if more optional features pile up beyond decoders, or if a host can't load a second module.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
