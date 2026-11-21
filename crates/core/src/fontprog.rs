@@ -120,12 +120,12 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// StandardEncoding as glyph names.
 fn standard() -> Names {
-    use crate::std14::{GLYPH_NAMES, NONE, STANDARD};
+    use crate::std14::{NONE, STANDARD, glyph_names};
     STANDARD
         .iter()
         .map(|&g| {
             (g != NONE)
-                .then(|| GLYPH_NAMES.get(usize::from(g)).map(|n| (*n).to_owned()))
+                .then(|| glyph_names().get(usize::from(g)).map(|n| (*n).to_owned()))
                 .flatten()
         })
         .collect()
@@ -251,12 +251,7 @@ pub(crate) fn cff(b: &[u8]) -> Option<Names> {
     }
     let name_of = |sid: usize| -> Option<String> {
         match sid.checked_sub(391) {
-            None => crate::unicode::blob_name(
-                crate::agl::CFF_STANDARD_NAMES,
-                &crate::agl::CFF_STANDARD_OFFSETS,
-                sid,
-            )
-            .map(str::to_owned),
+            None => crate::agl::cff_standard(sid).map(str::to_owned),
             Some(i) => strings
                 .get(i)
                 .and_then(|s| String::from_utf8(s.to_vec()).ok()),

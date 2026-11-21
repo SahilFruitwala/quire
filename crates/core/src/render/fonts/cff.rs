@@ -272,12 +272,7 @@ impl Cff {
             } else {
                 let sid = usize::from(*sid);
                 let name = match sid.checked_sub(391) {
-                    None => crate::unicode::blob_name(
-                        crate::agl::CFF_STANDARD_NAMES,
-                        &crate::agl::CFF_STANDARD_OFFSETS,
-                        sid,
-                    )
-                    .map(str::to_owned),
+                    None => crate::agl::cff_standard(sid).map(str::to_owned),
                     Some(i) => strings
                         .get(i)
                         .and_then(|r| b.get(r.clone()))
@@ -815,7 +810,7 @@ impl<'a> Run<'a> {
         let name = |c: f64| -> Option<&'static str> {
             let g = *crate::std14::STANDARD.get(usize::try_from(c as i64).ok()?)?;
             (g != crate::std14::NONE)
-                .then(|| crate::std14::GLYPH_NAMES.get(usize::from(g)).copied())
+                .then(|| crate::std14::glyph_names().get(usize::from(g)).copied())
                 .flatten()
         };
         let base = self.cff.gid_for_name(name(bchar)?)?;

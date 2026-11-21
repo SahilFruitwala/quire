@@ -141,12 +141,12 @@ fn simple_names(
     desc: Option<&Dict>,
     truetype: bool,
 ) -> Vec<Option<String>> {
-    use crate::std14::{GLYPH_NAMES, MAC_ROMAN, NONE, STANDARD, WIN_ANSI};
+    use crate::std14::{MAC_ROMAN, NONE, STANDARD, WIN_ANSI, glyph_names};
     let table = |t: &[u16; 256]| -> Vec<Option<String>> {
         t.iter()
             .map(|g| {
                 (*g != NONE)
-                    .then(|| GLYPH_NAMES.get(usize::from(*g)).map(|s| (*s).to_owned()))
+                    .then(|| glyph_names().get(usize::from(*g)).map(|s| (*s).to_owned()))
                     .flatten()
             })
             .collect()

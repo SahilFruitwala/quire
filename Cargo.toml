@@ -23,3 +23,22 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo" # never `true`: it breaks wasm-opt
+
+# Size over speed for dependencies that handle little data (D70): -5.7 KB.
+# Crates that inflate, decode, encode or decrypt whole streams stay at 2.
+[profile.wasm-release.package."*"]
+opt-level = "s"
+[profile.wasm-release.package.zlib-rs]
+opt-level = 2
+[profile.wasm-release.package.miniz_oxide]
+opt-level = 2
+[profile.wasm-release.package.adler2]
+opt-level = 2
+[profile.wasm-release.package.zune-jpeg]
+opt-level = 2
+[profile.wasm-release.package.zune-core]
+opt-level = 2
+[profile.wasm-release.package.jpeg-encoder]
+opt-level = 2
+[profile.wasm-release.package.aes]
+opt-level = 2

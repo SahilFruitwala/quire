@@ -542,21 +542,17 @@ fn component(s: &str) -> Option<String> {
         }
         return Some(out);
     }
-    use crate::agl::{
-        AGL_MULTI, AGL_NAMES, AGL_OFFSETS, AGL_VALUES, DINGBATS_MULTI, DINGBATS_NAMES,
-        DINGBATS_OFFSETS, DINGBATS_VALUES,
-    };
-    let find = |names: &str, offsets: &[u16], values: &[u32], multi: &[&str]| {
-        let i = blob_find(names, offsets, s)?;
-        let v = *values.get(i)?;
+    let find = |list: &crate::agl::GlyphList| {
+        let i = list.names.binary_search(&s).ok()?;
+        let v = *list.values.get(i)?;
         if v & 0x8000_0000 != 0 {
             let m = usize::try_from(v & 0x7FFF_FFFF).ok()?;
-            multi.get(m).map(|t| (*t).to_owned())
+            list.multi.get(m).map(|t| (*t).to_owned())
         } else {
             char::from_u32(v).map(String::from)
         }
     };
-    if let Some(t) = find(AGL_NAMES, &AGL_OFFSETS, &AGL_VALUES, &AGL_MULTI) {
+    if let Some(t) = find(crate::agl::agl()) {
         return Some(t);
     }
     if let Some(hex) = s.strip_prefix('u')
@@ -568,34 +564,7 @@ fn component(s: &str) -> Option<String> {
             .and_then(char::from_u32)
             .map(String::from);
     }
-    find(
-        DINGBATS_NAMES,
-        &DINGBATS_OFFSETS,
-        &DINGBATS_VALUES,
-        &DINGBATS_MULTI,
-    )
-}
-
-/// Name `i` of a sorted, concatenated name table (see `agl.rs`).
-pub(crate) fn blob_name<'a>(names: &'a str, offsets: &[u16], i: usize) -> Option<&'a str> {
-    let start = usize::from(*offsets.get(i)?);
-    let end = usize::from(*offsets.get(i.checked_add(1)?)?);
-    names.get(start..end)
-}
-
-/// Index of `key` in a sorted, concatenated name table.
-fn blob_find(names: &str, offsets: &[u16], key: &str) -> Option<usize> {
-    let n = offsets.len().checked_sub(1)?;
-    let (mut lo, mut hi) = (0usize, n);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-        match blob_name(names, offsets, mid)?.cmp(key) {
-            std::cmp::Ordering::Less => lo = mid.saturating_add(1),
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => return Some(mid),
-        }
-    }
-    None
+    find(crate::agl::dingbats())
 }
 
 /// UTF-16BE code units of a CMap value. A one-byte value is one unit; an

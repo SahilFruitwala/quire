@@ -31,6 +31,7 @@ pub mod object;
 pub mod objstm;
 pub mod organize;
 pub mod outline;
+mod packed;
 pub mod pagetree;
 pub mod parser;
 pub mod redact;

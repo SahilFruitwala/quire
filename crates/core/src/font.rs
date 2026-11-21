@@ -16,7 +16,7 @@
 use crate::content::{Matrix, Op, number, parse, transform};
 use crate::document::Document;
 use crate::object::{Dict, Object};
-use crate::std14::{FONTS, GLYPH_NAMES, MAC_ROMAN, NONE, STANDARD, Std14, WIN_ANSI};
+use crate::std14::{FONTS, MAC_ROMAN, NONE, STANDARD, Std14, WIN_ANSI, glyph_names};
 
 /// Glyph space → text space for every font but Type 3.
 const THOUSANDTH: Matrix = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
@@ -291,11 +291,11 @@ pub(crate) fn std14_builtin(base: &[u8]) -> Option<Vec<Option<&'static str>>> {
         return None;
     }
     Some(
-        f.builtin
+        f.builtin()
             .iter()
             .map(|&g| {
                 (g != NONE)
-                    .then(|| GLYPH_NAMES.get(usize::from(g)).copied())
+                    .then(|| glyph_names().get(usize::from(g)).copied())
                     .flatten()
             })
             .collect(),
@@ -349,17 +349,18 @@ fn std14_guess(base: &[u8]) -> Option<&'static Std14> {
 
 fn glyph_index(name: &[u8]) -> Option<u16> {
     let s = std::str::from_utf8(name).ok()?;
-    GLYPH_NAMES
+    glyph_names()
         .binary_search(&s)
         .ok()
         .and_then(|i| u16::try_from(i).ok())
 }
 
 fn std_width(f: &Std14, glyph: u16) -> Option<f64> {
-    f.widths
+    let widths = f.widths();
+    widths
         .binary_search_by_key(&glyph, |(g, _)| *g)
         .ok()
-        .and_then(|i| f.widths.get(i))
+        .and_then(|i| widths.get(i))
         .map(|(_, w)| f64::from(*w))
 }
 
@@ -374,7 +375,7 @@ fn encoding_names(doc: &Document, font: &Dict, std: &Std14) -> [u16; 256] {
             _ => None,
         }
     };
-    let default = if symbolic { *std.builtin } else { STANDARD };
+    let default = if symbolic { *std.builtin() } else { STANDARD };
     let enc = font.get(b"Encoding").and_then(|o| doc.resolve(o).ok());
     match enc {
         Some(Object::Name(n)) => base_of(n.as_bytes()).unwrap_or(default),
