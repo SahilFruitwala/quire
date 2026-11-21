@@ -5,9 +5,11 @@
 //     dashes, curves, clips, forms, alpha, colour spaces); each must differ
 //     on at most --max-diff % of pixels;
 //  2. corpus: the first pages of every tier-A/B file (or tier C). Every
-//     page must render without throwing; pages whose pdf.js operator list
+//     page must render without throwing. Pages whose pdf.js operator list
 //     has only paths (no text, images, shadings, patterns, groups or soft
-//     masks) are compared, gated at --max-corpus-diff %.
+//     masks) are compared, gated at --max-corpus-diff %; pages that add
+//     text, all of it in embedded fonts (#115), are gated at
+//     --max-text-diff %.
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
@@ -33,20 +35,26 @@ const { values: args } = parseArgs({
     verbose: { type: "boolean", default: false },
     "max-diff": { type: "string", default: "1" },
     "max-corpus-diff": { type: "string", default: "2" },
+    "max-text-diff": { type: "string", default: "2" },
   },
 });
 const SCALE = 2;
 const maxDiff = Number(args["max-diff"]);
 const maxCorpusDiff = Number(args["max-corpus-diff"]);
+const maxTextDiff = Number(args["max-text-diff"]);
 
-async function load(data) {
+/**
+ * Open in pdf.js. `standardFonts: false` leaves out pdf.js's own copies of
+ * the standard 14, so fonts that aren't embedded show as `missingFile`.
+ */
+async function load(data, standardFonts = true) {
   const orig = [console.warn, console.log];
   console.warn = console.log = () => {};
   try {
     return await getDocument({
       data,
       verbosity: VerbosityLevel.ERRORS,
-      standardFontDataUrl: join(pdfjsDir, "standard_fonts/"),
+      ...(standardFonts ? { standardFontDataUrl: join(pdfjsDir, "standard_fonts/") } : {}),
       isEvalSupported: false,
     }).promise;
   } finally {
@@ -64,24 +72,34 @@ async function pdfjsPixels(page, w, h) {
   return ctx.getImageData(0, 0, w, h).data;
 }
 
+const textOps = new Set([OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText]);
 const notPaths = new Set([
-  OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText,
   OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject,
   OPS.paintInlineImageXObjectGroup, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectRepeat,
   OPS.paintImageMaskXObjectGroup, OPS.paintSolidColorImageMask, OPS.shadingFill,
   OPS.beginGroup, OPS.paintJpegXObject, OPS.beginAnnotation,
 ].filter((v) => v !== undefined));
 
-/** Whether pdf.js draws the page with paths alone. */
-async function pathsOnly(page) {
+/**
+ * How pdf.js draws the page: "paths" (paths alone), "text" (paths and
+ * text, every font embedded), or null (anything else; not compared).
+ */
+async function classify(page) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
+  let text = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
-    if (notPaths.has(fn)) return false;
-    if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") return false; // pattern
-    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return false;
+    if (notPaths.has(fn)) return null;
+    if (textOps.has(fn)) text = true;
+    if (fn === OPS.setFont) {
+      let f;
+      try { f = page.commonObjs.get(a[0]); } catch { return null; }
+      if (!f || f.missingFile) return null; // not embedded: #116
+    }
+    if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") return null; // pattern
+    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
   }
-  return true;
+  return text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
@@ -160,8 +178,8 @@ if (args.tier === "c") {
   for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) files.push(join(corpus, "third-party", f.path));
 }
 const maxPages = Number(args.pages);
-const tally = { files: 0, pages: 0, skipped: 0, compared: 0, overGate: 0, threw: 0, ms: 0 };
-const diffs = [];
+const tally = { files: 0, pages: 0, skipped: 0, threw: 0, ms: 0 };
+const kinds = { paths: { diffs: [], over: 0, max: maxCorpusDiff }, text: { diffs: [], over: 0, max: maxTextDiff } };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
   let bytes;
@@ -179,26 +197,33 @@ for (const f of files) {
       continue;
     } finally { tally.ms += performance.now() - t0; }
   }
-  let doc;
-  try { doc = await load(new Uint8Array(bytes)); } catch { pdf.free(); continue; }
+  let doc, plain;
+  try {
+    doc = await load(new Uint8Array(bytes));
+    plain = await load(new Uint8Array(bytes), false);
+  } catch { pdf.free(); continue; }
   for (let i = 0; i < n; i++) {
-    let page;
-    try { page = await doc.getPage(i + 1); if (!(await pathsOnly(page))) continue; } catch { continue; }
+    let kind;
+    try { kind = await classify(await plain.getPage(i + 1)); } catch { continue; }
+    if (!kind) continue;
     let pct;
     try { pct = await compare(bytes, doc, i); } catch { continue; }
-    tally.compared++;
-    diffs.push(pct);
-    if (pct > maxCorpusDiff) {
-      tally.overGate++;
+    const k = kinds[kind];
+    k.diffs.push(pct);
+    if (pct > k.max) {
+      k.over++;
       failed++;
-      console.log(`  FAIL ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
-    } else if (args.verbose) console.log(`  ok   ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
+      console.log(`  FAIL ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
+    } else if (args.verbose) console.log(`  ok   ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
   }
   await doc.loadingTask.destroy();
+  await plain.loadingTask.destroy();
   pdf.free();
 }
-diffs.sort((a, b) => a - b);
-const q = (p) => (diffs.length ? diffs[Math.min(diffs.length - 1, Math.floor(p * diffs.length))].toFixed(3) : "-");
 console.log(`corpus: ${tally.files} files, ${tally.pages} pages rendered in ${(tally.ms / 1000).toFixed(1)} s (${tally.skipped} unopenable, ${tally.threw} threw)`);
-console.log(`  ${tally.compared} path-only pages compared: median ${q(0.5)}%, p90 ${q(0.9)}%, max ${q(1 - 1e-9)}%, ${tally.overGate} over ${maxCorpusDiff}%`);
+for (const [name, k] of Object.entries(kinds)) {
+  const d = k.diffs.sort((a, b) => a - b);
+  const q = (p) => (d.length ? d[Math.min(d.length - 1, Math.floor(p * d.length))].toFixed(3) : "-");
+  console.log(`  ${d.length} ${name} pages compared: median ${q(0.5)}%, p90 ${q(0.9)}%, max ${q(1 - 1e-9)}%, ${k.over} over ${k.max}%`);
+}
 process.exit(failed ? 1 : 0);

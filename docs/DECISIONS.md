@@ -799,5 +799,29 @@ First stage of D62.
 - **Fuzzing:** a `render` target feeds the input as page content (with a self-referencing form and a dashed, translucent ExtGState) and as a whole document. 27,344 runs over 3 minutes found no crash; CI runs it for 60 s like the other targets.
 - **Size:** the WASM build grows from 1,759,859 to 1,825,251 bytes (+65 KB), leaving about 270 KB under D6's 2 MiB (measured with binaryen 124; CI uses 133).
 
+## D64 — Render text: embedded font outlines (#115)
+Second stage of D62, following D63.
+- **Programs** (`render::fonts`), each written from its specification. A program is recognised by its first bytes rather than the key it's filed under, because fonts are often filed under the wrong one.
+  - **TrueType** (`glyf`): simple and composite glyphs, quadratic splines converted exactly to cubics. It reuses the D41 table reader in a new lenient mode: tables that overrun their headers are tolerated, and `loca` entries that are out of order or past the end become empty glyphs rather than rejecting the font, as viewers do. The subsetter stays strict.
+  - **CFF** (TN 5176/5177): bare, or as the `CFF ` table of OpenType. Both name-keyed and CID-keyed (FDArray, FDSelect, per-FD Private subroutines and font matrices). Type 2 charstrings: every path operator including flex, the arithmetic and storage operators, hint masks skipped by stem count, and `endchar` accents. DICT reals are read (the D59 encoding reader treated them as 0).
+  - **Type 1:** eexec (binary or hex, PFB segments stripped), `/lenIV`, `/Subrs`, `/CharStrings` (with `RD` or `-|`), `/FontMatrix`. Charstrings include `hsbw`/`sbw`, flex through othersubrs 0–2, hint replacement (othersubr 3) and `seac`.
+  - **Type 3:** glyph procedures run through the interpreter under FontMatrix × text matrix, cycle-guarded and nested at most 12 deep with forms. A `d1` glyph ignores colour operators and takes the text's fill colour.
+  - Hints are never applied, and outlines are not grid-fitted.
+- **Code → glyph:**
+  - **Simple Type 1 and CFF:** the glyph name from `/Encoding`, a base name or `/Differences` over the program's built-in encoding (Symbol and ZapfDingbats use theirs), then by name in the program. A CFF without a usable charset takes the code as the glyph index.
+  - **Simple TrueType** (§9.6.6.4 plus viewers' fallbacks): the glyph name through AGL to the (3,1) cmap, then `post`; then the code through (3,0), also at 0xF000/0xF100/0xF200 + code, (1,0) and (3,1). The code goes first for a symbolic font without `/Differences`.
+  - **Composite:** CMap → CID (D47). CIDFontType2 maps through `/CIDToGIDMap` (a stream, or Identity). CIDFontType0 maps through the charset of a CID-keyed CFF, otherwise CID = glyph index.
+- **Text state:** `Tc Tw Tz TL Tf Tr Ts Td TD Tm T* Tj TJ ' "` follow §9.3–9.4, with the advances and vertical origins of `font::show` (D47).
+  - Glyphs are built in user space (glyph → FontMatrix → `[Tfs·Th 0 0 Tfs 0 Ts]` → Tm) and then filled or stroked under the CTM, so text strokes use the line width in user space, as §9.3.6 says.
+  - **Render modes:** 0–2 fill and/or stroke. 3 is invisible. 4–7 add glyph outlines to a clip applied at `ET`. A clipping mode in a font Quire can't draw clips to nothing rather than not at all: viewers draw such text and clip to it, so nothing is closer than everything. Type 3 glyphs don't add to the clip yet.
+  - An ExtGState `/Font` entry isn't applied yet.
+- **Not embedded:** text in a font without a readable embedded program advances but isn't drawn. The standard 14 and CJK substitutes are #116.
+- **Glyph cache:** outlines are cached per font and code, in glyph space and scale-free, at most 4,096 per font before the cache is cleared. Fonts are cached per page by object. #115's "glyph, font and scale" bitmap cache was left out: outlines were enough for the speed seen here, and #124 will measure whether coverage bitmaps are worth adding.
+- **Gate** (`tests/harness/render.mjs`): pages are now also compared when they add text in fonts that are all embedded. That is judged on a second pdf.js document opened without its standard-font data, so fonts that aren't embedded show up as `missingFile`. The gate is 2%.
+  - On tiers A/B, 61 such pages give median 0.006%, p90 0.078%, max 0.225%. The path pages are unchanged (18 pages, max 1.326%).
+  - Checked by eye side by side: TrueType (simple, Identity-H), CFF (pdfLaTeX Type1C), Type 1 (pdfTeX), Type 3 (pdf-differences Type3WordSpacing; nested Type 3) and text clip modes.
+- **Fuzzing:** the `render` target also files its input as a TrueType, Type1C, Type 1, CIDFontType2 and CIDFontType0C program and shows every code with fill + stroke and a clipping mode. Seeded with 85 font programs from the corpus, it ran 8,646 times over 200 s, coverage went from 5.5k to 10.1k edges, and there were no crashes.
+- **Size:** WASM 1,825,251 → 1,909,857 bytes (+85 KB), about 187 KB under D6's 2 MiB (binaryen 124). Per D62, the split decision is now close: #116's substitute fonts, if bundled, won't fit in one module.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

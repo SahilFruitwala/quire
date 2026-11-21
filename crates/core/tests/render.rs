@@ -241,3 +241,78 @@ fn errors_and_limits() {
     let p = render(&d);
     assert!(p.data.iter().all(|v| *v == 255));
 }
+
+// ---- text (#115) -----------------------------------------------------------
+
+fn corpus(name: &str) -> Document {
+    let p = format!(
+        "{}/../../tests/corpus/generated/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    Document::open(std::fs::read(p).unwrap(), OpenOptions::default()).unwrap()
+}
+
+/// Dark pixels (any channel under 128) in a pixmap.
+fn ink(p: &Pixmap) -> usize {
+    p.data
+        .chunks(4)
+        .filter(|px| px[..3].iter().any(|c| *c < 128))
+        .count()
+}
+
+#[test]
+fn embedded_truetype_text_draws() {
+    for name in [
+        "fonts-truetype-simple.pdf",
+        "fonts-truetype-type0.pdf",
+        "fonts-truetype-differences.pdf",
+    ] {
+        let d = corpus(name);
+        let p = d.render_page(0, &RenderOptions::default()).unwrap();
+        assert!(ink(&p) > 100, "{name}: {} dark pixels", ink(&p));
+    }
+}
+
+/// A page with a Type 3 font whose glyph `a` is a 600×700 box (d1, so it
+/// takes the fill colour) and `b` a red box (d0, its own colour).
+fn type3_doc(content: &str) -> Document {
+    let res = "/Resources <</Font <</T3 5 0 R /H 8 0 R>>>>";
+    let font = "<</Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                /CharProcs <</a 6 0 R /b 7 0 R>> /Encoding <</Differences [97 /a /b]>> \
+                /FirstChar 97 /LastChar 98 /Widths [1000 1000]>>"
+        .to_string();
+    let a = stream("", "1000 0 0 0 1000 1000 d1 0 0 600 700 re f");
+    let b = stream("", "1000 0 d0 1 0 0 rg 0 0 600 700 re f");
+    let helv = "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>".to_string();
+    doc(res, content, &[font, a, b, helv])
+}
+
+#[test]
+fn type3_glyphs_and_render_modes() {
+    // Size 20: each glyph is 12×14 pt, advancing 20 pt.
+    let d = type3_doc("0 0 1 rg BT /T3 20 Tf 10 10 Td (ab) Tj ET");
+    let p = render(&d);
+    assert_eq!(px(&p, 15, 33), [0, 0, 255, 255]); // a: fill colour (d1)
+    assert_eq!(px(&p, 35, 33), [255, 0, 0, 255]); // b: its own red (d0)
+    assert_eq!(px(&p, 25, 33), [255, 255, 255, 255]); // the gap
+    // Tz, Tc and Ts move glyphs.
+    let d = type3_doc("0 g BT /T3 20 Tf 50 Tz 5 Tc 3 Ts 10 10 Td (aa) Tj ET");
+    let p = render(&d);
+    assert_eq!(px(&p, 12, 30), [0, 0, 0, 255]); // first a, 6 pt wide
+    assert_eq!(px(&p, 17, 30), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 27, 30), [0, 0, 0, 255]); // second a at 10 + 10·0.5 + 5·0.5
+    // Mode 3 is invisible.
+    let d = type3_doc("0 g BT /T3 20 Tf 3 Tr 10 10 Td (a) Tj ET");
+    assert_eq!(ink(&render(&d)), 0);
+}
+
+#[test]
+fn text_clip_with_undrawable_font_clips_to_nothing() {
+    // Helvetica isn't embedded (fallback fonts are #116): its clip is empty,
+    // so the box after ET must not show.
+    let d = type3_doc("BT /H 30 Tf 7 Tr 10 10 Td (Hello) Tj ET 0 g 0 0 100 50 re f");
+    assert_eq!(ink(&render(&d)), 0);
+    // Without a clipping mode the box shows.
+    let d = type3_doc("BT /H 30 Tf 10 10 Td (Hello) Tj ET 0 g 0 0 100 50 re f");
+    assert_eq!(ink(&render(&d)), 5000);
+}
