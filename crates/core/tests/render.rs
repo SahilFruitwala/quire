@@ -162,9 +162,9 @@ fn colour_spaces_and_alpha() {
     );
     let p = render(&d);
     assert_eq!(px(&p, 5, 45), [0, 255, 0, 255]); // Indexed entry 1
-    assert_eq!(px(&p, 15, 45), [0, 0, 0, 255]); // CMYK black
+    assert_eq!(px(&p, 15, 45), [44, 46, 53, 255]); // CMYK black, as pdf.js shows it (D71)
     let sep = px(&p, 25, 45);
-    assert!((120..=135).contains(&sep[0]), "{sep:?}"); // 50% spot tint as gray
+    assert!((150..=160).contains(&sep[0]), "{sep:?}"); // 50% spot tint: K 0.5 (D71)
     let lab = px(&p, 35, 45);
     assert!(lab[0] > 250 && lab[2] > 250, "{lab:?}"); // L=100 is white
     let half = px(&p, 45, 45);
@@ -458,14 +458,14 @@ fn images_in_colour_spaces_and_depths() {
     assert_eq!(px(&p, 25, 25)[0], 128);
     assert_eq!(px(&p, 75, 25)[0], 255);
 
-    // CMYK: cyan.
+    // CMYK: cyan, as pdf.js converts it (D71).
     let d = image_doc(
         "/Width 1 /Height 1 /ColorSpace /DeviceCMYK /BitsPerComponent 8",
         "",
         &[255, 0, 0, 0],
         &[],
     );
-    assert_eq!(px(&render(&d), 50, 25), [0, 255, 255, 255]);
+    assert_eq!(px(&render(&d), 50, 25), [0, 185, 242, 255]);
 
     // Short data: the missing samples are 0.
     let d = image_doc(

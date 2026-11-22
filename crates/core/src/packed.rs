@@ -72,7 +72,10 @@ mod tests {
         let i = agl.names.binary_search(&"Aacute").unwrap();
         assert_eq!(agl.values[i], 0xC1);
         let d = crate::agl::dingbats();
-        assert_eq!((d.names.len(), d.values.len(), d.multi.len()), (201, 201, 0));
+        assert_eq!(
+            (d.names.len(), d.values.len(), d.multi.len()),
+            (201, 201, 0)
+        );
         assert_eq!(crate::agl::cff_standard(0), Some(".notdef"));
         assert_eq!(crate::agl::cff_standard(390), Some("Semibold"));
         assert_eq!(crate::agl::cff_standard(391), None);

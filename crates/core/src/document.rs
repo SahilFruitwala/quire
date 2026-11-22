@@ -71,6 +71,8 @@ pub struct Document {
     to_unicode: RefCell<BTreeMap<ObjId, Arc<crate::unicode::ToUnicode>>>,
     /// Glyph → text of embedded TrueType programs, by font file (#125).
     glyph_text: RefCell<BTreeMap<ObjId, Arc<crate::unicode::GlyphText>>>,
+    /// Parsed ICC profiles by stream (#119); `None` for unusable ones.
+    icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
     /// Decryption context when the source file is encrypted.
     crypt: Option<Crypt>,
 }
@@ -345,6 +347,7 @@ impl Document {
             page_tree: OnceCell::new(),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
+            icc: RefCell::default(),
             crypt: None,
         }
     }
@@ -409,6 +412,7 @@ impl Document {
             page_tree: OnceCell::new(),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
+            icc: RefCell::default(),
             crypt: None,
         };
         let mut cat = Dict::new();
@@ -428,6 +432,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
+        self.icc.get_mut().clear();
         &mut self.xref.trailer
     }
 
@@ -669,6 +674,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
+        self.icc.get_mut().clear();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
@@ -681,6 +687,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
+        self.icc.get_mut().clear();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
             return Err(Error::limit(
@@ -708,6 +715,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
+        self.icc.get_mut().clear();
         self.overlay = snap.0;
         self.next_num = snap.1;
     }
@@ -936,6 +944,28 @@ impl Document {
         let parsed = Arc::new(crate::unicode::ToUnicode::parse(&self.decoded(s).ok()?));
         self.to_unicode.borrow_mut().insert(id, Arc::clone(&parsed));
         Some(parsed)
+    }
+
+    /// The ICC profile in stream `id` for an `n`-component colour space,
+    /// parsed once per document (#119).
+    pub(crate) fn icc_profile(
+        &self,
+        id: ObjId,
+        n: usize,
+    ) -> Option<Arc<crate::render::icc::Profile>> {
+        if let Some(p) = self.icc.borrow().get(&id) {
+            return p.clone().filter(|p| p.components() == n);
+        }
+        let parsed = match self.get(id) {
+            Ok(Object::Stream(s)) => self
+                .decoded(s)
+                .ok()
+                .and_then(|b| crate::render::icc::Profile::parse(&b))
+                .map(Arc::new),
+            _ => None,
+        };
+        self.icc.borrow_mut().insert(id, parsed.clone());
+        parsed.filter(|p| p.components() == n)
     }
 
     /// Glyph → text of the TrueType program in stream `id`, built once per

@@ -370,13 +370,19 @@ enum Conv {
     /// One component of at most 8 bits: a table by sample value.
     Table(Vec<[u8; 3]>),
     /// Decoded components through the colour space, remembering the last
-    /// pixel (flat areas repeat).
+    /// pixel (flat areas repeat), and with at most 4 components of at most
+    /// 8 bits, recent colours in a direct-mapped cache (photos repeat
+    /// colours nearby; an ICC or tint transform per pixel is slow, D71).
     Space {
         ranges: Vec<(f64, f64)>,
         max: f64,
         last: Option<(Vec<u16>, [u8; 3])>,
+        cache: Vec<(u64, [u8; 3])>,
     },
 }
+
+/// Entries in a `Conv::Space` colour cache (a power of two).
+const CACHE_SIZE: usize = 4096;
 
 fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
     let c = cs
@@ -396,10 +402,16 @@ impl Conv {
                 .collect();
             return Conv::Table(table);
         }
+        let cache = if ranges.len() <= 4 && bpc <= 8 {
+            vec![(u64::MAX, [0; 3]); CACHE_SIZE]
+        } else {
+            Vec::new()
+        };
         Conv::Space {
             ranges,
             max,
             last: None,
+            cache,
         }
     }
 
@@ -410,9 +422,23 @@ impl Conv {
                 .and_then(|v| t.get(usize::from(*v)))
                 .copied()
                 .unwrap_or([0; 3]),
-            Conv::Space { ranges, max, last } => {
+            Conv::Space {
+                ranges,
+                max,
+                last,
+                cache,
+            } => {
                 if let Some((k, c)) = last
                     && k.as_slice() == px
+                {
+                    return *c;
+                }
+                // Up to 4 samples of 8 bits packed into a key; `u64::MAX`
+                // marks an empty slot and can't be a key.
+                let key = px.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v & 0xFF));
+                let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
+                if let Some((k, c)) = cache.get(slot)
+                    && *k == key
                 {
                     return *c;
                 }
@@ -421,6 +447,9 @@ impl Conv {
                     *o = d0 + f64::from(*v) * (d1 - d0) / *max;
                 }
                 let c = to_rgb8(cs, comps.get(..px.len()).unwrap_or_default());
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, c);
+                }
                 match last {
                     Some((k, lc)) => {
                         k.clear();

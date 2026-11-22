@@ -19,6 +19,7 @@ mod colour;
 mod draw;
 mod fonts;
 mod function;
+pub(crate) mod icc;
 mod image;
 mod interp;
 mod path;
