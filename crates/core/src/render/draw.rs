@@ -6,6 +6,7 @@
 //! no allocation; only other shapes rasterise a mask, which later clips
 //! share rather than copy.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::path::{P, Path, max_scale, mean_scale};
@@ -110,6 +111,121 @@ impl Mask {
     }
 }
 
+/// A colour and constant alpha ready to blend coverage rows with.
+struct Ink {
+    src: [f32; 3],
+    /// An opaque, fully covered pixel is just the colour.
+    solid: [u8; 4],
+    alpha: f32,
+}
+
+impl Ink {
+    /// `None` when nothing would show.
+    fn new(colour: [f64; 3], alpha: f64) -> Option<Ink> {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if alpha <= 0.0 {
+            return None;
+        }
+        let src = colour.map(|c| c as f32);
+        let solid = [
+            (src[0] * 255.0 + 0.5) as u8,
+            (src[1] * 255.0 + 0.5) as u8,
+            (src[2] * 255.0 + 0.5) as u8,
+            255,
+        ];
+        Some(Ink {
+            src,
+            solid,
+            alpha: alpha as f32,
+        })
+    }
+
+    /// Blend one row of coverage, `cov[i]` at pixel `(x0 + i, y)`, onto a
+    /// canvas `w` pixels wide, through `clip`.
+    fn row(&self, data: &mut [u8], w: usize, clip: Option<&Clip>, y: i32, x0: i32, cov: &[u8]) {
+        let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
+            return;
+        };
+        // The row's pixels, taken once (D72): per-pixel index arithmetic
+        // was a large part of filling.
+        let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+        let end = start
+            .saturating_add(cov.len().saturating_mul(4))
+            .min(data.len());
+        let Some(dst) = data.get_mut(start..end) else {
+            return;
+        };
+        // A plain rectangular clip covers its inside whole pixels fully: work
+        // out the row's share once and skip the per-pixel lookup there.
+        let rect = match clip {
+            Some(Clip::Rect { r, base: None, .. }) => {
+                let sy = span(y, r[1], r[3]) as f32;
+                if sy <= 0.0 {
+                    return;
+                }
+                let inside = |v: f64| (v - f64::from(x0)).clamp(0.0, cov.len() as f64) as usize;
+                Some((sy, inside(r[0].ceil()), inside(r[2].floor()), r))
+            }
+            _ => None,
+        };
+        let scale = self.alpha / 255.0;
+        for (i, (px, c)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
+            if *c == 0 {
+                continue;
+            }
+            let mut a = f32::from(*c) * scale;
+            if let Some((sy, i0, i1, r)) = rect {
+                if i < i0 || i >= i1 {
+                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    a *= span(x, r[0], r[2]) as f32;
+                }
+                a *= sy;
+                if a <= 0.0 {
+                    continue;
+                }
+            } else if let Some(m) = &clip {
+                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                a *= m.at(x, y);
+                if a <= 0.0 {
+                    continue;
+                }
+            }
+            if a >= 1.0 {
+                px.copy_from_slice(&self.solid);
+                continue;
+            }
+            let inv = 1.0 - a;
+            for (d, s) in px
+                .iter_mut()
+                .zip(self.src.iter().chain(std::iter::once(&1.0f32)))
+            {
+                let v = s * a * 255.0 + f32::from(*d) * inv;
+                *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// A glyph's coverage at one size and rotation and one quarter-pixel
+/// position: rows `(y, x0, coverage)` relative to the whole pixel of the
+/// glyph origin (D72).
+type GlyphRows = Vec<(i32, i32, Vec<u8>)>;
+
+/// Glyph cache key: the outline (by address; the entry holds the `Rc`, so
+/// the address can't be reused while cached), the device matrix's linear
+/// part, and the origin's quarter-pixel offsets.
+type GlyphKey = (usize, [u64; 4], u8, u8);
+
+/// Glyphs larger than this many device pixels to the em are filled as
+/// paths: they repeat less and would take much memory (D72).
+const MAX_CACHED_EM: f64 = 256.0;
+/// Bytes of coverage the glyph cache may hold before it is emptied.
+const GLYPH_CACHE_BYTES: usize = 8 << 20;
+
 /// Renders into a canvas of `width × height` premultiplied RGBA pixels.
 pub struct DrawDevice {
     pub width: u32,
@@ -123,6 +239,9 @@ pub struct DrawDevice {
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
+    /// Rasterised glyphs (D72), and the bytes of coverage they hold.
+    glyphs: HashMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
+    glyph_bytes: usize,
 }
 
 fn too_big(what: &str, max: usize) -> Error {
@@ -171,6 +290,8 @@ impl DrawDevice {
             clips: Vec::new(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
+            glyphs: HashMap::new(),
+            glyph_bytes: 0,
         })
     }
 
@@ -197,65 +318,52 @@ impl DrawDevice {
 
     /// Paint coverage polygons (device space) with `colour` at `alpha`.
     fn paint(&mut self, polys: &[Vec<P>], rule: FillRule, colour: [f64; 3], alpha: f64) {
-        let alpha = if alpha.is_finite() {
-            alpha.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if alpha <= 0.0 {
+        let Some(ink) = Ink::new(colour, alpha) else {
             return;
-        }
+        };
         let area = self.area();
         if area.is_empty() {
             return;
         }
         let w = self.width as usize;
-        let src = colour.map(|c| c as f32);
-        // An opaque, fully covered pixel is just the colour.
-        let solid = [
-            (src[0] * 255.0 + 0.5) as u8,
-            (src[1] * 255.0 + 0.5) as u8,
-            (src[2] * 255.0 + 0.5) as u8,
-            255,
-        ];
-        let alpha = alpha as f32;
         // Borrow the clip and the canvas separately: cloning a page-sized
         // mask per fill would cost more than the fill.
         let clip = self.clips.last().and_then(Option::as_ref);
         let data = &mut self.data;
         fill(polys, rule, area, &mut |y, x0, cov| {
-            let Ok(yu) = usize::try_from(y) else { return };
-            for (i, c) in cov.iter().enumerate() {
-                if *c == 0 {
-                    continue;
-                }
-                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                let mut a = f32::from(*c) / 255.0 * alpha;
-                if let Some(m) = &clip {
-                    a *= m.at(x, y);
-                    if a <= 0.0 {
-                        continue;
-                    }
-                }
-                let Ok(xu) = usize::try_from(x) else { continue };
-                let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
-                let Some(px) = data.get_mut(at..at.saturating_add(4)) else {
-                    continue;
-                };
-                if a >= 1.0 {
-                    px.copy_from_slice(&solid);
-                    continue;
-                }
-                let inv = 1.0 - a;
-                for (d, s) in px
-                    .iter_mut()
-                    .zip(src.iter().chain(std::iter::once(&1.0f32)))
-                {
-                    let v = s * a * 255.0 + f32::from(*d) * inv;
-                    *d = (v + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            }
+            ink.row(data, w, clip, y, x0, cov);
         });
+    }
+
+    /// Paint a cached glyph's coverage rows, offset by `(dx, dy)` whole
+    /// pixels, inside the clip (D72).
+    fn paint_rows(&mut self, rows: &[(i32, i32, Vec<u8>)], dx: i32, dy: i32, ink: &Ink) {
+        let area = self.area();
+        if area.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let clip = self.clips.last().and_then(Option::as_ref);
+        for (ry, rx, cov) in rows {
+            let y = ry.saturating_add(dy);
+            if y < area.y0 || y >= area.y1 {
+                continue;
+            }
+            let x0 = rx.saturating_add(dx);
+            let len = i32::try_from(cov.len()).unwrap_or(i32::MAX);
+            let (a, b) = (
+                area.x0.saturating_sub(x0).clamp(0, len),
+                area.x1.saturating_sub(x0).clamp(0, len),
+            );
+            if a >= b {
+                continue;
+            }
+            let (Ok(au), Ok(bu)) = (usize::try_from(a), usize::try_from(b)) else {
+                continue;
+            };
+            let part = cov.get(au..bu).unwrap_or_default();
+            ink.row(&mut self.data, w, clip, y, x0.saturating_add(a), part);
+        }
     }
 
     /// Draw `img` over the unit square `ctm` maps (#117). A stencil mask
@@ -440,6 +548,73 @@ impl Device for DrawDevice {
     ) -> Result<()> {
         let polys = self.device_polys(path, ctm);
         self.paint(&polys, rule, paint.colour.to_srgb(), paint.alpha);
+        Ok(())
+    }
+
+    fn fill_glyph(
+        &mut self,
+        outline: &Rc<Path>,
+        gm: &Matrix,
+        ctm: &Matrix,
+        paint: &Paint,
+    ) -> Result<()> {
+        // Glyph space → device pixels; glyph space is 1000 units to the em.
+        let m = concat(&concat(gm, ctm), &self.base);
+        let [a, b, c, d, e, f] = m;
+        if !m.iter().all(|v| v.is_finite())
+            || max_scale(&m) * 1000.0 > MAX_CACHED_EM
+            || e.abs() > 1e9
+            || f.abs() > 1e9
+        {
+            return self.fill_path(&outline.transform(gm), FillRule::NonZero, ctm, paint);
+        }
+        let Some(ink) = Ink::new(paint.colour.to_srgb(), paint.alpha) else {
+            return Ok(());
+        };
+        // The origin's whole pixel, and its offset in quarter pixels.
+        let quarter = |v: f64| {
+            let q = (v * 4.0).round();
+            let whole = (q / 4.0).floor();
+            (whole as i32, (q - whole * 4.0) as u8)
+        };
+        let ((ex, qx), (ey, qy)) = (quarter(e), quarter(f));
+        let key = (
+            Rc::as_ptr(outline) as usize,
+            [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
+            qx,
+            qy,
+        );
+        let rows = match self.glyphs.get(&key) {
+            Some((_, rows)) => Rc::clone(rows),
+            None => {
+                let at = [a, b, c, d, f64::from(qx) / 4.0, f64::from(qy) / 4.0];
+                let polys: Vec<Vec<P>> = outline
+                    .transform(&at)
+                    .flatten(TOL)
+                    .into_iter()
+                    .map(|p| p.points)
+                    .collect();
+                let mut rows = GlyphRows::new();
+                let all = IRect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
+                fill(&polys, FillRule::NonZero, all, &mut |y, x0, cov| {
+                    rows.push((y, x0, cov.to_vec()));
+                });
+                let bytes = rows
+                    .iter()
+                    .map(|r| r.2.len().saturating_add(32))
+                    .sum::<usize>();
+                if self.glyph_bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+                    self.glyphs.clear();
+                    self.glyph_bytes = 0;
+                }
+                let rows = Rc::new(rows);
+                self.glyph_bytes = self.glyph_bytes.saturating_add(bytes);
+                self.glyphs
+                    .insert(key, (Rc::clone(outline), Rc::clone(&rows)));
+                rows
+            }
+        };
+        self.paint_rows(&rows, ex, ey, &ink);
         Ok(())
     }
 

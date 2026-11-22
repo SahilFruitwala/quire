@@ -706,10 +706,10 @@ impl Interp<'_> {
                         self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
                     }
                 } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
-                    let user = outline.transform(&gm);
                     if fill && let Some(p) = gs.paint(false) {
-                        self.dev.fill_path(&user, FillRule::NonZero, &gs.ctm, &p)?;
+                        self.dev.fill_glyph(&outline, &gm, &gs.ctm, &p)?;
                     }
+                    let user = outline.transform(&gm);
                     if stroke && let Some(p) = gs.paint(true) {
                         self.dev.stroke_path(&user, &gs.style, &gs.ctm, &p)?;
                     }

@@ -29,6 +29,8 @@ mod stroke;
 
 pub use fonts::{FontSet, FontSlot};
 
+use std::rc::Rc;
+
 use crate::content::Matrix;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -142,6 +144,18 @@ pub(crate) trait Device {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()>;
+    /// Fill a glyph: `outline` in glyph space, `gm` mapping it to user
+    /// space. The outline is the font's shared copy, so a device may cache
+    /// what it draws by its address (D72).
+    fn fill_glyph(
+        &mut self,
+        outline: &Rc<Path>,
+        gm: &Matrix,
+        ctm: &Matrix,
+        paint: &Paint,
+    ) -> Result<()> {
+        self.fill_path(&outline.transform(gm), FillRule::NonZero, ctm, paint)
+    }
     /// Intersect the clip with `path`; undone by [`Device::pop_clip`].
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()>;
     fn pop_clip(&mut self);
