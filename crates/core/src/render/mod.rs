@@ -240,6 +240,43 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
     (m, w, h)
 }
 
+/// What rendering keeps between pages and renders of one document (D74):
+/// its fonts, with their glyph outlines, and rasterised glyphs. Pass the
+/// same cache to [`Document::render_page_with`] for every render of a
+/// document; it empties itself when the document is edited or the
+/// substitute fonts change. Decoded images are kept on the document
+/// itself (D73).
+#[derive(Default)]
+pub struct RenderCache {
+    /// The document's stamp, and the substitute fonts' identity and stamp,
+    /// that the contents were made with.
+    key: Option<(u64, usize, u64)>,
+    fonts: interp::FontCache,
+    glyphs: draw::GlyphCache,
+}
+
+impl RenderCache {
+    /// Most fonts kept; past this the cache starts afresh.
+    const MAX_FONTS: usize = 512;
+
+    pub fn new() -> RenderCache {
+        RenderCache::default()
+    }
+
+    /// Drop everything held.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.fonts.clear();
+        self.glyphs.clear();
+    }
+}
+
+impl std::fmt::Debug for RenderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RenderCache({} fonts)", self.fonts.len())
+    }
+}
+
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
     /// `/Rotate`, scaled by `/UserUnit` (D62). Paths, text, images,
@@ -247,6 +284,22 @@ impl Document {
     /// needs a substitute in [`RenderOptions::fonts`]. Output will change
     /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
+        self.render_page_with(index, opts, &mut RenderCache::new())
+    }
+
+    /// [`Document::render_page`], keeping fonts and glyphs in `cache` for
+    /// later renders of this document (D74).
+    pub fn render_page_with(
+        &self,
+        index: usize,
+        opts: &RenderOptions,
+        cache: &mut RenderCache,
+    ) -> Result<Pixmap> {
+        let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
+        if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
+            cache.clear();
+            cache.key = Some(key);
+        }
         let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
         let page = self
             .page_tree()?
@@ -292,7 +345,10 @@ impl Document {
             [r, g, b, 1.0]
         };
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
-        interp::run_page(self, &page, &mut dev, &opts.fonts)?;
+        dev.glyphs = std::mem::take(&mut cache.glyphs);
+        let run = interp::run_page(self, &page, &mut dev, &opts.fonts, &mut cache.fonts);
+        cache.glyphs = std::mem::take(&mut dev.glyphs);
+        run?;
         let mut rgba = std::mem::take(&mut dev.data);
         // Over an opaque background every pixel stays opaque, so there is
         // nothing to unpremultiply.

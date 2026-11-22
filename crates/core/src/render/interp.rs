@@ -131,11 +131,15 @@ impl GState {
 }
 
 /// Run page `page`'s content against `dev`.
+/// Fonts loaded by object, kept between renders in a `RenderCache` (D74).
+pub(crate) type FontCache = HashMap<ObjId, Rc<RenderFont>>;
+
 pub(crate) fn run_page(
     doc: &Document,
     page: &Page,
     dev: &mut dyn Device,
     sub_fonts: &FontSet,
+    fonts: &mut FontCache,
 ) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -143,10 +147,12 @@ pub(crate) fn run_page(
         doc,
         dev,
         active: HashSet::new(),
-        fonts: HashMap::new(),
+        fonts: std::mem::take(fonts),
         sub_fonts,
     };
-    it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
+    let r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    *fonts = std::mem::take(&mut it.fonts);
+    r
 }
 
 /// The page's content streams, decoded and joined, up to the first one

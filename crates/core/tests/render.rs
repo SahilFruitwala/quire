@@ -902,3 +902,50 @@ fn document_is_send() {
     fn send<T: Send>() {}
     send::<Document>();
 }
+
+/// A `RenderCache` keeps fonts and glyphs between renders (D74): cached
+/// renders match uncached ones, and the cache empties itself when the
+/// substitute fonts or the document change.
+#[test]
+fn render_cache_follows_fonts_and_edits() {
+    let mut d = type3_doc("0 g BT /H 30 Tf 5 15 Td (Hi) Tj ET");
+    let mut cache = quire_pdf::RenderCache::new();
+    let mut o = RenderOptions::default();
+    // Nothing registered: the font can't be drawn, and the cache holds it so.
+    assert_eq!(ink(&d.render_page_with(0, &o, &mut cache).unwrap()), 0);
+    // Registering a substitute must not leave the undrawable font cached.
+    let mut fonts = quire_pdf::FontSet::new();
+    fonts
+        .add(quire_pdf::FontSlot::Sans, &corpus_truetype())
+        .unwrap();
+    o.fonts = fonts;
+    let first = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert!(ink(&first) > 50, "{} dark pixels", ink(&first));
+    // A second render from the cache matches, and an uncached one too.
+    assert_eq!(
+        d.render_page_with(0, &o, &mut cache).unwrap().data,
+        first.data
+    );
+    assert_eq!(d.render_page(0, &o).unwrap().data, first.data);
+    // Editing the page's content shows in the next cached render.
+    let id = quire_pdf::object::ObjId::new(4, 0);
+    let Ok(quire_pdf::object::Object::Stream(mut s)) = d.get(id).cloned() else {
+        panic!("object 4 is the content");
+    };
+    s.dict.remove(b"Filter");
+    s.data = quire_pdf::object::StreamData::Owned {
+        bytes: b"0 g BT /H 30 Tf 5 15 Td (HiHi) Tj ET".to_vec(),
+        encoded: false,
+    };
+    d.set(id, quire_pdf::object::Object::Stream(s));
+    let edited = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(edited.data, d.render_page(0, &o).unwrap().data);
+    assert!(ink(&edited) > ink(&first));
+    // Editing the font itself (Helvetica becomes the Type 3 font, which has
+    // no "H" or "i") must not leave the old font cached.
+    let t3 = d.get(quire_pdf::object::ObjId::new(5, 0)).unwrap().clone();
+    d.set(quire_pdf::object::ObjId::new(8, 0), t3);
+    let refont = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(refont.data, d.render_page(0, &o).unwrap().data);
+    assert_eq!(ink(&refont), 0);
+}

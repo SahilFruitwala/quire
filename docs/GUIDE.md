@@ -335,6 +335,8 @@ ctx.putImageData(img, 0, 0);
 
 Or encode it with any PNG encoder in Node (`pngjs`, `sharp`, …).
 
+**Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images, at the size they were drawn (up to 64 MB per document), and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
+
 **Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:
 
 ```js

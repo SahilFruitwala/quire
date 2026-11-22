@@ -978,5 +978,13 @@ Decided 2026-11-22, following D72. Decoded image XObjects were cached per render
 - **Not yet:** fonts and glyph bitmaps still start afresh each render. Fonts use `Rc`, which a `Send` document can't hold, so they belong in a render cache the caller keeps next to the document (the WASM `Pdf` could own one).
 - **Size:** WASM 2,064,779 → 2,065,005 bytes.
 
+## D74 — Keep fonts and glyphs between renders: `RenderCache`
+Decided 2026-11-22, following D73. Fonts (with their glyph outlines) and D72's glyph bitmaps were rebuilt for each render. They can't live on the `Document`, whose caches hold `Arc`s so it stays `Send` (D13), while fonts use `Rc`.
+- **API:** `RenderCache` (exported), which the caller keeps next to the document. `Document::render_page_with(index, &opts, &mut cache)` uses it; `render_page` is unchanged and uses a throwaway one. The WASM `RawPdf` owns one per document, so `pdf.renderPage` gets the benefit with no API change.
+- **Staleness:** the cache records the document's *stamp* and the substitute `FontSet`'s address and stamp, and empties itself when any differs. A stamp is a globally unique number, taken when a document is created and again on every edit (`set`, `add`, `trailer_mut`, `restore`; the xref rebuild makes a new document) and when `FontSet::add` runs. A count of edits wouldn't do: another document, or the same one edited differently, could reach the same count. Address alone wouldn't do for `FontSet`: `add` changes it in place when nothing else shares it. Past 512 fonts, the cache starts afresh; glyphs stay capped at 8 MB (D72).
+- **Tests:** a cached render matches an uncached one; registering a substitute after a render draws with it; editing the page content, and replacing a font object, show in the next cached render. Removing the document-stamp check, or the font-set check, makes the test fail.
+- **Benchmark** (D72's setup, against the D73 build on the same machine): re-render against MuPDF in total 1.79× → 1.13× at 0.25× and 2.44× → 2.25× at 1.5×. Text pages re-render faster than MuPDF at thumbnail size (0.80× on A/B, 0.84× on tier C; were 2.5–2.7×), and 2.1× at preview size (were 3.1–3.3×). Substitute-font thumbnails: 0.85× (were 1.5–2.5×). First view is unchanged (`bench.mjs` render −2.8%, byte-identical).
+- **Size:** WASM 2,065,005 → 2,067,968 bytes, about 29 KB under D6's 2 MiB.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

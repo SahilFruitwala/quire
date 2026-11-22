@@ -220,6 +220,20 @@ type GlyphRows = Vec<(i32, i32, Vec<u8>)>;
 /// part, and the origin's quarter-pixel offsets.
 type GlyphKey = (usize, [u64; 4], u8, u8);
 
+/// Rasterised glyphs (D72), kept between renders in a `RenderCache` (D74).
+#[derive(Default)]
+pub(crate) struct GlyphCache {
+    map: HashMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+}
+
 /// Glyphs larger than this many device pixels to the em are filled as
 /// paths: they repeat less and would take much memory (D72).
 const MAX_CACHED_EM: f64 = 256.0;
@@ -239,9 +253,9 @@ pub struct DrawDevice {
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
-    /// Rasterised glyphs (D72), and the bytes of coverage they hold.
-    glyphs: HashMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
-    glyph_bytes: usize,
+    /// Rasterised glyphs (D72): the caller's `RenderCache` lends them for
+    /// the render (D74).
+    pub(crate) glyphs: GlyphCache,
 }
 
 fn too_big(what: &str, max: usize) -> Error {
@@ -290,8 +304,7 @@ impl DrawDevice {
             clips: Vec::new(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
-            glyphs: HashMap::new(),
-            glyph_bytes: 0,
+            glyphs: GlyphCache::default(),
         })
     }
 
@@ -584,7 +597,7 @@ impl Device for DrawDevice {
             qx,
             qy,
         );
-        let rows = match self.glyphs.get(&key) {
+        let rows = match self.glyphs.map.get(&key) {
             Some((_, rows)) => Rc::clone(rows),
             None => {
                 let at = [a, b, c, d, f64::from(qx) / 4.0, f64::from(qy) / 4.0];
@@ -603,13 +616,13 @@ impl Device for DrawDevice {
                     .iter()
                     .map(|r| r.2.len().saturating_add(32))
                     .sum::<usize>();
-                if self.glyph_bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+                if self.glyphs.bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
                     self.glyphs.clear();
-                    self.glyph_bytes = 0;
                 }
                 let rows = Rc::new(rows);
-                self.glyph_bytes = self.glyph_bytes.saturating_add(bytes);
+                self.glyphs.bytes = self.glyphs.bytes.saturating_add(bytes);
                 self.glyphs
+                    .map
                     .insert(key, (Rc::clone(outline), Rc::clone(&rows)));
                 rows
             }

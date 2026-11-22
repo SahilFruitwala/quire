@@ -14,7 +14,7 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, View, Warning,
 };
-use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderOptions};
+use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderCache, RenderOptions};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -75,6 +75,8 @@ pub fn looks_like_pdf(bytes: &[u8]) -> bool {
 pub struct RawPdf {
     doc: Rc<Document>,
     inherited: Rc<[Warning]>,
+    /// Fonts and glyphs kept between renders of this document (D74).
+    render: RefCell<RenderCache>,
 }
 
 #[wasm_bindgen]
@@ -100,6 +102,7 @@ impl RawPdf {
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
+            render: RefCell::default(),
         })
     }
 
@@ -148,6 +151,7 @@ impl RawPdf {
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
+            render: RefCell::default(),
         })
     }
 
@@ -774,7 +778,10 @@ impl RawPdf {
         }
         o.transparent = transparent;
         o.fonts = FONTS.with(|f| f.borrow().clone());
-        let p = self.doc.render_page(page as usize, &o).map_err(js_err)?;
+        let p = self
+            .doc
+            .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
+            .map_err(js_err)?;
         let mut head = Vec::with_capacity(12);
         head.extend_from_slice(&p.width.to_le_bytes());
         head.extend_from_slice(&p.height.to_le_bytes());
@@ -1130,6 +1137,7 @@ impl RawMerge {
         Ok(RawPdf {
             doc: Rc::new(out),
             inherited: Rc::from(inherited),
+            render: RefCell::default(),
         })
     }
 }
