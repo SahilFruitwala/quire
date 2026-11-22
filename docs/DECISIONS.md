@@ -970,5 +970,13 @@ Decided 2026-11-22. A three-way benchmark (D65's method, run outside this repo p
 - **Next:** images are now the largest gap (3.5–4× cold, 8–27× warm). Keeping decoded images, and glyphs, between renders would close most of the warm gap. Decoding JPEGs at reduced size for thumbnails, and cheaper image sampling, would close part of the cold one.
 - **Size:** WASM 2,057,346 → 2,064,779 bytes (+7 KB), about 32 KB under D6's 2 MiB.
 
+## D73 — Keep decoded images between renders
+Decided 2026-11-22, following D72. Decoded image XObjects were cached per render, and each render decoded every image again. MuPDF keeps them in its store, which was most of the re-render gap (images 8–27× behind).
+- **Cache** (`render::ImageCache`, on the `Document`): keyed as before by object and drawn size in pixels, so re-rendering a page at the same scale (scrolling back, a second thumbnail pass) reuses its images. A different zoom decodes again at its own size. Up to 64 MB per document, emptied when full, and cleared on every edit (`set`, `add`, `trailer_mut`, `restore`), like the other per-document caches. Entries are `Arc`, so `Document` stays `Send` (D13; a new test checks it). Images held there no longer count against a single render's `max_bytes`, since the cache has its own limit. A test edits an image after rendering it and checks the next render shows the edit; with the clearing removed, it fails.
+- **Memory:** a document that has been rendered can keep up to 64 MB of decoded images until it is edited or dropped. MuPDF's store holds such data too. If WASM callers need a lower ceiling, a setting or a `clearCaches()` is the follow-up.
+- **Benchmark** (D72's setup, re-run on a new machine against the D72 build): re-render (warm) against MuPDF in total 6.61× → 1.79× at 0.25× and 4.03× → 2.44× at 1.5×. Image pages 25.4× → 2.5× (A/B thumbnails) and 5.9× → 2.5× (tier C previews). First view and output are unchanged (`bench.mjs` render −3.2%, byte-identical).
+- **Not yet:** fonts and glyph bitmaps still start afresh each render. Fonts use `Rc`, which a `Send` document can't hold, so they belong in a render cache the caller keeps next to the document (the WASM `Pdf` could own one).
+- **Size:** WASM 2,064,779 → 2,065,005 bytes.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

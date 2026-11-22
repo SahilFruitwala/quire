@@ -30,6 +30,7 @@ mod stroke;
 pub use fonts::{FontSet, FontSlot};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::content::Matrix;
 use crate::document::Document;
@@ -130,6 +131,47 @@ pub(crate) struct Paint {
     pub colour: DeviceColour,
     /// Constant alpha (`/ca` or `/CA`).
     pub alpha: f64,
+}
+
+/// Decoded image XObjects kept on the document between renders, by
+/// object and drawn size in pixels (D73), up to [`ImageCache::MAX_BYTES`].
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    map: std::collections::HashMap<(crate::object::ObjId, u64, u64), Arc<image::Raster>>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ImageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ImageCache({} images, {} bytes)",
+            self.map.len(),
+            self.bytes
+        )
+    }
+}
+
+impl ImageCache {
+    /// Most bytes of decoded images kept per document.
+    pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn get(&self, key: &(crate::object::ObjId, u64, u64)) -> Option<Arc<image::Raster>> {
+        self.map.get(key).cloned()
+    }
+
+    /// Keep `r`, emptying the cache first if it would grow past its limit.
+    fn insert(&mut self, key: (crate::object::ObjId, u64, u64), r: &Arc<image::Raster>) {
+        if r.bytes() > Self::MAX_BYTES {
+            return;
+        }
+        if self.bytes.saturating_add(r.bytes()) > Self::MAX_BYTES {
+            self.map.clear();
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(r.bytes());
+        self.map.insert(key, Arc::clone(r));
+    }
 }
 
 /// What the interpreter draws onto (D62). Paths are in the content's user

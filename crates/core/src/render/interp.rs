@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::colour::{ColourSpace, DeviceColour};
 use super::draw::DrawDevice;
@@ -36,8 +37,6 @@ use crate::pagetree::Page;
 
 /// Saved graphics states beyond this are not kept (their `Q` is ignored).
 const MAX_STATE_DEPTH: usize = 256;
-/// Most bytes of decoded images kept for reuse on a page.
-const MAX_IMAGE_CACHE: usize = 64 * 1024 * 1024;
 /// Tiling pattern cells drawn one by one, straight onto the page; more
 /// are drawn once into a tile and repeated.
 const MAX_REPLAYED_CELLS: f64 = 64.0;
@@ -146,8 +145,6 @@ pub(crate) fn run_page(
         active: HashSet::new(),
         fonts: HashMap::new(),
         sub_fonts,
-        images: HashMap::new(),
-        image_bytes: 0,
     };
     it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
 }
@@ -215,10 +212,6 @@ struct Interp<'a> {
     fonts: HashMap<ObjId, Rc<RenderFont>>,
     /// Substitutes for fonts that aren't embedded (#116).
     sub_fonts: &'a FontSet,
-    /// Decoded image XObjects, by object and drawn size in pixels.
-    images: HashMap<(ObjId, u64, u64), Rc<Raster>>,
-    /// Bytes held by `images`.
-    image_bytes: usize,
 }
 
 impl Interp<'_> {
@@ -978,7 +971,7 @@ impl Interp<'_> {
             && th.is_finite()
             && (1.0..=MAX_TILE_SIDE).contains(&tw)
             && (1.0..=MAX_TILE_SIDE).contains(&th)
-            && tw * th * 4.0 <= self.dev.spare_bytes().saturating_sub(self.image_bytes) as f64;
+            && tw * th * 4.0 <= self.dev.spare_bytes() as f64;
         if cells <= MAX_REPLAYED_CELLS || (!tile_ok && cells <= MAX_CELLS) {
             return replay(self, i0, i1, j0, j1);
         }
@@ -987,7 +980,7 @@ impl Interp<'_> {
         }
         let (twu, thu) = (tw as u32, th as u32);
         let base = [tw / xs, 0.0, 0.0, -th / ys, 0.0, th];
-        let budget = self.dev.spare_bytes().saturating_sub(self.image_bytes);
+        let budget = self.dev.spare_bytes();
         let mut tile = DrawDevice::new(twu, thu, base, [0.0; 4], budget)?;
         {
             let mut sub = Interp {
@@ -996,8 +989,6 @@ impl Interp<'_> {
                 active: self.active.clone(),
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
-                images: std::mem::take(&mut self.images),
-                image_bytes: self.image_bytes,
             };
             // The cell's content, and its neighbours' where their bounds
             // reach into the cell.
@@ -1028,8 +1019,6 @@ impl Interp<'_> {
                 }
             }
             self.fonts = std::mem::take(&mut sub.fonts);
-            self.images = std::mem::take(&mut sub.images);
-            self.image_bytes = sub.image_bytes;
             r?;
         }
         let raster = Raster {
@@ -1152,21 +1141,17 @@ impl Interp<'_> {
                         h.round().clamp(0.0, 1e15) as u64,
                     )
                 });
-                let raster = match key.and_then(|k| self.images.get(&k)) {
-                    Some(r) => Some(Rc::clone(r)),
+                // Kept on the document, so later renders at this size reuse
+                // it (D73).
+                let cached = key.and_then(|k| self.doc.images.borrow().get(&k));
+                let raster = match cached {
+                    Some(r) => Some(r),
                     None => {
                         let r = self
                             .load_image(&s.dict, Data::Stream(s), parent, gs)
-                            .map(Rc::new);
-                        if let (Some(k), Some(r)) = (key, &r)
-                            && r.bytes() <= MAX_IMAGE_CACHE
-                        {
-                            if self.image_bytes.saturating_add(r.bytes()) > MAX_IMAGE_CACHE {
-                                self.images.clear();
-                                self.image_bytes = 0;
-                            }
-                            self.image_bytes = self.image_bytes.saturating_add(r.bytes());
-                            self.images.insert(k, Rc::clone(r));
+                            .map(Arc::new);
+                        if let (Some(k), Some(r)) = (key, &r) {
+                            self.doc.images.borrow_mut().insert(k, r);
                         }
                         r
                     }
@@ -1183,7 +1168,7 @@ impl Interp<'_> {
 
     fn inline_image(&mut self, ii: &InlineImage, res: Option<&Dict>, gs: &GState) -> Result<()> {
         match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs) {
-            Some(r) => self.draw_image(&Rc::new(r), gs),
+            Some(r) => self.draw_image(&r, gs),
             None => Ok(()),
         }
     }
@@ -1194,8 +1179,7 @@ impl Interp<'_> {
         Some((m[0].hypot(m[1]), m[2].hypot(m[3])))
     }
 
-    /// Decode an image within what the render limit leaves, freeing the
-    /// cache first if that's what it takes.
+    /// Decode an image within what the render limit leaves.
     fn load_image(
         &mut self,
         dict: &Dict,
@@ -1209,17 +1193,7 @@ impl Interp<'_> {
         if gs.paint(false).is_none() && image::is_stencil(self.doc, dict, data) {
             return None;
         }
-        let spare = self.dev.spare_bytes();
-        let budget = spare.saturating_sub(self.image_bytes);
-        if let Some(r) = image::load(self.doc, dict, data, res, fit, budget) {
-            return Some(r);
-        }
-        if self.image_bytes == 0 {
-            return None;
-        }
-        self.images.clear();
-        self.image_bytes = 0;
-        image::load(self.doc, dict, data, res, fit, spare)
+        image::load(self.doc, dict, data, res, fit, self.dev.spare_bytes())
     }
 
     fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {

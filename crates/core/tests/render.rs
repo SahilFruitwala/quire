@@ -869,3 +869,36 @@ fn shading_patterns_and_tint_transforms() {
     );
     assert_eq!(px(&render(&d), 50, 25), [255, 128, 0, 255]);
 }
+
+/// Decoded images are kept on the document between renders (D73); an edit
+/// clears them, so the next render shows the new image.
+#[test]
+fn image_cache_follows_edits() {
+    let mut d = image_doc(
+        "/Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        "",
+        &[255, 0, 0],
+        &[],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]); // from the cache
+    // Replace the image's data with one blue pixel, unfiltered.
+    let id = quire_pdf::object::ObjId::new(5, 0);
+    let Ok(quire_pdf::object::Object::Stream(mut s)) = d.get(id).cloned() else {
+        panic!("object 5 is the image");
+    };
+    s.dict.remove(b"Filter");
+    s.data = quire_pdf::object::StreamData::Owned {
+        bytes: vec![0, 0, 255],
+        encoded: false,
+    };
+    d.set(id, quire_pdf::object::Object::Stream(s));
+    assert_eq!(px(&render(&d), 50, 25), [0, 0, 255, 255]);
+}
+
+/// Documents stay `Send` (D13): caches hold `Arc`s, not `Rc`s.
+#[test]
+fn document_is_send() {
+    fn send<T: Send>() {}
+    send::<Document>();
+}

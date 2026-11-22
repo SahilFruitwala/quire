@@ -73,6 +73,8 @@ pub struct Document {
     glyph_text: RefCell<BTreeMap<ObjId, Arc<crate::unicode::GlyphText>>>,
     /// Parsed ICC profiles by stream (#119); `None` for unusable ones.
     icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
+    /// Decoded images kept between renders (D73).
+    pub(crate) images: RefCell<crate::render::ImageCache>,
     /// Decryption context when the source file is encrypted.
     crypt: Option<Crypt>,
 }
@@ -348,6 +350,7 @@ impl Document {
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             icc: RefCell::default(),
+            images: RefCell::default(),
             crypt: None,
         }
     }
@@ -413,6 +416,7 @@ impl Document {
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             icc: RefCell::default(),
+            images: RefCell::default(),
             crypt: None,
         };
         let mut cat = Dict::new();
@@ -433,6 +437,7 @@ impl Document {
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
+        *self.images.get_mut() = crate::render::ImageCache::default();
         &mut self.xref.trailer
     }
 
@@ -675,6 +680,7 @@ impl Document {
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
+        *self.images.get_mut() = crate::render::ImageCache::default();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
@@ -688,6 +694,7 @@ impl Document {
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
+        *self.images.get_mut() = crate::render::ImageCache::default();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
             return Err(Error::limit(
@@ -716,6 +723,7 @@ impl Document {
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
+        *self.images.get_mut() = crate::render::ImageCache::default();
         self.overlay = snap.0;
         self.next_num = snap.1;
     }
