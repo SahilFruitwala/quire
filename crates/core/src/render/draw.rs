@@ -72,6 +72,48 @@ impl Clip {
     }
 }
 
+/// A clip's coverage along one row (D75). A plain rectangle's share of the
+/// row is worked out once, and whole pixels inside it need no lookup; the
+/// values are exactly [`Clip::at`]'s.
+enum RowClip<'a> {
+    None,
+    Rect {
+        sy: f64,
+        inside: (i32, i32),
+        r: [f64; 4],
+    },
+    Other(&'a Clip),
+}
+
+impl<'a> RowClip<'a> {
+    fn new(clip: Option<&'a Clip>, y: i32) -> RowClip<'a> {
+        match clip {
+            None => RowClip::None,
+            Some(Clip::Rect { r, base: None, .. }) => RowClip::Rect {
+                sy: span(y, r[1], r[3]),
+                inside: (r[0].ceil() as i32, r[2].floor() as i32),
+                r: *r,
+            },
+            Some(c) => RowClip::Other(c),
+        }
+    }
+
+    fn at(&self, x: i32, y: i32) -> f32 {
+        match self {
+            RowClip::None => 1.0,
+            RowClip::Rect { sy, inside, r } => {
+                let sx = if x >= inside.0 && x < inside.1 {
+                    1.0
+                } else {
+                    span(x, r[0], r[2])
+                };
+                (sx * sy) as f32
+            }
+            RowClip::Other(c) => c.at(x, y),
+        }
+    }
+}
+
 /// The rectangle `polys` outline, when it is one axis-aligned rectangle.
 fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
     let [poly] = polys else { return None };
@@ -507,16 +549,27 @@ impl DrawDevice {
         let clip = self.clips.last().and_then(Option::as_ref);
         let canvas = &mut self.data;
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
-            let Ok(yu) = usize::try_from(y) else { return };
+            let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
+                return;
+            };
             let py = f64::from(y) + 0.5;
-            for (i, c) in cov.iter().enumerate() {
+            let row_clip = RowClip::new(clip, y);
+            // The row's pixels, taken once (D75).
+            let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+            let end = start
+                .saturating_add(cov.len().saturating_mul(4))
+                .min(canvas.len());
+            let Some(row) = canvas.get_mut(start..end) else {
+                return;
+            };
+            for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
                 if *c == 0 {
                     continue;
                 }
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 let mut a = f32::from(*c) / 255.0 * alpha;
-                if let Some(m) = &clip {
-                    a *= m.at(x, y);
+                if clip.is_some() {
+                    a *= row_clip.at(x, y);
                     if a <= 0.0 {
                         continue;
                     }
@@ -527,11 +580,6 @@ impl DrawDevice {
                 if sa <= 0.0 {
                     continue;
                 }
-                let Ok(xu) = usize::try_from(x) else { continue };
-                let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
-                let Some(d) = canvas.get_mut(at..at.saturating_add(4)) else {
-                    continue;
-                };
                 let inv = 1.0 - sa;
                 for (d, s) in d.iter_mut().zip(s) {
                     let v = s * a * 255.0 + f32::from(*d) * inv;

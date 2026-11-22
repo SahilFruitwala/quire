@@ -223,7 +223,9 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
                 y + 1.772 * cb,
             ];
             for (o, v) in p.iter_mut().zip(rgb) {
-                *o = !(v.round().clamp(0.0, 255.0) as u8);
+                // Same as rounding for the clamped range, without `roundf`,
+                // which was a quarter of decoding such photos (D75).
+                *o = !((v + 0.5).clamp(0.0, 255.0) as u8);
             }
         }
     }
@@ -310,8 +312,15 @@ struct Plane {
 impl Plane {
     /// Alpha at image pixel `(x, y)` of a `w × h` image, nearest sample.
     fn at(&self, x: usize, y: usize, w: usize, h: usize) -> u8 {
-        let px = x.saturating_mul(self.w).checked_div(w).unwrap_or(0);
-        let py = y.saturating_mul(self.h).checked_div(h).unwrap_or(0);
+        // Most masks match their image's size: no scaling, no division.
+        let (px, py) = if self.w == w && self.h == h {
+            (x, y)
+        } else {
+            (
+                x.saturating_mul(self.w).checked_div(w).unwrap_or(0),
+                y.saturating_mul(self.h).checked_div(h).unwrap_or(0),
+            )
+        };
         self.a
             .get(py.saturating_mul(self.w).saturating_add(px))
             .copied()
@@ -588,6 +597,65 @@ pub(crate) fn load(
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
     let mut conv = Conv::new(&cs, ranges.clone(), bpc);
+
+    // A reduced, opaque image is averaged in its own samples and each
+    // output pixel converted once, rather than converting every source
+    // pixel (D75): up to fx × fy fewer colour conversions. Not for
+    // Indexed images (an average of indices is no colour), nor with a
+    // mask or colour key (alpha is per source pixel).
+    let in_samples = !stencil
+        && (fx > 1 || fy > 1)
+        && soft.is_none()
+        && hard.is_none()
+        && key.is_none()
+        && !matches!(cs, ColourSpace::Indexed { .. });
+    if in_samples {
+        let mut out = Vec::new();
+        out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(4))
+            .ok()?;
+        let mut sums = vec![0u64; ow.saturating_mul(n)];
+        let mut avg = vec![0.0f64; n];
+        let max = max_value(bpc);
+        let mut rows = 0u64;
+        for y in 0..h {
+            let start = y.saturating_mul(row_bytes);
+            unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            for (bx, block) in vals.chunks(fx.saturating_mul(n)).enumerate() {
+                let at = bx.saturating_mul(n);
+                if let Some(sum) = sums.get_mut(at..at.saturating_add(n)) {
+                    for px in block.chunks_exact(n) {
+                        for (s, v) in sum.iter_mut().zip(px) {
+                            *s = s.saturating_add(u64::from(*v));
+                        }
+                    }
+                }
+            }
+            rows = rows.saturating_add(1);
+            let next = y.saturating_add(1);
+            if next.checked_rem(fy) == Some(0) || next == h {
+                for (bx, sum) in sums.chunks_exact_mut(n).enumerate() {
+                    let cols = fx.min(w.saturating_sub(bx.saturating_mul(fx))).max(1);
+                    let count = (cols as u64).saturating_mul(rows).max(1);
+                    // The average keeps its fraction: a 1-bit checkerboard
+                    // is mid gray, not black or white.
+                    for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum.iter_mut()).zip(&ranges) {
+                        *a = d0 + (*s as f64 / count as f64) * (d1 - d0) / max;
+                        *s = 0;
+                    }
+                    let [r, g, b] = to_rgb8(&cs, &avg);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                rows = 0;
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+        });
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;
@@ -658,7 +726,12 @@ pub(crate) fn load(
                 let ox = i.checked_div(chans).unwrap_or(0);
                 let cols = fx.min(w.saturating_sub(ox.saturating_mul(fx))).max(1);
                 let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
-                let avg = v.saturating_add(count / 2).checked_div(count).unwrap_or(0);
+                // Unreduced (the usual case at preview size): no division.
+                let avg = if count == 1 {
+                    *v
+                } else {
+                    v.saturating_add(count / 2).checked_div(count).unwrap_or(0)
+                };
                 out.push(avg.min(255) as u8);
                 *v = 0;
             }
