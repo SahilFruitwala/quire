@@ -997,3 +997,160 @@ fn render_cache_follows_fonts_and_edits() {
     assert_eq!(refont.data, d.render_page(0, &o).unwrap().data);
     assert_eq!(ink(&refont), 0);
 }
+
+/// A page whose ExtGState `GS0` is `gs0`, with `content` and more objects
+/// from 5.
+fn gs_doc(gs0: &str, xobjects: &str, content: &str, extra: &[String]) -> Document {
+    doc(
+        &format!("/Resources <</ExtGState <</GS0 <<{gs0}>>>> /XObject <<{xobjects}>>>>"),
+        content,
+        extra,
+    )
+}
+
+/// Red on the left (x < 60), then blue on the right (x ≥ 40) in the
+/// ExtGState's blend mode: x = 10 is red, 50 the overlap, 80 blue.
+const OVERLAP: &str = "1 0 0 rg 0 0 60 50 re f /GS0 gs 0 0 1 rg 40 0 60 50 re f";
+
+#[test]
+fn blend_modes() {
+    let p = render(&gs_doc("/BM /Multiply", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 10, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]); // red × blue
+    assert_eq!(px(&p, 80, 25), [0, 0, 255, 255]); // blue × white
+    let p = render(&gs_doc("/BM /Screen", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [255, 0, 255, 255]);
+    // An array: the first mode known.
+    let p = render(&gs_doc("/BM [/NoSuchMode /Difference]", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [255, 0, 255, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 0, 255]); // |white − blue|
+    // Normal and Compatible draw as before.
+    let p = render(&gs_doc("/BM /Compatible", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 255, 255]);
+    // A blended image, too: a 1 × 1 blue image multiplied over red.
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /AHx",
+        &hex(&[0, 0, 255]),
+    );
+    let p = render(&gs_doc(
+        "/BM /Multiply",
+        "/Im 5 0 R",
+        "1 0 0 rg 0 0 100 50 re f /GS0 gs q 100 0 0 50 0 0 cm /Im Do Q",
+        &[img],
+    ));
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+}
+
+/// A transparency group at half opacity: its overlapping objects are
+/// composited together first, so the overlap is plain half blue, not blue
+/// over half red.
+#[test]
+fn group_opacity() {
+    let form = |group: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 50] {group}"),
+            "1 0 0 rg 0 0 60 50 re f 0 0 1 rg 40 0 60 50 re f",
+        )
+    };
+    let p = render(&gs_doc(
+        "/ca 0.5",
+        "/F 5 0 R",
+        "/GS0 gs /F Do",
+        &[form("/Group <</S /Transparency>>")],
+    ));
+    assert_eq!(px(&p, 10, 25), [255, 128, 128, 255]);
+    assert_eq!(px(&p, 50, 25), [128, 128, 255, 255]);
+    // Without a group each object takes the alpha: half blue over half
+    // red.
+    let p = render(&gs_doc("/ca 0.5", "/F 5 0 R", "/GS0 gs /F Do", &[form("")]));
+    assert_eq!(px(&p, 50, 25), [128, 64, 192, 255]);
+}
+
+/// Inside a non-isolated group, objects blend with the page below; inside
+/// an isolated one, with the group's own transparent start.
+#[test]
+fn isolated_and_non_isolated_groups() {
+    let form = |i: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency {i}>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>"
+            ),
+            "/M gs 0 0 1 rg 0 0 100 50 re f",
+        )
+    };
+    let content = "1 0 0 rg 0 0 100 50 re f /F Do";
+    let p = render(&gs_doc("", "/F 5 0 R", content, &[form("")]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+    let p = render(&gs_doc("", "/F 5 0 R", content, &[form("/I true")]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 255, 255]);
+}
+
+/// Soft masks (§11.6.5.2): luminosity over the backdrop colour, alpha,
+/// the transfer function, and the mask ending with its `Q`.
+#[test]
+fn soft_masks() {
+    // A group painting the left half (x < 50) white, or opaque.
+    let group = |paint: &str, cs: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency {cs}>>"
+            ),
+            &format!("{paint} 0 0 50 50 re f"),
+        )
+    };
+    let red = "/GS0 gs 1 0 0 rg 0 0 100 50 re f";
+    let lum = |extra: &str| format!("/SMask <</S /Luminosity /G 5 0 R {extra}>>");
+
+    let p = render(&gs_doc(
+        &lum(""),
+        "",
+        red,
+        &[group("1 g", "/CS /DeviceGray")],
+    ));
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]); // black backdrop: masked
+    // A white backdrop shows everything.
+    let p = render(&gs_doc(
+        &lum("/BC [1]"),
+        "",
+        red,
+        &[group("1 g", "/CS /DeviceGray")],
+    ));
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    // Mid gray: half.
+    let p = render(&gs_doc(
+        &lum(""),
+        "",
+        red,
+        &[group("0.5 g", "/CS /DeviceGray")],
+    ));
+    let m = px(&p, 25, 25);
+    assert!(m[0] == 255 && (126..=130).contains(&m[1]), "{m:?}");
+
+    // Alpha: what the group covers, whatever its colour.
+    let alpha = "/SMask <</S /Alpha /G 5 0 R>>";
+    let p = render(&gs_doc(alpha, "", red, &[group("0 g", "")]));
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // An inverting transfer function swaps the halves.
+    let inverted =
+        "/SMask <</S /Alpha /G 5 0 R /TR <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>>>>";
+    let p = render(&gs_doc(inverted, "", red, &[group("0 g", "")]));
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+
+    // `Q` ends the mask, and `/SMask /None` too.
+    let p = render(&gs_doc(
+        alpha,
+        "",
+        "q /GS0 gs Q 1 0 0 rg 0 0 100 50 re f",
+        &[group("0 g", "")],
+    ));
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    let none = doc(
+        "/Resources <</ExtGState <</GS0 <</SMask <</S /Alpha /G 5 0 R>>>> /GS1 <</SMask /None>>>>>>",
+        "/GS0 gs /GS1 gs 1 0 0 rg 0 0 100 50 re f",
+        &[group("0 g", "")],
+    );
+    assert_eq!(px(&render(&none), 75, 25), [255, 0, 0, 255]);
+}

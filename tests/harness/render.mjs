@@ -14,7 +14,9 @@
 //     with its standard fonts, are gated at --max-substitute-diff %;
 //     pages that add images (#117) are gated at --max-image-diff %, in
 //     files with no JPX, JBIG2 or CCITT data (#118); pages that add
-//     shadings or patterns (#120) at --max-shading-diff %.
+//     shadings or patterns (#120) at --max-shading-diff %; pages with
+//     transparency groups, soft masks or blend modes (#121) at
+//     --max-transparency-diff %.
 // pdf.js colour-manages ICCBased spaces with qcms, as in browsers; the
 // icc-* fixtures (#119) are compared by exact colour, within 4 levels.
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
@@ -48,6 +50,7 @@ const { values: args } = parseArgs({
     "max-substitute-diff": { type: "string", default: "4" },
     "max-image-diff": { type: "string", default: "2" },
     "max-shading-diff": { type: "string", default: "2" },
+    "max-transparency-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -58,6 +61,7 @@ const maxTextDiff = Number(args["max-text-diff"]);
 const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const maxImageDiff = Number(args["max-image-diff"]);
 const maxShadingDiff = Number(args["max-shading-diff"]);
+const maxTransparencyDiff = Number(args["max-transparency-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -152,14 +156,19 @@ const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
  * text, every font embedded), "substitute" (some text in fonts that aren't
  * embedded, all of them simple), "image" (any of those plus images, when
  * `images` allows them), "shading" (any of those plus shadings or
- * patterns), or null (anything else; not compared).
+ * patterns), "transparency" (any of those plus transparency groups, soft
+ * masks or blend modes), or null (anything else; not compared).
  */
 async function classify(page, images) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false, image = false, shading = false;
+  let text = false, missing = false, image = false, shading = false, transparency = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
-    if (notDrawn.has(fn)) return null;
+    if (notDrawn.has(fn)) {
+      // Transparency groups and soft masks are drawn (#121).
+      if (fn !== OPS.beginGroup) return null;
+      transparency = true;
+    }
     if (imageOps.has(fn)) {
       if (!images) return null;
       image = true;
@@ -178,9 +187,9 @@ async function classify(page, images) {
       }
     }
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") shading = true; // pattern
-    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
+    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) transparency = true;
   }
-  return shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
+  return transparency ? "transparency" : shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
@@ -276,6 +285,8 @@ const linearGray = iccProfile("GRAY", [["wtpt", iccXyz(0.9642, 1, 0.8249)], ["kT
 /** pdf.js's CMYK profile (CC0, see its iccs/LICENSE): mft2 tables. */
 const cgatsCmyk = [...readFileSync(join(pdfjsDir, "iccs/CGATS001Compat-v2-micro.icc"))];
 
+const BLEND_MODES = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn",
+  "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity"];
 const fixtures = {
   "fill-rects": build("1 0 0 rg 10 10 80 40 re f 0 0 1 rg 50 30 100 60 re f 0 0.5 0 rg 120 5 70 110 re f"),
   "fill-rules": build("0 g 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f 1 0 0 rg 0 0 0 0 re 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f*"),
@@ -392,6 +403,38 @@ const fixtures = {
     resources: "/Resources <</ColorSpace <</Gy [/ICCBased 5 0 R]>>>>",
     extra: [binStream("/N 1 /Alternate /DeviceGray", linearGray)],
   }),
+  // Transparency (#121): the 16 blend modes, each an orange strip over a
+  // backdrop of four colours; a group at half opacity; isolated and
+  // non-isolated groups with a Multiply object inside; luminosity and
+  // alpha soft masks (a radial ramp, and alpha through a transfer
+  // function).
+  "blend-modes": build(
+    "0.9 0.1 0.1 rg 0 0 200 30 re f 0.1 0.6 0.2 rg 0 30 200 30 re f 0.2 0.3 0.9 rg 0 60 200 30 re f 0.5 g 0 90 200 30 re f 1 0.6 0.2 rg " +
+      BLEND_MODES.map((m, i) => `/B${i} gs ${i * 12.5} 0 12.5 120 re f`).join(" "),
+    { resources: `/Resources <</ExtGState <<${BLEND_MODES.map((m, i) => `/B${i} <</BM /${m}>>`).join(" ")}>>>>` },
+  ),
+  "group-opacity": build("0 g 0 0 200 20 re f /H gs /F Do", {
+    resources: "/Resources <</ExtGState <</H <</ca 0.5>>>> /XObject <</F 5 0 R>>>>",
+    extra: [stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency>>", "1 0 0 rg 10 10 120 100 re f 0 0 1 rg 70 30 120 80 re f")],
+  }),
+  "group-isolation": build("0.9 0.8 0.1 rg 0 0 200 120 re f /N Do /I Do", {
+    resources: "/Resources <</XObject <</N 5 0 R /I 6 0 R>>>>",
+    extra: [
+      stream("/Type /XObject /Subtype /Form /BBox [0 0 100 120] /Group <</S /Transparency>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>", "/M gs 0.2 0.4 1 rg 10 10 80 100 re f"),
+      stream("/Type /XObject /Subtype /Form /BBox [100 0 200 120] /Group <</S /Transparency /I true>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>", "/M gs 0.2 0.4 1 rg 110 10 80 100 re f"),
+    ],
+  }),
+  "soft-mask-luminosity": build("/S gs 0.8 0.1 0.3 rg 0 0 200 120 re f", {
+    resources: "/Resources <</ExtGState <</S <</SMask <</S /Luminosity /G 5 0 R>>>>>>>>",
+    extra: [
+      stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency /CS /DeviceGray>> /Resources <</Shading <</Sh 6 0 R>>>>", "/Sh sh"),
+      "<</ShadingType 3 /ColorSpace /DeviceGray /Coords [100 60 0 100 60 70] /Function <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>> /Extend [false true]>>",
+    ],
+  }),
+  "soft-mask-alpha": build("/S gs 0.1 0.4 0.8 rg 0 0 200 120 re f", {
+    resources: "/Resources <</ExtGState <</S <</SMask <</S /Alpha /G 5 0 R /TR <</FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [1] /N 1>>>>>>>>>>",
+    extra: [stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency>> /Resources <</ExtGState <</H <</ca 0.5>>>>>>", "0 g 20 20 70 80 re f /H gs 110 20 70 80 re f")],
+  }),
 };
 
 /** Levels per channel an ICC fixture may differ from pdf.js's qcms. */
@@ -426,6 +469,7 @@ const kinds = {
   substitute: { diffs: [], over: 0, max: maxSubstituteDiff },
   image: { diffs: [], over: 0, max: maxImageDiff },
   shading: { diffs: [], over: 0, max: maxShadingDiff },
+  transparency: { diffs: [], over: 0, max: maxTransparencyDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;

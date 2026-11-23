@@ -7,14 +7,15 @@
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
 //! (#116, D66), images (#117, D67) other than JPX, JBIG2 and CCITT
-//! (#118), and shadings and patterns (#120, D69). Transparency groups and
-//! soft masks in the graphics state (#121) and annotations (#122) are not
-//! drawn yet.
+//! (#118), shadings and patterns (#120, D69), and transparency (#121,
+//! D78): groups, soft masks and blend modes. Knockout groups, group colour
+//! spaces and annotations (#122) are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
 //! module if the bundle budget calls for it (D62, option 6).
 
+mod blend;
 mod colour;
 mod draw;
 mod fonts;
@@ -37,7 +38,9 @@ use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::redact::DisplayFrame;
 
+pub(crate) use blend::Blend;
 pub(crate) use colour::DeviceColour;
+pub(crate) use draw::Mask;
 pub(crate) use image::Raster;
 pub(crate) use path::Path;
 pub(crate) use raster::FillRule;
@@ -226,6 +229,30 @@ pub(crate) trait Device {
     /// Bytes still free under the render limit, for decoded images.
     fn spare_bytes(&self) -> usize {
         usize::MAX
+    }
+    /// The canvas size in pixels, for drawing soft masks at its
+    /// resolution (#121); `None` when the device has no canvas.
+    fn canvas_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Start a transparency group (#121): drawing goes into a layer until
+    /// [`Device::end_group`]. An isolated group starts transparent, a
+    /// non-isolated one from the backdrop. `false` when no layer could be
+    /// made (drawing then goes straight to the canvas, and `end_group`
+    /// must not be called).
+    fn begin_group(&mut self, isolated: bool) -> bool {
+        let _ = isolated;
+        false
+    }
+    /// Composite the innermost group onto what's below with `blend`, at
+    /// opacity `alpha` times `mask` where given.
+    fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
+        let _ = (blend, alpha, mask);
+    }
+    /// Multiply everything drawn from now on by a soft mask (#121), or
+    /// stop doing so with `None`.
+    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
+        let _ = mask;
     }
 }
 

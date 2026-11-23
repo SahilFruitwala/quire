@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::blend::{Blend, composite, lerp};
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill};
 use super::shading::{Kind, LUT_SIZE, Vertex};
@@ -22,11 +23,32 @@ const TOL: f64 = 0.2;
 /// Most triangles patch meshes are split into per shading draw.
 const MAX_MESH_TRIANGLES: usize = 1 << 18;
 
-/// A rasterised clip: coverage over `rect`, 0 outside it.
+/// A rasterised clip or soft mask: coverage over `rect`, 0 outside it.
 #[derive(Debug, Clone)]
-struct Mask {
+pub(crate) struct Mask {
     rect: IRect,
     data: Vec<u8>,
+}
+
+impl Mask {
+    /// A mask over a whole `width × height` canvas, row-major.
+    pub(crate) fn whole(width: u32, height: u32, data: Vec<u8>) -> Mask {
+        let rect = IRect::new(
+            0,
+            0,
+            i32::try_from(width).unwrap_or(i32::MAX),
+            i32::try_from(height).unwrap_or(i32::MAX),
+        );
+        Mask { rect, data }
+    }
+}
+
+/// A transparency group being drawn (#121, D78): the canvas below it, put
+/// aside, and the area the group can reach.
+struct Layer {
+    below: Vec<u8>,
+    rect: IRect,
+    isolated: bool,
 }
 
 /// The current clip.
@@ -292,6 +314,12 @@ pub struct DrawDevice {
     base: Matrix,
     /// Effective clips, innermost last; `None` is unclipped.
     clips: Vec<Option<Clip>>,
+    /// The soft mask in force (#121), if any.
+    soft: Option<Rc<Mask>>,
+    /// What drawing is clipped by: the innermost clip times the soft mask.
+    eff: Option<Clip>,
+    /// Transparency groups being drawn, innermost last.
+    layers: Vec<Layer>,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -344,6 +372,9 @@ impl DrawDevice {
             data,
             base,
             clips: Vec::new(),
+            soft: None,
+            eff: None,
+            layers: Vec::new(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -359,6 +390,7 @@ impl DrawDevice {
         )
     }
 
+    /// The innermost clip, without the soft mask.
     fn clip(&self) -> Option<&Clip> {
         self.clips.last().and_then(Option::as_ref)
     }
@@ -369,6 +401,39 @@ impl DrawDevice {
             Some(c) => c.rect(),
             None => self.full(),
         }
+    }
+
+    /// Work out [`DrawDevice::eff`] after the clip or soft mask changed.
+    fn refresh_clip(&mut self) {
+        let top = self.clip().cloned();
+        self.eff = match (&self.soft, top) {
+            (None, top) => top,
+            (Some(s), None) => Some(Clip::Mask(Rc::clone(s))),
+            // A rectangle narrows the soft mask for free.
+            (Some(s), Some(Clip::Rect { r, pix, base: None })) => Some(Clip::Rect {
+                r,
+                pix,
+                base: Some(Rc::clone(s)),
+            }),
+            (Some(s), Some(c)) => {
+                // Anything else: their product, over the clip's area.
+                let rect = c.rect().intersect(&s.rect);
+                let mut data = Vec::new();
+                if data
+                    .try_reserve_exact(rect.width().saturating_mul(rect.height()))
+                    .is_err()
+                {
+                    self.eff = Some(c);
+                    return;
+                }
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        data.push((c.at(x, y) * f32::from(s.at(x, y)) + 0.5) as u8);
+                    }
+                }
+                Some(Clip::Mask(Rc::new(Mask { rect, data })))
+            }
+        };
     }
 
     /// Paint coverage polygons (device space) with `colour` at `alpha`.
@@ -383,7 +448,7 @@ impl DrawDevice {
         let w = self.width as usize;
         // Borrow the clip and the canvas separately: cloning a page-sized
         // mask per fill would cost more than the fill.
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         let data = &mut self.data;
         fill(polys, rule, area, &mut |y, x0, cov| {
             ink.row(data, w, clip, y, x0, cov);
@@ -398,7 +463,7 @@ impl DrawDevice {
             return;
         }
         let w = self.width as usize;
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         for (ry, rx, cov) in rows {
             let y = ry.saturating_add(dy);
             if y < area.y0 || y >= area.y1 {
@@ -546,7 +611,7 @@ impl DrawDevice {
             }
         };
         let w = self.width as usize;
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         let canvas = &mut self.data;
         // Images (not tiles or stencils) take the integer path (D76).
         let fixed_point = (!wrap && !img.stencil).then(|| Texels {
@@ -757,6 +822,7 @@ impl Device for DrawDevice {
         if let Some(Some(Clip::Mask(m))) = self.clips.pop() {
             self.mask_bytes = self.mask_bytes.saturating_sub(m.data.len());
         }
+        self.refresh_clip();
     }
 
     fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()> {
@@ -776,6 +842,123 @@ impl Device for DrawDevice {
     fn spare_bytes(&self) -> usize {
         self.max_bytes.saturating_sub(self.mask_bytes)
     }
+
+    fn canvas_size(&self) -> Option<(u32, u32)> {
+        Some((self.width, self.height))
+    }
+
+    fn begin_group(&mut self, isolated: bool) -> bool {
+        let rect = self.area().intersect(&self.full());
+        let len = self.data.len();
+        if rect.is_empty() || len > self.spare_bytes() {
+            return false;
+        }
+        let mut layer = Vec::new();
+        if layer.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        layer.resize(len, 0);
+        if !isolated {
+            // The backdrop, where the group can draw.
+            for (from, to) in rows(&self.data, &mut layer, rect, self.width) {
+                to.copy_from_slice(from);
+            }
+        }
+        let below = std::mem::replace(&mut self.data, layer);
+        self.max_bytes = self.max_bytes.saturating_sub(len);
+        self.layers.push(Layer {
+            below,
+            rect,
+            isolated,
+        });
+        true
+    }
+
+    fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
+        let Some(layer) = self.layers.pop() else {
+            return;
+        };
+        let group = std::mem::replace(&mut self.data, layer.below);
+        self.max_bytes = self.max_bytes.saturating_add(group.len());
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        if alpha <= 0.0 {
+            return;
+        }
+        let r = layer.rect;
+        let w = self.width as usize;
+        for y in r.y0..r.y1 {
+            let Ok(yu) = usize::try_from(y) else {
+                continue;
+            };
+            let (Ok(x0), Ok(x1)) = (usize::try_from(r.x0), usize::try_from(r.x1)) else {
+                continue;
+            };
+            let span = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4)
+                ..yu.saturating_mul(w).saturating_add(x1).saturating_mul(4);
+            let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span)) else {
+                continue;
+            };
+            let pairs = dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0);
+            for (i, (d, s)) in pairs.enumerate() {
+                let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                let k = match mask {
+                    Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
+                    None => alpha,
+                };
+                if layer.isolated {
+                    composite(d, *s, k, blend);
+                } else if k >= 1.0 {
+                    *d = *s;
+                } else {
+                    lerp(d, *s, k);
+                }
+            }
+        }
+    }
+
+    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
+        let same = match (&self.soft, &mask) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.soft = mask;
+            self.refresh_clip();
+        }
+    }
+}
+
+/// The rows of `rect` in two canvases `width` pixels wide, as matching
+/// byte slices.
+fn rows<'a>(
+    from: &'a [u8],
+    to: &'a mut [u8],
+    rect: IRect,
+    width: u32,
+) -> impl Iterator<Item = (&'a [u8], &'a mut [u8])> {
+    let stride = (width as usize).saturating_mul(4);
+    let (x0, x1) = (
+        usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
+        usize::try_from(rect.x1).unwrap_or(0).saturating_mul(4),
+    );
+    let (y0, y1) = (
+        usize::try_from(rect.y0).unwrap_or(0),
+        usize::try_from(rect.y1).unwrap_or(0),
+    );
+    from.chunks(stride.max(1))
+        .zip(to.chunks_mut(stride.max(1)))
+        .take(y1)
+        .skip(y0)
+        .filter_map(move |(f, t)| Some((f.get(x0..x1)?, t.get_mut(x0..x1)?)))
 }
 
 /// One in image coordinates fixed at 32.32 (D76).
@@ -1034,7 +1217,7 @@ impl DrawDevice {
             lut.get(i).copied().flatten()
         };
         let w = self.width as usize;
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         let data = &mut self.data;
         let mut put = |x: i32, y: i32, rgb: [f32; 3]| {
             let mut a = alpha;
@@ -1204,6 +1387,7 @@ impl DrawDevice {
                 IRect::default()
             };
             self.clips.push(Some(Clip::Rect { r, pix, base }));
+            self.refresh_clip();
             return Ok(());
         }
         let rect = bounds(&polys, self.area());
@@ -1233,6 +1417,7 @@ impl DrawDevice {
         self.mask_bytes = self.mask_bytes.saturating_add(size);
         self.clips
             .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
+        self.refresh_clip();
         Ok(())
     }
 }

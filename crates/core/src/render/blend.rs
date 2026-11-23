@@ -1,0 +1,286 @@
+//! Blend modes and compositing for transparency (#121, D78), from
+//! ISO 32000-2 §11.3.5 (blend functions) and §11.3.6 (the compositing
+//! formula), on premultiplied 8-bit RGBA.
+
+/// A blend mode (`/BM`, §11.3.5). `Compatible` reads as `Normal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Blend {
+    /// The mode a `/BM` name gives; `None` for names not in §11.3.5.
+    pub fn from_name(n: &[u8]) -> Option<Blend> {
+        const NAMES: [(&[u8], Blend); 17] = [
+            (b"Normal", Blend::Normal),
+            (b"Compatible", Blend::Normal),
+            (b"Multiply", Blend::Multiply),
+            (b"Screen", Blend::Screen),
+            (b"Overlay", Blend::Overlay),
+            (b"Darken", Blend::Darken),
+            (b"Lighten", Blend::Lighten),
+            (b"ColorDodge", Blend::ColorDodge),
+            (b"ColorBurn", Blend::ColorBurn),
+            (b"HardLight", Blend::HardLight),
+            (b"SoftLight", Blend::SoftLight),
+            (b"Difference", Blend::Difference),
+            (b"Exclusion", Blend::Exclusion),
+            (b"Hue", Blend::Hue),
+            (b"Saturation", Blend::Saturation),
+            (b"Color", Blend::Color),
+            (b"Luminosity", Blend::Luminosity),
+        ];
+        NAMES.iter().find(|(k, _)| *k == n).map(|(_, b)| *b)
+    }
+
+    /// `B(cb, cs)` on straight colours 0–1.
+    pub fn apply(self, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+        let sep = |f: fn(f32, f32) -> f32| [f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2])];
+        match self {
+            Blend::Normal => cs,
+            Blend::Multiply => sep(multiply),
+            Blend::Screen => sep(screen),
+            Blend::Overlay => sep(|b, s| hard_light(s, b)),
+            Blend::Darken => sep(f32::min),
+            Blend::Lighten => sep(f32::max),
+            Blend::ColorDodge => sep(|b, s| {
+                if b <= 0.0 {
+                    0.0
+                } else if s >= 1.0 {
+                    1.0
+                } else {
+                    (b / (1.0 - s)).min(1.0)
+                }
+            }),
+            Blend::ColorBurn => sep(|b, s| {
+                if b >= 1.0 {
+                    1.0
+                } else if s <= 0.0 {
+                    0.0
+                } else {
+                    1.0 - ((1.0 - b) / s).min(1.0)
+                }
+            }),
+            Blend::HardLight => sep(hard_light),
+            Blend::SoftLight => sep(|b, s| {
+                if s <= 0.5 {
+                    b - (1.0 - 2.0 * s) * b * (1.0 - b)
+                } else {
+                    let d = if b <= 0.25 {
+                        ((16.0 * b - 12.0) * b + 4.0) * b
+                    } else {
+                        b.sqrt()
+                    };
+                    b + (2.0 * s - 1.0) * (d - b)
+                }
+            }),
+            Blend::Difference => sep(|b, s| (b - s).abs()),
+            Blend::Exclusion => sep(|b, s| b + s - 2.0 * b * s),
+            Blend::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+            Blend::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+            Blend::Color => set_lum(cs, lum(cb)),
+            Blend::Luminosity => set_lum(cb, lum(cs)),
+        }
+    }
+}
+
+fn multiply(b: f32, s: f32) -> f32 {
+    b * s
+}
+
+fn screen(b: f32, s: f32) -> f32 {
+    b + s - b * s
+}
+
+fn hard_light(b: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        multiply(b, 2.0 * s)
+    } else {
+        screen(b, 2.0 * s - 1.0)
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    c.map(|v| {
+        let mut v = v;
+        if n < 0.0 && l - n > 0.0 {
+            v = l + (v - l) * l / (l - n);
+        }
+        if x > 1.0 && x - l > 0.0 {
+            v = l + (v - l) * (1.0 - l) / (x - l);
+        }
+        v
+    })
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color(c.map(|v| v + d))
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// §11.3.5.3 SetSat: the largest component becomes `s`, the smallest 0,
+/// the middle one scaled between.
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    if hi <= lo {
+        return [0.0; 3];
+    }
+    c.map(|v| (v - lo) * s / (hi - lo))
+}
+
+/// Composite premultiplied `src`, at opacity `k`, onto premultiplied `dst`
+/// with blend mode `bm` (§11.3.6):
+/// `αo = αs + αb − αs·αb`,
+/// `co = (1 − αb)·cs + (1 − αs)·cb + αs·αb·B(Cb, Cs)` (premultiplied `c`).
+pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
+    let a_s = f32::from(src[3]) / 255.0 * k;
+    if a_s <= 0.0 {
+        return;
+    }
+    let a_b = f32::from(dst[3]) / 255.0;
+    let pre_s = [src[0], src[1], src[2]].map(|v| f32::from(v) / 255.0 * k);
+    let pre_b = [dst[0], dst[1], dst[2]].map(|v| f32::from(v) / 255.0);
+    let mixed = if bm == Blend::Normal || a_b <= 0.0 {
+        pre_s.map(|v| v * a_b)
+    } else {
+        // Straight colours for the blend function.
+        let cs = pre_s.map(|v| (v / a_s).clamp(0.0, 1.0));
+        let cb = pre_b.map(|v| (v / a_b).clamp(0.0, 1.0));
+        bm.apply(cb, cs).map(|v| v.clamp(0.0, 1.0) * a_s * a_b)
+    };
+    let a_o = a_s + a_b - a_s * a_b;
+    for i in 0..3 {
+        let (Some(d), Some(s), Some(b), Some(m)) =
+            (dst.get_mut(i), pre_s.get(i), pre_b.get(i), mixed.get(i))
+        else {
+            continue;
+        };
+        let v = (1.0 - a_b) * s + (1.0 - a_s) * b + m;
+        *d = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (a_o * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
+/// `dst` moved towards `src` by `k` (0–1), channel by channel: a
+/// non-isolated group's result, whose layer started as the backdrop, at
+/// group opacity `k` (D78).
+pub(crate) fn lerp(dst: &mut [u8; 4], src: [u8; 4], k: f32) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        let (dv, sv) = (f32::from(*d), f32::from(s));
+        *d = (dv + (sv - dv) * k + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(Blend::from_name(b"Compatible"), Some(Blend::Normal));
+        assert_eq!(Blend::from_name(b"SoftLight"), Some(Blend::SoftLight));
+        assert_eq!(Blend::from_name(b"Nope"), None);
+    }
+
+    #[test]
+    fn separable_modes() {
+        let (b, s) = ([0.2, 0.5, 1.0], [0.5, 0.5, 0.0]);
+        let close = |x: [f32; 3], y: [f32; 3]| x.iter().zip(y).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(close(Blend::Multiply.apply(b, s), [0.1, 0.25, 0.0]));
+        assert!(close(Blend::Screen.apply(b, s), [0.6, 0.75, 1.0]));
+        assert!(close(Blend::Darken.apply(b, s), [0.2, 0.5, 0.0]));
+        assert!(close(Blend::Lighten.apply(b, s), [0.5, 0.5, 1.0]));
+        assert!(close(Blend::Difference.apply(b, s), [0.3, 0.0, 1.0]));
+        assert!(close(Blend::Exclusion.apply(b, s), [0.5, 0.5, 1.0]));
+        // Overlay is HardLight with the layers swapped.
+        assert!(close(
+            Blend::Overlay.apply(b, s),
+            Blend::HardLight.apply(s, b)
+        ));
+        // Dodge and burn at their limits.
+        assert_eq!(Blend::ColorDodge.apply([0.0; 3], [1.0; 3]), [0.0; 3]);
+        assert_eq!(Blend::ColorBurn.apply([1.0; 3], [0.0; 3]), [1.0; 3]);
+    }
+
+    #[test]
+    fn non_separable_modes_keep_luminosity() {
+        let (b, s) = ([0.8, 0.2, 0.1], [0.1, 0.3, 0.9]);
+        // Color and Hue keep the backdrop's luminosity, Luminosity the
+        // source's.
+        for (m, want) in [
+            (Blend::Color, lum(b)),
+            (Blend::Hue, lum(b)),
+            (Blend::Saturation, lum(b)),
+            (Blend::Luminosity, lum(s)),
+        ] {
+            let r = m.apply(b, s);
+            assert!((lum(r) - want).abs() < 1e-4, "{m:?} {r:?}");
+            assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "{m:?} {r:?}");
+        }
+        // Gray has no hue or saturation to give.
+        assert_eq!(set_sat([0.5; 3], 0.7), [0.0; 3]);
+    }
+
+    #[test]
+    fn compositing() {
+        // Normal, opaque source: replaces.
+        let mut d = [10, 20, 30, 255];
+        composite(&mut d, [200, 100, 50, 255], 1.0, Blend::Normal);
+        assert_eq!(d, [200, 100, 50, 255]);
+        // Normal at half opacity over opaque white.
+        let mut d = [255; 4];
+        composite(&mut d, [0, 0, 0, 255], 0.5, Blend::Normal);
+        assert_eq!(d, [128, 128, 128, 255]);
+        // Multiply over white leaves the source; over a transparent
+        // backdrop it's Normal.
+        let mut d = [255; 4];
+        composite(&mut d, [255, 0, 128, 255], 1.0, Blend::Multiply);
+        assert_eq!(d, [255, 0, 128, 255]);
+        let mut d = [0; 4];
+        composite(&mut d, [255, 0, 128, 255], 1.0, Blend::Multiply);
+        assert_eq!(d, [255, 0, 128, 255]);
+        // Multiply mid gray over mid gray: a quarter.
+        let mut d = [128, 128, 128, 255];
+        composite(&mut d, [128, 128, 128, 255], 1.0, Blend::Multiply);
+        assert!(d[0].abs_diff(64) <= 1 && d[3] == 255, "{d:?}");
+        // Transparent source: nothing.
+        let mut d = [1, 2, 3, 4];
+        composite(&mut d, [0; 4], 1.0, Blend::Screen);
+        assert_eq!(d, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn lerps() {
+        let mut d = [0, 100, 200, 255];
+        lerp(&mut d, [100, 100, 0, 255], 0.5);
+        assert_eq!(d, [50, 100, 100, 255]);
+    }
+}
