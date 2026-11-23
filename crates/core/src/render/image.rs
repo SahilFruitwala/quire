@@ -241,8 +241,11 @@ fn max_value(bpc: usize) -> f64 {
 fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
     match bpc {
         8 => {
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = row.get(i).copied().map_or(0, u16::from);
+            for (o, b) in out.iter_mut().zip(row) {
+                *o = u16::from(*b);
+            }
+            if let Some(tail) = out.get_mut(row.len()..) {
+                tail.fill(0);
             }
         }
         16 => {
@@ -473,6 +476,41 @@ impl Conv {
     }
 }
 
+/// Add one row of `n` 8-bit components into `sums`, `fx` pixels to a
+/// block (D77): whole pixels at a time for the usual 1, 3 and 4.
+fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
+    fn add<const N: usize>(row: &[u8], fx: usize, sums: &mut [u64]) {
+        let (blocks, _) = sums.as_chunks_mut::<N>();
+        for (block, sum) in row.as_chunks::<N>().0.chunks(fx.max(1)).zip(blocks) {
+            for px in block {
+                for (s, v) in sum.iter_mut().zip(px) {
+                    *s = s.saturating_add(u64::from(*v));
+                }
+            }
+        }
+    }
+    match n {
+        1 => add::<1>(row, fx, sums),
+        3 => add::<3>(row, fx, sums),
+        4 => add::<4>(row, fx, sums),
+        _ => add_any(row, n, fx, sums),
+    }
+}
+
+/// [`add_samples`] for any component count and sample type.
+fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]) {
+    for (block, sum) in row
+        .chunks(fx.saturating_mul(n).max(1))
+        .zip(sums.chunks_exact_mut(n.max(1)))
+    {
+        for px in block.chunks_exact(n.max(1)) {
+            for (s, v) in sum.iter_mut().zip(px) {
+                *s = s.saturating_add((*v).into());
+            }
+        }
+    }
+}
+
 /// Integer box-filter factors that bring a `w × h` image down to no less
 /// than `fw × fh` device pixels, raised further until the raster fits in
 /// `budget` bytes. `None` when even a 1×1 raster wouldn't.
@@ -598,34 +636,61 @@ pub(crate) fn load(
     let mut vals = vec![0u16; w.saturating_mul(n)];
     let mut conv = Conv::new(&cs, ranges.clone(), bpc);
 
-    // A reduced, opaque image is averaged in its own samples and each
-    // output pixel converted once, rather than converting every source
-    // pixel (D75): up to fx × fy fewer colour conversions. Not for
-    // Indexed images (an average of indices is no colour), nor with a
-    // mask or colour key (alpha is per source pixel).
+    // A reduced image is averaged in its own samples and each output pixel
+    // converted once, rather than converting every source pixel (D75): up
+    // to fx × fy fewer colour conversions. Not for Indexed images (an
+    // average of indices is no colour), nor with a colour key or a matte.
+    // With a soft or explicit mask, samples are weighed by their alpha
+    // (D77), so transparent pixels add no colour.
     let in_samples = !stencil
         && (fx > 1 || fy > 1)
-        && soft.is_none()
-        && hard.is_none()
         && key.is_none()
+        && matte.is_none()
         && !matches!(cs, ColourSpace::Indexed { .. });
     if in_samples {
+        let mask = soft.as_ref().or(hard.as_ref());
         let mut out = Vec::new();
         out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(4))
             .ok()?;
         let mut sums = vec![0u64; ow.saturating_mul(n)];
+        let mut alphas = vec![0u64; ow];
         let mut avg = vec![0.0f64; n];
         let max = max_value(bpc);
         let mut rows = 0u64;
         for y in 0..h {
             let start = y.saturating_mul(row_bytes);
-            unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-            for (bx, block) in vals.chunks(fx.saturating_mul(n)).enumerate() {
-                let at = bx.saturating_mul(n);
-                if let Some(sum) = sums.get_mut(at..at.saturating_add(n)) {
-                    for px in block.chunks_exact(n) {
-                        for (s, v) in sum.iter_mut().zip(px) {
-                            *s = s.saturating_add(u64::from(*v));
+            let row = smp.data.get(start..).unwrap_or_default();
+            match mask {
+                // 8-bit samples (every JPEG) are summed straight from the
+                // bytes (D77).
+                None if bpc == 8 => {
+                    add_samples(
+                        row.get(..w.saturating_mul(n)).unwrap_or(row),
+                        n,
+                        fx,
+                        &mut sums,
+                    );
+                }
+                None => {
+                    unpack(row, bpc, &mut vals);
+                    add_any(&vals, n, fx, &mut sums);
+                }
+                Some(p) => {
+                    unpack(row, bpc, &mut vals);
+                    for (x, px) in vals.chunks_exact(n).enumerate() {
+                        let a = u64::from(p.at(x, y, w, h));
+                        if a == 0 {
+                            continue;
+                        }
+                        let ox = x.checked_div(fx).unwrap_or(0);
+                        if let Some(t) = alphas.get_mut(ox) {
+                            *t = t.saturating_add(a);
+                        }
+                        let at = ox.saturating_mul(n);
+                        if let Some(sum) = sums.get_mut(at..at.saturating_add(n)) {
+                            for (s, v) in sum.iter_mut().zip(px) {
+                                *s = s.saturating_add(u64::from(*v).saturating_mul(a));
+                            }
                         }
                     }
                 }
@@ -633,17 +698,38 @@ pub(crate) fn load(
             rows = rows.saturating_add(1);
             let next = y.saturating_add(1);
             if next.checked_rem(fy) == Some(0) || next == h {
-                for (bx, sum) in sums.chunks_exact_mut(n).enumerate() {
+                for (bx, (sum, alpha)) in sums.chunks_exact_mut(n).zip(&mut alphas).enumerate() {
                     let cols = fx.min(w.saturating_sub(bx.saturating_mul(fx))).max(1);
                     let count = (cols as u64).saturating_mul(rows).max(1);
+                    // Opaque: the plain average. Masked: the average weighed
+                    // by alpha, drawn at the block's mean alpha.
+                    let (weight, cover) = match mask {
+                        None => (count, 255),
+                        Some(_) => (
+                            *alpha,
+                            alpha
+                                .saturating_add(count / 2)
+                                .checked_div(count)
+                                .unwrap_or(0),
+                        ),
+                    };
+                    *alpha = 0;
+                    if weight == 0 {
+                        sum.fill(0);
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
                     // The average keeps its fraction: a 1-bit checkerboard
                     // is mid gray, not black or white.
                     for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum.iter_mut()).zip(&ranges) {
-                        *a = d0 + (*s as f64 / count as f64) * (d1 - d0) / max;
+                        *a = d0 + (*s as f64 / weight as f64) * (d1 - d0) / max;
                         *s = 0;
                     }
-                    let [r, g, b] = to_rgb8(&cs, &avg);
-                    out.extend_from_slice(&[r, g, b, 255]);
+                    let rgb = to_rgb8(&cs, &avg);
+                    let c = cover.min(255) as u32;
+                    let [r, g, b] = rgb
+                        .map(|v| (u32::from(v).saturating_mul(c).saturating_add(127) / 255) as u8);
+                    out.extend_from_slice(&[r, g, b, c as u8]);
                 }
                 rows = 0;
             }

@@ -488,6 +488,54 @@ fn images_in_colour_spaces_and_depths() {
     assert!(render(&d).data.iter().all(|v| *v == 255));
 }
 
+/// A reduced image with a soft mask is averaged by alpha (D77): only the
+/// opaque pixels' colour shows, at the block's mean alpha.
+#[test]
+fn reduced_soft_mask_weighs_by_alpha() {
+    // 400 × 200 drawn at 100 × 50: 4 × 4 blocks. Columns alternate opaque
+    // red and fully transparent blue.
+    let (w, h) = (400usize, 200usize);
+    let rgb: Vec<u8> = (0..w * h)
+        .flat_map(|i| if i % 2 == 0 { [255, 0, 0] } else { [0, 0, 255] })
+        .collect();
+    let alpha: Vec<u8> = (0..w * h)
+        .map(|i| if i % 2 == 0 { 255 } else { 0 })
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx"
+        ),
+        &hex(&alpha),
+    );
+    let d = image_doc(
+        &format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"),
+        "",
+        &rgb,
+        &[smask],
+    );
+    // Half-covered red over white; no blue mixed in.
+    let m = px(&render(&d), 50, 25);
+    assert!(
+        m[0] == 255 && (126..=130).contains(&m[1]) && m[1] == m[2],
+        "{m:?}"
+    );
+
+    // Wholly transparent: the page shows through.
+    let clear = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx"
+        ),
+        &hex(&vec![0u8; w * h]),
+    );
+    let d = image_doc(
+        &format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"),
+        "",
+        &rgb,
+        &[clear],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 255, 255, 255]);
+}
+
 #[test]
 fn image_masks_and_alpha() {
     let red = [255u8, 0, 0, 255, 0, 0];
