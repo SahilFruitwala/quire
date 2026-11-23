@@ -548,6 +548,13 @@ impl DrawDevice {
         let w = self.width as usize;
         let clip = self.clips.last().and_then(Option::as_ref);
         let canvas = &mut self.data;
+        // Images (not tiles or stencils) take the integer path (D76).
+        let fixed_point = (!wrap && !img.stencil).then(|| Texels {
+            data,
+            w: iw,
+            xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
+            ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
+        });
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
             let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
                 return;
@@ -562,6 +569,26 @@ impl DrawDevice {
             let Some(row) = canvas.get_mut(start..end) else {
                 return;
             };
+            if let Some(tex) = &fixed_point {
+                let px = f64::from(x0) + 0.5;
+                let half = if smooth { 0.5 } else { 0.0 };
+                let step = Step {
+                    x: fix(ax * px + bx * py + cx - half),
+                    y: fix(ay * px + by * py + cy - half),
+                    dx: fix(ax),
+                    dy: fix(ay),
+                };
+                let cover = |i: usize, c: u8| -> u32 {
+                    if clip.is_none() && alpha >= 1.0 {
+                        return weight(c);
+                    }
+                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    let a = f32::from(c) / 255.0 * alpha * row_clip.at(x, y);
+                    (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
+                };
+                image_row(tex, row, cov, step, smooth, cover);
+                return;
+            }
             for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
                 if *c == 0 {
                     continue;
@@ -748,6 +775,157 @@ impl Device for DrawDevice {
 
     fn spare_bytes(&self) -> usize {
         self.max_bytes.saturating_sub(self.mask_bytes)
+    }
+}
+
+/// One in image coordinates fixed at 32.32 (D76).
+const FIX_ONE: f64 = 4_294_967_296.0;
+
+/// `v` in 32.32 fixed point. Coordinates are clamped as the floating-point
+/// path clamps them; far outside the image, every value samples its edge.
+fn fix(v: f64) -> i64 {
+    if v.is_finite() {
+        (v.clamp(-1e9, 1e9) * FIX_ONE) as i64
+    } else {
+        0
+    }
+}
+
+/// Coverage 0–255 as a weight 0–256.
+// At most 255 · 257 + 128.
+#[allow(clippy::arithmetic_side_effects)]
+fn weight(c: u8) -> u32 {
+    (u32::from(c) * 257 + 128) >> 8
+}
+
+/// Where a row of pixels starts in the image, and how far each pixel
+/// steps, in 32.32 fixed point.
+#[derive(Clone, Copy)]
+struct Step {
+    x: i64,
+    y: i64,
+    dx: i64,
+    dy: i64,
+}
+
+/// A premultiplied RGBA image, sampled with integer arithmetic (D76).
+struct Texels<'a> {
+    data: &'a [u8],
+    w: usize,
+    xmax: i64,
+    ymax: i64,
+}
+
+// Every product below is of a byte and weights of at most 256, bounded in
+// the comments; none can overflow `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+impl Texels<'_> {
+    /// Pixel `(x, y)`, clamped to the edges.
+    fn px(&self, x: i64, y: i64) -> [u32; 4] {
+        let (x, y) = (
+            x.clamp(0, self.xmax) as usize,
+            y.clamp(0, self.ymax) as usize,
+        );
+        let at = y.saturating_mul(self.w).saturating_add(x).saturating_mul(4);
+        match self.data.get(at..at.saturating_add(4)) {
+            Some(&[r, g, b, a]) => [r, g, b, a].map(u32::from),
+            _ => [0; 4],
+        }
+    }
+
+    /// The pixel `(x, y)` (32.32) falls in, with 8 fractional bits.
+    fn nearest(&self, x: i64, y: i64) -> [u32; 4] {
+        self.px(x >> 32, y >> 32).map(|v| v << 8)
+    }
+
+    /// Bilinear between the four pixels around `(x, y)` (32.32, already
+    /// moved half a pixel back to pixel centres), with 8 fractional bits.
+    fn bilinear(&self, x: i64, y: i64) -> [u32; 4] {
+        let (xi, yi) = (x >> 32, y >> 32);
+        // Weights 0–255 from the top byte of the fraction.
+        let (tx, ty) = (((x >> 24) & 0xff) as u32, ((y >> 24) & 0xff) as u32);
+        let inside = xi >= 0 && xi < self.xmax && yi >= 0 && yi < self.ymax;
+        let [a, b, c, d] = if inside {
+            // Both rows directly, without clamping each pixel.
+            let at = (yi as usize)
+                .saturating_mul(self.w)
+                .saturating_add(xi as usize)
+                * 4;
+            let below = at.saturating_add(self.w.saturating_mul(4));
+            let rgba = |at: usize| match self.data.get(at..at.saturating_add(4)) {
+                Some(&[r, g, b, a]) => [r, g, b, a].map(u32::from),
+                _ => [0; 4],
+            };
+            [rgba(at), rgba(at + 4), rgba(below), rgba(below + 4)]
+        } else {
+            let (x1, y1) = (xi.saturating_add(1), yi.saturating_add(1));
+            [
+                self.px(xi, yi),
+                self.px(x1, yi),
+                self.px(xi, y1),
+                self.px(x1, y1),
+            ]
+        };
+        let mut o = [0u32; 4];
+        for ((((o, a), b), c), d) in o.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+            // top, bot ≤ 255 · 256; v ≤ 255 · 65536.
+            let top = a * (256 - tx) + b * tx;
+            let bot = c * (256 - tx) + d * tx;
+            let v = top * (256 - ty) + bot * ty;
+            *o = (v + 128) >> 8;
+        }
+        o
+    }
+}
+
+/// Draw one row of an image (D76): pixel `i` covers `cov[i]`, weighed by
+/// `cover` (0–256, with alpha and clip), and samples the image at `step`
+/// advanced `i` times. Integer throughout; within one level of the
+/// floating-point path.
+// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
+// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+fn image_row(
+    tex: &Texels<'_>,
+    row: &mut [u8],
+    cov: &[u8],
+    mut step: Step,
+    smooth: bool,
+    cover: impl Fn(usize, u8) -> u32,
+) {
+    const OPAQUE: u32 = 255 << 8;
+    for (i, (d, &c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
+        let (x, y) = (step.x, step.y);
+        step.x = step.x.wrapping_add(step.dx);
+        step.y = step.y.wrapping_add(step.dy);
+        if c == 0 {
+            continue;
+        }
+        let ka = cover(i, c);
+        if ka == 0 {
+            continue;
+        }
+        let s = if smooth {
+            tex.bilinear(x, y)
+        } else {
+            tex.nearest(x, y)
+        };
+        if ka == 256 && s[3] == OPAQUE {
+            for (d, s) in d.iter_mut().zip(s) {
+                *d = ((s + 128) >> 8) as u8;
+            }
+            continue;
+        }
+        // Source and what's left of the destination, in 65536ths of a level.
+        let src = s.map(|s| s * ka);
+        if src[3] == 0 {
+            continue;
+        }
+        let inv = (255 << 16) - src[3].min(255 << 16);
+        for (d, src) in d.iter_mut().zip(src) {
+            let v = (src + u32::from(*d) * inv / 255 + 32768) >> 16;
+            *d = v.min(255) as u8;
+        }
     }
 }
 
@@ -1205,5 +1383,162 @@ pub fn unpremultiply(data: &mut [u8]) {
         for c in px.iter_mut().take(3) {
             *c = (f32::from(*c) * 255.0 / af + 0.5).min(255.0) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator.
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// The floating-point sampling and blend D76 replaced for images.
+    fn reference(
+        data: &[u8],
+        (w, h): (usize, usize),
+        (x, y): (f64, f64),
+        smooth: bool,
+        a: f32,
+        d: &mut [u8; 4],
+    ) {
+        let texel = |x: isize, y: isize| -> [f32; 4] {
+            let x = x.clamp(0, w as isize - 1) as usize;
+            let y = y.clamp(0, h as isize - 1) as usize;
+            let at = (y * w + x) * 4;
+            [0, 1, 2, 3].map(|k| f32::from(data[at + k]) / 255.0)
+        };
+        let s = if smooth {
+            let (x, y) = (x - 0.5, y - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (tx, ty) = ((x - x0) as f32, (y - y0) as f32);
+            let (xi, yi) = (x0 as isize, y0 as isize);
+            let (p, q, r, t) = (
+                texel(xi, yi),
+                texel(xi + 1, yi),
+                texel(xi, yi + 1),
+                texel(xi + 1, yi + 1),
+            );
+            [0, 1, 2, 3].map(|k| {
+                let top = p[k] + (q[k] - p[k]) * tx;
+                let bot = r[k] + (t[k] - r[k]) * tx;
+                top + (bot - top) * ty
+            })
+        } else {
+            texel(x.floor() as isize, y.floor() as isize)
+        };
+        let sa = s[3] * a;
+        if sa <= 0.0 {
+            return;
+        }
+        let inv = 1.0 - sa;
+        for (d, s) in d.iter_mut().zip(s) {
+            let v = s * a * 255.0 + f32::from(*d) * inv;
+            *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// The integer path stays within one level of the floating-point one,
+    /// at the edges, under partial coverage and over translucent pixels.
+    #[test]
+    fn fixed_point_matches_float() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut worst = 0i32;
+        for case in 0..200 {
+            let (w, h) = (
+                1 + rng(&mut seed) as usize % 9,
+                1 + rng(&mut seed) as usize % 9,
+            );
+            let mut data = vec![0u8; w * h * 4];
+            for px in data.chunks_mut(4) {
+                // Premultiplied: colour at most alpha; every third opaque.
+                let a = if case % 3 == 0 {
+                    255
+                } else {
+                    rng(&mut seed) as u8
+                };
+                px[3] = a;
+                for c in &mut px[..3] {
+                    *c = (rng(&mut seed) % (u64::from(a) + 1)) as u8;
+                }
+            }
+            let tex = Texels {
+                data: &data,
+                w,
+                xmax: w as i64 - 1,
+                ymax: h as i64 - 1,
+            };
+            let n = 24;
+            let smooth = case % 2 == 0;
+            let unit = |s: &mut u64| (rng(s) % 10_000) as f64 / 10_000.0;
+            let (x, y) = (unit(&mut seed) * 12.0 - 2.0, unit(&mut seed) * 12.0 - 2.0);
+            let (dx, dy) = (unit(&mut seed) - 0.5, unit(&mut seed) - 0.5);
+            let cov: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        255
+                    } else {
+                        rng(&mut seed) as u8
+                    }
+                })
+                .collect();
+            let base: Vec<u8> = (0..n * 4).map(|_| rng(&mut seed) as u8).collect();
+            let mut got = base.clone();
+            let half = if smooth { 0.5 } else { 0.0 };
+            let step = Step {
+                x: fix(x - half),
+                y: fix(y - half),
+                dx: fix(dx),
+                dy: fix(dy),
+            };
+            image_row(&tex, &mut got, &cov, step, smooth, |_, c| weight(c));
+            for i in 0..n {
+                let mut want: [u8; 4] = base[i * 4..i * 4 + 4].try_into().unwrap();
+                let (px, py) = (x + dx * i as f64, y + dy * i as f64);
+                let a = f32::from(cov[i]) / 255.0;
+                reference(&data, (w, h), (px, py), smooth, a, &mut want);
+                for k in 0..4 {
+                    let diff = (i32::from(got[i * 4 + k]) - i32::from(want[k])).abs();
+                    worst = worst.max(diff);
+                    assert!(
+                        diff <= 1,
+                        "case {case} pixel {i} channel {k}: {} vs {}",
+                        got[i * 4 + k],
+                        want[k]
+                    );
+                }
+            }
+        }
+        // Not trivially equal: the paths do round differently.
+        assert!(worst <= 1);
+    }
+
+    /// Opaque, fully covered pixels are copied exactly.
+    #[test]
+    fn fixed_point_opaque_is_exact() {
+        let data: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i * 15, 255 - i * 15, i, 255])
+            .collect();
+        let tex = Texels {
+            data: &data,
+            w: 4,
+            xmax: 3,
+            ymax: 3,
+        };
+        let mut row = vec![7u8; 16];
+        let step = Step {
+            x: fix(0.5),
+            y: fix(2.5),
+            dx: fix(1.0),
+            dy: 0,
+        };
+        image_row(&tex, &mut row, &[255; 4], step, false, |_, c| weight(c));
+        assert_eq!(row, data[32..48]);
     }
 }
