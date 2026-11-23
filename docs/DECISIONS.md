@@ -1015,5 +1015,30 @@ Decided 2026-11-23, following D76. D75 proposed decoding JPEGs at reduced size (
 - *Not done:* the zune-jpeg fork. It would save at most the 6% above and means vendoring and maintaining about 9,700 lines. Worth reconsidering only if a profile of JPEG-only pages shows the decoder's later stages dominating.
 - **Size:** WASM 2,073,212 → 2,075,322 bytes (+2.1 KB), about 21.8 KB under D6's 2 MiB.
 
+## D78 — Transparency, stage 1 (#121)
+Decided 2026-11-23. Before this, the renderer drew constant alpha only. Pages with soft masks, groups or blend modes were drawn wrong, and the render gate didn't compare them. Formulas from ISO 32000-2 §11.3.5 (blend functions), §11.3.6 (compositing), §11.6.5 (soft masks) and §11.6.6 (groups).
+- **Blend modes:** all 16 (`render::blend`), from `/BM` as a name or an array (the first known name wins). An object painted in a mode other than Normal (a path, a shading, a text-showing operator, an image) is drawn into an isolated layer and composited onto the page with the blend function. That is exact for a single object.
+- **Transparency groups** (forms with `/Group /S /Transparency`) draw into a layer, starting with alpha 1, Normal blending and no soft mask, and are then composited at the outer alpha and soft mask.
+  - **Isolated groups** start transparent and are composited with the blend formula.
+  - **Non-isolated groups** start from a copy of the backdrop, so objects inside blend with the page. They are composited as `lerp(backdrop, layer, alpha × mask)`, which is algebraically the spec's backdrop removal followed by Normal compositing, at any group alpha.
+  - A non-isolated group in a mode other than Normal is drawn isolated (stage 1).
+- **Soft masks** (`/SMask` in an ExtGState): the group `/G` is drawn once, under the CTM in force, over `/BC` in the group's colour space for luminosity (black by default) or over nothing for alpha. The mask then takes luminosity (0.3, 0.59, 0.11) or alpha, through `/TR` as a 256-entry table.
+  - **Applied like a clip:** the device multiplies the mask into its effective clip, so every drawing path honours it with no layer. That is exact with Normal blending.
+  - **Lifetime:** `Q` and `/SMask /None` end it. A group switches it off inside and applies it when compositing.
+  - **Cache:** masks are cached by mask dictionary and CTM, because documents set the same one again and again.
+  - **Only within the clip:** a mask is drawn only over the clip in force when it is set, on a canvas that size. The clip can only narrow while the mask applies.
+- **Layers:** sized to the canvas, and only the group's rectangle (the clip at its start) is cleared, copied or composited. A finished layer's buffer is kept for the next group. If no layer fits under the render limit, the group is drawn straight onto the page.
+- **Render gate:** pages with groups, soft masks or blend modes are now compared, in a `transparency` category gated at 2%. Five new fixtures (the 16 blend modes, group opacity, isolated and non-isolated groups, luminosity and alpha soft masks) match pdf.js at 0.000%.
+  - **Tier A/B:** 3 pages, max 0.010%.
+  - **Tier C:** 122 pages, median 0.123%, p90 1.236%, max 7.171%. Before this change the same pages were at median 1.502%, p90 17.643% and max 80.610%. 78 moved closer to pdf.js and none further.
+  - **Over 2%:** 10 pages. 7 of them are unchanged from before, so something other than transparency causes them.
+  - **Other categories:** every one is unchanged, failing on exactly the same pages.
+- **Speed** (cold, WASM, against MuPDF.js 1.28.6):
+  - **The 122 transparency pages:** 1.34× → 1.82× of MuPDF at 1.5×, and 1.32× → 1.39× at 0.25×. Before, they skipped this work and drew wrong.
+  - **All 1,300 image pages:** 1.38× → 1.43× at 1.5× and 0.95× → 0.96× at 0.25×. That difference is the transparency pages among them.
+  - **Worst page:** six page-sized gradient soft masks, about 7× its old time, mostly drawing the gradients. Making shadings write opaque, fully covered pixels directly and making their per-pixel loop generic cut that page's instructions by 27%.
+- **Not done (stage 2):** knockout groups (`/K`), group colour spaces (`/CS`, blending happens in sRGB), page-level groups, non-isolated groups in other blend modes, and `/TR` arrays. Faster large shadings, or soft masks drawn at lower resolution, would close most of the preview gap.
+- **Size:** WASM 2,075,322 → 2,090,342 bytes (+15.0 KB), about 6.8 KB under D6's 2 MiB. Blend names come from a table and the mask cache is a list, which saved about 3 KB.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
