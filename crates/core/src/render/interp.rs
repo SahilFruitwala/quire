@@ -1269,7 +1269,28 @@ impl Interp<'_> {
             _ if luminosity => [0.0, 0.0, 0.0, 1.0],
             _ => [0.0; 4],
         };
-        let mut sub = DrawDevice::new(w, h, base, background, self.dev.spare_bytes()).ok()?;
+        // The clip can only narrow while the mask is in force, so the mask
+        // is needed only inside it: draw just that area.
+        let [ax0, ay0, ax1, ay1] =
+            self.dev
+                .device_area()
+                .unwrap_or([0.0, 0.0, f64::from(w), f64::from(h)]);
+        let px = |v: f64, hi: u32| v.clamp(0.0, f64::from(hi)) as u32;
+        let (x0, y0) = (px(ax0.floor(), w), px(ay0.floor(), h));
+        let (x1, y1) = (px(ax1.ceil(), w), px(ay1.ceil(), h));
+        let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if mw == 0 || mh == 0 {
+            return Some(Mask::new(0, 0, 0, 0, Vec::new()));
+        }
+        let shifted = [
+            base[0],
+            base[1],
+            base[2],
+            base[3],
+            base[4] - f64::from(x0),
+            base[5] - f64::from(y0),
+        ];
+        let mut sub = DrawDevice::new(mw, mh, shifted, background, self.dev.spare_bytes()).ok()?;
         {
             let mut it = Interp {
                 doc,
@@ -1313,7 +1334,7 @@ impl Interp<'_> {
             };
             data.push(table.get(usize::from(v)).copied().unwrap_or(v));
         }
-        Some(Mask::whole(w, h, data))
+        Some(Mask::new(x0, y0, mw, mh, data))
     }
 
     /// Draw an XObject: a form or an image.

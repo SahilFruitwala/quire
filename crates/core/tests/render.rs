@@ -1154,3 +1154,30 @@ fn soft_masks() {
     );
     assert_eq!(px(&render(&none), 75, 25), [255, 0, 0, 255]);
 }
+
+/// Groups one after another reuse a layer buffer: a later, smaller group
+/// shows none of the earlier one's pixels, inside or outside its bounds.
+#[test]
+fn consecutive_groups_start_clean() {
+    let form = |bbox: &str, paint: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group <</S /Transparency /I true>>"
+            ),
+            paint,
+        )
+    };
+    let d = doc(
+        "/Resources <</ExtGState <</H <</ca 0.5>>>> /XObject <</A 5 0 R /B 6 0 R>>>>",
+        "/H gs /A Do /B Do",
+        &[
+            form("0 0 100 50", "1 0 0 rg 0 0 100 50 re f"),
+            // Paints nothing over its left half, blue over its right.
+            form("0 0 50 50", "0 0 1 rg 25 0 25 50 re f"),
+        ],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 75, 25), [255, 128, 128, 255]); // A only
+    assert_eq!(px(&p, 10, 25), [255, 128, 128, 255]); // A only: B left it clear
+    assert_eq!(px(&p, 40, 25), [128, 64, 192, 255]); // half blue over A
+}

@@ -31,13 +31,14 @@ pub(crate) struct Mask {
 }
 
 impl Mask {
-    /// A mask over a whole `width × height` canvas, row-major.
-    pub(crate) fn whole(width: u32, height: u32, data: Vec<u8>) -> Mask {
+    /// A mask over `width × height` pixels from `(x0, y0)`, row-major.
+    pub(crate) fn new(x0: u32, y0: u32, width: u32, height: u32, data: Vec<u8>) -> Mask {
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
         let rect = IRect::new(
-            0,
-            0,
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
+            i(x0),
+            i(y0),
+            i(x0).saturating_add(i(width)),
+            i(y0).saturating_add(i(height)),
         );
         Mask { rect, data }
     }
@@ -320,6 +321,10 @@ pub struct DrawDevice {
     eff: Option<Clip>,
     /// Transparency groups being drawn, innermost last.
     layers: Vec<Layer>,
+    /// A canvas-sized buffer from a finished group, kept for the next
+    /// (its bytes stay counted): only a group's rectangle is ever cleared
+    /// or read, so it needn't be zeroed whole.
+    spare: Option<Vec<u8>>,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -375,6 +380,7 @@ impl DrawDevice {
             soft: None,
             eff: None,
             layers: Vec::new(),
+            spare: None,
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -400,6 +406,52 @@ impl DrawDevice {
         match self.clip() {
             Some(c) => c.rect(),
             None => self.full(),
+        }
+    }
+
+    /// Composite a group's layer `group` over `rect` onto the canvas.
+    fn composite_layer(
+        &mut self,
+        group: &[u8],
+        rect: IRect,
+        isolated: bool,
+        blend: Blend,
+        alpha: f32,
+        mask: Option<&Rc<Mask>>,
+    ) {
+        let r = rect;
+        let w = self.width as usize;
+        for y in r.y0..r.y1 {
+            let Ok(yu) = usize::try_from(y) else {
+                continue;
+            };
+            let (Ok(x0), Ok(x1)) = (usize::try_from(r.x0), usize::try_from(r.x1)) else {
+                continue;
+            };
+            let span = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4)
+                ..yu.saturating_mul(w).saturating_add(x1).saturating_mul(4);
+            let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span)) else {
+                continue;
+            };
+            let pairs = dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0);
+            for (i, (d, s)) in pairs.enumerate() {
+                let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                let k = match mask {
+                    Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
+                    None => alpha,
+                };
+                if isolated {
+                    composite(d, *s, k, blend);
+                } else if k >= 1.0 {
+                    *d = *s;
+                } else {
+                    lerp(d, *s, k);
+                }
+            }
         }
     }
 
@@ -850,14 +902,31 @@ impl Device for DrawDevice {
     fn begin_group(&mut self, isolated: bool) -> bool {
         let rect = self.area().intersect(&self.full());
         let len = self.data.len();
-        if rect.is_empty() || len > self.spare_bytes() {
+        if rect.is_empty() {
             return false;
         }
-        let mut layer = Vec::new();
-        if layer.try_reserve_exact(len).is_err() {
-            return false;
-        }
-        layer.resize(len, 0);
+        let layer = match self.spare.take() {
+            Some(mut buf) if buf.len() == len => {
+                // Drawing can't leave the rectangle: clear just that.
+                for row in rect_rows(&mut buf, rect, self.width) {
+                    row.fill(0);
+                }
+                Some(buf)
+            }
+            _ => None,
+        };
+        let mut layer = match layer {
+            Some(buf) => buf,
+            None => {
+                let mut buf = Vec::new();
+                if len > self.spare_bytes() || buf.try_reserve_exact(len).is_err() {
+                    return false;
+                }
+                buf.resize(len, 0);
+                self.max_bytes = self.max_bytes.saturating_sub(len);
+                buf
+            }
+        };
         if !isolated {
             // The backdrop, where the group can draw.
             for (from, to) in rows(&self.data, &mut layer, rect, self.width) {
@@ -865,7 +934,6 @@ impl Device for DrawDevice {
             }
         }
         let below = std::mem::replace(&mut self.data, layer);
-        self.max_bytes = self.max_bytes.saturating_sub(len);
         self.layers.push(Layer {
             below,
             rect,
@@ -879,48 +947,19 @@ impl Device for DrawDevice {
             return;
         };
         let group = std::mem::replace(&mut self.data, layer.below);
-        self.max_bytes = self.max_bytes.saturating_add(group.len());
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0) as f32
         } else {
             1.0
         };
-        if alpha <= 0.0 {
-            return;
+        if alpha > 0.0 {
+            self.composite_layer(&group, layer.rect, layer.isolated, blend, alpha, mask);
         }
-        let r = layer.rect;
-        let w = self.width as usize;
-        for y in r.y0..r.y1 {
-            let Ok(yu) = usize::try_from(y) else {
-                continue;
-            };
-            let (Ok(x0), Ok(x1)) = (usize::try_from(r.x0), usize::try_from(r.x1)) else {
-                continue;
-            };
-            let span = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4)
-                ..yu.saturating_mul(w).saturating_add(x1).saturating_mul(4);
-            let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span)) else {
-                continue;
-            };
-            let pairs = dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0);
-            for (i, (d, s)) in pairs.enumerate() {
-                let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                let k = match mask {
-                    Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
-                    None => alpha,
-                };
-                if layer.isolated {
-                    composite(d, *s, k, blend);
-                } else if k >= 1.0 {
-                    *d = *s;
-                } else {
-                    lerp(d, *s, k);
-                }
-            }
+        // Keep the buffer for the next group, or give its bytes back.
+        if self.spare.is_none() {
+            self.spare = Some(group);
+        } else {
+            self.max_bytes = self.max_bytes.saturating_add(group.len());
         }
     }
 
@@ -935,6 +974,23 @@ impl Device for DrawDevice {
             self.refresh_clip();
         }
     }
+}
+
+/// The rows of `rect` in a canvas `width` pixels wide.
+fn rect_rows(buf: &mut [u8], rect: IRect, width: u32) -> impl Iterator<Item = &mut [u8]> {
+    let stride = (width as usize).saturating_mul(4);
+    let (x0, x1) = (
+        usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
+        usize::try_from(rect.x1).unwrap_or(0).saturating_mul(4),
+    );
+    let (y0, y1) = (
+        usize::try_from(rect.y0).unwrap_or(0),
+        usize::try_from(rect.y1).unwrap_or(0),
+    );
+    buf.chunks_mut(stride.max(1))
+        .take(y1)
+        .skip(y0)
+        .filter_map(move |r| r.get_mut(x0..x1))
 }
 
 /// The rows of `rect` in two canvases `width` pixels wide, as matching
@@ -1232,11 +1288,23 @@ impl DrawDevice {
             };
             let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
             if let Some(d) = data.get_mut(at..at.saturating_add(4)) {
-                blend(d, rgb, a);
+                if a >= 1.0 {
+                    // Opaque: the colour itself, as `blend` would round it.
+                    let [r, g, b] = rgb.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+                    d.copy_from_slice(&[r, g, b, 255]);
+                } else {
+                    blend(d, rgb, a);
+                }
             }
         };
-        let per_pixel = |put: &mut dyn FnMut(i32, i32, [f32; 3]),
-                         f: &mut dyn FnMut(f64, f64) -> Option<[f32; 3]>| {
+        // Generic rather than `dyn`, so each kind's loop inlines (#121: soft
+        // masks are often a page-sized shading).
+        fn per_pixel(
+            area: IRect,
+            inv: &Matrix,
+            put: &mut impl FnMut(i32, i32, [f32; 3]),
+            f: &mut impl FnMut(f64, f64) -> Option<[f32; 3]>,
+        ) {
             for y in area.y0..area.y1 {
                 for x in area.x0..area.x1 {
                     let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
@@ -1247,7 +1315,7 @@ impl DrawDevice {
                     }
                 }
             }
-        };
+        }
         match &sh.kind {
             Kind::Function { domain, matrix } => {
                 let md = matrix[0] * matrix[3] - matrix[1] * matrix[2];
@@ -1264,7 +1332,7 @@ impl DrawDevice {
                 ];
                 let [x0, x1, y0, y1] = *domain;
                 let mut buf = Vec::new();
-                per_pixel(&mut put, &mut |u, v| {
+                per_pixel(area, &inv, &mut put, &mut |u, v| {
                     let (a, b) = crate::content::transform(&mi, u, v);
                     if a < x0.min(x1) || a > x0.max(x1) || b < y0.min(y1) || b > y0.max(y1) {
                         return None;
@@ -1273,7 +1341,7 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
-                per_pixel(&mut put, &mut |u, v| {
+                per_pixel(area, &inv, &mut put, &mut |u, v| {
                     let s = axial_s(coords, u, v);
                     if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
                         return None;
@@ -1282,7 +1350,7 @@ impl DrawDevice {
                 });
             }
             Kind::Radial { coords, t, extend } => {
-                per_pixel(&mut put, &mut |u, v| {
+                per_pixel(area, &inv, &mut put, &mut |u, v| {
                     let s = radial_s(coords, *extend, u, v)?;
                     look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
                 });
