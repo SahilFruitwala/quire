@@ -573,8 +573,8 @@ impl DrawDevice {
                 let px = f64::from(x0) + 0.5;
                 let half = if smooth { 0.5 } else { 0.0 };
                 let step = Step {
-                    x: fix(ax * px + bx * py + cx - half),
-                    y: fix(ay * px + by * py + cy - half),
+                    x: fix(ax * px + bx * py + cx - half).saturating_add(TIE_BIAS),
+                    y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
                     dx: fix(ax),
                     dy: fix(ay),
                 };
@@ -781,15 +781,23 @@ impl Device for DrawDevice {
 /// One in image coordinates fixed at 32.32 (D76).
 const FIX_ONE: f64 = 4_294_967_296.0;
 
-/// `v` in 32.32 fixed point. Coordinates are clamped as the floating-point
-/// path clamps them; far outside the image, every value samples its edge.
+/// `v` in 32.32 fixed point, rounded to nearest. Coordinates are clamped as
+/// the floating-point path clamps them; far outside the image, every value
+/// samples its edge.
 fn fix(v: f64) -> i64 {
     if v.is_finite() {
-        (v.clamp(-1e9, 1e9) * FIX_ONE) as i64
+        (v.clamp(-1e9, 1e9) * FIX_ONE).round_ties_even() as i64
     } else {
         0
     }
 }
+
+/// Added to a row's start (2⁻¹² pixel). Where a sample falls exactly on a
+/// pixel boundary (an image enlarged a whole number of times), the
+/// floating-point path lands on it exactly and takes the pixel after. A
+/// fixed-point step is off by at most 2⁻³³ pixel, which adds up to well
+/// under this along any row, so the sample can't drop to the pixel before.
+const TIE_BIAS: i64 = 1 << 20;
 
 /// Coverage 0–255 as a weight 0–256.
 // At most 255 · 257 + 128.
@@ -1492,8 +1500,8 @@ mod tests {
             let mut got = base.clone();
             let half = if smooth { 0.5 } else { 0.0 };
             let step = Step {
-                x: fix(x - half),
-                y: fix(y - half),
+                x: fix(x - half) + TIE_BIAS,
+                y: fix(y - half) + TIE_BIAS,
                 dx: fix(dx),
                 dy: fix(dy),
             };
@@ -1517,6 +1525,51 @@ mod tests {
         }
         // Not trivially equal: the paths do round differently.
         assert!(worst <= 1);
+    }
+
+    /// An image enlarged a whole number of times, or by a ratio like 1.5,
+    /// puts samples exactly on pixel boundaries; along a long row the
+    /// fixed-point steps must still pick the same pixel as the float path.
+    #[test]
+    fn fixed_point_boundaries_match_float() {
+        // Alternating black and white columns: one wrong pixel is 255 off.
+        let w = 4096;
+        let data: Vec<u8> = (0..w)
+            .flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect();
+        let tex = Texels {
+            data: &data,
+            w,
+            xmax: w as i64 - 1,
+            ymax: 0,
+        };
+        let n = 6000;
+        for (num, den) in [
+            (2.0, 3.0),
+            (1.0, 3.0),
+            (1.0, 2.0),
+            (3.0, 4.0),
+            (4.0, 3.0),
+            (1.0, 7.0),
+        ] {
+            // Image pixels per device pixel, as `draw_raster` gets it.
+            let ax = num / den;
+            let cx = 0.0;
+            let px = 0.5;
+            let mut got = vec![0u8; n * 4];
+            let step = Step {
+                x: fix(ax * px + cx) + TIE_BIAS,
+                y: fix(0.5) + TIE_BIAS,
+                dx: fix(ax),
+                dy: 0,
+            };
+            image_row(&tex, &mut got, &vec![255; n], step, false, |_, c| weight(c));
+            for i in 0..n {
+                let x = ax * (i as f64 + 0.5) + cx;
+                let want = data[(x.floor() as usize).min(w - 1) * 4];
+                assert_eq!(got[i * 4], want, "{num}/{den} pixel {i} at {x}");
+            }
+        }
     }
 
     /// Opaque, fully covered pixels are copied exactly.
