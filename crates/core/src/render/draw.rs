@@ -1232,6 +1232,77 @@ fn radial_s(c: &[f64; 6], ext: (bool, bool), x: f64, y: f64) -> Option<f64> {
     }
 }
 
+/// What an axial or radial shading is drawn with a row at a time (D79):
+/// the canvas, the clip, and the colour table both as colours and as
+/// opaque pixels.
+struct ShadeRows<'a> {
+    area: IRect,
+    /// Device pixels → shading space.
+    inv: Matrix,
+    alpha: f32,
+    clip: Option<&'a Clip>,
+    width: usize,
+    lut: &'a [Option<[f32; 3]>],
+    opaque: Vec<Option<[u8; 3]>>,
+    data: Vec<u8>,
+}
+
+/// Paint each pixel of `r.area` with the table entry `index` gives at its
+/// centre (in shading space), or leave it. The same arithmetic as the
+/// per-pixel path, so the output is the same; each row's pixels and clip
+/// are worked out once, and opaque pixels come straight from the table.
+fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>) {
+    let ShadeRows {
+        area,
+        inv,
+        alpha,
+        clip,
+        width,
+        lut,
+        opaque,
+        data,
+    } = r;
+    let (Ok(x0), Ok(x1)) = (usize::try_from(area.x0), usize::try_from(area.x1)) else {
+        return;
+    };
+    for y in area.y0..area.y1 {
+        let Ok(yu) = usize::try_from(y) else {
+            continue;
+        };
+        let row_clip = RowClip::new(*clip, y);
+        let start = yu.saturating_mul(*width);
+        let span =
+            start.saturating_add(x0).saturating_mul(4)..start.saturating_add(x1).saturating_mul(4);
+        let Some(row) = data.get_mut(span) else {
+            continue;
+        };
+        let py = f64::from(y) + 0.5;
+        for (i, d) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = area.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+            let mut a = *alpha;
+            if clip.is_some() {
+                a *= row_clip.at(x, y);
+                if a <= 0.0 {
+                    continue;
+                }
+            }
+            let px = f64::from(x) + 0.5;
+            let u = inv[0] * px + inv[2] * py + inv[4];
+            let v = inv[1] * px + inv[3] * py + inv[5];
+            let Some(k) = index(u, v) else {
+                continue;
+            };
+            if a >= 1.0 {
+                if let Some(Some([r, g, b])) = opaque.get(k) {
+                    *d = [*r, *g, *b, 255];
+                }
+            } else if let Some(Some(rgb)) = lut.get(k) {
+                blend(d, *rgb, a);
+            }
+        }
+    }
+}
+
 impl DrawDevice {
     /// Paint a shading over the clip (#120). Parametric shadings evaluate
     /// each pixel centre; meshes and patches fill colour triangles by
@@ -1266,14 +1337,32 @@ impl DrawDevice {
         } else {
             Vec::new()
         };
-        let look = |t: f64| -> Option<[f32; 3]> {
+        // The table entry for `t`.
+        let index = |t: f64| -> usize {
             let span = t1 - t0;
             let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
-            let i = (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize;
-            lut.get(i).copied().flatten()
+            (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize
         };
+        let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).copied().flatten() };
         let w = self.width as usize;
         let clip = self.eff.as_ref();
+        // Axial and radial shadings go a row at a time (D79).
+        let mut rows = ShadeRows {
+            area,
+            inv,
+            alpha,
+            clip,
+            width: w,
+            lut: &lut,
+            opaque: lut
+                .iter()
+                .map(|c| c.map(|c| c.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)))
+                .collect(),
+            data: Vec::new(),
+        };
+        if matches!(sh.kind, Kind::Axial { .. } | Kind::Radial { .. }) {
+            rows.data = std::mem::take(&mut self.data);
+        }
         let data = &mut self.data;
         let mut put = |x: i32, y: i32, rgb: [f32; 3]| {
             let mut a = alpha;
@@ -1341,19 +1430,21 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
-                per_pixel(area, &inv, &mut put, &mut |u, v| {
+                let index = |u: f64, v: f64| {
                     let s = axial_s(coords, u, v);
                     if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
                         return None;
                     }
-                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
-                });
+                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
+                };
+                shade_rows(&mut rows, &index);
             }
             Kind::Radial { coords, t, extend } => {
-                per_pixel(area, &inv, &mut put, &mut |u, v| {
+                let index = |u: f64, v: f64| {
                     let s = radial_s(coords, *extend, u, v)?;
-                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
-                });
+                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
+                };
+                shade_rows(&mut rows, &index);
             }
             Kind::Triangles(tris) => {
                 let mut buf = Vec::new();
@@ -1398,6 +1489,9 @@ impl DrawDevice {
                     }
                 }
             }
+        }
+        if !rows.data.is_empty() {
+            self.data = std::mem::take(&mut rows.data);
         }
     }
 
