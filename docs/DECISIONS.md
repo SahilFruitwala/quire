@@ -1004,5 +1004,16 @@ Decided 2026-11-23, following D75's "not done". At preview size the rest of the 
 - **Not done:** WASM SIMD (a build decision: it drops older browsers), and the same treatment for stencil masks and tiles. Those were rare in the benchmark pages.
 - **Size:** WASM 2,070,190 → 2,073,212 bytes (+3.0 KB), about 24 KB under D6's 2 MiB.
 
+## D77 — Thumbnails: Quire's image reduction, not a reduced-size JPEG decoder
+Decided 2026-11-23, following D76. D75 proposed decoding JPEGs at reduced size (DCT scaling), which zune-jpeg lacks. Before forking it, a callgrind profile of 40 random JPEG pages drawn at 0.25× (the new `render_bench` example) showed where the time goes. zune-jpeg took about 10% in all, and only about 6% in the stages a reduced decode removes (IDCT, upsampling, colour conversion), since Huffman decoding stays at full size. Quire's own work on every source pixel took about 35% (`load`, `unpack`, `plane`), and undoing PNG predictors 14%.
+- **Chosen:** speed up Quire's reduction instead.
+  - **8-bit images** (every JPEG): a reduced image's samples are summed straight from its bytes, whole pixels at a time for 1, 3 and 4 components, without unpacking each row to `u16`. The output is byte-identical.
+  - **Masked images:** a reduced image with a soft or explicit mask is now averaged in its own samples too (D75 left it out), weighing each sample by its alpha. The colour is the alpha-weighted mean, converted once per output pixel and drawn at the block's mean alpha. That is exact for linear spaces, and for others it differs in the same way D75's averaging does. Images with a colour key or a matte, and Indexed images, keep converting each source pixel. A test draws a reduced image of alternating opaque red and transparent blue columns: it shows half-covered red, and an unweighted average fails it.
+- **Accuracy:** the tier A/B and tier C render gates are unchanged, figure for figure (they render at 2×, where reduction is rare). At the scales the change affects, the pages that differ from D76 were compared with pdf.js at that scale: 159 pages at 0.25× and 88 at 1.5×. No page's mean error moved by more than 0.05 levels either way, and the medians are equal.
+- **Result** (D76's benchmark: 1,300 image pages, cold, WASM in Node 24, against D76's build): 11.4% faster at 0.25× and 2.9% at 1.5×. Against MuPDF.js 1.28.6 that is 1.07× → 0.95× (faster than MuPDF) at 0.25× and 1.43× → 1.38× at 1.5×. Natively, on the 981 JPEG pages at 0.25×, the total went from 27.6 s to 21.7 s.
+- *Measured and dropped:* a per-pixel `png_undo` (in place, a loop per filter, whole pixels at a time). It added only 0.3% at 0.25× natively and cost 5.0 KB of WASM.
+- *Not done:* the zune-jpeg fork. It would save at most the 6% above and means vendoring and maintaining about 9,700 lines. Worth reconsidering only if a profile of JPEG-only pages shows the decoder's later stages dominating.
+- **Size:** WASM 2,073,212 → 2,075,322 bytes (+2.1 KB), about 21.8 KB under D6's 2 MiB.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
