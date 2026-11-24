@@ -1061,5 +1061,23 @@ Decided 2026-11-24, following D79, which left about 3.9 KB under D6's 2 MiB. Mea
 - **Size:** WASM 2,093,236 → 1,981,068 bytes (−112.2 KB), about 116 KB under D6's 2 MiB. That's room for the features after #121 without D70's speed trade or D68's split.
 - *Not needed now:* D70's other idea, panic and format strings (part of the 268 KB `.rodata`). Also measured and kept: zlib-rs and miniz_oxide both inflate, by design (#86). miniz redoes streams zlib-rs finds corrupt.
 
+## D81 — Render failures checked against a second reference
+Decided 2026-11-24. Tier C still had 48 pages over their gate after D78–D79. pdf.js is the gate's only reference, so a failure can't tell whether Quire or pdf.js is wrong. For each failing page, Quire's and pdf.js's renders were compared with MuPDF's, run as a black box outside the repo (D7, D18): where pdf.js and MuPDF agree and Quire doesn't, the bug is Quire's; where Quire and MuPDF agree, it's pdf.js's.
+- **Bug: a mask finer than its image.** Some exporters write text as a tiny solid-colour image (2 × 2) whose shape is all in a much larger soft or explicit mask (453 × 186). Quire built the raster at the image's size, sampling the mask at four points, so words came out as blocks. Such an image is now drawn on the mask's grid, each pixel taking the colour of the image pixel it falls in. Fixed 0000079, 0000360 (3 pages), 0000395 (2) and 0000504; 0000360 went from 3.2–5.3% off pdf.js to 0.10–0.28%.
+- **Bug: Adobe RGB JPEGs.** After the headers alone, zune-jpeg can report CMYK for a three-component JPEG with an Adobe marker whose transform is 0 (untransformed RGB), and it then decodes the image as RGB. Quire asked for CMYK, got an error, and left the image out. The output is now chosen by the frame's component count. 0000945's photos are drawn again.
+- **pdf.js wrong, listed as known in the gate:**
+  - 0000744: pdf.js leaves out most of the text.
+  - 0000825: a Multiply blend over a photo, which pdf.js draws flat.
+  - 0000558, 0000552: soft-masked artwork.
+  - On these Quire is within 0.8–3.7% of MuPDF, and pdf.js 2.9–6.4% off.
+- **Scans, listed as known in the gate:** 0000356 and 0000247 are scans that each renderer resamples its own way. pdf.js and MuPDF differ from each other as much as from Quire.
+- **Checked and kept: the enlargement rule.** Quire smooths an enlarged image up to 4/3× and keeps its pixels sharp beyond that, unless `/Interpolate` asks otherwise. Measured with a checkerboard, that is exactly pdf.js's rule; MuPDF smooths up to 2×. Matching the reference stays the choice.
+- **Result, tier C:**
+  - Image pages over 2%: 35 → 25 (p90 0.810% → 0.757%).
+  - Transparency pages: 10 → 0 (p90 1.236% → 0.354%).
+  - Text pages: 2 → 1.
+  - No page newly over its gate. Tier A/B unchanged.
+- **Size:** WASM +344 bytes.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
