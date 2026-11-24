@@ -598,15 +598,17 @@ impl DrawDevice {
             (m[2] * m[5] - m[3] * m[4]) / det,
             (m[1] * m[4] - m[0] * m[5]) / det,
         ];
-        let (wf, hf) = (img.w as f64, img.h as f64);
+        let (wf, hf) = img.extent;
         // Image x and y per device pixel step, and at the origin.
         let (ax, bx, cx) = (inv[0] * wf, inv[2] * wf, inv[4] * wf);
         let (ay, by, cy) = (-inv[1] * hf, -inv[3] * hf, (1.0 - inv[5]) * hf);
         // Device pixels per image pixel along each image axis.
         let sx = m[0].hypot(m[1]) / wf;
         let sy = m[2].hypot(m[3]) / hf;
-        // Tiles are drawn at device resolution: take their pixels as they are.
-        let smooth = !wrap && (img.smooth || sx <= 4.0 / 3.0 || sy <= 4.0 / 3.0);
+        // Smooth unless enlarged more than 4/3 along either axis, as pdf.js
+        // does (it smooths only when both scales are at most 4/3). Tiles
+        // are drawn at device resolution: take their pixels as they are.
+        let smooth = !wrap && (img.smooth || (sx <= 4.0 / 3.0 && sy <= 4.0 / 3.0));
         let src = colour.map(|c| c as f32);
         let (iw, ih) = (img.w, img.h);
         let chans = if img.stencil { 1 } else { 4 };
@@ -657,8 +659,8 @@ impl DrawDevice {
                 o
             } else {
                 texel(
-                    x.floor().clamp(-1e9, 1e9) as isize,
-                    y.floor().clamp(-1e9, 1e9) as isize,
+                    (x - TIE_EPS).floor().clamp(-1e9, 1e9) as isize,
+                    (y - TIE_EPS).floor().clamp(-1e9, 1e9) as isize,
                 )
             }
         };
@@ -1031,12 +1033,18 @@ fn fix(v: f64) -> i64 {
     }
 }
 
-/// Added to a row's start (2⁻¹² pixel). Where a sample falls exactly on a
-/// pixel boundary (an image enlarged a whole number of times), the
-/// floating-point path lands on it exactly and takes the pixel after. A
-/// fixed-point step is off by at most 2⁻³³ pixel, which adds up to well
-/// under this along any row, so the sample can't drop to the pixel before.
-const TIE_BIAS: i64 = 1 << 20;
+/// Added to a row's start (−2⁻¹² pixel). Where a sample falls exactly on a
+/// pixel boundary (an image enlarged 1.5 or 2.5 times, say: every third or
+/// fifth device pixel), it takes the pixel before, as pdf.js does along
+/// both axes and in every orientation; the floating-point path does the
+/// same with [`TIE_EPS`]. A fixed-point step is off by at most 2⁻³³ pixel,
+/// which adds up to well under this along any row, so a tie can't land on
+/// the pixel after.
+const TIE_BIAS: i64 = -(1 << 20);
+
+/// [`TIE_BIAS`] for the floating-point path: the nearest pixel to `x` is
+/// `⌊x − TIE_EPS⌋`.
+const TIE_EPS: f64 = 1.0 / 4096.0;
 
 /// Coverage 0–255 as a weight 0–256.
 // At most 255 · 257 + 128.
@@ -1534,9 +1542,10 @@ impl DrawDevice {
     fn stroke_polys(&self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Vec<Vec<P>> {
         let m = concat(ctm, &self.base);
         let scale = mean_scale(&m);
-        if style.width * scale < 1.0 {
+        if style.width * scale < 1.0 && (style.width <= 0.0 || !style.text) {
             // Thin lines and hairlines (width 0) are one pixel wide, as in
-            // viewers (§10.6.5 leaves the minimum to the device).
+            // viewers (§10.6.5 leaves the minimum to the device); thin
+            // strokes of glyphs keep their width.
             let s = StrokeStyle {
                 width: 1.0,
                 dash: style.dash.iter().map(|d| d * scale).collect(),
@@ -1821,7 +1830,10 @@ mod tests {
                 top + (bot - top) * ty
             })
         } else {
-            texel(x.floor() as isize, y.floor() as isize)
+            texel(
+                (x - TIE_EPS).floor() as isize,
+                (y - TIE_EPS).floor() as isize,
+            )
         };
         let sa = s[3] * a;
         if sa <= 0.0 {
@@ -1948,7 +1960,7 @@ mod tests {
             image_row(&tex, &mut got, &vec![255; n], step, false, |_, c| weight(c));
             for i in 0..n {
                 let x = ax * (i as f64 + 0.5) + cx;
-                let want = data[(x.floor() as usize).min(w - 1) * 4];
+                let want = data[((x - TIE_EPS).floor() as usize).min(w - 1) * 4];
                 assert_eq!(got[i * 4], want, "{num}/{den} pixel {i} at {x}");
             }
         }

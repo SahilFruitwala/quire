@@ -760,6 +760,10 @@ impl Interp<'_> {
             stroke && gs.paint(true).is_none() && gs.stroke_pattern.is_some(),
         );
         let mut pat_path = Path::default();
+        let text_style = StrokeStyle {
+            text: true,
+            ..gs.style.clone()
+        };
         for g in geom.glyphs(bytes) {
             if draw {
                 let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], &text.tm);
@@ -780,7 +784,7 @@ impl Interp<'_> {
                     }
                     let user = outline.transform(&gm);
                     if stroke && let Some(p) = gs.paint(true) {
-                        self.dev.stroke_path(&user, &gs.style, &gs.ctm, &p)?;
+                        self.dev.stroke_path(&user, &text_style, &gs.ctm, &p)?;
                     }
                     if pat_fill || pat_stroke {
                         pat_path.segs.extend(user.segs.iter().cloned());
@@ -810,7 +814,10 @@ impl Interp<'_> {
             )?;
         }
         if pat_stroke && !pat_path.is_empty() {
-            self.pattern(Through::Stroke(&pat_path), gs, true, res, depth)?;
+            let path_style = std::mem::replace(&mut gs.style, text_style);
+            let r = self.pattern(Through::Stroke(&pat_path), gs, true, res, depth);
+            gs.style = path_style;
+            r?;
         }
         Ok(())
     }
@@ -1104,6 +1111,7 @@ impl Interp<'_> {
             data: std::mem::take(&mut tile.data),
             stencil: false,
             smooth: false,
+            extent: (f64::from(twu), f64::from(thu)),
         };
         let cell = concat(&[xs, 0.0, 0.0, ys, 0.0, 0.0], pm);
         self.dev.fill_tiles(&raster, &cell, alpha)

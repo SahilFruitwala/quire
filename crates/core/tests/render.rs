@@ -362,6 +362,17 @@ fn substitute_fonts_draw_text_that_isnt_embedded() {
     let d = type3_doc("BT /H 30 Tf 7 Tr 5 15 Td (Hi) Tj ET 0 g 0 0 100 50 re f");
     let n = ink(&d.render_page(0, &o).unwrap());
     assert!(n > 50 && n < 1000, "{n} dark pixels");
+    // Stroked glyphs thinner than a pixel keep their width (pdf.js and
+    // MuPDF draw text so), unlike thin paths, which widen to one pixel.
+    // Total ink (darkness) of "Hi" stroked at 0.2, 1 and 0 (a hairline).
+    let stroked = |w: &str| -> u32 {
+        let d = type3_doc(&format!("0 G {w} w BT /H 30 Tf 1 Tr 5 15 Td (Hi) Tj ET"));
+        let p = d.render_page(0, &o).unwrap();
+        p.data.chunks(4).map(|px| u32::from(255 - px[0])).sum()
+    };
+    let (thin, one, hair) = (stroked("0.2"), stroked("1"), stroked("0"));
+    assert!(thin * 3 < one, "0.2: {thin}, 1: {one}");
+    assert!(hair * 10 > one * 9, "0: {hair}, 1: {one}");
 }
 
 #[test]
@@ -683,6 +694,40 @@ fn large_images_are_reduced_and_smoothed() {
         let v = px(&p, x, y)[0];
         assert!((120..=136).contains(&v), "({x}, {y}) {v}");
     }
+    // A reduced image whose height isn't a multiple of its box factor
+    // ends in a partial block, and rows still land where they belong:
+    // 399 rows drawn 50 high are reduced by 4 (99.75 rows of raster). Black
+    // down to row 380, at 380 / 399 × 50 = 47.62 px, so device row 47 is
+    // 62% black. Stretching the 100 raster rows over the page put the edge
+    // at 47.5 px, and the row came out mid gray (128).
+    // 100 wide, so only rows are reduced (drawn 1:1 across, and smoothed).
+    let rows: Vec<u8> = (0..399 * 100)
+        .map(|i| if i / 100 < 380 { 0 } else { 255 })
+        .collect();
+    let d = image_doc(
+        "/Width 100 /Height 399 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "",
+        &rows,
+        &[],
+    );
+    let p = render(&d);
+    let col: Vec<u8> = (45..49).map(|y| px(&p, 50, y)[0]).collect();
+    assert!(col[0] < 8 && col[1] < 8 && col[3] > 247, "{col:?}");
+    assert!((40..=100).contains(&col[2]), "row 47: {col:?}");
+    // Enlarged 1.5 times, the middle device pixel samples exactly on the
+    // boundary of image pixels 0 and 1, and takes the one before, as
+    // pdf.js does (every third pixel at 1.5×).
+    let d = doc(
+        "/Resources <</XObject <</Im 5 0 R>>>>",
+        "q 3 0 0 1 10 10 cm /Im Do Q",
+        &[stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            "00ff>",
+        )],
+    );
+    let p = render(&d);
+    let row: Vec<u8> = (10..13).map(|x| px(&p, x, 39)[0]).collect();
+    assert_eq!(row, [0, 0, 255], "1.5× tie");
     // /Interpolate blends neighbours when enlarged.
     let d = image_doc(
         "/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true",

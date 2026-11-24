@@ -31,6 +31,12 @@ pub(crate) struct Raster {
     pub stencil: bool,
     /// `/Interpolate`: smooth even when enlarged.
     pub smooth: bool,
+    /// The image's width and height in raster pixels. A reduced image whose
+    /// size isn't a multiple of its box factor ends in a partial block
+    /// (3,507 rows halved are 1,753.5 rows of raster), so it covers a
+    /// fraction of its last pixel; drawing over the whole raster instead
+    /// would shift rows by up to half a block towards that edge.
+    pub extent: (f64, f64),
 }
 
 impl Raster {
@@ -515,9 +521,14 @@ fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]
     }
 }
 
-/// Integer box-filter factors that bring a `w × h` image down to no less
-/// than `fw × fh` device pixels, raised further until the raster fits in
-/// `budget` bytes. `None` when even a 1×1 raster wouldn't.
+/// Box-filter factors for a `w × h` image drawn over `fw × fh` device
+/// pixels: powers of two, halving (sizes rounded up) while more than 2
+/// image pixels fall on a device pixel, so the bilinear step that follows
+/// reduces by more than 1× and at most 2×. This is pdf.js's reduction. A
+/// whole factor (⌊3.03⌋ = 3) could leave a step of nearly 1×, which blends
+/// neighbouring pixels about half and half: a softer image. Factors are
+/// raised further until the raster fits in `budget` bytes. `None` when even
+/// a 1×1 raster wouldn't.
 fn reduction(
     w: usize,
     h: usize,
@@ -526,11 +537,17 @@ fn reduction(
     budget: usize,
 ) -> Option<(usize, usize)> {
     let factor = |n: usize, f: f64| -> usize {
-        if f.is_finite() && f > 0.0 {
-            ((n as f64 / f.max(1.0)).floor() as usize).clamp(1, n.max(1))
-        } else {
-            1
+        if !(f.is_finite() && f > 0.0) {
+            return 1;
         }
+        let (mut scale, mut size, mut k) = (n as f64 / f.max(1.0), n, 1usize);
+        while scale > 2.0 && size > 1 {
+            let half = size.div_ceil(2);
+            scale /= size as f64 / half as f64;
+            size = half;
+            k = k.saturating_mul(2);
+        }
+        k
     };
     let (mut fx, mut fy) = match fit {
         Some((fw, fh)) => (factor(w, fw), factor(h, fh)),
@@ -660,6 +677,7 @@ pub(crate) fn load(
     };
     let (fx, fy) = reduction(gw, gh, fit, chans, budget)?;
     let (ow, oh) = (gw.div_ceil(fx), gh.div_ceil(fy));
+    let extent = (gw as f64 / fx as f64, gh as f64 / fy as f64);
 
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
@@ -771,6 +789,7 @@ pub(crate) fn load(
             data: out,
             stencil,
             smooth,
+            extent,
         });
     }
     let mut out = Vec::new();
@@ -860,6 +879,7 @@ pub(crate) fn load(
         data: out,
         stencil,
         smooth,
+        extent,
     })
 }
 
@@ -917,11 +937,26 @@ mod tests {
 
     #[test]
     fn reductions() {
-        // A 3000-pixel-wide scan drawn 100 pixels wide: whole multiples.
+        // A 3000-pixel-wide scan drawn 100 pixels wide: halved while more
+        // than 2 pixels fall on one (30× → 16, 33.3× → 32).
         assert_eq!(
             reduction(3000, 4000, Some((100.0, 120.0)), 4, 1 << 30),
-            Some((30, 33))
+            Some((16, 32))
         );
+        // 3.03×: halved once, leaving 1.52× for bilinear, not ⌊3.03⌋ = 3,
+        // which would leave a softening step of 1.01× (tier-C 0000219).
+        assert_eq!(
+            reduction(2874, 4072, Some((948.3, 1343.5)), 4, 1 << 30),
+            Some((2, 2))
+        );
+        // At most 2× is left alone; just over 2× is halved.
+        assert_eq!(
+            reduction(200, 401, Some((100.0, 200.0)), 4, 1 << 30),
+            Some((1, 2))
+        );
+        // Odd sizes round up as they're halved, as in pdf.js: 5 pixels over
+        // 1.43 is 3.5×; 5 → 3 leaves 2.1×, so 3 → 2 as well.
+        assert_eq!(reduction(5, 5, Some((1.43, 5.0)), 4, 1 << 30), Some((4, 1)));
         // Enlarged: kept.
         assert_eq!(
             reduction(10, 10, Some((500.0, 500.0)), 4, 1 << 30),

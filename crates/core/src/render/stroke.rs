@@ -35,6 +35,11 @@ pub struct StrokeStyle {
     /// On/off lengths; empty for a solid line.
     pub dash: Vec<f64>,
     pub phase: f64,
+    /// Glyph outlines (text render modes 1, 2, 5, 6): a stroke thinner
+    /// than a device pixel keeps its width, as pdf.js and MuPDF draw text,
+    /// rather than widening to one pixel as a path's does. Faux-bold text
+    /// (fill and stroke at 0.2) would otherwise come out heavy.
+    pub text: bool,
 }
 
 impl Default for StrokeStyle {
@@ -46,6 +51,7 @@ impl Default for StrokeStyle {
             miter_limit: 10.0,
             dash: Vec::new(),
             phase: 0.0,
+            text: false,
         }
     }
 }
