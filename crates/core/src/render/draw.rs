@@ -1242,9 +1242,47 @@ struct ShadeRows<'a> {
     alpha: f32,
     clip: Option<&'a Clip>,
     width: usize,
-    lut: &'a [Option<[f32; 3]>],
-    opaque: Vec<Option<[u8; 3]>>,
+    lut: &'a Lut<'a>,
     data: Vec<u8>,
+}
+
+/// A shading's colour table, as colours and as opaque pixels, filled as
+/// entries are first used (D79): building all [`LUT_SIZE`] entries for
+/// every small shading drawn (with a tint transform each) was a seventh
+/// of drawing some pages. Entries are computed exactly as before.
+struct Lut<'a> {
+    sh: &'a Shading,
+    t: (f64, f64),
+    /// Whether the shading has a table at all.
+    on: bool,
+    cells: std::cell::RefCell<(Vec<Option<LutEntry>>, Vec<f64>)>,
+}
+
+type LutEntry = (Option<[f32; 3]>, Option<[u8; 3]>);
+
+impl Lut<'_> {
+    fn get(&self, i: usize) -> LutEntry {
+        if !self.on || i >= LUT_SIZE {
+            return (None, None);
+        }
+        let mut cells = self.cells.borrow_mut();
+        let (table, buf) = &mut *cells;
+        if table.is_empty() {
+            table.resize(LUT_SIZE, None);
+        }
+        if let Some(Some(e)) = table.get(i) {
+            return *e;
+        }
+        let c = self.sh.lut_entry(self.t.0, self.t.1, i, buf);
+        let e = (
+            c,
+            c.map(|c| c.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)),
+        );
+        if let Some(slot) = table.get_mut(i) {
+            *slot = Some(e);
+        }
+        e
+    }
 }
 
 /// Paint each pixel of `r.area` with the table entry `index` gives at its
@@ -1259,7 +1297,6 @@ fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>)
         clip,
         width,
         lut,
-        opaque,
         data,
     } = r;
     let (Ok(x0), Ok(x1)) = (usize::try_from(area.x0), usize::try_from(area.x1)) else {
@@ -1292,12 +1329,13 @@ fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>)
             let Some(k) = index(u, v) else {
                 continue;
             };
+            let (rgb, opaque) = lut.get(k);
             if a >= 1.0 {
-                if let Some(Some([r, g, b])) = opaque.get(k) {
-                    *d = [*r, *g, *b, 255];
+                if let Some([r, g, b]) = opaque {
+                    *d = [r, g, b, 255];
                 }
-            } else if let Some(Some(rgb)) = lut.get(k) {
-                blend(d, *rgb, a);
+            } else if let Some(rgb) = rgb {
+                blend(d, rgb, a);
             }
         }
     }
@@ -1332,10 +1370,11 @@ impl DrawDevice {
             (m[1] * m[4] - m[0] * m[5]) / det,
         ];
         let (t0, t1) = sh.t_range;
-        let lut = if sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }) {
-            sh.lut(t0, t1)
-        } else {
-            Vec::new()
+        let lut = Lut {
+            sh,
+            t: (t0, t1),
+            on: sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }),
+            cells: std::cell::RefCell::new((Vec::new(), Vec::new())),
         };
         // The table entry for `t`.
         let index = |t: f64| -> usize {
@@ -1343,7 +1382,7 @@ impl DrawDevice {
             let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
             (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize
         };
-        let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).copied().flatten() };
+        let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).0 };
         let w = self.width as usize;
         let clip = self.eff.as_ref();
         // Axial and radial shadings go a row at a time (D79).
@@ -1354,10 +1393,6 @@ impl DrawDevice {
             clip,
             width: w,
             lut: &lut,
-            opaque: lut
-                .iter()
-                .map(|c| c.map(|c| c.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)))
-                .collect(),
             data: Vec::new(),
         };
         if matches!(sh.kind, Kind::Axial { .. } | Kind::Radial { .. }) {
