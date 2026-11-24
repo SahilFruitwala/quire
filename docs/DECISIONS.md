@@ -1040,5 +1040,16 @@ Decided 2026-11-23. Before this, the renderer drew constant alpha only. Pages wi
 - **Not done (stage 2):** knockout groups (`/K`), group colour spaces (`/CS`, blending happens in sRGB), page-level groups, non-isolated groups in other blend modes, and `/TR` arrays. Faster large shadings, or soft masks drawn at lower resolution, would close most of the preview gap.
 - **Size:** WASM 2,075,322 → 2,090,342 bytes (+15.0 KB), about 6.8 KB under D6's 2 MiB. Blend names come from a table and the mask cache is a list, which saved about 3 KB.
 
+## D79 — Faster shadings: rows and lazy colour tables
+Decided 2026-11-24, following D78, where most of the extra time on transparency pages at preview size went to large gradients (often a soft mask's group) and to building colour tables.
+- **A row at a time:** axial and radial shadings now go through a row-based loop. Each row's slice of the canvas and its clip (`RowClip`, exactly `Clip::at`'s values) are worked out once. A pixel's position and its table index use the same arithmetic as before. The worst soft-mask page (tier C 0000319, six page-sized gradient masks) went from 2.19 to 1.52 billion instructions (−31%).
+- **Lazy colour tables:** every shading draw built all 1,024 table entries, each through the shading's colour space, so through a tint transform for Separation and DeviceN (often a PostScript calculator function of about 8,000 instructions). That happened even for a shading a few pixels wide: one page set drew shadings 2,454 times. Entries are now computed the first time a pixel needs one, with the same formula, and kept for the draw as colours and as opaque pixels. On the 12 slowest transparency pages that cut instructions by 17.6%.
+- **Same output:** byte-identical to D78 on all 1,422 benchmark pages at 1.5× and 0.25×.
+- **Result** (cold, WASM, against MuPDF.js 1.28.6, against D78's build):
+  - **122 transparency pages:** 1.83× → 1.74× at 1.5×, and 1.41× → 1.30× at 0.25×.
+  - **All 1,300 image pages:** 1.45× → 1.43× at 1.5×, and 0.97× → 0.96× at 0.25×.
+- **What's left** on the slowest transparency pages is spread out: image decoding and per-pixel image work (no line over 1% of the total), function-based shadings evaluated per pixel, and soft-mask compositing.
+- **Size:** WASM 2,090,342 → 2,093,236 bytes (+2.9 KB), about 3.9 KB under D6's 2 MiB. The next feature needs a size decision first.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
