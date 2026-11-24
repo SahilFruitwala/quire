@@ -595,9 +595,6 @@ pub(crate) fn load(
     let ranges = decode_ranges(src.nums(b"Decode", b"D"), &cs, n, bpc);
     let smooth = src.flag(b"Interpolate", b"I");
     let chans = if stencil { 1 } else { 4 };
-    let (fx, fy) = reduction(w, h, fit, chans, budget)?;
-    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
-
     // Alpha: a soft mask, else an explicit mask, else a colour key.
     let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
     if !stencil && let Data::Stream(_) = data {
@@ -632,6 +629,34 @@ pub(crate) fn load(
         }
     }
 
+    // A mask finer than its image (text exported as a solid-colour image
+    // whose shape is all in the mask) is drawn at the mask's size, each
+    // pixel taking the colour of the image pixel it falls in, as viewers
+    // do. Otherwise the grid is the image itself.
+    let (gw, gh) = match soft.as_ref().or(hard.as_ref()) {
+        Some(p) if (p.w > w || p.h > h) && p.w.saturating_mul(p.h) <= MAX_PIXELS => {
+            (p.w.max(w), p.h.max(h))
+        }
+        _ => (w, h),
+    };
+    // The image pixel a grid column or row falls in.
+    let ix = |x: usize| {
+        if gw == w {
+            x
+        } else {
+            x.saturating_mul(w).checked_div(gw).unwrap_or(0)
+        }
+    };
+    let iy = |y: usize| {
+        if gh == h {
+            y
+        } else {
+            y.saturating_mul(h).checked_div(gh).unwrap_or(0)
+        }
+    };
+    let (fx, fy) = reduction(gw, gh, fit, chans, budget)?;
+    let (ow, oh) = (gw.div_ceil(fx), gh.div_ceil(fy));
+
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
     let mut conv = Conv::new(&cs, ranges.clone(), bpc);
@@ -657,8 +682,8 @@ pub(crate) fn load(
         let mut avg = vec![0.0f64; n];
         let max = max_value(bpc);
         let mut rows = 0u64;
-        for y in 0..h {
-            let start = y.saturating_mul(row_bytes);
+        for y in 0..gh {
+            let start = iy(y).saturating_mul(row_bytes);
             let row = smp.data.get(start..).unwrap_or_default();
             match mask {
                 // 8-bit samples (every JPEG) are summed straight from the
@@ -677,8 +702,10 @@ pub(crate) fn load(
                 }
                 Some(p) => {
                     unpack(row, bpc, &mut vals);
-                    for (x, px) in vals.chunks_exact(n).enumerate() {
-                        let a = u64::from(p.at(x, y, w, h));
+                    for x in 0..gw {
+                        let at = ix(x).saturating_mul(n);
+                        let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
+                        let a = u64::from(p.at(x, y, gw, gh));
                         if a == 0 {
                             continue;
                         }
@@ -697,9 +724,9 @@ pub(crate) fn load(
             }
             rows = rows.saturating_add(1);
             let next = y.saturating_add(1);
-            if next.checked_rem(fy) == Some(0) || next == h {
+            if next.checked_rem(fy) == Some(0) || next == gh {
                 for (bx, (sum, alpha)) in sums.chunks_exact_mut(n).zip(&mut alphas).enumerate() {
-                    let cols = fx.min(w.saturating_sub(bx.saturating_mul(fx))).max(1);
+                    let cols = fx.min(gw.saturating_sub(bx.saturating_mul(fx))).max(1);
                     let count = (cols as u64).saturating_mul(rows).max(1);
                     // Opaque: the plain average. Masked: the average weighed
                     // by alpha, drawn at the block's mean alpha.
@@ -748,13 +775,12 @@ pub(crate) fn load(
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
     let mut rows = 0u32;
-    for y in 0..h {
-        let start = y.saturating_mul(row_bytes);
+    for y in 0..gh {
+        let start = iy(y).saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for x in 0..w {
-            let px = vals
-                .get(x.saturating_mul(n)..x.saturating_add(1).saturating_mul(n))
-                .unwrap_or_default();
+        for x in 0..gw {
+            let at = ix(x).saturating_mul(n);
+            let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
             let ox = x.checked_div(fx).unwrap_or(0);
             if stencil {
                 // Painted where the decoded sample is 0 (§8.9.6.2).
@@ -767,9 +793,9 @@ pub(crate) fn load(
             }
             let mut a: u8 = 255;
             if let Some(p) = &soft {
-                a = p.at(x, y, w, h);
+                a = p.at(x, y, gw, gh);
             } else if let Some(p) = &hard {
-                a = p.at(x, y, w, h);
+                a = p.at(x, y, gw, gh);
             } else if let Some(k) = &key {
                 let masked = px.iter().zip(k.as_chunks::<2>().0).all(|(v, [lo, hi])| {
                     let v = u32::from(*v);
@@ -807,10 +833,10 @@ pub(crate) fn load(
         }
         rows = rows.saturating_add(1);
         let next = y.saturating_add(1);
-        if next.checked_rem(fy) == Some(0) || next == h {
+        if next.checked_rem(fy) == Some(0) || next == gh {
             for (i, v) in acc.iter_mut().enumerate() {
                 let ox = i.checked_div(chans).unwrap_or(0);
-                let cols = fx.min(w.saturating_sub(ox.saturating_mul(fx))).max(1);
+                let cols = fx.min(gw.saturating_sub(ox.saturating_mul(fx))).max(1);
                 let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
                 // Unreduced (the usual case at preview size): no division.
                 let avg = if count == 1 {

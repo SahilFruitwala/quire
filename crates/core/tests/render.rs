@@ -1181,3 +1181,40 @@ fn consecutive_groups_start_clean() {
     assert_eq!(px(&p, 10, 25), [255, 128, 128, 255]); // A only: B left it clear
     assert_eq!(px(&p, 40, 25), [128, 64, 192, 255]); // half blue over A
 }
+
+/// A mask finer than its image (text exported as a solid-colour image
+/// whose shape is all in the mask) draws at the mask's size.
+#[test]
+fn mask_finer_than_its_image() {
+    // A 2 × 1 red image; its soft mask is 8 × 1, 1-bit: 11001100.
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /AHx",
+        &hex(&[0b1100_1100]),
+    );
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+        "",
+        &[255, 0, 0, 255, 0, 0],
+        &[smask],
+    );
+    // Each mask column is 12.5 pixels of the 100-pixel-wide image.
+    let p = render(&d);
+    assert_eq!(px(&p, 6, 25), [255, 0, 0, 255]); // column 0
+    assert_eq!(px(&p, 31, 25), [255, 255, 255, 255]); // column 2
+    assert_eq!(px(&p, 56, 25), [255, 0, 0, 255]); // column 4
+    assert_eq!(px(&p, 94, 25), [255, 255, 255, 255]); // column 7
+    // An explicit mask the same way: painted where the mask is 0.
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /Filter /AHx",
+        &hex(&[0b1100_1100]),
+    );
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &[255, 0, 0, 255, 0, 0],
+        &[mask],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 6, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 31, 25), [255, 0, 0, 255]);
+}

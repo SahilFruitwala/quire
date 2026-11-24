@@ -78,6 +78,17 @@ const DESIGN_ONLY = new Map([
  * or counted.
  */
 const KNOWN = new Map([
+  // Transparency pages (#121) where pdf.js is the outlier: against a second
+  // renderer run as a black box outside this repo (D18), Quire is within
+  // 0.8–3.7% of it and pdf.js 2.9–6.4% off.
+  ["0000744.pdf", "pdf.js leaves out most of the Japanese text and some translucent overlays"],
+  ["0000825.pdf", "a Multiply-blended red over a photo: pdf.js draws it flat; Quire, like a second renderer, lets the photo through"],
+  ["0000558.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
+  ["0000552.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
+  // Scanned pages: every renderer resamples the scan its own way; pdf.js and
+  // a second renderer differ from each other as much as from Quire.
+  ["0000356.pdf", "a scanned book page resampled differently by every renderer"],
+  ["0000247.pdf", "a scanned page resampled differently by every renderer"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
   ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
