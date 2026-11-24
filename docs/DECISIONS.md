@@ -1051,5 +1051,15 @@ Decided 2026-11-24, following D78, where most of the extra time on transparency 
 - **What's left** on the slowest transparency pages is spread out: image decoding and per-pixel image work (no line over 1% of the total), function-based shadings evaluated per pixel, and soft-mask compositing.
 - **Size:** WASM 2,090,342 → 2,093,236 bytes (+2.9 KB), about 3.9 KB under D6's 2 MiB. The next feature needs a size decision first.
 
+## D80 — SASLprep of our own: 112 KB back
+Decided 2026-11-24, following D79, which left about 3.9 KB under D6's 2 MiB. Measured: the `stringprep` crate (SASLprep of AES-256 passwords, D30) and the Unicode crates it brings (`unicode-normalization`, `unicode-bidi`, `unicode-properties`) were 148.7 KB of the WASM, more than 7%, for one small job.
+- **Chosen:** our own SASLprep (RFC 4013, the stringprep profile of RFC 3454, `saslprep.rs`), on Unicode 3.2 as RFC 3454 defines it. That covers the B.1 and C.1.2 mapping, NFKC (full compatibility decomposition, canonical ordering and canonical composition, with Hangul handled algorithmically), the prohibited tables (C.1.2, C.2.1–C.9), the bidi rules (D.1, D.2) and unassigned code points (A.1).
+  - **Tables:** `scripts/gen-saslprep.py` generates them from Python's standard library: the RFC 3454 tables in `stringprep`, and the Unicode 3.2 database in `unicodedata.ucd_3_2_0`. The data is under the Unicode licence, already on the allowlist.
+  - **Packing:** they are a D70 packed file of 17 KB. Sorted sections are stored as LEB128 differences, which shrank them from 33 KB. They are unpacked on the first non-ASCII password.
+- **Tested against a reference:** the generator also writes about 17,000 reference results from Python's Unicode 3.2 NFKC and RFC 3454 tables, and a test checks every one. They cover each code point the tables concern on its own, combining-mark sequences, Hangul jamo and random mixes. RFC 4013's examples are tested too.
+- **Behaviour:** the crate mixed versions: RFC 3454's unassigned table, with current Unicode for NFKC and bidi. Unicode 3.2 throughout is what the RFC specifies, and characters assigned after 3.2 are rejected as unassigned either way. As before, a password SASLprep rejects is still tried as its raw UTF-8 bytes, and a prepared password that differs is tried both ways. ASCII passwords without control characters are unchanged, as before.
+- **Size:** WASM 2,093,236 → 1,981,068 bytes (−112.2 KB), about 116 KB under D6's 2 MiB. That's room for the features after #121 without D70's speed trade or D68's split.
+- *Not needed now:* D70's other idea, panic and format strings (part of the 268 KB `.rodata`). Also measured and kept: zlib-rs and miniz_oxide both inflate, by design (#86). miniz redoes streams zlib-rs finds corrupt.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

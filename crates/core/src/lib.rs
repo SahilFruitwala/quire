@@ -36,6 +36,7 @@ pub mod pagetree;
 pub mod parser;
 pub mod redact;
 pub mod render;
+mod saslprep;
 pub mod sign;
 pub mod stamp;
 mod std14;
