@@ -75,7 +75,7 @@ const DESIGN_ONLY = new Map([
 /**
  * Pages whose differences come from something other than what their kind
  * tests (or where pdf.js is the one that's off); reported, but not gated
- * or counted.
+ * or counted. Keyed by file name (every page) or "file pN" (one page).
  */
 const KNOWN = new Map([
   // Transparency pages (#121) where pdf.js is the outlier: against a second
@@ -89,6 +89,10 @@ const KNOWN = new Map([
   // a second renderer differ from each other as much as from Quire.
   ["0000356.pdf", "a scanned book page resampled differently by every renderer"],
   ["0000247.pdf", "a scanned page resampled differently by every renderer"],
+  ["0000683.pdf p2", "a flyer drawn as one enlarged, rotated JPEG, resampled differently by every renderer"],
+  // Substitute fonts: pdf.js draws `timesb` (Times Bold, not embedded) in
+  // its sans face; Quire and a second renderer draw it as Times.
+  ["0000090.pdf", "pdf.js draws the Times font `timesb` as sans"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
   ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
@@ -132,6 +136,9 @@ async function load(data, standardFonts = true) {
       // (no `iccUrl`), as Quire does (D71).
       useWorkerFetch: true,
       wasmUrl: join(pdfjsDir, "wasm/"),
+      // Predefined CMaps (UniGB-UCS2-H, …): without them pdf.js fails to
+      // load such a font and draws none of its text.
+      cMapUrl: join(pdfjsDir, "cmaps/"),
       isEvalSupported: false,
       fontExtraProperties: true, // for `composite` in classify()
     }).promise;
@@ -189,7 +196,8 @@ async function classify(page, images) {
     if (fn === OPS.setFont) {
       let f;
       try { f = page.commonObjs.get(a[0]); } catch { return null; }
-      if (!f) return null;
+      // A font pdf.js couldn't load comes back as its error message.
+      if (!f || typeof f !== "object") return null;
       if (f.missingFile) {
         // CJK substitutes come from a separate package, and pdf.js has
         // none in Node, so composite fonts aren't compared.
@@ -512,8 +520,9 @@ for (const f of files) {
     let pct;
     try { pct = await compare(bytes, doc, i); } catch { continue; }
     const k = kinds[kind];
-    if (KNOWN.has(basename(f))) {
-      console.log(`  known ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${KNOWN.get(basename(f))})`);
+    const known = KNOWN.get(`${basename(f)} p${i + 1}`) ?? KNOWN.get(basename(f));
+    if (known) {
+      console.log(`  known ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${known})`);
       continue;
     }
     k.diffs.push(pct);
