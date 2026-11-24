@@ -391,12 +391,12 @@ fn latin1(pw: &str) -> Vec<u8> {
 /// password as given when that differs or SASLprep rejects it.
 fn utf8_passwords(pw: &str) -> Vec<Vec<u8>> {
     let raw = utf8_password(pw);
-    match stringprep::saslprep(pw) {
-        Ok(prepped) => {
+    match crate::saslprep::saslprep(pw) {
+        Some(prepped) => {
             let p = utf8_password(&prepped);
             if p == raw { vec![p] } else { vec![p, raw] }
         }
-        Err(_) => vec![raw],
+        None => vec![raw],
     }
 }
 

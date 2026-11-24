@@ -7,18 +7,20 @@
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
 //! (#116, D66), images (#117, D67) other than JPX, JBIG2 and CCITT
-//! (#118), and shadings and patterns (#120, D69). Transparency groups and
-//! soft masks in the graphics state (#121) and annotations (#122) are not
-//! drawn yet.
+//! (#118), shadings and patterns (#120, D69), and transparency (#121,
+//! D78): groups, soft masks and blend modes. Knockout groups, group colour
+//! spaces and annotations (#122) are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
 //! module if the bundle budget calls for it (D62, option 6).
 
+mod blend;
 mod colour;
 mod draw;
 mod fonts;
 mod function;
+pub(crate) mod icc;
 mod image;
 mod interp;
 mod path;
@@ -28,12 +30,17 @@ mod stroke;
 
 pub use fonts::{FontSet, FontSlot};
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use crate::content::Matrix;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::redact::DisplayFrame;
 
+pub(crate) use blend::Blend;
 pub(crate) use colour::DeviceColour;
+pub(crate) use draw::Mask;
 pub(crate) use image::Raster;
 pub(crate) use path::Path;
 pub(crate) use raster::FillRule;
@@ -129,6 +136,47 @@ pub(crate) struct Paint {
     pub alpha: f64,
 }
 
+/// Decoded image XObjects kept on the document between renders, by
+/// object and drawn size in pixels (D73), up to [`ImageCache::MAX_BYTES`].
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    map: std::collections::HashMap<(crate::object::ObjId, u64, u64), Arc<image::Raster>>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ImageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ImageCache({} images, {} bytes)",
+            self.map.len(),
+            self.bytes
+        )
+    }
+}
+
+impl ImageCache {
+    /// Most bytes of decoded images kept per document.
+    pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn get(&self, key: &(crate::object::ObjId, u64, u64)) -> Option<Arc<image::Raster>> {
+        self.map.get(key).cloned()
+    }
+
+    /// Keep `r`, emptying the cache first if it would grow past its limit.
+    fn insert(&mut self, key: (crate::object::ObjId, u64, u64), r: &Arc<image::Raster>) {
+        if r.bytes() > Self::MAX_BYTES {
+            return;
+        }
+        if self.bytes.saturating_add(r.bytes()) > Self::MAX_BYTES {
+            self.map.clear();
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(r.bytes());
+        self.map.insert(key, Arc::clone(r));
+    }
+}
+
 /// What the interpreter draws onto (D62). Paths are in the content's user
 /// space; `ctm` maps them to page default user space.
 pub(crate) trait Device {
@@ -141,6 +189,18 @@ pub(crate) trait Device {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()>;
+    /// Fill a glyph: `outline` in glyph space, `gm` mapping it to user
+    /// space. The outline is the font's shared copy, so a device may cache
+    /// what it draws by its address (D72).
+    fn fill_glyph(
+        &mut self,
+        outline: &Rc<Path>,
+        gm: &Matrix,
+        ctm: &Matrix,
+        paint: &Paint,
+    ) -> Result<()> {
+        self.fill_path(&outline.transform(gm), FillRule::NonZero, ctm, paint)
+    }
     /// Intersect the clip with `path`; undone by [`Device::pop_clip`].
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()>;
     fn pop_clip(&mut self);
@@ -170,6 +230,30 @@ pub(crate) trait Device {
     fn spare_bytes(&self) -> usize {
         usize::MAX
     }
+    /// The canvas size in pixels, for drawing soft masks at its
+    /// resolution (#121); `None` when the device has no canvas.
+    fn canvas_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Start a transparency group (#121): drawing goes into a layer until
+    /// [`Device::end_group`]. An isolated group starts transparent, a
+    /// non-isolated one from the backdrop. `false` when no layer could be
+    /// made (drawing then goes straight to the canvas, and `end_group`
+    /// must not be called).
+    fn begin_group(&mut self, isolated: bool) -> bool {
+        let _ = isolated;
+        false
+    }
+    /// Composite the innermost group onto what's below with `blend`, at
+    /// opacity `alpha` times `mask` where given.
+    fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
+        let _ = (blend, alpha, mask);
+    }
+    /// Multiply everything drawn from now on by a soft mask (#121), or
+    /// stop doing so with `None`.
+    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
+        let _ = mask;
+    }
 }
 
 /// Page default user space → displayed page points (y down), and the
@@ -183,6 +267,43 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
     (m, w, h)
 }
 
+/// What rendering keeps between pages and renders of one document (D74):
+/// its fonts, with their glyph outlines, and rasterised glyphs. Pass the
+/// same cache to [`Document::render_page_with`] for every render of a
+/// document; it empties itself when the document is edited or the
+/// substitute fonts change. Decoded images are kept on the document
+/// itself (D73).
+#[derive(Default)]
+pub struct RenderCache {
+    /// The document's stamp, and the substitute fonts' identity and stamp,
+    /// that the contents were made with.
+    key: Option<(u64, usize, u64)>,
+    fonts: interp::FontCache,
+    glyphs: draw::GlyphCache,
+}
+
+impl RenderCache {
+    /// Most fonts kept; past this the cache starts afresh.
+    const MAX_FONTS: usize = 512;
+
+    pub fn new() -> RenderCache {
+        RenderCache::default()
+    }
+
+    /// Drop everything held.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.fonts.clear();
+        self.glyphs.clear();
+    }
+}
+
+impl std::fmt::Debug for RenderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RenderCache({} fonts)", self.fonts.len())
+    }
+}
+
 impl Document {
     /// Render page `index` (0-based) as shown: the CropBox, after
     /// `/Rotate`, scaled by `/UserUnit` (D62). Paths, text, images,
@@ -190,6 +311,22 @@ impl Document {
     /// needs a substitute in [`RenderOptions::fonts`]. Output will change
     /// as rendering fills in.
     pub fn render_page(&self, index: usize, opts: &RenderOptions) -> Result<Pixmap> {
+        self.render_page_with(index, opts, &mut RenderCache::new())
+    }
+
+    /// [`Document::render_page`], keeping fonts and glyphs in `cache` for
+    /// later renders of this document (D74).
+    pub fn render_page_with(
+        &self,
+        index: usize,
+        opts: &RenderOptions,
+        cache: &mut RenderCache,
+    ) -> Result<Pixmap> {
+        let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
+        if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
+            cache.clear();
+            cache.key = Some(key);
+        }
         let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
         let page = self
             .page_tree()?
@@ -235,7 +372,10 @@ impl Document {
             [r, g, b, 1.0]
         };
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
-        interp::run_page(self, &page, &mut dev, &opts.fonts)?;
+        dev.glyphs = std::mem::take(&mut cache.glyphs);
+        let run = interp::run_page(self, &page, &mut dev, &opts.fonts, &mut cache.fonts);
+        cache.glyphs = std::mem::take(&mut dev.glyphs);
+        run?;
         let mut rgba = std::mem::take(&mut dev.data);
         // Over an opaque background every pixel stays opaque, so there is
         // nothing to unpremultiply.

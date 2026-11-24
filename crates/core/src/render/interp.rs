@@ -18,16 +18,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::colour::{ColourSpace, DeviceColour};
 use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
+use super::function::Function;
 use super::image::{self, Data};
 use super::path::Path;
 use super::raster::FillRule;
 use super::shading::Shading;
 use super::stroke::{Cap, Join, StrokeStyle};
-use super::{Device, Paint, Raster};
+use super::{Blend, Device, Mask, Paint, Raster};
 use crate::content::{InlineImage, MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse};
 use crate::document::Document;
 use crate::error::Result;
@@ -36,8 +38,6 @@ use crate::pagetree::Page;
 
 /// Saved graphics states beyond this are not kept (their `Q` is ignored).
 const MAX_STATE_DEPTH: usize = 256;
-/// Most bytes of decoded images kept for reuse on a page.
-const MAX_IMAGE_CACHE: usize = 64 * 1024 * 1024;
 /// Tiling pattern cells drawn one by one, straight onto the page; more
 /// are drawn once into a tile and repeated.
 const MAX_REPLAYED_CELLS: f64 = 64.0;
@@ -76,7 +76,26 @@ struct GState {
     /// Pattern names given with `scn` / `SCN`.
     fill_pattern: Option<Name>,
     stroke_pattern: Option<Name>,
+    /// Blend mode (`/BM`, #121).
+    blend: Blend,
+    /// Soft mask (`/SMask` in an ExtGState, #121), at device resolution.
+    soft: Option<Rc<Mask>>,
 }
+
+/// Whether two soft masks are the same one.
+fn same_mask(a: Option<&Rc<Mask>>, b: Option<&Rc<Mask>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Soft masks drawn, by mask dictionary and CTM (#121): documents set the
+/// same one again and again, and use few. A list keeps the WASM small.
+type MaskCache = Vec<((ObjId, [u64; 6]), Option<Rc<Mask>>)>;
+/// Soft masks kept at once; the list empties when full.
+const MAX_CACHED_MASKS: usize = 32;
 
 /// Text objects' matrices and the clip their glyphs build.
 #[derive(Debug, Clone, Default)]
@@ -115,6 +134,8 @@ impl GState {
             base: ctm,
             fill_pattern: None,
             stroke_pattern: None,
+            blend: Blend::Normal,
+            soft: None,
         }
     }
 
@@ -132,11 +153,15 @@ impl GState {
 }
 
 /// Run page `page`'s content against `dev`.
+/// Fonts loaded by object, kept between renders in a `RenderCache` (D74).
+pub(crate) type FontCache = HashMap<ObjId, Rc<RenderFont>>;
+
 pub(crate) fn run_page(
     doc: &Document,
     page: &Page,
     dev: &mut dyn Device,
     sub_fonts: &FontSet,
+    fonts: &mut FontCache,
 ) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -144,12 +169,13 @@ pub(crate) fn run_page(
         doc,
         dev,
         active: HashSet::new(),
-        fonts: HashMap::new(),
+        fonts: std::mem::take(fonts),
         sub_fonts,
-        images: HashMap::new(),
-        image_bytes: 0,
+        masks: Vec::new(),
     };
-    it.run(&ops, res, GState::new(crate::content::IDENTITY), 0)
+    let r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    *fonts = std::mem::take(&mut it.fonts);
+    r
 }
 
 /// The page's content streams, decoded and joined, up to the first one
@@ -215,14 +241,13 @@ struct Interp<'a> {
     fonts: HashMap<ObjId, Rc<RenderFont>>,
     /// Substitutes for fonts that aren't embedded (#116).
     sub_fonts: &'a FontSet,
-    /// Decoded image XObjects, by object and drawn size in pixels.
-    images: HashMap<(ObjId, u64, u64), Rc<Raster>>,
-    /// Bytes held by `images`.
-    image_bytes: usize,
+    /// Soft masks drawn so far (#121).
+    masks: MaskCache,
 }
 
 impl Interp<'_> {
     fn run(&mut self, ops: &[Op], res: Option<&Dict>, start: GState, depth: usize) -> Result<()> {
+        let entry_soft = start.soft.clone();
         let mut gs = start;
         let mut stack: Vec<GState> = Vec::new();
         let mut overflow = 0usize;
@@ -258,6 +283,10 @@ impl Interp<'_> {
                 self.dev.pop_clip();
             }
         }
+        // And a soft mask set without `Q`.
+        if !same_mask(gs.soft.as_ref(), entry_soft.as_ref()) {
+            self.dev.set_soft_mask(entry_soft);
+        }
         result
     }
 
@@ -277,8 +306,6 @@ impl Interp<'_> {
         text: &mut TextRun,
     ) -> Result<()> {
         for op in ops {
-            let n = |i: usize| op.num(i);
-            let operands = op.operands();
             if gs.uncoloured
                 && matches!(
                     op.operator(),
@@ -298,6 +325,45 @@ impl Interp<'_> {
             {
                 continue;
             }
+            // An object painted in another blend mode is drawn into a layer
+            // of its own, then blended onto the page (#121, D78).
+            let paints = match op.operator() {
+                b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => !path.is_empty(),
+                b"sh" | b"Tj" | b"TJ" | b"'" | b"\"" | b"BI" => true,
+                _ => false,
+            };
+            let blend = gs.blend;
+            let layered = paints && blend != Blend::Normal && self.dev.begin_group(true);
+            let r = self.run_op(
+                op, res, depth, gs, stack, overflow, path, cur, start_pt, clip, text,
+            );
+            if layered {
+                self.dev.end_group(blend, 1.0, None);
+            }
+            r?;
+        }
+        Ok(())
+    }
+
+    /// One operator of [`Interp::run_ops`].
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn run_op(
+        &mut self,
+        op: &Op,
+        res: Option<&Dict>,
+        depth: usize,
+        gs: &mut GState,
+        stack: &mut Vec<GState>,
+        overflow: &mut usize,
+        path: &mut Path,
+        cur: &mut (f64, f64),
+        start_pt: &mut (f64, f64),
+        clip: &mut Option<FillRule>,
+        text: &mut TextRun,
+    ) -> Result<()> {
+        {
+            let n = |i: usize| op.num(i);
+            let operands = op.operands();
             let nums = || -> Vec<f64> { operands.iter().filter_map(number).collect() };
             match op.operator() {
                 b"q" => {
@@ -314,6 +380,9 @@ impl Interp<'_> {
                     } else if let Some(prev) = stack.pop() {
                         for _ in 0..gs.clips {
                             self.dev.pop_clip();
+                        }
+                        if !same_mask(gs.soft.as_ref(), prev.soft.as_ref()) {
+                            self.dev.set_soft_mask(prev.soft.clone());
                         }
                         *gs = prev;
                     }
@@ -355,7 +424,7 @@ impl Interp<'_> {
                             .and_then(|r| dict_of(self.doc, r.get(b"ExtGState")))
                             .and_then(|e| dict_of(self.doc, e.get(name.as_bytes())));
                         if let Some(ext) = ext {
-                            self.ext_gstate(gs, ext);
+                            self.ext_gstate(gs, ext, depth);
                         }
                     }
                 }
@@ -691,6 +760,10 @@ impl Interp<'_> {
             stroke && gs.paint(true).is_none() && gs.stroke_pattern.is_some(),
         );
         let mut pat_path = Path::default();
+        let text_style = StrokeStyle {
+            text: true,
+            ..gs.style.clone()
+        };
         for g in geom.glyphs(bytes) {
             if draw {
                 let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], &text.tm);
@@ -706,12 +779,12 @@ impl Interp<'_> {
                         self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
                     }
                 } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
-                    let user = outline.transform(&gm);
                     if fill && let Some(p) = gs.paint(false) {
-                        self.dev.fill_path(&user, FillRule::NonZero, &gs.ctm, &p)?;
+                        self.dev.fill_glyph(&outline, &gm, &gs.ctm, &p)?;
                     }
+                    let user = outline.transform(&gm);
                     if stroke && let Some(p) = gs.paint(true) {
-                        self.dev.stroke_path(&user, &gs.style, &gs.ctm, &p)?;
+                        self.dev.stroke_path(&user, &text_style, &gs.ctm, &p)?;
                     }
                     if pat_fill || pat_stroke {
                         pat_path.segs.extend(user.segs.iter().cloned());
@@ -741,7 +814,10 @@ impl Interp<'_> {
             )?;
         }
         if pat_stroke && !pat_path.is_empty() {
-            self.pattern(Through::Stroke(&pat_path), gs, true, res, depth)?;
+            let path_style = std::mem::replace(&mut gs.style, text_style);
+            let r = self.pattern(Through::Stroke(&pat_path), gs, true, res, depth);
+            gs.style = path_style;
+            r?;
         }
         Ok(())
     }
@@ -978,7 +1054,7 @@ impl Interp<'_> {
             && th.is_finite()
             && (1.0..=MAX_TILE_SIDE).contains(&tw)
             && (1.0..=MAX_TILE_SIDE).contains(&th)
-            && tw * th * 4.0 <= self.dev.spare_bytes().saturating_sub(self.image_bytes) as f64;
+            && tw * th * 4.0 <= self.dev.spare_bytes() as f64;
         if cells <= MAX_REPLAYED_CELLS || (!tile_ok && cells <= MAX_CELLS) {
             return replay(self, i0, i1, j0, j1);
         }
@@ -987,7 +1063,7 @@ impl Interp<'_> {
         }
         let (twu, thu) = (tw as u32, th as u32);
         let base = [tw / xs, 0.0, 0.0, -th / ys, 0.0, th];
-        let budget = self.dev.spare_bytes().saturating_sub(self.image_bytes);
+        let budget = self.dev.spare_bytes();
         let mut tile = DrawDevice::new(twu, thu, base, [0.0; 4], budget)?;
         {
             let mut sub = Interp {
@@ -996,8 +1072,7 @@ impl Interp<'_> {
                 active: self.active.clone(),
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
-                images: std::mem::take(&mut self.images),
-                image_bytes: self.image_bytes,
+                masks: Vec::new(),
             };
             // The cell's content, and its neighbours' where their bounds
             // reach into the cell.
@@ -1028,8 +1103,6 @@ impl Interp<'_> {
                 }
             }
             self.fonts = std::mem::take(&mut sub.fonts);
-            self.images = std::mem::take(&mut sub.images);
-            self.image_bytes = sub.image_bytes;
             r?;
         }
         let raster = Raster {
@@ -1038,6 +1111,7 @@ impl Interp<'_> {
             data: std::mem::take(&mut tile.data),
             stencil: false,
             smooth: false,
+            extent: (f64::from(twu), f64::from(thu)),
         };
         let cell = concat(&[xs, 0.0, 0.0, ys, 0.0, 0.0], pm);
         self.dev.fill_tiles(&raster, &cell, alpha)
@@ -1096,8 +1170,9 @@ impl Interp<'_> {
         r
     }
 
-    fn ext_gstate(&self, gs: &mut GState, ext: &Dict) {
-        let get = |k: &[u8]| ext.get(k).and_then(|o| self.doc.resolve(o).ok());
+    fn ext_gstate(&mut self, gs: &mut GState, ext: &Dict, depth: usize) {
+        let doc = self.doc;
+        let get = |k: &[u8]| ext.get(k).and_then(|o| doc.resolve(o).ok());
         if let Some(v) = get(b"LW").and_then(number) {
             gs.style.width = v.abs();
         }
@@ -1122,6 +1197,152 @@ impl Interp<'_> {
         if let Some(v) = get(b"ca").and_then(number) {
             gs.fill_alpha = v.clamp(0.0, 1.0);
         }
+        // Blend mode: a name, or an array to take the first known one of
+        // (§11.6.3).
+        match get(b"BM") {
+            Some(Object::Name(n)) => {
+                if let Some(b) = Blend::from_name(n.as_bytes()) {
+                    gs.blend = b;
+                }
+            }
+            Some(Object::Array(a)) => {
+                if let Some(b) = a
+                    .iter()
+                    .filter_map(|o| doc.resolve(o).ok()?.as_name().and_then(Blend::from_name))
+                    .next()
+                {
+                    gs.blend = b;
+                }
+            }
+            _ => {}
+        }
+        if let Some(sm) = ext.get(b"SMask") {
+            let soft = match doc.resolve(sm) {
+                Ok(Object::Name(_)) | Err(_) => None,
+                Ok(_) => self.soft_mask(sm, &gs.ctm, depth),
+            };
+            if !same_mask(gs.soft.as_ref(), soft.as_ref()) {
+                self.dev.set_soft_mask(soft.clone());
+            }
+            gs.soft = soft;
+        }
+    }
+
+    /// A soft mask dictionary (§11.6.5.2) drawn at device resolution, with
+    /// `ctm` the CTM it was set under; kept for reuse.
+    fn soft_mask(&mut self, sm: &Object, ctm: &Matrix, depth: usize) -> Option<Rc<Mask>> {
+        let d = dict_of(self.doc, Some(sm))?;
+        let g = d.get(b"G")?;
+        let key = sm
+            .as_ref_id()
+            .or_else(|| g.as_ref_id())
+            .map(|id| (id, ctm.map(f64::to_bits)));
+        if let Some((_, m)) = key.and_then(|k| self.masks.iter().find(|(c, _)| *c == k)) {
+            return m.clone();
+        }
+        let m = self.draw_soft_mask(d, g, ctm, depth).map(Rc::new);
+        if let Some(k) = key {
+            if self.masks.len() >= MAX_CACHED_MASKS {
+                self.masks.clear();
+            }
+            self.masks.push((k, m.clone()));
+        }
+        m
+    }
+
+    /// Draw soft mask `d`'s group `g` into a canvas of its own: over the
+    /// backdrop colour `/BC` for a luminosity mask, over nothing for an
+    /// alpha mask; then take each pixel's luminosity or alpha, through the
+    /// transfer function `/TR`.
+    fn draw_soft_mask(&mut self, d: &Dict, g: &Object, ctm: &Matrix, depth: usize) -> Option<Mask> {
+        let doc = self.doc;
+        let get = |k: &[u8]| d.get(k).and_then(|o| doc.resolve(o).ok());
+        let luminosity = get(b"S").and_then(Object::as_name) != Some(b"Alpha".as_slice());
+        let (w, h) = self.dev.canvas_size()?;
+        let base = self.dev.pixel_matrix()?;
+        let background = match get(b"BC") {
+            // The backdrop colour, in the group's colour space; black when
+            // not given.
+            Some(Object::Array(a)) if luminosity => {
+                let Ok(Object::Stream(gst)) = doc.resolve(g) else {
+                    return None;
+                };
+                let cs = dict_of(doc, gst.dict.get(b"Group"))
+                    .and_then(|gd| gd.get(b"CS"))
+                    .map_or(ColourSpace::Gray, |o| ColourSpace::resolve(doc, o, None));
+                let bc: Vec<f64> = a.iter().filter_map(number).collect();
+                let [r, gr, b] = cs.to_device(&bc).map_or([0.0; 3], DeviceColour::to_srgb);
+                [r, gr, b, 1.0]
+            }
+            _ if luminosity => [0.0, 0.0, 0.0, 1.0],
+            _ => [0.0; 4],
+        };
+        // The clip can only narrow while the mask is in force, so the mask
+        // is needed only inside it: draw just that area.
+        let [ax0, ay0, ax1, ay1] =
+            self.dev
+                .device_area()
+                .unwrap_or([0.0, 0.0, f64::from(w), f64::from(h)]);
+        let px = |v: f64, hi: u32| v.clamp(0.0, f64::from(hi)) as u32;
+        let (x0, y0) = (px(ax0.floor(), w), px(ay0.floor(), h));
+        let (x1, y1) = (px(ax1.ceil(), w), px(ay1.ceil(), h));
+        let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if mw == 0 || mh == 0 {
+            return Some(Mask::new(0, 0, 0, 0, Vec::new()));
+        }
+        let shifted = [
+            base[0],
+            base[1],
+            base[2],
+            base[3],
+            base[4] - f64::from(x0),
+            base[5] - f64::from(y0),
+        ];
+        let mut sub = DrawDevice::new(mw, mh, shifted, background, self.dev.spare_bytes()).ok()?;
+        {
+            let mut it = Interp {
+                doc,
+                dev: &mut sub,
+                active: self.active.clone(),
+                fonts: std::mem::take(&mut self.fonts),
+                sub_fonts: self.sub_fonts,
+                masks: Vec::new(),
+            };
+            let r = it.form(g, None, &GState::new(*ctm), depth);
+            self.fonts = std::mem::take(&mut it.fonts);
+            r.ok()?;
+        }
+        // The transfer function as a table over the 256 levels.
+        let tr = d
+            .get(b"TR")
+            .filter(|o| {
+                doc.resolve(o).ok().and_then(Object::as_name) != Some(b"Identity".as_slice())
+            })
+            .and_then(|o| Function::parse(doc, o));
+        let mut out = Vec::new();
+        let table: Vec<u8> = (0..=255u8)
+            .map(|v| match &tr {
+                Some(f) => {
+                    f.eval(&[f64::from(v) / 255.0], &mut out);
+                    let y = out.first().copied().unwrap_or(f64::from(v) / 255.0);
+                    (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                }
+                None => v,
+            })
+            .collect();
+        let mut data = Vec::new();
+        data.try_reserve_exact(sub.data.len() / 4).ok()?;
+        for px in sub.data.as_chunks::<4>().0 {
+            let v = if luminosity {
+                // Opaque over the backdrop, so premultiplied is straight.
+                let [r, g, b, _] = px.map(f32::from);
+                (0.3 * r + 0.59 * g + 0.11 * b + 0.5).clamp(0.0, 255.0) as u8
+            } else {
+                px[3]
+            };
+            data.push(table.get(usize::from(v)).copied().unwrap_or(v));
+        }
+        Some(Mask::new(x0, y0, mw, mh, data))
     }
 
     /// Draw an XObject: a form or an image.
@@ -1152,29 +1373,30 @@ impl Interp<'_> {
                         h.round().clamp(0.0, 1e15) as u64,
                     )
                 });
-                let raster = match key.and_then(|k| self.images.get(&k)) {
-                    Some(r) => Some(Rc::clone(r)),
+                // Kept on the document, so later renders at this size reuse
+                // it (D73).
+                let cached = key.and_then(|k| self.doc.images.borrow().get(&k));
+                let raster = match cached {
+                    Some(r) => Some(r),
                     None => {
                         let r = self
                             .load_image(&s.dict, Data::Stream(s), parent, gs)
-                            .map(Rc::new);
-                        if let (Some(k), Some(r)) = (key, &r)
-                            && r.bytes() <= MAX_IMAGE_CACHE
-                        {
-                            if self.image_bytes.saturating_add(r.bytes()) > MAX_IMAGE_CACHE {
-                                self.images.clear();
-                                self.image_bytes = 0;
-                            }
-                            self.image_bytes = self.image_bytes.saturating_add(r.bytes());
-                            self.images.insert(k, Rc::clone(r));
+                            .map(Arc::new);
+                        if let (Some(k), Some(r)) = (key, &r) {
+                            self.doc.images.borrow_mut().insert(k, r);
                         }
                         r
                     }
                 };
-                match raster {
-                    Some(r) => self.draw_image(&r, gs),
-                    None => Ok(()),
+                let Some(r) = raster else {
+                    return Ok(());
+                };
+                let layered = gs.blend != Blend::Normal && self.dev.begin_group(true);
+                let res = self.draw_image(&r, gs);
+                if layered {
+                    self.dev.end_group(gs.blend, 1.0, None);
                 }
+                res
             }
             Some(b"Form") => self.form(xo, parent, gs, depth),
             _ => Ok(()),
@@ -1183,7 +1405,7 @@ impl Interp<'_> {
 
     fn inline_image(&mut self, ii: &InlineImage, res: Option<&Dict>, gs: &GState) -> Result<()> {
         match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs) {
-            Some(r) => self.draw_image(&Rc::new(r), gs),
+            Some(r) => self.draw_image(&r, gs),
             None => Ok(()),
         }
     }
@@ -1194,8 +1416,7 @@ impl Interp<'_> {
         Some((m[0].hypot(m[1]), m[2].hypot(m[3])))
     }
 
-    /// Decode an image within what the render limit leaves, freeing the
-    /// cache first if that's what it takes.
+    /// Decode an image within what the render limit leaves.
     fn load_image(
         &mut self,
         dict: &Dict,
@@ -1209,17 +1430,7 @@ impl Interp<'_> {
         if gs.paint(false).is_none() && image::is_stencil(self.doc, dict, data) {
             return None;
         }
-        let spare = self.dev.spare_bytes();
-        let budget = spare.saturating_sub(self.image_bytes);
-        if let Some(r) = image::load(self.doc, dict, data, res, fit, budget) {
-            return Some(r);
-        }
-        if self.image_bytes == 0 {
-            return None;
-        }
-        self.images.clear();
-        self.image_bytes = 0;
-        image::load(self.doc, dict, data, res, fit, spare)
+        image::load(self.doc, dict, data, res, fit, self.dev.spare_bytes())
     }
 
     fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {
@@ -1278,12 +1489,45 @@ impl Interp<'_> {
             inner.clips = 1;
         }
         let res = dict_of(doc, s.dict.get(b"Resources")).or(parent);
+        // A transparency group (§11.6.6) is drawn into a layer of its own,
+        // starting with alpha 1, Normal blending and no soft mask, and
+        // then composited with the outer ones (#121, D78). A non-isolated
+        // group in another blend mode is drawn isolated (stage 1).
+        let group = dict_of(doc, s.dict.get(b"Group")).filter(|g| {
+            g.get(b"S")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(Object::as_name)
+                == Some(b"Transparency".as_slice())
+        });
+        let isolated = group.is_some_and(|g| {
+            matches!(
+                g.get(b"I").and_then(|o| doc.resolve(o).ok()),
+                Some(Object::Bool(true))
+            )
+        }) || gs.blend != Blend::Normal;
+        let layered = group.is_some() && self.dev.begin_group(isolated);
+        if layered {
+            inner.fill_alpha = 1.0;
+            inner.stroke_alpha = 1.0;
+            inner.blend = Blend::Normal;
+            inner.soft = None;
+            if gs.soft.is_some() {
+                self.dev.set_soft_mask(None);
+            }
+        }
         if let Some(id) = id {
             self.active.insert(id);
         }
         let r = self.run(&ops, res, inner, depth.saturating_add(1));
         if let Some(id) = id {
             self.active.remove(&id);
+        }
+        if layered {
+            self.dev
+                .end_group(gs.blend, gs.fill_alpha, gs.soft.as_ref());
+            if gs.soft.is_some() {
+                self.dev.set_soft_mask(gs.soft.clone());
+            }
         }
         r
     }

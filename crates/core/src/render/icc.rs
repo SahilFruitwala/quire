@@ -1,0 +1,813 @@
+//! ICC profiles for `ICCBased` colour spaces (#119, D71), written from
+//! ICC.1:2010 (profile version 4.3) and ICC.1:2001-04 (version 2).
+//!
+//! A profile converts its colours to the profile connection space (PCS,
+//! CIE XYZ or L*a*b* under D50), which is then taken to sRGB. Supported:
+//! gray and RGB matrix/TRC profiles, and `AToB` lookup tables (`mft1`,
+//! `mft2`, `mAB `) for gray, RGB and CMYK. Gray and RGB use their
+//! matrix/TRC model when they have one; CMYK and table-only profiles use
+//! `A2B0` (perceptual), falling back to `A2B1` and `A2B2`. Anything else
+//! is `None`, and the caller uses the colour space's alternate.
+//!
+//! Lenient (D10, D14): offsets and counts are checked against the data,
+//! and tables are capped, so a corrupt profile is refused, never trusted.
+
+/// Most CLUT entries (grid points ^ inputs × outputs) a table may hold.
+const MAX_CLUT: usize = 1 << 22;
+/// Most entries in one curve table.
+const MAX_CURVE: usize = 1 << 16;
+
+/// A parsed profile: its input components and how they become sRGB.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Profile {
+    n: usize,
+    model: Model,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Model {
+    /// Gray TRC: the curve gives luminance Y.
+    Gray(Curve),
+    /// RGB matrix/TRC: curves to linear, then columns rXYZ, gXYZ, bXYZ.
+    Matrix([Curve; 3], [[f64; 3]; 3]),
+    Lut(Lut),
+}
+
+/// A one-dimensional curve on 0–1.
+#[derive(Debug, Clone, PartialEq)]
+enum Curve {
+    Identity,
+    Gamma(f64),
+    /// Evenly spaced samples, linearly interpolated.
+    Table(Vec<f32>),
+    /// `parametricCurveType` function `kind` (0–4) with its parameters.
+    Para(u16, [f64; 7]),
+}
+
+impl Curve {
+    fn eval(&self, x: f64) -> f64 {
+        let x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y = match self {
+            Curve::Identity => x,
+            Curve::Gamma(g) => x.powf(*g),
+            Curve::Table(t) => {
+                let last = t.len().saturating_sub(1);
+                let p = x * last as f64;
+                let i = (p.floor() as usize).min(last);
+                let f = p - i as f64;
+                let a = f64::from(t.get(i).copied().unwrap_or(0.0));
+                let b = f64::from(t.get(i.saturating_add(1)).copied().unwrap_or(a as f32));
+                a + (b - a) * f
+            }
+            Curve::Para(kind, [g, a, b, c, d, e, f]) => {
+                let pow = |v: f64| if v > 0.0 { v.powf(*g) } else { 0.0 };
+                match kind {
+                    0 => pow(x),
+                    1 => {
+                        if x >= -b / a {
+                            pow(a * x + b)
+                        } else {
+                            0.0
+                        }
+                    }
+                    2 => {
+                        if x >= -b / a {
+                            pow(a * x + b) + c
+                        } else {
+                            *c
+                        }
+                    }
+                    3 => {
+                        if x >= *d {
+                            pow(a * x + b)
+                        } else {
+                            c * x
+                        }
+                    }
+                    _ => {
+                        if x >= *d {
+                            pow(a * x + b) + e
+                        } else {
+                            c * x + f
+                        }
+                    }
+                }
+            }
+        };
+        if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// How a table's output encodes the PCS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pcs {
+    Xyz,
+    /// L*a*b*, v4 encoding (`mAB `, and `mft1`): 0–1 is L* 0–100 and
+    /// a*, b* −128–127.
+    Lab,
+    /// L*a*b*, the 16-bit legacy encoding of `mft2` (0xFF00 is L* 100).
+    LabLegacy,
+}
+
+/// `AToB` processing: A curves, CLUT, M curves, matrix, B curves (an
+/// `mft1`/`mft2` table fills A, CLUT and B).
+#[derive(Debug, Clone, PartialEq)]
+struct Lut {
+    a: Vec<Curve>,
+    clut: Option<Clut>,
+    m: Vec<Curve>,
+    matrix: Option<[f64; 12]>,
+    b: Vec<Curve>,
+    pcs: Pcs,
+}
+
+/// A colour lookup table: `grid[i]` points per input, first input
+/// slowest, outputs innermost, values 0–1.
+#[derive(Debug, Clone, PartialEq)]
+struct Clut {
+    grid: Vec<usize>,
+    outputs: usize,
+    data: Vec<f32>,
+}
+
+impl Clut {
+    /// Simplex (tetrahedral for 3 inputs) interpolation in the cell around
+    /// `x`: n + 1 corners, along the path that takes the inputs in
+    /// decreasing order of their fraction, instead of multilinear's 2ⁿ
+    /// (D71: 5 rather than 16 reads for CMYK).
+    fn eval(&self, x: &[f64], out: &mut [f64; 3]) {
+        let n = self.grid.len().min(15);
+        let mut frac = [(0.0f64, 0usize); 15];
+        let mut idx = 0usize;
+        let mut s = self.outputs;
+        for i in (0..n).rev() {
+            let g = self.grid.get(i).copied().unwrap_or(1);
+            let p = x.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * g.saturating_sub(1) as f64;
+            let f = p.floor().min(g.saturating_sub(2) as f64).max(0.0);
+            idx = idx.saturating_add((f as usize).saturating_mul(s));
+            if let Some(fr) = frac.get_mut(i) {
+                // A one-point grid has no neighbour to step to.
+                *fr = (if g > 1 { p - f } else { 0.0 }, s);
+            }
+            s = s.saturating_mul(g);
+        }
+        let order = frac.get_mut(..n).unwrap_or_default();
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let at = |idx: usize, j: usize| {
+            f64::from(self.data.get(idx.saturating_add(j)).copied().unwrap_or(0.0))
+        };
+        let mut w_prev = 1.0;
+        let add = |out: &mut [f64; 3], idx: usize, w: f64| {
+            if w != 0.0 {
+                for (j, o) in out.iter_mut().enumerate().take(self.outputs) {
+                    *o += w * at(idx, j);
+                }
+            }
+        };
+        *out = [0.0; 3];
+        for &(f, stride) in order.iter() {
+            add(out, idx, w_prev - f);
+            w_prev = f;
+            idx = idx.saturating_add(stride);
+        }
+        add(out, idx, w_prev);
+    }
+}
+
+/// D50, the PCS white (ICC.1:2010 §7.2.16).
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+/// XYZ (D50) to linear sRGB, with Bradford adaptation to D65.
+const XYZ_D50_TO_SRGB: [[f64; 3]; 3] = [
+    [3.133_856_1, -1.616_866_7, -0.490_614_6],
+    [-0.978_768_4, 1.916_141_5, 0.033_454_0],
+    [0.071_945_3, -0.228_991_4, 1.405_242_7],
+];
+
+impl Profile {
+    /// Parse `data` as a profile for colours of its own colour space.
+    pub(crate) fn parse(data: &[u8]) -> Option<Profile> {
+        let r = Reader(data);
+        let class = r.tag_sig(12)?;
+        if !matches!(&class, b"mntr" | b"prtr" | b"scnr" | b"spac") {
+            return None;
+        }
+        let n = match &r.tag_sig(16)? {
+            b"GRAY" => 1,
+            b"RGB " => 3,
+            b"CMYK" => 4,
+            _ => return None,
+        };
+        let pcs_lab = match &r.tag_sig(20)? {
+            b"XYZ " => false,
+            b"Lab " => true,
+            _ => return None,
+        };
+        let count = usize::try_from(r.u32(128)?).ok()?.min(1024);
+        let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
+            (0..count).find_map(|i| {
+                let at = i.checked_mul(12)?.checked_add(132)?;
+                if r.tag_sig(at)? != *sig {
+                    return None;
+                }
+                let off = usize::try_from(r.u32(at.checked_add(4)?)?).ok()?;
+                let len = usize::try_from(r.u32(at.checked_add(8)?)?).ok()?;
+                data.get(off..off.checked_add(len)?)
+            })
+        };
+        let model = match n {
+            1 => tag(b"kTRC").and_then(curve).map(Model::Gray),
+            3 => (|| {
+                let xyz = |s| tag(s).and_then(xyz_tag);
+                let [rx, gx, bx] = [xyz(b"rXYZ")?, xyz(b"gXYZ")?, xyz(b"bXYZ")?];
+                let trc = [
+                    tag(b"rTRC").and_then(curve)?,
+                    tag(b"gTRC").and_then(curve)?,
+                    tag(b"bTRC").and_then(curve)?,
+                ];
+                let m = [
+                    [rx[0], gx[0], bx[0]],
+                    [rx[1], gx[1], bx[1]],
+                    [rx[2], gx[2], bx[2]],
+                ];
+                Some(Model::Matrix(trc, m))
+            })(),
+            _ => None,
+        };
+        let model = match model {
+            Some(m) => m,
+            None => [b"A2B0", b"A2B1", b"A2B2"]
+                .into_iter()
+                .find_map(|s| tag(s).and_then(|t| lut(t, n, pcs_lab)))
+                .map(Model::Lut)?,
+        };
+        Some(Profile { n, model })
+    }
+
+    /// Whether this is an sRGB profile: an RGB matrix/TRC model whose
+    /// colours come out unchanged (within half a level), so the caller can
+    /// treat its colours as device RGB and skip the transform (D71). Most
+    /// ICC-tagged photos carry one.
+    pub(crate) fn is_srgb(&self) -> bool {
+        let Model::Matrix(trc, m) = &self.model else {
+            return false;
+        };
+        // Each primary's column, taken to sRGB, should be that primary.
+        let [[a, b, c], [d, e, f], [g, h, k]] = *m;
+        let identity = [[a, d, g], [b, e, h], [c, f, k]]
+            .into_iter()
+            .zip([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            .all(|(col, unit)| {
+                mul(&XYZ_D50_TO_SRGB, col)
+                    .iter()
+                    .zip(unit)
+                    .all(|(v, u)| (v - u).abs() < 0.003)
+            });
+        let decode = |v: f64| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        identity
+            && trc.iter().all(|t| {
+                (0..=64).all(|i| {
+                    let v = f64::from(i) / 64.0;
+                    (t.eval(v) - decode(v)).abs() < 0.002
+                })
+            })
+    }
+
+    /// Number of input components.
+    pub(crate) fn components(&self) -> usize {
+        self.n
+    }
+
+    /// Linear sRGB (clipped to 0–1) of `c`, components 0–1.
+    pub(crate) fn to_linear_srgb(&self, c: &[f64]) -> [f64; 3] {
+        let at = |i: usize| c.get(i).copied().unwrap_or(0.0);
+        let xyz = match &self.model {
+            Model::Gray(trc) => {
+                let y = trc.eval(at(0));
+                return [y; 3];
+            }
+            Model::Matrix(trc, m) => {
+                let lin = [trc[0].eval(at(0)), trc[1].eval(at(1)), trc[2].eval(at(2))];
+                mul(m, lin)
+            }
+            Model::Lut(l) => l.eval(c),
+        };
+        mul(&XYZ_D50_TO_SRGB, xyz).map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
+}
+
+impl Lut {
+    /// PCS XYZ (D50) of input `c`.
+    fn eval(&self, c: &[f64]) -> [f64; 3] {
+        let mut x = [0.0f64; 4];
+        for (i, v) in x.iter_mut().enumerate() {
+            let c = c.get(i).copied().unwrap_or(0.0);
+            *v = self.a.get(i).map_or(c, |k| k.eval(c));
+        }
+        let mut v = [x[0], x[1], x[2]];
+        if let Some(clut) = &self.clut {
+            clut.eval(&x, &mut v);
+        }
+        for (o, k) in v.iter_mut().zip(&self.m) {
+            *o = k.eval(*o);
+        }
+        if let Some(m) = &self.matrix {
+            let [a, b, c] = v;
+            v = [
+                m[0] * a + m[1] * b + m[2] * c + m[9],
+                m[3] * a + m[4] * b + m[5] * c + m[10],
+                m[6] * a + m[7] * b + m[8] * c + m[11],
+            ];
+        }
+        for (o, k) in v.iter_mut().zip(&self.b) {
+            *o = k.eval(*o);
+        }
+        match self.pcs {
+            // u1Fixed15: 1.0 is 0x8000 of 0xFFFF.
+            Pcs::Xyz => v.map(|t| t * 65535.0 / 32768.0),
+            Pcs::Lab => lab_to_xyz(100.0 * v[0], 255.0 * v[1] - 128.0, 255.0 * v[2] - 128.0),
+            Pcs::LabLegacy => {
+                let s = 65535.0 / 65280.0;
+                lab_to_xyz(
+                    100.0 * v[0] * s,
+                    255.0 * v[1] * s - 128.0,
+                    255.0 * v[2] * s - 128.0,
+                )
+            }
+        }
+    }
+}
+
+fn mul(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+}
+
+/// CIE L*a*b* to XYZ, both under D50.
+fn lab_to_xyz(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let finv = |t: f64| {
+        if t > 6.0 / 29.0 {
+            t * t * t
+        } else {
+            3.0 * (6.0f64 / 29.0).powi(2) * (t - 4.0 / 29.0)
+        }
+    };
+    let fy = (l + 16.0) / 116.0;
+    [
+        finv(fy + a / 500.0) * D50[0],
+        finv(fy) * D50[1],
+        finv(fy - b / 200.0) * D50[2],
+    ]
+}
+
+/// Big-endian reads that fail past the end.
+#[derive(Clone, Copy)]
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn bytes<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        self.0.get(at..at.checked_add(N)?)?.try_into().ok()
+    }
+    fn tag_sig(&self, at: usize) -> Option<[u8; 4]> {
+        self.bytes(at)
+    }
+    fn u8(&self, at: usize) -> Option<u8> {
+        self.0.get(at).copied()
+    }
+    fn u16(&self, at: usize) -> Option<u16> {
+        self.bytes(at).map(u16::from_be_bytes)
+    }
+    fn u32(&self, at: usize) -> Option<u32> {
+        self.bytes(at).map(u32::from_be_bytes)
+    }
+    /// s15Fixed16Number.
+    fn fixed(&self, at: usize) -> Option<f64> {
+        self.bytes(at)
+            .map(|b| f64::from(i32::from_be_bytes(b)) / 65536.0)
+    }
+}
+
+/// An `XYZType` tag's first value.
+fn xyz_tag(t: &[u8]) -> Option<[f64; 3]> {
+    let r = Reader(t);
+    (r.tag_sig(0)? == *b"XYZ ").then_some(())?;
+    Some([r.fixed(8)?, r.fixed(12)?, r.fixed(16)?])
+}
+
+/// A `curv` or `para` element; with its size in bytes (4-byte aligned, as
+/// curves follow one another in `mAB `).
+fn curve_at(t: &[u8]) -> Option<(Curve, usize)> {
+    let r = Reader(t);
+    match &r.tag_sig(0)? {
+        b"curv" => {
+            let n = usize::try_from(r.u32(8)?).ok()?;
+            let size = n.checked_mul(2)?.checked_add(12)?;
+            let c = match n {
+                0 => Curve::Identity,
+                1 => Curve::Gamma(f64::from(r.u16(12)?) / 256.0),
+                _ if n <= MAX_CURVE => Curve::Table(
+                    (0..n)
+                        .map(|i| {
+                            let v = r.u16(12usize.checked_add(i.checked_mul(2)?)?)?;
+                            Some(f32::from(v) / 65535.0)
+                        })
+                        .collect::<Option<_>>()?,
+                ),
+                _ => return None,
+            };
+            Some((c.tabulated(), size.next_multiple_of(4)))
+        }
+        b"para" => {
+            let kind = r.u16(8)?;
+            let count = [1, 3, 4, 5, 7].get(usize::from(kind)).copied()?;
+            let mut p = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for (i, v) in p.iter_mut().enumerate().take(count) {
+                *v = r.fixed(12usize.checked_add(i.checked_mul(4)?)?)?;
+            }
+            let size = 12usize.checked_add(count.checked_mul(4)?)?;
+            Some((Curve::Para(kind, p).tabulated(), size.next_multiple_of(4)))
+        }
+        _ => None,
+    }
+}
+
+fn curve(t: &[u8]) -> Option<Curve> {
+    curve_at(t).map(|(c, _)| c)
+}
+
+/// Gamma and parametric curves are sampled into tables of this many steps
+/// when the profile is read: `powf` per pixel was slow on photos (D71).
+const CURVE_STEPS: usize = 1024;
+
+impl Curve {
+    /// The curve as a table when evaluating it costs a `powf`.
+    fn tabulated(self) -> Curve {
+        match self {
+            Curve::Gamma(_) | Curve::Para(..) => Curve::Table(
+                (0..=CURVE_STEPS)
+                    .map(|i| self.eval(i as f64 / CURVE_STEPS as f64) as f32)
+                    .collect(),
+            ),
+            c => c,
+        }
+    }
+}
+
+/// `n` curves one after another from `at`.
+fn curves(t: &[u8], at: usize, n: usize) -> Option<Vec<Curve>> {
+    let mut out = Vec::with_capacity(n);
+    let mut pos = at;
+    for _ in 0..n {
+        let (c, size) = curve_at(t.get(pos..)?)?;
+        out.push(c);
+        pos = pos.checked_add(size)?;
+    }
+    Some(out)
+}
+
+/// An `AToB` table with `n` inputs and 3 outputs.
+fn lut(t: &[u8], n: usize, pcs_lab: bool) -> Option<Lut> {
+    let r = Reader(t);
+    let sig = r.tag_sig(0)?;
+    let (inputs, outputs) = (usize::from(r.u8(8)?), usize::from(r.u8(9)?));
+    if inputs != n || outputs != 3 {
+        return None;
+    }
+    match &sig {
+        b"mft1" | b"mft2" => {
+            let wide = sig == *b"mft2";
+            let g = usize::from(r.u8(10)?);
+            let (in_n, out_n, mut pos) = if wide {
+                (usize::from(r.u16(48)?), usize::from(r.u16(50)?), 52usize)
+            } else {
+                (256, 256, 48usize)
+            };
+            let width = if wide { 2 } else { 1 };
+            let max = if wide { 65535.0 } else { 255.0 };
+            let mut table = |len: usize| -> Option<Vec<f32>> {
+                if !(2..=MAX_CLUT).contains(&len) {
+                    return None;
+                }
+                let v = (0..len)
+                    .map(|i| {
+                        let at = pos.checked_add(i.checked_mul(width)?)?;
+                        let raw = if wide {
+                            r.u16(at)?
+                        } else {
+                            u16::from(r.u8(at)?)
+                        };
+                        Some(f32::from(raw) / max as f32)
+                    })
+                    .collect::<Option<Vec<f32>>>()?;
+                pos = pos.checked_add(len.checked_mul(width)?)?;
+                Some(v)
+            };
+            let a = (0..inputs)
+                .map(|_| table(in_n).map(Curve::Table))
+                .collect::<Option<Vec<_>>>()?;
+            let entries = g
+                .checked_pow(u32::try_from(inputs).ok()?)?
+                .checked_mul(outputs)?;
+            let data = table(entries)?;
+            let b = (0..outputs)
+                .map(|_| table(out_n).map(Curve::Table))
+                .collect::<Option<Vec<_>>>()?;
+            let pcs = match (pcs_lab, wide) {
+                (false, _) => Pcs::Xyz,
+                (true, true) => Pcs::LabLegacy,
+                (true, false) => Pcs::Lab,
+            };
+            Some(Lut {
+                a,
+                clut: Some(Clut {
+                    grid: vec![g; inputs],
+                    outputs,
+                    data,
+                }),
+                m: Vec::new(),
+                matrix: None,
+                b,
+                pcs,
+            })
+        }
+        b"mAB " => {
+            let off = |at: usize| r.u32(at).and_then(|v| usize::try_from(v).ok());
+            let (b_off, mat_off, m_off, clut_off, a_off) =
+                (off(12)?, off(16)?, off(20)?, off(24)?, off(28)?);
+            let b = curves(t, b_off, outputs)?;
+            let opt_curves = |at: usize, k: usize| {
+                if at == 0 {
+                    Some(Vec::new())
+                } else {
+                    curves(t, at, k)
+                }
+            };
+            let a = opt_curves(a_off, inputs)?;
+            let m = opt_curves(m_off, outputs)?;
+            let matrix = if mat_off == 0 {
+                None
+            } else {
+                let mut mx = [0.0; 12];
+                for (i, v) in mx.iter_mut().enumerate() {
+                    *v = r.fixed(mat_off.checked_add(i.checked_mul(4)?)?)?;
+                }
+                Some(mx)
+            };
+            let clut = if clut_off == 0 {
+                None
+            } else {
+                let grid = (0..inputs)
+                    .map(|i| Some(usize::from(r.u8(clut_off.checked_add(i)?)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                let precision = r.u8(clut_off.checked_add(16)?)?;
+                let entries = grid
+                    .iter()
+                    .try_fold(outputs, |acc, g| acc.checked_mul(*g))
+                    .filter(|e| (1..=MAX_CLUT).contains(e))?;
+                let start = clut_off.checked_add(20)?;
+                let data = (0..entries)
+                    .map(|i| match precision {
+                        1 => Some(f32::from(r.u8(start.checked_add(i)?)?) / 255.0),
+                        2 => {
+                            Some(f32::from(r.u16(start.checked_add(i.checked_mul(2)?)?)?) / 65535.0)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<f32>>>()?;
+                Some(Clut {
+                    grid,
+                    outputs,
+                    data,
+                })
+            };
+            Some(Lut {
+                a,
+                clut,
+                m,
+                matrix,
+                b,
+                pcs: if pcs_lab { Pcs::Lab } else { Pcs::Xyz },
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    /// A profile of class `mntr` with `tags` (signature, element bytes).
+    fn profile(space: &[u8; 4], pcs: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut head = vec![0u8; 128];
+        head[12..16].copy_from_slice(b"mntr");
+        head[16..20].copy_from_slice(space);
+        head[20..24].copy_from_slice(pcs);
+        let mut table = (tags.len() as u32).to_be_bytes().to_vec();
+        let mut body = Vec::new();
+        let start = 128 + 4 + 12 * tags.len();
+        for (sig, data) in tags {
+            table.extend_from_slice(*sig);
+            table.extend_from_slice(&((start + body.len()) as u32).to_be_bytes());
+            table.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            body.extend_from_slice(data);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+        }
+        [head, table, body].concat()
+    }
+
+    fn fixed(v: f64) -> [u8; 4] {
+        ((v * 65536.0).round() as i32).to_be_bytes()
+    }
+
+    fn xyz(v: [f64; 3]) -> Vec<u8> {
+        [
+            b"XYZ ".to_vec(),
+            vec![0; 4],
+            fixed(v[0]).to_vec(),
+            fixed(v[1]).to_vec(),
+            fixed(v[2]).to_vec(),
+        ]
+        .concat()
+    }
+
+    fn gamma(g: f64) -> Vec<u8> {
+        [
+            b"curv".to_vec(),
+            vec![0; 4],
+            1u32.to_be_bytes().to_vec(),
+            ((g * 256.0) as u16).to_be_bytes().to_vec(),
+        ]
+        .concat()
+    }
+
+    /// sRGB-like primaries (D50-adapted, as in sRGB IEC61966-2.1 profiles).
+    fn srgb_like() -> Vec<u8> {
+        profile(
+            b"RGB ",
+            b"XYZ ",
+            &[
+                (b"rXYZ", xyz([0.4361, 0.2225, 0.0139])),
+                (b"gXYZ", xyz([0.3851, 0.7169, 0.0971])),
+                (b"bXYZ", xyz([0.1431, 0.0606, 0.7141])),
+                (b"rTRC", gamma(2.2)),
+                (b"gTRC", gamma(2.2)),
+                (b"bTRC", gamma(2.2)),
+            ],
+        )
+    }
+
+    fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    #[test]
+    fn matrix_trc() {
+        let p = Profile::parse(&srgb_like()).unwrap();
+        assert_eq!(p.components(), 3);
+        assert!(close(p.to_linear_srgb(&[1.0, 1.0, 1.0]), [1.0; 3], 0.01));
+        assert!(close(p.to_linear_srgb(&[0.0; 3]), [0.0; 3], 1e-9));
+        let red = p.to_linear_srgb(&[1.0, 0.0, 0.0]);
+        assert!(close(red, [1.0, 0.0, 0.0], 0.01), "{red:?}");
+        let mid = p.to_linear_srgb(&[0.5; 3]);
+        assert!(close(mid, [0.5f64.powf(2.2); 3], 0.01), "{mid:?}");
+    }
+
+    /// sRGB's own curve as a `para` type 3 (IEC 61966-2-1).
+    fn srgb_para() -> Vec<u8> {
+        let mut t = [b"para".to_vec(), vec![0; 4], vec![0, 3, 0, 0]].concat();
+        for v in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
+            t.extend_from_slice(&fixed(v));
+        }
+        t
+    }
+
+    #[test]
+    fn detects_srgb() {
+        assert!(!Profile::parse(&srgb_like()).unwrap().is_srgb()); // gamma 2.2
+        let srgb = profile(
+            b"RGB ",
+            b"XYZ ",
+            &[
+                (b"rXYZ", xyz([0.4361, 0.2225, 0.0139])),
+                (b"gXYZ", xyz([0.3851, 0.7169, 0.0971])),
+                (b"bXYZ", xyz([0.1431, 0.0606, 0.7141])),
+                (b"rTRC", srgb_para()),
+                (b"gTRC", srgb_para()),
+                (b"bTRC", srgb_para()),
+            ],
+        );
+        assert!(Profile::parse(&srgb).unwrap().is_srgb());
+    }
+
+    #[test]
+    fn gray_trc() {
+        let p = Profile::parse(&profile(b"GRAY", b"XYZ ", &[(b"kTRC", gamma(1.0))])).unwrap();
+        assert_eq!(p.to_linear_srgb(&[0.25]), [0.25; 3]);
+    }
+
+    /// A 2-point-grid CMYK → Lab `mft2`: identity curves, and a CLUT where
+    /// any ink gives L* 50 and no ink gives white.
+    #[test]
+    fn mft2_cmyk_lab() {
+        let mut t = b"mft2".to_vec();
+        t.extend_from_slice(&[0; 4]);
+        t.extend_from_slice(&[4, 3, 2, 0]);
+        for i in 0..9 {
+            t.extend_from_slice(&fixed(if i % 4 == 0 { 1.0 } else { 0.0 }));
+        }
+        t.extend_from_slice(&2u16.to_be_bytes());
+        t.extend_from_slice(&2u16.to_be_bytes());
+        let ramp = |t: &mut Vec<u8>| t.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+        for _ in 0..4 {
+            ramp(&mut t);
+        }
+        for corner in 0..16 {
+            // Legacy Lab: L* 100 is 0xFF00, a* = b* = 0 is 0x8000.
+            let l: u16 = if corner == 0 { 0xFF00 } else { 0x7F80 };
+            for v in [l, 0x8000, 0x8000] {
+                t.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        for _ in 0..3 {
+            ramp(&mut t);
+        }
+        let p = Profile::parse(&profile(b"CMYK", b"Lab ", &[(b"A2B0", t)])).unwrap();
+        assert_eq!(p.components(), 4);
+        let white = p.to_linear_srgb(&[0.0; 4]);
+        assert!(close(white, [1.0; 3], 0.01), "{white:?}");
+        // L* 50 is Y 0.184; gray stays gray.
+        let ink = p.to_linear_srgb(&[0.0, 0.0, 0.0, 1.0]);
+        assert!(close(ink, [0.184; 3], 0.01), "{ink:?}");
+    }
+
+    /// An `mAB ` with only B curves and a matrix: RGB → XYZ.
+    #[test]
+    fn mab_matrix() {
+        let mut t = b"mAB ".to_vec();
+        t.extend_from_slice(&[0; 4]);
+        t.extend_from_slice(&[3, 3, 0, 0]);
+        let b_off = 32u32;
+        let mat_off = b_off + 3 * 12;
+        for o in [b_off, mat_off, 0, 0, 0] {
+            t.extend_from_slice(&o.to_be_bytes());
+        }
+        for _ in 0..3 {
+            t.extend_from_slice(b"curv\0\0\0\0\0\0\0\0");
+        }
+        // XYZ of D50 white at full input, through u1Fixed15 encoding.
+        let s = 32768.0 / 65535.0;
+        let cols = [
+            [0.4361, 0.2225, 0.0139],
+            [0.3851, 0.7169, 0.0971],
+            [0.1431, 0.0606, 0.7141],
+        ];
+        for row in 0..3 {
+            for col in cols {
+                t.extend_from_slice(&fixed(col[row] * s));
+            }
+        }
+        for _ in 0..3 {
+            t.extend_from_slice(&fixed(0.0));
+        }
+        let p = Profile::parse(&profile(b"RGB ", b"XYZ ", &[(b"A2B0", t)])).unwrap();
+        assert!(close(p.to_linear_srgb(&[1.0; 3]), [1.0; 3], 0.01));
+        assert!(close(
+            p.to_linear_srgb(&[0.0, 1.0, 0.0]),
+            [0.0, 1.0, 0.0],
+            0.01
+        ));
+    }
+
+    #[test]
+    fn refuses_bad_profiles() {
+        assert_eq!(Profile::parse(&[]), None);
+        let mut p = srgb_like();
+        p[12..16].copy_from_slice(b"link");
+        assert_eq!(Profile::parse(&p), None);
+        let mut p = srgb_like();
+        p.truncate(200); // tag data cut off
+        assert_eq!(Profile::parse(&p), None);
+    }
+}

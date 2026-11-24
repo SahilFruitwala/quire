@@ -284,6 +284,9 @@ impl Face {
 #[derive(Clone, Default)]
 pub struct FontSet {
     faces: Arc<HashMap<FontSlot, Vec<Arc<Face>>>>,
+    /// Changes on every `add` (a `RenderCache` keeps fonts resolved with
+    /// these substitutes, D74). 0 for an empty set.
+    stamp: u64,
 }
 
 impl FontSet {
@@ -306,7 +309,18 @@ impl FontSet {
             .entry(slot)
             .or_default()
             .push(Arc::new(face));
+        self.stamp = crate::document::next_stamp();
         Ok(())
+    }
+
+    /// The address of the shared fonts: sets that share them are one set.
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.faces) as usize
+    }
+
+    /// See the `stamp` field.
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// Whether no font has been added.

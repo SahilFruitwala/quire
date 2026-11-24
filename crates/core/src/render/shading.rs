@@ -262,16 +262,11 @@ impl Shading {
         }
     }
 
-    /// The colour table of a parametric shading over `t0..=t1`.
-    pub fn lut(&self, t0: f64, t1: f64) -> Vec<Option<[f32; 3]>> {
-        let mut buf = Vec::new();
-        let n = LUT_SIZE;
-        (0..n)
-            .map(|i| {
-                let t = t0 + (t1 - t0) * i as f64 / (n - 1) as f64;
-                self.rgb(&[t], &mut buf).map(|c| c.map(|v| v as f32))
-            })
-            .collect()
+    /// Entry `i` of the colour table of a parametric shading over
+    /// `t0..=t1` ([`LUT_SIZE`] steps).
+    pub fn lut_entry(&self, t0: f64, t1: f64, i: usize, buf: &mut Vec<f64>) -> Option<[f32; 3]> {
+        let t = t0 + (t1 - t0) * i as f64 / (LUT_SIZE - 1) as f64;
+        self.rgb(&[t], buf).map(|c| c.map(|v| v as f32))
     }
 }
 

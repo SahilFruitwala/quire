@@ -31,6 +31,12 @@ pub(crate) struct Raster {
     pub stencil: bool,
     /// `/Interpolate`: smooth even when enlarged.
     pub smooth: bool,
+    /// The image's width and height in raster pixels. A reduced image whose
+    /// size isn't a multiple of its box factor ends in a partial block
+    /// (3,507 rows halved are 1,753.5 rows of raster), so it covers a
+    /// fraction of its last pixel; drawing over the whole raster instead
+    /// would shift rows by up to half a block towards that edge.
+    pub extent: (f64, f64),
 }
 
 impl Raster {
@@ -188,15 +194,19 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
     dec.decode_headers().ok()?;
     let input = dec.input_colorspace()?;
-    let (out, n) = match input {
-        ColorSpace::Luma => (ColorSpace::Luma, 1),
-        ColorSpace::YCbCr | ColorSpace::RGB => (ColorSpace::RGB, 3),
+    let info = dec.info()?;
+    // By the frame's component count: after the headers alone, zune-jpeg
+    // can report CMYK for a three-component image with an Adobe marker
+    // whose transform is 0 (untransformed RGB), which it then decodes as
+    // RGB; asking for CMYK failed and the image was left out.
+    let (out, n) = match (info.components, input) {
+        (1, _) | (_, ColorSpace::Luma) => (ColorSpace::Luma, 1),
+        (3, _) => (ColorSpace::RGB, 3),
         // Subsampled CMYK and YCCK (Photoshop's usual output) decode in
         // zune-jpeg 0.5; 0.4 asserted on them.
-        ColorSpace::CMYK | ColorSpace::YCCK => (input, 4),
+        (4, ColorSpace::CMYK | ColorSpace::YCCK) => (input, 4),
         _ => return None,
     };
-    let info = dec.info()?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
@@ -212,7 +222,7 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     if px.len() != w.checked_mul(h)?.checked_mul(n)? {
         return None;
     }
-    if input == ColorSpace::YCCK {
+    if n == 4 && input == ColorSpace::YCCK {
         // YCbCr of inverted CMY, plus K (as libjpeg's ycck_cmyk_convert).
         for p in px.as_chunks_mut::<4>().0 {
             let [y, cb, cr, _] = p.map(f32::from);
@@ -223,7 +233,9 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
                 y + 1.772 * cb,
             ];
             for (o, v) in p.iter_mut().zip(rgb) {
-                *o = !(v.round().clamp(0.0, 255.0) as u8);
+                // Same as rounding for the clamped range, without `roundf`,
+                // which was a quarter of decoding such photos (D75).
+                *o = !((v + 0.5).clamp(0.0, 255.0) as u8);
             }
         }
     }
@@ -239,8 +251,11 @@ fn max_value(bpc: usize) -> f64 {
 fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
     match bpc {
         8 => {
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = row.get(i).copied().map_or(0, u16::from);
+            for (o, b) in out.iter_mut().zip(row) {
+                *o = u16::from(*b);
+            }
+            if let Some(tail) = out.get_mut(row.len()..) {
+                tail.fill(0);
             }
         }
         16 => {
@@ -310,8 +325,15 @@ struct Plane {
 impl Plane {
     /// Alpha at image pixel `(x, y)` of a `w × h` image, nearest sample.
     fn at(&self, x: usize, y: usize, w: usize, h: usize) -> u8 {
-        let px = x.saturating_mul(self.w).checked_div(w).unwrap_or(0);
-        let py = y.saturating_mul(self.h).checked_div(h).unwrap_or(0);
+        // Most masks match their image's size: no scaling, no division.
+        let (px, py) = if self.w == w && self.h == h {
+            (x, y)
+        } else {
+            (
+                x.saturating_mul(self.w).checked_div(w).unwrap_or(0),
+                y.saturating_mul(self.h).checked_div(h).unwrap_or(0),
+            )
+        };
         self.a
             .get(py.saturating_mul(self.w).saturating_add(px))
             .copied()
@@ -370,13 +392,19 @@ enum Conv {
     /// One component of at most 8 bits: a table by sample value.
     Table(Vec<[u8; 3]>),
     /// Decoded components through the colour space, remembering the last
-    /// pixel (flat areas repeat).
+    /// pixel (flat areas repeat), and with at most 4 components of at most
+    /// 8 bits, recent colours in a direct-mapped cache (photos repeat
+    /// colours nearby; an ICC or tint transform per pixel is slow, D71).
     Space {
         ranges: Vec<(f64, f64)>,
         max: f64,
         last: Option<(Vec<u16>, [u8; 3])>,
+        cache: Vec<(u64, [u8; 3])>,
     },
 }
+
+/// Entries in a `Conv::Space` colour cache (a power of two).
+const CACHE_SIZE: usize = 4096;
 
 fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
     let c = cs
@@ -396,10 +424,16 @@ impl Conv {
                 .collect();
             return Conv::Table(table);
         }
+        let cache = if ranges.len() <= 4 && bpc <= 8 {
+            vec![(u64::MAX, [0; 3]); CACHE_SIZE]
+        } else {
+            Vec::new()
+        };
         Conv::Space {
             ranges,
             max,
             last: None,
+            cache,
         }
     }
 
@@ -410,9 +444,23 @@ impl Conv {
                 .and_then(|v| t.get(usize::from(*v)))
                 .copied()
                 .unwrap_or([0; 3]),
-            Conv::Space { ranges, max, last } => {
+            Conv::Space {
+                ranges,
+                max,
+                last,
+                cache,
+            } => {
                 if let Some((k, c)) = last
                     && k.as_slice() == px
+                {
+                    return *c;
+                }
+                // Up to 4 samples of 8 bits packed into a key; `u64::MAX`
+                // marks an empty slot and can't be a key.
+                let key = px.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v & 0xFF));
+                let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
+                if let Some((k, c)) = cache.get(slot)
+                    && *k == key
                 {
                     return *c;
                 }
@@ -421,6 +469,9 @@ impl Conv {
                     *o = d0 + f64::from(*v) * (d1 - d0) / *max;
                 }
                 let c = to_rgb8(cs, comps.get(..px.len()).unwrap_or_default());
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, c);
+                }
                 match last {
                     Some((k, lc)) => {
                         k.clear();
@@ -435,9 +486,49 @@ impl Conv {
     }
 }
 
-/// Integer box-filter factors that bring a `w × h` image down to no less
-/// than `fw × fh` device pixels, raised further until the raster fits in
-/// `budget` bytes. `None` when even a 1×1 raster wouldn't.
+/// Add one row of `n` 8-bit components into `sums`, `fx` pixels to a
+/// block (D77): whole pixels at a time for the usual 1, 3 and 4.
+fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
+    fn add<const N: usize>(row: &[u8], fx: usize, sums: &mut [u64]) {
+        let (blocks, _) = sums.as_chunks_mut::<N>();
+        for (block, sum) in row.as_chunks::<N>().0.chunks(fx.max(1)).zip(blocks) {
+            for px in block {
+                for (s, v) in sum.iter_mut().zip(px) {
+                    *s = s.saturating_add(u64::from(*v));
+                }
+            }
+        }
+    }
+    match n {
+        1 => add::<1>(row, fx, sums),
+        3 => add::<3>(row, fx, sums),
+        4 => add::<4>(row, fx, sums),
+        _ => add_any(row, n, fx, sums),
+    }
+}
+
+/// [`add_samples`] for any component count and sample type.
+fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]) {
+    for (block, sum) in row
+        .chunks(fx.saturating_mul(n).max(1))
+        .zip(sums.chunks_exact_mut(n.max(1)))
+    {
+        for px in block.chunks_exact(n.max(1)) {
+            for (s, v) in sum.iter_mut().zip(px) {
+                *s = s.saturating_add((*v).into());
+            }
+        }
+    }
+}
+
+/// Box-filter factors for a `w × h` image drawn over `fw × fh` device
+/// pixels: powers of two, halving (sizes rounded up) while more than 2
+/// image pixels fall on a device pixel, so the bilinear step that follows
+/// reduces by more than 1× and at most 2×. This is pdf.js's reduction. A
+/// whole factor (⌊3.03⌋ = 3) could leave a step of nearly 1×, which blends
+/// neighbouring pixels about half and half: a softer image. Factors are
+/// raised further until the raster fits in `budget` bytes. `None` when even
+/// a 1×1 raster wouldn't.
 fn reduction(
     w: usize,
     h: usize,
@@ -446,11 +537,17 @@ fn reduction(
     budget: usize,
 ) -> Option<(usize, usize)> {
     let factor = |n: usize, f: f64| -> usize {
-        if f.is_finite() && f > 0.0 {
-            ((n as f64 / f.max(1.0)).floor() as usize).clamp(1, n.max(1))
-        } else {
-            1
+        if !(f.is_finite() && f > 0.0) {
+            return 1;
         }
+        let (mut scale, mut size, mut k) = (n as f64 / f.max(1.0), n, 1usize);
+        while scale > 2.0 && size > 1 {
+            let half = size.div_ceil(2);
+            scale /= size as f64 / half as f64;
+            size = half;
+            k = k.saturating_mul(2);
+        }
+        k
     };
     let (mut fx, mut fy) = match fit {
         Some((fw, fh)) => (factor(w, fw), factor(h, fh)),
@@ -519,9 +616,6 @@ pub(crate) fn load(
     let ranges = decode_ranges(src.nums(b"Decode", b"D"), &cs, n, bpc);
     let smooth = src.flag(b"Interpolate", b"I");
     let chans = if stencil { 1 } else { 4 };
-    let (fx, fy) = reduction(w, h, fit, chans, budget)?;
-    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
-
     // Alpha: a soft mask, else an explicit mask, else a colour key.
     let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
     if !stencil && let Data::Stream(_) = data {
@@ -556,22 +650,160 @@ pub(crate) fn load(
         }
     }
 
+    // A mask finer than its image (text exported as a solid-colour image
+    // whose shape is all in the mask) is drawn at the mask's size, each
+    // pixel taking the colour of the image pixel it falls in, as viewers
+    // do. Otherwise the grid is the image itself.
+    let (gw, gh) = match soft.as_ref().or(hard.as_ref()) {
+        Some(p) if (p.w > w || p.h > h) && p.w.saturating_mul(p.h) <= MAX_PIXELS => {
+            (p.w.max(w), p.h.max(h))
+        }
+        _ => (w, h),
+    };
+    // The image pixel a grid column or row falls in.
+    let ix = |x: usize| {
+        if gw == w {
+            x
+        } else {
+            x.saturating_mul(w).checked_div(gw).unwrap_or(0)
+        }
+    };
+    let iy = |y: usize| {
+        if gh == h {
+            y
+        } else {
+            y.saturating_mul(h).checked_div(gh).unwrap_or(0)
+        }
+    };
+    let (fx, fy) = reduction(gw, gh, fit, chans, budget)?;
+    let (ow, oh) = (gw.div_ceil(fx), gh.div_ceil(fy));
+    let extent = (gw as f64 / fx as f64, gh as f64 / fy as f64);
+
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
     let mut conv = Conv::new(&cs, ranges.clone(), bpc);
+
+    // A reduced image is averaged in its own samples and each output pixel
+    // converted once, rather than converting every source pixel (D75): up
+    // to fx × fy fewer colour conversions. Not for Indexed images (an
+    // average of indices is no colour), nor with a colour key or a matte.
+    // With a soft or explicit mask, samples are weighed by their alpha
+    // (D77), so transparent pixels add no colour.
+    let in_samples = !stencil
+        && (fx > 1 || fy > 1)
+        && key.is_none()
+        && matte.is_none()
+        && !matches!(cs, ColourSpace::Indexed { .. });
+    if in_samples {
+        let mask = soft.as_ref().or(hard.as_ref());
+        let mut out = Vec::new();
+        out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(4))
+            .ok()?;
+        let mut sums = vec![0u64; ow.saturating_mul(n)];
+        let mut alphas = vec![0u64; ow];
+        let mut avg = vec![0.0f64; n];
+        let max = max_value(bpc);
+        let mut rows = 0u64;
+        for y in 0..gh {
+            let start = iy(y).saturating_mul(row_bytes);
+            let row = smp.data.get(start..).unwrap_or_default();
+            match mask {
+                // 8-bit samples (every JPEG) are summed straight from the
+                // bytes (D77).
+                None if bpc == 8 => {
+                    add_samples(
+                        row.get(..w.saturating_mul(n)).unwrap_or(row),
+                        n,
+                        fx,
+                        &mut sums,
+                    );
+                }
+                None => {
+                    unpack(row, bpc, &mut vals);
+                    add_any(&vals, n, fx, &mut sums);
+                }
+                Some(p) => {
+                    unpack(row, bpc, &mut vals);
+                    for x in 0..gw {
+                        let at = ix(x).saturating_mul(n);
+                        let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
+                        let a = u64::from(p.at(x, y, gw, gh));
+                        if a == 0 {
+                            continue;
+                        }
+                        let ox = x.checked_div(fx).unwrap_or(0);
+                        if let Some(t) = alphas.get_mut(ox) {
+                            *t = t.saturating_add(a);
+                        }
+                        let at = ox.saturating_mul(n);
+                        if let Some(sum) = sums.get_mut(at..at.saturating_add(n)) {
+                            for (s, v) in sum.iter_mut().zip(px) {
+                                *s = s.saturating_add(u64::from(*v).saturating_mul(a));
+                            }
+                        }
+                    }
+                }
+            }
+            rows = rows.saturating_add(1);
+            let next = y.saturating_add(1);
+            if next.checked_rem(fy) == Some(0) || next == gh {
+                for (bx, (sum, alpha)) in sums.chunks_exact_mut(n).zip(&mut alphas).enumerate() {
+                    let cols = fx.min(gw.saturating_sub(bx.saturating_mul(fx))).max(1);
+                    let count = (cols as u64).saturating_mul(rows).max(1);
+                    // Opaque: the plain average. Masked: the average weighed
+                    // by alpha, drawn at the block's mean alpha.
+                    let (weight, cover) = match mask {
+                        None => (count, 255),
+                        Some(_) => (
+                            *alpha,
+                            alpha
+                                .saturating_add(count / 2)
+                                .checked_div(count)
+                                .unwrap_or(0),
+                        ),
+                    };
+                    *alpha = 0;
+                    if weight == 0 {
+                        sum.fill(0);
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        continue;
+                    }
+                    // The average keeps its fraction: a 1-bit checkerboard
+                    // is mid gray, not black or white.
+                    for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum.iter_mut()).zip(&ranges) {
+                        *a = d0 + (*s as f64 / weight as f64) * (d1 - d0) / max;
+                        *s = 0;
+                    }
+                    let rgb = to_rgb8(&cs, &avg);
+                    let c = cover.min(255) as u32;
+                    let [r, g, b] = rgb
+                        .map(|v| (u32::from(v).saturating_mul(c).saturating_add(127) / 255) as u8);
+                    out.extend_from_slice(&[r, g, b, c as u8]);
+                }
+                rows = 0;
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
     let mut rows = 0u32;
-    for y in 0..h {
-        let start = y.saturating_mul(row_bytes);
+    for y in 0..gh {
+        let start = iy(y).saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for x in 0..w {
-            let px = vals
-                .get(x.saturating_mul(n)..x.saturating_add(1).saturating_mul(n))
-                .unwrap_or_default();
+        for x in 0..gw {
+            let at = ix(x).saturating_mul(n);
+            let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
             let ox = x.checked_div(fx).unwrap_or(0);
             if stencil {
                 // Painted where the decoded sample is 0 (§8.9.6.2).
@@ -584,9 +816,9 @@ pub(crate) fn load(
             }
             let mut a: u8 = 255;
             if let Some(p) = &soft {
-                a = p.at(x, y, w, h);
+                a = p.at(x, y, gw, gh);
             } else if let Some(p) = &hard {
-                a = p.at(x, y, w, h);
+                a = p.at(x, y, gw, gh);
             } else if let Some(k) = &key {
                 let masked = px.iter().zip(k.as_chunks::<2>().0).all(|(v, [lo, hi])| {
                     let v = u32::from(*v);
@@ -624,12 +856,17 @@ pub(crate) fn load(
         }
         rows = rows.saturating_add(1);
         let next = y.saturating_add(1);
-        if next.checked_rem(fy) == Some(0) || next == h {
+        if next.checked_rem(fy) == Some(0) || next == gh {
             for (i, v) in acc.iter_mut().enumerate() {
                 let ox = i.checked_div(chans).unwrap_or(0);
-                let cols = fx.min(w.saturating_sub(ox.saturating_mul(fx))).max(1);
+                let cols = fx.min(gw.saturating_sub(ox.saturating_mul(fx))).max(1);
                 let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
-                let avg = v.saturating_add(count / 2).checked_div(count).unwrap_or(0);
+                // Unreduced (the usual case at preview size): no division.
+                let avg = if count == 1 {
+                    *v
+                } else {
+                    v.saturating_add(count / 2).checked_div(count).unwrap_or(0)
+                };
                 out.push(avg.min(255) as u8);
                 *v = 0;
             }
@@ -642,6 +879,7 @@ pub(crate) fn load(
         data: out,
         stencil,
         smooth,
+        extent,
     })
 }
 
@@ -665,13 +903,60 @@ mod tests {
         assert_eq!(out, [0x1234, 0xAB00]);
     }
 
+    /// A three-component JPEG with an Adobe marker whose transform is 0
+    /// (RGB stored as it is) decodes as RGB.
+    #[test]
+    fn adobe_untransformed_rgb_jpeg() {
+        // 8 × 8 of one colour, written without conversion (labelled
+        // YCbCr), then given an Adobe APP14 marker with transform 0 in
+        // place of its JFIF APP0.
+        let px: Vec<u8> = (0..64).flat_map(|_| [200u8, 40, 90]).collect();
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 95)
+            .encode(&px, 8, 8, jpeg_encoder::ColorType::Ycbcr)
+            .unwrap();
+        assert_eq!(&jpg[2..4], &[0xFF, 0xE0], "JFIF APP0 first");
+        let app0_len = usize::from(u16::from_be_bytes([jpg[4], jpg[5]]));
+        let adobe = [
+            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x80, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut patched = jpg[..2].to_vec();
+        patched.extend_from_slice(&adobe);
+        patched.extend_from_slice(&jpg[4 + app0_len..]);
+        let (w, h, n, data) = jpeg(&patched).expect("decodes");
+        assert_eq!((w, h, n), (8, 8, 3));
+        let mid = &data[(4 * 8 + 4) * 3..(4 * 8 + 4) * 3 + 3];
+        assert!(
+            mid.iter()
+                .zip([200u8, 40, 90])
+                .all(|(a, b)| a.abs_diff(b) <= 3),
+            "{mid:?}"
+        );
+    }
+
     #[test]
     fn reductions() {
-        // A 3000-pixel-wide scan drawn 100 pixels wide: whole multiples.
+        // A 3000-pixel-wide scan drawn 100 pixels wide: halved while more
+        // than 2 pixels fall on one (30× → 16, 33.3× → 32).
         assert_eq!(
             reduction(3000, 4000, Some((100.0, 120.0)), 4, 1 << 30),
-            Some((30, 33))
+            Some((16, 32))
         );
+        // 3.03×: halved once, leaving 1.52× for bilinear, not ⌊3.03⌋ = 3,
+        // which would leave a softening step of 1.01× (tier-C 0000219).
+        assert_eq!(
+            reduction(2874, 4072, Some((948.3, 1343.5)), 4, 1 << 30),
+            Some((2, 2))
+        );
+        // At most 2× is left alone; just over 2× is halved.
+        assert_eq!(
+            reduction(200, 401, Some((100.0, 200.0)), 4, 1 << 30),
+            Some((1, 2))
+        );
+        // Odd sizes round up as they're halved, as in pdf.js: 5 pixels over
+        // 1.43 is 3.5×; 5 → 3 leaves 2.1×, so 3 → 2 as well.
+        assert_eq!(reduction(5, 5, Some((1.43, 5.0)), 4, 1 << 30), Some((4, 1)));
         // Enlarged: kept.
         assert_eq!(
             reduction(10, 10, Some((500.0, 500.0)), 4, 1 << 30),

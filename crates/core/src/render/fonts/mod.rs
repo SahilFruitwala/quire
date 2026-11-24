@@ -141,12 +141,12 @@ fn simple_names(
     desc: Option<&Dict>,
     truetype: bool,
 ) -> Vec<Option<String>> {
-    use crate::std14::{GLYPH_NAMES, MAC_ROMAN, NONE, STANDARD, WIN_ANSI};
+    use crate::std14::{MAC_ROMAN, NONE, STANDARD, WIN_ANSI, glyph_names};
     let table = |t: &[u16; 256]| -> Vec<Option<String>> {
         t.iter()
             .map(|g| {
                 (*g != NONE)
-                    .then(|| GLYPH_NAMES.get(usize::from(*g)).map(|s| (*s).to_owned()))
+                    .then(|| glyph_names().get(usize::from(*g)).map(|s| (*s).to_owned()))
                     .flatten()
             })
             .collect()
@@ -457,7 +457,16 @@ impl RenderFont {
                         };
                         t.outline(gid)
                     }
-                    Program::Cff(c) => c.outline(c.gid_for_cid(cid)?),
+                    Program::Cff(c) => {
+                        // A CIDFontType2 can hold CFF outlines (OpenType in
+                        // `/FontFile2`, as TCPDF writes); its `/CIDToGIDMap`
+                        // gives the glyph index, as for TrueType outlines.
+                        let gid = match to_gid {
+                            Some(m) => *m.get(usize::try_from(cid).ok()?)?,
+                            None => c.gid_for_cid(cid)?,
+                        };
+                        c.outline(gid)
+                    }
                     Program::Type1(_) | Program::None => None,
                 }
             }
@@ -470,4 +479,68 @@ fn has_differences(doc: &Document, font: &Dict) -> bool {
         font.get(b"Encoding").and_then(|o| doc.resolve(o).ok()),
         Some(Object::Dict(d)) if d.get(b"Differences").is_some()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::OpenOptions;
+    use crate::object::{Name, Stream, StreamData};
+
+    /// `.notdef` and `H` (a box), from the substitute tests.
+    const BOX_CFF: &[u8] = include_bytes!("testdata/box.cff");
+
+    fn stream(d: &mut Document, bytes: Vec<u8>) -> Object {
+        let id = d
+            .add(Object::Stream(Stream {
+                dict: Dict::new(),
+                data: StreamData::Owned {
+                    bytes,
+                    encoded: false,
+                },
+            }))
+            .unwrap();
+        Object::Ref(id)
+    }
+
+    fn dict(pairs: Vec<(&str, Object)>) -> Dict {
+        let mut d = Dict::new();
+        for (k, v) in pairs {
+            d.insert(Name::from(k), v);
+        }
+        d
+    }
+
+    #[test]
+    fn cff_outlines_in_cidfonttype2_follow_cid_to_gid_map() {
+        let mut d = Document::empty(OpenOptions::default());
+        let program = stream(&mut d, BOX_CFF.to_vec());
+        // CID 0x41 → glyph 1 (`H`); every other CID → 0.
+        let mut map = vec![0u8; 2 * 0x42];
+        map[2 * 0x41 + 1] = 1;
+        let map = stream(&mut d, map);
+        let desc = dict(vec![
+            ("Type", Object::Name(Name::from("FontDescriptor"))),
+            ("FontFile2", program),
+        ]);
+        let cidfont = dict(vec![
+            ("Type", Object::Name(Name::from("Font"))),
+            ("Subtype", Object::Name(Name::from("CIDFontType2"))),
+            ("FontDescriptor", Object::Dict(desc)),
+            ("CIDToGIDMap", map),
+        ]);
+        let font = dict(vec![
+            ("Type", Object::Name(Name::from("Font"))),
+            ("Subtype", Object::Name(Name::from("Type0"))),
+            ("Encoding", Object::Name(Name::from("Identity-H"))),
+            (
+                "DescendantFonts",
+                Object::Array(vec![Object::Dict(cidfont)]),
+            ),
+        ]);
+        let f = RenderFont::load(&d, &font, &FontSet::new());
+        assert!(matches!(f.program, Program::Cff(_)));
+        let h = f.outline(0x41, 2, 600.0).expect("CID 0x41 draws glyph 1");
+        assert_eq!(h.flatten(0.1)[0].points[0], (100.0, 0.0));
+    }
 }

@@ -16,7 +16,7 @@
 use crate::content::{Matrix, Op, number, parse, transform};
 use crate::document::Document;
 use crate::object::{Dict, Object};
-use crate::std14::{FONTS, GLYPH_NAMES, MAC_ROMAN, NONE, STANDARD, Std14, WIN_ANSI};
+use crate::std14::{FONTS, MAC_ROMAN, NONE, STANDARD, Std14, WIN_ANSI, glyph_names};
 
 /// Glyph space → text space for every font but Type 3.
 const THOUSANDTH: Matrix = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
@@ -107,6 +107,42 @@ impl CMap {
             vertical,
             ..CMap::default()
         }
+    }
+
+    /// A predefined CMap that isn't bundled (#125): two-byte codes with
+    /// CID = code, except printable ASCII in the Unicode CMaps of the four
+    /// Adobe CJK collections, which maps exactly. Latin text set in a CJK
+    /// font that isn't embedded is common, and its `/W` widths are keyed by
+    /// those CIDs. The ranges are Adobe's (`cmap-resources`; the `-V` CMaps
+    /// use their `-H` CMap for ASCII). Half-width and other variants keep
+    /// CID = code.
+    pub fn predefined(name: &[u8]) -> CMap {
+        let vertical = name.ends_with(b"-V");
+        let mut m = CMap::identity(vertical);
+        let base = name
+            .strip_suffix(b"-H")
+            .or_else(|| name.strip_suffix(b"-V"));
+        let ascii: &[(u32, u32, u32)] = match base {
+            Some(b"UniJIS-UCS2") => &[(0x20, 0x5b, 1), (0x5c, 0x5c, 97), (0x5d, 0x7e, 62)],
+            Some(b"UniJIS-UTF16") => &[
+                (0x20, 0x5b, 1),
+                (0x5c, 0x5c, 97),
+                (0x5d, 0x7b, 62),
+                (0x7c, 0x7c, 99),
+                (0x7d, 0x7d, 94),
+                (0x7e, 0x7e, 100),
+            ],
+            Some(
+                b"UniCNS-UCS2" | b"UniCNS-UTF16" | b"UniGB-UCS2" | b"UniGB-UTF16" | b"UniKS-UCS2"
+                | b"UniKS-UTF16",
+            ) => &[(0x20, 0x7e, 1)],
+            _ => &[],
+        };
+        m.ranges = ascii
+            .iter()
+            .map(|&(lo, hi, cid)| (lo, hi, 2, cid))
+            .collect();
+        m
     }
 
     /// Parse an embedded CMap program (§9.7.5). `usecmap` of Identity is
@@ -291,11 +327,11 @@ pub(crate) fn std14_builtin(base: &[u8]) -> Option<Vec<Option<&'static str>>> {
         return None;
     }
     Some(
-        f.builtin
+        f.builtin()
             .iter()
             .map(|&g| {
                 (g != NONE)
-                    .then(|| GLYPH_NAMES.get(usize::from(g)).copied())
+                    .then(|| glyph_names().get(usize::from(g)).copied())
                     .flatten()
             })
             .collect(),
@@ -349,17 +385,18 @@ fn std14_guess(base: &[u8]) -> Option<&'static Std14> {
 
 fn glyph_index(name: &[u8]) -> Option<u16> {
     let s = std::str::from_utf8(name).ok()?;
-    GLYPH_NAMES
+    glyph_names()
         .binary_search(&s)
         .ok()
         .and_then(|i| u16::try_from(i).ok())
 }
 
 fn std_width(f: &Std14, glyph: u16) -> Option<f64> {
-    f.widths
+    let widths = f.widths();
+    widths
         .binary_search_by_key(&glyph, |(g, _)| *g)
         .ok()
-        .and_then(|i| f.widths.get(i))
+        .and_then(|i| widths.get(i))
         .map(|(_, w)| f64::from(*w))
 }
 
@@ -374,7 +411,7 @@ fn encoding_names(doc: &Document, font: &Dict, std: &Std14) -> [u16; 256] {
             _ => None,
         }
     };
-    let default = if symbolic { *std.builtin } else { STANDARD };
+    let default = if symbolic { *std.builtin() } else { STANDARD };
     let enc = font.get(b"Encoding").and_then(|o| doc.resolve(o).ok());
     match enc {
         Some(Object::Name(n)) => base_of(n.as_bytes()).unwrap_or(default),
@@ -606,7 +643,7 @@ impl Font {
                 other => {
                     // Predefined CMap not bundled yet (#125).
                     f.approximate = true;
-                    CMap::identity(other.ends_with(b"-V"))
+                    CMap::predefined(other)
                 }
             },
             Some(Ok(Object::Stream(s))) => match doc.decoded(s) {
@@ -1200,6 +1237,76 @@ mod tests {
             ),
         );
         assert!(f.approximate && f.vertical);
+    }
+
+    #[test]
+    fn predefined_unicode_cmaps_map_ascii_to_cids() {
+        // Adobe-CNS1's proportional Latin: CID 1 is space, 34 `A`, 66 `a`.
+        let m = CMap::predefined(b"UniCNS-UCS2-H");
+        assert_eq!(m.codes(b"\x00a"), [(0, 2, 0x61)]);
+        assert_eq!(
+            [
+                m.cid(0x20, 2),
+                m.cid(0x41, 2),
+                m.cid(0x61, 2),
+                m.cid(0x7e, 2)
+            ],
+            [1, 34, 66, 95]
+        );
+        // Outside ASCII, still CID = code.
+        assert_eq!(m.cid(0x4e00, 2), 0x4e00);
+        for n in ["UniGB-UTF16-V", "UniKS-UCS2-V", "UniCNS-UTF16-H"] {
+            assert_eq!(CMap::predefined(n.as_bytes()).cid(0x61, 2), 66, "{n}");
+        }
+        // Japan1: CID 61 is ¥, so `\` is 97 and what follows it shifts.
+        let j = CMap::predefined(b"UniJIS-UCS2-H");
+        assert_eq!(
+            [
+                j.cid(0x5b, 2),
+                j.cid(0x5c, 2),
+                j.cid(0x5d, 2),
+                j.cid(0x7e, 2)
+            ],
+            [60, 97, 62, 95]
+        );
+        let j = CMap::predefined(b"UniJIS-UTF16-V");
+        assert!(j.vertical);
+        assert_eq!(
+            [
+                j.cid(0x7b, 2),
+                j.cid(0x7c, 2),
+                j.cid(0x7d, 2),
+                j.cid(0x7e, 2)
+            ],
+            [92, 99, 94, 100]
+        );
+        // Half-width and other CMaps aren't covered.
+        for n in [
+            "UniJIS-UCS2-HW-H",
+            "UniJIS2004-UTF16-H",
+            "GBK-EUC-H",
+            "UniCNS-UTF8-H",
+        ] {
+            assert_eq!(CMap::predefined(n.as_bytes()).cid(0x61, 2), 0x61, "{n}");
+        }
+        // Widths come from `/W` by CID.
+        let d = doc();
+        let f = Font::load(
+            &d,
+            &type0(
+                name("UniGB-UCS2-H"),
+                dict(vec![
+                    ("Subtype", name("CIDFontType0")),
+                    (
+                        "W",
+                        Object::Array(vec![Object::Integer(66), nums(&[469.0])]),
+                    ),
+                ]),
+            ),
+        );
+        assert!(f.approximate);
+        let g = f.glyphs(b"\x00a\x4e\x00");
+        assert_eq!((g[0].width, g[1].width), (469.0, 1000.0));
     }
 
     fn tracker_for(src: &[u8]) -> StateTracker {

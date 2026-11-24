@@ -6,8 +6,10 @@
 //! no allocation; only other shapes rasterise a mask, which later clips
 //! share rather than copy.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::blend::{Blend, composite, lerp};
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill};
 use super::shading::{Kind, LUT_SIZE, Vertex};
@@ -21,11 +23,33 @@ const TOL: f64 = 0.2;
 /// Most triangles patch meshes are split into per shading draw.
 const MAX_MESH_TRIANGLES: usize = 1 << 18;
 
-/// A rasterised clip: coverage over `rect`, 0 outside it.
+/// A rasterised clip or soft mask: coverage over `rect`, 0 outside it.
 #[derive(Debug, Clone)]
-struct Mask {
+pub(crate) struct Mask {
     rect: IRect,
     data: Vec<u8>,
+}
+
+impl Mask {
+    /// A mask over `width × height` pixels from `(x0, y0)`, row-major.
+    pub(crate) fn new(x0: u32, y0: u32, width: u32, height: u32, data: Vec<u8>) -> Mask {
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let rect = IRect::new(
+            i(x0),
+            i(y0),
+            i(x0).saturating_add(i(width)),
+            i(y0).saturating_add(i(height)),
+        );
+        Mask { rect, data }
+    }
+}
+
+/// A transparency group being drawn (#121, D78): the canvas below it, put
+/// aside, and the area the group can reach.
+struct Layer {
+    below: Vec<u8>,
+    rect: IRect,
+    isolated: bool,
 }
 
 /// The current clip.
@@ -71,6 +95,48 @@ impl Clip {
     }
 }
 
+/// A clip's coverage along one row (D75). A plain rectangle's share of the
+/// row is worked out once, and whole pixels inside it need no lookup; the
+/// values are exactly [`Clip::at`]'s.
+enum RowClip<'a> {
+    None,
+    Rect {
+        sy: f64,
+        inside: (i32, i32),
+        r: [f64; 4],
+    },
+    Other(&'a Clip),
+}
+
+impl<'a> RowClip<'a> {
+    fn new(clip: Option<&'a Clip>, y: i32) -> RowClip<'a> {
+        match clip {
+            None => RowClip::None,
+            Some(Clip::Rect { r, base: None, .. }) => RowClip::Rect {
+                sy: span(y, r[1], r[3]),
+                inside: (r[0].ceil() as i32, r[2].floor() as i32),
+                r: *r,
+            },
+            Some(c) => RowClip::Other(c),
+        }
+    }
+
+    fn at(&self, x: i32, y: i32) -> f32 {
+        match self {
+            RowClip::None => 1.0,
+            RowClip::Rect { sy, inside, r } => {
+                let sx = if x >= inside.0 && x < inside.1 {
+                    1.0
+                } else {
+                    span(x, r[0], r[2])
+                };
+                (sx * sy) as f32
+            }
+            RowClip::Other(c) => c.at(x, y),
+        }
+    }
+}
+
 /// The rectangle `polys` outline, when it is one axis-aligned rectangle.
 fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
     let [poly] = polys else { return None };
@@ -110,6 +176,135 @@ impl Mask {
     }
 }
 
+/// A colour and constant alpha ready to blend coverage rows with.
+struct Ink {
+    src: [f32; 3],
+    /// An opaque, fully covered pixel is just the colour.
+    solid: [u8; 4],
+    alpha: f32,
+}
+
+impl Ink {
+    /// `None` when nothing would show.
+    fn new(colour: [f64; 3], alpha: f64) -> Option<Ink> {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if alpha <= 0.0 {
+            return None;
+        }
+        let src = colour.map(|c| c as f32);
+        let solid = [
+            (src[0] * 255.0 + 0.5) as u8,
+            (src[1] * 255.0 + 0.5) as u8,
+            (src[2] * 255.0 + 0.5) as u8,
+            255,
+        ];
+        Some(Ink {
+            src,
+            solid,
+            alpha: alpha as f32,
+        })
+    }
+
+    /// Blend one row of coverage, `cov[i]` at pixel `(x0 + i, y)`, onto a
+    /// canvas `w` pixels wide, through `clip`.
+    fn row(&self, data: &mut [u8], w: usize, clip: Option<&Clip>, y: i32, x0: i32, cov: &[u8]) {
+        let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
+            return;
+        };
+        // The row's pixels, taken once (D72): per-pixel index arithmetic
+        // was a large part of filling.
+        let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+        let end = start
+            .saturating_add(cov.len().saturating_mul(4))
+            .min(data.len());
+        let Some(dst) = data.get_mut(start..end) else {
+            return;
+        };
+        // A plain rectangular clip covers its inside whole pixels fully: work
+        // out the row's share once and skip the per-pixel lookup there.
+        let rect = match clip {
+            Some(Clip::Rect { r, base: None, .. }) => {
+                let sy = span(y, r[1], r[3]) as f32;
+                if sy <= 0.0 {
+                    return;
+                }
+                let inside = |v: f64| (v - f64::from(x0)).clamp(0.0, cov.len() as f64) as usize;
+                Some((sy, inside(r[0].ceil()), inside(r[2].floor()), r))
+            }
+            _ => None,
+        };
+        let scale = self.alpha / 255.0;
+        for (i, (px, c)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
+            if *c == 0 {
+                continue;
+            }
+            let mut a = f32::from(*c) * scale;
+            if let Some((sy, i0, i1, r)) = rect {
+                if i < i0 || i >= i1 {
+                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    a *= span(x, r[0], r[2]) as f32;
+                }
+                a *= sy;
+                if a <= 0.0 {
+                    continue;
+                }
+            } else if let Some(m) = &clip {
+                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                a *= m.at(x, y);
+                if a <= 0.0 {
+                    continue;
+                }
+            }
+            if a >= 1.0 {
+                px.copy_from_slice(&self.solid);
+                continue;
+            }
+            let inv = 1.0 - a;
+            for (d, s) in px
+                .iter_mut()
+                .zip(self.src.iter().chain(std::iter::once(&1.0f32)))
+            {
+                let v = s * a * 255.0 + f32::from(*d) * inv;
+                *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// A glyph's coverage at one size and rotation and one quarter-pixel
+/// position: rows `(y, x0, coverage)` relative to the whole pixel of the
+/// glyph origin (D72).
+type GlyphRows = Vec<(i32, i32, Vec<u8>)>;
+
+/// Glyph cache key: the outline (by address; the entry holds the `Rc`, so
+/// the address can't be reused while cached), the device matrix's linear
+/// part, and the origin's quarter-pixel offsets.
+type GlyphKey = (usize, [u64; 4], u8, u8);
+
+/// Rasterised glyphs (D72), kept between renders in a `RenderCache` (D74).
+#[derive(Default)]
+pub(crate) struct GlyphCache {
+    map: HashMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Glyphs larger than this many device pixels to the em are filled as
+/// paths: they repeat less and would take much memory (D72).
+const MAX_CACHED_EM: f64 = 256.0;
+/// Bytes of coverage the glyph cache may hold before it is emptied.
+const GLYPH_CACHE_BYTES: usize = 8 << 20;
+
 /// Renders into a canvas of `width × height` premultiplied RGBA pixels.
 pub struct DrawDevice {
     pub width: u32,
@@ -120,9 +315,22 @@ pub struct DrawDevice {
     base: Matrix,
     /// Effective clips, innermost last; `None` is unclipped.
     clips: Vec<Option<Clip>>,
+    /// The soft mask in force (#121), if any.
+    soft: Option<Rc<Mask>>,
+    /// What drawing is clipped by: the innermost clip times the soft mask.
+    eff: Option<Clip>,
+    /// Transparency groups being drawn, innermost last.
+    layers: Vec<Layer>,
+    /// A canvas-sized buffer from a finished group, kept for the next
+    /// (its bytes stay counted): only a group's rectangle is ever cleared
+    /// or read, so it needn't be zeroed whole.
+    spare: Option<Vec<u8>>,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
+    /// Rasterised glyphs (D72): the caller's `RenderCache` lends them for
+    /// the render (D74).
+    pub(crate) glyphs: GlyphCache,
 }
 
 fn too_big(what: &str, max: usize) -> Error {
@@ -169,8 +377,13 @@ impl DrawDevice {
             data,
             base,
             clips: Vec::new(),
+            soft: None,
+            eff: None,
+            layers: Vec::new(),
+            spare: None,
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
+            glyphs: GlyphCache::default(),
         })
     }
 
@@ -183,6 +396,7 @@ impl DrawDevice {
         )
     }
 
+    /// The innermost clip, without the soft mask.
     fn clip(&self) -> Option<&Clip> {
         self.clips.last().and_then(Option::as_ref)
     }
@@ -195,67 +409,133 @@ impl DrawDevice {
         }
     }
 
+    /// Composite a group's layer `group` over `rect` onto the canvas.
+    fn composite_layer(
+        &mut self,
+        group: &[u8],
+        rect: IRect,
+        isolated: bool,
+        blend: Blend,
+        alpha: f32,
+        mask: Option<&Rc<Mask>>,
+    ) {
+        let r = rect;
+        let w = self.width as usize;
+        for y in r.y0..r.y1 {
+            let Ok(yu) = usize::try_from(y) else {
+                continue;
+            };
+            let (Ok(x0), Ok(x1)) = (usize::try_from(r.x0), usize::try_from(r.x1)) else {
+                continue;
+            };
+            let span = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4)
+                ..yu.saturating_mul(w).saturating_add(x1).saturating_mul(4);
+            let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span)) else {
+                continue;
+            };
+            let pairs = dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0);
+            for (i, (d, s)) in pairs.enumerate() {
+                let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                let k = match mask {
+                    Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
+                    None => alpha,
+                };
+                if isolated {
+                    composite(d, *s, k, blend);
+                } else if k >= 1.0 {
+                    *d = *s;
+                } else {
+                    lerp(d, *s, k);
+                }
+            }
+        }
+    }
+
+    /// Work out [`DrawDevice::eff`] after the clip or soft mask changed.
+    fn refresh_clip(&mut self) {
+        let top = self.clip().cloned();
+        self.eff = match (&self.soft, top) {
+            (None, top) => top,
+            (Some(s), None) => Some(Clip::Mask(Rc::clone(s))),
+            // A rectangle narrows the soft mask for free.
+            (Some(s), Some(Clip::Rect { r, pix, base: None })) => Some(Clip::Rect {
+                r,
+                pix,
+                base: Some(Rc::clone(s)),
+            }),
+            (Some(s), Some(c)) => {
+                // Anything else: their product, over the clip's area.
+                let rect = c.rect().intersect(&s.rect);
+                let mut data = Vec::new();
+                if data
+                    .try_reserve_exact(rect.width().saturating_mul(rect.height()))
+                    .is_err()
+                {
+                    self.eff = Some(c);
+                    return;
+                }
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        data.push((c.at(x, y) * f32::from(s.at(x, y)) + 0.5) as u8);
+                    }
+                }
+                Some(Clip::Mask(Rc::new(Mask { rect, data })))
+            }
+        };
+    }
+
     /// Paint coverage polygons (device space) with `colour` at `alpha`.
     fn paint(&mut self, polys: &[Vec<P>], rule: FillRule, colour: [f64; 3], alpha: f64) {
-        let alpha = if alpha.is_finite() {
-            alpha.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if alpha <= 0.0 {
+        let Some(ink) = Ink::new(colour, alpha) else {
             return;
-        }
+        };
         let area = self.area();
         if area.is_empty() {
             return;
         }
         let w = self.width as usize;
-        let src = colour.map(|c| c as f32);
-        // An opaque, fully covered pixel is just the colour.
-        let solid = [
-            (src[0] * 255.0 + 0.5) as u8,
-            (src[1] * 255.0 + 0.5) as u8,
-            (src[2] * 255.0 + 0.5) as u8,
-            255,
-        ];
-        let alpha = alpha as f32;
         // Borrow the clip and the canvas separately: cloning a page-sized
         // mask per fill would cost more than the fill.
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         let data = &mut self.data;
         fill(polys, rule, area, &mut |y, x0, cov| {
-            let Ok(yu) = usize::try_from(y) else { return };
-            for (i, c) in cov.iter().enumerate() {
-                if *c == 0 {
-                    continue;
-                }
-                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                let mut a = f32::from(*c) / 255.0 * alpha;
-                if let Some(m) = &clip {
-                    a *= m.at(x, y);
-                    if a <= 0.0 {
-                        continue;
-                    }
-                }
-                let Ok(xu) = usize::try_from(x) else { continue };
-                let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
-                let Some(px) = data.get_mut(at..at.saturating_add(4)) else {
-                    continue;
-                };
-                if a >= 1.0 {
-                    px.copy_from_slice(&solid);
-                    continue;
-                }
-                let inv = 1.0 - a;
-                for (d, s) in px
-                    .iter_mut()
-                    .zip(src.iter().chain(std::iter::once(&1.0f32)))
-                {
-                    let v = s * a * 255.0 + f32::from(*d) * inv;
-                    *d = (v + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            }
+            ink.row(data, w, clip, y, x0, cov);
         });
+    }
+
+    /// Paint a cached glyph's coverage rows, offset by `(dx, dy)` whole
+    /// pixels, inside the clip (D72).
+    fn paint_rows(&mut self, rows: &[(i32, i32, Vec<u8>)], dx: i32, dy: i32, ink: &Ink) {
+        let area = self.area();
+        if area.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let clip = self.eff.as_ref();
+        for (ry, rx, cov) in rows {
+            let y = ry.saturating_add(dy);
+            if y < area.y0 || y >= area.y1 {
+                continue;
+            }
+            let x0 = rx.saturating_add(dx);
+            let len = i32::try_from(cov.len()).unwrap_or(i32::MAX);
+            let (a, b) = (
+                area.x0.saturating_sub(x0).clamp(0, len),
+                area.x1.saturating_sub(x0).clamp(0, len),
+            );
+            if a >= b {
+                continue;
+            }
+            let (Ok(au), Ok(bu)) = (usize::try_from(a), usize::try_from(b)) else {
+                continue;
+            };
+            let part = cov.get(au..bu).unwrap_or_default();
+            ink.row(&mut self.data, w, clip, y, x0.saturating_add(a), part);
+        }
     }
 
     /// Draw `img` over the unit square `ctm` maps (#117). A stencil mask
@@ -318,15 +598,17 @@ impl DrawDevice {
             (m[2] * m[5] - m[3] * m[4]) / det,
             (m[1] * m[4] - m[0] * m[5]) / det,
         ];
-        let (wf, hf) = (img.w as f64, img.h as f64);
+        let (wf, hf) = img.extent;
         // Image x and y per device pixel step, and at the origin.
         let (ax, bx, cx) = (inv[0] * wf, inv[2] * wf, inv[4] * wf);
         let (ay, by, cy) = (-inv[1] * hf, -inv[3] * hf, (1.0 - inv[5]) * hf);
         // Device pixels per image pixel along each image axis.
         let sx = m[0].hypot(m[1]) / wf;
         let sy = m[2].hypot(m[3]) / hf;
-        // Tiles are drawn at device resolution: take their pixels as they are.
-        let smooth = !wrap && (img.smooth || sx <= 4.0 / 3.0 || sy <= 4.0 / 3.0);
+        // Smooth unless enlarged more than 4/3 along either axis, as pdf.js
+        // does (it smooths only when both scales are at most 4/3). Tiles
+        // are drawn at device resolution: take their pixels as they are.
+        let smooth = !wrap && (img.smooth || (sx <= 4.0 / 3.0 && sy <= 4.0 / 3.0));
         let src = colour.map(|c| c as f32);
         let (iw, ih) = (img.w, img.h);
         let chans = if img.stencil { 1 } else { 4 };
@@ -377,25 +659,63 @@ impl DrawDevice {
                 o
             } else {
                 texel(
-                    x.floor().clamp(-1e9, 1e9) as isize,
-                    y.floor().clamp(-1e9, 1e9) as isize,
+                    (x - TIE_EPS).floor().clamp(-1e9, 1e9) as isize,
+                    (y - TIE_EPS).floor().clamp(-1e9, 1e9) as isize,
                 )
             }
         };
         let w = self.width as usize;
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
         let canvas = &mut self.data;
+        // Images (not tiles or stencils) take the integer path (D76).
+        let fixed_point = (!wrap && !img.stencil).then(|| Texels {
+            data,
+            w: iw,
+            xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
+            ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
+        });
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
-            let Ok(yu) = usize::try_from(y) else { return };
+            let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
+                return;
+            };
             let py = f64::from(y) + 0.5;
-            for (i, c) in cov.iter().enumerate() {
+            let row_clip = RowClip::new(clip, y);
+            // The row's pixels, taken once (D75).
+            let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+            let end = start
+                .saturating_add(cov.len().saturating_mul(4))
+                .min(canvas.len());
+            let Some(row) = canvas.get_mut(start..end) else {
+                return;
+            };
+            if let Some(tex) = &fixed_point {
+                let px = f64::from(x0) + 0.5;
+                let half = if smooth { 0.5 } else { 0.0 };
+                let step = Step {
+                    x: fix(ax * px + bx * py + cx - half).saturating_add(TIE_BIAS),
+                    y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
+                    dx: fix(ax),
+                    dy: fix(ay),
+                };
+                let cover = |i: usize, c: u8| -> u32 {
+                    if clip.is_none() && alpha >= 1.0 {
+                        return weight(c);
+                    }
+                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    let a = f32::from(c) / 255.0 * alpha * row_clip.at(x, y);
+                    (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
+                };
+                image_row(tex, row, cov, step, smooth, cover);
+                return;
+            }
+            for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
                 if *c == 0 {
                     continue;
                 }
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 let mut a = f32::from(*c) / 255.0 * alpha;
-                if let Some(m) = &clip {
-                    a *= m.at(x, y);
+                if clip.is_some() {
+                    a *= row_clip.at(x, y);
                     if a <= 0.0 {
                         continue;
                     }
@@ -406,11 +726,6 @@ impl DrawDevice {
                 if sa <= 0.0 {
                     continue;
                 }
-                let Ok(xu) = usize::try_from(x) else { continue };
-                let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
-                let Some(d) = canvas.get_mut(at..at.saturating_add(4)) else {
-                    continue;
-                };
                 let inv = 1.0 - sa;
                 for (d, s) in d.iter_mut().zip(s) {
                     let v = s * a * 255.0 + f32::from(*d) * inv;
@@ -440,6 +755,73 @@ impl Device for DrawDevice {
     ) -> Result<()> {
         let polys = self.device_polys(path, ctm);
         self.paint(&polys, rule, paint.colour.to_srgb(), paint.alpha);
+        Ok(())
+    }
+
+    fn fill_glyph(
+        &mut self,
+        outline: &Rc<Path>,
+        gm: &Matrix,
+        ctm: &Matrix,
+        paint: &Paint,
+    ) -> Result<()> {
+        // Glyph space → device pixels; glyph space is 1000 units to the em.
+        let m = concat(&concat(gm, ctm), &self.base);
+        let [a, b, c, d, e, f] = m;
+        if !m.iter().all(|v| v.is_finite())
+            || max_scale(&m) * 1000.0 > MAX_CACHED_EM
+            || e.abs() > 1e9
+            || f.abs() > 1e9
+        {
+            return self.fill_path(&outline.transform(gm), FillRule::NonZero, ctm, paint);
+        }
+        let Some(ink) = Ink::new(paint.colour.to_srgb(), paint.alpha) else {
+            return Ok(());
+        };
+        // The origin's whole pixel, and its offset in quarter pixels.
+        let quarter = |v: f64| {
+            let q = (v * 4.0).round();
+            let whole = (q / 4.0).floor();
+            (whole as i32, (q - whole * 4.0) as u8)
+        };
+        let ((ex, qx), (ey, qy)) = (quarter(e), quarter(f));
+        let key = (
+            Rc::as_ptr(outline) as usize,
+            [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
+            qx,
+            qy,
+        );
+        let rows = match self.glyphs.map.get(&key) {
+            Some((_, rows)) => Rc::clone(rows),
+            None => {
+                let at = [a, b, c, d, f64::from(qx) / 4.0, f64::from(qy) / 4.0];
+                let polys: Vec<Vec<P>> = outline
+                    .transform(&at)
+                    .flatten(TOL)
+                    .into_iter()
+                    .map(|p| p.points)
+                    .collect();
+                let mut rows = GlyphRows::new();
+                let all = IRect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
+                fill(&polys, FillRule::NonZero, all, &mut |y, x0, cov| {
+                    rows.push((y, x0, cov.to_vec()));
+                });
+                let bytes = rows
+                    .iter()
+                    .map(|r| r.2.len().saturating_add(32))
+                    .sum::<usize>();
+                if self.glyphs.bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+                    self.glyphs.clear();
+                }
+                let rows = Rc::new(rows);
+                self.glyphs.bytes = self.glyphs.bytes.saturating_add(bytes);
+                self.glyphs
+                    .map
+                    .insert(key, (Rc::clone(outline), Rc::clone(&rows)));
+                rows
+            }
+        };
+        self.paint_rows(&rows, ex, ey, &ink);
         Ok(())
     }
 
@@ -494,6 +876,7 @@ impl Device for DrawDevice {
         if let Some(Some(Clip::Mask(m))) = self.clips.pop() {
             self.mask_bytes = self.mask_bytes.saturating_sub(m.data.len());
         }
+        self.refresh_clip();
     }
 
     fn fill_image(&mut self, image: &Raster, ctm: &Matrix, alpha: f64) -> Result<()> {
@@ -512,6 +895,292 @@ impl Device for DrawDevice {
 
     fn spare_bytes(&self) -> usize {
         self.max_bytes.saturating_sub(self.mask_bytes)
+    }
+
+    fn canvas_size(&self) -> Option<(u32, u32)> {
+        Some((self.width, self.height))
+    }
+
+    fn begin_group(&mut self, isolated: bool) -> bool {
+        let rect = self.area().intersect(&self.full());
+        let len = self.data.len();
+        if rect.is_empty() {
+            return false;
+        }
+        let layer = match self.spare.take() {
+            Some(mut buf) if buf.len() == len => {
+                // Drawing can't leave the rectangle: clear just that.
+                for row in rect_rows(&mut buf, rect, self.width) {
+                    row.fill(0);
+                }
+                Some(buf)
+            }
+            _ => None,
+        };
+        let mut layer = match layer {
+            Some(buf) => buf,
+            None => {
+                let mut buf = Vec::new();
+                if len > self.spare_bytes() || buf.try_reserve_exact(len).is_err() {
+                    return false;
+                }
+                buf.resize(len, 0);
+                self.max_bytes = self.max_bytes.saturating_sub(len);
+                buf
+            }
+        };
+        if !isolated {
+            // The backdrop, where the group can draw.
+            for (from, to) in rows(&self.data, &mut layer, rect, self.width) {
+                to.copy_from_slice(from);
+            }
+        }
+        let below = std::mem::replace(&mut self.data, layer);
+        self.layers.push(Layer {
+            below,
+            rect,
+            isolated,
+        });
+        true
+    }
+
+    fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
+        let Some(layer) = self.layers.pop() else {
+            return;
+        };
+        let group = std::mem::replace(&mut self.data, layer.below);
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        if alpha > 0.0 {
+            self.composite_layer(&group, layer.rect, layer.isolated, blend, alpha, mask);
+        }
+        // Keep the buffer for the next group, or give its bytes back.
+        if self.spare.is_none() {
+            self.spare = Some(group);
+        } else {
+            self.max_bytes = self.max_bytes.saturating_add(group.len());
+        }
+    }
+
+    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
+        let same = match (&self.soft, &mask) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.soft = mask;
+            self.refresh_clip();
+        }
+    }
+}
+
+/// The rows of `rect` in a canvas `width` pixels wide.
+fn rect_rows(buf: &mut [u8], rect: IRect, width: u32) -> impl Iterator<Item = &mut [u8]> {
+    let stride = (width as usize).saturating_mul(4);
+    let (x0, x1) = (
+        usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
+        usize::try_from(rect.x1).unwrap_or(0).saturating_mul(4),
+    );
+    let (y0, y1) = (
+        usize::try_from(rect.y0).unwrap_or(0),
+        usize::try_from(rect.y1).unwrap_or(0),
+    );
+    buf.chunks_mut(stride.max(1))
+        .take(y1)
+        .skip(y0)
+        .filter_map(move |r| r.get_mut(x0..x1))
+}
+
+/// The rows of `rect` in two canvases `width` pixels wide, as matching
+/// byte slices.
+fn rows<'a>(
+    from: &'a [u8],
+    to: &'a mut [u8],
+    rect: IRect,
+    width: u32,
+) -> impl Iterator<Item = (&'a [u8], &'a mut [u8])> {
+    let stride = (width as usize).saturating_mul(4);
+    let (x0, x1) = (
+        usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
+        usize::try_from(rect.x1).unwrap_or(0).saturating_mul(4),
+    );
+    let (y0, y1) = (
+        usize::try_from(rect.y0).unwrap_or(0),
+        usize::try_from(rect.y1).unwrap_or(0),
+    );
+    from.chunks(stride.max(1))
+        .zip(to.chunks_mut(stride.max(1)))
+        .take(y1)
+        .skip(y0)
+        .filter_map(move |(f, t)| Some((f.get(x0..x1)?, t.get_mut(x0..x1)?)))
+}
+
+/// One in image coordinates fixed at 32.32 (D76).
+const FIX_ONE: f64 = 4_294_967_296.0;
+
+/// `v` in 32.32 fixed point, rounded to nearest. Coordinates are clamped as
+/// the floating-point path clamps them; far outside the image, every value
+/// samples its edge.
+fn fix(v: f64) -> i64 {
+    if v.is_finite() {
+        (v.clamp(-1e9, 1e9) * FIX_ONE).round_ties_even() as i64
+    } else {
+        0
+    }
+}
+
+/// Added to a row's start (−2⁻¹² pixel). Where a sample falls exactly on a
+/// pixel boundary (an image enlarged 1.5 or 2.5 times, say: every third or
+/// fifth device pixel), it takes the pixel before, as pdf.js does along
+/// both axes and in every orientation; the floating-point path does the
+/// same with [`TIE_EPS`]. A fixed-point step is off by at most 2⁻³³ pixel,
+/// which adds up to well under this along any row, so a tie can't land on
+/// the pixel after.
+const TIE_BIAS: i64 = -(1 << 20);
+
+/// [`TIE_BIAS`] for the floating-point path: the nearest pixel to `x` is
+/// `⌊x − TIE_EPS⌋`.
+const TIE_EPS: f64 = 1.0 / 4096.0;
+
+/// Coverage 0–255 as a weight 0–256.
+// At most 255 · 257 + 128.
+#[allow(clippy::arithmetic_side_effects)]
+fn weight(c: u8) -> u32 {
+    (u32::from(c) * 257 + 128) >> 8
+}
+
+/// Where a row of pixels starts in the image, and how far each pixel
+/// steps, in 32.32 fixed point.
+#[derive(Clone, Copy)]
+struct Step {
+    x: i64,
+    y: i64,
+    dx: i64,
+    dy: i64,
+}
+
+/// A premultiplied RGBA image, sampled with integer arithmetic (D76).
+struct Texels<'a> {
+    data: &'a [u8],
+    w: usize,
+    xmax: i64,
+    ymax: i64,
+}
+
+// Every product below is of a byte and weights of at most 256, bounded in
+// the comments; none can overflow `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+impl Texels<'_> {
+    /// Pixel `(x, y)`, clamped to the edges.
+    fn px(&self, x: i64, y: i64) -> [u32; 4] {
+        let (x, y) = (
+            x.clamp(0, self.xmax) as usize,
+            y.clamp(0, self.ymax) as usize,
+        );
+        let at = y.saturating_mul(self.w).saturating_add(x).saturating_mul(4);
+        match self.data.get(at..at.saturating_add(4)) {
+            Some(&[r, g, b, a]) => [r, g, b, a].map(u32::from),
+            _ => [0; 4],
+        }
+    }
+
+    /// The pixel `(x, y)` (32.32) falls in, with 8 fractional bits.
+    fn nearest(&self, x: i64, y: i64) -> [u32; 4] {
+        self.px(x >> 32, y >> 32).map(|v| v << 8)
+    }
+
+    /// Bilinear between the four pixels around `(x, y)` (32.32, already
+    /// moved half a pixel back to pixel centres), with 8 fractional bits.
+    fn bilinear(&self, x: i64, y: i64) -> [u32; 4] {
+        let (xi, yi) = (x >> 32, y >> 32);
+        // Weights 0–255 from the top byte of the fraction.
+        let (tx, ty) = (((x >> 24) & 0xff) as u32, ((y >> 24) & 0xff) as u32);
+        let inside = xi >= 0 && xi < self.xmax && yi >= 0 && yi < self.ymax;
+        let [a, b, c, d] = if inside {
+            // Both rows directly, without clamping each pixel.
+            let at = (yi as usize)
+                .saturating_mul(self.w)
+                .saturating_add(xi as usize)
+                * 4;
+            let below = at.saturating_add(self.w.saturating_mul(4));
+            let rgba = |at: usize| match self.data.get(at..at.saturating_add(4)) {
+                Some(&[r, g, b, a]) => [r, g, b, a].map(u32::from),
+                _ => [0; 4],
+            };
+            [rgba(at), rgba(at + 4), rgba(below), rgba(below + 4)]
+        } else {
+            let (x1, y1) = (xi.saturating_add(1), yi.saturating_add(1));
+            [
+                self.px(xi, yi),
+                self.px(x1, yi),
+                self.px(xi, y1),
+                self.px(x1, y1),
+            ]
+        };
+        let mut o = [0u32; 4];
+        for ((((o, a), b), c), d) in o.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+            // top, bot ≤ 255 · 256; v ≤ 255 · 65536.
+            let top = a * (256 - tx) + b * tx;
+            let bot = c * (256 - tx) + d * tx;
+            let v = top * (256 - ty) + bot * ty;
+            *o = (v + 128) >> 8;
+        }
+        o
+    }
+}
+
+/// Draw one row of an image (D76): pixel `i` covers `cov[i]`, weighed by
+/// `cover` (0–256, with alpha and clip), and samples the image at `step`
+/// advanced `i` times. Integer throughout; within one level of the
+/// floating-point path.
+// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
+// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+fn image_row(
+    tex: &Texels<'_>,
+    row: &mut [u8],
+    cov: &[u8],
+    mut step: Step,
+    smooth: bool,
+    cover: impl Fn(usize, u8) -> u32,
+) {
+    const OPAQUE: u32 = 255 << 8;
+    for (i, (d, &c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
+        let (x, y) = (step.x, step.y);
+        step.x = step.x.wrapping_add(step.dx);
+        step.y = step.y.wrapping_add(step.dy);
+        if c == 0 {
+            continue;
+        }
+        let ka = cover(i, c);
+        if ka == 0 {
+            continue;
+        }
+        let s = if smooth {
+            tex.bilinear(x, y)
+        } else {
+            tex.nearest(x, y)
+        };
+        if ka == 256 && s[3] == OPAQUE {
+            for (d, s) in d.iter_mut().zip(s) {
+                *d = ((s + 128) >> 8) as u8;
+            }
+            continue;
+        }
+        // Source and what's left of the destination, in 65536ths of a level.
+        let src = s.map(|s| s * ka);
+        if src[3] == 0 {
+            continue;
+        }
+        let inv = (255 << 16) - src[3].min(255 << 16);
+        for (d, src) in d.iter_mut().zip(src) {
+            let v = (src + u32::from(*d) * inv / 255 + 32768) >> 16;
+            *d = v.min(255) as u8;
+        }
     }
 }
 
@@ -571,6 +1240,115 @@ fn radial_s(c: &[f64; 6], ext: (bool, bool), x: f64, y: f64) -> Option<f64> {
     }
 }
 
+/// What an axial or radial shading is drawn with a row at a time (D79):
+/// the canvas, the clip, and the colour table both as colours and as
+/// opaque pixels.
+struct ShadeRows<'a> {
+    area: IRect,
+    /// Device pixels → shading space.
+    inv: Matrix,
+    alpha: f32,
+    clip: Option<&'a Clip>,
+    width: usize,
+    lut: &'a Lut<'a>,
+    data: Vec<u8>,
+}
+
+/// A shading's colour table, as colours and as opaque pixels, filled as
+/// entries are first used (D79): building all [`LUT_SIZE`] entries for
+/// every small shading drawn (with a tint transform each) was a seventh
+/// of drawing some pages. Entries are computed exactly as before.
+struct Lut<'a> {
+    sh: &'a Shading,
+    t: (f64, f64),
+    /// Whether the shading has a table at all.
+    on: bool,
+    cells: std::cell::RefCell<(Vec<Option<LutEntry>>, Vec<f64>)>,
+}
+
+type LutEntry = (Option<[f32; 3]>, Option<[u8; 3]>);
+
+impl Lut<'_> {
+    fn get(&self, i: usize) -> LutEntry {
+        if !self.on || i >= LUT_SIZE {
+            return (None, None);
+        }
+        let mut cells = self.cells.borrow_mut();
+        let (table, buf) = &mut *cells;
+        if table.is_empty() {
+            table.resize(LUT_SIZE, None);
+        }
+        if let Some(Some(e)) = table.get(i) {
+            return *e;
+        }
+        let c = self.sh.lut_entry(self.t.0, self.t.1, i, buf);
+        let e = (
+            c,
+            c.map(|c| c.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)),
+        );
+        if let Some(slot) = table.get_mut(i) {
+            *slot = Some(e);
+        }
+        e
+    }
+}
+
+/// Paint each pixel of `r.area` with the table entry `index` gives at its
+/// centre (in shading space), or leave it. The same arithmetic as the
+/// per-pixel path, so the output is the same; each row's pixels and clip
+/// are worked out once, and opaque pixels come straight from the table.
+fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>) {
+    let ShadeRows {
+        area,
+        inv,
+        alpha,
+        clip,
+        width,
+        lut,
+        data,
+    } = r;
+    let (Ok(x0), Ok(x1)) = (usize::try_from(area.x0), usize::try_from(area.x1)) else {
+        return;
+    };
+    for y in area.y0..area.y1 {
+        let Ok(yu) = usize::try_from(y) else {
+            continue;
+        };
+        let row_clip = RowClip::new(*clip, y);
+        let start = yu.saturating_mul(*width);
+        let span =
+            start.saturating_add(x0).saturating_mul(4)..start.saturating_add(x1).saturating_mul(4);
+        let Some(row) = data.get_mut(span) else {
+            continue;
+        };
+        let py = f64::from(y) + 0.5;
+        for (i, d) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = area.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+            let mut a = *alpha;
+            if clip.is_some() {
+                a *= row_clip.at(x, y);
+                if a <= 0.0 {
+                    continue;
+                }
+            }
+            let px = f64::from(x) + 0.5;
+            let u = inv[0] * px + inv[2] * py + inv[4];
+            let v = inv[1] * px + inv[3] * py + inv[5];
+            let Some(k) = index(u, v) else {
+                continue;
+            };
+            let (rgb, opaque) = lut.get(k);
+            if a >= 1.0 {
+                if let Some([r, g, b]) = opaque {
+                    *d = [r, g, b, 255];
+                }
+            } else if let Some(rgb) = rgb {
+                blend(d, rgb, a);
+            }
+        }
+    }
+}
+
 impl DrawDevice {
     /// Paint a shading over the clip (#120). Parametric shadings evaluate
     /// each pixel centre; meshes and patches fill colour triangles by
@@ -600,19 +1378,34 @@ impl DrawDevice {
             (m[1] * m[4] - m[0] * m[5]) / det,
         ];
         let (t0, t1) = sh.t_range;
-        let lut = if sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }) {
-            sh.lut(t0, t1)
-        } else {
-            Vec::new()
+        let lut = Lut {
+            sh,
+            t: (t0, t1),
+            on: sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }),
+            cells: std::cell::RefCell::new((Vec::new(), Vec::new())),
         };
-        let look = |t: f64| -> Option<[f32; 3]> {
+        // The table entry for `t`.
+        let index = |t: f64| -> usize {
             let span = t1 - t0;
             let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
-            let i = (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize;
-            lut.get(i).copied().flatten()
+            (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize
         };
+        let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).0 };
         let w = self.width as usize;
-        let clip = self.clips.last().and_then(Option::as_ref);
+        let clip = self.eff.as_ref();
+        // Axial and radial shadings go a row at a time (D79).
+        let mut rows = ShadeRows {
+            area,
+            inv,
+            alpha,
+            clip,
+            width: w,
+            lut: &lut,
+            data: Vec::new(),
+        };
+        if matches!(sh.kind, Kind::Axial { .. } | Kind::Radial { .. }) {
+            rows.data = std::mem::take(&mut self.data);
+        }
         let data = &mut self.data;
         let mut put = |x: i32, y: i32, rgb: [f32; 3]| {
             let mut a = alpha;
@@ -627,11 +1420,23 @@ impl DrawDevice {
             };
             let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
             if let Some(d) = data.get_mut(at..at.saturating_add(4)) {
-                blend(d, rgb, a);
+                if a >= 1.0 {
+                    // Opaque: the colour itself, as `blend` would round it.
+                    let [r, g, b] = rgb.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+                    d.copy_from_slice(&[r, g, b, 255]);
+                } else {
+                    blend(d, rgb, a);
+                }
             }
         };
-        let per_pixel = |put: &mut dyn FnMut(i32, i32, [f32; 3]),
-                         f: &mut dyn FnMut(f64, f64) -> Option<[f32; 3]>| {
+        // Generic rather than `dyn`, so each kind's loop inlines (#121: soft
+        // masks are often a page-sized shading).
+        fn per_pixel(
+            area: IRect,
+            inv: &Matrix,
+            put: &mut impl FnMut(i32, i32, [f32; 3]),
+            f: &mut impl FnMut(f64, f64) -> Option<[f32; 3]>,
+        ) {
             for y in area.y0..area.y1 {
                 for x in area.x0..area.x1 {
                     let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
@@ -642,7 +1447,7 @@ impl DrawDevice {
                     }
                 }
             }
-        };
+        }
         match &sh.kind {
             Kind::Function { domain, matrix } => {
                 let md = matrix[0] * matrix[3] - matrix[1] * matrix[2];
@@ -659,7 +1464,7 @@ impl DrawDevice {
                 ];
                 let [x0, x1, y0, y1] = *domain;
                 let mut buf = Vec::new();
-                per_pixel(&mut put, &mut |u, v| {
+                per_pixel(area, &inv, &mut put, &mut |u, v| {
                     let (a, b) = crate::content::transform(&mi, u, v);
                     if a < x0.min(x1) || a > x0.max(x1) || b < y0.min(y1) || b > y0.max(y1) {
                         return None;
@@ -668,19 +1473,21 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
-                per_pixel(&mut put, &mut |u, v| {
+                let index = |u: f64, v: f64| {
                     let s = axial_s(coords, u, v);
                     if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
                         return None;
                     }
-                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
-                });
+                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
+                };
+                shade_rows(&mut rows, &index);
             }
             Kind::Radial { coords, t, extend } => {
-                per_pixel(&mut put, &mut |u, v| {
+                let index = |u: f64, v: f64| {
                     let s = radial_s(coords, *extend, u, v)?;
-                    look(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0))
-                });
+                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
+                };
+                shade_rows(&mut rows, &index);
             }
             Kind::Triangles(tris) => {
                 let mut buf = Vec::new();
@@ -726,15 +1533,19 @@ impl DrawDevice {
                 }
             }
         }
+        if !rows.data.is_empty() {
+            self.data = std::mem::take(&mut rows.data);
+        }
     }
 
     /// A stroke's outline in device space, as fill polygons.
     fn stroke_polys(&self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Vec<Vec<P>> {
         let m = concat(ctm, &self.base);
         let scale = mean_scale(&m);
-        if style.width * scale < 1.0 {
+        if style.width * scale < 1.0 && (style.width <= 0.0 || !style.text) {
             // Thin lines and hairlines (width 0) are one pixel wide, as in
-            // viewers (§10.6.5 leaves the minimum to the device).
+            // viewers (§10.6.5 leaves the minimum to the device); thin
+            // strokes of glyphs keep their width.
             let s = StrokeStyle {
                 width: 1.0,
                 dash: style.dash.iter().map(|d| d * scale).collect(),
@@ -782,6 +1593,7 @@ impl DrawDevice {
                 IRect::default()
             };
             self.clips.push(Some(Clip::Rect { r, pix, base }));
+            self.refresh_clip();
             return Ok(());
         }
         let rect = bounds(&polys, self.area());
@@ -811,6 +1623,7 @@ impl DrawDevice {
         self.mask_bytes = self.mask_bytes.saturating_add(size);
         self.clips
             .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
+        self.refresh_clip();
         Ok(())
     }
 }
@@ -969,5 +1782,210 @@ pub fn unpremultiply(data: &mut [u8]) {
         for c in px.iter_mut().take(3) {
             *c = (f32::from(*c) * 255.0 / af + 0.5).min(255.0) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator.
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// The floating-point sampling and blend D76 replaced for images.
+    fn reference(
+        data: &[u8],
+        (w, h): (usize, usize),
+        (x, y): (f64, f64),
+        smooth: bool,
+        a: f32,
+        d: &mut [u8; 4],
+    ) {
+        let texel = |x: isize, y: isize| -> [f32; 4] {
+            let x = x.clamp(0, w as isize - 1) as usize;
+            let y = y.clamp(0, h as isize - 1) as usize;
+            let at = (y * w + x) * 4;
+            [0, 1, 2, 3].map(|k| f32::from(data[at + k]) / 255.0)
+        };
+        let s = if smooth {
+            let (x, y) = (x - 0.5, y - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (tx, ty) = ((x - x0) as f32, (y - y0) as f32);
+            let (xi, yi) = (x0 as isize, y0 as isize);
+            let (p, q, r, t) = (
+                texel(xi, yi),
+                texel(xi + 1, yi),
+                texel(xi, yi + 1),
+                texel(xi + 1, yi + 1),
+            );
+            [0, 1, 2, 3].map(|k| {
+                let top = p[k] + (q[k] - p[k]) * tx;
+                let bot = r[k] + (t[k] - r[k]) * tx;
+                top + (bot - top) * ty
+            })
+        } else {
+            texel(
+                (x - TIE_EPS).floor() as isize,
+                (y - TIE_EPS).floor() as isize,
+            )
+        };
+        let sa = s[3] * a;
+        if sa <= 0.0 {
+            return;
+        }
+        let inv = 1.0 - sa;
+        for (d, s) in d.iter_mut().zip(s) {
+            let v = s * a * 255.0 + f32::from(*d) * inv;
+            *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// The integer path stays within one level of the floating-point one,
+    /// at the edges, under partial coverage and over translucent pixels.
+    #[test]
+    fn fixed_point_matches_float() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut worst = 0i32;
+        for case in 0..200 {
+            let (w, h) = (
+                1 + rng(&mut seed) as usize % 9,
+                1 + rng(&mut seed) as usize % 9,
+            );
+            let mut data = vec![0u8; w * h * 4];
+            for px in data.chunks_mut(4) {
+                // Premultiplied: colour at most alpha; every third opaque.
+                let a = if case % 3 == 0 {
+                    255
+                } else {
+                    rng(&mut seed) as u8
+                };
+                px[3] = a;
+                for c in &mut px[..3] {
+                    *c = (rng(&mut seed) % (u64::from(a) + 1)) as u8;
+                }
+            }
+            let tex = Texels {
+                data: &data,
+                w,
+                xmax: w as i64 - 1,
+                ymax: h as i64 - 1,
+            };
+            let n = 24;
+            let smooth = case % 2 == 0;
+            let unit = |s: &mut u64| (rng(s) % 10_000) as f64 / 10_000.0;
+            let (x, y) = (unit(&mut seed) * 12.0 - 2.0, unit(&mut seed) * 12.0 - 2.0);
+            let (dx, dy) = (unit(&mut seed) - 0.5, unit(&mut seed) - 0.5);
+            let cov: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        255
+                    } else {
+                        rng(&mut seed) as u8
+                    }
+                })
+                .collect();
+            let base: Vec<u8> = (0..n * 4).map(|_| rng(&mut seed) as u8).collect();
+            let mut got = base.clone();
+            let half = if smooth { 0.5 } else { 0.0 };
+            let step = Step {
+                x: fix(x - half) + TIE_BIAS,
+                y: fix(y - half) + TIE_BIAS,
+                dx: fix(dx),
+                dy: fix(dy),
+            };
+            image_row(&tex, &mut got, &cov, step, smooth, |_, c| weight(c));
+            for i in 0..n {
+                let mut want: [u8; 4] = base[i * 4..i * 4 + 4].try_into().unwrap();
+                let (px, py) = (x + dx * i as f64, y + dy * i as f64);
+                let a = f32::from(cov[i]) / 255.0;
+                reference(&data, (w, h), (px, py), smooth, a, &mut want);
+                for k in 0..4 {
+                    let diff = (i32::from(got[i * 4 + k]) - i32::from(want[k])).abs();
+                    worst = worst.max(diff);
+                    assert!(
+                        diff <= 1,
+                        "case {case} pixel {i} channel {k}: {} vs {}",
+                        got[i * 4 + k],
+                        want[k]
+                    );
+                }
+            }
+        }
+        // Not trivially equal: the paths do round differently.
+        assert!(worst <= 1);
+    }
+
+    /// An image enlarged a whole number of times, or by a ratio like 1.5,
+    /// puts samples exactly on pixel boundaries; along a long row the
+    /// fixed-point steps must still pick the same pixel as the float path.
+    #[test]
+    fn fixed_point_boundaries_match_float() {
+        // Alternating black and white columns: one wrong pixel is 255 off.
+        let w = 4096;
+        let data: Vec<u8> = (0..w)
+            .flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect();
+        let tex = Texels {
+            data: &data,
+            w,
+            xmax: w as i64 - 1,
+            ymax: 0,
+        };
+        let n = 6000;
+        for (num, den) in [
+            (2.0, 3.0),
+            (1.0, 3.0),
+            (1.0, 2.0),
+            (3.0, 4.0),
+            (4.0, 3.0),
+            (1.0, 7.0),
+        ] {
+            // Image pixels per device pixel, as `draw_raster` gets it.
+            let ax = num / den;
+            let cx = 0.0;
+            let px = 0.5;
+            let mut got = vec![0u8; n * 4];
+            let step = Step {
+                x: fix(ax * px + cx) + TIE_BIAS,
+                y: fix(0.5) + TIE_BIAS,
+                dx: fix(ax),
+                dy: 0,
+            };
+            image_row(&tex, &mut got, &vec![255; n], step, false, |_, c| weight(c));
+            for i in 0..n {
+                let x = ax * (i as f64 + 0.5) + cx;
+                let want = data[((x - TIE_EPS).floor() as usize).min(w - 1) * 4];
+                assert_eq!(got[i * 4], want, "{num}/{den} pixel {i} at {x}");
+            }
+        }
+    }
+
+    /// Opaque, fully covered pixels are copied exactly.
+    #[test]
+    fn fixed_point_opaque_is_exact() {
+        let data: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i * 15, 255 - i * 15, i, 255])
+            .collect();
+        let tex = Texels {
+            data: &data,
+            w: 4,
+            xmax: 3,
+            ymax: 3,
+        };
+        let mut row = vec![7u8; 16];
+        let step = Step {
+            x: fix(0.5),
+            y: fix(2.5),
+            dx: fix(1.0),
+            dy: 0,
+        };
+        image_row(&tex, &mut row, &[255; 4], step, false, |_, c| weight(c));
+        assert_eq!(row, data[32..48]);
     }
 }

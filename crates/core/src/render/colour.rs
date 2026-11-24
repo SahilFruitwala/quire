@@ -1,9 +1,12 @@
-//! Colour spaces for rendering (§8.6), reduced to device colours, and the
-//! naive device → sRGB conversion D62 uses until colour management (#119).
-//! Separation and DeviceN colours go through their tint transforms into
-//! the alternate space (#120).
+//! Colour spaces for rendering (§8.6), reduced to device colours, and
+//! device → sRGB conversion. Separation and DeviceN colours go through
+//! their tint transforms into the alternate space (#120); `ICCBased`
+//! spaces through their profile (#119, D71).
 
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+
+use super::icc::Profile;
 
 use super::function::Function;
 use crate::content::number;
@@ -22,7 +25,7 @@ pub enum DeviceColour {
 }
 
 impl DeviceColour {
-    /// sRGB, 0–1. CMYK uses the naive `(1 − c)(1 − k)` formula (D62).
+    /// sRGB, 0–1. DeviceCMYK uses pdf.js's fitted polynomial (D71).
     pub fn to_srgb(self) -> [f64; 3] {
         let c = |v: f64| {
             if v.is_finite() {
@@ -34,10 +37,7 @@ impl DeviceColour {
         match self {
             DeviceColour::Gray(g) => [c(g); 3],
             DeviceColour::Rgb([r, g, b]) => [c(r), c(g), c(b)],
-            DeviceColour::Cmyk([cy, m, y, k]) => {
-                let k = 1.0 - c(k);
-                [(1.0 - c(cy)) * k, (1.0 - c(m)) * k, (1.0 - c(y)) * k]
-            }
+            DeviceColour::Cmyk([cy, m, y, k]) => cmyk_to_srgb(c(cy), c(m), c(y), c(k)),
         }
     }
 }
@@ -78,6 +78,12 @@ pub enum ColourSpace {
     },
     /// A pattern, with the space of an uncoloured pattern's colour.
     Pattern(Option<Box<ColourSpace>>),
+    /// `ICCBased` with a usable profile; `alt` (by `/N` or `/Alternate`)
+    /// gives the components' count and initial value.
+    Icc {
+        profile: Arc<Profile>,
+        alt: Box<ColourSpace>,
+    },
 }
 
 impl ColourSpace {
@@ -89,6 +95,7 @@ impl ColourSpace {
             ColourSpace::Cmyk => 4,
             ColourSpace::Special { n, .. } => *n,
             ColourSpace::Pattern(base) => base.as_ref().map_or(0, |b| b.components()),
+            ColourSpace::Icc { alt, .. } => alt.components(),
         }
     }
 
@@ -105,6 +112,7 @@ impl ColourSpace {
             ],
             ColourSpace::Special { n, .. } => vec![1.0; *n],
             ColourSpace::Pattern(_) => Vec::new(),
+            ColourSpace::Icc { alt, .. } => alt.initial(),
         }
     }
 
@@ -112,6 +120,11 @@ impl ColourSpace {
     pub fn to_device(&self, c: &[f64]) -> Option<DeviceColour> {
         let at = |i: usize| c.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
         match self {
+            ColourSpace::Icc { profile, .. } => {
+                let c = [at(0), at(1), at(2), at(3)];
+                let c = c.get(..profile.components()).unwrap_or(&c);
+                Some(DeviceColour::Rgb(profile.to_linear_srgb(c).map(encode)))
+            }
             ColourSpace::Gray => Some(DeviceColour::Gray(at(0))),
             ColourSpace::Rgb => Some(DeviceColour::Rgb([at(0), at(1), at(2)])),
             ColourSpace::Cmyk => Some(DeviceColour::Cmyk([at(0), at(1), at(2), at(3)])),
@@ -240,7 +253,7 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                         return None;
                     };
                     let n = s.dict.get(b"N").and_then(number).map(|v| v as i64);
-                    match n {
+                    let alt = match n {
                         Some(1) => Some(ColourSpace::Gray),
                         Some(3) => Some(ColourSpace::Rgb),
                         Some(4) => Some(ColourSpace::Cmyk),
@@ -248,7 +261,27 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                             .dict
                             .get(b"Alternate")
                             .and_then(|alt| resolve(doc, alt, None, depth.saturating_add(1))),
-                    }
+                    }?;
+                    // The profile, cached per stream; a direct stream (not
+                    // allowed by §7.3.8, but seen) is parsed each time.
+                    let profile = match a.get(1) {
+                        Some(Object::Ref(id)) => doc.icc_profile(*id, alt.components()),
+                        _ => doc
+                            .decoded(s)
+                            .ok()
+                            .and_then(|b| Profile::parse(&b))
+                            .filter(|p| p.components() == alt.components())
+                            .map(Arc::new),
+                    };
+                    Some(match profile {
+                        // sRGB-tagged colours already are sRGB.
+                        Some(p) if p.is_srgb() => alt,
+                        Some(profile) => ColourSpace::Icc {
+                            profile,
+                            alt: Box::new(alt),
+                        },
+                        None => alt,
+                    })
                 }
                 b"Lab" => {
                     let d = arg(1).and_then(Object::as_dict);
@@ -372,14 +405,75 @@ fn lab_to_srgb(l: f64, a: f64, b: f64, w: [f64; 3]) -> [f64; 3] {
         -0.9689 * x + 1.8758 * y + 0.0415 * z,
         0.0557 * x - 0.2040 * y + 1.0570 * z,
     ];
-    lin.map(|v| {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.003_130_8 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        }
-    })
+    lin.map(encode)
+}
+
+/// Linear light to the sRGB transfer curve (IEC 61966-2-1), 0–1:
+/// exact in the linear toe, a 4,096-step table with interpolation above
+/// (`powf` per pixel was a fifth of the time on photos, D71).
+fn encode(v: f64) -> f64 {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if v <= 0.003_130_8 {
+        return 12.92 * v;
+    }
+    let t = TABLE.get_or_init(|| {
+        (0..=ENCODE_STEPS)
+            .map(|i| (1.055 * (i as f64 / ENCODE_STEPS as f64).powf(1.0 / 2.4) - 0.055) as f32)
+            .collect()
+    });
+    let p = v * ENCODE_STEPS as f64;
+    let i = (p.floor() as usize).min(ENCODE_STEPS - 1);
+    let f = p - i as f64;
+    let a = f64::from(t.get(i).copied().unwrap_or(0.0));
+    let b = f64::from(t.get(i.saturating_add(1)).copied().unwrap_or(1.0));
+    a + (b - a) * f
+}
+
+/// Steps in `encode`'s table.
+const ENCODE_STEPS: usize = 4096;
+
+/// DeviceCMYK (components 0–1) to sRGB with the polynomial pdf.js fitted
+/// (Apache-2.0, Mozilla; `src/core/colorspace.js`, `DeviceCmykCS`), so
+/// unmanaged CMYK looks as it does in pdf.js (D71).
+fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    let r = 255.0
+        + c * (-4.387_332_384_609_988 * c
+            + 54.486_151_941_891_76 * m
+            + 18.822_905_021_653_02 * y
+            + 212.256_624_516_395_85 * k
+            - 285.233_102_613_700_4)
+        + m * (1.714_976_347_736_213_4 * m
+            - 5.609_673_690_404_731_5 * y
+            - 17.873_870_861_415_444 * k
+            - 5.497_006_427_196_366)
+        + y * (-2.521_734_013_168_303_3 * y - 21.248_923_337_353_073 * k + 17.511_927_084_181_3)
+        + k * (-21.861_221_474_636_05 * k - 189.481_808_359_227_47);
+    let g = 255.0
+        + c * (8.841_041_422_036_149 * c
+            + 60.118_027_045_597_366 * m
+            + 6.871_425_592_049_007 * y
+            + 31.159_100_130_055_922 * k
+            - 79.297_084_481_654_8)
+        + m * (-15.310_361_306_967_817 * m
+            + 17.575_251_261_109_482 * y
+            + 131.352_509_124_939_76 * k
+            - 190.945_330_258_895_1)
+        + y * (4.444_339_102_852_739 * y + 9.863_286_149_340_5 * k - 24.867_415_825_558_78)
+        + k * (-20.737_325_471_181_034 * k - 187.804_537_097_195_78);
+    let b = 255.0
+        + c * (0.884_252_243_000_329_6 * c + 8.078_677_503_112_928 * m + 30.899_783_097_037_29 * y
+            - 0.238_832_386_891_789_34 * k
+            - 14.183_576_799_673_286)
+        + m * (10.495_932_734_320_72 * m + 63.023_784_947_540_52 * y + 50.606_957_656_360_734 * k
+            - 112.238_842_537_192_48)
+        + y * (0.032_960_411_148_732_17 * y + 115.603_844_496_466_41 * k - 193.582_093_568_615_05)
+        + k * (-22.338_168_073_098_86 * k - 180.126_139_747_083_67);
+    [r, g, b].map(|v| (v / 255.0).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -388,11 +482,15 @@ mod tests {
 
     #[test]
     fn conversions() {
-        assert_eq!(DeviceColour::Cmyk([0.0, 0.0, 0.0, 1.0]).to_srgb(), [0.0; 3]);
-        assert_eq!(
-            DeviceColour::Cmyk([1.0, 0.0, 0.0, 0.0]).to_srgb(),
-            [0.0, 1.0, 1.0]
-        );
+        // pdf.js's polynomial: white stays white, black is a rich near-black,
+        // cyan is a print cyan (not pure G+B).
+        assert_eq!(DeviceColour::Cmyk([0.0; 4]).to_srgb(), [1.0; 3]);
+        let k = DeviceColour::Cmyk([0.0, 0.0, 0.0, 1.0]).to_srgb();
+        assert!(k.iter().all(|v| *v < 0.25), "{k:?}");
+        let cyan = DeviceColour::Cmyk([1.0, 0.0, 0.0, 0.0])
+            .to_srgb()
+            .map(|v| (v * 255.0).round());
+        assert_eq!(cyan, [0.0, 185.0, 242.0]); // as pdf.js computes
         let white = lab_to_srgb(100.0, 0.0, 0.0, [0.9505, 1.0, 1.089]);
         assert!(white.iter().all(|v| (v - 1.0).abs() < 0.01), "{white:?}");
         let idx = ColourSpace::Indexed {

@@ -162,9 +162,9 @@ fn colour_spaces_and_alpha() {
     );
     let p = render(&d);
     assert_eq!(px(&p, 5, 45), [0, 255, 0, 255]); // Indexed entry 1
-    assert_eq!(px(&p, 15, 45), [0, 0, 0, 255]); // CMYK black
+    assert_eq!(px(&p, 15, 45), [44, 46, 53, 255]); // CMYK black, as pdf.js shows it (D71)
     let sep = px(&p, 25, 45);
-    assert!((120..=135).contains(&sep[0]), "{sep:?}"); // 50% spot tint as gray
+    assert!((150..=160).contains(&sep[0]), "{sep:?}"); // 50% spot tint: K 0.5 (D71)
     let lab = px(&p, 35, 45);
     assert!(lab[0] > 250 && lab[2] > 250, "{lab:?}"); // L=100 is white
     let half = px(&p, 45, 45);
@@ -362,6 +362,17 @@ fn substitute_fonts_draw_text_that_isnt_embedded() {
     let d = type3_doc("BT /H 30 Tf 7 Tr 5 15 Td (Hi) Tj ET 0 g 0 0 100 50 re f");
     let n = ink(&d.render_page(0, &o).unwrap());
     assert!(n > 50 && n < 1000, "{n} dark pixels");
+    // Stroked glyphs thinner than a pixel keep their width (pdf.js and
+    // MuPDF draw text so), unlike thin paths, which widen to one pixel.
+    // Total ink (darkness) of "Hi" stroked at 0.2, 1 and 0 (a hairline).
+    let stroked = |w: &str| -> u32 {
+        let d = type3_doc(&format!("0 G {w} w BT /H 30 Tf 1 Tr 5 15 Td (Hi) Tj ET"));
+        let p = d.render_page(0, &o).unwrap();
+        p.data.chunks(4).map(|px| u32::from(255 - px[0])).sum()
+    };
+    let (thin, one, hair) = (stroked("0.2"), stroked("1"), stroked("0"));
+    assert!(thin * 3 < one, "0.2: {thin}, 1: {one}");
+    assert!(hair * 10 > one * 9, "0: {hair}, 1: {one}");
 }
 
 #[test]
@@ -458,14 +469,14 @@ fn images_in_colour_spaces_and_depths() {
     assert_eq!(px(&p, 25, 25)[0], 128);
     assert_eq!(px(&p, 75, 25)[0], 255);
 
-    // CMYK: cyan.
+    // CMYK: cyan, as pdf.js converts it (D71).
     let d = image_doc(
         "/Width 1 /Height 1 /ColorSpace /DeviceCMYK /BitsPerComponent 8",
         "",
         &[255, 0, 0, 0],
         &[],
     );
-    assert_eq!(px(&render(&d), 50, 25), [0, 255, 255, 255]);
+    assert_eq!(px(&render(&d), 50, 25), [0, 185, 242, 255]);
 
     // Short data: the missing samples are 0.
     let d = image_doc(
@@ -486,6 +497,54 @@ fn images_in_colour_spaces_and_depths() {
         &[],
     );
     assert!(render(&d).data.iter().all(|v| *v == 255));
+}
+
+/// A reduced image with a soft mask is averaged by alpha (D77): only the
+/// opaque pixels' colour shows, at the block's mean alpha.
+#[test]
+fn reduced_soft_mask_weighs_by_alpha() {
+    // 400 × 200 drawn at 100 × 50: 4 × 4 blocks. Columns alternate opaque
+    // red and fully transparent blue.
+    let (w, h) = (400usize, 200usize);
+    let rgb: Vec<u8> = (0..w * h)
+        .flat_map(|i| if i % 2 == 0 { [255, 0, 0] } else { [0, 0, 255] })
+        .collect();
+    let alpha: Vec<u8> = (0..w * h)
+        .map(|i| if i % 2 == 0 { 255 } else { 0 })
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx"
+        ),
+        &hex(&alpha),
+    );
+    let d = image_doc(
+        &format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"),
+        "",
+        &rgb,
+        &[smask],
+    );
+    // Half-covered red over white; no blue mixed in.
+    let m = px(&render(&d), 50, 25);
+    assert!(
+        m[0] == 255 && (126..=130).contains(&m[1]) && m[1] == m[2],
+        "{m:?}"
+    );
+
+    // Wholly transparent: the page shows through.
+    let clear = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx"
+        ),
+        &hex(&vec![0u8; w * h]),
+    );
+    let d = image_doc(
+        &format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"),
+        "",
+        &rgb,
+        &[clear],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 255, 255, 255]);
 }
 
 #[test]
@@ -635,6 +694,40 @@ fn large_images_are_reduced_and_smoothed() {
         let v = px(&p, x, y)[0];
         assert!((120..=136).contains(&v), "({x}, {y}) {v}");
     }
+    // A reduced image whose height isn't a multiple of its box factor
+    // ends in a partial block, and rows still land where they belong:
+    // 399 rows drawn 50 high are reduced by 4 (99.75 rows of raster). Black
+    // down to row 380, at 380 / 399 × 50 = 47.62 px, so device row 47 is
+    // 62% black. Stretching the 100 raster rows over the page put the edge
+    // at 47.5 px, and the row came out mid gray (128).
+    // 100 wide, so only rows are reduced (drawn 1:1 across, and smoothed).
+    let rows: Vec<u8> = (0..399 * 100)
+        .map(|i| if i / 100 < 380 { 0 } else { 255 })
+        .collect();
+    let d = image_doc(
+        "/Width 100 /Height 399 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "",
+        &rows,
+        &[],
+    );
+    let p = render(&d);
+    let col: Vec<u8> = (45..49).map(|y| px(&p, 50, y)[0]).collect();
+    assert!(col[0] < 8 && col[1] < 8 && col[3] > 247, "{col:?}");
+    assert!((40..=100).contains(&col[2]), "row 47: {col:?}");
+    // Enlarged 1.5 times, the middle device pixel samples exactly on the
+    // boundary of image pixels 0 and 1, and takes the one before, as
+    // pdf.js does (every third pixel at 1.5×).
+    let d = doc(
+        "/Resources <</XObject <</Im 5 0 R>>>>",
+        "q 3 0 0 1 10 10 cm /Im Do Q",
+        &[stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            "00ff>",
+        )],
+    );
+    let p = render(&d);
+    let row: Vec<u8> = (10..13).map(|x| px(&p, x, 39)[0]).collect();
+    assert_eq!(row, [0, 0, 255], "1.5× tie");
     // /Interpolate blends neighbours when enlarged.
     let d = image_doc(
         "/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true",
@@ -868,4 +961,305 @@ fn shading_patterns_and_tint_transforms() {
         &[],
     );
     assert_eq!(px(&render(&d), 50, 25), [255, 128, 0, 255]);
+}
+
+/// Decoded images are kept on the document between renders (D73); an edit
+/// clears them, so the next render shows the new image.
+#[test]
+fn image_cache_follows_edits() {
+    let mut d = image_doc(
+        "/Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        "",
+        &[255, 0, 0],
+        &[],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]); // from the cache
+    // Replace the image's data with one blue pixel, unfiltered.
+    let id = quire_pdf::object::ObjId::new(5, 0);
+    let Ok(quire_pdf::object::Object::Stream(mut s)) = d.get(id).cloned() else {
+        panic!("object 5 is the image");
+    };
+    s.dict.remove(b"Filter");
+    s.data = quire_pdf::object::StreamData::Owned {
+        bytes: vec![0, 0, 255],
+        encoded: false,
+    };
+    d.set(id, quire_pdf::object::Object::Stream(s));
+    assert_eq!(px(&render(&d), 50, 25), [0, 0, 255, 255]);
+}
+
+/// Documents stay `Send` (D13): caches hold `Arc`s, not `Rc`s.
+#[test]
+fn document_is_send() {
+    fn send<T: Send>() {}
+    send::<Document>();
+}
+
+/// A `RenderCache` keeps fonts and glyphs between renders (D74): cached
+/// renders match uncached ones, and the cache empties itself when the
+/// substitute fonts or the document change.
+#[test]
+fn render_cache_follows_fonts_and_edits() {
+    let mut d = type3_doc("0 g BT /H 30 Tf 5 15 Td (Hi) Tj ET");
+    let mut cache = quire_pdf::RenderCache::new();
+    let mut o = RenderOptions::default();
+    // Nothing registered: the font can't be drawn, and the cache holds it so.
+    assert_eq!(ink(&d.render_page_with(0, &o, &mut cache).unwrap()), 0);
+    // Registering a substitute must not leave the undrawable font cached.
+    let mut fonts = quire_pdf::FontSet::new();
+    fonts
+        .add(quire_pdf::FontSlot::Sans, &corpus_truetype())
+        .unwrap();
+    o.fonts = fonts;
+    let first = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert!(ink(&first) > 50, "{} dark pixels", ink(&first));
+    // A second render from the cache matches, and an uncached one too.
+    assert_eq!(
+        d.render_page_with(0, &o, &mut cache).unwrap().data,
+        first.data
+    );
+    assert_eq!(d.render_page(0, &o).unwrap().data, first.data);
+    // Editing the page's content shows in the next cached render.
+    let id = quire_pdf::object::ObjId::new(4, 0);
+    let Ok(quire_pdf::object::Object::Stream(mut s)) = d.get(id).cloned() else {
+        panic!("object 4 is the content");
+    };
+    s.dict.remove(b"Filter");
+    s.data = quire_pdf::object::StreamData::Owned {
+        bytes: b"0 g BT /H 30 Tf 5 15 Td (HiHi) Tj ET".to_vec(),
+        encoded: false,
+    };
+    d.set(id, quire_pdf::object::Object::Stream(s));
+    let edited = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(edited.data, d.render_page(0, &o).unwrap().data);
+    assert!(ink(&edited) > ink(&first));
+    // Editing the font itself (Helvetica becomes the Type 3 font, which has
+    // no "H" or "i") must not leave the old font cached.
+    let t3 = d.get(quire_pdf::object::ObjId::new(5, 0)).unwrap().clone();
+    d.set(quire_pdf::object::ObjId::new(8, 0), t3);
+    let refont = d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(refont.data, d.render_page(0, &o).unwrap().data);
+    assert_eq!(ink(&refont), 0);
+}
+
+/// A page whose ExtGState `GS0` is `gs0`, with `content` and more objects
+/// from 5.
+fn gs_doc(gs0: &str, xobjects: &str, content: &str, extra: &[String]) -> Document {
+    doc(
+        &format!("/Resources <</ExtGState <</GS0 <<{gs0}>>>> /XObject <<{xobjects}>>>>"),
+        content,
+        extra,
+    )
+}
+
+/// Red on the left (x < 60), then blue on the right (x ≥ 40) in the
+/// ExtGState's blend mode: x = 10 is red, 50 the overlap, 80 blue.
+const OVERLAP: &str = "1 0 0 rg 0 0 60 50 re f /GS0 gs 0 0 1 rg 40 0 60 50 re f";
+
+#[test]
+fn blend_modes() {
+    let p = render(&gs_doc("/BM /Multiply", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 10, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]); // red × blue
+    assert_eq!(px(&p, 80, 25), [0, 0, 255, 255]); // blue × white
+    let p = render(&gs_doc("/BM /Screen", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [255, 0, 255, 255]);
+    // An array: the first mode known.
+    let p = render(&gs_doc("/BM [/NoSuchMode /Difference]", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [255, 0, 255, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 0, 255]); // |white − blue|
+    // Normal and Compatible draw as before.
+    let p = render(&gs_doc("/BM /Compatible", "", OVERLAP, &[]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 255, 255]);
+    // A blended image, too: a 1 × 1 blue image multiplied over red.
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /AHx",
+        &hex(&[0, 0, 255]),
+    );
+    let p = render(&gs_doc(
+        "/BM /Multiply",
+        "/Im 5 0 R",
+        "1 0 0 rg 0 0 100 50 re f /GS0 gs q 100 0 0 50 0 0 cm /Im Do Q",
+        &[img],
+    ));
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+}
+
+/// A transparency group at half opacity: its overlapping objects are
+/// composited together first, so the overlap is plain half blue, not blue
+/// over half red.
+#[test]
+fn group_opacity() {
+    let form = |group: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 50] {group}"),
+            "1 0 0 rg 0 0 60 50 re f 0 0 1 rg 40 0 60 50 re f",
+        )
+    };
+    let p = render(&gs_doc(
+        "/ca 0.5",
+        "/F 5 0 R",
+        "/GS0 gs /F Do",
+        &[form("/Group <</S /Transparency>>")],
+    ));
+    assert_eq!(px(&p, 10, 25), [255, 128, 128, 255]);
+    assert_eq!(px(&p, 50, 25), [128, 128, 255, 255]);
+    // Without a group each object takes the alpha: half blue over half
+    // red.
+    let p = render(&gs_doc("/ca 0.5", "/F 5 0 R", "/GS0 gs /F Do", &[form("")]));
+    assert_eq!(px(&p, 50, 25), [128, 64, 192, 255]);
+}
+
+/// Inside a non-isolated group, objects blend with the page below; inside
+/// an isolated one, with the group's own transparent start.
+#[test]
+fn isolated_and_non_isolated_groups() {
+    let form = |i: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency {i}>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>"
+            ),
+            "/M gs 0 0 1 rg 0 0 100 50 re f",
+        )
+    };
+    let content = "1 0 0 rg 0 0 100 50 re f /F Do";
+    let p = render(&gs_doc("", "/F 5 0 R", content, &[form("")]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+    let p = render(&gs_doc("", "/F 5 0 R", content, &[form("/I true")]));
+    assert_eq!(px(&p, 50, 25), [0, 0, 255, 255]);
+}
+
+/// Soft masks (§11.6.5.2): luminosity over the backdrop colour, alpha,
+/// the transfer function, and the mask ending with its `Q`.
+#[test]
+fn soft_masks() {
+    // A group painting the left half (x < 50) white, or opaque.
+    let group = |paint: &str, cs: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency {cs}>>"
+            ),
+            &format!("{paint} 0 0 50 50 re f"),
+        )
+    };
+    let red = "/GS0 gs 1 0 0 rg 0 0 100 50 re f";
+    let lum = |extra: &str| format!("/SMask <</S /Luminosity /G 5 0 R {extra}>>");
+
+    let p = render(&gs_doc(
+        &lum(""),
+        "",
+        red,
+        &[group("1 g", "/CS /DeviceGray")],
+    ));
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]); // black backdrop: masked
+    // A white backdrop shows everything.
+    let p = render(&gs_doc(
+        &lum("/BC [1]"),
+        "",
+        red,
+        &[group("1 g", "/CS /DeviceGray")],
+    ));
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    // Mid gray: half.
+    let p = render(&gs_doc(
+        &lum(""),
+        "",
+        red,
+        &[group("0.5 g", "/CS /DeviceGray")],
+    ));
+    let m = px(&p, 25, 25);
+    assert!(m[0] == 255 && (126..=130).contains(&m[1]), "{m:?}");
+
+    // Alpha: what the group covers, whatever its colour.
+    let alpha = "/SMask <</S /Alpha /G 5 0 R>>";
+    let p = render(&gs_doc(alpha, "", red, &[group("0 g", "")]));
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // An inverting transfer function swaps the halves.
+    let inverted =
+        "/SMask <</S /Alpha /G 5 0 R /TR <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>>>>";
+    let p = render(&gs_doc(inverted, "", red, &[group("0 g", "")]));
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+
+    // `Q` ends the mask, and `/SMask /None` too.
+    let p = render(&gs_doc(
+        alpha,
+        "",
+        "q /GS0 gs Q 1 0 0 rg 0 0 100 50 re f",
+        &[group("0 g", "")],
+    ));
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    let none = doc(
+        "/Resources <</ExtGState <</GS0 <</SMask <</S /Alpha /G 5 0 R>>>> /GS1 <</SMask /None>>>>>>",
+        "/GS0 gs /GS1 gs 1 0 0 rg 0 0 100 50 re f",
+        &[group("0 g", "")],
+    );
+    assert_eq!(px(&render(&none), 75, 25), [255, 0, 0, 255]);
+}
+
+/// Groups one after another reuse a layer buffer: a later, smaller group
+/// shows none of the earlier one's pixels, inside or outside its bounds.
+#[test]
+fn consecutive_groups_start_clean() {
+    let form = |bbox: &str, paint: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group <</S /Transparency /I true>>"
+            ),
+            paint,
+        )
+    };
+    let d = doc(
+        "/Resources <</ExtGState <</H <</ca 0.5>>>> /XObject <</A 5 0 R /B 6 0 R>>>>",
+        "/H gs /A Do /B Do",
+        &[
+            form("0 0 100 50", "1 0 0 rg 0 0 100 50 re f"),
+            // Paints nothing over its left half, blue over its right.
+            form("0 0 50 50", "0 0 1 rg 25 0 25 50 re f"),
+        ],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 75, 25), [255, 128, 128, 255]); // A only
+    assert_eq!(px(&p, 10, 25), [255, 128, 128, 255]); // A only: B left it clear
+    assert_eq!(px(&p, 40, 25), [128, 64, 192, 255]); // half blue over A
+}
+
+/// A mask finer than its image (text exported as a solid-colour image
+/// whose shape is all in the mask) draws at the mask's size.
+#[test]
+fn mask_finer_than_its_image() {
+    // A 2 × 1 red image; its soft mask is 8 × 1, 1-bit: 11001100.
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /AHx",
+        &hex(&[0b1100_1100]),
+    );
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+        "",
+        &[255, 0, 0, 255, 0, 0],
+        &[smask],
+    );
+    // Each mask column is 12.5 pixels of the 100-pixel-wide image.
+    let p = render(&d);
+    assert_eq!(px(&p, 6, 25), [255, 0, 0, 255]); // column 0
+    assert_eq!(px(&p, 31, 25), [255, 255, 255, 255]); // column 2
+    assert_eq!(px(&p, 56, 25), [255, 0, 0, 255]); // column 4
+    assert_eq!(px(&p, 94, 25), [255, 255, 255, 255]); // column 7
+    // An explicit mask the same way: painted where the mask is 0.
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /Filter /AHx",
+        &hex(&[0b1100_1100]),
+    );
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &[255, 0, 0, 255, 0, 0],
+        &[mask],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 6, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 31, 25), [255, 0, 0, 255]);
 }

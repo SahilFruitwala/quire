@@ -14,7 +14,11 @@
 //     with its standard fonts, are gated at --max-substitute-diff %;
 //     pages that add images (#117) are gated at --max-image-diff %, in
 //     files with no JPX, JBIG2 or CCITT data (#118); pages that add
-//     shadings or patterns (#120) at --max-shading-diff %.
+//     shadings or patterns (#120) at --max-shading-diff %; pages with
+//     transparency groups, soft masks or blend modes (#121) at
+//     --max-transparency-diff %.
+// pdf.js colour-manages ICCBased spaces with qcms, as in browsers; the
+// icc-* fixtures (#119) are compared by exact colour, within 4 levels.
 // Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
@@ -46,6 +50,7 @@ const { values: args } = parseArgs({
     "max-substitute-diff": { type: "string", default: "4" },
     "max-image-diff": { type: "string", default: "2" },
     "max-shading-diff": { type: "string", default: "2" },
+    "max-transparency-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -56,6 +61,7 @@ const maxTextDiff = Number(args["max-text-diff"]);
 const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const maxImageDiff = Number(args["max-image-diff"]);
 const maxShadingDiff = Number(args["max-shading-diff"]);
+const maxTransparencyDiff = Number(args["max-transparency-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -69,16 +75,62 @@ const DESIGN_ONLY = new Map([
 /**
  * Pages whose differences come from something other than what their kind
  * tests (or where pdf.js is the one that's off); reported, but not gated
- * or counted.
+ * or counted. Keyed by file name (every page) or "file pN" (one page).
  */
 const KNOWN = new Map([
+  // Transparency pages (#121) where pdf.js is the outlier: against a second
+  // renderer run as a black box outside this repo (D18), Quire is within
+  // 0.8–3.7% of it and pdf.js 2.9–6.4% off.
+  ["0000744.pdf", "pdf.js leaves out most of the Japanese text and some translucent overlays"],
+  ["0000825.pdf", "a Multiply-blended red over a photo: pdf.js draws it flat; Quire, like a second renderer, lets the photo through"],
+  ["0000558.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
+  ["0000552.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
+  // Scanned pages: every renderer resamples the scan its own way; pdf.js and
+  // a second renderer differ from each other as much as from Quire.
+  ["0000356.pdf", "a scanned book page resampled differently by every renderer"],
+  ["0000247.pdf", "a scanned page resampled differently by every renderer"],
+  ["0000683.pdf p2", "a flyer drawn as one enlarged, rotated JPEG, resampled differently by every renderer"],
+  // Substitute fonts: pdf.js draws `timesb` (Times Bold, not embedded) in
+  // its sans face; Quire and a second renderer draw it as Times.
+  ["0000090.pdf", "pdf.js draws the Times font `timesb` as sans"],
+  // Image pages whose difference isn't Quire's (checked against a second
+  // renderer, D82).
+  ["0000110.pdf p1", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000467.pdf", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000716.pdf p1", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000716.pdf p3", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000542.pdf p1", "pdf.js stretches the page-sized image about 0.9 px wider; Quire matches a second renderer across"],
+  ["0000597.pdf p3", "pdf.js stretches the page-sized image about 0.9 px wider; Quire matches a second renderer across"],
+  ["0000816.pdf p1", "substitute serif faces: with pdf.js's Foxit faces registered, Quire is 0.68% from pdf.js"],
+  ["0000945.pdf p3", "substitute Times New Roman Italic: with pdf.js's Foxit faces registered, Quire is 0.28% from pdf.js"],
+  ["0000875.pdf", "pdf.js's canvas smooths this 1.5× image though its own rule (both scales at most 4/3) says not"],
+  ["0000916.pdf", "a full-page scan reduced 2.08×: blurred by 1.5 px, Quire and pdf.js are identical; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
-  ["cmyk-image.pdf", "CMYK photo: naive CMYK → sRGB until colour management (#119)"],
-  ["UnknownFilter-ICC.pdf", "an ICC space whose profile has an unknown filter: pdf.js uses /Alternate (#119)"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
   ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
   ["utf16LE-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
 ]);
+
+/**
+ * pdf.js colour-manages ICCBased spaces with its qcms WASM module (#119),
+ * which it loads with a synchronous XMLHttpRequest, and fetches its other
+ * data with `fetch` once `useWorkerFetch` is on. Node has neither for
+ * local files, so serve pdf.js's own package files to it here.
+ */
+const readLocal = (url) => {
+  const s = String(url);
+  const b = readFileSync(s.startsWith("file:") ? fileURLToPath(s) : s);
+  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+};
+globalThis.XMLHttpRequest = class {
+  open(_method, url) { this.url = url; }
+  send() { this.response = readLocal(this.url); this.status = 200; }
+};
+const nodeFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) =>
+  String(url).startsWith(pdfjsDir) || String(url).startsWith("file:")
+    ? new Response(readLocal(url))
+    : nodeFetch(url, opts);
 
 /**
  * Open in pdf.js. `standardFonts: false` leaves out pdf.js's own copies of
@@ -92,6 +144,13 @@ async function load(data, standardFonts = true) {
       data,
       verbosity: VerbosityLevel.ERRORS,
       ...(standardFonts ? { standardFontDataUrl: join(pdfjsDir, "standard_fonts/") } : {}),
+      // ICC profiles through qcms; DeviceCMYK stays on pdf.js's polynomial
+      // (no `iccUrl`), as Quire does (D71).
+      useWorkerFetch: true,
+      wasmUrl: join(pdfjsDir, "wasm/"),
+      // Predefined CMaps (UniGB-UCS2-H, …): without them pdf.js fails to
+      // load such a font and draws none of its text.
+      cMapUrl: join(pdfjsDir, "cmaps/"),
       isEvalSupported: false,
       fontExtraProperties: true, // for `composite` in classify()
     }).promise;
@@ -127,14 +186,19 @@ const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
  * text, every font embedded), "substitute" (some text in fonts that aren't
  * embedded, all of them simple), "image" (any of those plus images, when
  * `images` allows them), "shading" (any of those plus shadings or
- * patterns), or null (anything else; not compared).
+ * patterns), "transparency" (any of those plus transparency groups, soft
+ * masks or blend modes), or null (anything else; not compared).
  */
 async function classify(page, images) {
   const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false, image = false, shading = false;
+  let text = false, missing = false, image = false, shading = false, transparency = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
-    if (notDrawn.has(fn)) return null;
+    if (notDrawn.has(fn)) {
+      // Transparency groups and soft masks are drawn (#121).
+      if (fn !== OPS.beginGroup) return null;
+      transparency = true;
+    }
     if (imageOps.has(fn)) {
       if (!images) return null;
       image = true;
@@ -144,7 +208,8 @@ async function classify(page, images) {
     if (fn === OPS.setFont) {
       let f;
       try { f = page.commonObjs.get(a[0]); } catch { return null; }
-      if (!f) return null;
+      // A font pdf.js couldn't load comes back as its error message.
+      if (!f || typeof f !== "object") return null;
       if (f.missingFile) {
         // CJK substitutes come from a separate package, and pdf.js has
         // none in Node, so composite fonts aren't compared.
@@ -153,18 +218,27 @@ async function classify(page, images) {
       }
     }
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") shading = true; // pattern
-    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) return null;
+    if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) transparency = true;
   }
-  return shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
+  return transparency ? "transparency" : shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
-async function compare(bytes, doc, i) {
+async function compare(bytes, doc, i, tolerance) {
   using pdf = Pdf.open(bytes);
   const q = pdf.renderPage(i, { scale: SCALE });
   const page = await doc.getPage(i + 1);
   const ref = await pdfjsPixels(page, q.width, q.height);
-  const n = pixelmatch(q.data, ref, null, q.width, q.height, { threshold: 0.1 });
+  let n = 0;
+  if (tolerance === undefined) {
+    n = pixelmatch(q.data, ref, null, q.width, q.height, { threshold: 0.1 });
+  } else {
+    // Exact colour: pixels where a channel differs by more than
+    // `tolerance` levels (pixelmatch's threshold lets small shifts pass).
+    for (let p = 0; p < q.data.length; p += 4) {
+      if ([0, 1, 2].some((c) => Math.abs(q.data[p + c] - ref[p + c]) > tolerance)) n++;
+    }
+  }
   return (100 * n) / (q.width * q.height);
 }
 
@@ -203,6 +277,47 @@ function imageObj(dict, hex) {
   return `<</Type /XObject /Subtype /Image ${dict} /Filter /ASCIIHexDecode /Length ${data.length}>>\nstream\n${data}\nendstream`;
 }
 
+/**
+ * An ICC v2 profile (class `mntr`, PCS XYZ, D50) with `tags`, each
+ * [signature, bytes], built here for the ICC fixtures (#119).
+ */
+function iccProfile(space, tags) {
+  const be32 = (v) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+  const sig = (t) => [...Buffer.from(t, "latin1")];
+  const table = [...be32(tags.length)];
+  const body = [];
+  const start = 128 + 4 + 12 * tags.length;
+  for (const [t, data] of tags) {
+    table.push(...sig(t), ...be32(start + body.length), ...be32(data.length));
+    body.push(...data);
+    while (body.length % 4) body.push(0);
+  }
+  const head = new Array(128).fill(0);
+  const size = 128 + table.length + body.length;
+  head.splice(0, 4, ...be32(size));
+  head.splice(8, 4, 2, 0x10, 0, 0);
+  head.splice(12, 12, ...sig("mntr"), ...sig(space), ...sig("XYZ "));
+  head.splice(36, 4, ...sig("acsp"));
+  head.splice(68, 12, ...be32(63190), ...be32(65536), ...be32(54061)); // D50
+  return [...head, ...table, ...body];
+}
+const s15 = (v) => { const n = Math.round(v * 65536); return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]; };
+const iccXyz = (x, y, z) => [...Buffer.from("XYZ "), 0, 0, 0, 0, ...s15(x), ...s15(y), ...s15(z)];
+const iccGamma = (g) => [...Buffer.from("curv"), 0, 0, 0, 0, 0, 0, 0, 1, Math.floor(g), Math.round((g % 1) * 256)];
+/** Adobe-RGB-like primaries (D50-adapted) and gamma 2.2: a wide gamut. */
+const wideRgb = iccProfile("RGB ", [
+  ["wtpt", iccXyz(0.9642, 1, 0.8249)],
+  ["rXYZ", iccXyz(0.6097, 0.3111, 0.0195)],
+  ["gXYZ", iccXyz(0.2053, 0.6257, 0.0609)],
+  ["bXYZ", iccXyz(0.1492, 0.0632, 0.7446)],
+  ["rTRC", iccGamma(2.2)], ["gTRC", iccGamma(2.2)], ["bTRC", iccGamma(2.2)],
+]);
+const linearGray = iccProfile("GRAY", [["wtpt", iccXyz(0.9642, 1, 0.8249)], ["kTRC", iccGamma(1)]]);
+/** pdf.js's CMYK profile (CC0, see its iccs/LICENSE): mft2 tables. */
+const cgatsCmyk = [...readFileSync(join(pdfjsDir, "iccs/CGATS001Compat-v2-micro.icc"))];
+
+const BLEND_MODES = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn",
+  "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity"];
 const fixtures = {
   "fill-rects": build("1 0 0 rg 10 10 80 40 re f 0 0 1 rg 50 30 100 60 re f 0 0.5 0 rg 120 5 70 110 re f"),
   "fill-rules": build("0 g 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f 1 0 0 rg 0 0 0 0 re 20 10 m 100 110 l 180 10 l 10 70 l 190 70 l h f*"),
@@ -302,14 +417,66 @@ const fixtures = {
       "/Dn [/DeviceN [/A /B] /DeviceRGB 5 0 R]>>>>",
     extra: [stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", "{ exch 0.3 }")],
   }),
+  // ICC profiles (#119), compared with pdf.js's qcms: CMYK through
+  // lookup tables (fills, and a 4 × 2 image), RGB and gray matrix/TRC.
+  "icc-cmyk": build("/C cs 1 0 0 0 sc 0 60 40 60 re f 0 1 0 0 sc 40 60 40 60 re f 0 0 1 0 sc 80 60 40 60 re f 0 0 0 1 sc 120 60 40 60 re f 0.3 0.2 0.1 0.05 sc 160 60 40 60 re f q 200 0 0 60 0 0 cm /Im Do Q", {
+    resources: "/Resources <</ColorSpace <</C [/ICCBased 5 0 R]>> /XObject <</Im 6 0 R>>>>",
+    extra: [
+      binStream("/N 4 /Alternate /DeviceCMYK", cgatsCmyk),
+      imageObj("/Width 4 /Height 2 /ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8", "ff000000 00ff0000 0000ff00 000000ff 80808000 40000040 00804000 ffffffff"),
+    ],
+  }),
+  "icc-rgb": build("/R cs 0.6 0.3 0.2 sc 0 0 50 120 re f 0.2 0.5 0.3 sc 50 0 50 120 re f 0.3 0.4 0.7 sc 100 0 50 120 re f 0.5 0.5 0.5 sc 150 0 50 120 re f", {
+    resources: "/Resources <</ColorSpace <</R [/ICCBased 5 0 R]>>>>",
+    extra: [binStream("/N 3 /Alternate /DeviceRGB", wideRgb)],
+  }),
+  "icc-gray": build("/Gy cs 0.25 sc 0 0 100 120 re f 0.5 sc 100 0 100 120 re f", {
+    resources: "/Resources <</ColorSpace <</Gy [/ICCBased 5 0 R]>>>>",
+    extra: [binStream("/N 1 /Alternate /DeviceGray", linearGray)],
+  }),
+  // Transparency (#121): the 16 blend modes, each an orange strip over a
+  // backdrop of four colours; a group at half opacity; isolated and
+  // non-isolated groups with a Multiply object inside; luminosity and
+  // alpha soft masks (a radial ramp, and alpha through a transfer
+  // function).
+  "blend-modes": build(
+    "0.9 0.1 0.1 rg 0 0 200 30 re f 0.1 0.6 0.2 rg 0 30 200 30 re f 0.2 0.3 0.9 rg 0 60 200 30 re f 0.5 g 0 90 200 30 re f 1 0.6 0.2 rg " +
+      BLEND_MODES.map((m, i) => `/B${i} gs ${i * 12.5} 0 12.5 120 re f`).join(" "),
+    { resources: `/Resources <</ExtGState <<${BLEND_MODES.map((m, i) => `/B${i} <</BM /${m}>>`).join(" ")}>>>>` },
+  ),
+  "group-opacity": build("0 g 0 0 200 20 re f /H gs /F Do", {
+    resources: "/Resources <</ExtGState <</H <</ca 0.5>>>> /XObject <</F 5 0 R>>>>",
+    extra: [stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency>>", "1 0 0 rg 10 10 120 100 re f 0 0 1 rg 70 30 120 80 re f")],
+  }),
+  "group-isolation": build("0.9 0.8 0.1 rg 0 0 200 120 re f /N Do /I Do", {
+    resources: "/Resources <</XObject <</N 5 0 R /I 6 0 R>>>>",
+    extra: [
+      stream("/Type /XObject /Subtype /Form /BBox [0 0 100 120] /Group <</S /Transparency>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>", "/M gs 0.2 0.4 1 rg 10 10 80 100 re f"),
+      stream("/Type /XObject /Subtype /Form /BBox [100 0 200 120] /Group <</S /Transparency /I true>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>", "/M gs 0.2 0.4 1 rg 110 10 80 100 re f"),
+    ],
+  }),
+  "soft-mask-luminosity": build("/S gs 0.8 0.1 0.3 rg 0 0 200 120 re f", {
+    resources: "/Resources <</ExtGState <</S <</SMask <</S /Luminosity /G 5 0 R>>>>>>>>",
+    extra: [
+      stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency /CS /DeviceGray>> /Resources <</Shading <</Sh 6 0 R>>>>", "/Sh sh"),
+      "<</ShadingType 3 /ColorSpace /DeviceGray /Coords [100 60 0 100 60 70] /Function <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>> /Extend [false true]>>",
+    ],
+  }),
+  "soft-mask-alpha": build("/S gs 0.1 0.4 0.8 rg 0 0 200 120 re f", {
+    resources: "/Resources <</ExtGState <</S <</SMask <</S /Alpha /G 5 0 R /TR <</FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [1] /N 1>>>>>>>>>>",
+    extra: [stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /Group <</S /Transparency>> /Resources <</ExtGState <</H <</ca 0.5>>>>>>", "0 g 20 20 70 80 re f /H gs 110 20 70 80 re f")],
+  }),
 };
 
+/** Levels per channel an ICC fixture may differ from pdf.js's qcms. */
+const ICC_TOLERANCE = 4;
 let failed = 0;
 console.log("fixtures (max diff %):");
 for (const [name, bytes] of Object.entries(fixtures)) {
   if (args.only && !name.includes(args.only)) continue;
   const doc = await load(bytes.slice());
-  const pct = await compare(bytes, doc, 0);
+  // Colour-management fixtures are compared by exact colour (#119).
+  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined);
   const ok = pct <= maxDiff;
   if (!ok) failed++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${name.padEnd(16)} ${pct.toFixed(3)}%`);
@@ -333,6 +500,7 @@ const kinds = {
   substitute: { diffs: [], over: 0, max: maxSubstituteDiff },
   image: { diffs: [], over: 0, max: maxImageDiff },
   shading: { diffs: [], over: 0, max: maxShadingDiff },
+  transparency: { diffs: [], over: 0, max: maxTransparencyDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
@@ -364,8 +532,9 @@ for (const f of files) {
     let pct;
     try { pct = await compare(bytes, doc, i); } catch { continue; }
     const k = kinds[kind];
-    if (KNOWN.has(basename(f))) {
-      console.log(`  known ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${KNOWN.get(basename(f))})`);
+    const known = KNOWN.get(`${basename(f)} p${i + 1}`) ?? KNOWN.get(basename(f));
+    if (known) {
+      console.log(`  known ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}% (${known})`);
       continue;
     }
     k.diffs.push(pct);

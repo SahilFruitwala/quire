@@ -531,7 +531,7 @@ impl<'a> Run<'a> {
                 let name = |c: f64| -> Option<&'static str> {
                     let g = *crate::std14::STANDARD.get(usize::try_from(c as i64).ok()?)?;
                     (g != crate::std14::NONE)
-                        .then(|| crate::std14::GLYPH_NAMES.get(usize::from(g)).copied())
+                        .then(|| crate::std14::glyph_names().get(usize::from(g)).copied())
                         .flatten()
                 };
                 if self.open {

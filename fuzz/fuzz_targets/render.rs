@@ -5,8 +5,8 @@
 //! Type 1 parsers and charstring interpreters see it), as a substitute font
 //! for fonts that aren't embedded (#116), as image data under several
 //! image dictionaries (#117), as mesh shading data, PostScript functions
-//! and tiling pattern content (#120), and as a whole document whose first
-//! page is rendered.
+//! and tiling pattern content (#120), as an ICC profile (#119), and as a
+//! whole document whose first page is rendered.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, FontSet, FontSlot, OpenOptions, RenderOptions};
 
@@ -130,6 +130,27 @@ fn shading_page(data: &[u8], dict: &str) -> Vec<u8> {
     ])
 }
 
+/// A page filling and drawing an image in an `ICCBased` space of `n`
+/// components whose profile is the input (#119).
+fn icc_page(data: &[u8], n: usize) -> Vec<u8> {
+    let comps = vec!["0.3"; n].join(" ");
+    let content = format!("/C cs {comps} sc 0 0 30 20 re f q 64 0 0 48 0 0 cm /Im Do Q");
+    let samples: Vec<u8> = (0..16 * n).map(|i| (i * 37 % 256) as u8).collect();
+    pdf(&[
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Contents 4 0 R /Resources <</ColorSpace <</C [/ICCBased 5 0 R]>> /XObject <</Im 6 0 R>>>>>>".to_vec(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        [format!("<</N {n} /Length {}>>\nstream\n", data.len()).into_bytes(), data.to_vec(), b"\nendstream".to_vec()].concat(),
+        [
+            format!("<</Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8 /Length {}>>\nstream\n", samples.len()).into_bytes(),
+            samples,
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+    ])
+}
+
 fn page_with(content: &[u8]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
@@ -186,6 +207,11 @@ fuzz_target!(|data: &[u8]| {
     for dict in MESH_DICTS {
         if let Ok(doc) = Document::open(shading_page(data, dict), OpenOptions::default()) {
             let _ = doc.render_page(0, &small);
+        }
+    }
+    for n in [1, 3, 4] {
+        if let Ok(doc) = Document::open(icc_page(data, n), OpenOptions::default()) {
+            let _ = doc.render_page(0, &opts);
         }
     }
     for dict in IMAGE_DICTS {

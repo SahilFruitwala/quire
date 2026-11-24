@@ -5,7 +5,8 @@
   "description": "D19 merge validation harness (test-only; never published)",
   "scripts": {
     "fetch": "node ../../scripts/fetch-corpus.mjs",
-    "check": "node run.mjs"
+    "check": "node run.mjs",
+    "bench": "node bench.mjs"
   },
   "dependencies": {
     "@napi-rs/canvas": "1.1.0",
