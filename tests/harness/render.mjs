@@ -93,6 +93,18 @@ const KNOWN = new Map([
   // Substitute fonts: pdf.js draws `timesb` (Times Bold, not embedded) in
   // its sans face; Quire and a second renderer draw it as Times.
   ["0000090.pdf", "pdf.js draws the Times font `timesb` as sans"],
+  // Image pages whose difference isn't Quire's (checked against a second
+  // renderer, D82).
+  ["0000110.pdf p1", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000467.pdf", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000716.pdf p1", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000716.pdf p3", "pdf.js draws the embedded Arial Narrow heavier and wider; Quire matches a second renderer"],
+  ["0000542.pdf p1", "pdf.js stretches the page-sized image about 0.9 px wider; Quire matches a second renderer across"],
+  ["0000597.pdf p3", "pdf.js stretches the page-sized image about 0.9 px wider; Quire matches a second renderer across"],
+  ["0000816.pdf p1", "substitute serif faces: with pdf.js's Foxit faces registered, Quire is 0.68% from pdf.js"],
+  ["0000945.pdf p3", "substitute Times New Roman Italic: with pdf.js's Foxit faces registered, Quire is 0.28% from pdf.js"],
+  ["0000875.pdf", "pdf.js's canvas smooths this 1.5× image though its own rule (both scales at most 4/3) says not"],
+  ["0000916.pdf", "a full-page scan reduced 2.08×: blurred by 1.5 px, Quire and pdf.js are identical; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
   ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
