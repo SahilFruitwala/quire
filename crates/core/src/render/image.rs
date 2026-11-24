@@ -188,15 +188,19 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
     dec.decode_headers().ok()?;
     let input = dec.input_colorspace()?;
-    let (out, n) = match input {
-        ColorSpace::Luma => (ColorSpace::Luma, 1),
-        ColorSpace::YCbCr | ColorSpace::RGB => (ColorSpace::RGB, 3),
+    let info = dec.info()?;
+    // By the frame's component count: after the headers alone, zune-jpeg
+    // can report CMYK for a three-component image with an Adobe marker
+    // whose transform is 0 (untransformed RGB), which it then decodes as
+    // RGB; asking for CMYK failed and the image was left out.
+    let (out, n) = match (info.components, input) {
+        (1, _) | (_, ColorSpace::Luma) => (ColorSpace::Luma, 1),
+        (3, _) => (ColorSpace::RGB, 3),
         // Subsampled CMYK and YCCK (Photoshop's usual output) decode in
         // zune-jpeg 0.5; 0.4 asserted on them.
-        ColorSpace::CMYK | ColorSpace::YCCK => (input, 4),
+        (4, ColorSpace::CMYK | ColorSpace::YCCK) => (input, 4),
         _ => return None,
     };
-    let info = dec.info()?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
@@ -212,7 +216,7 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     if px.len() != w.checked_mul(h)?.checked_mul(n)? {
         return None;
     }
-    if input == ColorSpace::YCCK {
+    if n == 4 && input == ColorSpace::YCCK {
         // YCbCr of inverted CMY, plus K (as libjpeg's ycck_cmyk_convert).
         for p in px.as_chunks_mut::<4>().0 {
             let [y, cb, cr, _] = p.map(f32::from);
@@ -877,6 +881,38 @@ mod tests {
         let mut out = [0u16; 2];
         unpack(&[0x12, 0x34, 0xAB], 16, &mut out);
         assert_eq!(out, [0x1234, 0xAB00]);
+    }
+
+    /// A three-component JPEG with an Adobe marker whose transform is 0
+    /// (RGB stored as it is) decodes as RGB.
+    #[test]
+    fn adobe_untransformed_rgb_jpeg() {
+        // 8 × 8 of one colour, written without conversion (labelled
+        // YCbCr), then given an Adobe APP14 marker with transform 0 in
+        // place of its JFIF APP0.
+        let px: Vec<u8> = (0..64).flat_map(|_| [200u8, 40, 90]).collect();
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 95)
+            .encode(&px, 8, 8, jpeg_encoder::ColorType::Ycbcr)
+            .unwrap();
+        assert_eq!(&jpg[2..4], &[0xFF, 0xE0], "JFIF APP0 first");
+        let app0_len = usize::from(u16::from_be_bytes([jpg[4], jpg[5]]));
+        let adobe = [
+            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x80, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut patched = jpg[..2].to_vec();
+        patched.extend_from_slice(&adobe);
+        patched.extend_from_slice(&jpg[4 + app0_len..]);
+        let (w, h, n, data) = jpeg(&patched).expect("decodes");
+        assert_eq!((w, h, n), (8, 8, 3));
+        let mid = &data[(4 * 8 + 4) * 3..(4 * 8 + 4) * 3 + 3];
+        assert!(
+            mid.iter()
+                .zip([200u8, 40, 90])
+                .all(|(a, b)| a.abs_diff(b) <= 3),
+            "{mid:?}"
+        );
     }
 
     #[test]
