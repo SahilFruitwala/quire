@@ -1125,5 +1125,19 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Change:** `a − 2·floor(a/2)`. It gives the same result: halving, `floor` and doubling are exact, and the subtraction is exact by Sterbenz's lemma (for `a ≥ 2` the two operands are within a factor of two; below that, `floor` is 0).
 - **Result:** WASM, 12 tier-C preview pages, alternating builds, median of 7: 12,967 → 12,469 ms (−3.8%). Natively only about −1%: `fmod` runs many cheap instructions, so callgrind overstated it. Pixels are identical on 649 first pages (tiers A/B and 400 of tier C, 0.75×) between the two WASM builds.
 
+## D87 — Render: rectangle clips, unreduced images and DeviceRGB fast paths
+- **Found by** quire-bench's render benchmark (tiers A + B + C, first 3 pages, 1.5×) and callgrind on the pages furthest behind MuPDF. #174 assumed JPEG decoding was the gap: on typical image pages it is ~13% of instructions. The gap was mostly pathologies and per-pixel overhead.
+- **Clips (D65's rectangle path, widened):**
+  - `as_rect` compared corners to 1e-9 px. Transformed rectangles carry ~1e-5 px of float noise, so they rasterised a page-sized mask each: 196 per page on tier-C 0000330, 506 → 34 ms. The tolerance is now 1e-3 device px.
+  - Fills and clips drop subpaths of under 3 points (they enclose nothing; their edges cancel). A rectangle clip followed by a stray `m` was two subpaths and missed the rectangle path: 780 masks on tier-C 0000389, 1,158 → 40 ms. Strokes keep such subpaths (caps on zero-length lines).
+  - These change pixels only on the edges of the clips that now take the rectangle path, where its area coverage replaces the mask rasteriser's: 30 of 2,591 corpus pages at 1.5× (max 113 levels, a few edge pixels each). Against MuPDF, 12 of 29 tier-C pages moved closer, none further, 17 unchanged.
+- **Images (byte-identical):**
+  - An unreduced image with no mask, key or stencil skips the accumulate-and-average path; at alpha 255 with one sample per pixel it produced the colour itself.
+  - `plane()` converts mask samples of up to 8 bits by a table of the same values (an 8892×200 mask took 46% of tier-C 0000509).
+  - DeviceRGB of up to 8 bits converts through a table per channel (it is per-channel), not the per-pixel colour cache. Reduced Gray and RGB averages skip the `to_device`/`to_srgb` dispatch.
+  - Byte-identical on 2,591 preview pages and 1,247 thumbnails; a unit test checks the tables against the general path, including inverted and partial `/Decode` ranges.
+- **Result** (WASM, Node 22, every corpus file's first 3 pages at 1.5×, one process, builds alternating): 142.2 s at master → 112.4 s (−21%). quire-bench has the per-tier comparison with MuPDF.
+- **Not done:** CMYK conversion per pixel (pdf.js's polynomial, D71) through the colour cache; soft-mask groups; JPEG decoding at reduced size.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
