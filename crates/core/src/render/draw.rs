@@ -147,7 +147,10 @@ fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
     let [a, b, c, d] = pts.as_slice() else {
         return None;
     };
-    let eq = |u: f64, v: f64| (u - v).abs() < 1e-9;
+    // Device pixels. Transformed rectangles carry float noise (~1e-5 px
+    // seen on tier C); missing them rasterised a page-sized mask per clip.
+    // A thousandth of a pixel moves coverage by at most 0.26 of a level.
+    let eq = |u: f64, v: f64| (u - v).abs() < 1e-3;
     let aligned = (eq(a.0, b.0) && eq(b.1, c.1) && eq(c.0, d.0) && eq(d.1, a.1))
         || (eq(a.1, b.1) && eq(b.0, c.0) && eq(c.1, d.1) && eq(d.0, a.0));
     if !aligned
@@ -1789,6 +1792,27 @@ pub fn unpremultiply(data: &mut [u8]) {
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    /// Rectangles with float noise from a transform still take the
+    /// rectangle path; real quadrilaterals don't (#174 profiling).
+    #[test]
+    #[allow(clippy::unreadable_literal)]
+    fn near_rectangles_are_rectangles() {
+        let noisy = vec![vec![
+            (134.965944236, 1066.169925838),
+            (754.622269787, 1066.169925838),
+            (754.622259652, 480.322453557),
+            (134.965934101, 480.322453557),
+        ]];
+        let r = as_rect(&noisy).unwrap();
+        let want = [134.96594, 480.32245, 754.62226, 1066.16993];
+        assert!(
+            r.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4),
+            "{r:?}"
+        );
+        let skewed = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.01, 10.0), (0.0, 10.0)]];
+        assert!(as_rect(&skewed).is_none());
+    }
 
     /// A small deterministic generator.
     fn rng(seed: &mut u64) -> u64 {
