@@ -1105,5 +1105,13 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Fix:** the document keeps the image objects `place_image` added. A later call whose decoded image, dictionary and soft mask are identical to one of them reuses it, in both modes. Same test: 1.09 MB, and 3× faster. An object edited since it was placed (a lossy compress replacing it, `set`) no longer matches, so a new one is added. The list is per open document; nothing is shared across documents.
 - **Check:** a unit test places one PNG three times (content, annotation, content) and gets one image and one mask, a different PNG adds a pair, and an edited object isn't reused.
 
+## D84 — Render to PNG and JPEG files (#123)
+- **What:** `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)` in Rust; JS `pdf.renderPageImage(page, { type: "png" | "jpeg", quality, ...renderPage options })` returns `{ width, height, type, data }` with `type` the MIME type. A `render_file` example writes a page to either.
+- **PNG, built (D8):** no PNG crate is a dependency, and an encoder is small: 8-bit, in the pixmap's own layout (gray, gray + alpha, RGB, RGBA), each row given whichever of the five filters has the smallest sum of absolute signed bytes, deflated with the engine's level-6 zlib. CRC-32 is a 1 KB table built at compile time.
+- **JPEG, borrowed:** `jpeg-encoder`, already used by compress. Gray formats give a gray JPEG, the others RGB. Alpha is composited over white in Rust; the JS API refuses `transparent: true` with JPEG instead, since that is almost surely a mistake. Quality defaults to 85 in JS.
+- **Check:** unit tests decode every PNG format back (all filter types) and compare with the pixmap, check CRCs against known values, and check a transparent page becomes a white JPEG. Pillow 13 reads all four PNG formats and the JPEG of a corpus page at 2×. A binding test checks signatures, `IHDR`, sizes and the argument errors.
+- **Size:** WASM 1,984,216 → 1,990,148 bytes (+5.9 KB), about 107 KB under D6's 2 MiB.
+- **Left in #123:** drawing annotation appearances, which needs #122.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

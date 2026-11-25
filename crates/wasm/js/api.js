@@ -174,6 +174,23 @@ function imagesArgs(images, opts) {
   return [data, new Uint32Array(parts.map((p) => p.length)), pw, ph, margin, dpi, strict, limits];
 }
 
+/** Checked arguments for the engine's renderPage / renderPageImage. */
+function renderArgs(page, opts, usage) {
+  if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
+  if (opts === null || typeof opts !== "object") throw invalid(usage);
+  const pos = (v, name) => { if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v > 0)) throw invalid(`${name} must be a positive number`); return v; };
+  const px = (v, name) => { if (v !== undefined && !(Number.isInteger(v) && v > 0 && v <= 65535)) throw invalid(`${name} must be a whole number of pixels, 1–65535`); return v; };
+  const scale = pos(opts.scale, "scale") ?? 1, dpi = pos(opts.dpi, "dpi");
+  const width = px(opts.width, "width"), height = px(opts.height, "height");
+  const format = opts.format ?? "rgba";
+  let bg = [];
+  if (opts.background !== undefined) {
+    if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
+    bg = opts.background;
+  }
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -599,22 +616,32 @@ export class Pdf {
    */
   renderPage(page, opts = {}) {
     const r = this.#live();
-    if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
-    if (opts === null || typeof opts !== "object") throw invalid("renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent? }");
-    const pos = (v, name) => { if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v > 0)) throw invalid(`${name} must be a positive number`); return v; };
-    const px = (v, name) => { if (v !== undefined && !(Number.isInteger(v) && v > 0 && v <= 65535)) throw invalid(`${name} must be a whole number of pixels, 1–65535`); return v; };
-    const scale = pos(opts.scale, "scale") ?? 1, dpi = pos(opts.dpi, "dpi");
-    const width = px(opts.width, "width"), height = px(opts.height, "height");
-    const format = opts.format ?? "rgba";
-    let bg = [];
-    if (opts.background !== undefined) {
-      if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
-      bg = opts.background;
-    }
-    const out = call(() => r.renderPage(page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true));
+    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const out = call(() => r.renderPage(...a));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     const w = head.getUint32(0, true), h = head.getUint32(4, true), ch = head.getUint32(8, true);
-    return { width: w, height: h, stride: w * ch, format, data: out.subarray(12) };
+    return { width: w, height: h, stride: w * ch, format: a[5], data: out.subarray(12) };
+  }
+
+  /**
+   * Render page `page` (0-based) as a PNG or JPEG file (#123). Takes
+   * `renderPage`'s options plus `type`: "png" (default) or "jpeg", and
+   * `quality` 1–100 for JPEG (default 85). PNG keeps `format` (gray, gray
+   * and alpha, RGB, RGBA); JPEG is gray for the gray formats, else RGB, and
+   * can't be `transparent`. Returns `{ width, height, type, data }`, with
+   * `type` the MIME type and `data` the file.
+   */
+  renderPageImage(page, opts = {}) {
+    const r = this.#live();
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const type = opts.type ?? "png";
+    if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
+    const quality = opts.quality ?? 85;
+    if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
+    if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+    const out = call(() => r.renderPageImage(...a, type, quality));
+    const head = new DataView(out.buffer, out.byteOffset, 12);
+    return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };
   }
 
   /**
