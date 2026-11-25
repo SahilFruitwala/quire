@@ -1136,7 +1136,7 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
   - `plane()` converts mask samples of up to 8 bits by a table of the same values (an 8892×200 mask took 46% of tier-C 0000509).
   - DeviceRGB of up to 8 bits converts through a table per channel (it is per-channel), not the per-pixel colour cache. Reduced Gray and RGB averages skip the `to_device`/`to_srgb` dispatch.
   - Byte-identical on 2,591 preview pages and 1,247 thumbnails; a unit test checks the tables against the general path, including inverted and partial `/Decode` ranges.
-- **Result** (WASM, Node 22, every corpus file's first 3 pages at 1.5×, one process, builds alternating): 142.2 s at master → 112.4 s (−21%). quire-bench has the per-tier comparison with MuPDF.
+- **Result** (quire-bench `render-quire.mjs`, WASM, Node 22, cold open + render of each corpus file's first 3 pages, median of 3, master 1fd2631 alongside): previews (1.5×) 148.5 → 122.0 s in total, geomean −7.9%; against MuPDF, tier-C image pages 1.45× → 1.24× its time, all tier-C pages 1.39× → 1.26×. Thumbnails (0.25×) 54.1 → 51.7 s; Quire was already faster than MuPDF there (0.74×).
 - **Not done:** CMYK conversion per pixel (pdf.js's polynomial, D71) through the colour cache; soft-mask groups; JPEG decoding at reduced size.
 
 ## Open — Package license
