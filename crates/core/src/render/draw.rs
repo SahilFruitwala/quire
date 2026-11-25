@@ -756,7 +756,10 @@ impl Device for DrawDevice {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()> {
-        let polys = self.device_polys(path, ctm);
+        let mut polys = self.device_polys(path, ctm);
+        // As for clips: subpaths of under 3 points enclose nothing, and a
+        // stray one would only widen the area scanned.
+        polys.retain(|p| p.len() >= 3);
         self.paint(&polys, rule, paint.colour.to_srgb(), paint.alpha);
         Ok(())
     }
@@ -1573,7 +1576,11 @@ impl DrawDevice {
     }
 
     /// Intersect the clip with device-space polygons.
-    fn clip_polys(&mut self, polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
+    fn clip_polys(&mut self, mut polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
+        // A subpath of one or two points encloses nothing (its edges, if
+        // any, cancel). Dropped, a rectangle followed by a stray `m` still
+        // takes the rectangle path (780 masks on one tier-C page).
+        polys.retain(|p| p.len() >= 3);
         if let Some(r) = as_rect(&polys) {
             // Narrow the current clip without rasterising anything.
             let (r, base) = match self.clip() {
@@ -1812,6 +1819,22 @@ mod tests {
         );
         let skewed = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.01, 10.0), (0.0, 10.0)]];
         assert!(as_rect(&skewed).is_none());
+    }
+
+    /// A clip of a rectangle plus a stray point is a rectangle clip: no
+    /// mask is allocated.
+    #[test]
+    fn stray_points_dont_force_a_mask() {
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut d = DrawDevice::new(100, 100, id, [1.0; 4], usize::MAX).unwrap();
+        let rect = vec![(10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)];
+        d.clip_polys(
+            vec![rect, vec![(50.0, 50.0)], vec![(0.0, 0.0), (99.0, 99.0)]],
+            FillRule::NonZero,
+        )
+        .unwrap();
+        assert!(matches!(d.clip(), Some(Clip::Rect { base: None, .. })));
+        assert_eq!(d.mask_bytes, 0);
     }
 
     /// A small deterministic generator.
