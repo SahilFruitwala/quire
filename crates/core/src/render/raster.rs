@@ -11,6 +11,8 @@ use super::path::P;
 
 /// Rows accumulated at a time.
 const BAND: usize = 16;
+/// Edge spans in a row past which `fill` visits every cell instead.
+const MAX_SPANS: usize = 64;
 
 /// How overlapping subpaths combine (§8.5.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,8 +187,16 @@ fn add(row: &mut [f64], i: f64, v: f64) {
 }
 
 /// Accumulate the part of `e` inside rows `[top, top + rows)` into `acc`
-/// (`rows` rows of `stride` cells).
-fn accumulate(acc: &mut [f64], stride: usize, top: f64, rows: usize, e: &Edge) {
+/// (`rows` rows of `stride` cells), noting in `spans` each row's columns
+/// it touched (half-open).
+fn accumulate(
+    acc: &mut [f64],
+    spans: &mut [Vec<u64>],
+    stride: usize,
+    top: f64,
+    rows: usize,
+    e: &Edge,
+) {
     let bottom = top + rows as f64;
     let ys = e.y0.max(top);
     let ye = e.y1.min(bottom);
@@ -208,6 +218,12 @@ fn accumulate(acc: &mut [f64], stride: usize, top: f64, rows: usize, e: &Edge) {
             let (x0, x1) = if x < xn { (x, xn) } else { (xn, x) };
             let x0f = x0.floor();
             let x1c = x1.ceil();
+            if let Some(sp) = spans.get_mut(r) {
+                let lo = x0f.max(0.0) as usize;
+                let hi = (x1c.max(x0f + 1.0) + 1.0).max(0.0) as usize;
+                // Start in the high half, so a plain sort orders by it.
+                sp.push(((lo as u64) << 32) | hi.min(stride) as u64);
+            }
             if x1c <= x0f + 1.0 {
                 // Within one pixel column.
                 let xm = 0.5 * (x + xn) - x0f;
@@ -239,6 +255,24 @@ fn accumulate(acc: &mut [f64], stride: usize, top: f64, rows: usize, e: &Edge) {
         x = xn;
         y = next;
     }
+}
+
+/// Coverage 0–255 for a running winding sum under `rule`.
+#[inline]
+fn coverage(rule: FillRule, sum: f64) -> u8 {
+    let v = match rule {
+        FillRule::NonZero => sum.abs().min(1.0),
+        FillRule::EvenOdd => {
+            // `a % 2.0` without `fmod`, a software routine that was ~13% of
+            // preview time on tier-C image pages. Exact: halving, `floor`
+            // and doubling are exact, and the subtraction is exact by
+            // Sterbenz's lemma.
+            let a = sum.abs();
+            let m = a - 2.0 * (a * 0.5).floor();
+            if m > 1.0 { 2.0 - m } else { m }
+        }
+    };
+    (v * 255.0 + 0.5) as u8
 }
 
 /// Scan-convert closed polygons (device pixels, y down) inside `area`.
@@ -277,6 +311,8 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
     let stride = w.saturating_add(2);
     let mut acc = vec![0.0f64; stride.saturating_mul(BAND)];
     let mut cov = vec![0u8; w];
+    let mut spans: Vec<Vec<u64>> = vec![Vec::new(); BAND];
+    let level = |sum: f64| -> u8 { coverage(rule, sum) };
     let mut active: Vec<Edge> = Vec::new();
     let mut next = 0usize;
     let mut top = 0usize;
@@ -298,34 +334,95 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             continue;
         }
         for e in &active {
-            accumulate(&mut acc, stride, t, rows, e);
+            accumulate(&mut acc, &mut spans, stride, t, rows, e);
         }
-        for r in 0..rows {
+        for (r, sp) in spans.iter_mut().enumerate().take(rows) {
             let start = r.saturating_mul(stride);
             let Some(row) = acc.get_mut(start..start.saturating_add(stride)) else {
+                sp.clear();
                 continue;
             };
+            // Only columns an edge touched change the running sum; between
+            // them the coverage is constant. Same values as summing every
+            // cell (the others are 0), without visiting them: a page-sized
+            // frame of two subpaths touches a few columns per row.
             let mut sum = 0.0f64;
             let mut any = false;
-            for (c, a) in cov.iter_mut().zip(row.iter()) {
-                sum += *a;
-                let v = match rule {
-                    FillRule::NonZero => sum.abs().min(1.0),
-                    FillRule::EvenOdd => {
-                        // `a % 2.0` without `fmod`, a software routine that
-                        // was ~13% of preview time on tier-C image pages.
-                        // Exact: halving, `floor` and doubling are exact,
-                        // and the subtraction is exact by Sterbenz's lemma.
-                        let a = sum.abs();
-                        let m = a - 2.0 * (a * 0.5).floor();
-                        if m > 1.0 { 2.0 - m } else { m }
-                    }
-                };
-                let v = (v * 255.0 + 0.5) as u8;
-                any |= v != 0;
-                *c = v;
+            if sp.len() > MAX_SPANS {
+                // Many edges in this row: visit every cell, as before.
+                for (c, a) in cov.iter_mut().zip(row.iter()) {
+                    sum += *a;
+                    let v = level(sum);
+                    any |= v != 0;
+                    *c = v;
+                }
+                row.fill(0.0);
+                sp.clear();
+                if any {
+                    let y = b
+                        .y0
+                        .saturating_add(i32::try_from(top.saturating_add(r)).unwrap_or(i32::MAX));
+                    emit(y, b.x0, &cov);
+                }
+                continue;
             }
-            row.iter_mut().for_each(|v| *v = 0.0);
+            // Insertion sort: a row usually holds a handful of spans, and
+            // a general sort here added ~5 KB of WASM.
+            for k in 1..sp.len() {
+                let mut j = k;
+                while let Some(p) = j.checked_sub(1) {
+                    let (Some(&a), Some(&b)) = (sp.get(p), sp.get(j)) else {
+                        break;
+                    };
+                    if a <= b {
+                        break;
+                    }
+                    sp.swap(p, j);
+                    j = p;
+                }
+            }
+            let split = |s: u64| ((s >> 32) as usize, (s & 0xFFFF_FFFF) as usize);
+            let mut pos = 0usize;
+            let mut i = 0usize;
+            while let Some((lo, hi)) = sp.get(i).copied().map(split) {
+                let mut hi = hi;
+                i = i.saturating_add(1);
+                while let Some((l2, h2)) = sp.get(i).copied().map(split) {
+                    if l2 > hi {
+                        break;
+                    }
+                    hi = hi.max(h2);
+                    i = i.saturating_add(1);
+                }
+                let lo = lo.max(pos);
+                if lo > pos {
+                    let v = level(sum);
+                    if let Some(run) = cov.get_mut(pos..lo.min(w)) {
+                        any |= v != 0 && !run.is_empty();
+                        run.fill(v);
+                    }
+                }
+                for x in lo..hi {
+                    if let Some(a) = row.get_mut(x) {
+                        sum += *a;
+                        *a = 0.0;
+                    }
+                    if let Some(c) = cov.get_mut(x) {
+                        let v = level(sum);
+                        any |= v != 0;
+                        *c = v;
+                    }
+                }
+                pos = pos.max(hi);
+            }
+            if pos < w {
+                let v = level(sum);
+                if let Some(run) = cov.get_mut(pos..) {
+                    any |= v != 0;
+                    run.fill(v);
+                }
+            }
+            sp.clear();
             if any {
                 let y =
                     b.y0.saturating_add(i32::try_from(top.saturating_add(r)).unwrap_or(i32::MAX));
@@ -353,6 +450,48 @@ mod tests {
             }
         });
         out
+    }
+
+    fn square(x: f64, y: f64, s: f64) -> Vec<P> {
+        vec![(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
+    }
+
+    /// A frame (outer and inner outline) leaves its hole empty and its
+    /// band full: the sparse row walk fills the runs between edges.
+    #[test]
+    fn frames_fill_only_their_band() {
+        // Inner outline reversed, so the hole is empty under both rules.
+        let mut inner = square(10.0, 10.0, 44.0);
+        inner.reverse();
+        let frame = [square(2.0, 2.0, 60.0), inner];
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let out = render(&frame, rule, 64, 64);
+            let at = |x: usize, y: usize| out[y * 64 + x];
+            assert_eq!((at(5, 30), at(30, 5), at(58, 30)), (255, 255, 255));
+            assert_eq!((at(30, 30), at(1, 30), at(63, 30)), (0, 0, 0));
+        }
+    }
+
+    /// Rows with more than `MAX_SPANS` edge spans take the dense walk; it
+    /// gives what the sparse walk gives for the same shapes in batches.
+    #[test]
+    fn many_spans_match_few() {
+        let squares: Vec<Vec<P>> = (0..40)
+            .map(|i| square(1.3 + 4.0 * f64::from(i), 2.25, 2.5))
+            .collect();
+        assert!(squares.len() * 2 > MAX_SPANS);
+        let all = render(&squares, FillRule::NonZero, 170, 8);
+        let mut parts = vec![0u8; 170 * 8];
+        for chunk in squares.chunks(10) {
+            for (p, v) in parts
+                .iter_mut()
+                .zip(render(chunk, FillRule::NonZero, 170, 8))
+            {
+                *p = (*p).max(v);
+            }
+        }
+        assert_eq!(all, parts);
+        assert!(all.contains(&255));
     }
 
     fn sum(v: &[u8]) -> f64 {
