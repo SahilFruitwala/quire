@@ -1143,7 +1143,9 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Rows (raster `fill`):** each row summed every cell of the fill's bounding box. `accumulate` now notes the columns each edge touches. The row walk visits only those (merged, insertion-sorted, since rows usually hold a handful of spans; a general sort cost ~5 KB of WASM) and gives the runs between them one value, so the result is the same as summing the zero cells. Rows with more than 64 spans keep the dense walk, which bounds the sort. Zero runs of 32 px or more split a row into separate `emit` calls (every consumer treats zero coverage as nothing), so painters don't walk a frame's hole.
 - **Why:** tier-C 0000967 p2 draws about 100 page-sized frames (two subpaths each, a thin band between them). Each scanned and painted ~1.6M pixels: 1,238 → ~390 ms native.
 - **Colour cache:** unreduced 8-bit images of 2–4 components (CMYK, Lab, ICC and the like) build the cache key from the bytes, keep the last key as a `u64` and probe the cache inline, calling the colour space only on a miss. −13% instructions on a CMYK photo page, about neutral corpus-wide.
-- **Pixels:** byte-identical to D87 on 2,591 preview pages and 1,247 thumbnails. WASM 1,993,751 → 1,996,576 bytes.
+- **Narrow fills keep the dense walk** (box under 128 px wide). A first quire-bench run with the sparse walk everywhere had thumbnails 6% slower, because glyphs and small shapes paid for the span bookkeeping.
+- **Pixels:** byte-identical to D87 on 2,591 preview pages and 1,247 thumbnails. WASM 1,993,751 → 1,996,585 bytes.
+- **Result** (quire-bench `render-quire.mjs`, WASM, D87's build alongside): previews 113.1 → 103.6 s in total (geomean −4.7%); against MuPDF, tier-C image pages 1.25× → 1.18× its time, all tier-C pages 1.27× → 1.20×. Thumbnails unchanged (0.999×, still 0.75× MuPDF).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
