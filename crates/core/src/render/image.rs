@@ -372,16 +372,31 @@ fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
     let mut vals = vec![0u16; w];
     let mut a = Vec::new();
     a.try_reserve_exact(w.saturating_mul(h)).ok()?;
+    let level = |v: u16| {
+        let d = d0 + f64::from(v) * (d1 - d0) / max;
+        if stencil {
+            if d < 0.5 { 255 } else { 0 }
+        } else {
+            (d.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        }
+    };
+    // Up to 8 bits: one table of every sample's level, the same values as
+    // working each out (a large mask spent most of its page's time here).
+    let table: Vec<u8> = if bpc <= 8 {
+        (0..1u16 << bpc).map(level).collect()
+    } else {
+        Vec::new()
+    };
     for y in 0..h {
         let start = y.saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for v in &vals {
-            let d = d0 + f64::from(*v) * (d1 - d0) / max;
-            a.push(if stencil {
-                if d < 0.5 { 255 } else { 0 }
-            } else {
-                (d.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-            });
+        if table.is_empty() {
+            a.extend(vals.iter().map(|v| level(*v)));
+        } else {
+            a.extend(
+                vals.iter()
+                    .map(|v| table.get(usize::from(*v)).copied().unwrap_or(0)),
+            );
         }
     }
     Some(Plane { w, h, a })
@@ -795,6 +810,34 @@ pub(crate) fn load(
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;
+    // Unreduced and opaque (the usual image at preview size): each pixel is
+    // its colour at alpha 255, which is what the general path below works
+    // out through its accumulators, without them.
+    if fx == 1
+        && fy == 1
+        && (gw, gh) == (w, h)
+        && !stencil
+        && soft.is_none()
+        && hard.is_none()
+        && key.is_none()
+    {
+        for y in 0..h {
+            let start = y.saturating_mul(row_bytes);
+            unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            for px in vals.chunks_exact(n) {
+                let [r, g, b] = conv.rgb(&cs, px);
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
     let mut rows = 0u32;
