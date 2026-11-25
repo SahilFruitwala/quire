@@ -1120,5 +1120,10 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Result** (native, median of 7): one per stream 1.417 → 1.209 s (−15%), rebuild 2.083 → 1.654 s (−21%), `/Extends` −12%, Quire's own object streams −11%, a classic file −5%. Saves are byte-identical. WASM timings on the test machine varied ±20% between runs of the same build, so no WASM number is claimed. WASM +843 bytes.
 - **Left in #173:** the benchmark's own slow files have to be found again to tell whether this was the cause.
 
+## D86 — Even-odd coverage without `fmod`
+- **Found by** the render benchmark (quire-bench `render-quire.mjs`, 2026-11-25). In a callgrind profile of the eight tier-C preview pages with the largest gap to MuPDF, `fmod` was 13.6% of instructions. Its one caller was the even-odd rule in `raster::fill`, `sum.abs() % 2.0` per pixel: Rust lowers float `%` to a software `fmod` natively and in WASM, which has no remainder instruction.
+- **Change:** `a − 2·floor(a/2)`. It gives the same result: halving, `floor` and doubling are exact, and the subtraction is exact by Sterbenz's lemma (for `a ≥ 2` the two operands are within a factor of two; below that, `floor` is 0).
+- **Result:** WASM, 12 tier-C preview pages, alternating builds, median of 7: 12,967 → 12,469 ms (−3.8%). Natively only about −1%: `fmod` runs many cheap instructions, so callgrind overstated it. Pixels are identical on 649 first pages (tiers A/B and 400 of tier C, 0.75×) between the two WASM builds.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
