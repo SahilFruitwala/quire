@@ -488,6 +488,26 @@ impl Conv {
         }
     }
 
+    /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
+    /// colour cache, from the bytes: the key straight from them, the cache
+    /// probed inline, the colour space only on a miss. Same values.
+    #[inline]
+    fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
+        if let Conv::Space { cache, .. } = self {
+            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
+            if let Some(&(k, c)) = cache.get(slot)
+                && k == key
+            {
+                return c;
+            }
+        }
+        let mut px = [0u16; 4];
+        for (o, v) in px.iter_mut().zip(p) {
+            *o = u16::from(*v);
+        }
+        self.rgb(cs, px.get(..p.len()).unwrap_or_default())
+    }
+
     fn rgb(&mut self, cs: &ColourSpace, px: &[u16]) -> [u8; 3] {
         match self {
             Conv::Table(t) => px
@@ -864,8 +884,28 @@ pub(crate) fn load(
         && hard.is_none()
         && key.is_none()
     {
+        let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
+        let mut last = (u64::MAX, [0u8; 3]);
         for y in 0..h {
             let start = y.saturating_mul(row_bytes);
+            // 8-bit CMYK, Lab, ICC and the like: from the bytes, keyed as
+            // the colour cache keys them (one call per pixel was most of a
+            // CMYK photo's time).
+            if cached
+                && bpc == 8
+                && (2..=4).contains(&n)
+                && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
+            {
+                for p in row.chunks_exact(n) {
+                    let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+                    if key != last.0 {
+                        last = (key, conv.rgb8(&cs, p, key));
+                    }
+                    let [r, g, b] = last.1;
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                continue;
+            }
             unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
             for px in vals.chunks_exact(n) {
                 let [r, g, b] = conv.rgb(&cs, px);
