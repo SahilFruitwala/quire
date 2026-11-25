@@ -257,6 +257,9 @@ fn accumulate(
     }
 }
 
+/// Zero runs at least this long split a row into separate `emit` calls.
+const GAP: usize = 32;
+
 /// Coverage 0–255 for a running winding sum under `rule`.
 #[inline]
 fn coverage(rule: FillRule, sum: f64) -> u8 {
@@ -382,6 +385,27 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                 }
             }
             let split = |s: u64| ((s >> 32) as usize, (s & 0xFFFF_FFFF) as usize);
+            let y =
+                b.y0.saturating_add(i32::try_from(top.saturating_add(r)).unwrap_or(i32::MAX));
+            // The row goes out in pieces split at zero runs of `GAP` pixels
+            // or more, so the painter doesn't walk a frame's hole. Every
+            // consumer treats zero coverage as nothing.
+            let mut seg = 0usize;
+            let mut seg_any = false;
+            let x0 = b.x0;
+            let flush = |emit: &mut dyn FnMut(i32, i32, &[u8]),
+                         cov: &[u8],
+                         from: usize,
+                         to: usize,
+                         any: bool| {
+                if any && let Some(run) = cov.get(from..to.min(w)) {
+                    emit(
+                        y,
+                        x0.saturating_add(i32::try_from(from).unwrap_or(i32::MAX)),
+                        run,
+                    );
+                }
+            };
             let mut pos = 0usize;
             let mut i = 0usize;
             while let Some((lo, hi)) = sp.get(i).copied().map(split) {
@@ -397,8 +421,11 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                 let lo = lo.max(pos);
                 if lo > pos {
                     let v = level(sum);
-                    if let Some(run) = cov.get_mut(pos..lo.min(w)) {
-                        any |= v != 0 && !run.is_empty();
+                    if v == 0 && lo.saturating_sub(pos) >= GAP {
+                        flush(emit, &cov, seg, pos, seg_any);
+                        (seg, seg_any) = (lo, false);
+                    } else if let Some(run) = cov.get_mut(pos..lo.min(w)) {
+                        seg_any |= v != 0 && !run.is_empty();
                         run.fill(v);
                     }
                 }
@@ -409,7 +436,7 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                     }
                     if let Some(c) = cov.get_mut(x) {
                         let v = level(sum);
-                        any |= v != 0;
+                        seg_any |= v != 0;
                         *c = v;
                     }
                 }
@@ -417,17 +444,18 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             }
             if pos < w {
                 let v = level(sum);
-                if let Some(run) = cov.get_mut(pos..) {
-                    any |= v != 0;
-                    run.fill(v);
+                if v == 0 {
+                    flush(emit, &cov, seg, pos, seg_any);
+                } else {
+                    if let Some(run) = cov.get_mut(pos..) {
+                        run.fill(v);
+                    }
+                    flush(emit, &cov, seg, w, true);
                 }
+            } else {
+                flush(emit, &cov, seg, w, seg_any);
             }
             sp.clear();
-            if any {
-                let y =
-                    b.y0.saturating_add(i32::try_from(top.saturating_add(r)).unwrap_or(i32::MAX));
-                emit(y, b.x0, &cov);
-            }
         }
         top = top.saturating_add(rows);
     }
