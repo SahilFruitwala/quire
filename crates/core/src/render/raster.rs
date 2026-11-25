@@ -312,7 +312,12 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                 let v = match rule {
                     FillRule::NonZero => sum.abs().min(1.0),
                     FillRule::EvenOdd => {
-                        let m = sum.abs() % 2.0;
+                        // `a % 2.0` without `fmod`, a software routine that
+                        // was ~13% of preview time on tier-C image pages.
+                        // Exact: halving, `floor` and doubling are exact,
+                        // and the subtraction is exact by Sterbenz's lemma.
+                        let a = sum.abs();
+                        let m = a - 2.0 * (a * 0.5).floor();
                         if m > 1.0 { 2.0 - m } else { m }
                     }
                 };

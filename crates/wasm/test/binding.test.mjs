@@ -444,6 +444,31 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
 });
 
+test("renderPageImage writes PNG and JPEG files (#123)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  const ihdr = (d) => {
+    const v = new DataView(d.buffer, d.byteOffset);
+    return [v.getUint32(16), v.getUint32(20), d[24], d[25]]; // width, height, depth, colour type
+  };
+  const png = pdf.renderPageImage(0);
+  assert.deepEqual([png.width, png.height, png.type], [100, 50, "image/png"]);
+  assert.deepEqual(Array.from(png.data.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.deepEqual(ihdr(png.data), [100, 50, 8, 6]);
+  assert.deepEqual(ihdr(pdf.renderPageImage(0, { format: "gray", scale: 2 }).data), [200, 100, 8, 0]);
+  const jpg = pdf.renderPageImage(0, { type: "jpeg", quality: 70, width: 40 });
+  assert.deepEqual([jpg.width, jpg.height, jpg.type], [40, 20, "image/jpeg"]);
+  assert.deepEqual(Array.from(jpg.data.subarray(0, 2)), [0xff, 0xd8]);
+  assert.throws(() => pdf.renderPageImage(0, { type: "gif" }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageImage(0, { type: "jpeg", quality: 0 }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageImage(0, { type: "jpeg", transparent: true }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageImage(1), { code: "invalid-argument" });
+});
+
 /** The DejaVu Sans subset embedded in the font corpus (a TrueType program). */
 function corpusTrueType() {
   const b = corpus("fonts-truetype-simple.pdf");

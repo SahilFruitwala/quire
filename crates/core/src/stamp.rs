@@ -121,6 +121,51 @@ fn draw_ops(image: &Name, gs: Option<&Name>, ctm: &Matrix) -> Vec<Op> {
 }
 
 impl Document {
+    /// The image object for `dict`/`data` (and soft mask): one an earlier
+    /// [`Document::place_image`] added, when it is still identical, else a
+    /// new one. Placing a logo on every page then stores it once (#172).
+    fn image_object(
+        &mut self,
+        dict: Dict,
+        data: Vec<u8>,
+        smask: Option<(Dict, Vec<u8>)>,
+    ) -> Result<ObjId> {
+        let data = StreamData::Owned {
+            bytes: data,
+            encoded: true,
+        };
+        let mask = smask.map(|(sd, sdata)| stream(sd, sdata));
+        let same = |doc: &Document, id: ObjId| -> bool {
+            let Ok(Object::Stream(have)) = doc.get(id) else {
+                return false;
+            };
+            if have.data != data {
+                return false;
+            }
+            let mut d = have.dict.clone();
+            let have_mask = d.remove(b"SMask");
+            if d != dict {
+                return false;
+            }
+            match (have_mask, &mask) {
+                (None, None) => true,
+                (Some(Object::Ref(m)), Some(want)) => doc.get(m).is_ok_and(|o| o == want),
+                _ => false,
+            }
+        };
+        if let Some(&id) = self.placed_images.iter().find(|&&id| same(self, id)) {
+            return Ok(id);
+        }
+        let mut s = Stream { dict, data };
+        if let Some(m) = mask {
+            let m = self.add(m)?;
+            s.dict.insert(Name::from("SMask"), Object::Ref(m));
+        }
+        let id = self.add(Object::Stream(s))?;
+        self.placed_images.push(id);
+        Ok(id)
+    }
+
     /// Place a JPEG or PNG image on page `index` (0-based) in `rect`
     /// (displayed-page coordinates, see [`Document::redact`]). Returns the
     /// annotation's object for [`StampMode::Annotation`], else `None`.
@@ -176,12 +221,7 @@ impl Document {
         let place = [x.0 - o.0, x.1 - o.1, y.0 - o.0, y.1 - o.1, o.0, o.1];
         let ctm = concat(&orientation(img.orient), &place);
 
-        let mut dict = img.dict;
-        if let Some((sd, sdata)) = img.smask {
-            let s = self.add(stream(sd, sdata))?;
-            dict.insert(Name::from("SMask"), Object::Ref(s));
-        }
-        let im = self.add(stream(dict, img.data))?;
+        let im = self.image_object(img.dict, img.data, img.smask)?;
 
         match opts.mode {
             StampMode::Content => {
@@ -366,6 +406,51 @@ mod tests {
             panic!()
         };
         assert!(s.dict.get(b"SMask").is_some());
+    }
+
+    /// Image streams in a saved copy of `d`.
+    fn image_count(d: &Document) -> usize {
+        let d = Document::open(
+            d.save(&SaveOptions::default()).unwrap(),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        d.object_ids()
+            .into_iter()
+            .filter(|id| {
+                matches!(d.get(*id), Ok(Object::Stream(s))
+                    if s.dict.get(b"Subtype") == Some(&Object::Name(Name::from("Image"))))
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_same_image_placed_again_is_stored_once() {
+        let mut d = doc("/Resources << >>");
+        let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let ann = ImageStamp {
+            mode: StampMode::Annotation,
+            ..ImageStamp::default()
+        };
+        for opts in [ImageStamp::default(), ann, ImageStamp::default()] {
+            d.place_image(0, &png(4, 2), r, &opts).unwrap();
+        }
+        // One image and its soft mask, however often it is placed.
+        assert_eq!(image_count(&d), 2);
+        // A different picture is a new object.
+        d.place_image(0, &png(3, 2), r, &ImageStamp::default())
+            .unwrap();
+        assert_eq!(image_count(&d), 4);
+        // An object edited since it was placed is not reused.
+        let id = d.placed_images[0];
+        let Ok(Object::Stream(mut s)) = d.get(id).cloned() else {
+            panic!()
+        };
+        s.dict.insert(Name::from("Interpolate"), Object::Bool(true));
+        d.set(id, Object::Stream(s));
+        d.place_image(0, &png(4, 2), r, &ImageStamp::default())
+            .unwrap();
+        assert_eq!(image_count(&d), 6);
     }
 
     #[test]

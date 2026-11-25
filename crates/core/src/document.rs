@@ -75,6 +75,9 @@ pub struct Document {
     icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
     /// Decoded images kept between renders (D73).
     pub(crate) images: RefCell<crate::render::ImageCache>,
+    /// Image objects added by [`Document::place_image`], so placing the
+    /// same picture again reuses its object (#172).
+    pub(crate) placed_images: Vec<ObjId>,
     /// Decryption context when the source file is encrypted.
     crypt: Option<Crypt>,
     /// Identifies this document's current contents: a new, globally unique
@@ -361,6 +364,7 @@ impl Document {
             glyph_text: RefCell::default(),
             icc: RefCell::default(),
             images: RefCell::default(),
+            placed_images: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
         }
@@ -428,6 +432,7 @@ impl Document {
             glyph_text: RefCell::default(),
             icc: RefCell::default(),
             images: RefCell::default(),
+            placed_images: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
         };

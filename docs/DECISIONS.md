@@ -1100,5 +1100,30 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Speed** (native `render_bench`, the 900 tier-C image pages, median of 3, two rounds against the build before these changes): 0.25× +0.6% and +2.9%, 1.5× +1.6% and +2.8%. Power-of-two factors make some rasters larger; about 2%, within D70's ±5% noise.
 - **Size:** WASM +2,178 bytes, about 113.6 KB under D6's 2 MiB.
 
+## D83 — A placed image is stored once (#172)
+- **Problem:** `place_image` (D53) added a new image object, and soft mask, on every call. Placing one logo on every page (filemite's ImageMark) wrote one copy per page: a 1.08 MB PNG on 100 pages saved as 108 MB. A plain save doesn't merge identical objects; only compress does (D17).
+- **Fix:** the document keeps the image objects `place_image` added. A later call whose decoded image, dictionary and soft mask are identical to one of them reuses it, in both modes. Same test: 1.09 MB, and 3× faster. An object edited since it was placed (a lossy compress replacing it, `set`) no longer matches, so a new one is added. The list is per open document; nothing is shared across documents.
+- **Check:** a unit test places one PNG three times (content, annotation, content) and gets one image and one mask, a different PNG adds a pair, and an edited object isn't reused.
+
+## D84 — Render to PNG and JPEG files (#123)
+- **What:** `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)` in Rust; JS `pdf.renderPageImage(page, { type: "png" | "jpeg", quality, ...renderPage options })` returns `{ width, height, type, data }` with `type` the MIME type. A `render_file` example writes a page to either.
+- **PNG, built (D8):** no PNG crate is a dependency, and an encoder is small: 8-bit, in the pixmap's own layout (gray, gray + alpha, RGB, RGBA), each row given whichever of the five filters has the smallest sum of absolute signed bytes, deflated with the engine's level-6 zlib. CRC-32 is a 1 KB table built at compile time.
+- **JPEG, borrowed:** `jpeg-encoder`, already used by compress. Gray formats give a gray JPEG, the others RGB. Alpha is composited over white in Rust; the JS API refuses `transparent: true` with JPEG instead, since that is almost surely a mistake. Quality defaults to 85 in JS.
+- **Check:** unit tests decode every PNG format back (all filter types) and compare with the pixmap, check CRCs against known values, and check a transparent page becomes a white JPEG. Pillow 13 reads all four PNG formats and the JPEG of a corpus page at 2×. A binding test checks signatures, `IHDR`, sizes and the argument errors.
+- **Size:** WASM 1,984,216 → 1,990,148 bytes (+5.9 KB), about 107 KB under D6's 2 MiB.
+- **Left in #123:** drawing annotation appearances, which needs #122.
+
+## D85 — Inflate state reused per thread (#173)
+- **Search:** #173 (slow saves on files with many object streams) came from a benchmark log that isn't in the repo, so synthetic files were made: 20,000-page files with 10 objects per object stream, one object per stream (80,000 streams), `/Extends` chains, and a broken `startxref` that forces a rebuild scan. Open + save time grows linearly in all of them. Native, against PyMuPDF 1.26.6 (`garbage=1, use_objstms=1`): 1.29 s vs 1.00 s at one object per stream, 2.07 s vs 1.35 s with the rebuild. So no pathology was found.
+- **Cost found:** callgrind on the one-per-stream file showed 45% of instructions in `InflateState::new_boxed`, plus a zeroed 32 KiB output chunk per stream: each Flate stream allocated and initialised ~75 KB to decode a few hundred bytes.
+- **Fix:** each thread keeps one miniz `InflateState`, reset with `FullReset` (window zeroed, as new) per stream, and one zlib-rs `Inflate` (`reset`, which also forgets its window). A stream decoded inside another decode (re-entry) gets a fresh state. The output chunk is sized to the stream (8× input, 1–32 KiB, at most `cap`). The window stays zeroed so a corrupt stream that refers back past its start can't read an earlier stream's bytes: output stays deterministic, and nothing leaks between documents.
+- **Result** (native, median of 7): one per stream 1.417 → 1.209 s (−15%), rebuild 2.083 → 1.654 s (−21%), `/Extends` −12%, Quire's own object streams −11%, a classic file −5%. Saves are byte-identical. WASM timings on the test machine varied ±20% between runs of the same build, so no WASM number is claimed. WASM +843 bytes.
+- **Left in #173:** the benchmark's own slow files have to be found again to tell whether this was the cause.
+
+## D86 — Even-odd coverage without `fmod`
+- **Found by** the render benchmark (quire-bench `render-quire.mjs`, 2026-11-25). In a callgrind profile of the eight tier-C preview pages with the largest gap to MuPDF, `fmod` was 13.6% of instructions. Its one caller was the even-odd rule in `raster::fill`, `sum.abs() % 2.0` per pixel: Rust lowers float `%` to a software `fmod` natively and in WASM, which has no remainder instruction.
+- **Change:** `a − 2·floor(a/2)`. It gives the same result: halving, `floor` and doubling are exact, and the subtraction is exact by Sterbenz's lemma (for `a ≥ 2` the two operands are within a factor of two; below that, `floor` is 0).
+- **Result:** WASM, 12 tier-C preview pages, alternating builds, median of 7: 12,967 → 12,469 ms (−3.8%). Natively only about −1%: `fmod` runs many cheap instructions, so callgrind overstated it. Pixels are identical on 649 first pages (tiers A/B and 400 of tier C, 0.75×) between the two WASM builds.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

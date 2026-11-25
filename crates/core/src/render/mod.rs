@@ -18,6 +18,7 @@
 mod blend;
 mod colour;
 mod draw;
+mod encode;
 mod fonts;
 mod function;
 pub(crate) mod icc;

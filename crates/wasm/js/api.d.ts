@@ -223,6 +223,11 @@ export class Pdf implements Disposable {
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
   /**
+   * Render page `page` (0-based) as a PNG (default) or JPEG file (#123).
+   * PNG keeps `format`; JPEG is gray or RGB and can't be `transparent`.
+   */
+  renderPageImage(page: number, opts?: RenderImageOptions): RenderedImage;
+  /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
    */
@@ -310,6 +315,22 @@ export interface RenderOptions {
   background?: [number, number, number];
   /** Start from transparent (formats with alpha). */
   transparent?: boolean;
+}
+
+export interface RenderImageOptions extends RenderOptions {
+  /** Default "png". */
+  type?: "png" | "jpeg";
+  /** JPEG quality, 1–100; default 85. */
+  quality?: number;
+}
+
+export interface RenderedImage {
+  width: number;
+  height: number;
+  /** MIME type: "image/png" or "image/jpeg". */
+  type: "image/png" | "image/jpeg";
+  /** The image file. */
+  data: Uint8Array;
 }
 
 export interface RenderedPage {

@@ -333,7 +333,15 @@ const img = new ImageData(new Uint8ClampedArray(page.data.buffer, page.data.byte
 ctx.putImageData(img, 0, 0);
 ```
 
-Or encode it with any PNG encoder in Node (`pngjs`, `sharp`, …).
+Or get an image file directly:
+
+```js
+const png = pdf.renderPageImage(0, { scale: 2 });                        // PNG in `format` (rgba by default)
+const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300, quality: 80 });
+await writeFile("page1.jpg", jpg.data);                                    // { width, height, type: "image/jpeg", data }
+```
+
+PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
 
 **Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images, at the size they were drawn (up to 64 MB per document), and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 

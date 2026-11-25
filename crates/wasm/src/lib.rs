@@ -758,42 +758,57 @@ impl RawPdf {
         background: Vec<f64>,
         transparent: bool,
     ) -> Result<Vec<u8>, JsValue> {
-        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
-        let mut o = RenderOptions::default();
-        o.scale = scale;
-        o.dpi = dpi;
-        o.width = width;
-        o.height = height;
-        o.format = match format.as_str() {
-            "rgba" => PixelFormat::Rgba,
-            "rgb" => PixelFormat::Rgb,
-            "gray" => PixelFormat::Gray,
-            "graya" => PixelFormat::GrayAlpha,
-            _ => return Err(bad("format is \"rgba\", \"rgb\", \"gray\" or \"graya\"")),
-        };
-        match background.as_slice() {
-            [] => {}
-            [r, g, b] => o.background = [*r, *g, *b],
-            _ => return Err(bad("background is [r, g, b]")),
-        }
-        o.transparent = transparent;
-        o.fonts = FONTS.with(|f| f.borrow().clone());
+        let o = render_options(scale, dpi, width, height, &format, &background, transparent)?;
         let p = self
             .doc
             .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
             .map_err(js_err)?;
-        let mut head = Vec::with_capacity(12);
-        head.extend_from_slice(&p.width.to_le_bytes());
-        head.extend_from_slice(&p.height.to_le_bytes());
-        head.extend_from_slice(
-            &u32::try_from(p.format.channels())
-                .unwrap_or(4)
-                .to_le_bytes(),
-        );
+        let channels = u32::try_from(p.format.channels()).unwrap_or(4);
         // Prepend in place (one memmove) rather than copying into a new
         // buffer.
         let mut out = p.data;
-        out.splice(0..0, head);
+        out.splice(0..0, header(p.width, p.height, channels));
+        Ok(out)
+    }
+
+    /// Render page `page` as an image file (#123): `kind` is `png` or
+    /// `jpeg`, `quality` 1–100 for JPEG. Other arguments as for
+    /// `renderPage`. Returns the 12-byte header (width, height, channels of
+    /// the pixels encoded) followed by the file.
+    #[wasm_bindgen(js_name = renderPageImage)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_image(
+        &self,
+        page: u32,
+        scale: f64,
+        dpi: Option<f64>,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: String,
+        background: Vec<f64>,
+        transparent: bool,
+        kind: String,
+        quality: u8,
+    ) -> Result<Vec<u8>, JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let jpeg = match kind.as_str() {
+            "png" => false,
+            "jpeg" => true,
+            _ => return Err(bad("type is \"png\" or \"jpeg\"")),
+        };
+        let o = render_options(scale, dpi, width, height, &format, &background, transparent)?;
+        let p = self
+            .doc
+            .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
+            .map_err(js_err)?;
+        let channels = u32::try_from(p.format.channels()).unwrap_or(4);
+        let file = if jpeg {
+            p.to_jpeg(quality).map_err(js_err)?
+        } else {
+            p.to_png()
+        };
+        let mut out = header(p.width, p.height, channels);
+        out.extend_from_slice(&file);
         Ok(out)
     }
 
@@ -1372,4 +1387,47 @@ fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
         s.push('}');
     }
     s.push(']');
+}
+
+/// Width, height and channels as little-endian u32s: the 12-byte header
+/// in front of `renderPage` and `renderPageImage` output.
+fn header(width: u32, height: u32, channels: u32) -> Vec<u8> {
+    let mut head = Vec::with_capacity(12);
+    head.extend_from_slice(&width.to_le_bytes());
+    head.extend_from_slice(&height.to_le_bytes());
+    head.extend_from_slice(&channels.to_le_bytes());
+    head
+}
+
+/// `RenderOptions` from `renderPage`'s arguments.
+fn render_options(
+    scale: f64,
+    dpi: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: &str,
+    background: &[f64],
+    transparent: bool,
+) -> Result<RenderOptions, JsValue> {
+    let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+    let mut o = RenderOptions::default();
+    o.scale = scale;
+    o.dpi = dpi;
+    o.width = width;
+    o.height = height;
+    o.format = match format {
+        "rgba" => PixelFormat::Rgba,
+        "rgb" => PixelFormat::Rgb,
+        "gray" => PixelFormat::Gray,
+        "graya" => PixelFormat::GrayAlpha,
+        _ => return Err(bad("format is \"rgba\", \"rgb\", \"gray\" or \"graya\"")),
+    };
+    match background {
+        [] => {}
+        [r, g, b] => o.background = [*r, *g, *b],
+        _ => return Err(bad("background is [r, g, b]")),
+    }
+    o.transparent = transparent;
+    o.fonts = FONTS.with(|f| f.borrow().clone());
+    Ok(o)
 }
