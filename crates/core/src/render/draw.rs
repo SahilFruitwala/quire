@@ -28,6 +28,9 @@ const MAX_MESH_TRIANGLES: usize = 1 << 18;
 pub(crate) struct Mask {
     rect: IRect,
     data: Vec<u8>,
+    /// The value everywhere outside `rect`: 0 for a clip, and for a soft
+    /// mask what its backdrop gives (D89).
+    outside: u8,
 }
 
 impl Mask {
@@ -40,7 +43,17 @@ impl Mask {
             i(x0).saturating_add(i(width)),
             i(y0).saturating_add(i(height)),
         );
-        Mask { rect, data }
+        Mask {
+            rect,
+            data,
+            outside: 0,
+        }
+    }
+
+    /// The same mask with `outside` everywhere beyond its rectangle.
+    pub(crate) fn with_outside(mut self, outside: u8) -> Mask {
+        self.outside = outside;
+        self
     }
 }
 
@@ -166,7 +179,7 @@ fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
 impl Mask {
     fn at(&self, x: i32, y: i32) -> u8 {
         if x < self.rect.x0 || x >= self.rect.x1 || y < self.rect.y0 || y >= self.rect.y1 {
-            return 0;
+            return self.outside;
         }
         let (dx, dy) = (
             usize::try_from(i64::from(x).saturating_sub(i64::from(self.rect.x0))).unwrap_or(0),
@@ -357,14 +370,7 @@ impl DrawDevice {
         if bytes > max_bytes || px == usize::MAX {
             return Err(too_big("the page image", max_bytes));
         }
-        let a = background[3].clamp(0.0, 1.0);
-        let pre = |v: f64| (v.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u8;
-        let px4 = [
-            pre(background[0]),
-            pre(background[1]),
-            pre(background[2]),
-            (a * 255.0 + 0.5) as u8,
-        ];
+        let px4 = DrawDevice::backdrop(background);
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
@@ -388,6 +394,18 @@ impl DrawDevice {
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
         })
+    }
+
+    /// The premultiplied pixel a canvas filled with `background` holds.
+    pub(crate) fn backdrop(background: [f64; 4]) -> [u8; 4] {
+        let a = background[3].clamp(0.0, 1.0);
+        let pre = |v: f64| (v.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u8;
+        [
+            pre(background[0]),
+            pre(background[1]),
+            pre(background[2]),
+            (a * 255.0 + 0.5) as u8,
+        ]
     }
 
     fn full(&self) -> IRect {
@@ -471,8 +489,13 @@ impl DrawDevice {
                 base: Some(Rc::clone(s)),
             }),
             (Some(s), Some(c)) => {
-                // Anything else: their product, over the clip's area.
-                let rect = c.rect().intersect(&s.rect);
+                // Anything else: their product, over the clip's area (and
+                // only the mask's, when it is 0 beyond it).
+                let rect = if s.outside == 0 {
+                    c.rect().intersect(&s.rect)
+                } else {
+                    c.rect()
+                };
                 let mut data = Vec::new();
                 if data
                     .try_reserve_exact(rect.width().saturating_mul(rect.height()))
@@ -486,7 +509,11 @@ impl DrawDevice {
                         data.push((c.at(x, y) * f32::from(s.at(x, y)) + 0.5) as u8);
                     }
                 }
-                Some(Clip::Mask(Rc::new(Mask { rect, data })))
+                Some(Clip::Mask(Rc::new(Mask {
+                    rect,
+                    data,
+                    outside: 0,
+                })))
             }
         };
     }
@@ -1631,8 +1658,11 @@ impl DrawDevice {
             }
         });
         self.mask_bytes = self.mask_bytes.saturating_add(size);
-        self.clips
-            .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
+        self.clips.push(Some(Clip::Mask(Rc::new(Mask {
+            rect,
+            data,
+            outside: 0,
+        }))));
         self.refresh_clip();
         Ok(())
     }

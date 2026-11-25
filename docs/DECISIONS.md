@@ -1147,5 +1147,11 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Pixels:** byte-identical to D87 on 2,591 preview pages and 1,247 thumbnails. WASM 1,993,751 → 1,996,585 bytes.
 - **Result** (quire-bench `render-quire.mjs`, WASM, D87's build alongside): previews 113.1 → 103.6 s in total (geomean −4.7%); against MuPDF, tier-C image pages 1.25× → 1.18× its time, all tier-C pages 1.27× → 1.20×. Thumbnails unchanged (0.999×, still 0.75× MuPDF).
 
+## D89 — Soft masks drawn over their group's BBox only
+- **Found by** timing soft masks across tier C (first 3 pages, 1.5×, native): 69 pages draw at least one, for 2.55 s of 65 s in total. Each mask was drawn over the whole clip area, usually the page, though its group's BBox is often a small part of it: on 0000769 p2, 16 masks of 1233×1890 px for groups of about 500×470.
+- **Change:** a mask draws its group only over the clip area ∩ the group's BBox in device space (corners through `/Matrix`, the CTM and the pixel matrix, plus one pixel for the BBox clip's anti-aliased edges). The group paints nothing outside its BBox, so there the mask is the backdrop's level (`/BC`'s luminosity, or alpha 0), through `/TR`. `Mask` keeps that value as `outside`, returned beyond its rectangle; clips keep 0. Clip × mask products cover the clip's whole area when `outside` isn't 0.
+- **Pixels:** byte-identical on all 2,992 page renders of tier C's first 3 pages, at 1.5× and 0.25×. A test checks the level beyond the BBox for a white, black and mid-gray backdrop, an inverting `/TR`, and under a clip that isn't a rectangle.
+- **Result** (native, median of 5, the 69 pages, alternating builds): previews 9.45 → 8.63 s (−8.7%); soft-mask time over the corpus 2.55 → 1.76 s. Thumbnails unchanged. What's left is mostly what the groups draw, often JPEGs (0000826 p0). WASM +3.3 KB before `wasm-opt`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
