@@ -406,6 +406,9 @@ fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
 enum Conv {
     /// One component of at most 8 bits: a table by sample value.
     Table(Vec<[u8; 3]>),
+    /// DeviceRGB of at most 8 bits: each channel converts on its own, so
+    /// a table per channel.
+    Channels([Vec<u8>; 3]),
     /// Decoded components through the colour space, remembering the last
     /// pixel (flat areas repeat), and with at most 4 components of at most
     /// 8 bits, recent colours in a direct-mapped cache (photos repeat
@@ -422,6 +425,23 @@ enum Conv {
 const CACHE_SIZE: usize = 4096;
 
 fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
+    // DeviceGray and DeviceRGB inline: the same clamp and scale that
+    // `to_device` and `to_srgb` apply, without the dispatch (called per
+    // output pixel of a reduced image).
+    let unit = |v: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let byte = |v: f64| (unit(v) * 255.0 + 0.5) as u8;
+    let at = |i: usize| comps.get(i).copied().unwrap_or(0.0);
+    match cs {
+        ColourSpace::Gray => return [byte(at(0)); 3],
+        ColourSpace::Rgb => return [byte(at(0)), byte(at(1)), byte(at(2))],
+        _ => {}
+    }
     let c = cs
         .to_device(comps)
         .map_or([0.0; 3], super::colour::DeviceColour::to_srgb);
@@ -438,6 +458,22 @@ impl Conv {
                 .map(|v| to_rgb8(cs, &[d0 + v as f64 * (d1 - d0) / max]))
                 .collect();
             return Conv::Table(table);
+        }
+        if matches!(cs, ColourSpace::Rgb) && ranges.len() == 3 && bpc <= 8 {
+            let n = 1usize << bpc;
+            let channel = |k: usize| -> Vec<u8> {
+                let (d0, d1) = ranges.get(k).copied().unwrap_or((0.0, 1.0));
+                (0..n)
+                    .map(|v| {
+                        let mut c = [0.0; 3];
+                        if let Some(o) = c.get_mut(k) {
+                            *o = d0 + v as f64 * (d1 - d0) / max;
+                        }
+                        to_rgb8(cs, &c).get(k).copied().unwrap_or(0)
+                    })
+                    .collect()
+            };
+            return Conv::Channels([channel(0), channel(1), channel(2)]);
         }
         let cache = if ranges.len() <= 4 && bpc <= 8 {
             vec![(u64::MAX, [0; 3]); CACHE_SIZE]
@@ -459,6 +495,13 @@ impl Conv {
                 .and_then(|v| t.get(usize::from(*v)))
                 .copied()
                 .unwrap_or([0; 3]),
+            Conv::Channels(t) => {
+                let mut out = [0u8; 3];
+                for ((o, t), v) in out.iter_mut().zip(t).zip(px) {
+                    *o = t.get(usize::from(*v)).copied().unwrap_or(0);
+                }
+                out
+            }
             Conv::Space {
                 ranges,
                 max,
@@ -929,6 +972,45 @@ pub(crate) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The per-channel DeviceRGB tables and the inline Gray/RGB conversion
+    /// give exactly what the general colour-space path gives.
+    #[test]
+    fn fast_conversions_match_the_general_path() {
+        let general = |cs: &ColourSpace, c: &[f64]| -> [u8; 3] {
+            cs.to_device(c)
+                .map_or([0.0; 3], super::super::colour::DeviceColour::to_srgb)
+                .map(|v| (v * 255.0 + 0.5) as u8)
+        };
+        for bpc in [1usize, 2, 4, 8] {
+            let ranges = vec![(1.0, 0.0), (0.0, 1.0), (0.2, 0.8)];
+            let mut conv = Conv::new(&ColourSpace::Rgb, ranges.clone(), bpc);
+            assert!(matches!(conv, Conv::Channels(_)));
+            let max = max_value(bpc);
+            for v in 0..1u16 << bpc {
+                let px = [v, (1u16 << bpc) - 1 - v, v / 2];
+                let comps: Vec<f64> = px
+                    .iter()
+                    .zip(&ranges)
+                    .map(|(p, (d0, d1))| d0 + f64::from(*p) * (d1 - d0) / max)
+                    .collect();
+                assert_eq!(
+                    conv.rgb(&ColourSpace::Rgb, &px),
+                    general(&ColourSpace::Rgb, &comps)
+                );
+            }
+        }
+        for c in [[-0.5, 0.25, 1.5], [0.123_456, 0.999, f64::NAN], [0.5; 3]] {
+            assert_eq!(
+                to_rgb8(&ColourSpace::Rgb, &c),
+                general(&ColourSpace::Rgb, &c)
+            );
+            assert_eq!(
+                to_rgb8(&ColourSpace::Gray, &c),
+                general(&ColourSpace::Gray, &c)
+            );
+        }
+    }
 
     #[test]
     fn unpacks() {
