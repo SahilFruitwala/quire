@@ -13,6 +13,8 @@ use super::path::P;
 const BAND: usize = 16;
 /// Edge spans in a row past which `fill` visits every cell instead.
 const MAX_SPANS: usize = 64;
+/// Fill width from which `fill` walks only the columns edges touch.
+const SPARSE_WIDTH: usize = 128;
 
 /// How overlapping subpaths combine (§8.5.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +316,11 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
     let stride = w.saturating_add(2);
     let mut acc = vec![0.0f64; stride.saturating_mul(BAND)];
     let mut cov = vec![0u8; w];
+    // Narrow fills (glyphs, small shapes) take the dense walk: noting
+    // spans costs more than visiting their few cells.
+    let sparse = w >= SPARSE_WIDTH;
     let mut spans: Vec<Vec<u64>> = vec![Vec::new(); BAND];
+    let no_spans: &mut [Vec<u64>] = &mut [];
     let level = |sum: f64| -> u8 { coverage(rule, sum) };
     let mut active: Vec<Edge> = Vec::new();
     let mut next = 0usize;
@@ -337,7 +343,12 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             continue;
         }
         for e in &active {
-            accumulate(&mut acc, &mut spans, stride, t, rows, e);
+            let sp = if sparse {
+                spans.as_mut_slice()
+            } else {
+                &mut *no_spans
+            };
+            accumulate(&mut acc, sp, stride, t, rows, e);
         }
         for (r, sp) in spans.iter_mut().enumerate().take(rows) {
             let start = r.saturating_mul(stride);
@@ -351,7 +362,7 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             // frame of two subpaths touches a few columns per row.
             let mut sum = 0.0f64;
             let mut any = false;
-            if sp.len() > MAX_SPANS {
+            if !sparse || sp.len() > MAX_SPANS {
                 // Many edges in this row: visit every cell, as before.
                 for (c, a) in cov.iter_mut().zip(row.iter()) {
                     sum += *a;
