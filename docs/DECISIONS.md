@@ -1100,5 +1100,10 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Speed** (native `render_bench`, the 900 tier-C image pages, median of 3, two rounds against the build before these changes): 0.25× +0.6% and +2.9%, 1.5× +1.6% and +2.8%. Power-of-two factors make some rasters larger; about 2%, within D70's ±5% noise.
 - **Size:** WASM +2,178 bytes, about 113.6 KB under D6's 2 MiB.
 
+## D83 — A placed image is stored once (#172)
+- **Problem:** `place_image` (D53) added a new image object, and soft mask, on every call. Placing one logo on every page (filemite's ImageMark) wrote one copy per page: a 1.08 MB PNG on 100 pages saved as 108 MB. A plain save doesn't merge identical objects; only compress does (D17).
+- **Fix:** the document keeps the image objects `place_image` added. A later call whose decoded image, dictionary and soft mask are identical to one of them reuses it, in both modes. Same test: 1.09 MB, and 3× faster. An object edited since it was placed (a lossy compress replacing it, `set`) no longer matches, so a new one is added. The list is per open document; nothing is shared across documents.
+- **Check:** a unit test places one PNG three times (content, annotation, content) and gets one image and one mask, a different PNG adds a pair, and an edited object isn't reused.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
