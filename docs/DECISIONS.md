@@ -1113,5 +1113,12 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Size:** WASM 1,984,216 → 1,990,148 bytes (+5.9 KB), about 107 KB under D6's 2 MiB.
 - **Left in #123:** drawing annotation appearances, which needs #122.
 
+## D85 — Inflate state reused per thread (#173)
+- **Search:** #173 (slow saves on files with many object streams) came from a benchmark log that isn't in the repo, so synthetic files were made: 20,000-page files with 10 objects per object stream, one object per stream (80,000 streams), `/Extends` chains, and a broken `startxref` that forces a rebuild scan. Open + save time grows linearly in all of them. Native, against PyMuPDF 1.26.6 (`garbage=1, use_objstms=1`): 1.29 s vs 1.00 s at one object per stream, 2.07 s vs 1.35 s with the rebuild. So no pathology was found.
+- **Cost found:** callgrind on the one-per-stream file showed 45% of instructions in `InflateState::new_boxed`, plus a zeroed 32 KiB output chunk per stream: each Flate stream allocated and initialised ~75 KB to decode a few hundred bytes.
+- **Fix:** each thread keeps one miniz `InflateState`, reset with `FullReset` (window zeroed, as new) per stream, and one zlib-rs `Inflate` (`reset`, which also forgets its window). A stream decoded inside another decode (re-entry) gets a fresh state. The output chunk is sized to the stream (8× input, 1–32 KiB, at most `cap`). The window stays zeroed so a corrupt stream that refers back past its start can't read an earlier stream's bytes: output stays deterministic, and nothing leaks between documents.
+- **Result** (native, median of 7): one per stream 1.417 → 1.209 s (−15%), rebuild 2.083 → 1.654 s (−21%), `/Extends` −12%, Quire's own object streams −11%, a classic file −5%. Saves are byte-identical. WASM timings on the test machine varied ±20% between runs of the same build, so no WASM number is claimed. WASM +843 bytes.
+- **Left in #173:** the benchmark's own slow files have to be found again to tell whether this was the cause.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -23,16 +23,46 @@ pub enum End {
 
 const CHUNK: usize = 32 * 1024;
 
+/// Output chunk for one stream: 32 KiB, or less for a small stream (a
+/// zeroed 32 KiB buffer per stream was most of the cost of files made of
+/// many tiny object streams, #173). Deflate rarely expands data more than
+/// ~8×; past the guess the loop just takes more passes.
+fn chunk_len(input: usize, cap: usize) -> usize {
+    input.saturating_mul(8).clamp(1024, CHUNK).min(cap.max(1))
+}
+
 /// zlib-rs decoding of a zlib stream. Agrees with `miniz_format` on valid
 /// and truncated streams; on corrupt data it can stop earlier (it is
 /// stricter, e.g. about distances before the start of the output), so
 /// `inflate_capped` redoes those with miniz.
 #[cfg(feature = "zlib-rs")]
 fn zlib_rs_format(input: &[u8], cap: usize) -> (Vec<u8>, End) {
-    use zlib_rs::{Inflate, InflateFlush, Status};
-    let mut state = Inflate::new(true, 15);
+    use std::cell::RefCell;
+    use zlib_rs::Inflate;
+    thread_local! {
+        static STATE: RefCell<Option<Box<Inflate>>> = const { RefCell::new(None) };
+    }
+    STATE.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => {
+            let state = match slot.as_mut() {
+                Some(s) => {
+                    s.reset(true);
+                    s
+                }
+                None => slot.insert(Box::new(Inflate::new(true, 15))),
+            };
+            zlib_rs_run(state, input, cap)
+        }
+        Err(_) => zlib_rs_run(&mut Inflate::new(true, 15), input, cap),
+    })
+}
+
+/// [`zlib_rs_format`] with a fresh or reset `state`.
+#[cfg(feature = "zlib-rs")]
+fn zlib_rs_run(state: &mut zlib_rs::Inflate, input: &[u8], cap: usize) -> (Vec<u8>, End) {
+    use zlib_rs::{InflateFlush, Status};
     let mut out = Vec::new();
-    let mut chunk = vec![0u8; CHUNK];
+    let mut chunk = vec![0u8; chunk_len(input.len(), cap)];
     let mut rest = input;
     loop {
         let (in0, out0) = (state.total_in(), state.total_out());
@@ -59,13 +89,37 @@ fn zlib_rs_format(input: &[u8], cap: usize) -> (Vec<u8>, End) {
     }
 }
 
+/// Decodes with a per-thread `InflateState`, fully reset (as new, its
+/// window zeroed) for each stream. Allocating and initialising a fresh one
+/// (~43 KB) cost more than decoding the small streams of a file with tens
+/// of thousands of object streams (#173).
 fn miniz_format(input: &[u8], format: DataFormat, cap: usize) -> (Vec<u8>, End) {
-    let mut state = InflateState::new_boxed(format);
+    use miniz_oxide::inflate::stream::FullReset;
+    use std::cell::RefCell;
+    thread_local! {
+        static STATE: RefCell<Option<Box<InflateState>>> = const { RefCell::new(None) };
+    }
+    STATE.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => {
+            let state = match slot.as_mut() {
+                Some(s) => {
+                    s.reset_as(FullReset(format));
+                    s
+                }
+                None => slot.insert(InflateState::new_boxed(format)),
+            };
+            miniz_run(state, input, cap)
+        }
+        Err(_) => miniz_run(&mut InflateState::new_boxed(format), input, cap),
+    })
+}
+
+fn miniz_run(state: &mut InflateState, input: &[u8], cap: usize) -> (Vec<u8>, End) {
     let mut out = Vec::new();
-    let mut chunk = vec![0u8; CHUNK];
+    let mut chunk = vec![0u8; chunk_len(input.len(), cap)];
     let mut rest = input;
     loop {
-        let r = inflate(&mut state, rest, &mut chunk, MZFlush::None);
+        let r = inflate(state, rest, &mut chunk, MZFlush::None);
         rest = rest.get(r.bytes_consumed..).unwrap_or_default();
 
         let room = cap.saturating_sub(out.len());
@@ -115,6 +169,39 @@ pub fn inflate_capped(input: &[u8], cap: usize) -> (Vec<u8>, End) {
 mod tests {
     use super::*;
     use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
+
+    /// The per-thread decoder state is reset between streams: a stream
+    /// decodes the same after a corrupt, truncated or capped one as on its
+    /// own, and a corrupt stream can't pick up an earlier stream's bytes
+    /// (#173).
+    #[test]
+    fn reused_state_is_as_new() {
+        let secret = compress_to_vec_zlib(&b"secret ".repeat(5000), 6);
+        let small = compress_to_vec_zlib(b"BT /F1 12 Tf (x) Tj ET", 6);
+        // A back-reference 100 bytes before the start of the output.
+        let far = [0x78, 0x9c, 0x63, 0x00, 0x00, 0xff, 0xff, 0x0b, 0x00];
+        let alone: Vec<_> = [&small[..], &far[..], &secret[..secret.len() / 2]]
+            .iter()
+            .map(|s| inflate_capped(s, usize::MAX))
+            .collect();
+        for _ in 0..3 {
+            inflate_capped(&secret, usize::MAX);
+            inflate_capped(&secret, 100);
+            inflate_capped(&secret[..secret.len() / 2], usize::MAX);
+            assert_eq!(inflate_capped(&small, usize::MAX), alone[0]);
+            let f = inflate_capped(&far, usize::MAX);
+            assert_eq!(f, alone[1]);
+            assert!(!f.0.windows(6).any(|w| w == b"secret"));
+            assert_eq!(
+                inflate_capped(&secret[..secret.len() / 2], usize::MAX),
+                alone[2]
+            );
+        }
+        assert_eq!(
+            inflate_capped(&small, usize::MAX).0,
+            b"BT /F1 12 Tf (x) Tj ET"
+        );
+    }
 
     #[test]
     fn round_trip_and_cap() {
