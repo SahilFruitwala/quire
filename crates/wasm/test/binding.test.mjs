@@ -181,6 +181,14 @@ test("compress: save option and one-shot, valid and never larger", () => {
   using pdf = Pdf.open(corpus("classic.pdf"));
   throwsCode(() => pdf.save({ compress: "yes" }), "invalid-argument");
   throwsCode(() => compress(corpus("classic.pdf"), { compress: false }), "invalid-argument");
+  // Levels (D92): true is level 6; 1 and 9 are valid, others aren't.
+  assert.deepEqual(pdf.save({ compress: { level: 6 } }), pdf.save({ compress: true }));
+  assert.deepEqual(pdf.save({ compress: {} }), pdf.save({ compress: true }));
+  assert.deepEqual(compress(corpus("classic.pdf"), { level: 9 }).bytes, pdf.save({ compress: { level: 9 } }));
+  for (const level of [1, 9]) Pdf.open(pdf.save({ compress: { level } }), { strict: true }).free();
+  for (const level of [0, 10, 2.5, "9"]) throwsCode(() => pdf.save({ compress: { level } }), "invalid-argument");
+  throwsCode(() => pdf.save({ compress: { lvl: 9 } }), "invalid-argument");
+  throwsCode(() => compress(corpus("classic.pdf"), { level: 0 }), "invalid-argument");
   const m = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { compress: true });
   assert.ok(m.bytes.length <= merge([corpus("classic.pdf"), corpus("objstm.pdf")]).bytes.length);
 });

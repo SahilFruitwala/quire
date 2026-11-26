@@ -114,7 +114,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D22 — Compress (lossless)
 - **API:** `SaveOptions.compress` (JS `save({ compress: true })`, one-shot `compress(data, opts)`, and `compress` in one-shot `merge` options). Default off.
-- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
+- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 (*amended by D92:* level 6 by default, chosen with `compress_level`) and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
 - **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting. (*Amended:* images in D23; TrueType font subsetting in D41.)
 - **Gate:** the corpus harness compresses every passing file and requires qpdf-clean output, identical per-page text and pixels, and size ≤ plain save. D6 measures it against MuPDF `garbage=deduplicate,compress,objstms`.
 - **Save fix (same change):** a document whose pages were recovered by scanning, or that has placeholder pages, is saved through merge so the pages are written under a fresh page tree (previously a plain save dropped them all).
@@ -1178,6 +1178,24 @@ Decided 2026-11-26.
 - **Results:** tiers A + B: 19 annotation pages, median 0.026%, max 0.585%. Tier C: 35 pages, median 0.187%, p90 0.757%, max 3.124% (0000893, whose text in substitute fonts is already 3.1% off with annotations off). With annotations off, the six tier-C pages over their limits are byte-identical to master's. Five of those (image pages 0000930 p3, 0000964 p1–2, 0000970 p1, 0000992 p2, 2.1–4.1%) already failed before this change.
 - **Size:** WASM 2,010,990 → 2,013,745 bytes (+2.8 KB).
 - **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content, and print-only rendering (the Print flag).
+
+## D92 — Compress level is an option, default 6 (#173)
+Decided 2026-11-26. Amends D22.
+- **Why:** #173 found lossless compress 30–330× slower than MuPDF on files whose images are Flate-compressed at zlib's fastest level. D22 inflates those and deflates them again at level 9, where MuPDF leaves them as they are. Quire's output is much smaller (`0000902.pdf`: 750 KB vs MuPDF's 1,847 KB), so this was a choice of level, not a bug.
+- **Option:** `SaveOptions::compress_level` (1–9; `DEFAULT_COMPRESS_LEVEL` = 6) is the miniz level for every stream compress writes: recompressed Flate streams, newly encoded unfiltered streams, and object streams. In JS, `save({ compress: { level } })` (`true` is level 6), and `level` on one-shot `compress` and `compressAsync`. The rules for which streams are recompressed don't change: streams marked default or maximum (FLEVEL ≥ 2) are still kept, and a result is still used only when it is smaller. The small-input encoder still wins on small streams when it is smaller.
+- **Measured** with Quire's encoder (`compress_bench`, native release, one run each):
+
+  | | level 9 | level 6 | level 4 | level 1 |
+  |---|---|---|---|---|
+  | tier C, 997 files: time | 22.7 s | 15.9 s | – | 10.1 s |
+  | tier C: output | 1,256.24 MB | 1,256.52 MB (+0.02%) | – | 1,264.64 MB (+0.67%) |
+  | tier B, 234 files: time | 458 ms | 331 ms | 252 ms | 260 ms |
+  | tier B: output | 9.418 MB | 9.423 MB (+0.06%) | 9.438 MB (+0.21%) | 9.607 MB (+2.0%) |
+
+  #173's slow files at 9 / 6 / 4: `0000902` 1,078 / 577 / 544 ms (750 / 823 / 929 KB), `0000355` 2,274 / 1,683 / 1,296 ms, `0000062` 3,027 / 1,792 / 1,354 ms, `0000164` 649 / 501 / 357 ms (1,035 / 1,067 / 1,143 KB). #173 estimated level 6 at 1.5–4× faster from Python's zlib; with miniz it is 1.3–1.9× on these files.
+- **Default 6:** it removes about 30% of compress time corpus-wide for 0.02–0.06% of output. Level 9 is still there for callers who want the smallest file.
+- **Not closed:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. Keeping fast-marked streams as they are would match MuPDF's speed but lose most of the size gain (0000902 would stay about 1.8 MB), so it isn't offered.
+- **Size:** WASM +107 bytes.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

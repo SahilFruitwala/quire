@@ -1,5 +1,6 @@
-//! `compress_bench <list-of-pdf-paths.txt> [iters]` — total time and size of
-//! a compress save (D22) over many files, against a plain save.
+//! `compress_bench <list-of-pdf-paths.txt> [iters] [level]` — total time and
+//! size of a compress save (D22) at zlib `level` (default 9, D92) over many
+//! files, against a plain save.
 #![allow(clippy::arithmetic_side_effects)]
 use std::time::Instant;
 
@@ -9,6 +10,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let list = std::fs::read_to_string(args.first().map_or("", String::as_str)).unwrap_or_default();
     let iters: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+    let level: u8 = args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(quire_pdf::DEFAULT_COMPRESS_LEVEL);
     let files: Vec<Vec<u8>> = list.lines().filter_map(|p| std::fs::read(p).ok()).collect();
     let (mut t_plain, mut t_comp, mut s_in, mut s_plain, mut s_comp, mut n) =
         (0.0, 0.0, 0, 0, 0, 0);
@@ -23,6 +28,7 @@ fn main() {
         s_in += data.len();
         let comp = SaveOptions {
             compress: true,
+            compress_level: level,
             ..SaveOptions::default()
         };
         for _ in 0..iters {

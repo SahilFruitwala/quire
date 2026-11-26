@@ -103,8 +103,17 @@ function saveArg(opts) {
   checkKeys(opts, SAVE_KEYS, "save option");
   const x = opts?.xref ?? "stream";
   if (x !== "stream" && x !== "classic") throw invalid("xref must be 'stream' or 'classic'");
-  const compress = opts?.compress ?? false;
-  if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
+  // compress: false/undefined = off; true = level 6; { level } = zlib
+  // level 1-9 (D92). Passed on as the level, 0 for off.
+  const c = opts?.compress ?? false;
+  let compress = 0;
+  if (c === true) compress = 6;
+  else if (c !== false) {
+    if (typeof c !== "object" || c === null) throw invalid("compress must be a boolean or { level? }");
+    checkKeys(c, ["level"], "compress option");
+    compress = c.level ?? 6;
+    if (!Number.isInteger(compress) || compress < 1 || compress > 9) throw invalid("compress.level must be an integer 1-9");
+  }
   // images: false/undefined = never touch image data; true = defaults;
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
   const incremental = opts?.incremental ?? false;
@@ -782,13 +791,14 @@ export function merge(inputs, opts) {
 /**
  * One-shot compress: open, save with `compress: true`, free. Lossless unless
  * `images` is given (lossy image recompression, D23).
- * Options are open options plus `xref` and `images`.
+ * Options are open options plus `xref`, `images`, `subsetFonts` and
+ * `level` (zlib level 1-9, default 6; D92).
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts"], "compress option");
-  const { xref, images, subsetFonts, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true, images, subsetFonts };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "level"], "compress option");
+  const { xref, images, subsetFonts, level, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: level === undefined ? true : { level }, images, subsetFonts };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -804,9 +814,9 @@ export function compress(data, opts) {
  */
 export async function compressAsync(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "workers"], "compress option");
-  const { xref, images, subsetFonts, workers, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true, images, subsetFonts };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "level", "workers"], "compress option");
+  const { xref, images, subsetFonts, level, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: level === undefined ? true : { level }, images, subsetFonts };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {

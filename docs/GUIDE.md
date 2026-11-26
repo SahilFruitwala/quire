@@ -175,8 +175,9 @@ const { bytes } = imagesToPdf(images, { pageSize: "letter" });
 ### Compress
 
 ```js
-// Lossless: Flate recompressed at the highest level, duplicates merged, images untouched
+// Lossless: Flate recompressed at zlib level 6, duplicates merged, images untouched
 pdf.save({ compress: true });
+pdf.save({ compress: { level: 9 } });   // 1 (fastest) to 9 (smallest); one-shot: compress(input, { level: 9 })
 
 // Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
@@ -186,6 +187,8 @@ pdf.save({ compress: true, images: true });   // same defaults
 import { compress, compressAsync } from "@sahilfruitwala/quire";
 const { bytes, warnings } = compress(input, { images: true, subsetFonts: true });
 ```
+
+The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output.
 
 Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 

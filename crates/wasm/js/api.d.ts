@@ -46,11 +46,12 @@ export interface OpenOptions {
 export interface SaveOptions {
   xref?: "stream" | "classic";
   /**
-   * Lossless compression: recompress Flate streams at the highest level,
-   * Flate-encode unfiltered streams and merge duplicate objects. Slower
-   * than a plain save; images are not re-encoded. Default false.
+   * Lossless compression: recompress Flate streams, Flate-encode
+   * unfiltered streams and merge duplicate objects. Slower than a plain
+   * save; images are not re-encoded. Default false. `true` uses zlib level
+   * 6; `{ level }` picks 1 (fastest) to 9 (smallest, slowest) (D92).
    */
-  compress?: boolean;
+  compress?: boolean | { level?: number };
   /**
    * With `compress`: subset embedded TrueType fonts to the glyphs the
    * document draws (D41). Glyph IDs are kept, so rendering and text
@@ -274,13 +275,13 @@ export interface MergeOptions {
 /** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 type Pt = [number, number];

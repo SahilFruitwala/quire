@@ -352,3 +352,70 @@ fn save_to_stops_at_a_sink_error() {
     // The document is unaffected.
     assert!(doc.save(&SaveOptions::default()).is_ok());
 }
+
+/// Compress writes at `compress_level` (D92): lower levels are no smaller,
+/// the default is 6, and every level decodes to the same content.
+#[test]
+fn compress_level_is_honoured() {
+    // ~200 KB of varied text, unfiltered, so compress Flate-encodes it.
+    let mut words = Vec::new();
+    let mut x: u32 = 1;
+    for _ in 0..30_000 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        words.push(format!("w{} ", (x >> 16) % 997));
+    }
+    let text = words.concat();
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R>>".to_string(),
+        format!("<</Length {}>>\nstream\n{text}\nendstream", text.len()),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size 5 /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    let doc = open(pdf);
+    let at = |level: u8| {
+        doc.save(&SaveOptions {
+            compress: true,
+            compress_level: level,
+            ..SaveOptions::default()
+        })
+        .unwrap()
+    };
+    let (l1, l6, l9) = (at(1), at(6), at(9));
+    assert!(
+        l9.len() <= l6.len() && l6.len() < l1.len(),
+        "{} {} {}",
+        l1.len(),
+        l6.len(),
+        l9.len()
+    );
+    let default = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    assert_eq!(default, l6);
+    assert_eq!(quire_pdf::DEFAULT_COMPRESS_LEVEL, 6);
+    for out in [l1, l6, l9] {
+        let d = strict(out);
+        let page = d.page_tree().unwrap().pages[0].clone();
+        assert_eq!(
+            d.page_content(&page).unwrap().trim_ascii(),
+            text.trim_ascii().as_bytes()
+        );
+    }
+}

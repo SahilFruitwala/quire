@@ -901,7 +901,7 @@ impl RawPdf {
     pub fn save_to_with_images(
         &self,
         classic: bool,
-        compress: bool,
+        compress: u8,
         image_quality: u8,
         max_dpi: u32,
         subset_fonts: bool,
@@ -910,7 +910,8 @@ impl RawPdf {
     ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
-            compress,
+            compress: compress > 0,
+            compress_level: compress.clamp(1, 9),
             images: Some(ImageOptions {
                 quality: image_quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
@@ -944,7 +945,7 @@ impl RawPdf {
     pub fn save_to(
         &self,
         classic: bool,
-        compress: bool,
+        compress: u8,
         image_quality: Option<u8>,
         max_dpi: u32,
         incremental: bool,
@@ -953,7 +954,8 @@ impl RawPdf {
     ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
             xref_stream: !classic,
-            compress,
+            compress: compress > 0,
+            compress_level: compress.clamp(1, 9),
             images: image_quality.map(|quality| ImageOptions {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),

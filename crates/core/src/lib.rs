@@ -65,7 +65,7 @@ pub use redact::{RedactOptions, Redaction};
 pub use render::{FontSet, FontSlot, PixelFormat, Pixmap, RenderCache, RenderOptions};
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
-pub use writer::{SaveOptions, Sink};
+pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 
 /// Engine version string.

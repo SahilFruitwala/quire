@@ -251,7 +251,13 @@ pub fn deflate_zlib(input: &[u8]) -> Vec<u8> {
 /// or the small-input encoder when that is smaller (level 9 can lose to
 /// it on tiny inputs, which would make compress bigger than a plain save).
 pub fn deflate_zlib_best(input: &[u8]) -> Vec<u8> {
-    let best = deflate_zlib_level(input, 9);
+    deflate_zlib_at(input, 9)
+}
+
+/// [`deflate_zlib_best`] at miniz `level` (clamped to 1–9) instead of 9:
+/// what compress writes at its chosen level (D22, D92).
+pub fn deflate_zlib_at(input: &[u8], level: u8) -> Vec<u8> {
+    let best = deflate_zlib_level(input, level.clamp(1, 9));
     if input.len() <= SMALL_INPUT {
         let small = crate::deflate_small::deflate_zlib(input);
         if small.len() < best.len() {
