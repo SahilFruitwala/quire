@@ -757,8 +757,18 @@ impl RawPdf {
         format: String,
         background: Vec<f64>,
         transparent: bool,
+        annotations: bool,
     ) -> Result<Vec<u8>, JsValue> {
-        let o = render_options(scale, dpi, width, height, &format, &background, transparent)?;
+        let o = render_options(
+            scale,
+            dpi,
+            width,
+            height,
+            &format,
+            &background,
+            transparent,
+            annotations,
+        )?;
         let p = self
             .doc
             .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
@@ -787,6 +797,7 @@ impl RawPdf {
         format: String,
         background: Vec<f64>,
         transparent: bool,
+        annotations: bool,
         kind: String,
         quality: u8,
     ) -> Result<Vec<u8>, JsValue> {
@@ -796,7 +807,16 @@ impl RawPdf {
             "jpeg" => true,
             _ => return Err(bad("type is \"png\" or \"jpeg\"")),
         };
-        let o = render_options(scale, dpi, width, height, &format, &background, transparent)?;
+        let o = render_options(
+            scale,
+            dpi,
+            width,
+            height,
+            &format,
+            &background,
+            transparent,
+            annotations,
+        )?;
         let p = self
             .doc
             .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
@@ -1400,6 +1420,7 @@ fn header(width: u32, height: u32, channels: u32) -> Vec<u8> {
 }
 
 /// `RenderOptions` from `renderPage`'s arguments.
+#[allow(clippy::too_many_arguments)]
 fn render_options(
     scale: f64,
     dpi: Option<f64>,
@@ -1408,6 +1429,7 @@ fn render_options(
     format: &str,
     background: &[f64],
     transparent: bool,
+    annotations: bool,
 ) -> Result<RenderOptions, JsValue> {
     let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
     let mut o = RenderOptions::default();
@@ -1428,6 +1450,7 @@ fn render_options(
         _ => return Err(bad("background is [r, g, b]")),
     }
     o.transparent = transparent;
+    o.annotations = annotations;
     o.fonts = FONTS.with(|f| f.borrow().clone());
     Ok(o)
 }

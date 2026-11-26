@@ -290,7 +290,7 @@ impl Document {
 
     /// The appearance to draw for widget `d` and the matrix placing it, or
     /// `None` when it is hidden or has nothing to draw.
-    fn placement(&self, d: &Dict) -> Option<(Object, [f64; 6])> {
+    pub(crate) fn placement(&self, d: &Dict) -> Option<(Object, [f64; 6])> {
         let flags = match self.get_key(d, b"F") {
             Ok(Object::Integer(f)) => *f,
             _ => 0,

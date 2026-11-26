@@ -19,7 +19,10 @@
 //     --max-transparency-diff %.
 // pdf.js colour-manages ICCBased spaces with qcms, as in browsers; the
 // icc-* fixtures (#119) are compared by exact colour, within 4 levels.
-// Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
+// Annotations (#122) are off in both for those kinds. Pages where pdf.js
+// draws annotations are compared again with them on in both, gated at
+// --max-annotation-diff % when what the page and its annotations draw is
+// one of the kinds above.
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
 // Needs: scripts/build-wasm.sh, scripts/build-fonts.py --latin-only,
@@ -51,6 +54,7 @@ const { values: args } = parseArgs({
     "max-image-diff": { type: "string", default: "2" },
     "max-shading-diff": { type: "string", default: "2" },
     "max-transparency-diff": { type: "string", default: "2" },
+    "max-annotation-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -62,6 +66,7 @@ const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const maxImageDiff = Number(args["max-image-diff"]);
 const maxShadingDiff = Number(args["max-shading-diff"]);
 const maxTransparencyDiff = Number(args["max-transparency-diff"]);
+const maxAnnotationDiff = Number(args["max-annotation-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -159,13 +164,14 @@ async function load(data, standardFonts = true) {
   }
 }
 
-async function pdfjsPixels(page, w, h) {
+async function pdfjsPixels(page, w, h, annotations = false) {
   const vp = page.getViewport({ scale: SCALE });
   const canvas = createCanvas(w, h);
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = "white";
   ctx.fillRect(0, 0, w, h);
-  await page.render({ canvas, canvasContext: ctx, viewport: vp, annotationMode: AnnotationMode.DISABLE }).promise;
+  const annotationMode = annotations ? AnnotationMode.ENABLE : AnnotationMode.DISABLE;
+  await page.render({ canvas, canvasContext: ctx, viewport: vp, annotationMode }).promise;
   return ctx.getImageData(0, 0, w, h).data;
 }
 
@@ -188,12 +194,15 @@ const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
  * `images` allows them), "shading" (any of those plus shadings or
  * patterns), "transparency" (any of those plus transparency groups, soft
  * masks or blend modes), or null (anything else; not compared).
+ * With `annotations`, the page and its annotations together, and null when
+ * pdf.js draws no annotation (#122).
  */
-async function classify(page, images) {
-  const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false, image = false, shading = false, transparency = false;
+async function classify(page, images, annotations = false) {
+  const list = await page.getOperatorList({ annotationMode: annotations ? AnnotationMode.ENABLE : AnnotationMode.DISABLE });
+  let text = false, missing = false, image = false, shading = false, transparency = false, annots = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
+    if (annotations && fn === OPS.beginAnnotation) { annots = true; continue; }
     if (notDrawn.has(fn)) {
       // Transparency groups and soft masks are drawn (#121).
       if (fn !== OPS.beginGroup) return null;
@@ -220,15 +229,16 @@ async function classify(page, images) {
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") shading = true; // pattern
     if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) transparency = true;
   }
+  if (annotations && !annots) return null;
   return transparency ? "transparency" : shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
-async function compare(bytes, doc, i, tolerance) {
+async function compare(bytes, doc, i, tolerance, annotations = false) {
   using pdf = Pdf.open(bytes);
-  const q = pdf.renderPage(i, { scale: SCALE });
+  const q = pdf.renderPage(i, { scale: SCALE, annotations });
   const page = await doc.getPage(i + 1);
-  const ref = await pdfjsPixels(page, q.width, q.height);
+  const ref = await pdfjsPixels(page, q.width, q.height, annotations);
   let n = 0;
   if (tolerance === undefined) {
     n = pixelmatch(q.data, ref, null, q.width, q.height, { threshold: 0.1 });
@@ -468,6 +478,34 @@ const fixtures = {
   }),
 };
 
+// Annotations (#122): a square whose appearance has no /Subtype, a
+// check box in state /On with a rotated /Matrix, a widget at half
+// opacity, and a hidden annotation (not drawn). Quire's /DR fallback for an
+// appearance without /Resources isn't compared: pdf.js doesn't have one.
+fixtures["annotations"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 7 0 R 10 0 R 12 0 R]>>",
+    stream("", "0.9 g 0 0 200 120 re f"),
+    "<</Type /Annot /Subtype /Square /Rect [10 10 60 110] /AP <</N 6 0 R>>>>",
+    stream("/BBox [0 0 50 100]", "1 0 0 RG 4 w 2 2 46 96 re S 0 0 1 rg 10 10 30 30 re f"),
+    "<</Type /Annot /Subtype /Widget /FT /Btn /Rect [80 20 140 100] /AS /On /AP <</N <</On 8 0 R /Off 9 0 R>>>>>>",
+    stream("/Subtype /Form /BBox [0 0 80 60] /Matrix [0 1 -1 0 0 0]", "0 0.6 0 rg 0 0 80 60 re f 1 g 10 10 20 20 re f"),
+    stream("/Subtype /Form /BBox [0 0 80 60]", "0 0 1 rg 0 0 80 60 re f"),
+    "<</Type /Annot /Subtype /Widget /Rect [150 10 190 110] /AP <</N 11 0 R>>>>",
+    stream("/Subtype /Form /BBox [0 0 40 100] /Resources <</ExtGState <</H <</ca 0.5>>>>>>", "/H gs 0 g 0 0 40 100 re f"),
+    "<</Type /Annot /Subtype /Square /F 2 /Rect [0 0 200 120] /AP <</N 6 0 R>>>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
 /** Levels per channel an ICC fixture may differ from pdf.js's qcms. */
 const ICC_TOLERANCE = 4;
 let failed = 0;
@@ -476,7 +514,7 @@ for (const [name, bytes] of Object.entries(fixtures)) {
   if (args.only && !name.includes(args.only)) continue;
   const doc = await load(bytes.slice());
   // Colour-management fixtures are compared by exact colour (#119).
-  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined);
+  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations");
   const ok = pct <= maxDiff;
   if (!ok) failed++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${name.padEnd(16)} ${pct.toFixed(3)}%`);
@@ -501,6 +539,7 @@ const kinds = {
   image: { diffs: [], over: 0, max: maxImageDiff },
   shading: { diffs: [], over: 0, max: maxShadingDiff },
   transparency: { diffs: [], over: 0, max: maxTransparencyDiff },
+  annotation: { diffs: [], over: 0, max: maxAnnotationDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
@@ -525,12 +564,15 @@ for (const f of files) {
     plain = await load(new Uint8Array(bytes), false);
   } catch { pdf.free(); continue; }
   const images = !undecoded.test(bytes.toString("latin1"));
-  for (let i = 0; i < n; i++) {
+  const pages = [];
+  for (let i = 0; i < n; i++) pages.push([i, false], [i, true]);
+  for (const [i, annotations] of pages) {
     let kind;
-    try { kind = await classify(await plain.getPage(i + 1), images); } catch { continue; }
+    try { kind = await classify(await plain.getPage(i + 1), images, annotations); } catch { continue; }
     if (!kind) continue;
+    if (annotations) kind = "annotation";
     let pct;
-    try { pct = await compare(bytes, doc, i); } catch { continue; }
+    try { pct = await compare(bytes, doc, i, undefined, annotations); } catch { continue; }
     const k = kinds[kind];
     const known = KNOWN.get(`${basename(f)} p${i + 1}`) ?? KNOWN.get(basename(f));
     if (known) {

@@ -444,6 +444,20 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
 });
 
+test("renderPage draws annotation appearances unless asked not to (#122)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 0>>\nstream\n\nendstream",
+  ]));
+  pdf.addAnnotation(0, { type: "square", rect: [10, 10, 60, 40], color: [1, 0, 0], fill: [0, 0, 1] });
+  const at = (p, x, y) => Array.from(p.data.subarray((y * 100 + x) * 4, (y * 100 + x) * 4 + 4));
+  assert.deepEqual(at(pdf.renderPage(0), 35, 25), [0, 0, 255, 255]);
+  assert.deepEqual(at(pdf.renderPage(0, { annotations: false }), 35, 25), [255, 255, 255, 255]);
+  assert.throws(() => pdf.renderPage(0, { annotations: "no" }), { code: "invalid-argument" });
+});
+
 test("renderPageImage writes PNG and JPEG files (#123)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

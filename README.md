@@ -16,7 +16,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree |
-| Rendering | `renderPage` draws text, paths, shading, and images and inline images to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
+| Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 
@@ -77,7 +77,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings and patterns are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); transparency groups, soft masks and optional content (`/OC`) are not applied yet. A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is not applied yet. A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";

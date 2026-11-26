@@ -186,6 +186,7 @@ pub(crate) fn run_page(
     dev: &mut dyn Device,
     sub_fonts: &FontSet,
     fonts: &mut FontCache,
+    annotations: bool,
 ) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -197,7 +198,10 @@ pub(crate) fn run_page(
         sub_fonts,
         masks: Vec::new(),
     };
-    let r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    let mut r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    if r.is_ok() && annotations {
+        r = it.annotations(page);
+    }
     *fonts = std::mem::take(&mut it.fonts);
     r
 }
@@ -1482,6 +1486,42 @@ impl Interp<'_> {
         }
     }
 
+    /// Draw the page's annotations over its content (#122, D91): each
+    /// one's normal appearance, as flattening places it (D31): `/AP /N`,
+    /// or its `/AS` state, mapped from its transformed `/BBox` onto
+    /// `/Rect`. Hidden and no-view annotations, and pop-ups, aren't drawn.
+    /// Widgets whose appearance has no `/Resources` use the form's `/DR`.
+    fn annotations(&mut self, page: &Page) -> Result<()> {
+        let doc = self.doc;
+        let Ok(Object::Array(annots)) = doc.get_key(&page.dict, b"Annots") else {
+            return Ok(());
+        };
+        let mut dr: Option<Option<Dict>> = None;
+        for a in annots {
+            let Ok(Object::Dict(d)) = doc.resolve(a) else {
+                continue;
+            };
+            let subtype = doc.get_key(d, b"Subtype").ok().and_then(Object::as_name);
+            if subtype == Some(b"Popup".as_slice()) {
+                continue;
+            }
+            let Some((ap, m)) = doc.placement(d) else {
+                continue;
+            };
+            let parent = if subtype == Some(b"Widget".as_slice()) {
+                dr.get_or_insert_with(|| {
+                    let acro = doc.acroform()?;
+                    doc.get_key(&acro, b"DR").ok()?.as_dict().cloned()
+                })
+                .as_ref()
+            } else {
+                None
+            };
+            self.form(&ap, parent, &GState::new(m), 0)?;
+        }
+        Ok(())
+    }
+
     /// Run a form XObject.
     fn form(
         &mut self,
@@ -1506,7 +1546,8 @@ impl Interp<'_> {
             .get(b"Subtype")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(Object::as_name);
-        if subtype != Some(b"Form") {
+        // Appearance streams often leave `/Subtype` out (#122).
+        if subtype.is_some_and(|t| t != b"Form") {
             return Ok(());
         }
         let Ok(bytes) = doc.decoded(s) else {

@@ -188,7 +188,8 @@ function renderArgs(page, opts, usage) {
     if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
     bg = opts.background;
   }
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true];
+  if (opts.annotations !== undefined && typeof opts.annotations !== "boolean") throw invalid("annotations must be true or false");
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
 }
 
 export class Pdf {
@@ -610,13 +611,13 @@ export class Pdf {
    * `width` and/or `height` to fit. `format`: "rgba" (default, ready for
    * `ImageData`), "rgb", "gray" or "graya". `background`: [r, g, b] 0–1,
    * default white; `transparent: true` leaves it clear (formats with alpha).
-   * Experimental: paths and text are drawn (#113–#116); text in fonts that
-   * aren't embedded needs substitutes from `registerFonts`. Images,
-   * shadings and annotations follow, and output will change.
+   * `annotations: false` leaves out annotations' appearances (drawn by
+   * default, #122). Experimental: text in fonts that aren't embedded needs
+   * substitutes from `registerFonts`, and output will change.
    */
   renderPage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
     const out = call(() => r.renderPage(...a));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     const w = head.getUint32(0, true), h = head.getUint32(4, true), ch = head.getUint32(8, true);
@@ -633,7 +634,7 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
     const type = opts.type ?? "png";
     if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
     const quality = opts.quality ?? 85;

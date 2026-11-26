@@ -216,9 +216,9 @@ export class Pdf implements Disposable {
    * for `new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset,
    * data.length), width, height)`), "rgb", "gray" or "graya".
    *
-   * Experimental (D62): paths and text are drawn so far. Text in fonts that
-   * aren't embedded is drawn with fonts from `registerFonts` (#116), or
-   * not at all. Images, shadings and annotations come next, and output
+   * Experimental (D62): paths, text, images, shadings, transparency and
+   * annotation appearances are drawn. Text in fonts that aren't embedded
+   * is drawn with fonts from `registerFonts` (#116), or not at all. Output
    * will change.
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
@@ -315,6 +315,11 @@ export interface RenderOptions {
   background?: [number, number, number];
   /** Start from transparent (formats with alpha). */
   transparent?: boolean;
+  /**
+   * Draw annotations' and form fields' appearances (#122); default true.
+   * Hidden and no-view annotations and pop-ups are never drawn.
+   */
+  annotations?: boolean;
 }
 
 export interface RenderImageOptions extends RenderOptions {

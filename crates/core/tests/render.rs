@@ -1304,3 +1304,52 @@ fn mask_finer_than_its_image() {
     assert_eq!(px(&p, 6, 25), [255, 255, 255, 255]);
     assert_eq!(px(&p, 31, 25), [255, 0, 0, 255]);
 }
+
+#[test]
+fn annotation_appearances() {
+    // Objects from 5: a square annotation (no `/Subtype` on its form), a
+    // widget in state /On whose form is rotated by its `/Matrix`, a widget
+    // whose appearance takes its ExtGState from the form's `/DR`, and a
+    // hidden annotation and a pop-up, neither drawn.
+    let extra = [
+        "<</Type /Annot /Subtype /Square /Rect [10 10 30 40] /AP <</N 6 0 R>>>>".to_string(),
+        stream("/BBox [0 0 1 1]", "1 0 0 rg 0 0 1 1 re f"),
+        "<</Type /Annot /Subtype /Widget /Rect [50 10 70 40] /AS /On /AP <</N <</On 8 0 R /Off 9 0 R>>>>>>"
+            .to_string(),
+        stream(
+            "/Subtype /Form /BBox [0 0 30 20] /Matrix [0 1 -1 0 0 0]",
+            "0 1 0 rg 0 0 30 20 re f",
+        ),
+        stream("/Subtype /Form /BBox [0 0 30 20]", "0 0 1 rg 0 0 30 20 re f"),
+        "<</Type /Annot /Subtype /Square /F 2 /Rect [75 5 85 45] /AP <</N 6 0 R>>>>".to_string(),
+        "<</Type /Annot /Subtype /Popup /Rect [88 5 98 45] /AP <</N 6 0 R>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /Rect [35 10 45 40] /AP <</N 13 0 R>>>>".to_string(),
+        stream("/Subtype /Form /BBox [0 0 10 30]", "/H gs 0 g 0 0 10 30 re f"),
+        "<</Fields [] /DR <</ExtGState <</H <</ca 0.5>>>>>>>>".to_string(),
+    ];
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /AcroForm 14 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 7 0 R 10 0 R 11 0 R 12 0 R]>>"
+            .to_string(),
+        stream("", ""),
+    ];
+    objs.extend_from_slice(&extra);
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    let white = [255, 255, 255, 255];
+    assert_eq!(px(&p, 20, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 9, 25), white);
+    assert_eq!(px(&p, 60, 25), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 51, 11), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 71, 25), white);
+    let gray = px(&p, 40, 25);
+    assert!((120..=135).contains(&gray[0]), "{gray:?}");
+    assert_eq!(px(&p, 80, 25), white);
+    assert_eq!(px(&p, 93, 25), white);
+
+    let mut o = RenderOptions::default();
+    o.annotations = false;
+    let p = d.render_page(0, &o).unwrap();
+    assert!(p.data.iter().all(|&b| b == 255));
+}

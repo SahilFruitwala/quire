@@ -318,12 +318,13 @@ Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A
 
 ### Render
 
-Rendering is experimental. It draws paths, text, shadings, patterns and images (including inline images) to a pixel buffer.
+Rendering is experimental. It draws paths, text, shadings, patterns, images (including inline images), transparency, and annotations and form fields as their appearance streams show them, to a pixel buffer. Hidden and no-view annotations and pop-ups aren't drawn; `annotations: false` leaves all annotations out.
 
 ```js
 const page = pdf.renderPage(0, { scale: 2 });       // 72 dpi × 2
 // or { dpi: 150 }, { width: 800 }, { height: 600 }
 // { format: "rgba" | "rgb" | "gray" | "graya", background: [1, 1, 1], transparent: true }
+// { annotations: false } draws the page content alone
 ```
 
 Result: `{ width, height, stride, format, data }`. Draw it on a canvas:
