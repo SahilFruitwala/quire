@@ -77,7 +77,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is not applied yet. A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";

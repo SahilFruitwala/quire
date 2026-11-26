@@ -19,7 +19,8 @@
 //     --max-transparency-diff %.
 // pdf.js colour-manages ICCBased spaces with qcms, as in browsers; the
 // icc-* fixtures (#119) are compared by exact colour, within 4 levels.
-// Annotations (#122) are off in both for those kinds. Pages where pdf.js
+// Optional content (/OC) is applied (D95). Annotations (#122) are off in
+// both for those kinds. Pages where pdf.js
 // draws annotations are compared again with them on in both, gated at
 // --max-annotation-diff % (or the limit of what the page draws with or
 // without them, when larger) when that is one of the kinds above.
@@ -112,8 +113,6 @@ const KNOWN = new Map([
   ["0000916.pdf", "a full-page scan reduced 2.08×: blurred by 1.5 px, Quire and pdf.js are identical; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
-  ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
-  ["utf16LE-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
 ]);
 
 /**
@@ -530,6 +529,37 @@ fixtures["generated-fields"] = (() => {
   out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
   return new Uint8Array(Buffer.from(out, "latin1"));
 })();
+// Optional content (D95): groups on and off in the default configuration,
+// marked content (nested too), a form XObject with /OC, membership
+// dictionaries with /P and /VE, and a clip set inside hidden content.
+fixtures["optional-content"] = (() => {
+  const content = "/OC /On BDC 1 0 0 rg 0 0 20 120 re f EMC /OC /Off BDC 1 0 0 rg 20 0 20 120 re f EMC " +
+    "/OC /Off BDC /Span BMC 1 0 0 rg 40 0 20 120 re f EMC EMC /Fm Do " +
+    "/OC /All BDC 1 0 0 rg 80 0 20 120 re f EMC /OC /Any BDC 1 0 0 rg 100 0 20 120 re f EMC " +
+    "/OC /NotOff BDC 1 0 0 rg 120 0 20 120 re f EMC /OC /AndBoth BDC 1 0 0 rg 140 0 20 120 re f EMC " +
+    "q /OC /Off BDC 160 0 40 60 re W n EMC 0 0.6 0 rg 160 0 40 120 re f Q";
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R 6 0 R] /D <</OFF [6 0 R]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Resources <</Properties <</On 5 0 R /Off 6 0 R /All 8 0 R /Any 9 0 R /NotOff 10 0 R /AndBoth 11 0 R>> /XObject <</Fm 7 0 R>>>>>>",
+    stream("", content),
+    "<</Type /OCG /Name (on)>>",
+    "<</Type /OCG /Name (off)>>",
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /OC 6 0 R", "1 0 0 rg 60 0 20 120 re f"),
+    "<</Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOn>>",
+    "<</Type /OCMD /OCGs [5 0 R 6 0 R]>>",
+    "<</Type /OCMD /VE [/Not 6 0 R]>>",
+    "<</Type /OCMD /VE [/And 5 0 R 6 0 R]>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
 /** Fixtures gated above --max-diff, with the reason next to the fixture. */
 const FIXTURE_LIMITS = { "generated-fields": 3 };
 

@@ -1395,3 +1395,57 @@ fn generated_field_appearances() {
     render(&d);
     assert_eq!(d.save(&quire_pdf::SaveOptions::default()).unwrap(), before);
 }
+
+#[test]
+fn optional_content() {
+    // OCG 5 is on and 6 off in the default configuration. Strips, left to
+    // right (10 pt each): in OCG on; in OCG off; nested BMC inside off; a
+    // form whose /OC is off; OCMD AllOn [on off]; OCMD AnyOn [on off];
+    // OCMD /VE [/Not off]; OCMD /VE [/And on off]; after all of that, a
+    // plain fill; a fill under a clip set inside hidden content.
+    let content = "\
+        /OC /On BDC 1 0 0 rg 0 0 10 50 re f EMC \
+        /OC /Off BDC 1 0 0 rg 10 0 10 50 re f EMC \
+        /OC /Off BDC /Span BMC 1 0 0 rg 20 0 10 50 re f EMC EMC \
+        /Fm Do \
+        /OC /All BDC 1 0 0 rg 40 0 10 50 re f EMC \
+        /OC /Any BDC 1 0 0 rg 50 0 10 50 re f EMC \
+        /OC /NotOff BDC 1 0 0 rg 60 0 10 50 re f EMC \
+        /OC /AndBoth BDC 1 0 0 rg 70 0 10 50 re f EMC \
+        0 0 1 rg 80 0 10 50 re f \
+        q /OC /Off BDC 90 0 10 25 re W n EMC 0 1 0 rg 90 0 10 50 re f Q";
+    let doc_with = |base: &str| {
+        let objs = vec![
+            format!("<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R 6 0 R] /D <<{base}>>>>>>"),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Properties <</On 5 0 R /Off 6 0 R /All 8 0 R /Any 9 0 R /NotOff 10 0 R /AndBoth 11 0 R>> /XObject <</Fm 7 0 R>>>>>>".to_string(),
+            stream("", content),
+            "<</Type /OCG /Name (on)>>".to_string(),
+            "<</Type /OCG /Name (off)>>".to_string(),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 100 50] /OC 6 0 R", "1 0 0 rg 30 0 10 50 re f"),
+            "<</Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOn>>".to_string(),
+            "<</Type /OCMD /OCGs [5 0 R 6 0 R]>>".to_string(),
+            "<</Type /OCMD /VE [/Not 6 0 R]>>".to_string(),
+            "<</Type /OCMD /VE [/And 5 0 R 6 0 R]>>".to_string(),
+        ];
+        Document::open(build(&objs), OpenOptions::default()).unwrap()
+    };
+    let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
+    let p = render(&doc_with("/OFF [6 0 R]"));
+    let row: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(row, [red, white, white, white, white, red, red, white]);
+    assert_eq!(px(&p, 85, 25), [0, 0, 255, 255]);
+    // The clip set inside hidden content still applies: only the top half.
+    assert_eq!(px(&p, 95, 40), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 95, 10), white);
+
+    // /BaseState /OFF with /ON [5]: the same groups.
+    let p = render(&doc_with("/BaseState /OFF /ON [5 0 R]"));
+    let row2: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(row2, row);
+
+    // Nothing off: every strip is drawn.
+    let p = render(&doc_with(""));
+    let all: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(all, [red, red, red, red, red, red, white, red]);
+}

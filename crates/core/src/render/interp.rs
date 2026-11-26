@@ -25,6 +25,7 @@ use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
 use super::function::Function;
 use super::image::{self, Data};
+use super::oc::OptionalContent;
 use super::path::Path;
 use super::raster::FillRule;
 use super::shading::Shading;
@@ -197,6 +198,9 @@ pub(crate) fn run_page(
         fonts: std::mem::take(fonts),
         sub_fonts,
         masks: Vec::new(),
+        oc: OptionalContent::of(doc).map(Rc::new),
+        hidden: 0,
+        marked: Vec::new(),
     };
     let mut r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
     if r.is_ok() && annotations {
@@ -292,11 +296,20 @@ struct Interp<'a> {
     sub_fonts: &'a FontSet,
     /// Soft masks drawn so far (#121).
     masks: MaskCache,
+    /// The document's optional content (D95); `None` shows everything.
+    oc: Option<Rc<OptionalContent>>,
+    /// Hidden marked-content sections (`BDC /OC`) open around the current
+    /// operator: while above 0, nothing is painted (D95).
+    hidden: usize,
+    /// Open marked-content sections, and whether each hides its content.
+    marked: Vec<bool>,
 }
 
 impl Interp<'_> {
     fn run(&mut self, ops: &[Op], res: Option<&Dict>, start: GState, depth: usize) -> Result<()> {
         let entry_soft = start.soft.clone();
+        // Marked content doesn't span content streams.
+        let (entry_hidden, entry_marked) = (self.hidden, self.marked.len());
         let mut gs = start;
         let mut stack: Vec<GState> = Vec::new();
         let mut overflow = 0usize;
@@ -336,6 +349,8 @@ impl Interp<'_> {
         if !same_mask(gs.soft.as_ref(), entry_soft.as_ref()) {
             self.dev.set_soft_mask(entry_soft);
         }
+        self.hidden = entry_hidden;
+        self.marked.truncate(entry_marked);
         result
     }
 
@@ -533,7 +548,8 @@ impl Interp<'_> {
                         _ => None,
                     };
                     let stroke = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
-                    if !path.is_empty() {
+                    // Hidden content still clips (D95).
+                    if !path.is_empty() && self.hidden == 0 {
                         if let Some(rule) = fill {
                             match gs.paint(false) {
                                 Some(p) => self.dev.fill_path(path, rule, &gs.ctm, &p)?,
@@ -588,6 +604,7 @@ impl Interp<'_> {
                         gs.fill_pattern = pat;
                     }
                 }
+                b"sh" if self.hidden > 0 => {}
                 b"sh" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let o = res
@@ -625,6 +642,7 @@ impl Interp<'_> {
                 | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => {
                     self.text_op(op, res, depth, gs, text)?;
                 }
+                b"Do" if self.hidden > 0 => {}
                 b"Do" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let xo = res
@@ -636,10 +654,37 @@ impl Interp<'_> {
                         }
                     }
                 }
+                b"BI" if self.hidden > 0 => {}
                 b"BI" => {
                     if let Op::InlineImage(ii) = op {
                         self.inline_image(ii, res, gs)?;
                     }
+                }
+                // Marked content: `/OC` sections hide what they enclose
+                // (§8.11.3.2, D95).
+                b"BMC" => self.marked.push(false),
+                b"BDC" => {
+                    let hides = operands.first().and_then(Object::as_name)
+                        == Some(b"OC".as_slice())
+                        && self.oc.as_ref().is_some_and(|oc| {
+                            let props = match operands.get(1) {
+                                Some(Object::Name(n)) => res
+                                    .and_then(|r| dict_of(self.doc, r.get(b"Properties")))
+                                    .and_then(|p| p.get(n.as_bytes()))
+                                    .cloned(),
+                                Some(o) => Some(o.clone()),
+                                None => None,
+                            };
+                            props.is_some_and(|p| !oc.visible(self.doc, &p))
+                        });
+                    self.marked.push(hides);
+                    if hides {
+                        self.hidden = self.hidden.saturating_add(1);
+                    }
+                }
+                b"EMC" => {
+                    let hid = self.marked.pop() == Some(true);
+                    self.hidden = self.hidden.saturating_sub(usize::from(hid));
                 }
                 _ => {}
             }
@@ -792,9 +837,11 @@ impl Interp<'_> {
         let geom = &font.geom;
         let (size, th) = (gs.font_size, gs.h_scale);
         let mode = gs.render_mode;
+        // Hidden text (D95) still moves and clips.
+        let shown = self.hidden == 0;
         let (fill, stroke, clip) = (
-            matches!(mode, 0 | 2 | 4 | 6),
-            matches!(mode, 1 | 2 | 5 | 6),
+            shown && matches!(mode, 0 | 2 | 4 | 6),
+            shown && matches!(mode, 1 | 2 | 5 | 6),
             (4..=7).contains(&mode),
         );
         let draw = (fill || stroke || clip) && font.drawable() && size != 0.0;
@@ -1122,6 +1169,9 @@ impl Interp<'_> {
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
                 masks: Vec::new(),
+                oc: self.oc.clone(),
+                hidden: 0,
+                marked: Vec::new(),
             };
             // The cell's content, and its neighbours' where their bounds
             // reach into the cell.
@@ -1397,6 +1447,9 @@ impl Interp<'_> {
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
                 masks: Vec::new(),
+                oc: self.oc.clone(),
+                hidden: 0,
+                marked: Vec::new(),
             };
             let r = it.form(g, None, &GState::new(*ctm), depth);
             self.fonts = std::mem::take(&mut it.fonts);
@@ -1420,6 +1473,12 @@ impl Interp<'_> {
         let Ok(Object::Stream(s)) = doc.resolve(xo) else {
             return Ok(());
         };
+        // An XObject in a hidden optional content group (D95).
+        if let (Some(oc), Some(o)) = (&self.oc, s.dict.get(b"OC"))
+            && !oc.visible(doc, o)
+        {
+            return Ok(());
+        }
         let subtype = s
             .dict
             .get(b"Subtype")
@@ -1534,6 +1593,11 @@ impl Interp<'_> {
             };
             let subtype = doc.get_key(d, b"Subtype").ok().and_then(Object::as_name);
             if subtype == Some(b"Popup".as_slice()) {
+                continue;
+            }
+            if let (Some(oc), Some(o)) = (&self.oc, d.get(b"OC"))
+                && !oc.visible(doc, o)
+            {
                 continue;
             }
             let widget = subtype == Some(b"Widget".as_slice());

@@ -25,6 +25,7 @@ mod function;
 pub(crate) mod icc;
 mod image;
 mod interp;
+mod oc;
 mod path;
 mod raster;
 mod shading;

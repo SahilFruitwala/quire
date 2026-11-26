@@ -1177,7 +1177,7 @@ Decided 2026-11-26.
 - **Gate:** `render.mjs` still compares page content with annotations off in both renderers. A page where pdf.js's operator list (annotations enabled) holds an annotation is compared a second time with annotations on in both. It is gated at `--max-annotation-diff` (2%), or at the limit for what the page draws with or without its annotations when that is higher. An `annotations` fixture covers an appearance with no `/Subtype`, a check box in its `/On` state with a rotated `/Matrix`, a half-opaque widget and a hidden annotation: 0.000%.
 - **Results:** tiers A + B: 19 annotation pages, median 0.026%, max 0.585%. Tier C: 35 pages, median 0.187%, p90 0.757%, max 3.124% (0000893, whose text in substitute fonts is already 3.1% off with annotations off). With annotations off, the six tier-C pages over their limits are byte-identical to master's. Five of those (image pages 0000930 p3, 0000964 p1–2, 0000970 p1, 0000992 p2, 2.1–4.1%) already failed before this change.
 - **Size:** WASM 2,010,990 → 2,013,745 bytes (+2.8 KB).
-- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content, and print-only rendering (the Print flag).
+- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content (*done in D95*), and print-only rendering (the Print flag).
 
 ## D92 — Compress level is an option, default 6 (#173)
 Decided 2026-11-26. Amends D22.
@@ -1222,6 +1222,20 @@ Decided 2026-11-26. Extends D91.
 - **Against pdf.js:** pdf.js generates its own appearances. A `generated-fields` fixture is 1.9% from it, against 14.4% with no fields drawn, and is gated at 3%. The rest is layout: Quire puts text about 1 pt further in, as `fill()` does, and draws `/MK` borders heavier. Auto-sized text (`/DA` size 0) is capped at 12 pt as in `fill()`, where pdf.js fills the field's height. Of the six tier-B files with a plain-text `/NeedAppearances true`, the five whose pages pdf.js draws annotations on pass the annotation stage at 0.009–0.086%. Tier C's annotation stage is unchanged: 35 pages, median 0.187%, max 3.124%.
 - **Size:** WASM 2,013,905 → 2,020,968 bytes (+7.1 KB): the generator was only reachable from `fill` before, and is now used by rendering too.
 - **Not yet:** generated check-box and radio appearances (ZapfDingbats glyphs from `/MK /CA`), and the NoRotate and NoZoom flags.
+
+## D95 — Optional content hidden as the default configuration says
+Decided 2026-11-26.
+- **Before:** rendering ignored optional content, so layers a document turns off were drawn. Two tier-B files were on the render gate's known list for it, 28.6% from pdf.js.
+- **Configuration:** only `/OCProperties /D` is read. Groups in `/OFF` are off. With `/BaseState /OFF`, every group in `/OCGs` that isn't in `/ON` is off. `/BaseState /Unchanged` counts as on. A document without `/OCProperties` shows everything (§8.11.4.3). `/AS` usage states, `/Intent` and other configurations are ignored, as in pdf.js's default view.
+- **Visibility:** a group is visible unless it is off. A membership dictionary uses `/VE` when present (`/And`, `/Or`, `/Not`, nested up to 32 deep; deeper counts as visible), else `/OCGs` under `/P`: `AnyOn` (the default), `AllOn`, `AnyOff` or `AllOff`. Membership with no groups is visible, as is anything unrecognised.
+- **What is hidden:**
+  - `BDC /OC` marked content up to its `EMC`, with the properties named in `/Properties` or given inline. Nesting is tracked per content stream, and an unbalanced section ends with its stream.
+  - XObjects (forms and images) whose dictionary has a hidden `/OC`.
+  - Annotations whose `/OC` is hidden.
+- **Hidden means not painted.** Graphics state, clipping (`W n` inside hidden content still clips, as in pdf.js) and text positioning still apply. Paths, text, shadings, images and inline images aren't drawn, and a hidden `Do` is skipped.
+- **Gate:** the two known entries are gone. Both files are compared as image pages at 0.004%. An `optional-content` fixture covers on and off groups, nesting, a form's `/OC`, `/P`, `/VE` and a clip set inside hidden content: 0.000% from pdf.js. A unit test also checks `/BaseState /OFF` and a document with nothing off.
+- **Size:** WASM 2,020,968 → 2,028,566 bytes (+7.6 KB).
+- **Not yet:** choosing a configuration or switching groups from the API, `/AS` (print and export states), and `/OC` on a soft mask's group form (it is drawn regardless).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

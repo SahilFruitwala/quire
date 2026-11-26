@@ -364,7 +364,7 @@ registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 
 Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
 
-Known limits: CMYK uses a naive conversion (no colour management yet) and optional content (`/OC`) is not applied, so layers that should be hidden may show.
+Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JPX, JBIG2 and CCITT images aren't decoded yet, so they aren't drawn.
 
 ## Errors, warnings and limits
 
