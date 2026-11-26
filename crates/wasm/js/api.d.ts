@@ -50,8 +50,11 @@ export interface SaveOptions {
    * unfiltered streams and merge duplicate objects. Slower than a plain
    * save; images are not re-encoded. Default false. `true` uses zlib level
    * 6; `{ level }` picks 1 (fastest) to 9 (smallest, slowest) (D92).
+   * `recompressFlate: false` keeps streams that are already Flate-encoded
+   * byte for byte, as MuPDF does: much faster on files with weakly
+   * compressed images, larger output (D93).
    */
-  compress?: boolean | { level?: number };
+  compress?: boolean | { level?: number; recompressFlate?: boolean };
   /**
    * With `compress`: subset embedded TrueType fonts to the glyphs the
    * document draws (D41). Glyph IDs are kept, so rendering and text
@@ -275,13 +278,13 @@ export interface MergeOptions {
 /** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 type Pt = [number, number];

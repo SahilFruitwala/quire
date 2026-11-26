@@ -14,11 +14,13 @@ use crate::writer::{Prepared, write_object};
 /// unfiltered streams and streams whose whole filter chain is one
 /// FlateDecode are touched; predictors stay as they are (the Flate layer is
 /// recompressed around the predicted bytes). `cap` bounds inflation.
+/// Without `flate`, Flate streams are kept as they are (D93).
 pub(crate) fn recompress<'a>(
     dict: &mut Dict,
     raw: Cow<'a, [u8]>,
     cap: usize,
     level: u8,
+    flate: bool,
 ) -> Cow<'a, [u8]> {
     // External file data: the stream body is not the content.
     if dict.get(b"F").is_some_and(|f| !matches!(f, Object::Null)) {
@@ -43,7 +45,7 @@ pub(crate) fn recompress<'a>(
             raw
         }
         Some(true) => {
-            if already_well_compressed(&raw) {
+            if !flate || already_well_compressed(&raw) {
                 return raw;
             }
             let (plain, end) = inflate_capped(&raw, cap);
@@ -261,7 +263,7 @@ mod tests {
                 Object::Name(Name::from("FlateDecode")),
             );
             assert!(matches!(
-                recompress(&mut d, Cow::Borrowed(&z), usize::MAX, 9),
+                recompress(&mut d, Cow::Borrowed(&z), usize::MAX, 9, true),
                 Cow::Borrowed(_)
             ));
         }
@@ -342,7 +344,7 @@ mod tests {
     fn recompresses_only_when_smaller() {
         let text = b"BT /F1 12 Tf (Hello) Tj ET\n".repeat(200);
         let mut dict = Dict::new();
-        let out = recompress(&mut dict, Cow::Borrowed(&text[..]), usize::MAX, 9);
+        let out = recompress(&mut dict, Cow::Borrowed(&text[..]), usize::MAX, 9, true);
         assert!(out.len() < text.len());
         assert_eq!(
             dict.get(b"Filter").and_then(Object::as_name),
@@ -351,14 +353,22 @@ mod tests {
 
         let fast = miniz_oxide::deflate::compress_to_vec_zlib(&text, 1);
         let mut dict = d(&[("Filter", Object::Name(Name::from("FlateDecode")))]);
-        let out = recompress(&mut dict, Cow::Borrowed(&fast[..]), usize::MAX, 9);
-        assert!(out.len() <= fast.len());
+        let out = recompress(&mut dict, Cow::Borrowed(&fast[..]), usize::MAX, 9, true);
+        assert!(out.len() < fast.len());
+        // Kept byte for byte without `flate` (D93); unfiltered still encoded.
+        let kept = recompress(&mut dict, Cow::Borrowed(&fast[..]), usize::MAX, 9, false);
+        assert!(matches!(kept, Cow::Borrowed(b) if b == &fast[..]));
+        let mut plain = Dict::new();
+        assert!(
+            recompress(&mut plain, Cow::Borrowed(&text[..]), usize::MAX, 9, false).len()
+                < text.len()
+        );
         assert_eq!(crate::flate::inflate_capped(&out, usize::MAX).0, text);
 
         let mut dict = d(&[("Filter", Object::Name(Name::from("DCTDecode")))]);
         let jpeg = b"\xff\xd8 not really".to_vec();
         assert_eq!(
-            recompress(&mut dict, Cow::Borrowed(&jpeg[..]), usize::MAX, 9),
+            recompress(&mut dict, Cow::Borrowed(&jpeg[..]), usize::MAX, 9, true),
             &jpeg[..]
         );
     }

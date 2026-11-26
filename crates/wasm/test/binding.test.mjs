@@ -189,6 +189,12 @@ test("compress: save option and one-shot, valid and never larger", () => {
   for (const level of [0, 10, 2.5, "9"]) throwsCode(() => pdf.save({ compress: { level } }), "invalid-argument");
   throwsCode(() => pdf.save({ compress: { lvl: 9 } }), "invalid-argument");
   throwsCode(() => compress(corpus("classic.pdf"), { level: 0 }), "invalid-argument");
+  // recompressFlate: false keeps Flate streams (D93): never smaller than with it.
+  const kept = pdf.save({ compress: { recompressFlate: false } });
+  Pdf.open(kept, { strict: true }).free();
+  assert.ok(pdf.save({ compress: true }).length <= kept.length);
+  assert.deepEqual(compress(corpus("classic.pdf"), { recompressFlate: false }).bytes, kept);
+  throwsCode(() => pdf.save({ compress: { recompressFlate: "no" } }), "invalid-argument");
   const m = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { compress: true });
   assert.ok(m.bytes.length <= merge([corpus("classic.pdf"), corpus("objstm.pdf")]).bytes.length);
 });

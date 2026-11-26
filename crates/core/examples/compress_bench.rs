@@ -1,6 +1,7 @@
-//! `compress_bench <list-of-pdf-paths.txt> [iters] [level]` — total time and
-//! size of a compress save (D22) at zlib `level` (default 9, D92) over many
-//! files, against a plain save.
+//! `compress_bench <list-of-pdf-paths.txt> [iters] [level] [keep]` — total
+//! time and size of a compress save (D22) at zlib `level` (default 6, D92)
+//! over many files, against a plain save. `keep` keeps Flate streams as
+//! they are (D93).
 #![allow(clippy::arithmetic_side_effects)]
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ fn main() {
         let comp = SaveOptions {
             compress: true,
             compress_level: level,
+            recompress_flate: args.get(3).map(String::as_str) != Some("keep"),
             ..SaveOptions::default()
         };
         for _ in 0..iters {

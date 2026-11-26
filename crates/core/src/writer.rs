@@ -32,6 +32,11 @@ pub struct SaveOptions {
     /// With `compress`: the zlib level (1–9) streams are written at (D92).
     /// Lower is faster with larger output; default 6.
     pub compress_level: u8,
+    /// With `compress`: recompress streams that are already Flate-encoded
+    /// (D22). True by default. False keeps them byte for byte, as MuPDF
+    /// does: much faster on files with weakly compressed images, but
+    /// larger output (D93).
+    pub recompress_flate: bool,
     /// Lossy image recompression (D23): downsample images drawn above
     /// `max_dpi` and re-encode them as JPEG. `None` (the default) never
     /// changes image data.
@@ -55,6 +60,7 @@ impl Default for SaveOptions {
             objects_per_stream: 100,
             compress: false,
             compress_level: DEFAULT_COMPRESS_LEVEL,
+            recompress_flate: true,
             images: None,
             incremental: false,
             subset_fonts: false,
@@ -170,7 +176,7 @@ impl Document {
                             dict.insert(Name::from("Length"), int(jpeg.len()));
                             (dict, Cow::Owned(jpeg))
                         }
-                        None => self.prepare_stream(s, level)?,
+                        None => self.prepare_stream(s, level, opts.recompress_flate)?,
                     };
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
@@ -277,7 +283,7 @@ impl Document {
                 .extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
             match obj {
                 Object::Stream(st) => {
-                    let (dict, bytes) = self.prepare_stream(st, None)?;
+                    let (dict, bytes) = self.prepare_stream(st, None, false)?;
                     write_dict(&mut out.cur, &dict);
                     out.cur.extend_from_slice(b"\nstream\n");
                     out.data(bytes);
@@ -399,6 +405,7 @@ impl Document {
         &'a self,
         s: &'a Stream,
         compress: Option<u8>,
+        flate: bool,
     ) -> Result<(Dict, Cow<'a, [u8]>)> {
         let mut dict = s.dict.clone();
         let data = match &s.data {
@@ -420,7 +427,13 @@ impl Document {
             }
             _ if let Some(level) = compress => {
                 let cap = usize::try_from(self.limits().max_stream_decoded).unwrap_or(usize::MAX);
-                crate::compress::recompress(&mut dict, Cow::Borrowed(self.raw(s)?), cap, level)
+                crate::compress::recompress(
+                    &mut dict,
+                    Cow::Borrowed(self.raw(s)?),
+                    cap,
+                    level,
+                    flate,
+                )
             }
             _ => Cow::Borrowed(self.raw(s)?),
         };

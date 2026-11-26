@@ -902,6 +902,7 @@ impl RawPdf {
         &self,
         classic: bool,
         compress: u8,
+        recompress_flate: bool,
         image_quality: u8,
         max_dpi: u32,
         subset_fonts: bool,
@@ -912,6 +913,7 @@ impl RawPdf {
             xref_stream: !classic,
             compress: compress > 0,
             compress_level: compress.clamp(1, 9),
+            recompress_flate,
             images: Some(ImageOptions {
                 quality: image_quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
@@ -946,6 +948,7 @@ impl RawPdf {
         &self,
         classic: bool,
         compress: u8,
+        recompress_flate: bool,
         image_quality: Option<u8>,
         max_dpi: u32,
         incremental: bool,
@@ -956,6 +959,7 @@ impl RawPdf {
             xref_stream: !classic,
             compress: compress > 0,
             compress_level: compress.clamp(1, 9),
+            recompress_flate,
             images: image_quality.map(|quality| ImageOptions {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
