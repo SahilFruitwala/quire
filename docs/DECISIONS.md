@@ -1194,8 +1194,25 @@ Decided 2026-11-26. Amends D22.
 
   #173's slow files at 9 / 6 / 4: `0000902` 1,078 / 577 / 544 ms (750 / 823 / 929 KB), `0000355` 2,274 / 1,683 / 1,296 ms, `0000062` 3,027 / 1,792 / 1,354 ms, `0000164` 649 / 501 / 357 ms (1,035 / 1,067 / 1,143 KB). #173 estimated level 6 at 1.5–4× faster from Python's zlib; with miniz it is 1.3–1.9× on these files.
 - **Default 6:** it removes about 30% of compress time corpus-wide for 0.02–0.06% of output. Level 9 is still there for callers who want the smallest file.
-- **Not closed:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. Keeping fast-marked streams as they are would match MuPDF's speed but lose most of the size gain (0000902 would stay about 1.8 MB), so it isn't offered.
+- **Not closed by a level:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. D93 adds an opt-in that skips it.
 - **Size:** WASM +107 bytes.
+
+## D93 — Compress can keep Flate streams as they are (#173)
+Decided 2026-11-26. Amends D22 and D92.
+- **Option:** `SaveOptions::recompress_flate`, true by default. False keeps every stream that is already Flate-encoded byte for byte, as MuPDF's compress does. Compress still Flate-encodes unfiltered streams (at `compress_level`), merges duplicate objects and writes object streams. In JS, `save({ compress: { recompressFlate: false } })`, and `recompressFlate` on one-shot `compress` and `compressAsync`. `compress_bench` takes `keep`.
+- **Default stays on:** output size is what compress is for, and recompressing is where most of Quire's size lead over MuPDF on image-heavy files comes from (0000902: 823 KB vs 1,847 KB).
+- **Measured** against MuPDF 1.28.6 (PyMuPDF `garbage=3, deflate, use_objstms`), WASM in Node 24 for Quire. Each file is open + compress save, median of 3 runs. Tools were run one after another on one 4-core machine, and files either tool can't open are left out:
+
+  | tier C, 996 files | level 9 | level 6 | level 6, kept | MuPDF |
+  |---|---|---|---|---|
+  | time, total | 26.0 s | 20.7 s | 8.7 s | 18.3 s |
+  | time vs MuPDF, total / geomean | 1.42× / 1.13× | 1.13× / 1.22× | 0.48× / 0.90× | – |
+  | output | 1,256.2 MB | 1,256.5 MB | 1,264.0 MB | 1,328.8 MB |
+  | files ≥ 50 ms slower than MuPDF | 38 of 64 | 38 of 58 | 8 of 37 | – |
+
+  #173's files, kept vs level 6 vs MuPDF: `0000902` 1 / 624 / 2 ms (1,847 / 823 / 1,848 KB), `0000355` 25 / 2,145 / 27 ms, `0000062` 36 / 2,134 / 61 ms, `0000164` 19 / 701 / 46 ms (1,462 / 1,067 / 1,903 KB). Tier B (226 files) totals under half a second, too short to separate the modes from run-to-run noise. Its output is 3.2% under MuPDF's in every mode.
+- **Remaining:** in kept mode the slowest files against MuPDF take 4–22 ms, and their output is smaller than MuPDF's (0000517: 22 ms vs 4.5 ms, 591 vs 1,285 KB). That time goes on Flate-encoding unfiltered streams and merging duplicates.
+- **Size:** WASM +53 bytes.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

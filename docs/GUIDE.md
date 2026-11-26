@@ -178,6 +178,7 @@ const { bytes } = imagesToPdf(images, { pageSize: "letter" });
 // Lossless: Flate recompressed at zlib level 6, duplicates merged, images untouched
 pdf.save({ compress: true });
 pdf.save({ compress: { level: 9 } });   // 1 (fastest) to 9 (smallest); one-shot: compress(input, { level: 9 })
+pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as they are: fastest, larger
 
 // Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
@@ -188,7 +189,7 @@ import { compress, compressAsync } from "@sahilfruitwala/quire";
 const { bytes, warnings } = compress(input, { images: true, subsetFonts: true });
 ```
 
-The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output.
+The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output. `recompressFlate: false` leaves streams that are already Flate-compressed untouched, as MuPDF does. On tier C it took 58% less time than level 6, for 0.6% larger output (still 4.9% smaller than MuPDF's), and it is much faster on files with weakly compressed images.
 
 Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
