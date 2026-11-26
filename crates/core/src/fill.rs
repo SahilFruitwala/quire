@@ -529,15 +529,132 @@ impl Document {
         layout: Layout,
         selected: &[usize],
     ) -> Result<bool> {
-        let Some(wd) = self.dict_of(widget).cloned() else {
+        if self.dict_of(widget).is_none() {
             return Ok(false);
+        }
+        let Some((mut stream, lossy)) =
+            self.build_text_appearance(field, widget, lines, layout, selected)
+        else {
+            return Ok(true);
         };
+        // A new Helvetica is written as its own object.
+        if let Some(Object::Dict(fonts)) = stream.dict.get_mut(b"Resources").and_then(|r| match r {
+            Object::Dict(r) => r.get_mut(b"Font"),
+            _ => None,
+        }) {
+            let names: Vec<Name> = fonts
+                .iter()
+                .filter(|(_, v)| matches!(v, Object::Dict(_)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in names {
+                if let Some(f) = fonts.get(k.as_bytes()).cloned() {
+                    fonts.insert(k, Object::Ref(self.add(f)?));
+                }
+            }
+        }
+        let ap = self.add(Object::Stream(stream))?;
+        self.update(widget, |d| {
+            let mut apd = Dict::new();
+            apd.insert(Name::from("N"), Object::Ref(ap));
+            d.insert(Name::from("AP"), Object::Dict(apd));
+        });
+        Ok(lossy)
+    }
+
+    /// The appearance a viewer would generate for text or choice field
+    /// `field`'s widget `widget` from its current value, for rendering
+    /// fields without one or under `/NeedAppearances` (#122, D94). `None`
+    /// for other kinds of field, or a widget without a usable `/Rect`.
+    pub(crate) fn generated_appearance(&self, field: ObjId, widget: ObjId) -> Option<Stream> {
+        let kind = self.field_kind(field);
+        let ff = self.inherited_int(field, b"Ff").unwrap_or(0);
+        let value = self.inherited(field, b"V");
+        let first = |v: &Object| match self.resolve(v).ok()? {
+            Object::Array(a) => a.first().and_then(|x| self.text_of(x)),
+            other => self.text_of(other),
+        };
+        let (lines, layout, selected) = match kind {
+            FieldKind::Text => {
+                let s = value.as_ref().and_then(first).unwrap_or_default();
+                let shown = if ff & FF_PASSWORD != 0 {
+                    "*".repeat(s.chars().count())
+                } else {
+                    s
+                };
+                let layout = if ff & FF_COMB != 0 {
+                    Layout::Comb(self.inherited_int(field, b"MaxLen").unwrap_or(0))
+                } else if ff & FF_MULTILINE != 0 {
+                    Layout::Multi
+                } else {
+                    Layout::Single
+                };
+                (vec![shown], layout, Vec::new())
+            }
+            FieldKind::ComboBox => {
+                let opts = self.choice_options(field);
+                let v = value.as_ref().and_then(first).unwrap_or_default();
+                let shown = opts
+                    .iter()
+                    .find(|(e, _)| *e == v)
+                    .map_or(v.clone(), |(_, d)| d.clone());
+                (vec![shown], Layout::Single, Vec::new())
+            }
+            FieldKind::ListBox => {
+                let opts = self.choice_options(field);
+                let mut picked: Vec<usize> = match self.inherited(field, b"I") {
+                    Some(Object::Array(i)) => i
+                        .iter()
+                        .filter_map(|x| match x {
+                            Object::Integer(n) => usize::try_from(*n).ok(),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if picked.is_empty() {
+                    let values: Vec<String> = match value.as_ref().map(|v| self.resolve(v)) {
+                        Some(Ok(Object::Array(a))) => {
+                            a.iter().filter_map(|x| self.text_of(x)).collect()
+                        }
+                        Some(Ok(other)) => self.text_of(other).into_iter().collect(),
+                        _ => Vec::new(),
+                    };
+                    picked = opts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (e, _))| values.contains(e))
+                        .map(|(i, _)| i)
+                        .collect();
+                }
+                let lines = opts.into_iter().map(|(_, d)| d).collect();
+                (lines, Layout::List, picked)
+            }
+            _ => return None,
+        };
+        self.build_text_appearance(field, widget, &lines, layout, &selected)
+            .map(|(s, _)| s)
+    }
+
+    /// Build a normal appearance for a text-like widget: the stream (a new
+    /// Helvetica, when `/DR` has no font for `/DA`, as a direct dictionary)
+    /// and whether the value could not be shown exactly. `None` without a
+    /// usable `/Rect`.
+    fn build_text_appearance(
+        &self,
+        field: ObjId,
+        widget: ObjId,
+        lines: &[String],
+        layout: Layout,
+        selected: &[usize],
+    ) -> Option<(Stream, bool)> {
+        let wd = self.dict_of(widget)?.clone();
         let rect = match self.get_key(&wd, b"Rect") {
             Ok(Object::Array(r)) => r.iter().filter_map(num_of).collect::<Vec<f64>>(),
             _ => Vec::new(),
         };
         let [x0, y0, x1, y1] = rect.as_slice() else {
-            return Ok(true);
+            return None;
         };
         let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
         let acro = self.acroform().unwrap_or_default();
@@ -585,7 +702,7 @@ impl Document {
                     Name::from("Encoding"),
                     Object::Name(Name::from("WinAnsiEncoding")),
                 );
-                Object::Ref(self.add(Object::Dict(fd))?)
+                Object::Dict(fd)
             }
         };
         let mono = base.starts_with(b"Courier");
@@ -791,19 +908,14 @@ impl Document {
             ]),
         );
         sd.insert(Name::from("Resources"), Object::Dict(res));
-        let ap = self.add(Object::Stream(Stream {
+        let stream = Stream {
             dict: sd,
             data: StreamData::Owned {
                 bytes: body.into_bytes(),
                 encoded: false,
             },
-        }))?;
-        self.update(widget, |d| {
-            let mut apd = Dict::new();
-            apd.insert(Name::from("N"), Object::Ref(ap));
-            d.insert(Name::from("AP"), Object::Dict(apd));
-        });
-        Ok(lossy)
+        };
+        Some((stream, lossy))
     }
 }
 

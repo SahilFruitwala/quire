@@ -1177,7 +1177,7 @@ Decided 2026-11-26.
 - **Gate:** `render.mjs` still compares page content with annotations off in both renderers. A page where pdf.js's operator list (annotations enabled) holds an annotation is compared a second time with annotations on in both. It is gated at `--max-annotation-diff` (2%), or at the limit for what the page draws with or without its annotations when that is higher. An `annotations` fixture covers an appearance with no `/Subtype`, a check box in its `/On` state with a rotated `/Matrix`, a half-opaque widget and a hidden annotation: 0.000%.
 - **Results:** tiers A + B: 19 annotation pages, median 0.026%, max 0.585%. Tier C: 35 pages, median 0.187%, p90 0.757%, max 3.124% (0000893, whose text in substitute fonts is already 3.1% off with annotations off). With annotations off, the six tier-C pages over their limits are byte-identical to master's. Five of those (image pages 0000930 p3, 0000964 p1–2, 0000970 p1, 0000992 p2, 2.1–4.1%) already failed before this change.
 - **Size:** WASM 2,010,990 → 2,013,745 bytes (+2.8 KB).
-- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content, and print-only rendering (the Print flag).
+- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content, and print-only rendering (the Print flag).
 
 ## D92 — Compress level is an option, default 6 (#173)
 Decided 2026-11-26. Amends D22.
@@ -1213,6 +1213,15 @@ Decided 2026-11-26. Amends D22 and D92.
   #173's files, kept vs level 6 vs MuPDF: `0000902` 1 / 624 / 2 ms (1,847 / 823 / 1,848 KB), `0000355` 25 / 2,145 / 27 ms, `0000062` 36 / 2,134 / 61 ms, `0000164` 19 / 701 / 46 ms (1,462 / 1,067 / 1,903 KB). Tier B (226 files) totals under half a second, too short to separate the modes from run-to-run noise. Its output is 3.2% under MuPDF's in every mode.
 - **Remaining:** in kept mode the slowest files against MuPDF take 4–22 ms, and their output is smaller than MuPDF's (0000517: 22 ms vs 4.5 ms, 591 vs 1,285 KB). That time goes on Flate-encoding unfiltered streams and merging duplicates.
 - **Size:** WASM +53 bytes.
+
+## D94 — Field appearances generated for rendering (#122)
+Decided 2026-11-26. Extends D91.
+- **What:** a text field, combo box or list box widget gets an appearance generated from its current value when it has none, or always when the AcroForm sets `/NeedAppearances true`, as viewers do. Check boxes, radio buttons and push buttons keep their own appearance (with none, nothing is drawn). Hidden and no-view widgets stay undrawn.
+- **Same generator as filling (D28):** `fill.rs`'s appearance builder is split from the code that stores it, so rendering reads the document without changing it. The layout is shared: `/DA` font, size and colour, `/Q` alignment, `/MK` background and border, comb, multi-line and list layouts, password masking. A new Helvetica is a direct font dictionary while rendering, and still its own object when filling. Filling's output is byte-identical to before (checked on two corpus forms against `master`).
+- **Values:** text from `/V`; combo boxes show the option's display text; list boxes highlight `/I`, else the options matching `/V`.
+- **Against pdf.js:** pdf.js generates its own appearances. A `generated-fields` fixture is 1.9% from it, against 14.4% with no fields drawn, and is gated at 3%. The rest is layout: Quire puts text about 1 pt further in, as `fill()` does, and draws `/MK` borders heavier. Auto-sized text (`/DA` size 0) is capped at 12 pt as in `fill()`, where pdf.js fills the field's height. Of the six tier-B files with a plain-text `/NeedAppearances true`, the five whose pages pdf.js draws annotations on pass the annotation stage at 0.009–0.086%.
+- **Size:** WASM 2,013,905 → 2,020,968 bytes (+7.1 KB): the generator was only reachable from `fill` before, and is now used by rendering too.
+- **Not yet:** generated check-box and radio appearances (ZapfDingbats glyphs from `/MK /CA`), and the NoRotate and NoZoom flags.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

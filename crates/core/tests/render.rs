@@ -1353,3 +1353,45 @@ fn annotation_appearances() {
     let p = d.render_page(0, &o).unwrap();
     assert!(p.data.iter().all(|&b| b == 255));
 }
+
+#[test]
+fn generated_field_appearances() {
+    // A text field with no /AP and a red /MK background; a combo box whose
+    // stale green /AP is replaced only under /NeedAppearances; a hidden
+    // text field (not drawn); a check box without /AP (nothing to draw).
+    let build_doc = |need: bool| {
+        let objs = vec![
+            format!("<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 8 0 R 9 0 R] /DA (/Helv 0 Tf 0 g) /NeedAppearances {need}>>>>"),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 6 0 R 8 0 R 9 0 R]>>"
+                .to_string(),
+            stream("", ""),
+            "<</Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Hi) /Rect [10 10 30 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+            "<</Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (b) /Opt [(x) (y)] /V (x) /Rect [40 10 60 40] /MK <</BG [0 0 1]>> /AP <</N 7 0 R>>>>"
+                .to_string(),
+            stream("/BBox [0 0 20 30]", "0 1 0 rg 0 0 20 30 re f"),
+            "<</Type /Annot /Subtype /Widget /FT /Tx /T (c) /F 2 /Rect [65 10 75 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+            "<</Type /Annot /Subtype /Widget /FT /Btn /T (d) /V /Yes /AS /Yes /Rect [80 10 95 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+        ];
+        Document::open(build(&objs), OpenOptions::default()).unwrap()
+    };
+    let white = [255, 255, 255, 255];
+    let p = render(&build_doc(false));
+    assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]); // generated: no /AP
+    assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]); // its own /AP
+    assert_eq!(px(&p, 70, 25), white);
+    assert_eq!(px(&p, 88, 25), white);
+    let p = render(&build_doc(true));
+    assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 12), [0, 0, 255, 255]); // regenerated
+    assert_eq!(px(&p, 70, 25), white);
+    assert_eq!(px(&p, 88, 25), white);
+    // Rendering doesn't change the document.
+    let d = build_doc(true);
+    let before = d.save(&quire_pdf::SaveOptions::default()).unwrap();
+    render(&d);
+    assert_eq!(d.save(&quire_pdf::SaveOptions::default()).unwrap(), before);
+}

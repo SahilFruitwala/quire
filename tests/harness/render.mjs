@@ -506,6 +506,33 @@ fixtures["annotations"] = (() => {
   return new Uint8Array(Buffer.from(out, "latin1"));
 })();
 
+// Generated field appearances (D94): /NeedAppearances with a text field,
+// a combo box and a right-aligned text field. Quire lays text out as
+// `fill()` does, about 1 pt from where pdf.js puts it, with a heavier
+// border: 1.9% apart, against 14.4% with no fields drawn. Gated at
+// FIXTURE_LIMITS' 3%.
+fixtures["generated-fields"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R] /NeedAppearances true /DA (/Helv 0 Tf 0 g) /DR <</Font <</Helv 8 0 R>>>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R]>>",
+    stream("", ""),
+    "<</Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada Lovelace) /DA (/Helv 12 Tf 0 0 0.6 rg) /Rect [10 80 190 100] /MK <</BG [0.9 0.9 1] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (plan) /Opt [[(p) (Pro)] [(f) (Free)]] /V (p) /DA (/Helv 10 Tf 0 g) /Rect [10 50 100 70]>>",
+    "<</Type /Annot /Subtype /Widget /FT /Tx /T (n) /Q 2 /V (42) /DA (/Helv 12 Tf 0 g) /Rect [110 50 190 70]>>",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+/** Fixtures gated above --max-diff, with the reason next to the fixture. */
+const FIXTURE_LIMITS = { "generated-fields": 3 };
+
 /** Levels per channel an ICC fixture may differ from pdf.js's qcms. */
 const ICC_TOLERANCE = 4;
 let failed = 0;
@@ -514,8 +541,8 @@ for (const [name, bytes] of Object.entries(fixtures)) {
   if (args.only && !name.includes(args.only)) continue;
   const doc = await load(bytes.slice());
   // Colour-management fixtures are compared by exact colour (#119).
-  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations");
-  const ok = pct <= maxDiff;
+  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations" || name === "generated-fields");
+  const ok = pct <= (FIXTURE_LIMITS[name] ?? maxDiff);
   if (!ok) failed++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${name.padEnd(16)} ${pct.toFixed(3)}%`);
   await doc.loadingTask.destroy();

@@ -238,6 +238,27 @@ fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
     }
 }
 
+/// Whether annotation `d` is hidden or no-view (`/F` bits 2 and 6).
+fn hidden(doc: &Document, d: &Dict) -> bool {
+    matches!(doc.get_key(d, b"F"), Ok(Object::Integer(f)) if f & 0b10_0010 != 0)
+}
+
+/// The lower-left corner of annotation `d`'s `/Rect`.
+fn rect_origin(doc: &Document, d: &Dict) -> Option<(f64, f64)> {
+    let Ok(Object::Array(r)) = doc.get_key(d, b"Rect") else {
+        return None;
+    };
+    let n: Vec<f64> = r
+        .iter()
+        .filter_map(|v| number(doc.resolve(v).ok()?))
+        .collect();
+    let [x0, y0, x1, y1] = n.as_slice() else {
+        return None;
+    };
+    let (x, y) = (x0.min(*x1), y0.min(*y1));
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// What a pattern paints through.
 enum Through<'p> {
     Fill(&'p Path, FillRule),
@@ -1491,12 +1512,22 @@ impl Interp<'_> {
     /// or its `/AS` state, mapped from its transformed `/BBox` onto
     /// `/Rect`. Hidden and no-view annotations, and pop-ups, aren't drawn.
     /// Widgets whose appearance has no `/Resources` use the form's `/DR`.
+    /// Text and choice widgets without an appearance, or all of them under
+    /// `/NeedAppearances`, get one generated from their value (D94).
     fn annotations(&mut self, page: &Page) -> Result<()> {
         let doc = self.doc;
         let Ok(Object::Array(annots)) = doc.get_key(&page.dict, b"Annots") else {
             return Ok(());
         };
-        let mut dr: Option<Option<Dict>> = None;
+        let acro = doc.acroform();
+        let dr = acro
+            .as_ref()
+            .and_then(|a| doc.get_key(a, b"DR").ok()?.as_dict().cloned());
+        let need = acro
+            .as_ref()
+            .is_some_and(|a| matches!(doc.get_key(a, b"NeedAppearances"), Ok(Object::Bool(true))));
+        // Widget → its terminal field, built on first use.
+        let mut fields: Option<HashMap<ObjId, ObjId>> = None;
         for a in annots {
             let Ok(Object::Dict(d)) = doc.resolve(a) else {
                 continue;
@@ -1505,19 +1536,37 @@ impl Interp<'_> {
             if subtype == Some(b"Popup".as_slice()) {
                 continue;
             }
-            let Some((ap, m)) = doc.placement(d) else {
-                continue;
+            let widget = subtype == Some(b"Widget".as_slice());
+            let placed = doc.placement(d);
+            let generated = match (widget, a.as_ref_id()) {
+                (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
+                    let map = fields.get_or_insert_with(|| {
+                        let mut m = HashMap::new();
+                        for f in doc.locate_fields().unwrap_or_default() {
+                            for w in f.widgets {
+                                m.insert(w, f.id);
+                            }
+                        }
+                        m
+                    });
+                    match map.get(&id) {
+                        Some(field) if !hidden(doc, d) => doc
+                            .generated_appearance(*field, id)
+                            .zip(rect_origin(doc, d)),
+                        _ => None,
+                    }
+                }
+                _ => None,
             };
-            let parent = if subtype == Some(b"Widget".as_slice()) {
-                dr.get_or_insert_with(|| {
-                    let acro = doc.acroform()?;
-                    doc.get_key(&acro, b"DR").ok()?.as_dict().cloned()
-                })
-                .as_ref()
-            } else {
-                None
-            };
-            self.form(&ap, parent, &GState::new(m), 0)?;
+            let parent = if widget { dr.as_ref() } else { None };
+            match (generated, placed) {
+                (Some((s, (x, y))), _) => {
+                    let m = [1.0, 0.0, 0.0, 1.0, x, y];
+                    self.form(&Object::Stream(s), parent, &GState::new(m), 0)?;
+                }
+                (None, Some((ap, m))) => self.form(&ap, parent, &GState::new(m), 0)?,
+                (None, None) => {}
+            }
         }
         Ok(())
     }
