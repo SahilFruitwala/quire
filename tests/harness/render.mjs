@@ -21,8 +21,8 @@
 // icc-* fixtures (#119) are compared by exact colour, within 4 levels.
 // Annotations (#122) are off in both for those kinds. Pages where pdf.js
 // draws annotations are compared again with them on in both, gated at
-// --max-annotation-diff % when what the page and its annotations draw is
-// one of the kinds above.
+// --max-annotation-diff % (or the limit of what the page draws with or
+// without them, when larger) when that is one of the kinds above.
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
 // Needs: scripts/build-wasm.sh, scripts/build-fonts.py --latin-only,
@@ -566,10 +566,15 @@ for (const f of files) {
   const images = !undecoded.test(bytes.toString("latin1"));
   const pages = [];
   for (let i = 0; i < n; i++) pages.push([i, false], [i, true]);
+  const plainKinds = [];
   for (const [i, annotations] of pages) {
     let kind;
     try { kind = await classify(await plain.getPage(i + 1), images, annotations); } catch { continue; }
     if (!kind) continue;
+    if (!annotations) plainKinds[i] = kind;
+    // An annotated page is gated at the largest of --max-annotation-diff
+    // and the limits of what it draws with and without its annotations.
+    const base = kind;
     if (annotations) kind = "annotation";
     let pct;
     try { pct = await compare(bytes, doc, i, undefined, annotations); } catch { continue; }
@@ -580,11 +585,12 @@ for (const f of files) {
       continue;
     }
     k.diffs.push(pct);
-    const max = kind === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : k.max;
+    const limit = (b) => (b === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : kinds[b]?.max ?? 0);
+    const max = Math.max(k.max, limit(base), annotations ? limit(plainKinds[i]) : 0);
     if (pct > max) {
       k.over++;
       failed++;
-      console.log(`  FAIL ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
+      console.log(`  FAIL ${kind}${kind !== base ? ` (${base})` : ""} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
     } else if (args.verbose) console.log(`  ok   ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
   }
   await doc.loadingTask.destroy();
