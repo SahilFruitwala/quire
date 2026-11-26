@@ -1233,7 +1233,7 @@ Decided 2026-11-26.
   - XObjects (forms and images) whose dictionary has a hidden `/OC`.
   - Annotations whose `/OC` is hidden.
 - **Hidden means not painted.** Graphics state, clipping (`W n` inside hidden content still clips, as in pdf.js) and text positioning still apply. Paths, text, shadings, images and inline images aren't drawn, and a hidden `Do` is skipped.
-- **Gate:** the two known entries are gone. Both files are compared as image pages at 0.004%. An `optional-content` fixture covers on and off groups, nesting, a form's `/OC`, `/P`, `/VE` and a clip set inside hidden content: 0.000% from pdf.js. A unit test also checks `/BaseState /OFF` and a document with nothing off.
+- **Gate:** the two known entries are gone. Both files are compared as image pages at 0.004%. An `optional-content` fixture covers on and off groups, nesting, a form's `/OC`, `/P`, `/VE` and a clip set inside hidden content: 0.000% from pdf.js. A unit test also checks `/BaseState /OFF` and a document with nothing off. On tier C one page changes, closer to pdf.js (0000489 p1, 0.653% → 0.342%), and every other result is identical.
 - **Size:** WASM 2,020,968 → 2,028,566 bytes (+7.6 KB).
 - **Not yet:** choosing a configuration or switching groups from the API, `/AS` (print and export states), and `/OC` on a soft mask's group form (it is drawn regardless).
 
