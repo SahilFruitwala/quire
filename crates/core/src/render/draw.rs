@@ -28,6 +28,9 @@ const MAX_MESH_TRIANGLES: usize = 1 << 18;
 pub(crate) struct Mask {
     rect: IRect,
     data: Vec<u8>,
+    /// The value everywhere outside `rect`: 0 for a clip, and for a soft
+    /// mask what its backdrop gives (D89).
+    outside: u8,
 }
 
 impl Mask {
@@ -40,7 +43,17 @@ impl Mask {
             i(x0).saturating_add(i(width)),
             i(y0).saturating_add(i(height)),
         );
-        Mask { rect, data }
+        Mask {
+            rect,
+            data,
+            outside: 0,
+        }
+    }
+
+    /// The same mask with `outside` everywhere beyond its rectangle.
+    pub(crate) fn with_outside(mut self, outside: u8) -> Mask {
+        self.outside = outside;
+        self
     }
 }
 
@@ -147,7 +160,10 @@ fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
     let [a, b, c, d] = pts.as_slice() else {
         return None;
     };
-    let eq = |u: f64, v: f64| (u - v).abs() < 1e-9;
+    // Device pixels. Transformed rectangles carry float noise (~1e-5 px
+    // seen on tier C); missing them rasterised a page-sized mask per clip.
+    // A thousandth of a pixel moves coverage by at most 0.26 of a level.
+    let eq = |u: f64, v: f64| (u - v).abs() < 1e-3;
     let aligned = (eq(a.0, b.0) && eq(b.1, c.1) && eq(c.0, d.0) && eq(d.1, a.1))
         || (eq(a.1, b.1) && eq(b.0, c.0) && eq(c.1, d.1) && eq(d.0, a.0));
     if !aligned
@@ -163,7 +179,7 @@ fn as_rect(polys: &[Vec<P>]) -> Option<[f64; 4]> {
 impl Mask {
     fn at(&self, x: i32, y: i32) -> u8 {
         if x < self.rect.x0 || x >= self.rect.x1 || y < self.rect.y0 || y >= self.rect.y1 {
-            return 0;
+            return self.outside;
         }
         let (dx, dy) = (
             usize::try_from(i64::from(x).saturating_sub(i64::from(self.rect.x0))).unwrap_or(0),
@@ -354,14 +370,7 @@ impl DrawDevice {
         if bytes > max_bytes || px == usize::MAX {
             return Err(too_big("the page image", max_bytes));
         }
-        let a = background[3].clamp(0.0, 1.0);
-        let pre = |v: f64| (v.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u8;
-        let px4 = [
-            pre(background[0]),
-            pre(background[1]),
-            pre(background[2]),
-            (a * 255.0 + 0.5) as u8,
-        ];
+        let px4 = DrawDevice::backdrop(background);
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
@@ -385,6 +394,18 @@ impl DrawDevice {
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
         })
+    }
+
+    /// The premultiplied pixel a canvas filled with `background` holds.
+    pub(crate) fn backdrop(background: [f64; 4]) -> [u8; 4] {
+        let a = background[3].clamp(0.0, 1.0);
+        let pre = |v: f64| (v.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u8;
+        [
+            pre(background[0]),
+            pre(background[1]),
+            pre(background[2]),
+            (a * 255.0 + 0.5) as u8,
+        ]
     }
 
     fn full(&self) -> IRect {
@@ -468,8 +489,13 @@ impl DrawDevice {
                 base: Some(Rc::clone(s)),
             }),
             (Some(s), Some(c)) => {
-                // Anything else: their product, over the clip's area.
-                let rect = c.rect().intersect(&s.rect);
+                // Anything else: their product, over the clip's area (and
+                // only the mask's, when it is 0 beyond it).
+                let rect = if s.outside == 0 {
+                    c.rect().intersect(&s.rect)
+                } else {
+                    c.rect()
+                };
                 let mut data = Vec::new();
                 if data
                     .try_reserve_exact(rect.width().saturating_mul(rect.height()))
@@ -483,7 +509,11 @@ impl DrawDevice {
                         data.push((c.at(x, y) * f32::from(s.at(x, y)) + 0.5) as u8);
                     }
                 }
-                Some(Clip::Mask(Rc::new(Mask { rect, data })))
+                Some(Clip::Mask(Rc::new(Mask {
+                    rect,
+                    data,
+                    outside: 0,
+                })))
             }
         };
     }
@@ -753,7 +783,10 @@ impl Device for DrawDevice {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()> {
-        let polys = self.device_polys(path, ctm);
+        let mut polys = self.device_polys(path, ctm);
+        // As for clips: subpaths of under 3 points enclose nothing, and a
+        // stray one would only widen the area scanned.
+        polys.retain(|p| p.len() >= 3);
         self.paint(&polys, rule, paint.colour.to_srgb(), paint.alpha);
         Ok(())
     }
@@ -1570,7 +1603,11 @@ impl DrawDevice {
     }
 
     /// Intersect the clip with device-space polygons.
-    fn clip_polys(&mut self, polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
+    fn clip_polys(&mut self, mut polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
+        // A subpath of one or two points encloses nothing (its edges, if
+        // any, cancel). Dropped, a rectangle followed by a stray `m` still
+        // takes the rectangle path (780 masks on one tier-C page).
+        polys.retain(|p| p.len() >= 3);
         if let Some(r) = as_rect(&polys) {
             // Narrow the current clip without rasterising anything.
             let (r, base) = match self.clip() {
@@ -1621,8 +1658,11 @@ impl DrawDevice {
             }
         });
         self.mask_bytes = self.mask_bytes.saturating_add(size);
-        self.clips
-            .push(Some(Clip::Mask(Rc::new(Mask { rect, data }))));
+        self.clips.push(Some(Clip::Mask(Rc::new(Mask {
+            rect,
+            data,
+            outside: 0,
+        }))));
         self.refresh_clip();
         Ok(())
     }
@@ -1789,6 +1829,43 @@ pub fn unpremultiply(data: &mut [u8]) {
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    /// Rectangles with float noise from a transform still take the
+    /// rectangle path; real quadrilaterals don't (#174 profiling).
+    #[test]
+    #[allow(clippy::unreadable_literal)]
+    fn near_rectangles_are_rectangles() {
+        let noisy = vec![vec![
+            (134.965944236, 1066.169925838),
+            (754.622269787, 1066.169925838),
+            (754.622259652, 480.322453557),
+            (134.965934101, 480.322453557),
+        ]];
+        let r = as_rect(&noisy).unwrap();
+        let want = [134.96594, 480.32245, 754.62226, 1066.16993];
+        assert!(
+            r.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4),
+            "{r:?}"
+        );
+        let skewed = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.01, 10.0), (0.0, 10.0)]];
+        assert!(as_rect(&skewed).is_none());
+    }
+
+    /// A clip of a rectangle plus a stray point is a rectangle clip: no
+    /// mask is allocated.
+    #[test]
+    fn stray_points_dont_force_a_mask() {
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut d = DrawDevice::new(100, 100, id, [1.0; 4], usize::MAX).unwrap();
+        let rect = vec![(10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)];
+        d.clip_polys(
+            vec![rect, vec![(50.0, 50.0)], vec![(0.0, 0.0), (99.0, 99.0)]],
+            FillRule::NonZero,
+        )
+        .unwrap();
+        assert!(matches!(d.clip(), Some(Clip::Rect { base: None, .. })));
+        assert_eq!(d.mask_bytes, 0);
+    }
 
     /// A small deterministic generator.
     fn rng(seed: &mut u64) -> u64 {

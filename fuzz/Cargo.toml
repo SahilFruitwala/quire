@@ -66,3 +66,7 @@ name = "render"
 path = "fuzz_targets/render.rs"
 test = false
 doc = false
+
+# The vendored zune-jpeg with scaled decoding (D90), as in the main workspace.
+[patch.crates-io]
+zune-jpeg = { path = "../vendor/zune-jpeg" }

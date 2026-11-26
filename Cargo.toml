@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/wasm"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor"]
 
 [workspace.package]
 version = "1.13.0"
@@ -13,6 +13,10 @@ repository = "https://github.com/SahilFruitwala/quire"
 
 [workspace.dependencies]
 quire-pdf = { path = "crates/core" }
+
+# zune-jpeg 0.5.15 with scaled decoding added (D90); see vendor/zune-jpeg/QUIRE.md.
+[patch.crates-io]
+zune-jpeg = { path = "vendor/zune-jpeg" }
 
 [profile.wasm-release]
 inherits = "release"

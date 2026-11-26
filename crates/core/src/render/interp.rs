@@ -82,6 +82,30 @@ struct GState {
     soft: Option<Rc<Mask>>,
 }
 
+/// The device-pixel bounds `[x0 y0 x1 y1]` of form `g`'s BBox, drawn
+/// under `ctm` onto a canvas with pixel matrix `base`; `None` without a
+/// usable BBox.
+fn group_area(doc: &Document, g: &Object, ctm: &Matrix, base: &Matrix) -> Option<[f64; 4]> {
+    let Ok(Object::Stream(s)) = doc.resolve(g) else {
+        return None;
+    };
+    let b =
+        crate::content::Rect::from_array(s.dict.get(b"BBox").and_then(|o| doc.resolve(o).ok()))?;
+    let matrix = matrix_of(s.dict.get(b"Matrix").and_then(|o| doc.resolve(o).ok()));
+    let m = concat(&concat(&matrix, ctm), base);
+    let mut r = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (x, y) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
+        let (u, v) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        r = [r[0].min(u), r[1].min(v), r[2].max(u), r[3].max(v)];
+    }
+    r.iter().all(|v| v.is_finite()).then_some(r)
+}
+
 /// Whether two soft masks are the same one.
 fn same_mask(a: Option<&Rc<Mask>>, b: Option<&Rc<Mask>>) -> bool {
     match (a, b) {
@@ -1277,18 +1301,59 @@ impl Interp<'_> {
             _ if luminosity => [0.0, 0.0, 0.0, 1.0],
             _ => [0.0; 4],
         };
+        // The transfer function as a table over the 256 levels.
+        let tr = d
+            .get(b"TR")
+            .filter(|o| {
+                doc.resolve(o).ok().and_then(Object::as_name) != Some(b"Identity".as_slice())
+            })
+            .and_then(|o| Function::parse(doc, o));
+        let mut out = Vec::new();
+        let table: Vec<u8> = (0..=255u8)
+            .map(|v| match &tr {
+                Some(f) => {
+                    f.eval(&[f64::from(v) / 255.0], &mut out);
+                    let y = out.first().copied().unwrap_or(f64::from(v) / 255.0);
+                    (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                }
+                None => v,
+            })
+            .collect();
+        let level = |px: [u8; 4]| {
+            let v = if luminosity {
+                // Opaque over the backdrop, so premultiplied is straight.
+                let [r, g, b, _] = px.map(f32::from);
+                (0.3 * r + 0.59 * g + 0.11 * b + 0.5).clamp(0.0, 255.0) as u8
+            } else {
+                px[3]
+            };
+            table.get(usize::from(v)).copied().unwrap_or(v)
+        };
+        // The group draws nothing outside its BBox, so there the mask is
+        // the backdrop's level: draw only the BBox (D89).
+        let outside = level(DrawDevice::backdrop(background));
         // The clip can only narrow while the mask is in force, so the mask
         // is needed only inside it: draw just that area.
         let [ax0, ay0, ax1, ay1] =
             self.dev
                 .device_area()
                 .unwrap_or([0.0, 0.0, f64::from(w), f64::from(h)]);
+        let [ax0, ay0, ax1, ay1] = match group_area(doc, g, ctm, &base) {
+            // A pixel of margin: the BBox clip's edges are anti-aliased.
+            Some([bx0, by0, bx1, by1]) => [
+                ax0.max(bx0 - 1.0),
+                ay0.max(by0 - 1.0),
+                ax1.min(bx1 + 1.0),
+                ay1.min(by1 + 1.0),
+            ],
+            None => [ax0, ay0, ax1, ay1],
+        };
         let px = |v: f64, hi: u32| v.clamp(0.0, f64::from(hi)) as u32;
         let (x0, y0) = (px(ax0.floor(), w), px(ay0.floor(), h));
         let (x1, y1) = (px(ax1.ceil(), w), px(ay1.ceil(), h));
         let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         if mw == 0 || mh == 0 {
-            return Some(Mask::new(0, 0, 0, 0, Vec::new()));
+            return Some(Mask::new(0, 0, 0, 0, Vec::new()).with_outside(outside));
         }
         let shifted = [
             base[0],
@@ -1312,37 +1377,10 @@ impl Interp<'_> {
             self.fonts = std::mem::take(&mut it.fonts);
             r.ok()?;
         }
-        // The transfer function as a table over the 256 levels.
-        let tr = d
-            .get(b"TR")
-            .filter(|o| {
-                doc.resolve(o).ok().and_then(Object::as_name) != Some(b"Identity".as_slice())
-            })
-            .and_then(|o| Function::parse(doc, o));
-        let mut out = Vec::new();
-        let table: Vec<u8> = (0..=255u8)
-            .map(|v| match &tr {
-                Some(f) => {
-                    f.eval(&[f64::from(v) / 255.0], &mut out);
-                    let y = out.first().copied().unwrap_or(f64::from(v) / 255.0);
-                    (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                }
-                None => v,
-            })
-            .collect();
         let mut data = Vec::new();
         data.try_reserve_exact(sub.data.len() / 4).ok()?;
-        for px in sub.data.as_chunks::<4>().0 {
-            let v = if luminosity {
-                // Opaque over the backdrop, so premultiplied is straight.
-                let [r, g, b, _] = px.map(f32::from);
-                (0.3 * r + 0.59 * g + 0.11 * b + 0.5).clamp(0.0, 255.0) as u8
-            } else {
-                px[3]
-            };
-            data.push(table.get(usize::from(v)).copied().unwrap_or(v));
-        }
-        Some(Mask::new(x0, y0, mw, mh, data))
+        data.extend(sub.data.as_chunks::<4>().0.iter().map(|px| level(*px)));
+        Some(Mask::new(x0, y0, mw, mh, data).with_outside(outside))
     }
 
     /// Draw an XObject: a form or an image.

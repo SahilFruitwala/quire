@@ -1200,6 +1200,47 @@ fn soft_masks() {
     assert_eq!(px(&render(&none), 75, 25), [255, 0, 0, 255]);
 }
 
+/// A soft mask's group is drawn only over its BBox (D89); beyond it the
+/// mask is the backdrop's level, through the transfer function, also under
+/// a clip that is not a rectangle.
+#[test]
+fn soft_mask_beyond_its_bbox() {
+    // The group covers only the left half, x < 50.
+    let group = |paint: &str, cs: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Group <</S /Transparency {cs}>>"
+            ),
+            &format!("{paint} 0 0 50 50 re f"),
+        )
+    };
+    let red = "/GS0 gs 1 0 0 rg 0 0 100 50 re f";
+    let lum = |bc: &str| format!("/SMask <</S /Luminosity /G 5 0 R {bc}>>");
+    let gray = || group("0 g", "/CS /DeviceGray");
+    // White backdrop: shown beyond the BBox, hidden inside (black there).
+    let p = render(&gs_doc(&lum("/BC [1]"), "", red, &[gray()]));
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    // Black backdrop: hidden on both sides.
+    let p = render(&gs_doc(&lum(""), "", red, &[gray()]));
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // Mid-gray backdrop: half, beyond the BBox.
+    let p = render(&gs_doc(&lum("/BC [0.5]"), "", red, &[gray()]));
+    let m = px(&p, 75, 25);
+    assert!(m[0] == 255 && (126..=130).contains(&m[1]), "{m:?}");
+    // Alpha, inverted: nothing beyond the BBox becomes everything.
+    let inverted =
+        "/SMask <</S /Alpha /G 5 0 R /TR <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>>>>";
+    let p = render(&gs_doc(inverted, "", red, &[group("0 g", "")]));
+    assert_eq!(px(&p, 25, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    // The same under a triangular clip, which is multiplied by the mask.
+    let clipped = format!("0 0 m 160 0 l 0 80 l h W n {red}");
+    let p = render(&gs_doc(inverted, "", &clipped, &[group("0 g", "")]));
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 95, 5), [255, 255, 255, 255]); // outside the clip
+}
+
 /// Groups one after another reuse a layer buffer: a later, smaller group
 /// shows none of the earlier one's pixels, inside or outside its bounds.
 #[test]

@@ -108,6 +108,9 @@ struct Samples {
     /// Bits per component, when the data says (JPEG: 8).
     bpc: Option<usize>,
     data: Vec<u8>,
+    /// The full size and the scale, when a JPEG was decoded at 1/scale
+    /// (D90): `w × h` is then the full size divided by it, rounded up.
+    full: Option<(usize, usize, usize)>,
 }
 
 /// Names in a `/Filter` or `/DecodeParms` entry, as a list.
@@ -125,7 +128,9 @@ fn list(doc: &Document, o: Option<&Object>) -> Vec<Object> {
 /// Decode an image's data: every filter, or the filters ahead of a
 /// trailing `DCTDecode`, then the JPEG. `None` for codecs not handled
 /// yet (#118) and for data that can't be decoded.
-fn samples(src: &Src<'_>, w: usize, h: usize) -> Option<Samples> {
+/// The image's samples, a JPEG decoded at 1/`scale` (1, 2, 4 or 8) where
+/// it can be (D90).
+fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     let filters = list(src.doc, src.get(b"Filter", b"F"));
     let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
@@ -154,6 +159,7 @@ fn samples(src: &Src<'_>, w: usize, h: usize) -> Option<Samples> {
             n: None,
             bpc: None,
             data,
+            full: None,
         });
     }
     let k = filters.len().saturating_sub(1);
@@ -171,19 +177,25 @@ fn samples(src: &Src<'_>, w: usize, h: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
-    let (jw, jh, n, data) = jpeg(&jpeg_data)?;
+    let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
     Some(Samples {
         w: jw,
         h: jh,
         n: Some(n),
         bpc: Some(8),
         data,
+        full,
     })
 }
 
+/// A decoded JPEG: width, height, components, samples, and the full size
+/// when it was decoded smaller.
+type Jpeg = (usize, usize, usize, Vec<u8>, Option<(usize, usize, usize)>);
+
 /// Decode a JPEG to its own components (gray, RGB or CMYK as stored;
-/// Adobe YCCK becomes CMYK), 8 bits each.
-fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+/// Adobe YCCK becomes CMYK), 8 bits each; at 1/`scale` through the DCT
+/// (D90) when `scale` is 2, 4 or 8 and the JPEG allows it.
+fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
@@ -218,7 +230,15 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
             .set_strict_mode(false)
             .jpeg_set_out_colorspace(out),
     );
-    let mut px = dec.decode().ok()?;
+    let scaled = if scale > 1 {
+        dec.decode_scaled(scale).ok()?
+    } else {
+        None
+    };
+    let (w, h, mut px, full) = match scaled {
+        Some((sw, sh, px)) => (sw, sh, px, Some((w, h, scale))),
+        None => (w, h, dec.decode().ok()?, None),
+    };
     if px.len() != w.checked_mul(h)?.checked_mul(n)? {
         return None;
     }
@@ -239,7 +259,7 @@ fn jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
             }
         }
     }
-    Some((w, h, n, px))
+    Some((w, h, n, px, full))
 }
 
 /// The largest `bpc`-bit sample value.
@@ -323,6 +343,39 @@ struct Plane {
 }
 
 impl Plane {
+    /// Averaged over `k × k` blocks (partial at the right and bottom) to
+    /// `w × h` (its size divided by `k`, rounded up).
+    fn shrink(&self, k: usize, w: usize, h: usize) -> Plane {
+        let k = k.max(1);
+        let mut sums = vec![0u32; w];
+        let mut a = Vec::with_capacity(w.saturating_mul(h));
+        for by in 0..h {
+            let y0 = by.saturating_mul(k);
+            let y1 = y0.saturating_add(k).min(self.h);
+            sums.fill(0);
+            for y in y0..y1 {
+                let start = y.saturating_mul(self.w);
+                let row = self
+                    .a
+                    .get(start..start.saturating_add(self.w))
+                    .unwrap_or_default();
+                for (s, block) in sums.iter_mut().zip(row.chunks(k)) {
+                    *s = block
+                        .iter()
+                        .fold(*s, |t, v| t.saturating_add(u32::from(*v)));
+                }
+            }
+            let rows = u32::try_from(y1.saturating_sub(y0)).unwrap_or(1).max(1);
+            for (bx, s) in sums.iter().enumerate() {
+                let cols = k.min(self.w.saturating_sub(bx.saturating_mul(k))).max(1);
+                let count = u32::try_from(cols).unwrap_or(1).saturating_mul(rows);
+                let avg = s.saturating_add(count / 2).checked_div(count).unwrap_or(0);
+                a.push(avg.min(255) as u8);
+            }
+        }
+        Plane { w, h, a }
+    }
+
     /// Alpha at image pixel `(x, y)` of a `w × h` image, nearest sample.
     fn at(&self, x: usize, y: usize, w: usize, h: usize) -> u8 {
         // Most masks match their image's size: no scaling, no division.
@@ -353,7 +406,7 @@ fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
-    let smp = samples(&src, w, h)?;
+    let smp = samples(&src, w, h, 1)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -372,16 +425,31 @@ fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
     let mut vals = vec![0u16; w];
     let mut a = Vec::new();
     a.try_reserve_exact(w.saturating_mul(h)).ok()?;
+    let level = |v: u16| {
+        let d = d0 + f64::from(v) * (d1 - d0) / max;
+        if stencil {
+            if d < 0.5 { 255 } else { 0 }
+        } else {
+            (d.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        }
+    };
+    // Up to 8 bits: one table of every sample's level, the same values as
+    // working each out (a large mask spent most of its page's time here).
+    let table: Vec<u8> = if bpc <= 8 {
+        (0..1u16 << bpc).map(level).collect()
+    } else {
+        Vec::new()
+    };
     for y in 0..h {
         let start = y.saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for v in &vals {
-            let d = d0 + f64::from(*v) * (d1 - d0) / max;
-            a.push(if stencil {
-                if d < 0.5 { 255 } else { 0 }
-            } else {
-                (d.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-            });
+        if table.is_empty() {
+            a.extend(vals.iter().map(|v| level(*v)));
+        } else {
+            a.extend(
+                vals.iter()
+                    .map(|v| table.get(usize::from(*v)).copied().unwrap_or(0)),
+            );
         }
     }
     Some(Plane { w, h, a })
@@ -391,6 +459,9 @@ fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
 enum Conv {
     /// One component of at most 8 bits: a table by sample value.
     Table(Vec<[u8; 3]>),
+    /// DeviceRGB of at most 8 bits: each channel converts on its own, so
+    /// a table per channel.
+    Channels([Vec<u8>; 3]),
     /// Decoded components through the colour space, remembering the last
     /// pixel (flat areas repeat), and with at most 4 components of at most
     /// 8 bits, recent colours in a direct-mapped cache (photos repeat
@@ -407,6 +478,23 @@ enum Conv {
 const CACHE_SIZE: usize = 4096;
 
 fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
+    // DeviceGray and DeviceRGB inline: the same clamp and scale that
+    // `to_device` and `to_srgb` apply, without the dispatch (called per
+    // output pixel of a reduced image).
+    let unit = |v: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let byte = |v: f64| (unit(v) * 255.0 + 0.5) as u8;
+    let at = |i: usize| comps.get(i).copied().unwrap_or(0.0);
+    match cs {
+        ColourSpace::Gray => return [byte(at(0)); 3],
+        ColourSpace::Rgb => return [byte(at(0)), byte(at(1)), byte(at(2))],
+        _ => {}
+    }
     let c = cs
         .to_device(comps)
         .map_or([0.0; 3], super::colour::DeviceColour::to_srgb);
@@ -424,6 +512,22 @@ impl Conv {
                 .collect();
             return Conv::Table(table);
         }
+        if matches!(cs, ColourSpace::Rgb) && ranges.len() == 3 && bpc <= 8 {
+            let n = 1usize << bpc;
+            let channel = |k: usize| -> Vec<u8> {
+                let (d0, d1) = ranges.get(k).copied().unwrap_or((0.0, 1.0));
+                (0..n)
+                    .map(|v| {
+                        let mut c = [0.0; 3];
+                        if let Some(o) = c.get_mut(k) {
+                            *o = d0 + v as f64 * (d1 - d0) / max;
+                        }
+                        to_rgb8(cs, &c).get(k).copied().unwrap_or(0)
+                    })
+                    .collect()
+            };
+            return Conv::Channels([channel(0), channel(1), channel(2)]);
+        }
         let cache = if ranges.len() <= 4 && bpc <= 8 {
             vec![(u64::MAX, [0; 3]); CACHE_SIZE]
         } else {
@@ -437,6 +541,26 @@ impl Conv {
         }
     }
 
+    /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
+    /// colour cache, from the bytes: the key straight from them, the cache
+    /// probed inline, the colour space only on a miss. Same values.
+    #[inline]
+    fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
+        if let Conv::Space { cache, .. } = self {
+            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
+            if let Some(&(k, c)) = cache.get(slot)
+                && k == key
+            {
+                return c;
+            }
+        }
+        let mut px = [0u16; 4];
+        for (o, v) in px.iter_mut().zip(p) {
+            *o = u16::from(*v);
+        }
+        self.rgb(cs, px.get(..p.len()).unwrap_or_default())
+    }
+
     fn rgb(&mut self, cs: &ColourSpace, px: &[u16]) -> [u8; 3] {
         match self {
             Conv::Table(t) => px
@@ -444,6 +568,13 @@ impl Conv {
                 .and_then(|v| t.get(usize::from(*v)))
                 .copied()
                 .unwrap_or([0; 3]),
+            Conv::Channels(t) => {
+                let mut out = [0u8; 3];
+                for ((o, t), v) in out.iter_mut().zip(t).zip(px) {
+                    *o = t.get(usize::from(*v)).copied().unwrap_or(0);
+                }
+                out
+            }
             Conv::Space {
                 ranges,
                 max,
@@ -586,7 +717,13 @@ pub(crate) fn load(
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
-    let smp = samples(&src, w, h)?;
+    // A JPEG that would be reduced by k anyway is decoded at 1/k (D90).
+    let scale = if stencil {
+        1
+    } else {
+        reduction(w, h, fit, 4, budget).map_or(1, |(fx, fy)| fx.min(fy).min(8))
+    };
+    let smp = samples(&src, w, h, scale)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -646,6 +783,16 @@ pub(crate) fn load(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // A mask the size of a JPEG decoded smaller is averaged down to it, so
+    // the two still match (D90).
+    if let Some((fw, fh, k)) = smp.full {
+        for p in [&mut soft, &mut hard].into_iter().flatten() {
+            if (p.w, p.h) == (fw, fh) {
+                *p = p.shrink(k, w, h);
             }
         }
     }
@@ -795,6 +942,54 @@ pub(crate) fn load(
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;
+    // Unreduced and opaque (the usual image at preview size): each pixel is
+    // its colour at alpha 255, which is what the general path below works
+    // out through its accumulators, without them.
+    if fx == 1
+        && fy == 1
+        && (gw, gh) == (w, h)
+        && !stencil
+        && soft.is_none()
+        && hard.is_none()
+        && key.is_none()
+    {
+        let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
+        let mut last = (u64::MAX, [0u8; 3]);
+        for y in 0..h {
+            let start = y.saturating_mul(row_bytes);
+            // 8-bit CMYK, Lab, ICC and the like: from the bytes, keyed as
+            // the colour cache keys them (one call per pixel was most of a
+            // CMYK photo's time).
+            if cached
+                && bpc == 8
+                && (2..=4).contains(&n)
+                && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
+            {
+                for p in row.chunks_exact(n) {
+                    let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+                    if key != last.0 {
+                        last = (key, conv.rgb8(&cs, p, key));
+                    }
+                    let [r, g, b] = last.1;
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                continue;
+            }
+            unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            for px in vals.chunks_exact(n) {
+                let [r, g, b] = conv.rgb(&cs, px);
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
     let mut rows = 0u32;
@@ -887,6 +1082,145 @@ pub(crate) fn load(
 mod tests {
     use super::*;
 
+    /// The per-channel DeviceRGB tables and the inline Gray/RGB conversion
+    /// give exactly what the general colour-space path gives.
+    #[test]
+    fn fast_conversions_match_the_general_path() {
+        let general = |cs: &ColourSpace, c: &[f64]| -> [u8; 3] {
+            cs.to_device(c)
+                .map_or([0.0; 3], super::super::colour::DeviceColour::to_srgb)
+                .map(|v| (v * 255.0 + 0.5) as u8)
+        };
+        for bpc in [1usize, 2, 4, 8] {
+            let ranges = vec![(1.0, 0.0), (0.0, 1.0), (0.2, 0.8)];
+            let mut conv = Conv::new(&ColourSpace::Rgb, ranges.clone(), bpc);
+            assert!(matches!(conv, Conv::Channels(_)));
+            let max = max_value(bpc);
+            for v in 0..1u16 << bpc {
+                let px = [v, (1u16 << bpc) - 1 - v, v / 2];
+                let comps: Vec<f64> = px
+                    .iter()
+                    .zip(&ranges)
+                    .map(|(p, (d0, d1))| d0 + f64::from(*p) * (d1 - d0) / max)
+                    .collect();
+                assert_eq!(
+                    conv.rgb(&ColourSpace::Rgb, &px),
+                    general(&ColourSpace::Rgb, &comps)
+                );
+            }
+        }
+        for c in [[-0.5, 0.25, 1.5], [0.123_456, 0.999, f64::NAN], [0.5; 3]] {
+            assert_eq!(
+                to_rgb8(&ColourSpace::Rgb, &c),
+                general(&ColourSpace::Rgb, &c)
+            );
+            assert_eq!(
+                to_rgb8(&ColourSpace::Gray, &c),
+                general(&ColourSpace::Gray, &c)
+            );
+        }
+    }
+
+    /// JPEGs decoded at 1/2, 1/4 and 1/8 through the DCT (D90) match the
+    /// full decode averaged over the same blocks closely, for gray and
+    /// every usual chroma subsampling, at sizes that aren't whole blocks;
+    /// and a scale the sampling can't reach falls back to the full size.
+    #[test]
+    fn scaled_jpeg_decoding() {
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+        let image = |w: usize, h: usize, n: usize| -> Vec<u8> {
+            let mut v = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..n {
+                        let (xf, yf) = (x as f64, y as f64);
+                        let t = 128.0
+                            + 90.0 * ((xf * (0.05 + 0.03 * c as f64)) + yf * 0.04).sin()
+                            + 30.0 * (yf * 0.11 - xf * 0.02 * c as f64).cos();
+                        v.push(t.clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            v
+        };
+        let sizes = [(37, 29), (64, 48), (9, 5), (301, 17), (120, 161)];
+        let rgb = ColorType::Rgb;
+        let samplings = [
+            (Some(SamplingFactor::R_4_4_4), rgb),
+            (Some(SamplingFactor::R_4_2_0), rgb),
+            (Some(SamplingFactor::R_4_2_2), rgb),
+            (Some(SamplingFactor::R_4_4_0), rgb),
+            (Some(SamplingFactor::F_4_1), rgb),
+            (None, ColorType::Luma),
+            // Four components, stored as is and as Adobe YCCK.
+            (Some(SamplingFactor::R_4_4_4), ColorType::Cmyk),
+            (Some(SamplingFactor::R_4_2_0), ColorType::CmykAsYcck),
+        ];
+        for (w, h) in sizes {
+            for (sampling, ct) in samplings {
+                let n = match ct {
+                    ColorType::Luma => 1,
+                    ColorType::Rgb => 3,
+                    _ => 4,
+                };
+                let px = image(w, h, n);
+                let mut raw = Vec::new();
+                let mut enc = Encoder::new(&mut raw, 95);
+                if let Some(s) = sampling {
+                    enc.set_sampling_factor(s);
+                }
+                enc.encode(&px, w as u16, h as u16, ct).unwrap();
+                if n == 1 && w == 37 {
+                    // A gray JPEG whose frame claims 2×2 sampling: one block
+                    // per MCU all the same (seen on tier C, 0000867).
+                    let sof = raw.windows(2).position(|p| p == [0xFF, 0xC0]).unwrap();
+                    raw[sof + 11] = 0x22;
+                }
+                let (fw, fh, fn_, full, none) = jpeg(&raw, 1).unwrap();
+                assert_eq!((fw, fh, fn_, none), (w, h, n, None));
+                for k in [2usize, 4, 8] {
+                    let (sw, sh, sn, data, f) = jpeg(&raw, k).unwrap();
+                    assert_eq!(sn, n);
+                    let Some(f) = f else {
+                        // jpeg-encoder writes 4:1:1 one component per
+                        // scan, which is decoded at full size.
+                        // The decoder declined before changing anything: the
+                        // full decode that follows is the plain one.
+                        assert_eq!(sampling, Some(SamplingFactor::F_4_1));
+                        assert_eq!((sw, sh), (w, h));
+                        assert!(data == full);
+                        continue;
+                    };
+                    assert_eq!(f, (w, h, k));
+                    assert_eq!((sw, sh), (w.div_ceil(k), h.div_ceil(k)));
+                    let (mut err, mut worst) = (0.0f64, 0i32);
+                    for by in 0..sh {
+                        for bx in 0..sw {
+                            for c in 0..n {
+                                let (mut sum, mut count) = (0u32, 0u32);
+                                for y in by * k..((by + 1) * k).min(h) {
+                                    for x in bx * k..((bx + 1) * k).min(w) {
+                                        sum += u32::from(full[(y * w + x) * n + c]);
+                                        count += 1;
+                                    }
+                                }
+                                let avg = ((sum + count / 2) / count) as i32;
+                                let d = (i32::from(data[(by * sw + bx) * n + c]) - avg).abs();
+                                err += f64::from(d);
+                                worst = worst.max(d);
+                            }
+                        }
+                    }
+                    let mean = err / (sw * sh * n) as f64;
+                    assert!(
+                        mean < 2.5 && worst <= 16,
+                        "{w}x{h} {sampling:?} 1/{k}: mean {mean:.2} worst {worst}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn unpacks() {
         let mut out = [0u16; 8];
@@ -924,7 +1258,7 @@ mod tests {
         let mut patched = jpg[..2].to_vec();
         patched.extend_from_slice(&adobe);
         patched.extend_from_slice(&jpg[4 + app0_len..]);
-        let (w, h, n, data) = jpeg(&patched).expect("decodes");
+        let (w, h, n, data, _) = jpeg(&patched, 1).expect("decodes");
         assert_eq!((w, h, n), (8, 8, 3));
         let mid = &data[(4 * 8 + 4) * 3..(4 * 8 + 4) * 3 + 3];
         assert!(
