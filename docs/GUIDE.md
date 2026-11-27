@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Encrypted files](#encrypted-files) · [Render](#render)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -365,6 +365,35 @@ registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
 
 Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JPX, JBIG2 and CCITT images aren't decoded yet, so they aren't drawn.
+
+### Text
+
+`pageText` gives a page's text in reading order. `textPage` gives the same text as blocks, lines and spans, with boxes:
+
+```js
+const text = pdf.pageText(0);          // "Title\n\nFirst paragraph line one\nline two\n\n…"
+const page = pdf.textPage(0);          // { width, height, blocks: [{ bbox, lines: [{ bbox, dir, vertical, text, spans }] }] }
+for (const block of page.blocks)
+  for (const line of block.lines)
+    for (const span of line.spans) console.log(span.font, span.size, span.color, span.bold, span.text);
+
+const detailed = pdf.textPage(0, { chars: true }); // each span also has chars: [{ c, quad, origin, synthetic }]
+```
+
+In plain text, each line ends with a newline and each block (a paragraph, a heading, a table row) ends with a blank line. Boxes and quads are in displayed-page coordinates, like `redact`, so a character's box can be passed straight to `redact`. A quad lists the corners bottom-left, bottom-right, top-right, top-left for upright text.
+
+How text is assembled:
+
+- Characters come from the fonts' `/ToUnicode` maps, their encodings and glyph names (Adobe Glyph List plus TeX's math names), or the embedded TrueType `cmap`. A code none of these can map is U+FFFD, except that printable ASCII codes in simple fonts stand for themselves. Marked content with `/ActualText` replaces the glyphs it covers.
+- Invisible text (OCR layers) is included. Text entirely off the visible page is not.
+- Spaces are inserted where the gap between two characters is more than 0.1 of the font size. Inserted spaces have `synthetic: true`.
+- Text drawn twice at almost the same place (fake bold) is kept once; `{ dedupe: false }` keeps every copy.
+- Ligatures such as ﬁ are spelled out (`f`, `i`, sharing the ligature's box); `{ ligatures: true }` keeps them. Accents that TeX draws over a letter become combining marks after it.
+- Blocks are ordered by layout: columns left to right where whitespace separates paragraphs, otherwise top to bottom; vertical writing reads its columns right to left. `{ readingOrder: false }` keeps blocks in the order the content draws them.
+
+In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
+
+Known limits: CJK text in fonts without a `/ToUnicode` map that use a predefined CMap other than Identity, or Identity with an Adobe CJK collection, comes out as U+FFFD. Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
 
 ## Errors, warnings and limits
 

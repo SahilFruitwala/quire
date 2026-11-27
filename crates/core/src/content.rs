@@ -1103,6 +1103,9 @@ pub struct Visit<'a> {
     /// Bounds of the path under construction (control points included),
     /// in the walk's starting space, before the operation applies.
     pub path: Option<Rect>,
+    /// The resources the operation's stream runs under (for named
+    /// property lists of `BDC`, for instance).
+    pub resources: Option<&'a Dict>,
 }
 
 /// Run `visit` over every operation on a page, with the state each one runs
@@ -1207,6 +1210,7 @@ impl Walk<'_> {
                     glyphs: &glyphs,
                     font: Some(&font),
                     path: None,
+                    resources: res,
                 });
                 continue;
             }
@@ -1217,6 +1221,7 @@ impl Walk<'_> {
                 glyphs: &[],
                 font: None,
                 path: t.path_bounds(),
+                resources: res,
             });
             t.apply(op);
             let Some(Object::Name(n)) = op.operands().first() else {

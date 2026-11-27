@@ -1,0 +1,330 @@
+//! Structured text extraction (#126).
+#![allow(
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::float_cmp
+)]
+
+use quire_pdf::{Document, ErrorKind, OpenOptions, TextOptions, TextPage};
+
+fn build(bodies: &[String]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", bodies.len() + 1).as_bytes(),
+    );
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<</Size {} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+            bodies.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn stream(dict: &str, data: &str) -> String {
+    format!(
+        "<<{dict} /Length {}>>\nstream\n{data}\nendstream",
+        data.len()
+    )
+}
+
+const HELVETICA: &str = "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold>>";
+
+/// A 300 × 200 page drawing `content`, with `/F1` Helvetica-Bold (object
+/// 5), `page` extra page entries and more objects from 6.
+fn doc(page: &str, content: &str, extra: &[String]) -> Document {
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        format!(
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+             /Resources <</Font <</F1 5 0 R>>>> {page}>>"
+        ),
+        stream("", content),
+        HELVETICA.to_string(),
+    ];
+    objs.extend_from_slice(extra);
+    Document::open(build(&objs), OpenOptions::default()).unwrap()
+}
+
+fn text(d: &Document) -> TextPage {
+    d.page_text(0, &TextOptions::default()).unwrap()
+}
+
+fn lines(t: &TextPage) -> Vec<String> {
+    t.lines().map(|l| l.text()).collect()
+}
+
+#[test]
+fn characters_lines_and_spaces() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 0 0 1 rg 20 150 Td [(Hello) -300 (world)] TJ 0 -14 Td (Again) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    assert_eq!((t.width, t.height), (300.0, 200.0));
+    assert_eq!(t.text(), "Hello world\nAgain\n\n");
+    assert_eq!(t.blocks.len(), 1);
+    let line = &t.blocks[0].lines[0];
+    assert_eq!(line.dir, (1.0, 0.0));
+    let h = &line.chars[0];
+    assert_eq!(h.c, 'H');
+    // Displayed coordinates: y down from the top of the page.
+    assert!((h.origin.0 - 20.0).abs() < 1e-9 && (h.origin.1 - 50.0).abs() < 1e-9);
+    assert!((h.size - 10.0).abs() < 1e-9);
+    assert_eq!(h.colour, 0x0000FF);
+    // Bottom-left first, then bottom-right, top-right, top-left.
+    assert!(h.quad[0].1 > h.quad[3].1 && h.quad[1].0 > h.quad[0].0);
+    // Helvetica-Bold H is 722/1000 wide.
+    assert!((h.quad[1].0 - h.quad[0].0 - 7.22).abs() < 1e-9);
+    let font = &t.fonts[h.font];
+    assert_eq!(&*font.name, "Helvetica-Bold");
+    assert!(font.style.bold && !font.style.italic);
+    // The space came from the TJ gap.
+    let space = &line.chars[5];
+    assert!(space.c == ' ' && space.synthetic);
+}
+
+#[test]
+fn page_index_out_of_range() {
+    let d = doc("", "", &[]);
+    let e = d.page_text(1, &TextOptions::default()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+    assert_eq!(text(&d).text(), "");
+}
+
+#[test]
+fn pieces_of_a_line_drawn_out_of_order_join() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 1 0 0 1 47.5 150 Tm (world) Tj 1 0 0 1 20 150 Tm (Hello) Tj ET",
+        &[],
+    );
+    assert_eq!(text(&d).text(), "Hello world\n\n");
+}
+
+#[test]
+fn columns_read_left_then_right() {
+    // The right column is drawn first.
+    let d = doc(
+        "",
+        "BT /F1 10 Tf \
+         1 0 0 1 160 150 Tm (Right one) Tj 0 -12 Td (Right two) Tj \
+         1 0 0 1 20 150 Tm (Left one) Tj 0 -12 Td (Left two) Tj \
+         1 0 0 1 20 180 Tm (Title) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    assert_eq!(
+        lines(&t),
+        ["Title", "Left one", "Left two", "Right one", "Right two"]
+    );
+    let opts = TextOptions {
+        reading_order: false,
+        ..TextOptions::default()
+    };
+    let raw = d.page_text(0, &opts).unwrap();
+    assert_eq!(lines(&raw)[0], "Right one");
+}
+
+#[test]
+fn table_rows_read_across() {
+    // Single-line cells: rows, not columns.
+    let d = doc(
+        "",
+        "BT /F1 10 Tf \
+         1 0 0 1 20 150 Tm (Name) Tj 1 0 0 1 120 150 Tm (Value) Tj \
+         1 0 0 1 20 130 Tm (Alpha) Tj 1 0 0 1 120 130 Tm (1) Tj ET",
+        &[],
+    );
+    assert_eq!(text(&d).text(), "Name Value\nAlpha 1\n\n");
+}
+
+#[test]
+fn fake_bold_is_kept_once() {
+    let content = "BT /F1 10 Tf 20 150 Td (Bold) Tj ET BT /F1 10 Tf 20.3 150.2 Td (Bold) Tj ET";
+    let d = doc("", content, &[]);
+    assert_eq!(text(&d).text(), "Bold\n\n");
+    let opts = TextOptions {
+        dedupe: false,
+        ..TextOptions::default()
+    };
+    let all: usize = d
+        .page_text(0, &opts)
+        .unwrap()
+        .lines()
+        .map(|l| l.chars.len())
+        .sum();
+    assert_eq!(all, 8);
+}
+
+#[test]
+fn actual_text_replaces_glyphs() {
+    let d = doc(
+        "/Resources <</Font <</F1 5 0 R>> /Properties <</P1 <</ActualText <FEFF00460069>>>>>>>",
+        "BT /F1 10 Tf 20 150 Td /Span <</ActualText (Ab)>> BDC (XY) Tj EMC ( and ) Tj \
+         /Span /P1 BDC (Z) Tj EMC ET",
+        &[],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "Ab and Fi\n\n");
+    // The replacement spans the glyphs it covers, split per character.
+    let l = &t.blocks[0].lines[0];
+    assert!((l.chars[0].quad[0].0 - 20.0).abs() < 1e-9);
+    assert!(l.chars[1].quad[1].0 > l.chars[0].quad[1].0);
+}
+
+#[test]
+fn ligatures_spelled_out_unless_kept() {
+    let font = "<</Type /Font /Subtype /Type1 /BaseFont /Times-Roman \
+                /Encoding <</Differences [1 /fi /ffl]>>>>";
+    let d = doc(
+        "/Resources <</Font <</F2 6 0 R>>>>",
+        "BT /F2 10 Tf 20 150 Td (\\001nd wa\\002e) Tj ET",
+        &[font.to_string()],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "find waffle\n\n");
+    // The two characters of "fi" share the ligature's box.
+    let l = &t.blocks[0].lines[0];
+    assert!((l.chars[0].quad[1].0 - l.chars[1].quad[0].0).abs() < 1e-9);
+    let keep = TextOptions {
+        ligatures: true,
+        ..TextOptions::default()
+    };
+    assert_eq!(
+        d.page_text(0, &keep).unwrap().text(),
+        "\u{FB01}nd wa\u{FB04}e\n\n"
+    );
+}
+
+#[test]
+fn accents_attach_to_their_letter() {
+    // TeX's \tilde{a}: a raised tilde over an a.
+    let font = "<</Type /Font /Subtype /Type1 /BaseFont /Times-Roman \
+                /Encoding <</Differences [1 /tilde]>>>>";
+    let d = doc(
+        "/Resources <</Font <</F2 6 0 R>>>>",
+        "BT /F2 10 Tf 1 0 0 1 21 154 Tm (\\001) Tj 1 0 0 1 20 150 Tm (a) Tj ( b) Tj ET",
+        &[font.to_string()],
+    );
+    assert_eq!(text(&d).text(), "a\u{303} b\n\n");
+}
+
+#[test]
+fn rotated_page_and_text() {
+    // /Rotate 90: upright user-space text runs down the displayed page.
+    let d = doc("/Rotate 90", "BT /F1 10 Tf 20 150 Td (Down) Tj ET", &[]);
+    let t = text(&d);
+    assert_eq!((t.width, t.height), (200.0, 300.0));
+    assert_eq!(t.text(), "Down\n\n");
+    let l = &t.blocks[0].lines[0];
+    assert!(l.dir.0.abs() < 1e-9 && (l.dir.1 - 1.0).abs() < 1e-9);
+    // Text rotated by its matrix.
+    let d = doc("", "BT /F1 10 Tf 0 1 -1 0 150 20 Tm (Up) Tj ET", &[]);
+    let l = &text(&d).blocks[0].lines[0];
+    assert_eq!(l.text(), "Up");
+    assert!(l.dir.0.abs() < 1e-9 && (l.dir.1 + 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn vertical_writing_reads_columns_right_to_left() {
+    let cmap = stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         1 beginbfrange <0001> <0004> <4E00> endbfrange endcmap end end",
+    );
+    let d = doc(
+        "/Resources <</Font <</F2 6 0 R>>>>",
+        "BT /F2 10 Tf 1 0 0 1 50 150 Tm <00030004> Tj 1 0 0 1 100 150 Tm <00010002> Tj ET",
+        &[
+            "<</Type /Font /Subtype /Type0 /BaseFont /Test-V /Encoding /Identity-V \
+             /DescendantFonts [7 0 R] /ToUnicode 8 0 R>>"
+                .to_string(),
+            "<</Type /Font /Subtype /CIDFontType0 /BaseFont /Test \
+             /CIDSystemInfo <</Registry (Adobe) /Ordering (Identity) /Supplement 0>> \
+             /FontDescriptor 9 0 R /DW 1000>>"
+                .to_string(),
+            cmap,
+            "<</Type /FontDescriptor /FontName /Test /Flags 4 /FontBBox [0 -120 1000 880] \
+             /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80>>"
+                .to_string(),
+        ],
+    );
+    let t = text(&d);
+    let ls = lines(&t);
+    assert_eq!(ls, ["\u{4E00}\u{4E01}", "\u{4E02}\u{4E03}"]);
+    let l = t.lines().next().unwrap();
+    assert!(l.vertical && (l.dir.1 - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn invisible_text_is_extracted_and_off_page_text_is_not() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 3 Tr 20 150 Td (Hidden) Tj 0 Tr 1 0 0 1 400 150 Tm (Gone) Tj ET",
+        &[],
+    );
+    assert_eq!(text(&d).text(), "Hidden\n\n");
+}
+
+#[test]
+fn unmapped_codes_fall_back_to_ascii_in_simple_fonts() {
+    // Type 3 glyphs with private names: the code is the best guess.
+    let font = "<</Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+                /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs <</g1 7 0 R>> \
+                /Encoding <</Differences [65 /g1 /g1]>> /FirstChar 65 /LastChar 66 \
+                /Widths [600 600]>>";
+    let d = doc(
+        "/Resources <</Font <</F2 6 0 R>>>>",
+        "BT /F2 10 Tf 20 150 Td (AB) Tj ET",
+        &[font.to_string(), stream("", "600 0 d0")],
+    );
+    assert_eq!(text(&d).text(), "AB\n\n");
+}
+
+#[test]
+fn json_has_blocks_lines_spans_and_chars() {
+    let font2 = "<</Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Times-Italic>>";
+    let d = doc(
+        "/Resources <</Font <</F1 5 0 R /F2 6 0 R>>>>",
+        "BT /F1 10 Tf 20 150 Td (A \\\"b\\\") Tj /F2 12 Tf 1 0 0 rg (c) Tj ET",
+        &[font2.to_string()],
+    );
+    let t = text(&d);
+    let j = t.to_json(false);
+    assert!(
+        j.starts_with("{\"width\":300,\"height\":200,\"blocks\":[{\"bbox\":["),
+        "{j}"
+    );
+    assert!(j.contains("\"text\":\"A \\\"b\\\"c\""), "{j}");
+    assert!(j.contains(
+        "{\"font\":\"Helvetica-Bold\",\"bold\":true,\"italic\":false,\"mono\":false,\"serif\":false,\
+         \"size\":10,\"color\":\"#000000\",\"text\":\"A \\\"b\\\"\"}"
+    ), "{j}");
+    assert!(j.contains(
+        "{\"font\":\"Times-Italic\",\"bold\":false,\"italic\":true,\"mono\":false,\"serif\":true,\
+         \"size\":12,\"color\":\"#ff0000\",\"text\":\"c\"}"
+    ), "{j}");
+    assert!(!j.contains("\"chars\""));
+    let j = t.to_json(true);
+    assert!(
+        j.contains("\"chars\":[{\"c\":\"A\",\"quad\":[20,52.07,27.22,52.07"),
+        "{j}"
+    );
+    assert!(j.contains("\"origin\":[20,50],\"synthetic\":false}"), "{j}");
+}

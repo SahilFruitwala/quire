@@ -232,6 +232,18 @@ export class Pdf implements Disposable {
    */
   renderPageImage(page: number, opts?: RenderImageOptions): RenderedImage;
   /**
+   * The text of page `page` (0-based, #126) in reading order: each line
+   * followed by a newline, and a blank line after each block. Throws
+   * `invalid-argument` for an index out of range.
+   */
+  pageText(page: number, opts?: TextOptions): string;
+  /**
+   * The structured text of page `page` (0-based, #126): blocks, lines and
+   * spans with boxes in displayed-page coordinates; with `chars: true`,
+   * every character with its quad.
+   */
+  textPage(page: number, opts?: TextOptions & { chars?: boolean }): TextPage;
+  /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
    */
@@ -562,6 +574,70 @@ export interface OutlineItemInput {
   italic?: boolean | null;
   color?: [number, number, number] | null;
   children?: OutlineItemInput[] | null;
+}
+
+/** Options for `pageText` and `textPage` (#126). */
+export interface TextOptions {
+  /** Keep text drawn again over itself (fake bold) once. Default true. */
+  dedupe?: boolean;
+  /** Keep ligature characters (U+FB00–U+FB06) instead of spelling them out. Default false. */
+  ligatures?: boolean;
+  /** Order blocks by layout (columns left to right, then top to bottom); false keeps content order. Default true. */
+  readingOrder?: boolean;
+}
+
+/** `[x0, y0, x1, y1]` in displayed-page coordinates: points, origin top-left, y down, after rotation. */
+export type TextBox = [number, number, number, number];
+
+/** A page's structured text (#126). */
+export interface TextPage {
+  /** Displayed size in points. */
+  width: number;
+  height: number;
+  /** Blocks (paragraphs, cells) in reading order. */
+  blocks: { bbox: TextBox; lines: TextLine[] }[];
+}
+
+export interface TextLine {
+  bbox: TextBox;
+  /** Unit vector of the writing direction: [1, 0] for upright text, [0, 1] for vertical writing. */
+  dir: [number, number];
+  /** Vertical writing mode. */
+  vertical: boolean;
+  text: string;
+  spans: TextSpan[];
+}
+
+/** A run of characters with one font, size and color. */
+export interface TextSpan {
+  /** The font's name without its subset tag. */
+  font: string;
+  bold: boolean;
+  italic: boolean;
+  mono: boolean;
+  serif: boolean;
+  /** Font size in points, as displayed. */
+  size: number;
+  /** "#rrggbb". */
+  color: string;
+  text: string;
+  /** With `chars: true`. */
+  chars?: TextChar[];
+}
+
+export interface TextChar {
+  c: string;
+  /**
+   * Corners `[x0, y0, x1, y1, x2, y2, x3, y3]`: origin side on the descent
+   * line, far side on the descent line, far side on the ascent line, origin
+   * side on the ascent line (bottom-left, bottom-right, top-right, top-left
+   * for upright text).
+   */
+  quad: [number, number, number, number, number, number, number, number];
+  /** The glyph origin on the baseline. */
+  origin: [number, number];
+  /** A space inserted for a gap between characters. */
+  synthetic: boolean;
 }
 
 /** A page box `[x0, y0, x1, y1]` in PDF points, default user space (origin bottom-left, before rotation). */
