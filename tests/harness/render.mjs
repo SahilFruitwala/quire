@@ -560,6 +560,32 @@ fixtures["optional-content"] = (() => {
   return new Uint8Array(Buffer.from(out, "latin1"));
 })();
 
+// Generated buttons (D96): a checked box with a /DA colour, an unchecked
+// one, a /MK /CA cross, and a radio button whose on-state appearance is
+// missing (round border, dot). pdf.js draws the marks with Foxit's
+// dingbats and Quire with Noto Sans Symbols 2: 0.37% apart, against 9.0%
+// with no buttons drawn.
+fixtures["generated-buttons"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R 8 0 R]>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R]>>",
+    stream("", ""),
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 0 0 0.6 rg) /Rect [10 60 50 100] /MK <</BG [0.9 0.9 1] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (b) /V /Off /Rect [60 60 100 100] /MK <</BG [0.9 1 0.9] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (c) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 0 g) /Rect [110 60 150 100] /MK <</CA (8) /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /T (d) /V /On /AS /On /DA (/ZaDb 0 Tf 0 g) /Rect [160 60 190 90] /MK <</BG [1 0.9 0.9] /BC [0 0 0]>> /AP <</N <</On 9 0 R>>>>>>",
+    "null",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
 /** Fixtures gated above --max-diff, with the reason next to the fixture. */
 const FIXTURE_LIMITS = { "generated-fields": 3 };
 
@@ -571,7 +597,7 @@ for (const [name, bytes] of Object.entries(fixtures)) {
   if (args.only && !name.includes(args.only)) continue;
   const doc = await load(bytes.slice());
   // Colour-management fixtures are compared by exact colour (#119).
-  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations" || name === "generated-fields");
+  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations" || name.startsWith("generated-"));
   const ok = pct <= (FIXTURE_LIMITS[name] ?? maxDiff);
   if (!ok) failed++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${name.padEnd(16)} ${pct.toFixed(3)}%`);

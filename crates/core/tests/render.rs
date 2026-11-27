@@ -1358,7 +1358,8 @@ fn annotation_appearances() {
 fn generated_field_appearances() {
     // A text field with no /AP and a red /MK background; a combo box whose
     // stale green /AP is replaced only under /NeedAppearances; a hidden
-    // text field (not drawn); a check box without /AP (nothing to draw).
+    // text field (not drawn); a check box without /AP (its /MK background
+    // is generated since D96).
     let build_doc = |need: bool| {
         let objs = vec![
             format!("<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 8 0 R 9 0 R] /DA (/Helv 0 Tf 0 g) /NeedAppearances {need}>>>>"),
@@ -1383,12 +1384,12 @@ fn generated_field_appearances() {
     assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]); // generated: no /AP
     assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]); // its own /AP
     assert_eq!(px(&p, 70, 25), white);
-    assert_eq!(px(&p, 88, 25), white);
+    assert_eq!(px(&p, 88, 12), [255, 0, 0, 255]);
     let p = render(&build_doc(true));
     assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]);
     assert_eq!(px(&p, 50, 12), [0, 0, 255, 255]); // regenerated
     assert_eq!(px(&p, 70, 25), white);
-    assert_eq!(px(&p, 88, 25), white);
+    assert_eq!(px(&p, 88, 12), [255, 0, 0, 255]);
     // Rendering doesn't change the document.
     let d = build_doc(true);
     let before = d.save(&quire_pdf::SaveOptions::default()).unwrap();
@@ -1448,4 +1449,55 @@ fn optional_content() {
     let p = render(&doc_with(""));
     let all: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
     assert_eq!(all, [red, red, red, red, red, red, white, red]);
+}
+
+#[test]
+fn generated_buttons_and_no_rotate() {
+    // A checked box without /AP (blue background, red mark from /DA), an
+    // unchecked one (background only), and a radio button whose on-state
+    // appearance is missing (drawn) on a /Rotate 0 page. Marks need a
+    // dingbats substitute, so only the backgrounds are checked here.
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R]>>>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R]>>".to_string(),
+        stream("", ""),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 1 0 0 rg) /Rect [10 10 30 40] /MK <</BG [0 0 1]>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /T (b) /V /Off /Rect [40 10 60 40] /MK <</BG [0 1 0]>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /T (c) /V /On /AS /On /Rect [70 10 90 40] /MK <</BG [1 0 0]>> /AP <</N <</On 8 0 R>>>>>>".to_string(),
+    ];
+    let mut objs = objs;
+    // The radio's /AP /N /On points at an object that isn't a stream.
+    objs.push("null".to_string());
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    assert_eq!(px(&p, 12, 12), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]);
+    // The radio's background is round: its centre is filled, its corner not.
+    assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 71, 11), [255, 255, 255, 255]);
+
+    // NoRotate on a /Rotate 90 page: the appearance stays upright, turned
+    // about its rectangle's upper-left corner (20, 80).
+    let page = |flags: u32| {
+        let objs = vec![
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 /Contents 4 0 R /Annots [5 0 R]>>".to_string(),
+            stream("", ""),
+            format!("<</Type /Annot /Subtype /Square /F {flags} /Rect [20 50 80 80] /AP <</N 6 0 R>>>>"),
+            // A bar along the left (black) and one along the top (red).
+            stream("/BBox [0 0 60 30]", "0 g 0 0 6 30 re f 1 0 0 rg 0 24 60 6 re f"),
+        ];
+        render(&Document::open(build(&objs), OpenOptions::default()).unwrap())
+    };
+    let turned = page(0);
+    // Rotated with the page: the red bar runs down the right side.
+    assert_eq!(px(&turned, 77, 50), [255, 0, 0, 255]);
+    let upright = page(16);
+    // Upright: the red bar runs across the top from the pivot, which shows
+    // at (80, 20), and the black bar down its left.
+    assert_eq!(px(&upright, 90, 22), [255, 0, 0, 255]);
+    assert_eq!(px(&upright, 82, 40), [0, 0, 0, 255]);
+    assert_eq!(px(&upright, 77, 50), [255, 255, 255, 255]);
 }

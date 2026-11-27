@@ -247,6 +247,26 @@ fn hidden(doc: &Document, d: &Dict) -> bool {
     matches!(doc.get_key(d, b"F"), Ok(Object::Integer(f)) if f & 0b10_0010 != 0)
 }
 
+/// Whether annotation `d` has the NoRotate flag (`/F` bit 5).
+fn no_rotate(doc: &Document, d: &Dict) -> bool {
+    matches!(doc.get_key(d, b"F"), Ok(Object::Integer(f)) if f & 0b1_0000 != 0)
+}
+
+/// The upper-left corner of annotation `d`'s `/Rect`.
+fn upper_left(doc: &Document, d: &Dict) -> Option<(f64, f64)> {
+    let Ok(Object::Array(r)) = doc.get_key(d, b"Rect") else {
+        return None;
+    };
+    let n: Vec<f64> = r
+        .iter()
+        .filter_map(|v| number(doc.resolve(v).ok()?))
+        .collect();
+    let [x0, y0, x1, y1] = n.as_slice() else {
+        return None;
+    };
+    Some((x0.min(*x1), y0.max(*y1)))
+}
+
 /// The lower-left corner of annotation `d`'s `/Rect`.
 fn rect_origin(doc: &Document, d: &Dict) -> Option<(f64, f64)> {
     let Ok(Object::Array(r)) = doc.get_key(d, b"Rect") else {
@@ -1585,6 +1605,7 @@ impl Interp<'_> {
         let need = acro
             .as_ref()
             .is_some_and(|a| matches!(doc.get_key(a, b"NeedAppearances"), Ok(Object::Bool(true))));
+        let rotate = crate::redact::DisplayFrame::of(doc, page).rotate;
         // Widget → its terminal field, built on first use.
         let mut fields: Option<HashMap<ObjId, ObjId>> = None;
         for a in annots {
@@ -1623,14 +1644,26 @@ impl Interp<'_> {
                 _ => None,
             };
             let parent = if widget { dr.as_ref() } else { None };
-            match (generated, placed) {
-                (Some((s, (x, y))), _) => {
-                    let m = [1.0, 0.0, 0.0, 1.0, x, y];
-                    self.form(&Object::Stream(s), parent, &GState::new(m), 0)?;
+            let (ap, m) = match (generated, placed) {
+                (Some((s, (x, y))), _) => (Object::Stream(s), [1.0, 0.0, 0.0, 1.0, x, y]),
+                (None, Some(p)) => p,
+                (None, None) => continue,
+            };
+            // NoRotate (`/F` bit 5): upright on a rotated page, turned
+            // about the rectangle's upper-left corner (§12.5.3, D96).
+            let m = match (no_rotate(doc, d), rotate, upper_left(doc, d)) {
+                (true, r @ (90 | 180 | 270), Some((px, py))) => {
+                    let (sin, cos) = (r as f64).to_radians().sin_cos();
+                    let turn = [cos, sin, -sin, cos, 0.0, 0.0];
+                    let about = concat(
+                        &concat(&[1.0, 0.0, 0.0, 1.0, -px, -py], &turn),
+                        &[1.0, 0.0, 0.0, 1.0, px, py],
+                    );
+                    concat(&m, &about)
                 }
-                (None, Some((ap, m))) => self.form(&ap, parent, &GState::new(m), 0)?,
-                (None, None) => {}
-            }
+                _ => m,
+            };
+            self.form(&ap, parent, &GState::new(m), 0)?;
         }
         Ok(())
     }

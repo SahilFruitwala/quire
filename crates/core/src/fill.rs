@@ -562,10 +562,11 @@ impl Document {
         Ok(lossy)
     }
 
-    /// The appearance a viewer would generate for text or choice field
-    /// `field`'s widget `widget` from its current value, for rendering
-    /// fields without one or under `/NeedAppearances` (#122, D94). `None`
-    /// for other kinds of field, or a widget without a usable `/Rect`.
+    /// The appearance a viewer would generate for field `field`'s widget
+    /// `widget` from its current value, for rendering fields without one or
+    /// under `/NeedAppearances` (#122, D94, D96): text and choice fields,
+    /// check boxes and radio buttons. `None` for other kinds of field, or
+    /// a widget without a usable `/Rect`.
     pub(crate) fn generated_appearance(&self, field: ObjId, widget: ObjId) -> Option<Stream> {
         let kind = self.field_kind(field);
         let ff = self.inherited_int(field, b"Ff").unwrap_or(0);
@@ -599,6 +600,9 @@ impl Document {
                     .find(|(e, _)| *e == v)
                     .map_or(v.clone(), |(_, d)| d.clone());
                 (vec![shown], Layout::Single, Vec::new())
+            }
+            FieldKind::Checkbox | FieldKind::Radio => {
+                return self.button_appearance(field, widget, kind == FieldKind::Radio);
             }
             FieldKind::ListBox => {
                 let opts = self.choice_options(field);
@@ -634,6 +638,160 @@ impl Document {
         };
         self.build_text_appearance(field, widget, &lines, layout, &selected)
             .map(|(s, _)| s)
+    }
+
+    /// A check box or radio button's appearance as viewers generate it
+    /// (D96): `/MK` background and border (round for a radio's dot), and,
+    /// when on, a ZapfDingbats mark (`/MK /CA`, else ✓ for check boxes
+    /// and ● for radio buttons) centred at the `/DA` size or 0.8 of the
+    /// smaller side, in the `/DA` colour. A check box is on when `/AS`
+    /// (else `/V`) isn't `Off`; a radio button needs an `/AP /N`
+    /// dictionary, and is on when `/AS` or the field's `/V` names its on
+    /// state.
+    fn button_appearance(&self, field: ObjId, widget: ObjId, radio: bool) -> Option<Stream> {
+        let wd = self.dict_of(widget)?.clone();
+        let rect = match self.get_key(&wd, b"Rect") {
+            Ok(Object::Array(r)) => r.iter().filter_map(num_of).collect::<Vec<f64>>(),
+            _ => Vec::new(),
+        };
+        let [x0, y0, x1, y1] = rect.as_slice() else {
+            return None;
+        };
+        let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
+        let name = |o: Option<Object>| match o {
+            Some(Object::Name(n)) => Some(String::from_utf8_lossy(n.as_bytes()).into_owned()),
+            _ => None,
+        };
+        let as_ = name(self.get_key(&wd, b"AS").ok().cloned());
+        let on = if radio {
+            let states = self.on_states(widget);
+            let on_state = states.first()?;
+            as_.as_ref() == Some(on_state)
+                || name(self.inherited(field, b"V")).as_ref() == Some(on_state)
+        } else {
+            as_.or_else(|| name(self.inherited(field, b"V")))
+                .is_some_and(|v| v != "Off")
+        };
+        let mk = self
+            .get_key(&wd, b"MK")
+            .ok()
+            .and_then(Object::as_dict)
+            .cloned();
+        let colour = |key: &[u8], fill: bool| -> Option<String> {
+            let Ok(Object::Array(c)) = self.get_key(mk.as_ref()?, key) else {
+                return None;
+            };
+            let v: Vec<String> = c.iter().filter_map(num_of).map(fmt).collect();
+            let op = match (v.len(), fill) {
+                (1, true) => "g",
+                (1, false) => "G",
+                (3, true) => "rg",
+                (3, false) => "RG",
+                (4, true) => "k",
+                (4, false) => "K",
+                _ => return None,
+            };
+            Some(format!("{} {op}", v.join(" ")))
+        };
+        let caption = mk
+            .as_ref()
+            .and_then(|m| self.text_of_key(m, b"CA"))
+            .and_then(|c| c.bytes().next())
+            .filter(|c| zapf_width(*c).is_some());
+        let mark = caption.unwrap_or(if radio { b'l' } else { b'3' });
+        let circle = radio && mark == b'l';
+        let border = self
+            .get_key(&wd, b"BS")
+            .ok()
+            .and_then(Object::as_dict)
+            .and_then(|bs| bs.get(b"W"))
+            .and_then(num_of)
+            .unwrap_or(1.0);
+        let path = if circle {
+            let r = (w.min(h) - border) / 2.0;
+            let k = r * 4.0 / 3.0 * (std::f64::consts::PI / 8.0).tan();
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            let p = |x: f64, y: f64| format!("{} {}", fmt(x), fmt(y));
+            format!(
+                "{} m {} {} {} c {} {} {} c {} {} {} c {} {} {} c h",
+                p(cx + r, cy),
+                p(cx + r, cy + k),
+                p(cx + k, cy + r),
+                p(cx, cy + r),
+                p(cx - k, cy + r),
+                p(cx - r, cy + k),
+                p(cx - r, cy),
+                p(cx - r, cy - k),
+                p(cx - k, cy - r),
+                p(cx, cy - r),
+                p(cx + k, cy - r),
+                p(cx + r, cy - k),
+                p(cx + r, cy)
+            )
+        } else {
+            format!("0 0 {} {} re", fmt(w), fmt(h))
+        };
+        let mut body = String::from("q ");
+        if let Some(bg) = colour(b"BG", true) {
+            body.push_str(&format!("{bg} {path} f "));
+        }
+        if let Some(bc) = colour(b"BC", false)
+            && border > 0.0
+        {
+            body.push_str(&format!("{} w {bc} {path} S ", fmt(border)));
+        }
+        if on {
+            let da = self
+                .inherited(widget, b"DA")
+                .or_else(|| self.inherited(field, b"DA"))
+                .and_then(|v| self.text_of(&v))
+                .map(|d| parse_da(&d));
+            let size = da
+                .as_ref()
+                .map(|d| d.size)
+                .filter(|s| *s > 0.0)
+                .unwrap_or(w.min(h) * 0.8);
+            let gw = zapf_width(mark).unwrap_or(0.0) / 1000.0 * size;
+            let colour = da.map_or_else(|| "0 g".to_owned(), |d| d.rest);
+            body.push_str(&format!(
+                "BT /ZaDb {} Tf {colour} {} {} Td ({}) Tj ET ",
+                fmt(size),
+                fmt((w - gw) / 2.0),
+                fmt((h - 0.705 * size) / 2.0),
+                lit(&[mark])
+            ));
+        }
+        body.push('Q');
+        let mut font = Dict::new();
+        font.insert(Name::from("Type"), Object::Name(Name::from("Font")));
+        font.insert(Name::from("Subtype"), Object::Name(Name::from("Type1")));
+        font.insert(
+            Name::from("BaseFont"),
+            Object::Name(Name::from("ZapfDingbats")),
+        );
+        let mut fonts = Dict::new();
+        fonts.insert(Name::from("ZaDb"), Object::Dict(font));
+        let mut res = Dict::new();
+        res.insert(Name::from("Font"), Object::Dict(fonts));
+        let mut sd = Dict::new();
+        sd.insert(Name::from("Subtype"), Object::Name(Name::from("Form")));
+        sd.insert(
+            Name::from("BBox"),
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(w),
+                Object::Real(h),
+            ]),
+        );
+        sd.insert(Name::from("Resources"), Object::Dict(res));
+        Some(Stream {
+            dict: sd,
+            data: StreamData::Owned {
+                bytes: body.into_bytes(),
+                encoded: false,
+            },
+        })
     }
 
     /// Build a normal appearance for a text-like widget: the stream (a new
@@ -925,6 +1083,22 @@ enum Layout {
     Multi,
     Comb(i64),
     List,
+}
+
+/// A ZapfDingbats glyph's width in 1/1000 em, by its code in the font's
+/// built-in encoding.
+fn zapf_width(c: u8) -> Option<f64> {
+    let font = crate::std14::FONTS
+        .iter()
+        .find(|f| f.name == "ZapfDingbats")?;
+    let g = *font.builtin().get(usize::from(c))?;
+    if g == crate::std14::NONE {
+        return None;
+    }
+    font.widths()
+        .iter()
+        .find(|(id, _)| *id == g)
+        .map(|(_, w)| f64::from(*w))
 }
 
 fn invalid(m: String) -> Error {

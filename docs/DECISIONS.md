@@ -1177,7 +1177,7 @@ Decided 2026-11-26.
 - **Gate:** `render.mjs` still compares page content with annotations off in both renderers. A page where pdf.js's operator list (annotations enabled) holds an annotation is compared a second time with annotations on in both. It is gated at `--max-annotation-diff` (2%), or at the limit for what the page draws with or without its annotations when that is higher. An `annotations` fixture covers an appearance with no `/Subtype`, a check box in its `/On` state with a rotated `/Matrix`, a half-opaque widget and a hidden annotation: 0.000%.
 - **Results:** tiers A + B: 19 annotation pages, median 0.026%, max 0.585%. Tier C: 35 pages, median 0.187%, p90 0.757%, max 3.124% (0000893, whose text in substitute fonts is already 3.1% off with annotations off). With annotations off, the six tier-C pages over their limits are byte-identical to master's. Five of those (image pages 0000930 p3, 0000964 p1–2, 0000970 p1, 0000992 p2, 2.1–4.1%) already failed before this change.
 - **Size:** WASM 2,010,990 → 2,013,745 bytes (+2.8 KB).
-- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5), optional content (`/OC`) on annotations, as for page content (*done in D95*), and print-only rendering (the Print flag).
+- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5; NoRotate *done in D96*), optional content (`/OC`) on annotations, as for page content (*done in D95*), and print-only rendering (the Print flag).
 
 ## D92 — Compress level is an option, default 6 (#173)
 Decided 2026-11-26. Amends D22.
@@ -1221,7 +1221,7 @@ Decided 2026-11-26. Extends D91.
 - **Values:** text from `/V`; combo boxes show the option's display text; list boxes highlight `/I`, else the options matching `/V`.
 - **Against pdf.js:** pdf.js generates its own appearances. A `generated-fields` fixture is 1.9% from it, against 14.4% with no fields drawn, and is gated at 3%. The rest is layout: Quire puts text about 1 pt further in, as `fill()` does, and draws `/MK` borders heavier. Auto-sized text (`/DA` size 0) is capped at 12 pt as in `fill()`, where pdf.js fills the field's height. Of the six tier-B files with a plain-text `/NeedAppearances true`, the five whose pages pdf.js draws annotations on pass the annotation stage at 0.009–0.086%. Tier C's annotation stage is unchanged: 35 pages, median 0.187%, max 3.124%.
 - **Size:** WASM 2,013,905 → 2,020,968 bytes (+7.1 KB): the generator was only reachable from `fill` before, and is now used by rendering too.
-- **Not yet:** generated check-box and radio appearances (ZapfDingbats glyphs from `/MK /CA`), and the NoRotate and NoZoom flags.
+- **Not yet:** generated check-box and radio appearances (ZapfDingbats glyphs from `/MK /CA`; *done in D96*), and the NoRotate and NoZoom flags (NoRotate *done in D96*).
 
 ## D95 — Optional content hidden as the default configuration says
 Decided 2026-11-26.
@@ -1236,6 +1236,21 @@ Decided 2026-11-26.
 - **Gate:** the two known entries are gone. Both files are compared as image pages at 0.004%. An `optional-content` fixture covers on and off groups, nesting, a form's `/OC`, `/P`, `/VE` and a clip set inside hidden content: 0.000% from pdf.js. A unit test also checks `/BaseState /OFF` and a document with nothing off. On tier C one page changes, closer to pdf.js (0000489 p1, 0.653% → 0.342%), and every other result is identical.
 - **Size:** WASM 2,020,968 → 2,028,566 bytes (+7.6 KB).
 - **Not yet:** choosing a configuration or switching groups from the API, `/AS` (print and export states), and `/OC` on a soft mask's group form (it is drawn regardless).
+
+## D96 — Generated check boxes and radio buttons; NoRotate (#122)
+Decided 2026-11-27. Extends D91 and D94.
+- **Buttons, as pdf.js generates them:**
+  - **When:** a check box gets a generated appearance when it has no usable one (no `/AP`, or none for its state), and always under `/NeedAppearances true`.
+  - **Check box state:** on when `/AS`, else the field's `/V`, isn't `Off`.
+  - **Radio buttons:** they need an `/AP /N` dictionary to name their on state, and pdf.js draws none without one. A radio is on when `/AS` or the field's `/V` names that state.
+  - **Drawing:** the `/MK` background and border come first (border width from `/BS`, default 1; round for a radio with the default dot). When on, a ZapfDingbats mark follows: `/MK /CA`'s first character when ZapfDingbats has it, else `3` (✓) for check boxes and `l` (●) for radio buttons. The mark is centred at the `/DA` size or 0.8 of the smaller side, in the `/DA` colour (black without one), with pdf.js's vertical metric of 0.705 em. Widths come from the standard-14 ZapfDingbats metrics already in the crate.
+  - **Fonts:** the mark needs a dingbats substitute (D66) to be drawn, as other text in fonts that aren't embedded does. The background and border don't.
+- **NoRotate (`/F` bit 5):** on a page with `/Rotate`, the appearance is turned back by the page's rotation about its rectangle's upper-left corner (`x0`, `y1`), so it shows upright (§12.5.3). Both drawn and generated appearances are turned.
+  - pdf.js's page renderer doesn't apply NoRotate (it gives such annotations their own canvas in its viewer). MuPDF does, so it is the reference here. On `cropped-rotated-scaled.pdf`, whose Text annotations have flags 28, the 90°, 180° and 270° pages are 1.20%, 1.07% and 0.98% from MuPDF at 2× (pixels more than 40 levels apart). With NoRotate ignored they are 2.11%, 1.94% and 1.72%. The unrotated page is 1.05%. Against pdf.js those pages rise from 0.16% to 1.27% and 1.09%, under the annotation stage's 2%.
+- **Gate:** a `generated-buttons` fixture (checked box with a `/DA` colour, unchecked box, a `/MK /CA` cross, and a radio whose on-state appearance is missing) is 0.37% from pdf.js, against 9.0% with no buttons drawn. The rest is glyph design: Foxit's dingbats in pdf.js, Noto Sans Symbols 2 in Quire.
+- **Changed test:** D94's `generated_field_appearances` expected a check box without `/AP` to draw nothing; it now draws its background.
+- **Size:** WASM 2,028,566 → 2,038,516 bytes (+9.9 KB).
+- **Not yet:** NoZoom (bit 4), which needs the zoom factor the page is shown at, and push buttons' captions and icons.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
