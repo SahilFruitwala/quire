@@ -111,6 +111,14 @@ const KNOWN = new Map([
   ["0000945.pdf p3", "substitute Times New Roman Italic: with pdf.js's Foxit faces registered, Quire is 0.28% from pdf.js"],
   ["0000875.pdf", "pdf.js's canvas smooths this 1.5× image though its own rule (both scales at most 4/3) says not"],
   ["0000916.pdf", "a full-page scan reduced 2.08×: blurred by 1.5 px, Quire and pdf.js are identical; resampling only"],
+  // JPEGs drawn at about half size, decoded at 1/2 through the DCT since
+  // D90. All three renderers differ, and Quire is closer to MuPDF than
+  // pdf.js is on each (pixels > 40 levels apart at 2×, D97).
+  ["0000930.pdf p3", "a 3507×2480 scan drawn at 1684 px: Quire 1.8% from MuPDF, pdf.js 3.1%; resampling only"],
+  ["0000964.pdf p1", "36 strip JPEGs reduced 2.08×: Quire 4.4% from MuPDF, pdf.js 5.3%; resampling only"],
+  ["0000964.pdf p2", "strip JPEGs reduced 2.08×: Quire 3.7% from MuPDF, pdf.js 4.6%; resampling only"],
+  ["0000970.pdf p1", "a 2481×3506 scan drawn at 1190 px: Quire 0.0% from MuPDF, pdf.js 1.1%; resampling only"],
+  ["0000992.pdf p2", "a 2550×3507 gray scan drawn at 1224 px: Quire 4.1% from MuPDF, pdf.js 6.5%; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
 ]);

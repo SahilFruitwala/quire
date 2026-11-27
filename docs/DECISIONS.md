@@ -1253,5 +1253,21 @@ Decided 2026-11-27. Extends D91 and D94.
 - **Size:** WASM 2,028,566 → 2,038,516 bytes (+9.9 KB).
 - **Not yet:** NoZoom (bit 4), which needs the zoom factor the page is shown at, and push buttons' captions and icons.
 
+## D97 — Five tier-C reduction pages checked against MuPDF
+Decided 2026-11-27.
+- **What:** since D90, five tier-C pages were over the render gate's 2% image limit against pdf.js: 0000930 p3, 0000964 p1–2, 0000970 p1 and 0000992 p2 (2.1–4.1%). Each draws large JPEGs at about half their size (factor 2.08), so D90 decodes them at 1/2 through the DCT.
+- **Against MuPDF** (PyMuPDF 1.28.6 at 2×, pixels more than 40 levels apart):
+
+  | Page | Quire–MuPDF | pdf.js–MuPDF | Quire–pdf.js |
+  |---|---|---|---|
+  | 0000930 p3 | 1.76% | 3.05% | 1.33% |
+  | 0000964 p1 | 4.39% | 5.31% | 2.07% |
+  | 0000964 p2 | 3.67% | 4.59% | 1.85% |
+  | 0000970 p1 | 0.00% | 1.11% | 0.92% |
+  | 0000992 p2 | 4.12% | 6.49% | 2.00% |
+
+  Quire is closer to MuPDF than pdf.js is on every page. The three renderers resample differently; a crop of 0000992 p2 shows sharp text in all three, with no block or ringing artefacts.
+- **Decision:** they join 0000916 on the gate's known list as resampling differences. The tier-C gate then has no failures.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
