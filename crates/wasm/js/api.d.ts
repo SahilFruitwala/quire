@@ -46,11 +46,15 @@ export interface OpenOptions {
 export interface SaveOptions {
   xref?: "stream" | "classic";
   /**
-   * Lossless compression: recompress Flate streams at the highest level,
-   * Flate-encode unfiltered streams and merge duplicate objects. Slower
-   * than a plain save; images are not re-encoded. Default false.
+   * Lossless compression: recompress Flate streams, Flate-encode
+   * unfiltered streams and merge duplicate objects. Slower than a plain
+   * save; images are not re-encoded. Default false. `true` uses zlib level
+   * 6; `{ level }` picks 1 (fastest) to 9 (smallest, slowest) (D92).
+   * `recompressFlate: false` keeps streams that are already Flate-encoded
+   * byte for byte, as MuPDF does: much faster on files with weakly
+   * compressed images, larger output (D93).
    */
-  compress?: boolean;
+  compress?: boolean | { level?: number; recompressFlate?: boolean };
   /**
    * With `compress`: subset embedded TrueType fonts to the glyphs the
    * document draws (D41). Glyph IDs are kept, so rendering and text
@@ -216,9 +220,9 @@ export class Pdf implements Disposable {
    * for `new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset,
    * data.length), width, height)`), "rgb", "gray" or "graya".
    *
-   * Experimental (D62): paths and text are drawn so far. Text in fonts that
-   * aren't embedded is drawn with fonts from `registerFonts` (#116), or
-   * not at all. Images, shadings and annotations come next, and output
+   * Experimental (D62): paths, text, images, shadings, transparency and
+   * annotation appearances are drawn. Text in fonts that aren't embedded
+   * is drawn with fonts from `registerFonts` (#116), or not at all. Output
    * will change.
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
@@ -274,13 +278,13 @@ export interface MergeOptions {
 /** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 type Pt = [number, number];
@@ -315,6 +319,11 @@ export interface RenderOptions {
   background?: [number, number, number];
   /** Start from transparent (formats with alpha). */
   transparent?: boolean;
+  /**
+   * Draw annotations' and form fields' appearances (#122); default true.
+   * Hidden and no-view annotations and pop-ups are never drawn.
+   */
+  annotations?: boolean;
 }
 
 export interface RenderImageOptions extends RenderOptions {

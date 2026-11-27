@@ -19,7 +19,11 @@
 //     --max-transparency-diff %.
 // pdf.js colour-manages ICCBased spaces with qcms, as in browsers; the
 // icc-* fixtures (#119) are compared by exact colour, within 4 levels.
-// Annotations are off in pdf.js, since Quire doesn't draw them yet (#122).
+// Optional content (/OC) is applied (D95). Annotations (#122) are off in
+// both for those kinds. Pages where pdf.js
+// draws annotations are compared again with them on in both, gated at
+// --max-annotation-diff % (or the limit of what the page draws with or
+// without them, when larger) when that is one of the kinds above.
 //
 // Usage: node render.mjs [--tier ab|c] [--pages 3] [--only <substring>] [--verbose]
 // Needs: scripts/build-wasm.sh, scripts/build-fonts.py --latin-only,
@@ -51,6 +55,7 @@ const { values: args } = parseArgs({
     "max-image-diff": { type: "string", default: "2" },
     "max-shading-diff": { type: "string", default: "2" },
     "max-transparency-diff": { type: "string", default: "2" },
+    "max-annotation-diff": { type: "string", default: "2" },
   },
 });
 registerFonts(await loadFonts());
@@ -62,6 +67,7 @@ const maxSubstituteDiff = Number(args["max-substitute-diff"]);
 const maxImageDiff = Number(args["max-image-diff"]);
 const maxShadingDiff = Number(args["max-shading-diff"]);
 const maxTransparencyDiff = Number(args["max-transparency-diff"]);
+const maxAnnotationDiff = Number(args["max-annotation-diff"]);
 /**
  * Substitute pages where glyph design dominates: a few glyphs drawn very
  * large, where pdf.js's Foxit faces and Quire's Liberation/Noto faces differ
@@ -105,10 +111,16 @@ const KNOWN = new Map([
   ["0000945.pdf p3", "substitute Times New Roman Italic: with pdf.js's Foxit faces registered, Quire is 0.28% from pdf.js"],
   ["0000875.pdf", "pdf.js's canvas smooths this 1.5× image though its own rule (both scales at most 4/3) says not"],
   ["0000916.pdf", "a full-page scan reduced 2.08×: blurred by 1.5 px, Quire and pdf.js are identical; resampling only"],
+  // JPEGs drawn at about half size, decoded at 1/2 through the DCT since
+  // D90. All three renderers differ, and Quire is closer to MuPDF than
+  // pdf.js is on each (pixels > 40 levels apart at 2×, D97).
+  ["0000930.pdf p3", "a 3507×2480 scan drawn at 1684 px: Quire 1.8% from MuPDF, pdf.js 3.1%; resampling only"],
+  ["0000964.pdf p1", "36 strip JPEGs reduced 2.08×: Quire 4.4% from MuPDF, pdf.js 5.3%; resampling only"],
+  ["0000964.pdf p2", "strip JPEGs reduced 2.08×: Quire 3.7% from MuPDF, pdf.js 4.6%; resampling only"],
+  ["0000970.pdf p1", "a 2481×3506 scan drawn at 1190 px: Quire 0.0% from MuPDF, pdf.js 1.1%; resampling only"],
+  ["0000992.pdf p2", "a 2550×3507 gray scan drawn at 1224 px: Quire 4.1% from MuPDF, pdf.js 6.5%; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
-  ["pdf20-utf8-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
-  ["utf16LE-test.pdf", "forms hidden by optional content (/OC), which Quire doesn't apply yet"],
 ]);
 
 /**
@@ -159,13 +171,14 @@ async function load(data, standardFonts = true) {
   }
 }
 
-async function pdfjsPixels(page, w, h) {
+async function pdfjsPixels(page, w, h, annotations = false) {
   const vp = page.getViewport({ scale: SCALE });
   const canvas = createCanvas(w, h);
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = "white";
   ctx.fillRect(0, 0, w, h);
-  await page.render({ canvas, canvasContext: ctx, viewport: vp, annotationMode: AnnotationMode.DISABLE }).promise;
+  const annotationMode = annotations ? AnnotationMode.ENABLE : AnnotationMode.DISABLE;
+  await page.render({ canvas, canvasContext: ctx, viewport: vp, annotationMode }).promise;
   return ctx.getImageData(0, 0, w, h).data;
 }
 
@@ -188,12 +201,15 @@ const undecoded = /\/(JPXDecode|JBIG2Decode|CCITTFaxDecode|CCF)\b/;
  * `images` allows them), "shading" (any of those plus shadings or
  * patterns), "transparency" (any of those plus transparency groups, soft
  * masks or blend modes), or null (anything else; not compared).
+ * With `annotations`, the page and its annotations together, and null when
+ * pdf.js draws no annotation (#122).
  */
-async function classify(page, images) {
-  const list = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
-  let text = false, missing = false, image = false, shading = false, transparency = false;
+async function classify(page, images, annotations = false) {
+  const list = await page.getOperatorList({ annotationMode: annotations ? AnnotationMode.ENABLE : AnnotationMode.DISABLE });
+  let text = false, missing = false, image = false, shading = false, transparency = false, annots = false;
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], a = list.argsArray[i];
+    if (annotations && fn === OPS.beginAnnotation) { annots = true; continue; }
     if (notDrawn.has(fn)) {
       // Transparency groups and soft masks are drawn (#121).
       if (fn !== OPS.beginGroup) return null;
@@ -220,15 +236,16 @@ async function classify(page, images) {
     if ((fn === OPS.setFillColorN || fn === OPS.setStrokeColorN) && a && typeof a[0] === "string") shading = true; // pattern
     if (fn === OPS.setGState && a?.[0]?.some?.(([k, v]) => (k === "SMask" && v) || (k === "BM" && v !== "source-over"))) transparency = true;
   }
+  if (annotations && !annots) return null;
   return transparency ? "transparency" : shading ? "shading" : image ? "image" : missing ? "substitute" : text ? "text" : "paths";
 }
 
 /** Percentage of differing pixels between Quire and pdf.js for page i (0-based). */
-async function compare(bytes, doc, i, tolerance) {
+async function compare(bytes, doc, i, tolerance, annotations = false) {
   using pdf = Pdf.open(bytes);
-  const q = pdf.renderPage(i, { scale: SCALE });
+  const q = pdf.renderPage(i, { scale: SCALE, annotations });
   const page = await doc.getPage(i + 1);
-  const ref = await pdfjsPixels(page, q.width, q.height);
+  const ref = await pdfjsPixels(page, q.width, q.height, annotations);
   let n = 0;
   if (tolerance === undefined) {
     n = pixelmatch(q.data, ref, null, q.width, q.height, { threshold: 0.1 });
@@ -468,6 +485,118 @@ const fixtures = {
   }),
 };
 
+// Annotations (#122): a square whose appearance has no /Subtype, a
+// check box in state /On with a rotated /Matrix, a widget at half
+// opacity, and a hidden annotation (not drawn). Quire's /DR fallback for an
+// appearance without /Resources isn't compared: pdf.js doesn't have one.
+fixtures["annotations"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 7 0 R 10 0 R 12 0 R]>>",
+    stream("", "0.9 g 0 0 200 120 re f"),
+    "<</Type /Annot /Subtype /Square /Rect [10 10 60 110] /AP <</N 6 0 R>>>>",
+    stream("/BBox [0 0 50 100]", "1 0 0 RG 4 w 2 2 46 96 re S 0 0 1 rg 10 10 30 30 re f"),
+    "<</Type /Annot /Subtype /Widget /FT /Btn /Rect [80 20 140 100] /AS /On /AP <</N <</On 8 0 R /Off 9 0 R>>>>>>",
+    stream("/Subtype /Form /BBox [0 0 80 60] /Matrix [0 1 -1 0 0 0]", "0 0.6 0 rg 0 0 80 60 re f 1 g 10 10 20 20 re f"),
+    stream("/Subtype /Form /BBox [0 0 80 60]", "0 0 1 rg 0 0 80 60 re f"),
+    "<</Type /Annot /Subtype /Widget /Rect [150 10 190 110] /AP <</N 11 0 R>>>>",
+    stream("/Subtype /Form /BBox [0 0 40 100] /Resources <</ExtGState <</H <</ca 0.5>>>>>>", "/H gs 0 g 0 0 40 100 re f"),
+    "<</Type /Annot /Subtype /Square /F 2 /Rect [0 0 200 120] /AP <</N 6 0 R>>>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
+// Generated field appearances (D94): /NeedAppearances with a text field,
+// a combo box and a right-aligned text field. Quire lays text out as
+// `fill()` does, about 1 pt from where pdf.js puts it, with a heavier
+// border: 1.9% apart, against 14.4% with no fields drawn. Gated at
+// FIXTURE_LIMITS' 3%.
+fixtures["generated-fields"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R] /NeedAppearances true /DA (/Helv 0 Tf 0 g) /DR <</Font <</Helv 8 0 R>>>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R]>>",
+    stream("", ""),
+    "<</Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada Lovelace) /DA (/Helv 12 Tf 0 0 0.6 rg) /Rect [10 80 190 100] /MK <</BG [0.9 0.9 1] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (plan) /Opt [[(p) (Pro)] [(f) (Free)]] /V (p) /DA (/Helv 10 Tf 0 g) /Rect [10 50 100 70]>>",
+    "<</Type /Annot /Subtype /Widget /FT /Tx /T (n) /Q 2 /V (42) /DA (/Helv 12 Tf 0 g) /Rect [110 50 190 70]>>",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+// Optional content (D95): groups on and off in the default configuration,
+// marked content (nested too), a form XObject with /OC, membership
+// dictionaries with /P and /VE, and a clip set inside hidden content.
+fixtures["optional-content"] = (() => {
+  const content = "/OC /On BDC 1 0 0 rg 0 0 20 120 re f EMC /OC /Off BDC 1 0 0 rg 20 0 20 120 re f EMC " +
+    "/OC /Off BDC /Span BMC 1 0 0 rg 40 0 20 120 re f EMC EMC /Fm Do " +
+    "/OC /All BDC 1 0 0 rg 80 0 20 120 re f EMC /OC /Any BDC 1 0 0 rg 100 0 20 120 re f EMC " +
+    "/OC /NotOff BDC 1 0 0 rg 120 0 20 120 re f EMC /OC /AndBoth BDC 1 0 0 rg 140 0 20 120 re f EMC " +
+    "q /OC /Off BDC 160 0 40 60 re W n EMC 0 0.6 0 rg 160 0 40 120 re f Q";
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R 6 0 R] /D <</OFF [6 0 R]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Resources <</Properties <</On 5 0 R /Off 6 0 R /All 8 0 R /Any 9 0 R /NotOff 10 0 R /AndBoth 11 0 R>> /XObject <</Fm 7 0 R>>>>>>",
+    stream("", content),
+    "<</Type /OCG /Name (on)>>",
+    "<</Type /OCG /Name (off)>>",
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 200 120] /OC 6 0 R", "1 0 0 rg 60 0 20 120 re f"),
+    "<</Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOn>>",
+    "<</Type /OCMD /OCGs [5 0 R 6 0 R]>>",
+    "<</Type /OCMD /VE [/Not 6 0 R]>>",
+    "<</Type /OCMD /VE [/And 5 0 R 6 0 R]>>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
+// Generated buttons (D96): a checked box with a /DA colour, an unchecked
+// one, a /MK /CA cross, and a radio button whose on-state appearance is
+// missing (round border, dot). pdf.js draws the marks with Foxit's
+// dingbats and Quire with Noto Sans Symbols 2: 0.37% apart, against 9.0%
+// with no buttons drawn.
+fixtures["generated-buttons"] = (() => {
+  const objs = [
+    "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R 8 0 R]>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R]>>",
+    stream("", ""),
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 0 0 0.6 rg) /Rect [10 60 50 100] /MK <</BG [0.9 0.9 1] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (b) /V /Off /Rect [60 60 100 100] /MK <</BG [0.9 1 0.9] /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /T (c) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 0 g) /Rect [110 60 150 100] /MK <</CA (8) /BC [0 0 0]>>>>",
+    "<</Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /T (d) /V /On /AS /On /DA (/ZaDb 0 Tf 0 g) /Rect [160 60 190 90] /MK <</BG [1 0.9 0.9] /BC [0 0 0]>> /AP <</N <</On 9 0 R>>>>>>",
+    "null",
+  ];
+  let out = "%PDF-1.7\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<</Size ${objs.length + 1} /Root 1 0 R>>\nstartxref\n${x}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+})();
+
+/** Fixtures gated above --max-diff, with the reason next to the fixture. */
+const FIXTURE_LIMITS = { "generated-fields": 3 };
+
 /** Levels per channel an ICC fixture may differ from pdf.js's qcms. */
 const ICC_TOLERANCE = 4;
 let failed = 0;
@@ -476,8 +605,8 @@ for (const [name, bytes] of Object.entries(fixtures)) {
   if (args.only && !name.includes(args.only)) continue;
   const doc = await load(bytes.slice());
   // Colour-management fixtures are compared by exact colour (#119).
-  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined);
-  const ok = pct <= maxDiff;
+  const pct = await compare(bytes, doc, 0, name.startsWith("icc-") ? ICC_TOLERANCE : undefined, name === "annotations" || name.startsWith("generated-"));
+  const ok = pct <= (FIXTURE_LIMITS[name] ?? maxDiff);
   if (!ok) failed++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${name.padEnd(16)} ${pct.toFixed(3)}%`);
   await doc.loadingTask.destroy();
@@ -501,6 +630,7 @@ const kinds = {
   image: { diffs: [], over: 0, max: maxImageDiff },
   shading: { diffs: [], over: 0, max: maxShadingDiff },
   transparency: { diffs: [], over: 0, max: maxTransparencyDiff },
+  annotation: { diffs: [], over: 0, max: maxAnnotationDiff },
 };
 for (const f of files) {
   if (args.only && !f.includes(args.only)) continue;
@@ -525,12 +655,20 @@ for (const f of files) {
     plain = await load(new Uint8Array(bytes), false);
   } catch { pdf.free(); continue; }
   const images = !undecoded.test(bytes.toString("latin1"));
-  for (let i = 0; i < n; i++) {
+  const pages = [];
+  for (let i = 0; i < n; i++) pages.push([i, false], [i, true]);
+  const plainKinds = [];
+  for (const [i, annotations] of pages) {
     let kind;
-    try { kind = await classify(await plain.getPage(i + 1), images); } catch { continue; }
+    try { kind = await classify(await plain.getPage(i + 1), images, annotations); } catch { continue; }
     if (!kind) continue;
+    if (!annotations) plainKinds[i] = kind;
+    // An annotated page is gated at the largest of --max-annotation-diff
+    // and the limits of what it draws with and without its annotations.
+    const base = kind;
+    if (annotations) kind = "annotation";
     let pct;
-    try { pct = await compare(bytes, doc, i); } catch { continue; }
+    try { pct = await compare(bytes, doc, i, undefined, annotations); } catch { continue; }
     const k = kinds[kind];
     const known = KNOWN.get(`${basename(f)} p${i + 1}`) ?? KNOWN.get(basename(f));
     if (known) {
@@ -538,11 +676,12 @@ for (const f of files) {
       continue;
     }
     k.diffs.push(pct);
-    const max = kind === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : k.max;
+    const limit = (b) => (b === "substitute" && DESIGN_ONLY.has(basename(f)) ? 15 : kinds[b]?.max ?? 0);
+    const max = Math.max(k.max, limit(base), annotations ? limit(plainKinds[i]) : 0);
     if (pct > max) {
       k.over++;
       failed++;
-      console.log(`  FAIL ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
+      console.log(`  FAIL ${kind}${kind !== base ? ` (${base})` : ""} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
     } else if (args.verbose) console.log(`  ok   ${kind} ${f.replace(corpus + "/", "")} p${i + 1}: ${pct.toFixed(3)}%`);
   }
   await doc.loadingTask.destroy();

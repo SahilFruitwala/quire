@@ -14,6 +14,9 @@ use crate::idhash;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::xref::XrefEntry;
 
+/// Default for [`SaveOptions::compress_level`].
+pub const DEFAULT_COMPRESS_LEVEL: u8 = 6;
+
 /// Options for [`Document::save`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveOptions {
@@ -22,10 +25,18 @@ pub struct SaveOptions {
     pub xref_stream: bool,
     /// Objects per object stream.
     pub objects_per_stream: usize,
-    /// Lossless compression (D22): recompress Flate streams at the highest
-    /// level, Flate-encode unfiltered streams, and merge duplicate objects.
-    /// Slower; output is only ever smaller per stream.
+    /// Lossless compression (D22): recompress Flate streams at
+    /// `compress_level`, Flate-encode unfiltered streams, and merge
+    /// duplicate objects. Slower; output is only ever smaller per stream.
     pub compress: bool,
+    /// With `compress`: the zlib level (1–9) streams are written at (D92).
+    /// Lower is faster with larger output; default 6.
+    pub compress_level: u8,
+    /// With `compress`: recompress streams that are already Flate-encoded
+    /// (D22). True by default. False keeps them byte for byte, as MuPDF
+    /// does: much faster on files with weakly compressed images, but
+    /// larger output (D93).
+    pub recompress_flate: bool,
     /// Lossy image recompression (D23): downsample images drawn above
     /// `max_dpi` and re-encode them as JPEG. `None` (the default) never
     /// changes image data.
@@ -48,6 +59,8 @@ impl Default for SaveOptions {
             xref_stream: true,
             objects_per_stream: 100,
             compress: false,
+            compress_level: DEFAULT_COMPRESS_LEVEL,
+            recompress_flate: true,
             images: None,
             incremental: false,
             subset_fonts: false,
@@ -127,6 +140,8 @@ impl Document {
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
         }
+        // The zlib level for streams compress writes (D92); `None` without it.
+        let level = opts.compress.then_some(opts.compress_level);
         let fonts = if opts.compress && opts.subset_fonts {
             crate::fontsubset::plan(self)
         } else {
@@ -161,7 +176,7 @@ impl Document {
                             dict.insert(Name::from("Length"), int(jpeg.len()));
                             (dict, Cow::Owned(jpeg))
                         }
-                        None => self.prepare_stream(s, opts.compress)?,
+                        None => self.prepare_stream(s, level, opts.recompress_flate)?,
                     };
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
@@ -204,13 +219,7 @@ impl Document {
         let count = u32::try_from(prepared.len())
             .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?;
         if opts.xref_stream {
-            w.write_compressed(
-                prepared,
-                count,
-                opts.objects_per_stream.max(1),
-                map,
-                opts.compress,
-            );
+            w.write_compressed(prepared, count, opts.objects_per_stream.max(1), map, level);
         } else {
             for (i, p) in prepared.into_iter().enumerate() {
                 let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
@@ -274,7 +283,7 @@ impl Document {
                 .extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
             match obj {
                 Object::Stream(st) => {
-                    let (dict, bytes) = self.prepare_stream(st, false)?;
+                    let (dict, bytes) = self.prepare_stream(st, None, false)?;
                     write_dict(&mut out.cur, &dict);
                     out.cur.extend_from_slice(b"\nstream\n");
                     out.data(bytes);
@@ -395,7 +404,8 @@ impl Document {
     fn prepare_stream<'a>(
         &'a self,
         s: &'a Stream,
-        compress: bool,
+        compress: Option<u8>,
+        flate: bool,
     ) -> Result<(Dict, Cow<'a, [u8]>)> {
         let mut dict = s.dict.clone();
         let data = match &s.data {
@@ -410,15 +420,20 @@ impl Document {
                     Name::from("Filter"),
                     Object::Name(Name::from("FlateDecode")),
                 );
-                Cow::Owned(if compress {
-                    crate::flate::deflate_zlib_best(bytes)
-                } else {
-                    crate::flate::deflate_zlib(bytes)
+                Cow::Owned(match compress {
+                    Some(level) => crate::flate::deflate_zlib_at(bytes, level),
+                    None => crate::flate::deflate_zlib(bytes),
                 })
             }
-            _ if compress => {
+            _ if let Some(level) = compress => {
                 let cap = usize::try_from(self.limits().max_stream_decoded).unwrap_or(usize::MAX);
-                crate::compress::recompress(&mut dict, Cow::Borrowed(self.raw(s)?), cap)
+                crate::compress::recompress(
+                    &mut dict,
+                    Cow::Borrowed(self.raw(s)?),
+                    cap,
+                    level,
+                    flate,
+                )
             }
             _ => Cow::Borrowed(self.raw(s)?),
         };
@@ -885,7 +900,7 @@ impl<'a> Writer<'a> {
         count: u32,
         per: usize,
         map: Option<&Renum>,
-        best: bool,
+        best: Option<u8>,
     ) {
         let mut pending: Vec<(u32, Cow<'a, Object>)> = Vec::new();
         for (i, p) in prepared.into_iter().enumerate() {
@@ -912,10 +927,9 @@ impl<'a> Writer<'a> {
             }
             let first = header.len();
             header.extend_from_slice(&body);
-            let data = if best {
-                crate::flate::deflate_zlib_best(&header)
-            } else {
-                crate::flate::deflate_zlib(&header)
+            let data = match best {
+                Some(level) => crate::flate::deflate_zlib_at(&header, level),
+                None => crate::flate::deflate_zlib(&header),
             };
             let mut dict = Dict::new();
             dict.insert(Name::from("Type"), Object::Name(Name::from("ObjStm")));

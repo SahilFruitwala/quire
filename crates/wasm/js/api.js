@@ -103,8 +103,20 @@ function saveArg(opts) {
   checkKeys(opts, SAVE_KEYS, "save option");
   const x = opts?.xref ?? "stream";
   if (x !== "stream" && x !== "classic") throw invalid("xref must be 'stream' or 'classic'");
-  const compress = opts?.compress ?? false;
-  if (typeof compress !== "boolean") throw invalid("compress must be a boolean");
+  // compress: false/undefined = off; true = level 6; { level } = zlib
+  // level 1-9 (D92); { recompressFlate: false } keeps Flate streams as they
+  // are (D93). Passed on as the level, 0 for off, and the flag.
+  const c = opts?.compress ?? false;
+  let compress = 0, flate = true;
+  if (c === true) compress = 6;
+  else if (c !== false) {
+    if (typeof c !== "object" || c === null) throw invalid("compress must be a boolean or { level?, recompressFlate? }");
+    checkKeys(c, ["level", "recompressFlate"], "compress option");
+    compress = c.level ?? 6;
+    if (!Number.isInteger(compress) || compress < 1 || compress > 9) throw invalid("compress.level must be an integer 1-9");
+    flate = c.recompressFlate ?? true;
+    if (typeof flate !== "boolean") throw invalid("compress.recompressFlate must be a boolean");
+  }
   // images: false/undefined = never touch image data; true = defaults;
   // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
   const incremental = opts?.incremental ?? false;
@@ -113,7 +125,7 @@ function saveArg(opts) {
   if (typeof fonts !== "boolean") throw invalid("subsetFonts must be a boolean");
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts];
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi? }");
   }
@@ -125,7 +137,7 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate];
 }
 
 function pagesArgs(pages) {
@@ -188,7 +200,8 @@ function renderArgs(page, opts, usage) {
     if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
     bg = opts.background;
   }
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true];
+  if (opts.annotations !== undefined && typeof opts.annotations !== "boolean") throw invalid("annotations must be true or false");
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
 }
 
 export class Pdf {
@@ -610,13 +623,13 @@ export class Pdf {
    * `width` and/or `height` to fit. `format`: "rgba" (default, ready for
    * `ImageData`), "rgb", "gray" or "graya". `background`: [r, g, b] 0–1,
    * default white; `transparent: true` leaves it clear (formats with alpha).
-   * Experimental: paths and text are drawn (#113–#116); text in fonts that
-   * aren't embedded needs substitutes from `registerFonts`. Images,
-   * shadings and annotations follow, and output will change.
+   * `annotations: false` leaves out annotations' appearances (drawn by
+   * default, #122). Experimental: text in fonts that aren't embedded needs
+   * substitutes from `registerFonts`, and output will change.
    */
   renderPage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
     const out = call(() => r.renderPage(...a));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     const w = head.getUint32(0, true), h = head.getUint32(4, true), ch = head.getUint32(8, true);
@@ -633,7 +646,7 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
     const type = opts.type ?? "png";
     if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
     const quality = opts.quality ?? 85;
@@ -690,7 +703,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental, fonts] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts, flate] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -698,7 +711,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, quality, maxDpi, incremental, fonts, bridge));
+      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, incremental, fonts, bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -717,7 +730,7 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
-    const [classic, compress, quality, maxDpi, , fonts] = saveArg(saveOpts);
+    const [classic, compress, quality, maxDpi, , fonts, flate] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
     if (quality === undefined) return this.save(saveOpts);
@@ -730,7 +743,7 @@ export class Pdf {
         begin(total) { out = new Uint8Array(total); },
         write(chunk) { out.set(chunk, at); at += chunk.length; },
       };
-      call(() => live.saveToWithImages(classic, compress, quality, maxDpi, fonts, jobs, sink));
+      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, fonts, jobs, sink));
       return out;
     } finally {
       jobs.free();
@@ -781,13 +794,15 @@ export function merge(inputs, opts) {
 /**
  * One-shot compress: open, save with `compress: true`, free. Lossless unless
  * `images` is given (lossy image recompression, D23).
- * Options are open options plus `xref` and `images`.
+ * Options are open options plus `xref`, `images`, `subsetFonts`, `level`
+ * (zlib level 1-9, default 6; D92) and `recompressFlate` (default true;
+ * false keeps Flate streams as they are, D93).
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts"], "compress option");
-  const { xref, images, subsetFonts, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true, images, subsetFonts };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "level", "recompressFlate"], "compress option");
+  const { xref, images, subsetFonts, level, recompressFlate, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -803,9 +818,9 @@ export function compress(data, opts) {
  */
 export async function compressAsync(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "workers"], "compress option");
-  const { xref, images, subsetFonts, workers, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: true, images, subsetFonts };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "level", "recompressFlate", "workers"], "compress option");
+  const { xref, images, subsetFonts, level, recompressFlate, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {

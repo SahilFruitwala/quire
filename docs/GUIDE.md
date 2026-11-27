@@ -175,8 +175,10 @@ const { bytes } = imagesToPdf(images, { pageSize: "letter" });
 ### Compress
 
 ```js
-// Lossless: Flate recompressed at the highest level, duplicates merged, images untouched
+// Lossless: Flate recompressed at zlib level 6, duplicates merged, images untouched
 pdf.save({ compress: true });
+pdf.save({ compress: { level: 9 } });   // 1 (fastest) to 9 (smallest); one-shot: compress(input, { level: 9 })
+pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as they are: fastest, larger
 
 // Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
@@ -186,6 +188,8 @@ pdf.save({ compress: true, images: true });   // same defaults
 import { compress, compressAsync } from "@sahilfruitwala/quire";
 const { bytes, warnings } = compress(input, { images: true, subsetFonts: true });
 ```
+
+The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output. `recompressFlate: false` leaves streams that are already Flate-compressed untouched, as MuPDF does. On tier C it took 58% less time than level 6, for 0.6% larger output (still 4.9% smaller than MuPDF's), and it is much faster on files with weakly compressed images.
 
 Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
@@ -318,12 +322,13 @@ Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A
 
 ### Render
 
-Rendering is experimental. It draws paths, text, shadings, patterns and images (including inline images) to a pixel buffer.
+Rendering is experimental. It draws paths, text, shadings, patterns, images (including inline images), transparency, and annotations and form fields as their appearance streams show them, to a pixel buffer. Text and choice fields without an appearance, or all of them when the form sets `/NeedAppearances`, are drawn from their values. Hidden and no-view annotations and pop-ups aren't drawn; `annotations: false` leaves all annotations out.
 
 ```js
 const page = pdf.renderPage(0, { scale: 2 });       // 72 dpi × 2
 // or { dpi: 150 }, { width: 800 }, { height: 600 }
 // { format: "rgba" | "rgb" | "gray" | "graya", background: [1, 1, 1], transparent: true }
+// { annotations: false } draws the page content alone
 ```
 
 Result: `{ width, height, stride, format, data }`. Draw it on a canvas:
@@ -359,7 +364,7 @@ registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 
 Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
 
-Known limits: CMYK uses a naive conversion (no colour management yet) and optional content (`/OC`) is not applied, so layers that should be hidden may show.
+Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JPX, JBIG2 and CCITT images aren't decoded yet, so they aren't drawn.
 
 ## Errors, warnings and limits
 

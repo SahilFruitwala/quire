@@ -25,6 +25,7 @@ use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
 use super::function::Function;
 use super::image::{self, Data};
+use super::oc::OptionalContent;
 use super::path::Path;
 use super::raster::FillRule;
 use super::shading::Shading;
@@ -186,6 +187,7 @@ pub(crate) fn run_page(
     dev: &mut dyn Device,
     sub_fonts: &FontSet,
     fonts: &mut FontCache,
+    annotations: bool,
 ) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -196,8 +198,14 @@ pub(crate) fn run_page(
         fonts: std::mem::take(fonts),
         sub_fonts,
         masks: Vec::new(),
+        oc: OptionalContent::of(doc).map(Rc::new),
+        hidden: 0,
+        marked: Vec::new(),
     };
-    let r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    let mut r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    if r.is_ok() && annotations {
+        r = it.annotations(page);
+    }
     *fonts = std::mem::take(&mut it.fonts);
     r
 }
@@ -234,6 +242,47 @@ fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
     }
 }
 
+/// Whether annotation `d` is hidden or no-view (`/F` bits 2 and 6).
+fn hidden(doc: &Document, d: &Dict) -> bool {
+    matches!(doc.get_key(d, b"F"), Ok(Object::Integer(f)) if f & 0b10_0010 != 0)
+}
+
+/// Whether annotation `d` has the NoRotate flag (`/F` bit 5).
+fn no_rotate(doc: &Document, d: &Dict) -> bool {
+    matches!(doc.get_key(d, b"F"), Ok(Object::Integer(f)) if f & 0b1_0000 != 0)
+}
+
+/// The upper-left corner of annotation `d`'s `/Rect`.
+fn upper_left(doc: &Document, d: &Dict) -> Option<(f64, f64)> {
+    let Ok(Object::Array(r)) = doc.get_key(d, b"Rect") else {
+        return None;
+    };
+    let n: Vec<f64> = r
+        .iter()
+        .filter_map(|v| number(doc.resolve(v).ok()?))
+        .collect();
+    let [x0, y0, x1, y1] = n.as_slice() else {
+        return None;
+    };
+    Some((x0.min(*x1), y0.max(*y1)))
+}
+
+/// The lower-left corner of annotation `d`'s `/Rect`.
+fn rect_origin(doc: &Document, d: &Dict) -> Option<(f64, f64)> {
+    let Ok(Object::Array(r)) = doc.get_key(d, b"Rect") else {
+        return None;
+    };
+    let n: Vec<f64> = r
+        .iter()
+        .filter_map(|v| number(doc.resolve(v).ok()?))
+        .collect();
+    let [x0, y0, x1, y1] = n.as_slice() else {
+        return None;
+    };
+    let (x, y) = (x0.min(*x1), y0.min(*y1));
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// What a pattern paints through.
 enum Through<'p> {
     Fill(&'p Path, FillRule),
@@ -267,11 +316,20 @@ struct Interp<'a> {
     sub_fonts: &'a FontSet,
     /// Soft masks drawn so far (#121).
     masks: MaskCache,
+    /// The document's optional content (D95); `None` shows everything.
+    oc: Option<Rc<OptionalContent>>,
+    /// Hidden marked-content sections (`BDC /OC`) open around the current
+    /// operator: while above 0, nothing is painted (D95).
+    hidden: usize,
+    /// Open marked-content sections, and whether each hides its content.
+    marked: Vec<bool>,
 }
 
 impl Interp<'_> {
     fn run(&mut self, ops: &[Op], res: Option<&Dict>, start: GState, depth: usize) -> Result<()> {
         let entry_soft = start.soft.clone();
+        // Marked content doesn't span content streams.
+        let (entry_hidden, entry_marked) = (self.hidden, self.marked.len());
         let mut gs = start;
         let mut stack: Vec<GState> = Vec::new();
         let mut overflow = 0usize;
@@ -311,6 +369,8 @@ impl Interp<'_> {
         if !same_mask(gs.soft.as_ref(), entry_soft.as_ref()) {
             self.dev.set_soft_mask(entry_soft);
         }
+        self.hidden = entry_hidden;
+        self.marked.truncate(entry_marked);
         result
     }
 
@@ -508,7 +568,8 @@ impl Interp<'_> {
                         _ => None,
                     };
                     let stroke = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
-                    if !path.is_empty() {
+                    // Hidden content still clips (D95).
+                    if !path.is_empty() && self.hidden == 0 {
                         if let Some(rule) = fill {
                             match gs.paint(false) {
                                 Some(p) => self.dev.fill_path(path, rule, &gs.ctm, &p)?,
@@ -563,6 +624,7 @@ impl Interp<'_> {
                         gs.fill_pattern = pat;
                     }
                 }
+                b"sh" if self.hidden > 0 => {}
                 b"sh" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let o = res
@@ -600,6 +662,7 @@ impl Interp<'_> {
                 | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => {
                     self.text_op(op, res, depth, gs, text)?;
                 }
+                b"Do" if self.hidden > 0 => {}
                 b"Do" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let xo = res
@@ -611,10 +674,37 @@ impl Interp<'_> {
                         }
                     }
                 }
+                b"BI" if self.hidden > 0 => {}
                 b"BI" => {
                     if let Op::InlineImage(ii) = op {
                         self.inline_image(ii, res, gs)?;
                     }
+                }
+                // Marked content: `/OC` sections hide what they enclose
+                // (§8.11.3.2, D95).
+                b"BMC" => self.marked.push(false),
+                b"BDC" => {
+                    let hides = operands.first().and_then(Object::as_name)
+                        == Some(b"OC".as_slice())
+                        && self.oc.as_ref().is_some_and(|oc| {
+                            let props = match operands.get(1) {
+                                Some(Object::Name(n)) => res
+                                    .and_then(|r| dict_of(self.doc, r.get(b"Properties")))
+                                    .and_then(|p| p.get(n.as_bytes()))
+                                    .cloned(),
+                                Some(o) => Some(o.clone()),
+                                None => None,
+                            };
+                            props.is_some_and(|p| !oc.visible(self.doc, &p))
+                        });
+                    self.marked.push(hides);
+                    if hides {
+                        self.hidden = self.hidden.saturating_add(1);
+                    }
+                }
+                b"EMC" => {
+                    let hid = self.marked.pop() == Some(true);
+                    self.hidden = self.hidden.saturating_sub(usize::from(hid));
                 }
                 _ => {}
             }
@@ -767,9 +857,11 @@ impl Interp<'_> {
         let geom = &font.geom;
         let (size, th) = (gs.font_size, gs.h_scale);
         let mode = gs.render_mode;
+        // Hidden text (D95) still moves and clips.
+        let shown = self.hidden == 0;
         let (fill, stroke, clip) = (
-            matches!(mode, 0 | 2 | 4 | 6),
-            matches!(mode, 1 | 2 | 5 | 6),
+            shown && matches!(mode, 0 | 2 | 4 | 6),
+            shown && matches!(mode, 1 | 2 | 5 | 6),
             (4..=7).contains(&mode),
         );
         let draw = (fill || stroke || clip) && font.drawable() && size != 0.0;
@@ -1097,6 +1189,9 @@ impl Interp<'_> {
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
                 masks: Vec::new(),
+                oc: self.oc.clone(),
+                hidden: 0,
+                marked: Vec::new(),
             };
             // The cell's content, and its neighbours' where their bounds
             // reach into the cell.
@@ -1372,6 +1467,9 @@ impl Interp<'_> {
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
                 masks: Vec::new(),
+                oc: self.oc.clone(),
+                hidden: 0,
+                marked: Vec::new(),
             };
             let r = it.form(g, None, &GState::new(*ctm), depth);
             self.fonts = std::mem::take(&mut it.fonts);
@@ -1395,6 +1493,12 @@ impl Interp<'_> {
         let Ok(Object::Stream(s)) = doc.resolve(xo) else {
             return Ok(());
         };
+        // An XObject in a hidden optional content group (D95).
+        if let (Some(oc), Some(o)) = (&self.oc, s.dict.get(b"OC"))
+            && !oc.visible(doc, o)
+        {
+            return Ok(());
+        }
         let subtype = s
             .dict
             .get(b"Subtype")
@@ -1482,6 +1586,88 @@ impl Interp<'_> {
         }
     }
 
+    /// Draw the page's annotations over its content (#122, D91): each
+    /// one's normal appearance, as flattening places it (D31): `/AP /N`,
+    /// or its `/AS` state, mapped from its transformed `/BBox` onto
+    /// `/Rect`. Hidden and no-view annotations, and pop-ups, aren't drawn.
+    /// Widgets whose appearance has no `/Resources` use the form's `/DR`.
+    /// Text and choice widgets without an appearance, or all of them under
+    /// `/NeedAppearances`, get one generated from their value (D94).
+    fn annotations(&mut self, page: &Page) -> Result<()> {
+        let doc = self.doc;
+        let Ok(Object::Array(annots)) = doc.get_key(&page.dict, b"Annots") else {
+            return Ok(());
+        };
+        let acro = doc.acroform();
+        let dr = acro
+            .as_ref()
+            .and_then(|a| doc.get_key(a, b"DR").ok()?.as_dict().cloned());
+        let need = acro
+            .as_ref()
+            .is_some_and(|a| matches!(doc.get_key(a, b"NeedAppearances"), Ok(Object::Bool(true))));
+        let rotate = crate::redact::DisplayFrame::of(doc, page).rotate;
+        // Widget → its terminal field, built on first use.
+        let mut fields: Option<HashMap<ObjId, ObjId>> = None;
+        for a in annots {
+            let Ok(Object::Dict(d)) = doc.resolve(a) else {
+                continue;
+            };
+            let subtype = doc.get_key(d, b"Subtype").ok().and_then(Object::as_name);
+            if subtype == Some(b"Popup".as_slice()) {
+                continue;
+            }
+            if let (Some(oc), Some(o)) = (&self.oc, d.get(b"OC"))
+                && !oc.visible(doc, o)
+            {
+                continue;
+            }
+            let widget = subtype == Some(b"Widget".as_slice());
+            let placed = doc.placement(d);
+            let generated = match (widget, a.as_ref_id()) {
+                (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
+                    let map = fields.get_or_insert_with(|| {
+                        let mut m = HashMap::new();
+                        for f in doc.locate_fields().unwrap_or_default() {
+                            for w in f.widgets {
+                                m.insert(w, f.id);
+                            }
+                        }
+                        m
+                    });
+                    match map.get(&id) {
+                        Some(field) if !hidden(doc, d) => doc
+                            .generated_appearance(*field, id)
+                            .zip(rect_origin(doc, d)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let parent = if widget { dr.as_ref() } else { None };
+            let (ap, m) = match (generated, placed) {
+                (Some((s, (x, y))), _) => (Object::Stream(s), [1.0, 0.0, 0.0, 1.0, x, y]),
+                (None, Some(p)) => p,
+                (None, None) => continue,
+            };
+            // NoRotate (`/F` bit 5): upright on a rotated page, turned
+            // about the rectangle's upper-left corner (§12.5.3, D96).
+            let m = match (no_rotate(doc, d), rotate, upper_left(doc, d)) {
+                (true, r @ (90 | 180 | 270), Some((px, py))) => {
+                    let (sin, cos) = (r as f64).to_radians().sin_cos();
+                    let turn = [cos, sin, -sin, cos, 0.0, 0.0];
+                    let about = concat(
+                        &concat(&[1.0, 0.0, 0.0, 1.0, -px, -py], &turn),
+                        &[1.0, 0.0, 0.0, 1.0, px, py],
+                    );
+                    concat(&m, &about)
+                }
+                _ => m,
+            };
+            self.form(&ap, parent, &GState::new(m), 0)?;
+        }
+        Ok(())
+    }
+
     /// Run a form XObject.
     fn form(
         &mut self,
@@ -1506,7 +1692,8 @@ impl Interp<'_> {
             .get(b"Subtype")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(Object::as_name);
-        if subtype != Some(b"Form") {
+        // Appearance streams often leave `/Subtype` out (#122).
+        if subtype.is_some_and(|t| t != b"Form") {
             return Ok(());
         }
         let Ok(bytes) = doc.decoded(s) else {

@@ -1304,3 +1304,200 @@ fn mask_finer_than_its_image() {
     assert_eq!(px(&p, 6, 25), [255, 255, 255, 255]);
     assert_eq!(px(&p, 31, 25), [255, 0, 0, 255]);
 }
+
+#[test]
+fn annotation_appearances() {
+    // Objects from 5: a square annotation (no `/Subtype` on its form), a
+    // widget in state /On whose form is rotated by its `/Matrix`, a widget
+    // whose appearance takes its ExtGState from the form's `/DR`, and a
+    // hidden annotation and a pop-up, neither drawn.
+    let extra = [
+        "<</Type /Annot /Subtype /Square /Rect [10 10 30 40] /AP <</N 6 0 R>>>>".to_string(),
+        stream("/BBox [0 0 1 1]", "1 0 0 rg 0 0 1 1 re f"),
+        "<</Type /Annot /Subtype /Widget /Rect [50 10 70 40] /AS /On /AP <</N <</On 8 0 R /Off 9 0 R>>>>>>"
+            .to_string(),
+        stream(
+            "/Subtype /Form /BBox [0 0 30 20] /Matrix [0 1 -1 0 0 0]",
+            "0 1 0 rg 0 0 30 20 re f",
+        ),
+        stream("/Subtype /Form /BBox [0 0 30 20]", "0 0 1 rg 0 0 30 20 re f"),
+        "<</Type /Annot /Subtype /Square /F 2 /Rect [75 5 85 45] /AP <</N 6 0 R>>>>".to_string(),
+        "<</Type /Annot /Subtype /Popup /Rect [88 5 98 45] /AP <</N 6 0 R>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /Rect [35 10 45 40] /AP <</N 13 0 R>>>>".to_string(),
+        stream("/Subtype /Form /BBox [0 0 10 30]", "/H gs 0 g 0 0 10 30 re f"),
+        "<</Fields [] /DR <</ExtGState <</H <</ca 0.5>>>>>>>>".to_string(),
+    ];
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /AcroForm 14 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 7 0 R 10 0 R 11 0 R 12 0 R]>>"
+            .to_string(),
+        stream("", ""),
+    ];
+    objs.extend_from_slice(&extra);
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    let white = [255, 255, 255, 255];
+    assert_eq!(px(&p, 20, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 9, 25), white);
+    assert_eq!(px(&p, 60, 25), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 51, 11), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 71, 25), white);
+    let gray = px(&p, 40, 25);
+    assert!((120..=135).contains(&gray[0]), "{gray:?}");
+    assert_eq!(px(&p, 80, 25), white);
+    assert_eq!(px(&p, 93, 25), white);
+
+    let mut o = RenderOptions::default();
+    o.annotations = false;
+    let p = d.render_page(0, &o).unwrap();
+    assert!(p.data.iter().all(|&b| b == 255));
+}
+
+#[test]
+fn generated_field_appearances() {
+    // A text field with no /AP and a red /MK background; a combo box whose
+    // stale green /AP is replaced only under /NeedAppearances; a hidden
+    // text field (not drawn); a check box without /AP (its /MK background
+    // is generated since D96).
+    let build_doc = |need: bool| {
+        let objs = vec![
+            format!("<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 8 0 R 9 0 R] /DA (/Helv 0 Tf 0 g) /NeedAppearances {need}>>>>"),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 6 0 R 8 0 R 9 0 R]>>"
+                .to_string(),
+            stream("", ""),
+            "<</Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Hi) /Rect [10 10 30 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+            "<</Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (b) /Opt [(x) (y)] /V (x) /Rect [40 10 60 40] /MK <</BG [0 0 1]>> /AP <</N 7 0 R>>>>"
+                .to_string(),
+            stream("/BBox [0 0 20 30]", "0 1 0 rg 0 0 20 30 re f"),
+            "<</Type /Annot /Subtype /Widget /FT /Tx /T (c) /F 2 /Rect [65 10 75 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+            "<</Type /Annot /Subtype /Widget /FT /Btn /T (d) /V /Yes /AS /Yes /Rect [80 10 95 40] /MK <</BG [1 0 0]>>>>"
+                .to_string(),
+        ];
+        Document::open(build(&objs), OpenOptions::default()).unwrap()
+    };
+    let white = [255, 255, 255, 255];
+    let p = render(&build_doc(false));
+    assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]); // generated: no /AP
+    assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]); // its own /AP
+    assert_eq!(px(&p, 70, 25), white);
+    assert_eq!(px(&p, 88, 12), [255, 0, 0, 255]);
+    let p = render(&build_doc(true));
+    assert_eq!(px(&p, 20, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 12), [0, 0, 255, 255]); // regenerated
+    assert_eq!(px(&p, 70, 25), white);
+    assert_eq!(px(&p, 88, 12), [255, 0, 0, 255]);
+    // Rendering doesn't change the document.
+    let d = build_doc(true);
+    let before = d.save(&quire_pdf::SaveOptions::default()).unwrap();
+    render(&d);
+    assert_eq!(d.save(&quire_pdf::SaveOptions::default()).unwrap(), before);
+}
+
+#[test]
+fn optional_content() {
+    // OCG 5 is on and 6 off in the default configuration. Strips, left to
+    // right (10 pt each): in OCG on; in OCG off; nested BMC inside off; a
+    // form whose /OC is off; OCMD AllOn [on off]; OCMD AnyOn [on off];
+    // OCMD /VE [/Not off]; OCMD /VE [/And on off]; after all of that, a
+    // plain fill; a fill under a clip set inside hidden content.
+    let content = "\
+        /OC /On BDC 1 0 0 rg 0 0 10 50 re f EMC \
+        /OC /Off BDC 1 0 0 rg 10 0 10 50 re f EMC \
+        /OC /Off BDC /Span BMC 1 0 0 rg 20 0 10 50 re f EMC EMC \
+        /Fm Do \
+        /OC /All BDC 1 0 0 rg 40 0 10 50 re f EMC \
+        /OC /Any BDC 1 0 0 rg 50 0 10 50 re f EMC \
+        /OC /NotOff BDC 1 0 0 rg 60 0 10 50 re f EMC \
+        /OC /AndBoth BDC 1 0 0 rg 70 0 10 50 re f EMC \
+        0 0 1 rg 80 0 10 50 re f \
+        q /OC /Off BDC 90 0 10 25 re W n EMC 0 1 0 rg 90 0 10 50 re f Q";
+    let doc_with = |base: &str| {
+        let objs = vec![
+            format!("<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R 6 0 R] /D <<{base}>>>>>>"),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Properties <</On 5 0 R /Off 6 0 R /All 8 0 R /Any 9 0 R /NotOff 10 0 R /AndBoth 11 0 R>> /XObject <</Fm 7 0 R>>>>>>".to_string(),
+            stream("", content),
+            "<</Type /OCG /Name (on)>>".to_string(),
+            "<</Type /OCG /Name (off)>>".to_string(),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 100 50] /OC 6 0 R", "1 0 0 rg 30 0 10 50 re f"),
+            "<</Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOn>>".to_string(),
+            "<</Type /OCMD /OCGs [5 0 R 6 0 R]>>".to_string(),
+            "<</Type /OCMD /VE [/Not 6 0 R]>>".to_string(),
+            "<</Type /OCMD /VE [/And 5 0 R 6 0 R]>>".to_string(),
+        ];
+        Document::open(build(&objs), OpenOptions::default()).unwrap()
+    };
+    let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
+    let p = render(&doc_with("/OFF [6 0 R]"));
+    let row: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(row, [red, white, white, white, white, red, red, white]);
+    assert_eq!(px(&p, 85, 25), [0, 0, 255, 255]);
+    // The clip set inside hidden content still applies: only the top half.
+    assert_eq!(px(&p, 95, 40), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 95, 10), white);
+
+    // /BaseState /OFF with /ON [5]: the same groups.
+    let p = render(&doc_with("/BaseState /OFF /ON [5 0 R]"));
+    let row2: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(row2, row);
+
+    // Nothing off: every strip is drawn.
+    let p = render(&doc_with(""));
+    let all: Vec<[u8; 4]> = (0..8).map(|i| px(&p, i * 10 + 5, 25)).collect();
+    assert_eq!(all, [red, red, red, red, red, red, white, red]);
+}
+
+#[test]
+fn generated_buttons_and_no_rotate() {
+    // A checked box without /AP (blue background, red mark from /DA), an
+    // unchecked one (background only), and a radio button whose on-state
+    // appearance is missing (drawn) on a /Rotate 0 page. Marks need a
+    // dingbats substitute, so only the backgrounds are checked here.
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /AcroForm <</Fields [5 0 R 6 0 R 7 0 R]>>>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R]>>".to_string(),
+        stream("", ""),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /DA (/ZaDb 0 Tf 1 0 0 rg) /Rect [10 10 30 40] /MK <</BG [0 0 1]>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /T (b) /V /Off /Rect [40 10 60 40] /MK <</BG [0 1 0]>>>>".to_string(),
+        "<</Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /T (c) /V /On /AS /On /Rect [70 10 90 40] /MK <</BG [1 0 0]>> /AP <</N <</On 8 0 R>>>>>>".to_string(),
+    ];
+    let mut objs = objs;
+    // The radio's /AP /N /On points at an object that isn't a stream.
+    objs.push("null".to_string());
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    assert_eq!(px(&p, 12, 12), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]);
+    // The radio's background is round: its centre is filled, its corner not.
+    assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 71, 11), [255, 255, 255, 255]);
+
+    // NoRotate on a /Rotate 90 page: the appearance stays upright, turned
+    // about its rectangle's upper-left corner (20, 80).
+    let page = |flags: u32| {
+        let objs = vec![
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 /Contents 4 0 R /Annots [5 0 R]>>".to_string(),
+            stream("", ""),
+            format!("<</Type /Annot /Subtype /Square /F {flags} /Rect [20 50 80 80] /AP <</N 6 0 R>>>>"),
+            // A bar along the left (black) and one along the top (red).
+            stream("/BBox [0 0 60 30]", "0 g 0 0 6 30 re f 1 0 0 rg 0 24 60 6 re f"),
+        ];
+        render(&Document::open(build(&objs), OpenOptions::default()).unwrap())
+    };
+    let turned = page(0);
+    // Rotated with the page: the red bar runs down the right side.
+    assert_eq!(px(&turned, 77, 50), [255, 0, 0, 255]);
+    let upright = page(16);
+    // Upright: the red bar runs across the top from the pivot, which shows
+    // at (80, 20), and the black bar down its left.
+    assert_eq!(px(&upright, 90, 22), [255, 0, 0, 255]);
+    assert_eq!(px(&upright, 82, 40), [0, 0, 0, 255]);
+    assert_eq!(px(&upright, 77, 50), [255, 255, 255, 255]);
+}

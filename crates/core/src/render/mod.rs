@@ -8,8 +8,9 @@
 //! embedded through substitutes the caller registers in a [`FontSet`]
 //! (#116, D66), images (#117, D67) other than JPX, JBIG2 and CCITT
 //! (#118), shadings and patterns (#120, D69), and transparency (#121,
-//! D78): groups, soft masks and blend modes. Knockout groups, group colour
-//! spaces and annotations (#122) are not drawn yet.
+//! D78): groups, soft masks and blend modes, and annotations' appearance
+//! streams (#122, D91). Knockout groups and group colour spaces are not
+//! drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -24,6 +25,7 @@ mod function;
 pub(crate) mod icc;
 mod image;
 mod interp;
+mod oc;
 mod path;
 mod raster;
 mod shading;
@@ -99,6 +101,8 @@ pub struct RenderOptions {
     /// Substitutes for fonts that aren't embedded (#116). Empty by
     /// default, so such text isn't drawn.
     pub fonts: FontSet,
+    /// Draw annotations' appearances (#122, D91); on by default.
+    pub annotations: bool,
 }
 
 impl Default for RenderOptions {
@@ -113,6 +117,7 @@ impl Default for RenderOptions {
             transparent: false,
             max_bytes: DEFAULT_MAX_RENDER_BYTES,
             fonts: FontSet::default(),
+            annotations: true,
         }
     }
 }
@@ -374,7 +379,14 @@ impl Document {
         };
         let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
         dev.glyphs = std::mem::take(&mut cache.glyphs);
-        let run = interp::run_page(self, &page, &mut dev, &opts.fonts, &mut cache.fonts);
+        let run = interp::run_page(
+            self,
+            &page,
+            &mut dev,
+            &opts.fonts,
+            &mut cache.fonts,
+            opts.annotations,
+        );
         cache.glyphs = std::mem::take(&mut dev.glyphs);
         run?;
         let mut rgba = std::mem::take(&mut dev.data);

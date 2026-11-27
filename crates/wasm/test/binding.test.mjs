@@ -181,6 +181,20 @@ test("compress: save option and one-shot, valid and never larger", () => {
   using pdf = Pdf.open(corpus("classic.pdf"));
   throwsCode(() => pdf.save({ compress: "yes" }), "invalid-argument");
   throwsCode(() => compress(corpus("classic.pdf"), { compress: false }), "invalid-argument");
+  // Levels (D92): true is level 6; 1 and 9 are valid, others aren't.
+  assert.deepEqual(pdf.save({ compress: { level: 6 } }), pdf.save({ compress: true }));
+  assert.deepEqual(pdf.save({ compress: {} }), pdf.save({ compress: true }));
+  assert.deepEqual(compress(corpus("classic.pdf"), { level: 9 }).bytes, pdf.save({ compress: { level: 9 } }));
+  for (const level of [1, 9]) Pdf.open(pdf.save({ compress: { level } }), { strict: true }).free();
+  for (const level of [0, 10, 2.5, "9"]) throwsCode(() => pdf.save({ compress: { level } }), "invalid-argument");
+  throwsCode(() => pdf.save({ compress: { lvl: 9 } }), "invalid-argument");
+  throwsCode(() => compress(corpus("classic.pdf"), { level: 0 }), "invalid-argument");
+  // recompressFlate: false keeps Flate streams (D93): never smaller than with it.
+  const kept = pdf.save({ compress: { recompressFlate: false } });
+  Pdf.open(kept, { strict: true }).free();
+  assert.ok(pdf.save({ compress: true }).length <= kept.length);
+  assert.deepEqual(compress(corpus("classic.pdf"), { recompressFlate: false }).bytes, kept);
+  throwsCode(() => pdf.save({ compress: { recompressFlate: "no" } }), "invalid-argument");
   const m = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { compress: true });
   assert.ok(m.bytes.length <= merge([corpus("classic.pdf"), corpus("objstm.pdf")]).bytes.length);
 });
@@ -442,6 +456,20 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { scale: 0 }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { format: "cmyk" }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
+});
+
+test("renderPage draws annotation appearances unless asked not to (#122)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 0>>\nstream\n\nendstream",
+  ]));
+  pdf.addAnnotation(0, { type: "square", rect: [10, 10, 60, 40], color: [1, 0, 0], fill: [0, 0, 1] });
+  const at = (p, x, y) => Array.from(p.data.subarray((y * 100 + x) * 4, (y * 100 + x) * 4 + 4));
+  assert.deepEqual(at(pdf.renderPage(0), 35, 25), [0, 0, 255, 255]);
+  assert.deepEqual(at(pdf.renderPage(0, { annotations: false }), 35, 25), [255, 255, 255, 255]);
+  assert.throws(() => pdf.renderPage(0, { annotations: "no" }), { code: "invalid-argument" });
 });
 
 test("renderPageImage writes PNG and JPEG files (#123)", () => {

@@ -114,7 +114,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D22 — Compress (lossless)
 - **API:** `SaveOptions.compress` (JS `save({ compress: true })`, one-shot `compress(data, opts)`, and `compress` in one-shot `merge` options). Default off.
-- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
+- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 (*amended by D92:* level 6 by default, chosen with `compress_level`) and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
 - **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting. (*Amended:* images in D23; TrueType font subsetting in D41.)
 - **Gate:** the corpus harness compresses every passing file and requires qpdf-clean output, identical per-page text and pixels, and size ≤ plain save. D6 measures it against MuPDF `garbage=deduplicate,compress,objstms`.
 - **Save fix (same change):** a document whose pages were recovered by scanning, or that has placeholder pages, is saved through merge so the pages are written under a fresh page tree (previously a plain save dropped them all).
@@ -1166,6 +1166,108 @@ Decided 2026-11-24, following D81. Tier C had 51 pages over their gate: 25 image
 - **Pixels:** 342 of 2,570 corpus pages change at 1.5× (tiers A + B + C, pages 1–3) and 822 at 0.25×. Against MuPDF: at 1.5× mean +0.04 dB, 20 pages closer by more than 0.5 dB and 22 further; at 0.25× mean +0.13 dB, 109 closer and 115 further. The largest drops (up to 8 dB, on detailed maps and line art) come from DCT scaling being slightly softer than an exact average. They are resampling differences, not errors: on tier-C 0000234 the mean absolute error against MuPDF falls from 13.3 to 10.0 levels while PSNR drops.
 - **Size:** WASM 2,000,572 → 2,010,990 bytes (+10.4 KB; binaryen 123), about 86 KB under D6's 2 MiB.
 - **Result:** natively, the 36 preview pages furthest behind MuPDF go from 3.83 to 2.60 s (−32%). quire-bench `render-quire.mjs` (WASM, Node 22, tiers A + B + C, pages 1–3, median of 3, builds interleaved; D89 given twice as an A/A control, whose totals agree within 0.3%): previews (1.5×) 89.0 → 78.0 s in total (−12%), and against MuPDF tier-C image pages go from 1.345× to 1.231× its time and all files from 1.43× to 1.35×. Thumbnails (0.25×) 39.3 → 26.6 s (−32%), now 0.575× MuPDF's time (tier-C image pages 0.96× → 0.68×). Pages without images are unchanged. Absolute ratios differ from D87/D88's because the machine and method differ; compare builds within a run.
+
+## D91 — Annotations drawn from their appearance streams (#122)
+Decided 2026-11-26.
+- **What:** after the page content, each annotation in `/Annots` is drawn from its normal appearance, `/AP /N`, or the sub-dictionary entry that `/AS` names. It is placed as flattening places it (D31): `/Matrix`, then the transformed `/BBox` mapped onto `/Rect` (ISO 32000-1 §12.5.5). Flattening's `placement` is shared, so the two can't drift apart.
+- **Not drawn:** hidden and no-view annotations (`/F` bits 2 and 6), annotations without an appearance, and `/Popup`s, which viewers show as interface rather than page content. `/Link` appearances are drawn, which flattening never does.
+- **Lenient:** an appearance stream may leave out `/Subtype /Form`; many writers do. `form()` now refuses only an explicit other subtype. Every other caller had already checked for `/Form`, so they aren't affected.
+- **`/DR` fallback:** a widget whose appearance has no `/Resources` takes the AcroForm's `/DR`, so text in a font only `/DR` names is drawn instead of dropped. pdf.js has no such fallback (an ExtGState only in `/DR` is ignored there), so the gate fixture doesn't test it; a unit test does.
+- **Option:** `RenderOptions::annotations`, true by default, as in pdf.js and MuPDF. In JS it is `renderPage(page, { annotations: false })`, also accepted by `renderPageImage`.
+- **Gate:** `render.mjs` still compares page content with annotations off in both renderers. A page where pdf.js's operator list (annotations enabled) holds an annotation is compared a second time with annotations on in both. It is gated at `--max-annotation-diff` (2%), or at the limit for what the page draws with or without its annotations when that is higher. An `annotations` fixture covers an appearance with no `/Subtype`, a check box in its `/On` state with a rotated `/Matrix`, a half-opaque widget and a hidden annotation: 0.000%.
+- **Results:** tiers A + B: 19 annotation pages, median 0.026%, max 0.585%. Tier C: 35 pages, median 0.187%, p90 0.757%, max 3.124% (0000893, whose text in substitute fonts is already 3.1% off with annotations off). With annotations off, the six tier-C pages over their limits are byte-identical to master's. Five of those (image pages 0000930 p3, 0000964 p1–2, 0000970 p1, 0000992 p2, 2.1–4.1%) already failed before this change.
+- **Size:** WASM 2,010,990 → 2,013,745 bytes (+2.8 KB).
+- **Not yet:** generated appearances for fields without `/AP` (`/NeedAppearances`; *done in D94*), the NoRotate and NoZoom flags (`/F` bits 4 and 5; NoRotate *done in D96*), optional content (`/OC`) on annotations, as for page content (*done in D95*), and print-only rendering (the Print flag).
+
+## D92 — Compress level is an option, default 6 (#173)
+Decided 2026-11-26. Amends D22.
+- **Why:** #173 found lossless compress 30–330× slower than MuPDF on files whose images are Flate-compressed at zlib's fastest level. D22 inflates those and deflates them again at level 9, where MuPDF leaves them as they are. Quire's output is much smaller (`0000902.pdf`: 750 KB vs MuPDF's 1,847 KB), so this was a choice of level, not a bug.
+- **Option:** `SaveOptions::compress_level` (1–9; `DEFAULT_COMPRESS_LEVEL` = 6) is the miniz level for every stream compress writes: recompressed Flate streams, newly encoded unfiltered streams, and object streams. In JS, `save({ compress: { level } })` (`true` is level 6), and `level` on one-shot `compress` and `compressAsync`. The rules for which streams are recompressed don't change: streams marked default or maximum (FLEVEL ≥ 2) are still kept, and a result is still used only when it is smaller. The small-input encoder still wins on small streams when it is smaller.
+- **Measured** with Quire's encoder (`compress_bench`, native release, one run each):
+
+  | | level 9 | level 6 | level 4 | level 1 |
+  |---|---|---|---|---|
+  | tier C, 997 files: time | 22.7 s | 15.9 s | – | 10.1 s |
+  | tier C: output | 1,256.24 MB | 1,256.52 MB (+0.02%) | – | 1,264.64 MB (+0.67%) |
+  | tier B, 234 files: time | 458 ms | 331 ms | 252 ms | 260 ms |
+  | tier B: output | 9.418 MB | 9.423 MB (+0.06%) | 9.438 MB (+0.21%) | 9.607 MB (+2.0%) |
+
+  #173's slow files at 9 / 6 / 4: `0000902` 1,078 / 577 / 544 ms (750 / 823 / 929 KB), `0000355` 2,274 / 1,683 / 1,296 ms, `0000062` 3,027 / 1,792 / 1,354 ms, `0000164` 649 / 501 / 357 ms (1,035 / 1,067 / 1,143 KB). #173 estimated level 6 at 1.5–4× faster from Python's zlib; with miniz it is 1.3–1.9× on these files.
+- **Default 6:** it removes about 30% of compress time corpus-wide for 0.02–0.06% of output. Level 9 is still there for callers who want the smallest file.
+- **Not closed by a level:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. D93 adds an opt-in that skips it.
+- **Size:** WASM +107 bytes.
+
+## D93 — Compress can keep Flate streams as they are (#173)
+Decided 2026-11-26. Amends D22 and D92.
+- **Option:** `SaveOptions::recompress_flate`, true by default. False keeps every stream that is already Flate-encoded byte for byte, as MuPDF's compress does. Compress still Flate-encodes unfiltered streams (at `compress_level`), merges duplicate objects and writes object streams. In JS, `save({ compress: { recompressFlate: false } })`, and `recompressFlate` on one-shot `compress` and `compressAsync`. `compress_bench` takes `keep`.
+- **Default stays on:** output size is what compress is for, and recompressing is where most of Quire's size lead over MuPDF on image-heavy files comes from (0000902: 823 KB vs 1,847 KB).
+- **Measured** against MuPDF 1.28.6 (PyMuPDF `garbage=3, deflate, use_objstms`), WASM in Node 24 for Quire. Each file is open + compress save, median of 3 runs. Tools were run one after another on one 4-core machine, and files either tool can't open are left out:
+
+  | tier C, 996 files | level 9 | level 6 | level 6, kept | MuPDF |
+  |---|---|---|---|---|
+  | time, total | 26.0 s | 20.7 s | 8.7 s | 18.3 s |
+  | time vs MuPDF, total / geomean | 1.42× / 1.13× | 1.13× / 1.22× | 0.48× / 0.90× | – |
+  | output | 1,256.2 MB | 1,256.5 MB | 1,264.0 MB | 1,328.8 MB |
+  | files ≥ 50 ms slower than MuPDF | 38 of 64 | 38 of 58 | 8 of 37 | – |
+
+  #173's files, kept vs level 6 vs MuPDF: `0000902` 1 / 624 / 2 ms (1,847 / 823 / 1,848 KB), `0000355` 25 / 2,145 / 27 ms, `0000062` 36 / 2,134 / 61 ms, `0000164` 19 / 701 / 46 ms (1,462 / 1,067 / 1,903 KB). Tier B (226 files) totals under half a second, too short to separate the modes from run-to-run noise. Its output is 3.2% under MuPDF's in every mode.
+- **Remaining:** in kept mode the slowest files against MuPDF take 4–22 ms, and their output is smaller than MuPDF's (0000517: 22 ms vs 4.5 ms, 591 vs 1,285 KB). That time goes on Flate-encoding unfiltered streams and merging duplicates.
+- **Size:** WASM +53 bytes.
+
+## D94 — Field appearances generated for rendering (#122)
+Decided 2026-11-26. Extends D91.
+- **What:** a text field, combo box or list box widget gets an appearance generated from its current value when it has none, or always when the AcroForm sets `/NeedAppearances true`, as viewers do. Check boxes, radio buttons and push buttons keep their own appearance (with none, nothing is drawn). Hidden and no-view widgets stay undrawn.
+- **Same generator as filling (D28):** `fill.rs`'s appearance builder is split from the code that stores it, so rendering reads the document without changing it. The layout is shared: `/DA` font, size and colour, `/Q` alignment, `/MK` background and border, comb, multi-line and list layouts, password masking. A new Helvetica is a direct font dictionary while rendering, and still its own object when filling. Filling's output is byte-identical to before (checked on two corpus forms against `master`).
+- **Values:** text from `/V`; combo boxes show the option's display text; list boxes highlight `/I`, else the options matching `/V`.
+- **Against pdf.js:** pdf.js generates its own appearances. A `generated-fields` fixture is 1.9% from it, against 14.4% with no fields drawn, and is gated at 3%. The rest is layout: Quire puts text about 1 pt further in, as `fill()` does, and draws `/MK` borders heavier. Auto-sized text (`/DA` size 0) is capped at 12 pt as in `fill()`, where pdf.js fills the field's height. Of the six tier-B files with a plain-text `/NeedAppearances true`, the five whose pages pdf.js draws annotations on pass the annotation stage at 0.009–0.086%. Tier C's annotation stage is unchanged: 35 pages, median 0.187%, max 3.124%.
+- **Size:** WASM 2,013,905 → 2,020,968 bytes (+7.1 KB): the generator was only reachable from `fill` before, and is now used by rendering too.
+- **Not yet:** generated check-box and radio appearances (ZapfDingbats glyphs from `/MK /CA`; *done in D96*), and the NoRotate and NoZoom flags (NoRotate *done in D96*).
+
+## D95 — Optional content hidden as the default configuration says
+Decided 2026-11-26.
+- **Before:** rendering ignored optional content, so layers a document turns off were drawn. Two tier-B files were on the render gate's known list for it, 28.6% from pdf.js.
+- **Configuration:** only `/OCProperties /D` is read. Groups in `/OFF` are off. With `/BaseState /OFF`, every group in `/OCGs` that isn't in `/ON` is off. `/BaseState /Unchanged` counts as on. A document without `/OCProperties` shows everything (§8.11.4.3). `/AS` usage states, `/Intent` and other configurations are ignored, as in pdf.js's default view.
+- **Visibility:** a group is visible unless it is off. A membership dictionary uses `/VE` when present (`/And`, `/Or`, `/Not`, nested up to 32 deep; deeper counts as visible), else `/OCGs` under `/P`: `AnyOn` (the default), `AllOn`, `AnyOff` or `AllOff`. Membership with no groups is visible, as is anything unrecognised.
+- **What is hidden:**
+  - `BDC /OC` marked content up to its `EMC`, with the properties named in `/Properties` or given inline. Nesting is tracked per content stream, and an unbalanced section ends with its stream.
+  - XObjects (forms and images) whose dictionary has a hidden `/OC`.
+  - Annotations whose `/OC` is hidden.
+- **Hidden means not painted.** Graphics state, clipping (`W n` inside hidden content still clips, as in pdf.js) and text positioning still apply. Paths, text, shadings, images and inline images aren't drawn, and a hidden `Do` is skipped.
+- **Gate:** the two known entries are gone. Both files are compared as image pages at 0.004%. An `optional-content` fixture covers on and off groups, nesting, a form's `/OC`, `/P`, `/VE` and a clip set inside hidden content: 0.000% from pdf.js. A unit test also checks `/BaseState /OFF` and a document with nothing off. On tier C one page changes, closer to pdf.js (0000489 p1, 0.653% → 0.342%), and every other result is identical.
+- **Size:** WASM 2,020,968 → 2,028,566 bytes (+7.6 KB).
+- **Not yet:** choosing a configuration or switching groups from the API, `/AS` (print and export states), and `/OC` on a soft mask's group form (it is drawn regardless).
+
+## D96 — Generated check boxes and radio buttons; NoRotate (#122)
+Decided 2026-11-27. Extends D91 and D94.
+- **Buttons, as pdf.js generates them:**
+  - **When:** a check box gets a generated appearance when it has no usable one (no `/AP`, or none for its state), and always under `/NeedAppearances true`.
+  - **Check box state:** on when `/AS`, else the field's `/V`, isn't `Off`.
+  - **Radio buttons:** they need an `/AP /N` dictionary to name their on state, and pdf.js draws none without one. A radio is on when `/AS` or the field's `/V` names that state.
+  - **Drawing:** the `/MK` background and border come first (border width from `/BS`, default 1; round for a radio with the default dot). When on, a ZapfDingbats mark follows: `/MK /CA`'s first character when ZapfDingbats has it, else `3` (✓) for check boxes and `l` (●) for radio buttons. The mark is centred at the `/DA` size or 0.8 of the smaller side, in the `/DA` colour (black without one), with pdf.js's vertical metric of 0.705 em. Widths come from the standard-14 ZapfDingbats metrics already in the crate.
+  - **Fonts:** the mark needs a dingbats substitute (D66) to be drawn, as other text in fonts that aren't embedded does. The background and border don't.
+- **NoRotate (`/F` bit 5):** on a page with `/Rotate`, the appearance is turned back by the page's rotation about its rectangle's upper-left corner (`x0`, `y1`), so it shows upright (§12.5.3). Both drawn and generated appearances are turned.
+  - pdf.js's page renderer doesn't apply NoRotate (it gives such annotations their own canvas in its viewer). MuPDF does, so it is the reference here. On `cropped-rotated-scaled.pdf`, whose Text annotations have flags 28, the 90°, 180° and 270° pages are 1.20%, 1.07% and 0.98% from MuPDF at 2× (pixels more than 40 levels apart). With NoRotate ignored they are 2.11%, 1.94% and 1.72%. The unrotated page is 1.05%. Against pdf.js those pages rise from 0.16% to 1.27% and 1.09%, under the annotation stage's 2%.
+- **Gate:** a `generated-buttons` fixture (checked box with a `/DA` colour, unchecked box, a `/MK /CA` cross, and a radio whose on-state appearance is missing) is 0.37% from pdf.js, against 9.0% with no buttons drawn. The rest is glyph design: Foxit's dingbats in pdf.js, Noto Sans Symbols 2 in Quire.
+- **Tier C:** every page's result is unchanged.
+- **Changed test:** D94's `generated_field_appearances` expected a check box without `/AP` to draw nothing; it now draws its background.
+- **Size:** WASM 2,028,566 → 2,038,516 bytes (+9.9 KB).
+- **Not yet:** NoZoom (bit 4), which needs the zoom factor the page is shown at, and push buttons' captions and icons.
+
+## D97 — Five tier-C reduction pages checked against MuPDF
+Decided 2026-11-27.
+- **What:** since D90, five tier-C pages were over the render gate's 2% image limit against pdf.js: 0000930 p3, 0000964 p1–2, 0000970 p1 and 0000992 p2 (2.1–4.1%). Each draws large JPEGs at about half their size (factor 2.08), so D90 decodes them at 1/2 through the DCT.
+- **Against MuPDF** (PyMuPDF 1.28.6 at 2×, pixels more than 40 levels apart):
+
+  | Page | Quire–MuPDF | pdf.js–MuPDF | Quire–pdf.js |
+  |---|---|---|---|
+  | 0000930 p3 | 1.76% | 3.05% | 1.33% |
+  | 0000964 p1 | 4.39% | 5.31% | 2.07% |
+  | 0000964 p2 | 3.67% | 4.59% | 1.85% |
+  | 0000970 p1 | 0.00% | 1.11% | 0.92% |
+  | 0000992 p2 | 4.12% | 6.49% | 2.00% |
+
+  Quire is closer to MuPDF than pdf.js is on every page. The three renderers resample differently; a crop of 0000992 p2 shows sharp text in all three, with no block or ringing artefacts.
+- **Decision:** they join 0000916 on the gate's known list as resampling differences. The tier-C gate then has no failures.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
