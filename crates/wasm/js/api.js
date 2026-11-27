@@ -204,6 +204,16 @@ function renderArgs(page, opts, usage) {
   return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
 }
 
+/** Checked arguments for the engine's pageText / textJson. */
+function textArgs(page, opts, usage) {
+  if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
+  if (opts === null || typeof opts !== "object") throw invalid(usage);
+  for (const k of ["dedupe", "ligatures", "readingOrder"]) {
+    if (opts[k] !== undefined && typeof opts[k] !== "boolean") throw invalid(`${k} must be true or false`);
+  }
+  return [page, opts.dedupe !== false, opts.ligatures === true, opts.readingOrder !== false];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -655,6 +665,34 @@ export class Pdf {
     const out = call(() => r.renderPageImage(...a, type, quality));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };
+  }
+
+  /**
+   * The text of page `page` (0-based, #126), in reading order: each line
+   * followed by a newline, and a blank line after each block. Options:
+   * `dedupe` (default true) keeps text drawn twice over itself (fake bold)
+   * once; `ligatures` (default false) keeps ﬁ-style ligature characters
+   * instead of spelling them out; `readingOrder` (default true) orders
+   * blocks by layout (columns) instead of the order the content draws them.
+   */
+  pageText(page, opts = {}) {
+    const r = this.#live();
+    const a = textArgs(page, opts, "pageText takes { dedupe?, ligatures?, readingOrder? }");
+    return call(() => r.pageText(...a));
+  }
+
+  /**
+   * The structured text of page `page` (0-based, #126): blocks of lines of
+   * spans (runs of one font, size and colour), with bounding boxes in
+   * displayed-page coordinates (points, origin top-left, y down, after
+   * rotation). Takes `pageText`'s options plus `chars: true` to include
+   * every character with its quad and origin.
+   */
+  textPage(page, opts = {}) {
+    const r = this.#live();
+    const a = textArgs(page, opts, "textPage takes { dedupe?, ligatures?, readingOrder?, chars? }");
+    if (opts.chars !== undefined && typeof opts.chars !== "boolean") throw invalid("chars must be true or false");
+    return JSON.parse(call(() => r.textJson(...a, opts.chars === true)));
   }
 
   /**

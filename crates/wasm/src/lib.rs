@@ -12,7 +12,7 @@ use quire_pdf::{
     AnnotFlatten, AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue,
     FlattenOptions, ImageJob, ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput,
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
-    SaveOptions, SignOptions, Sink, View, Warning,
+    SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
 };
 use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderCache, RenderOptions};
 use wasm_bindgen::prelude::*;
@@ -830,6 +830,50 @@ impl RawPdf {
         let mut out = header(p.width, p.height, channels);
         out.extend_from_slice(&file);
         Ok(out)
+    }
+
+    /// Page `page`'s text (#126) as plain text.
+    #[wasm_bindgen(js_name = pageText)]
+    pub fn page_text(
+        &self,
+        page: u32,
+        dedupe: bool,
+        ligatures: bool,
+        reading_order: bool,
+    ) -> Result<String, JsValue> {
+        let o = TextOptions {
+            dedupe,
+            ligatures,
+            reading_order,
+        };
+        Ok(self
+            .doc
+            .page_text(page as usize, &o)
+            .map_err(js_err)?
+            .text())
+    }
+
+    /// Page `page`'s structured text (#126) as JSON
+    /// ([`quire_pdf::TextPage::to_json`]).
+    #[wasm_bindgen(js_name = textJson)]
+    pub fn text_json(
+        &self,
+        page: u32,
+        dedupe: bool,
+        ligatures: bool,
+        reading_order: bool,
+        chars: bool,
+    ) -> Result<String, JsValue> {
+        let o = TextOptions {
+            dedupe,
+            ligatures,
+            reading_order,
+        };
+        Ok(self
+            .doc
+            .page_text(page as usize, &o)
+            .map_err(js_err)?
+            .to_json(chars))
     }
 
     #[wasm_bindgen(js_name = pageInfo)]

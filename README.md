@@ -17,6 +17,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
+| Text | `pageText` extracts a page's text in reading order; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 
@@ -107,6 +108,7 @@ node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
 (cd tests/harness && node outline.mjs)   # outline gate: read and edit vs pdf.js (D60)
 (cd tests/harness && node glyphs.mjs)    # glyph geometry gate: positions vs pdf.js (D47)
+(cd tests/harness && node text.mjs)      # text extraction gate: characters and words vs pdf.js (D98)
 (cd fuzz && cargo fuzz run parse_object -- -max_total_time=60)
 (cd fuzz && cargo fuzz run xref ../tests/corpus/generated -- -max_total_time=60)
 python3 scripts/gen-corpus.py   # regenerate tests/corpus/generated (needs qpdf)

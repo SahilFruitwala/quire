@@ -783,3 +783,33 @@ test("placeImage draws an image into the page, or as a stamp annotation", () => 
   throwsCode(() => pdf.placeImage(0, img, [0, 0, 1, 1], { fit: "cover" }), "invalid-argument");
   throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
 });
+
+test("pageText and textPage extract text with layout and boxes (#126)", () => {
+  using pdf = Pdf.open(corpus("fonts-truetype-simple.pdf"));
+  assert.equal(pdf.pageText(0), "Hello World café\n\n");
+  assert.equal(pdf.pageText(1, { dedupe: false, ligatures: true, readingOrder: false }), "Quire subsets fonts\n\n");
+  const t = pdf.textPage(0);
+  const { width, height } = pdf.pageInfo(0);
+  assert.deepEqual([t.width, t.height], [width, height]);
+  assert.equal(t.blocks.length, 1);
+  const line = t.blocks[0].lines[0];
+  assert.equal(line.text, "Hello World café");
+  assert.deepEqual(line.dir, [1, 0]);
+  assert.equal(line.vertical, false);
+  const [x0, y0, x1, y1] = line.bbox;
+  assert.ok(x0 >= 0 && y0 >= 0 && x1 <= width && y1 <= height && x0 < x1 && y0 < y1, JSON.stringify(line.bbox));
+  const span = line.spans[0];
+  assert.equal(typeof span.font, "string");
+  assert.match(span.color, /^#[0-9a-f]{6}$/);
+  assert.equal(span.chars, undefined);
+  assert.equal(line.spans.map((s) => s.text).join(""), line.text);
+  const chars = pdf.textPage(0, { chars: true }).blocks[0].lines[0].spans.flatMap((s) => s.chars);
+  assert.equal(chars.map((c) => c.c).join(""), "Hello World café");
+  assert.equal(chars[0].quad.length, 8);
+  assert.equal(chars[0].origin.length, 2);
+  throwsCode(() => pdf.pageText(2), "invalid-argument");
+  throwsCode(() => pdf.pageText(-1), "invalid-argument");
+  throwsCode(() => pdf.pageText(0, { dedupe: 1 }), "invalid-argument");
+  throwsCode(() => pdf.textPage(0, { chars: "yes" }), "invalid-argument");
+  throwsCode(() => pdf.textPage(0, null), "invalid-argument");
+});

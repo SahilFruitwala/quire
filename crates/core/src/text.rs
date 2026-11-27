@@ -1,0 +1,1402 @@
+//! Structured text extraction (#126).
+//!
+//! A page's text as characters with quads, font, size and colour, grouped
+//! into lines and blocks in reading order. Built on the content walk
+//! ([`walk_page`]), glyph geometry (D47) and the Unicode mapping (#125):
+//!
+//! 1. **Characters.** Every shown glyph, in content order, mapped to
+//!    Unicode (U+FFFD when the font doesn't say). Marked content with
+//!    `/ActualText` replaces the glyphs it covers. Glyphs entirely off the
+//!    visible page are dropped. Coordinates are displayed-page coordinates
+//!    ([`DisplayFrame`]): points, origin top-left, y down, after `/Rotate`.
+//! 2. **Fake bold.** A glyph drawn again at almost the same place with the
+//!    same text and size (a common way to embolden) is kept once.
+//! 3. **Lines.** Consecutive characters that continue along the same
+//!    baseline form a line; a second pass joins pieces of one baseline that
+//!    the content drew out of order. Spaces are inserted where the gap
+//!    between two characters is wider than [`SPACE_GAP`] of the size.
+//! 4. **Blocks.** Consecutive lines that step down by at most two sizes,
+//!    overlap and have a similar size form a block.
+//! 5. **Reading order.** Blocks of each writing direction are ordered by
+//!    cutting the page at whitespace: columns left to right when a cut
+//!    separates paragraphs (blocks of two or more lines) on both sides,
+//!    otherwise bands top to bottom. Vertical writing reads its columns
+//!    right to left.
+
+use std::sync::Arc;
+
+use crate::content::{Rect, Visit, concat, walk_page};
+use crate::document::Document;
+use crate::error::Result;
+use crate::font::{Font, FontStyle};
+use crate::object::{Dict, Object};
+use crate::redact::DisplayFrame;
+
+/// A gap wider than this fraction of the font size between two characters
+/// on a line reads as a space.
+pub const SPACE_GAP: f64 = 0.1;
+
+/// Pieces of one baseline drawn out of order are joined when the gap
+/// between them is at most this many sizes. LaTeX's two-column gutter is
+/// one size, so this stays under it.
+const MERGE_GAP: f64 = 0.8;
+
+/// Four corners of a character, in displayed-page coordinates: origin side
+/// on the descent line, far side on the descent line, far side on the
+/// ascent line, origin side on the ascent line. For upright horizontal
+/// text that is bottom-left, bottom-right, top-right, top-left.
+pub type Quad = [(f64, f64); 4];
+
+/// What [`Document::page_text`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextOptions {
+    /// Keep a character drawn again over itself (fake bold) only once.
+    /// Default true.
+    pub dedupe: bool,
+    /// Keep ligature characters (U+FB00–U+FB06) as they are instead of
+    /// spelling them out (`ﬁ` → `f`, `i`). Default false.
+    pub ligatures: bool,
+    /// Order blocks by layout ([`self`] step 5). False keeps them in the
+    /// order the content draws them. Default true.
+    pub reading_order: bool,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        TextOptions {
+            dedupe: true,
+            ligatures: false,
+            reading_order: true,
+        }
+    }
+}
+
+/// One character.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextChar {
+    pub c: char,
+    pub quad: Quad,
+    /// The glyph origin on the baseline.
+    pub origin: (f64, f64),
+    /// Font size in points, as displayed.
+    pub size: f64,
+    /// Index into [`TextPage::fonts`].
+    pub font: usize,
+    /// sRGB colour as `0xRRGGBB` (fill colour, or stroke colour for
+    /// stroked text). Device colours are converted naively; patterns and
+    /// unknown spaces read as black.
+    pub colour: u32,
+    /// A space Quire inserted for a gap (its quad spans the gap).
+    pub synthetic: bool,
+}
+
+/// A line: characters along one baseline, in reading order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    pub bbox: Rect,
+    /// Unit vector of the writing direction, in displayed coordinates
+    /// (`(1, 0)` for upright horizontal text, `(0, 1)` for vertical
+    /// writing).
+    pub dir: (f64, f64),
+    /// Vertical writing mode (`WMode 1`).
+    pub vertical: bool,
+    pub chars: Vec<TextChar>,
+}
+
+impl TextLine {
+    /// The line's characters as a string.
+    pub fn text(&self) -> String {
+        self.chars.iter().map(|c| c.c).collect()
+    }
+}
+
+/// A block: lines of one paragraph or cell, top to bottom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextBlock {
+    pub bbox: Rect,
+    pub lines: Vec<TextLine>,
+}
+
+/// A font characters refer to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextFont {
+    /// `/BaseFont` without its subset tag.
+    pub name: Arc<str>,
+    pub style: FontStyle,
+}
+
+/// A page's text.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextPage {
+    /// Displayed size in points.
+    pub width: f64,
+    pub height: f64,
+    pub fonts: Vec<TextFont>,
+    /// Blocks in reading order.
+    pub blocks: Vec<TextBlock>,
+}
+
+impl TextPage {
+    /// Plain text: each line followed by a newline, and a blank line after
+    /// each block.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for b in &self.blocks {
+            for l in &b.lines {
+                out.extend(l.chars.iter().map(|c| c.c));
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Every line, in reading order.
+    pub fn lines(&self) -> impl Iterator<Item = &TextLine> {
+        self.blocks.iter().flat_map(|b| b.lines.iter())
+    }
+}
+
+impl Document {
+    /// The text of page `index` (0-based); see [`crate::text`].
+    pub fn page_text(&self, index: usize, opts: &TextOptions) -> Result<TextPage> {
+        // One page from the cached tree: `pages()` would clone them all.
+        let page = self.page_tree()?.pages.get(index).cloned().ok_or_else(|| {
+            crate::error::Error::new(
+                crate::error::ErrorKind::InvalidArgument,
+                "page index out of range",
+            )
+        })?;
+        let frame = DisplayFrame::of(self, &page);
+        let (width, height) = frame.size();
+        let mut c = Collector {
+            frame,
+            width,
+            height,
+            fonts: Vec::new(),
+            raws: Vec::new(),
+            marked: Vec::new(),
+        };
+        walk_page(self, &page, &mut |v| c.visit(self, v))?;
+        let Collector { fonts, raws, .. } = c;
+        let mut raws = raws;
+        if opts.dedupe {
+            raws = dedupe(raws);
+        }
+        // Lines of nothing but spaces carry no text (and mustn't be
+        // merged into the gaps of others).
+        let lines: Vec<Line> = build_lines(raws)
+            .into_iter()
+            .filter(|l| !l.chars.iter().all(Raw::is_space))
+            .collect();
+        let lines = merge_lines(lines);
+        let blocks = build_blocks(lines);
+        let blocks = if opts.reading_order {
+            order_blocks(blocks)
+        } else {
+            blocks
+        };
+        Ok(TextPage {
+            width,
+            height,
+            fonts,
+            blocks: blocks.into_iter().map(|b| finish_block(b, opts)).collect(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Step 1: characters.
+
+/// A shown glyph (or an `/ActualText` replacement) before layout.
+#[derive(Debug, Clone)]
+struct Raw {
+    text: String,
+    quad: Quad,
+    origin: (f64, f64),
+    dir: (f64, f64),
+    size: f64,
+    font: usize,
+    colour: u32,
+    vertical: bool,
+    /// Content order.
+    seq: usize,
+    synthetic: bool,
+}
+
+fn dot(p: (f64, f64), d: (f64, f64)) -> f64 {
+    p.0 * d.0 + p.1 * d.1
+}
+
+/// The direction perpendicular to `d`, towards the next line (down for
+/// upright text).
+fn normal(d: (f64, f64)) -> (f64, f64) {
+    (-d.1, d.0)
+}
+
+impl Raw {
+    /// Start and end along the writing direction.
+    fn span(&self) -> (f64, f64) {
+        extent(&self.quad, self.dir)
+    }
+
+    /// Position of the baseline across the writing direction.
+    fn base(&self) -> f64 {
+        dot(self.origin, normal(self.dir))
+    }
+
+    fn is_space(&self) -> bool {
+        self.text.chars().all(char::is_whitespace)
+    }
+}
+
+#[inline(never)]
+fn extent(q: &Quad, d: (f64, f64)) -> (f64, f64) {
+    q.iter()
+        .map(|p| dot(*p, d))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        })
+}
+
+fn bbox_of(points: &[(f64, f64)]) -> Rect {
+    let mut r: Option<Rect> = None;
+    for &(x, y) in points {
+        match r.as_mut() {
+            Some(r) => r.include(x, y),
+            None => r = Some(Rect::new(x, y, x, y)),
+        }
+    }
+    r.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+}
+
+/// The quad spanning `along` × `across` in the frame of `d`.
+#[inline(never)]
+fn frame_quad(d: (f64, f64), along: (f64, f64), across: (f64, f64)) -> Quad {
+    let n = normal(d);
+    let at = |a: f64, b: f64| (a * d.0 + b * n.0, a * d.1 + b * n.1);
+    // Origin side on the descent line: larger `across` is further down.
+    [
+        at(along.0, across.1),
+        at(along.1, across.1),
+        at(along.1, across.0),
+        at(along.0, across.0),
+    ]
+}
+
+struct Collector {
+    frame: DisplayFrame,
+    width: f64,
+    height: f64,
+    fonts: Vec<TextFont>,
+    raws: Vec<Raw>,
+    /// Open marked-content sections: `/ActualText` and where its
+    /// characters start, or `None`.
+    marked: Vec<Option<(String, usize)>>,
+}
+
+impl Collector {
+    fn visit(&mut self, doc: &Document, v: &Visit<'_>) {
+        match v.op.operator() {
+            b"BMC" => self.marked.push(None),
+            b"BDC" => {
+                let actual = actual_text(doc, v);
+                self.marked.push(actual.map(|t| (t, self.raws.len())));
+            }
+            b"EMC" => {
+                if let Some(Some((text, start))) = self.marked.pop() {
+                    self.replace(text, start);
+                }
+            }
+            _ => {}
+        }
+        if let Some(font) = v.font
+            && !v.glyphs.is_empty()
+        {
+            self.glyphs(font, v);
+        }
+    }
+
+    fn font_id(&mut self, font: &Font) -> usize {
+        if let Some(i) = self
+            .fonts
+            .iter()
+            .position(|f| f.name == font.name && f.style == font.style)
+        {
+            return i;
+        }
+        self.fonts.push(TextFont {
+            name: font.name.clone(),
+            style: font.style,
+        });
+        self.fonts.len().saturating_sub(1)
+    }
+
+    #[inline(never)]
+    fn glyphs(&mut self, font: &Font, v: &Visit<'_>) {
+        let st = v.state;
+        let t = &st.text;
+        // The linear part of the text rendering matrix (constant across
+        // the operation: showing text only moves Tm's translation).
+        let m = concat(
+            &concat(
+                &[t.size * t.horizontal_scale, 0.0, 0.0, t.size, 0.0, t.rise],
+                &t.matrix,
+            ),
+            &st.ctm,
+        );
+        // Type 3 glyph space isn't 1/1000 em.
+        let em = font.matrix[2].hypot(font.matrix[3]) * 1000.0;
+        let unit = self.frame.unit;
+        let size = m[2].hypot(m[3]) * em * unit;
+        if !(size.is_finite() && size > 1e-6) {
+            return;
+        }
+        let user_dir = if font.vertical {
+            (-m[2], -m[3])
+        } else {
+            (m[0], m[1])
+        };
+        let (ox, oy) = self.frame.to_display(0.0, 0.0);
+        let (dx, dy) = self.frame.to_display(user_dir.0, user_dir.1);
+        let (dx, dy) = (dx - ox, dy - oy);
+        let len = dx.hypot(dy);
+        if !(len.is_finite() && len > 1e-12) {
+            return;
+        }
+        let dir = (dx / len, dy / len);
+        let stroke = matches!(t.render_mode, 1 | 5);
+        let colour = rgb(if stroke { &st.stroke } else { &st.fill });
+        let font_id = self.font_id(font);
+        let page = Rect::new(0.0, 0.0, self.width, self.height);
+        for g in v.glyphs {
+            let text = clean(char_text(font, g.code));
+            if text.is_empty() {
+                continue;
+            }
+            let quad = g.quad.map(|(x, y)| self.frame.to_display(x, y));
+            let bb = bbox_of(&quad);
+            if bb.x1 < page.x0 || bb.x0 > page.x1 || bb.y1 < page.y0 || bb.y0 > page.y1 {
+                continue;
+            }
+            let seq = self.raws.len();
+            self.raws.push(Raw {
+                text,
+                quad,
+                origin: self.frame.to_display(g.origin.0, g.origin.1),
+                dir,
+                size,
+                font: font_id,
+                colour,
+                vertical: font.vertical,
+                seq,
+                synthetic: false,
+            });
+        }
+    }
+
+    /// Replace the characters from `start` on with `text` (`/ActualText`).
+    fn replace(&mut self, text: String, start: usize) {
+        if start >= self.raws.len() {
+            return;
+        }
+        let group = self.raws.split_off(start);
+        let text = clean(text);
+        let Some(first) = group.first() else { return };
+        if text.is_empty() {
+            return;
+        }
+        let d = first.dir;
+        let n = normal(d);
+        let (mut a, mut b) = (
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        );
+        for r in &group {
+            for p in r.quad {
+                let (u, w) = (dot(p, d), dot(p, n));
+                a = (a.0.min(u), a.1.max(u));
+                b = (b.0.min(w), b.1.max(w));
+            }
+        }
+        let mut merged = first.clone();
+        merged.text = text;
+        merged.quad = frame_quad(d, a, b);
+        self.raws.push(merged);
+    }
+}
+
+/// The text a code shows: the font's Unicode mapping, else for a simple or
+/// Type 3 font a printable ASCII code as itself (what generators that give
+/// glyphs private names usually mean), else U+FFFD.
+fn char_text(font: &Font, code: u32) -> String {
+    if let Some(t) = font.unicode(code) {
+        return t;
+    }
+    match u8::try_from(code) {
+        Ok(b @ 0x20..=0x7E) if font.kind != crate::font::FontKind::Composite => {
+            char::from(b).to_string()
+        }
+        _ => "\u{FFFD}".into(),
+    }
+}
+
+/// `/ActualText` of a `BDC`'s property list (inline, or named in the
+/// stream's `/Properties`).
+fn actual_text(doc: &Document, v: &Visit<'_>) -> Option<String> {
+    let props = match v.op.operands().get(1)? {
+        Object::Dict(d) => d.clone(),
+        Object::Name(n) => {
+            let res: &Dict = v.resources?;
+            let all = match doc.resolve(res.get(b"Properties")?).ok()? {
+                Object::Dict(d) => d,
+                _ => return None,
+            };
+            match doc.resolve(all.get(n.as_bytes())?).ok()? {
+                Object::Dict(d) => d.clone(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    match doc.resolve(props.get(b"ActualText")?).ok()? {
+        Object::String(s) => Some(crate::fill::decode_text(&s.bytes)),
+        _ => None,
+    }
+}
+
+/// Text as extraction keeps it: tabs and line breaks become spaces, other
+/// control characters go.
+fn clean(s: String) -> String {
+    if !s.chars().any(char::is_control) {
+        return s;
+    }
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// A colour as `0xRRGGBB`, by component count.
+fn rgb(c: &crate::content::Colour) -> u32 {
+    if c.pattern.is_some() {
+        return 0;
+    }
+    let comp = |i: usize| c.components.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let (r, g, b) = match c.components.len() {
+        1 => (comp(0), comp(0), comp(0)),
+        3 => (comp(0), comp(1), comp(2)),
+        4 => {
+            let k = 1.0 - comp(3);
+            (
+                (1.0 - comp(0)) * k,
+                (1.0 - comp(1)) * k,
+                (1.0 - comp(2)) * k,
+            )
+        }
+        _ => (0.0, 0.0, 0.0),
+    };
+    let byte = |v: f64| (v * 255.0).round() as u32;
+    (byte(r) << 16) | (byte(g) << 8) | byte(b)
+}
+
+// ---------------------------------------------------------------------
+// Step 2: fake bold.
+
+/// Drop characters drawn again within an eighth of their size of an
+/// earlier one with the same text and size.
+#[inline(never)]
+fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
+    // Characters bucketed by 4 pt cell, as one sorted key per character
+    // (x cell × 2^22 + y cell, exact in an f64); each character looks at
+    // the earlier kept ones in its 3 × 3 cells.
+    const CELL: f64 = 4.0;
+    const ROW: f64 = 4_194_304.0;
+    let cell = |v: f64| (v / CELL).floor().clamp(-1e6, 1e6);
+    let keys: Vec<f64> = raws
+        .iter()
+        .map(|r| cell(r.origin.0) * ROW + cell(r.origin.1))
+        .collect();
+    let order = order_of(&keys);
+    let sorted_keys: Vec<f64> = order
+        .iter()
+        .map(|i| keys.get(*i).copied().unwrap_or(0.0))
+        .collect();
+    let mut keep = vec![false; raws.len()];
+    for (i, r) in raws.iter().enumerate() {
+        let tol = (r.size * 0.125).min(CELL);
+        let (cx, cy) = (cell(r.origin.0), cell(r.origin.1));
+        let dup = !r.is_space()
+            && [-1.0, 0.0, 1.0].iter().any(|dx| {
+                let lo = (cx + dx) * ROW + cy - 1.0;
+                let start = sorted_keys.partition_point(|k| *k < lo);
+                sorted_keys
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .zip(order.get(start..).unwrap_or_default())
+                    .take_while(|(k, _)| **k <= lo + 2.0)
+                    .any(|(_, &j)| {
+                        j < i
+                            && keep.get(j) == Some(&true)
+                            && raws.get(j).is_some_and(|o| {
+                                o.text == r.text
+                                    && (o.origin.0 - r.origin.0).abs() <= tol
+                                    && (o.origin.1 - r.origin.1).abs() <= tol
+                                    && (o.size - r.size).abs() <= r.size * 0.1
+                            })
+                    })
+            });
+        if let Some(k) = keep.get_mut(i) {
+            *k = !dup;
+        }
+    }
+    raws.into_iter()
+        .zip(keep)
+        .filter_map(|(r, k)| k.then_some(r))
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// Step 3: lines.
+
+#[derive(Debug, Clone)]
+struct Line {
+    chars: Vec<Raw>,
+    dir: (f64, f64),
+    vertical: bool,
+    /// Baseline of the first character, across the direction.
+    base: f64,
+    /// Largest size.
+    size: f64,
+    start: f64,
+    end: f64,
+    seq: usize,
+}
+
+impl Line {
+    fn new(r: Raw) -> Line {
+        let (start, end) = r.span();
+        Line {
+            dir: r.dir,
+            vertical: r.vertical,
+            base: r.base(),
+            size: r.size,
+            start,
+            end,
+            seq: r.seq,
+            chars: vec![r],
+        }
+    }
+
+    fn push(&mut self, r: Raw) {
+        let (s, e) = r.span();
+        self.start = self.start.min(s);
+        self.end = self.end.max(e);
+        self.size = self.size.max(r.size);
+        self.seq = self.seq.min(r.seq);
+        self.chars.push(r);
+    }
+
+    /// Extent across the direction (ascent to descent).
+    #[inline(never)]
+    fn across(&self) -> (f64, f64) {
+        let n = normal(self.dir);
+        self.chars
+            .iter()
+            .flat_map(|c| c.quad)
+            .map(|p| dot(p, n))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            })
+    }
+}
+
+fn same_dir(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02
+}
+
+/// Lines from characters in content order: a character joins the line
+/// before it if it has the same direction, sits within half a size of its
+/// baseline, and moves forward: it starts no more than half a size before
+/// the line's end, or (for fonts whose widths are wrong, so boxes overlap)
+/// a tenth of a size after the previous character's start. A forward gap
+/// of any width is a tab stop or a table cell on the same line.
+#[inline(never)]
+fn build_lines(raws: Vec<Raw>) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    for r in raws {
+        if let Some(l) = lines.last_mut() {
+            let size = l.size.max(r.size);
+            let (s, _) = r.span();
+            let prev = l.chars.last().map_or(f64::INFINITY, |p| p.span().0);
+            // Accents sit above or below the letters they mark.
+            let reach = if accent(&r).is_some() { 1.0 } else { 0.5 };
+            if same_dir(l.dir, r.dir)
+                && l.vertical == r.vertical
+                && (r.base() - l.base).abs() < reach * size
+                && (s >= l.end - 0.5 * size || s >= prev + 0.1 * size)
+            {
+                l.push(r);
+                continue;
+            }
+        }
+        lines.push(Line::new(r));
+    }
+    lines
+}
+
+/// Join pieces of one baseline drawn out of order: lines of the same
+/// direction whose baselines are within a fifth of a size, and that follow
+/// each other with a gap of at most [`MERGE_GAP`] sizes (less than a
+/// column gutter) and an overlap of at most a quarter size.
+#[inline(never)]
+fn merge_lines(lines: Vec<Line>) -> Vec<Line> {
+    let mut groups: Vec<Vec<Line>> = Vec::new();
+    for l in lines {
+        match groups.iter_mut().find(|g| {
+            g.first()
+                .is_some_and(|f| same_dir(f.dir, l.dir) && f.vertical == l.vertical)
+        }) {
+            Some(g) => g.push(l),
+            None => groups.push(vec![l]),
+        }
+    }
+    let mut out: Vec<Line> = Vec::new();
+    for group in groups {
+        let group = sorted(group, |l| l.base);
+        // Clusters of nearly equal baselines.
+        let mut clusters: Vec<Vec<Line>> = Vec::new();
+        for l in group {
+            match clusters.last_mut() {
+                Some(c)
+                    if c.first()
+                        .is_some_and(|f| (l.base - f.base).abs() < 0.2 * f.size.max(l.size)) =>
+                {
+                    c.push(l);
+                }
+                _ => clusters.push(vec![l]),
+            }
+        }
+        for c in clusters {
+            if c.len() == 1 {
+                out.extend(c);
+                continue;
+            }
+            let c = sorted(c, |l| l.start);
+            let mut merged: Vec<Line> = Vec::new();
+            for l in c {
+                if let Some(m) = merged.last_mut() {
+                    let size = m.size.max(l.size);
+                    let follows =
+                        l.start >= m.end - 0.25 * size && l.start <= m.end + MERGE_GAP * size;
+                    // Labels drawn into the gaps of a line (a scale bar's
+                    // "0  100  200", then "50"): interleave by position.
+                    let fits = !follows && l.start < m.end && interleaves(m, &l);
+                    if follows || fits {
+                        let base = m.base;
+                        for ch in l.chars {
+                            m.push(ch);
+                        }
+                        m.base = base;
+                        if fits {
+                            m.chars = sorted(std::mem::take(&mut m.chars), |r| r.span().0);
+                        }
+                        continue;
+                    }
+                }
+                merged.push(l);
+            }
+            out.append(&mut merged);
+        }
+    }
+    sorted(out, |l| l.seq as f64)
+}
+
+/// Indices of `keys` in ascending order, ties by index. Every ordering in
+/// this module goes through this one sort, which keeps the WASM small.
+///
+/// A heapsort of our own: the standard sorts are several KB of WASM per
+/// element type, this is a few hundred bytes. O(n log n), and the index
+/// tie-break makes it stable.
+fn order_of(keys: &[f64]) -> Vec<usize> {
+    let mut v: Vec<(f64, usize)> = keys.iter().copied().zip(0..).collect();
+    let less = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_lt();
+    let sift = |v: &mut [(f64, usize)], mut root: usize, end: usize| {
+        loop {
+            let child = root.saturating_mul(2).saturating_add(1);
+            let right = child.saturating_add(1);
+            let (Some(c), Some(r)) = (v.get(child), v.get(root)) else {
+                break;
+            };
+            if child >= end {
+                break;
+            }
+            let (c, at) = match v.get(right) {
+                Some(rc) if right < end && less(c, rc) => (*rc, right),
+                _ => (*c, child),
+            };
+            if !less(r, &c) {
+                break;
+            }
+            v.swap(root, at);
+            root = at;
+        }
+    };
+    let n = v.len();
+    for start in (0..n / 2).rev() {
+        sift(&mut v, start, n);
+    }
+    for end in (1..n).rev() {
+        v.swap(0, end);
+        sift(&mut v, 0, end);
+    }
+    v.into_iter().map(|(_, i)| i).collect()
+}
+
+/// `items` in ascending order of `key`, stable.
+fn sorted<T>(items: Vec<T>, key: impl Fn(&T) -> f64) -> Vec<T> {
+    let keys: Vec<f64> = items.iter().map(key).collect();
+    permute(items, &keys)
+}
+
+/// `items` in ascending order of `keys` (one per item), stable. Generic
+/// over the items only, so each element type is one instantiation.
+#[inline(never)]
+fn permute<T>(items: Vec<T>, keys: &[f64]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order_of(keys)
+        .into_iter()
+        .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+        .collect()
+}
+
+/// True if no character of `b` overlaps a character of `a` along the
+/// line (by more than a quarter of the narrower one), so `b`'s characters
+/// sit in `a`'s gaps.
+#[inline(never)]
+fn interleaves(a: &Line, b: &Line) -> bool {
+    // Every non-space span of both lines, in order along the line: no two
+    // neighbours may overlap by more than a quarter of the narrower one.
+    let spans: Vec<(f64, f64)> = a
+        .chars
+        .iter()
+        .chain(&b.chars)
+        .filter(|c| !c.is_space())
+        .map(Raw::span)
+        .collect();
+    let starts: Vec<f64> = spans.iter().map(|s| s.0).collect();
+    let order = order_of(&starts);
+    order.windows(2).all(|w| {
+        let (Some(&(s0, e0)), Some(&(s1, e1))) = (
+            w.first().and_then(|i| spans.get(*i)),
+            w.get(1).and_then(|i| spans.get(*i)),
+        ) else {
+            return true;
+        };
+        e0.min(e1) - s1.max(s0) <= 0.25 * (e0 - s0).min(e1 - s1).max(0.0)
+    })
+}
+
+/// A spacing accent as its combining form (`˜` → U+0303), or a
+/// combining mark as itself.
+fn combining(c: char) -> Option<char> {
+    Some(match c {
+        '\u{0300}'..='\u{036F}' => c,
+        '`' => '\u{0300}',
+        '\u{00B4}' => '\u{0301}',
+        '\u{02C6}' | '^' => '\u{0302}',
+        '\u{02DC}' | '~' => '\u{0303}',
+        '\u{00AF}' | '\u{02C9}' => '\u{0304}',
+        '\u{02D8}' => '\u{0306}',
+        '\u{02D9}' => '\u{0307}',
+        '\u{00A8}' => '\u{0308}',
+        '\u{02DA}' => '\u{030A}',
+        '\u{02DD}' => '\u{030B}',
+        '\u{02C7}' => '\u{030C}',
+        '\u{00B8}' => '\u{0327}',
+        '\u{02DB}' => '\u{0328}',
+        _ => return None,
+    })
+}
+
+/// The accent a raw character is, if it is one character with a
+/// combining form.
+fn accent(r: &Raw) -> Option<char> {
+    let mut it = r.text.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => combining(c),
+        _ => None,
+    }
+}
+
+/// Put accents drawn over (or under) a letter after that letter, as
+/// combining marks: TeX draws `\tilde a` as a raised `˜` and an `a`. An
+/// accent whose centre lies within the previous or next character's span
+/// attaches to it; others stay as they are.
+#[inline(never)]
+fn attach_accents(line: &mut Line) {
+    let mut i = 0usize;
+    while i < line.chars.len() {
+        let Some(mark) = line.chars.get(i).and_then(accent) else {
+            i = i.saturating_add(1);
+            continue;
+        };
+        let centre = line.chars.get(i).map_or(0.0, |r| {
+            let (s, e) = r.span();
+            (s + e) / 2.0
+        });
+        let over = |j: usize| {
+            line.chars.get(j).is_some_and(|b| {
+                let (s, e) = b.span();
+                !b.is_space() && accent(b).is_none() && centre >= s && centre <= e
+            })
+        };
+        let next = i.saturating_add(1);
+        let target = if over(next) {
+            Some(next)
+        } else if i > 0 && over(i.saturating_sub(1)) {
+            Some(i.saturating_sub(1))
+        } else {
+            None
+        };
+        match target {
+            Some(t) => {
+                let r = line.chars.remove(i);
+                let base = if t > i { t.saturating_sub(1) } else { t };
+                if let Some(b) = line.chars.get_mut(base) {
+                    b.text.push(mark);
+                }
+                let _ = r;
+                i = base.saturating_add(1);
+            }
+            None => i = next,
+        }
+    }
+}
+
+/// Insert synthetic spaces into a line where two characters are further
+/// apart than [`SPACE_GAP`] of their size.
+#[inline(never)]
+fn add_spaces(line: &mut Line) {
+    let n = normal(line.dir);
+    let mut out: Vec<Raw> = Vec::with_capacity(line.chars.len());
+    for r in std::mem::take(&mut line.chars) {
+        if let Some(prev) = out.last()
+            && !prev.is_space()
+            && !r.is_space()
+        {
+            let (_, end) = prev.span();
+            let (start, _) = r.span();
+            let size = prev.size.max(r.size);
+            if start - end > SPACE_GAP * size {
+                let across = prev
+                    .quad
+                    .iter()
+                    .map(|p| dot(*p, n))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    });
+                let mut sp = prev.clone();
+                sp.text = " ".into();
+                sp.quad = frame_quad(line.dir, (end, start), across);
+                sp.origin = {
+                    let (d, b) = (line.dir, prev.base());
+                    (end * d.0 + b * n.0, end * d.1 + b * n.1)
+                };
+                sp.synthetic = true;
+                out.push(sp);
+            }
+        }
+        out.push(r);
+    }
+    line.chars = out;
+}
+
+// ---------------------------------------------------------------------
+// Step 4: blocks.
+
+#[derive(Debug, Clone)]
+struct Block {
+    lines: Vec<Line>,
+    dir: (f64, f64),
+    vertical: bool,
+    seq: usize,
+    /// Extent of the lines along the direction.
+    start: f64,
+    end: f64,
+}
+
+impl Block {
+    /// The block's extent in its direction's frame: `(x0, y0, x1, y1)`
+    /// with x along the lines and y towards the next line.
+    #[inline(never)]
+    fn frame_rect(&self) -> (f64, f64, f64, f64) {
+        let (mut x0, mut y0, mut x1, mut y1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for l in &self.lines {
+            let (a, b) = l.across();
+            x0 = x0.min(l.start);
+            x1 = x1.max(l.end);
+            y0 = y0.min(a);
+            y1 = y1.max(b);
+        }
+        (x0, y0, x1, y1)
+    }
+}
+
+/// Blocks from lines in content order: a line joins the block before it
+/// if it has the same direction, its baseline is below the block's last
+/// line by at most two sizes, its size is within a quarter of that line's,
+/// and it overlaps the block along the direction.
+#[inline(never)]
+fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    for l in lines {
+        if let Some(b) = blocks.last_mut()
+            && let Some(last) = b.lines.last()
+            && same_dir(b.dir, l.dir)
+            && b.vertical == l.vertical
+        {
+            let step = l.base - last.base;
+            let ratio = l.size / last.size;
+            if step > 0.0
+                && step <= 2.0 * last.size.max(l.size)
+                && (0.8..=1.25).contains(&ratio)
+                && l.start < b.end
+                && l.end > b.start
+            {
+                b.start = b.start.min(l.start);
+                b.end = b.end.max(l.end);
+                b.lines.push(l);
+                continue;
+            }
+        }
+        blocks.push(Block {
+            dir: l.dir,
+            vertical: l.vertical,
+            seq: l.seq,
+            start: l.start,
+            end: l.end,
+            lines: vec![l],
+        });
+    }
+    blocks
+}
+
+// ---------------------------------------------------------------------
+// Step 5: reading order.
+
+/// Order blocks: each writing direction separately (the one with most
+/// characters first), by [`cut_order`].
+#[inline(never)]
+fn order_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let mut groups: Vec<((f64, f64), Vec<Block>)> = Vec::new();
+    for b in blocks {
+        match groups.iter_mut().find(|(d, _)| same_dir(*d, b.dir)) {
+            Some((_, g)) => g.push(b),
+            None => groups.push((b.dir, vec![b])),
+        }
+    }
+    let chars = |g: &[Block]| -> usize {
+        g.iter()
+            .flat_map(|b| &b.lines)
+            .map(|l| l.chars.len())
+            .fold(0usize, usize::saturating_add)
+    };
+    let groups = sorted(groups, |g| -(chars(&g.1) as f64));
+    let mut out = Vec::new();
+    for (_, g) in groups {
+        let rects: Vec<Geom> = g
+            .iter()
+            .map(|b| {
+                let (x0, y0, x1, y1) = b.frame_rect();
+                Geom {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    lines: b.lines.len(),
+                    seq: b.seq,
+                }
+            })
+            .collect();
+        let order = cut_order(&rects, (0..g.len()).collect(), 0);
+        let mut slots: Vec<Option<Block>> = g.into_iter().map(Some).collect();
+        for i in order {
+            if let Some(b) = slots.get_mut(i).and_then(Option::take) {
+                out.push(b);
+            }
+        }
+        out.extend(slots.into_iter().flatten());
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Geom {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    lines: usize,
+    seq: usize,
+}
+
+/// Split `ids` at gaps along x (columns) or y (bands), in order.
+fn split(rects: &[Geom], ids: &[usize], across: bool) -> Vec<Vec<usize>> {
+    let lo = |g: &Geom| if across { g.y0 } else { g.x0 };
+    let hi = |g: &Geom| if across { g.y1 } else { g.x1 };
+    let keys: Vec<f64> = ids
+        .iter()
+        .map(|i| rects.get(*i).map_or(f64::INFINITY, lo))
+        .collect();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut reach = f64::NEG_INFINITY;
+    for i in permute(ids.to_vec(), &keys) {
+        let Some(g) = rects.get(i) else { continue };
+        match out.last_mut() {
+            Some(cur) if lo(g) < reach => cur.push(i),
+            _ => out.push(vec![i]),
+        }
+        reach = reach.max(hi(g));
+    }
+    out
+}
+
+/// XY-cut reading order. Columns are taken first when a gap along x
+/// separates paragraphs (blocks of two or more lines) on at least two
+/// sides; otherwise the top band is peeled off and the rest cut again. A
+/// band that can't be cut further reads left to right by columns, or in
+/// content order.
+fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize) -> Vec<usize> {
+    let by_seq = |ids: Vec<usize>| {
+        sorted(ids, |i| {
+            rects.get(*i).map_or(f64::INFINITY, |g| g.seq as f64)
+        })
+    };
+    if ids.len() <= 1 || depth > 32 {
+        return by_seq(ids);
+    }
+    let total = ids.len();
+    let mut out = Vec::with_capacity(total);
+    let mut rest = ids;
+    while !rest.is_empty() {
+        let cols = split(rects, &rest, false);
+        let paragraphs = cols
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|i| rects.get(*i).is_some_and(|g| g.lines >= 2))
+            })
+            .count();
+        if cols.len() > 1 && paragraphs >= 2 {
+            for c in cols {
+                out.extend(cut_order(rects, c, depth.saturating_add(1)));
+            }
+            break;
+        }
+        let mut bands = split(rects, &rest, true).into_iter();
+        let band = bands.next().unwrap_or_default();
+        rest = bands.flatten().collect();
+        if band.len() == total {
+            // No cut along y anywhere: columns if any, else content order.
+            if cols.len() > 1 {
+                for c in cols {
+                    out.extend(cut_order(rects, c, depth.saturating_add(1)));
+                }
+            } else {
+                out.extend(by_seq(band));
+            }
+            break;
+        }
+        out.extend(cut_order(rects, band, depth.saturating_add(1)));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Output.
+
+#[inline(never)]
+fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
+    let mut lines: Vec<TextLine> = Vec::with_capacity(b.lines.len());
+    let mut block_box: Vec<(f64, f64)> = Vec::new();
+    for mut l in sorted(b.lines, |l| l.base) {
+        attach_accents(&mut l);
+        add_spaces(&mut l);
+        let mut chars: Vec<TextChar> = Vec::with_capacity(l.chars.len());
+        for r in l.chars {
+            split_chars(r, opts.ligatures, &mut chars);
+        }
+        let mut corners: Vec<(f64, f64)> = Vec::with_capacity(chars.len().saturating_mul(4));
+        for c in &chars {
+            corners.extend_from_slice(&c.quad);
+        }
+        let bbox = bbox_of(&corners);
+        block_box.extend_from_slice(&[(bbox.x0, bbox.y0), (bbox.x1, bbox.y1)]);
+        lines.push(TextLine {
+            bbox,
+            dir: l.dir,
+            vertical: l.vertical,
+            chars,
+        });
+    }
+    TextBlock {
+        bbox: bbox_of(&block_box),
+        lines,
+    }
+}
+
+/// Spell out a ligature character.
+fn ligature(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        _ => return None,
+    })
+}
+
+/// One [`TextChar`] per character of a raw glyph's text, sharing its quad
+/// in equal parts along the direction. A combining mark shares the quad of
+/// the character before it.
+#[inline(never)]
+fn split_chars(r: Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
+    let mut it = r.text.chars();
+    if let (Some(c), None) = (it.next(), it.next())
+        && (keep_ligatures || ligature(c).is_none())
+    {
+        out.push(TextChar {
+            c,
+            quad: r.quad,
+            origin: r.origin,
+            size: r.size,
+            font: r.font,
+            colour: r.colour,
+            synthetic: r.synthetic,
+        });
+        return;
+    }
+    let mut text = String::new();
+    for c in r.text.chars() {
+        match ligature(c).filter(|_| !keep_ligatures) {
+            Some(s) => text.push_str(s),
+            None => text.push(c),
+        }
+    }
+    let is_mark = |c: char| matches!(c, '\u{0300}'..='\u{036F}');
+    let n = text.chars().filter(|c| !is_mark(*c)).count().max(1);
+    let lerp =
+        |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    let [p0, p1, p2, p3] = r.quad;
+    let step = 1.0 / n as f64;
+    let mut slot = 0usize;
+    for c in text.chars() {
+        if is_mark(c)
+            && let Some(prev) = out.last()
+        {
+            let mut m = prev.clone();
+            m.c = c;
+            out.push(m);
+            continue;
+        }
+        let (a, b) = (slot as f64 * step, (slot as f64 + 1.0) * step);
+        slot = slot.saturating_add(1);
+        let quad = if n == 1 {
+            r.quad
+        } else {
+            [
+                lerp(p0, p1, a),
+                lerp(p0, p1, b),
+                lerp(p3, p2, b),
+                lerp(p3, p2, a),
+            ]
+        };
+        let shift = (quad[0].0 - p0.0, quad[0].1 - p0.1);
+        out.push(TextChar {
+            c,
+            quad,
+            origin: (r.origin.0 + shift.0, r.origin.1 + shift.1),
+            size: r.size,
+            font: r.font,
+            colour: r.colour,
+            synthetic: r.synthetic,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------
+// JSON.
+
+/// A JSON string literal.
+fn json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 || matches!(c, '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// A number with at most three decimals (no `-0`, no exponent). Written
+/// with integer arithmetic: float formatting would add 15 KB to the WASM.
+fn json_num(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    let m = (v * 1000.0).round();
+    let n = if m.is_finite() && m.abs() < 9e15 {
+        m as i64
+    } else {
+        0
+    };
+    if n < 0 {
+        out.push('-');
+    }
+    let a = n.unsigned_abs();
+    let _ = write!(out, "{}", a.checked_div(1000).unwrap_or(0));
+    let mut frac = a.checked_rem(1000).unwrap_or(0);
+    if frac != 0 {
+        out.push('.');
+        let mut div: u64 = 100;
+        while frac != 0 {
+            let (Some(d), Some(r)) = (frac.checked_div(div), frac.checked_rem(div)) else {
+                break;
+            };
+            out.push(char::from(
+                b'0'.saturating_add(u8::try_from(d).unwrap_or(0)),
+            ));
+            frac = r;
+            div = div.checked_div(10).unwrap_or(0);
+        }
+    }
+}
+
+fn json_nums(out: &mut String, vs: &[f64]) {
+    out.push('[');
+    for (i, v) in vs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_num(out, *v);
+    }
+    out.push(']');
+}
+
+fn json_rect(out: &mut String, r: &Rect) {
+    json_nums(out, &[r.x0, r.y0, r.x1, r.y1]);
+}
+
+impl TextPage {
+    /// The page as JSON:
+    ///
+    /// ```text
+    /// {"width":w,"height":h,"blocks":[{"bbox":[x0,y0,x1,y1],"lines":[
+    ///   {"bbox":[…],"dir":[dx,dy],"vertical":false,"text":"…","spans":[
+    ///     {"font":"Name","bold":b,"italic":b,"mono":b,"serif":b,
+    ///      "size":s,"color":"#rrggbb","text":"…",
+    ///      "chars":[{"c":"H","quad":[x0,y0,x1,y1,x2,y2,x3,y3],
+    ///                "origin":[x,y],"synthetic":false}]}]}]}]}
+    /// ```
+    ///
+    /// A span is a run of characters with one font, size and colour.
+    /// `chars` is present only when `chars` is true. Numbers have at most
+    /// three decimals.
+    pub fn to_json(&self, chars: bool) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        out.push_str("{\"width\":");
+        json_num(&mut out, self.width);
+        out.push_str(",\"height\":");
+        json_num(&mut out, self.height);
+        out.push_str(",\"blocks\":[");
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if bi > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"bbox\":");
+            json_rect(&mut out, &b.bbox);
+            out.push_str(",\"lines\":[");
+            for (li, l) in b.lines.iter().enumerate() {
+                if li > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"bbox\":");
+                json_rect(&mut out, &l.bbox);
+                out.push_str(",\"dir\":");
+                json_nums(&mut out, &[l.dir.0, l.dir.1]);
+                let _ = write!(out, ",\"vertical\":{},\"text\":", l.vertical);
+                json_str(&mut out, &l.text());
+                out.push_str(",\"spans\":[");
+                for (si, span) in spans(&l.chars).enumerate() {
+                    if si > 0 {
+                        out.push(',');
+                    }
+                    let Some(first) = span.first() else { continue };
+                    let font = self.fonts.get(first.font);
+                    out.push_str("{\"font\":");
+                    json_str(&mut out, font.map_or("", |f| &f.name));
+                    let st = font.map(|f| f.style).unwrap_or_default();
+                    let _ = write!(
+                        out,
+                        ",\"bold\":{},\"italic\":{},\"mono\":{},\"serif\":{},\"size\":",
+                        st.bold, st.italic, st.mono, st.serif
+                    );
+                    json_num(&mut out, first.size);
+                    let _ = write!(
+                        out,
+                        ",\"color\":\"#{:06x}\",\"text\":",
+                        first.colour & 0xFF_FFFF
+                    );
+                    json_str(&mut out, &span.iter().map(|c| c.c).collect::<String>());
+                    if chars {
+                        out.push_str(",\"chars\":[");
+                        for (ci, c) in span.iter().enumerate() {
+                            if ci > 0 {
+                                out.push(',');
+                            }
+                            out.push_str("{\"c\":");
+                            let mut buf = [0u8; 4];
+                            json_str(&mut out, c.c.encode_utf8(&mut buf));
+                            out.push_str(",\"quad\":");
+                            let [a, b2, c2, d] = c.quad;
+                            json_nums(&mut out, &[a.0, a.1, b2.0, b2.1, c2.0, c2.1, d.0, d.1]);
+                            out.push_str(",\"origin\":");
+                            json_nums(&mut out, &[c.origin.0, c.origin.1]);
+                            let _ = write!(out, ",\"synthetic\":{}}}", c.synthetic);
+                        }
+                        out.push(']');
+                    }
+                    out.push('}');
+                }
+                out.push_str("]}");
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Runs of characters with the same font, size and colour.
+fn spans(chars: &[TextChar]) -> impl Iterator<Item = &[TextChar]> {
+    chars
+        .chunk_by(|a, b| a.font == b.font && (a.size - b.size).abs() < 0.01 && a.colour == b.colour)
+}

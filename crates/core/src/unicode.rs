@@ -6,12 +6,13 @@
 //! glyph name each code has under its encoding (base encoding plus
 //! `/Differences`, or the built-in encoding of Symbol and ZapfDingbats),
 //! looked up in the Adobe Glyph List, `uniXXXX`/`uXXXX` names, ligature
-//! names (`f_f_i`) and the Zapf Dingbats list.
+//! names (`f_f_i`), the Zapf Dingbats list and TeX's math glyph names
+//! (D98); then an embedded TrueType program's `cmap` and `post` names.
 //!
 //! Embedded Type 1 and CFF programs supply their built-in encoding where
 //! the PDF defers to it ([`crate::fontprog`]). Not covered yet: CID →
-//! Unicode for the Adobe CJK collections and TrueType `cmap` tables; codes
-//! those would be needed for map to nothing.
+//! Unicode for the Adobe CJK collections; codes that would need it map to
+//! nothing.
 
 use std::sync::Arc;
 
@@ -564,8 +565,135 @@ fn component(s: &str) -> Option<String> {
             .and_then(char::from_u32)
             .map(String::from);
     }
-    find(crate::agl::dingbats())
+    if let Some(t) = find(crate::agl::dingbats()) {
+        return Some(t);
+    }
+    if let Ok(i) = TEX_NAMES.binary_search_by_key(&s, |(n, _)| n) {
+        return TEX_NAMES.get(i).map(|(_, t)| (*t).to_owned());
+    }
+    // TeX extension fonts name sized variants `parenleftBig`,
+    // `summationdisplay`, …
+    ["display", "text", "Bigg", "bigg", "Big", "big"]
+        .iter()
+        .find_map(|suffix| s.strip_suffix(suffix).filter(|b| !b.is_empty()))
+        .and_then(component)
 }
+
+/// Glyph names of TeX's math fonts (Computer Modern symbol, math italic
+/// and extension, AMS symbols) that the Adobe Glyph List doesn't have,
+/// written down from the glyphs' Unicode code points. Sorted by name.
+const TEX_NAMES: &[(&str, &str)] = &[
+    ("Ifractur", "\u{2111}"),
+    ("Rfractur", "\u{211C}"),
+    ("angbracketleft", "\u{27E8}"),
+    ("angbracketright", "\u{27E9}"),
+    ("arrowbothv", "\u{2195}"),
+    ("arrowdblbothv", "\u{21D5}"),
+    ("arrownortheast", "\u{2197}"),
+    ("arrownorthwest", "\u{2196}"),
+    ("arrowsoutheast", "\u{2198}"),
+    ("arrowsouthwest", "\u{2199}"),
+    ("asteriskmath", "\u{2217}"),
+    ("backslash", "\\"),
+    ("bardbl", "\u{2016}"),
+    ("braceleft", "{"),
+    ("braceright", "}"),
+    ("bracketleft", "["),
+    ("bracketright", "]"),
+    ("ceilingleft", "\u{2308}"),
+    ("ceilingright", "\u{2309}"),
+    ("checkmark", "\u{2713}"),
+    ("circlecopyrt", "\u{25EF}"),
+    ("circledivide", "\u{2298}"),
+    ("circledot", "\u{2299}"),
+    ("circleminus", "\u{2296}"),
+    ("circlemultiply", "\u{2297}"),
+    ("circleplus", "\u{2295}"),
+    ("contintegral", "\u{222E}"),
+    ("coproduct", "\u{2210}"),
+    ("diamond", "\u{2662}"),
+    ("diamondmath", "\u{22C4}"),
+    ("dotlessj", "\u{0237}"),
+    ("emptyset", "\u{2205}"),
+    ("emptysetmath", "\u{2205}"),
+    ("epsilon1", "\u{03B5}"),
+    ("equalsdots", "\u{2251}"),
+    ("equivasymptotic", "\u{224D}"),
+    ("flat", "\u{266D}"),
+    ("floorleft", "\u{230A}"),
+    ("floorright", "\u{230B}"),
+    ("follows", "\u{227B}"),
+    ("followsequal", "\u{2AB0}"),
+    ("greaterequalslant", "\u{2A7E}"),
+    ("greatermuch", "\u{226B}"),
+    ("harpoonleftdown", "\u{21BD}"),
+    ("harpoonleftup", "\u{21BC}"),
+    ("harpoonrightdown", "\u{21C1}"),
+    ("harpoonrightup", "\u{21C0}"),
+    ("heart", "\u{2661}"),
+    ("integral", "\u{222B}"),
+    ("intersection", "\u{2229}"),
+    ("intersectionsq", "\u{2293}"),
+    ("latticetop", "\u{22A4}"),
+    ("lessequalslant", "\u{2A7D}"),
+    ("lessmuch", "\u{226A}"),
+    ("logicaland", "\u{2227}"),
+    ("logicalor", "\u{2228}"),
+    ("lozenge", "\u{25CA}"),
+    ("lozengesolid", "\u{29EB}"),
+    ("mapsto", "\u{21A6}"),
+    ("minusplus", "\u{2213}"),
+    ("natural", "\u{266E}"),
+    ("negationslash", "\u{0338}"),
+    ("negationslashdisplay", "\u{0338}"),
+    ("notsubseteql", "\u{2288}"),
+    ("notsupersetequal", "\u{2289}"),
+    ("openbullet", "\u{25E6}"),
+    ("owner", "\u{220B}"),
+    ("parenleft", "("),
+    ("parenright", ")"),
+    ("phi1", "\u{03C6}"),
+    ("pi1", "\u{03D6}"),
+    ("precedes", "\u{227A}"),
+    ("precedesequal", "\u{2AAF}"),
+    ("prime", "\u{2032}"),
+    ("product", "\u{220F}"),
+    ("radical", "\u{221A}"),
+    ("reflexsubset", "\u{2286}"),
+    ("reflexsuperset", "\u{2287}"),
+    ("rho1", "\u{03F1}"),
+    ("sharp", "\u{266F}"),
+    ("sigma1", "\u{03C2}"),
+    ("similarequal", "\u{2243}"),
+    ("slash", "/"),
+    ("slurabove", "\u{2322}"),
+    ("slurbelow", "\u{2323}"),
+    ("square", "\u{25A1}"),
+    ("squaresolid", "\u{25A0}"),
+    ("star", "\u{22C6}"),
+    ("subsetsqequal", "\u{2291}"),
+    ("summation", "\u{2211}"),
+    ("supersetsqequal", "\u{2292}"),
+    ("theta1", "\u{03D1}"),
+    ("tie", "\u{2040}"),
+    ("triangle", "\u{25B3}"),
+    ("triangledown", "\u{25BD}"),
+    ("triangleinv", "\u{25BD}"),
+    ("triangleinvsolid", "\u{25BC}"),
+    ("triangleleft", "\u{25C1}"),
+    ("triangleright", "\u{25B7}"),
+    ("trianglesolid", "\u{25B2}"),
+    ("triangleup", "\u{25B3}"),
+    ("turnstileleft", "\u{22A2}"),
+    ("turnstileright", "\u{22A3}"),
+    ("union", "\u{222A}"),
+    ("unionmulti", "\u{228E}"),
+    ("unionsq", "\u{2294}"),
+    ("vector", "\u{20D7}"),
+    ("visiblespace", "\u{2423}"),
+    ("weierstrass", "\u{2118}"),
+    ("wreathproduct", "\u{2240}"),
+];
 
 /// UTF-16BE code units of a CMap value. A one-byte value is one unit; an
 /// odd length is padded at the front.
@@ -610,6 +738,19 @@ fn be(b: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tex_glyph_names() {
+        assert!(TEX_NAMES.windows(2).all(|w| w[0].0 < w[1].0), "sorted");
+        assert_eq!(name_to_text(b"angbracketleft").as_deref(), Some("\u{27E8}"));
+        assert_eq!(name_to_text(b"prime").as_deref(), Some("\u{2032}"));
+        assert_eq!(name_to_text(b"parenleftBigg").as_deref(), Some("("));
+        assert_eq!(
+            name_to_text(b"summationdisplay").as_deref(),
+            Some("\u{2211}")
+        );
+        assert_eq!(name_to_text(b"big"), None);
+    }
 
     #[test]
     fn bfchar_and_bfrange() {

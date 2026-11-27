@@ -71,6 +71,21 @@ pub struct Font {
     cid: Option<CidMetrics>,
     /// Code → Unicode (#125).
     text: crate::unicode::TextMap,
+    /// `/BaseFont` without a subset tag (`/Name` for Type 3), for text
+    /// extraction (#126).
+    pub name: std::sync::Arc<str>,
+    /// Style from the descriptor flags, `/FontWeight` and the name.
+    pub style: FontStyle,
+}
+
+/// A font's style as text extraction reports it (#126).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontStyle {
+    pub bold: bool,
+    pub italic: bool,
+    /// Fixed pitch.
+    pub mono: bool,
+    pub serif: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -442,6 +457,72 @@ fn encoding_names(doc: &Document, font: &Dict, std: &Std14) -> [u16; 256] {
     }
 }
 
+/// True if `hay` contains any of `words`.
+#[inline(never)]
+fn contains_any(hay: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| hay.contains(w))
+}
+
+/// A font's name and style (#126): `/BaseFont` (Type 3: `/Name`) without
+/// its subset tag, and bold, italic, fixed-pitch and serif from the
+/// descriptor (the descendant's for Type 0) and the name.
+#[inline(never)]
+fn name_and_style(
+    doc: &Document,
+    dict: &Dict,
+    subtype: Option<&[u8]>,
+) -> (std::sync::Arc<str>, FontStyle) {
+    let key: &[u8] = if subtype == Some(b"Type3") {
+        b"Name"
+    } else {
+        b"BaseFont"
+    };
+    let raw = dict
+        .get(key)
+        .or_else(|| dict.get(b"BaseFont"))
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(Object::as_name)
+        .unwrap_or_default();
+    let name = String::from_utf8_lossy(strip_subset(raw)).into_owned();
+    let font = if subtype == Some(b"Type0") {
+        match dict
+            .get(b"DescendantFonts")
+            .and_then(|o| doc.resolve(o).ok())
+        {
+            Some(Object::Array(a)) => a
+                .first()
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(Object::as_dict),
+            _ => None,
+        }
+    } else {
+        Some(dict)
+    };
+    let desc = font.and_then(|f| dict_of(doc, f.get(b"FontDescriptor")));
+    let flags = desc
+        .and_then(|d| num_of(doc, d.get(b"Flags")))
+        .filter(|f| f.is_finite() && *f >= 0.0 && *f < 4_294_967_296.0)
+        .map_or(0, |f| f as u32);
+    let weight = desc
+        .and_then(|d| num_of(doc, d.get(b"FontWeight")))
+        .unwrap_or(0.0);
+    let angle = desc
+        .and_then(|d| num_of(doc, d.get(b"ItalicAngle")))
+        .unwrap_or(0.0);
+    let lower = name.to_ascii_lowercase();
+    let has = |words: &[&str]| contains_any(&lower, words);
+    let style = FontStyle {
+        bold: flags & (1 << 18) != 0
+            || weight >= 600.0
+            || has(&["bold", "black", "heavy", "semibold", "demi"]),
+        italic: flags & (1 << 6) != 0 || angle != 0.0 || has(&["italic", "oblique"]),
+        mono: flags & 1 != 0 || has(&["courier", "mono", "consola"]),
+        serif: flags & 2 != 0
+            || (has(&["times", "serif", "georgia", "garamond"]) && !has(&["sans"])),
+    };
+    (std::sync::Arc::from(name), style)
+}
+
 impl Font {
     /// Load a font dictionary. Never fails; see [`Font::approximate`].
     pub fn load(doc: &Document, dict: &Dict) -> Font {
@@ -452,6 +533,7 @@ impl Font {
             _ => Self::load_simple(doc, dict),
         };
         f.text = crate::unicode::TextMap::load(doc, dict, subtype != Some(b"Type0"));
+        (f.name, f.style) = name_and_style(doc, dict, subtype);
         f
     }
 
@@ -493,6 +575,8 @@ impl Font {
             simple_widths: Box::new([0.0; 256]),
             cid: None,
             text: crate::unicode::TextMap::default(),
+            name: std::sync::Arc::from(""),
+            style: FontStyle::default(),
         }
     }
 
