@@ -1248,6 +1248,7 @@ Decided 2026-11-27. Extends D91 and D94.
 - **NoRotate (`/F` bit 5):** on a page with `/Rotate`, the appearance is turned back by the page's rotation about its rectangle's upper-left corner (`x0`, `y1`), so it shows upright (§12.5.3). Both drawn and generated appearances are turned.
   - pdf.js's page renderer doesn't apply NoRotate (it gives such annotations their own canvas in its viewer). MuPDF does, so it is the reference here. On `cropped-rotated-scaled.pdf`, whose Text annotations have flags 28, the 90°, 180° and 270° pages are 1.20%, 1.07% and 0.98% from MuPDF at 2× (pixels more than 40 levels apart). With NoRotate ignored they are 2.11%, 1.94% and 1.72%. The unrotated page is 1.05%. Against pdf.js those pages rise from 0.16% to 1.27% and 1.09%, under the annotation stage's 2%.
 - **Gate:** a `generated-buttons` fixture (checked box with a `/DA` colour, unchecked box, a `/MK /CA` cross, and a radio whose on-state appearance is missing) is 0.37% from pdf.js, against 9.0% with no buttons drawn. The rest is glyph design: Foxit's dingbats in pdf.js, Noto Sans Symbols 2 in Quire.
+- **Tier C:** every page's result is unchanged.
 - **Changed test:** D94's `generated_field_appearances` expected a check box without `/AP` to draw nothing; it now draws its background.
 - **Size:** WASM 2,028,566 → 2,038,516 bytes (+9.9 KB).
 - **Not yet:** NoZoom (bit 4), which needs the zoom factor the page is shown at, and push buttons' captions and icons.
