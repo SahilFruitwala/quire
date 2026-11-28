@@ -348,7 +348,7 @@ impl Document {
         a.iter().all(|v| v.is_finite()).then_some((n, a))
     }
 
-    fn numbers(&self, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
+    pub(crate) fn numbers(&self, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
         let Object::Array(a) = self.get_key(d, key).ok()? else {
             return None;
         };

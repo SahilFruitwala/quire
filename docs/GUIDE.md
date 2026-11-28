@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -70,9 +70,9 @@ Using a `Pdf` after `free()` throws code `freed`.
 | Convention | Methods |
 |---|---|
 | **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
-| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `sign({ page })`, and `OutlineItem.page` |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
-**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation` uses *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
+**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
 
 ## Recipes
 
@@ -311,6 +311,18 @@ pdf.outline = outline;                             // [] removes the outline
 ```
 
 Keep each item's `id` when writing back so actions Quire does not model are preserved. `page` is 0-based.
+
+### Links
+
+```js
+for (const l of pdf.links(0)) console.log(l.rect, l.uri ?? l.page ?? "other");
+const id = pdf.addLink(0, { rect: [72, 700, 200, 714], uri: "https://example.com/" });
+pdf.addLink(0, { rect: [72, 680, 200, 694], page: 3, view: { type: "XYZ", left: 0, top: 792 } });
+pdf.deleteLink(0, id);
+pdf.destination("chapter-2");                      // { page, view } or null
+```
+
+A link has the same target fields as an outline item: `page` and `view`, `uri`, or `other: true` for an action Quire does not model (another file, launch, JavaScript). Named destinations are resolved to their page. `rect` is in PDF user space, as `addAnnotation` takes it. New links are drawn without a border. Only links with an `id` can be deleted; the `id` changes when the file is saved and reopened.
 
 ### Encrypted files
 

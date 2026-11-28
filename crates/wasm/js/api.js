@@ -214,6 +214,28 @@ function textArgs(page, opts, usage) {
   return [page, opts.dedupe !== false, opts.ligatures === true, opts.readingOrder !== false];
 }
 
+const VIEW_TYPES = ["XYZ", "Fit", "FitH", "FitV", "FitR", "FitB", "FitBH", "FitBV"];
+const VIEW_KEYS = { XYZ: ["left", "top", "zoom"], FitH: ["top"], FitV: ["left"], FitR: ["left", "bottom", "right", "top"], FitBH: ["top"], FitBV: ["left"] };
+
+function optNum(v, what) {
+  if (v === undefined || v === null) return NaN;
+  if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${what} must be a finite number or null`);
+  return v;
+}
+
+/** `[kind, nums]` for a `view` object (default `{ type: "Fit" }`), as `setOutline` and `addLink` take them. */
+function viewArgs(v, what) {
+  v ??= { type: "Fit" };
+  if (typeof v !== "object" || typeof v !== "object") throw invalid(`${what} must be an object`);
+  const view = VIEW_TYPES.indexOf(v.type);
+  if (view < 0) throw invalid(`unknown view type: ${v.type}`);
+  const keys = VIEW_KEYS[v.type] ?? [];
+  for (const k of Object.keys(v)) if (k !== "type" && !keys.includes(k)) throw invalid(`unknown ${v.type} view field: ${k}`);
+  const nums = [NaN, NaN, NaN, NaN];
+  keys.forEach((k, i) => { nums[i] = optNum(v[k], `view ${k}`); });
+  return [view, nums];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -324,14 +346,8 @@ export class Pdf {
   set outline(items) {
     const r = this.#live();
     const a = { titles: [], levels: [], ids: [], flags: [], colors: [], kinds: [], pages: [], views: [], nums: [], uris: [] };
-    const viewTypes = ["XYZ", "Fit", "FitH", "FitV", "FitR", "FitB", "FitBH", "FitBV"];
-    const viewKeys = { XYZ: ["left", "top", "zoom"], FitH: ["top"], FitV: ["left"], FitR: ["left", "bottom", "right", "top"], FitBH: ["top"], FitBV: ["left"] };
     const itemKeys = ["id", "title", "page", "view", "uri", "other", "open", "bold", "italic", "color", "children"];
-    const num = (v, what) => {
-      if (v === undefined || v === null) return NaN;
-      if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${what} must be a finite number or null`);
-      return v;
-    };
+    const num = optNum;
     // Depth-first with an explicit stack (deep trees must not overflow JS).
     if (!Array.isArray(items)) throw invalid("outline must be an array");
     const stack = items.map((it) => [it, 0]).reverse();
@@ -364,13 +380,7 @@ export class Pdf {
       if (targets[0] === "page") {
         if (!Number.isInteger(it.page) || it.page < 0) throw invalid("outline item page must be a 0-based page index");
         kind = 1; page = it.page;
-        const v = it.view ?? { type: "Fit" };
-        if (v === null || typeof v !== "object") throw invalid("outline item view must be an object");
-        view = viewTypes.indexOf(v.type);
-        if (view < 0) throw invalid(`unknown outline view type: ${v.type}`);
-        const keys = viewKeys[v.type] ?? [];
-        for (const k of Object.keys(v)) if (k !== "type" && !keys.includes(k)) throw invalid(`unknown ${v.type} view field: ${k}`);
-        keys.forEach((k, i) => { nums[i] = num(v[k], `view ${k}`); });
+        [view, nums] = viewArgs(it.view, "outline item view");
       } else if (it.view !== undefined && it.view !== null) {
         throw invalid("outline item view needs page");
       } else if (targets[0] === "uri") {
@@ -388,6 +398,63 @@ export class Pdf {
     call(() => r.setOutline(a.titles, Uint32Array.from(a.levels), Float64Array.from(a.ids), Uint8Array.from(a.flags),
       Float64Array.from(a.colors), Uint8Array.from(a.kinds), Uint32Array.from(a.pages), Uint8Array.from(a.views),
       Float64Array.from(a.nums), a.uris));
+  }
+
+  /**
+   * The links of page `page` (0-based, #130), in annotation order: `{ id?,
+   * rect, … }` with `rect` `[x0, y0, x1, y1]` in PDF points (default user
+   * space, as `addAnnotation` takes them) and the target fields of
+   * `outline` items: `page` and `view`, `uri`, `other: true`, or none.
+   * Named destinations are resolved to their page.
+   */
+  links(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    return JSON.parse(call(() => r.linksJson(page)));
+  }
+
+  /**
+   * Add a borderless link over `spec.rect` on page `page`, to `spec.uri` or
+   * to page `spec.page` (0-based) shown as `spec.view` (default
+   * `{ type: "Fit" }`). Returns the new link's `id`.
+   */
+  addLink(page, spec) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (spec === null || typeof spec !== "object") throw invalid("link spec must be an object");
+    checkKeys(spec, ["rect", "page", "view", "uri"], "link spec");
+    if (!Array.isArray(spec.rect) || spec.rect.length !== 4 || !spec.rect.every((v) => typeof v === "number" && Number.isFinite(v))) {
+      throw invalid("rect must be [x0, y0, x1, y1] of finite numbers");
+    }
+    const rect = Float64Array.from(spec.rect);
+    if ((spec.uri === undefined) === (spec.page === undefined)) throw invalid("a link has exactly one of page and uri");
+    if (spec.uri !== undefined) {
+      if (typeof spec.uri !== "string") throw invalid("uri must be a string");
+      if (spec.view !== undefined) throw invalid("view needs page");
+      return call(() => r.addLink(page, rect, 0, 0, new Float64Array(4), spec.uri));
+    }
+    if (!Number.isInteger(spec.page) || spec.page < 0) throw invalid("link page must be a 0-based page index");
+    const [view, nums] = viewArgs(spec.view, "link view");
+    return call(() => r.addLink(page, rect, spec.page, view, Float64Array.from(nums), undefined));
+  }
+
+  /** Delete the link `id` (from `links`) from page `page`. */
+  deleteLink(page, id) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("link id must be a positive integer");
+    call(() => r.deleteLink(page, id));
+  }
+
+  /**
+   * The named destination `name` as `{ page, view }`, or `null` when the
+   * document has no such name or it leads to no page here.
+   */
+  destination(name) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("destination name must be a string");
+    const j = call(() => r.destinationJson(name));
+    return j === undefined ? null : JSON.parse(j);
   }
 
   /** Interactive form fields (D28). */

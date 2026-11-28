@@ -125,7 +125,7 @@ struct Raw {
 }
 
 /// Reading context: page ids to indexes, named destinations on demand.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     doc: &'a Document,
     pages: BTreeMap<ObjId, usize>,
     page_count: usize,
@@ -133,11 +133,8 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(doc: &'a Document) -> Self {
-        let ids: Vec<ObjId> = doc
-            .page_tree()
-            .map(|t| t.pages.iter().map(|p| p.id).collect())
-            .unwrap_or_default();
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        let ids = doc.page_ids();
         Reader {
             doc,
             page_count: ids.len(),
@@ -175,7 +172,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn page_target(&mut self, dest: &Object) -> OutlineTarget {
+    #[inline(never)]
+    pub(crate) fn page_target(&mut self, dest: &Object) -> OutlineTarget {
         let Some(arr) = self.dest_array(dest) else {
             return OutlineTarget::Other;
         };
@@ -225,7 +223,8 @@ impl<'a> Reader<'a> {
         OutlineTarget::Page { page, view }
     }
 
-    fn target(&mut self, item: &Dict) -> OutlineTarget {
+    #[inline(never)]
+    pub(crate) fn target(&mut self, item: &Dict) -> OutlineTarget {
         if let Some(dest) = item.get(b"Dest") {
             return self.page_target(dest);
         }
@@ -305,6 +304,14 @@ impl<'a> Reader<'a> {
 }
 
 impl Document {
+    /// The page objects in order; none when the page tree is unreadable.
+    #[inline(never)]
+    pub(crate) fn page_ids(&self) -> Vec<ObjId> {
+        self.page_tree()
+            .map(|t| t.pages.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    }
+
     /// The source outline items in preorder (each sibling chain in order,
     /// children right after their parent). Loops and repeats are cut, and
     /// items deeper than [`MAX_OUTLINE_DEPTH`] are left out.
@@ -379,10 +386,7 @@ impl Document {
         let raw = self.raw_outline();
         let sources: BTreeMap<ObjId, Dict> = raw.into_iter().map(|r| (r.id, r.dict)).collect();
         // An unreadable page tree has no pages (as when reading).
-        let page_ids: Vec<ObjId> = self
-            .page_tree()
-            .map(|t| t.pages.iter().map(|p| p.id).collect())
-            .unwrap_or_default();
+        let page_ids = self.page_ids();
 
         // Flatten to preorder with parents, validating as we go.
         struct Flat<'i> {
@@ -520,27 +524,7 @@ impl Document {
             if !f.same[1] {
                 d.remove(b"Dest");
                 d.remove(b"A");
-                match &f.item.target {
-                    OutlineTarget::Page { page, view } => {
-                        let page = page_ids.get(*page).copied().ok_or_else(|| {
-                            invalid(format!("outline destination page {page} is out of range"))
-                        })?;
-                        d.insert(Name::from("Dest"), dest_array(page, view));
-                    }
-                    OutlineTarget::Uri(u) => {
-                        let mut a = Dict::new();
-                        a.insert(Name::from("S"), Object::Name(Name::from("URI")));
-                        a.insert(
-                            Name::from("URI"),
-                            Object::String(PdfString {
-                                bytes: uri_bytes(u),
-                                hex: false,
-                            }),
-                        );
-                        d.insert(Name::from("A"), Object::Dict(a));
-                    }
-                    OutlineTarget::None | OutlineTarget::Other => {}
-                }
+                write_target(&mut d, &f.item.target, &page_ids)?;
             }
             // Style: other /F bits are kept.
             let flags =
@@ -662,10 +646,16 @@ fn validate(item: &OutlineItem, page_count: usize) -> Result<()> {
     {
         return Err(invalid("outline colour components must be numbers in 0–1"));
     }
-    if let OutlineTarget::Page { page, view } = &item.target {
+    check_target(&item.target, page_count)
+}
+
+/// Check a page target's index and numbers.
+#[inline(never)]
+pub(crate) fn check_target(target: &OutlineTarget, page_count: usize) -> Result<()> {
+    if let OutlineTarget::Page { page, view } = target {
         if *page >= page_count {
             return Err(invalid(format!(
-                "outline destination page {page} is out of range (document has {page_count} pages)"
+                "destination page {page} is out of range (document has {page_count} pages)"
             )));
         }
         let finite = |v: &[Option<f64>]| v.iter().flatten().all(|x| x.is_finite());
@@ -685,9 +675,38 @@ fn validate(item: &OutlineItem, page_count: usize) -> Result<()> {
         };
         if !ok {
             return Err(invalid(
-                "outline view values must be finite numbers (zoom not negative)",
+                "view values must be finite numbers (zoom not negative)",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Put `/Dest` (a page) or `/A` (a URI) for `target` in `d`; nothing for
+/// `None` or `Other`. `page_ids` are the document's pages.
+#[inline(never)]
+pub(crate) fn write_target(d: &mut Dict, target: &OutlineTarget, page_ids: &[ObjId]) -> Result<()> {
+    match target {
+        OutlineTarget::Page { page, view } => {
+            let page = page_ids
+                .get(*page)
+                .copied()
+                .ok_or_else(|| invalid(format!("destination page {page} is out of range")))?;
+            d.insert(Name::from("Dest"), dest_array(page, view));
+        }
+        OutlineTarget::Uri(u) => {
+            let mut a = Dict::new();
+            a.insert(Name::from("S"), Object::Name(Name::from("URI")));
+            a.insert(
+                Name::from("URI"),
+                Object::String(PdfString {
+                    bytes: uri_bytes(u),
+                    hex: false,
+                }),
+            );
+            d.insert(Name::from("A"), Object::Dict(a));
+        }
+        OutlineTarget::None | OutlineTarget::Other => {}
     }
     Ok(())
 }

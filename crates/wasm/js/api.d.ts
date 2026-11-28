@@ -133,6 +133,18 @@ export class Pdf implements Disposable {
   /** Interactive form fields, in form order. */
   readonly fields: Field[];
   /**
+   * The links of a page (0-based), in annotation order. `rect` is in PDF
+   * points, default user space (as `addAnnotation` takes it); named
+   * destinations are resolved to their page.
+   */
+  links(page: number): Link[];
+  /** Add a borderless link to a URI or a page of this document; returns its `id`. */
+  addLink(page: number, spec: LinkInput): number;
+  /** Delete a link by the `id` that `links` gave. */
+  deleteLink(page: number, id: number): void;
+  /** A named destination's page and view, or null if unknown. */
+  destination(name: string): { page: number; view: OutlineView } | null;
+  /**
    * Set a form field and regenerate its appearance. Text fields and combo
    * boxes take a string, check boxes a boolean, radio groups the option
    * name (or `false` to clear), list boxes a string or an array.
@@ -583,6 +595,28 @@ export interface OutlineItemInput {
   italic?: boolean | null;
   color?: [number, number, number] | null;
   children?: OutlineItemInput[] | null;
+}
+
+/** A link annotation (#130). At most one of `page`, `uri` and `other` is set; none means no target. */
+export interface Link {
+  /** The annotation's object number, for `deleteLink`; absent for a link written inline in `/Annots`. */
+  id?: number;
+  /** `[x0, y0, x1, y1]` in PDF points, default user space, x0 ≤ x1 and y0 ≤ y1. */
+  rect: [number, number, number, number];
+  /** Destination page, 0-based. */
+  page?: number;
+  view?: OutlineView;
+  uri?: string;
+  /** An action Quire does not model (remote file, launch, named, JavaScript), or a destination outside this document. */
+  other?: true;
+}
+
+/** A link to add: exactly one of `page` and `uri`. `view` defaults to `Fit`. */
+export interface LinkInput {
+  rect: [number, number, number, number];
+  page?: number;
+  view?: OutlineItemInput["view"];
+  uri?: string;
 }
 
 /** Options for `pageText` and `textPage` (#126). */

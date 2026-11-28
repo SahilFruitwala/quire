@@ -293,36 +293,11 @@ impl RawPdf {
             while path.len() > level {
                 close(&mut path, &mut tops);
             }
-            let num = |k: usize| {
-                let x = nums[i * 4 + k];
-                (!x.is_nan()).then_some(x)
-            };
-            let req =
-                |k: usize| num(k).ok_or_else(|| bad("FitR needs left, bottom, right and top"));
             let target = match kinds[i] {
                 0 => OutlineTarget::None,
                 1 => OutlineTarget::Page {
                     page: pages[i] as usize,
-                    view: match views[i] {
-                        0 => View::Xyz {
-                            left: num(0),
-                            top: num(1),
-                            zoom: num(2),
-                        },
-                        1 => View::Fit,
-                        2 => View::FitH { top: num(0) },
-                        3 => View::FitV { left: num(0) },
-                        4 => View::FitR {
-                            left: req(0)?,
-                            bottom: req(1)?,
-                            right: req(2)?,
-                            top: req(3)?,
-                        },
-                        5 => View::FitB,
-                        6 => View::FitBH { top: num(0) },
-                        7 => View::FitBV { left: num(0) },
-                        _ => return Err(bad("unknown outline view")),
-                    },
+                    view: view_of(views[i], nums.get(i * 4..i * 4 + 4).unwrap_or(&[]))?,
                 },
                 2 => OutlineTarget::Uri(uris[i].clone()),
                 3 => OutlineTarget::Other,
@@ -353,6 +328,84 @@ impl RawPdf {
             close(&mut path, &mut tops);
         }
         self.doc_mut()?.set_outline(&tops).map_err(js_err)
+    }
+
+    /// The links of page `page` as a JSON array (#130): `{ id?, rect,
+    /// … }` with the target fields of `outlineJson`.
+    #[wasm_bindgen(js_name = linksJson)]
+    pub fn links_json(&self, page: u32) -> Result<String, JsValue> {
+        let links = self.doc.links(page as usize).map_err(js_err)?;
+        let mut s = String::from("[");
+        for (i, l) in links.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('{');
+            if let Some(id) = l.id {
+                let _ = write!(s, "\"id\":{},", id.num);
+            }
+            let [a, b, c, d] = l.rect;
+            let _ = write!(s, "\"rect\":[{a},{b},{c},{d}]");
+            target_json(&mut s, &l.target);
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Add a link (#130) to page `dest` with `view` and `nums` (as in
+    /// `setOutline`), or to `uri` when given. Returns its object number.
+    #[wasm_bindgen(js_name = addLink)]
+    pub fn add_link(
+        &mut self,
+        page: u32,
+        rect: Vec<f64>,
+        dest: u32,
+        view: u8,
+        nums: Vec<f64>,
+        uri: Option<String>,
+    ) -> Result<u32, JsValue> {
+        let [a, b, c, d] = rect[..] else {
+            return Err(js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "rect is [x0, y0, x1, y1]".to_string(),
+            )));
+        };
+        let target = match uri {
+            Some(u) => OutlineTarget::Uri(u),
+            None => OutlineTarget::Page {
+                page: dest as usize,
+                view: view_of(view, &nums)?,
+            },
+        };
+        self.doc_mut()?
+            .add_link(page as usize, [a, b, c, d], &target)
+            .map(|id| id.num)
+            .map_err(js_err)
+    }
+
+    /// Delete link `id` (an object number from `linksJson`) from `page`.
+    #[wasm_bindgen(js_name = deleteLink)]
+    pub fn delete_link(&mut self, page: u32, id: u32) -> Result<(), JsValue> {
+        let found = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .delete_link(page as usize, found)
+            .map_err(js_err)
+    }
+
+    /// A named destination as `{"page":…,"view":{…}}`, or `undefined`.
+    #[wasm_bindgen(js_name = destinationJson)]
+    pub fn destination_json(&self, name: &str) -> Option<String> {
+        let (page, view) = self.doc.named_destination(name.as_bytes())?;
+        // `target_json` writes `,"page":…`: drop its leading comma.
+        let mut s = String::new();
+        target_json(&mut s, &OutlineTarget::Page { page, view });
+        s.replace_range(..1, "{");
+        s.push('}');
+        Some(s)
     }
 
     /// Form fields as a JSON array string (D28).
@@ -1411,12 +1464,6 @@ fn json_str(s: &mut String, v: &str) {
 
 /// Outline items as a JSON array (D60).
 fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
-    let opt = |s: &mut String, v: Option<f64>| match v {
-        Some(x) => {
-            let _ = write!(s, "{x}");
-        }
-        None => s.push_str("null"),
-    };
     s.push('[');
     for (i, it) in items.iter().enumerate() {
         if i > 0 {
@@ -1428,46 +1475,7 @@ fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
         }
         s.push_str("\"title\":");
         json_str(s, &it.title);
-        match &it.target {
-            OutlineTarget::Page { page, view } => {
-                let _ = write!(s, ",\"page\":{page},\"view\":{{\"type\":");
-                let (name, keys, vals): (&str, &[&str], [Option<f64>; 4]) = match *view {
-                    View::Xyz { left, top, zoom } => {
-                        ("XYZ", &["left", "top", "zoom"], [left, top, zoom, None])
-                    }
-                    View::Fit => ("Fit", &[], [None; 4]),
-                    View::FitH { top } => ("FitH", &["top"], [top, None, None, None]),
-                    View::FitV { left } => ("FitV", &["left"], [left, None, None, None]),
-                    View::FitR {
-                        left,
-                        bottom,
-                        right,
-                        top,
-                    } => (
-                        "FitR",
-                        &["left", "bottom", "right", "top"],
-                        [Some(left), Some(bottom), Some(right), Some(top)],
-                    ),
-                    View::FitB => ("FitB", &[], [None; 4]),
-                    View::FitBH { top } => ("FitBH", &["top"], [top, None, None, None]),
-                    View::FitBV { left } => ("FitBV", &["left"], [left, None, None, None]),
-                };
-                json_str(s, name);
-                for (k, v) in keys.iter().zip(vals) {
-                    s.push(',');
-                    json_str(s, k);
-                    s.push(':');
-                    opt(s, v);
-                }
-                s.push('}');
-            }
-            OutlineTarget::Uri(u) => {
-                s.push_str(",\"uri\":");
-                json_str(s, u);
-            }
-            OutlineTarget::Other => s.push_str(",\"other\":true"),
-            _ => {}
-        }
+        target_json(s, &it.target);
         let _ = write!(
             s,
             ",\"open\":{},\"bold\":{},\"italic\":{}",
@@ -1481,6 +1489,87 @@ fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
         s.push('}');
     }
     s.push(']');
+}
+
+/// A target's JSON fields, each after a comma: `"page"` and `"view"`,
+/// `"uri"`, or `"other":true`; nothing for no target.
+#[inline(never)]
+fn target_json(s: &mut String, target: &OutlineTarget) {
+    let opt = |s: &mut String, v: Option<f64>| match v {
+        Some(x) => {
+            let _ = write!(s, "{x}");
+        }
+        None => s.push_str("null"),
+    };
+    match target {
+        OutlineTarget::Page { page, view } => {
+            let _ = write!(s, ",\"page\":{page},\"view\":{{\"type\":");
+            let (name, keys, vals): (&str, &[&str], [Option<f64>; 4]) = match *view {
+                View::Xyz { left, top, zoom } => {
+                    ("XYZ", &["left", "top", "zoom"], [left, top, zoom, None])
+                }
+                View::Fit => ("Fit", &[], [None; 4]),
+                View::FitH { top } => ("FitH", &["top"], [top, None, None, None]),
+                View::FitV { left } => ("FitV", &["left"], [left, None, None, None]),
+                View::FitR {
+                    left,
+                    bottom,
+                    right,
+                    top,
+                } => (
+                    "FitR",
+                    &["left", "bottom", "right", "top"],
+                    [Some(left), Some(bottom), Some(right), Some(top)],
+                ),
+                View::FitB => ("FitB", &[], [None; 4]),
+                View::FitBH { top } => ("FitBH", &["top"], [top, None, None, None]),
+                View::FitBV { left } => ("FitBV", &["left"], [left, None, None, None]),
+            };
+            json_str(s, name);
+            for (k, v) in keys.iter().zip(vals) {
+                s.push(',');
+                json_str(s, k);
+                s.push(':');
+                opt(s, v);
+            }
+            s.push('}');
+        }
+        OutlineTarget::Uri(u) => {
+            s.push_str(",\"uri\":");
+            json_str(s, u);
+        }
+        OutlineTarget::Other => s.push_str(",\"other\":true"),
+        _ => {}
+    }
+}
+
+/// A `View` from its kind (0 XYZ, 1 Fit, 2 FitH, 3 FitV, 4 FitR, 5 FitB,
+/// 6 FitBH, 7 FitBV) and four numbers (NaN is null).
+#[inline(never)]
+fn view_of(kind: u8, nums: &[f64]) -> Result<View, JsValue> {
+    let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+    let num = |k: usize| nums.get(k).copied().filter(|x| !x.is_nan());
+    let req = |k: usize| num(k).ok_or_else(|| bad("FitR needs left, bottom, right and top"));
+    Ok(match kind {
+        0 => View::Xyz {
+            left: num(0),
+            top: num(1),
+            zoom: num(2),
+        },
+        1 => View::Fit,
+        2 => View::FitH { top: num(0) },
+        3 => View::FitV { left: num(0) },
+        4 => View::FitR {
+            left: req(0)?,
+            bottom: req(1)?,
+            right: req(2)?,
+            top: req(3)?,
+        },
+        5 => View::FitB,
+        6 => View::FitBH { top: num(0) },
+        7 => View::FitBV { left: num(0) },
+        _ => return Err(bad("unknown view")),
+    })
 }
 
 /// Width, height and channels as little-endian u32s: the 12-byte header

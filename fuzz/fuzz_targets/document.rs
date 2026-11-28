@@ -1,6 +1,7 @@
 #![no_main]
 //! Opening a document and resolving / decoding every object must never panic.
-//! An outline read from it can always be written back (D60).
+//! An outline read from it can always be written back (D60), and every
+//! link read with an id can be deleted (#130).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, Limits, Object, OpenOptions};
 
@@ -23,8 +24,15 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+        let mut doc = doc;
+        if let Ok(links) = doc.links(0) {
+            for id in links.iter().filter_map(|l| l.id) {
+                if let Err(e) = doc.delete_link(0, id) {
+                    panic!("link read back can't be deleted: {e}");
+                }
+            }
+        }
         if let Ok(mut outline) = doc.outline() {
-            let mut doc = doc;
             outline.reverse();
             if let Err(e) = doc.set_outline(&outline) {
                 panic!("outline read back is rejected: {e}");

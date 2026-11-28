@@ -346,6 +346,47 @@ test("outline: read, edit, round trip (D60)", () => {
   throwsCode(() => { pdf.outline = "x"; }, "invalid-argument");
 });
 
+test("links: list, add, delete, named destinations (#130)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Names <</Dests <</Names [(intro) [4 0 R /FitH 250]]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Annot /Subtype /Link /Rect [20 10 0 0] /A <</S /URI /URI (https://example.com/)>>>>",
+    "<</Type /Annot /Subtype /Link /Rect [0 0 5 5] /Dest (intro)>>",
+    "<</Type /Annot /Subtype /Text /Rect [0 0 5 5]>>",
+  ]));
+  assert.deepEqual(pdf.links(0), [
+    { id: 5, rect: [0, 0, 20, 10], uri: "https://example.com/" },
+    { id: 6, rect: [0, 0, 5, 5], page: 1, view: { type: "FitH", top: 250 } },
+  ]);
+  assert.deepEqual(pdf.links(1), []);
+  assert.deepEqual(pdf.destination("intro"), { page: 1, view: { type: "FitH", top: 250 } });
+  assert.equal(pdf.destination("nope"), null);
+
+  const a = pdf.addLink(1, { rect: [10, 10, 60, 30], page: 0, view: { type: "XYZ", left: 0, top: 300 } });
+  const b = pdf.addLink(1, { rect: [10, 40, 60, 60], uri: "https://example.org/x" });
+  assert.equal(typeof a, "number");
+  pdf.deleteLink(0, 5);
+  throwsCode(() => pdf.deleteLink(0, 7), "invalid-argument"); // a note, not a link
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.links(1).map(({ id, ...l }) => l), [
+    { rect: [10, 10, 60, 30], page: 0, view: { type: "XYZ", left: 0, top: 300, zoom: null } },
+    { rect: [10, 40, 60, 60], uri: "https://example.org/x" },
+  ]);
+  assert.equal(back.links(0).length, 1);
+  assert.ok(b > a);
+
+  throwsCode(() => pdf.links(2), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1], uri: "x" }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1] }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], uri: "x", page: 0 }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], page: 2 }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], page: 0, view: { type: "Zoom" } }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], uri: "x", colour: 1 }), "invalid-argument");
+  throwsCode(() => pdf.deleteLink(0, 0), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([
