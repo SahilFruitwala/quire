@@ -226,10 +226,13 @@ fn code_lengths(freq: &[u32], limit: u8) -> Vec<u8> {
     // Two-queue Huffman construction: leaves sorted by weight, internal
     // nodes created in non-decreasing weight order. Node k < m is a leaf.
     let m = used.len();
-    let mut order: Vec<usize> = (0..m).collect();
     let weight_of =
         |k: usize| u64::from(used.get(k).and_then(|&s| freq.get(s)).copied().unwrap_or(0));
-    order.sort_by_key(|&k| (weight_of(k), k));
+    // By weight, then symbol (the crate's shared sort; weights are counts,
+    // exact in an f64).
+    #[allow(clippy::cast_precision_loss)]
+    let keys: Vec<f64> = (0..m).map(|k| weight_of(k) as f64).collect();
+    let order = crate::sortkey::order_of(&keys);
     let mut parent: Vec<usize> = vec![usize::MAX; m.saturating_mul(2).saturating_sub(1)];
     let mut weight: Vec<u64> = vec![0; parent.len()];
     for k in 0..m {

@@ -38,6 +38,7 @@ pub mod redact;
 pub mod render;
 mod saslprep;
 pub mod sign;
+mod sortkey;
 pub mod stamp;
 mod std14;
 pub mod text;
@@ -66,7 +67,7 @@ pub use redact::{RedactOptions, Redaction};
 pub use render::{FontSet, FontSlot, PixelFormat, Pixmap, RenderCache, RenderOptions};
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
-pub use text::{TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
+pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
 pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 

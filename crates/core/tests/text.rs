@@ -328,3 +328,65 @@ fn json_has_blocks_lines_spans_and_chars() {
     );
     assert!(j.contains("\"origin\":[20,50],\"synthetic\":false}"), "{j}");
 }
+
+#[test]
+fn search_across_case_lines_and_hyphens() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 20 150 Td (The quick brown) Tj 0 -12 Td (fox jumps over an exam-) Tj \
+         0 -12 Td (ple of text. Quick!) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    let opts = quire_pdf::SearchOptions::default();
+    // Case-insensitive, two hits.
+    let hits = t.search("quick", &opts);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].len(), 1);
+    // The first hit's quad spans "quick" on line one: after "The ".
+    let q = hits[0][0];
+    assert!(
+        q[0].0 > 20.0 && q[1].0 > q[0].0 && (q[0].1 - 52.0).abs() < 1.0,
+        "{q:?}"
+    );
+    // Case-sensitive: only "Quick".
+    let exact = quire_pdf::SearchOptions {
+        case_sensitive: true,
+    };
+    assert_eq!(t.search("Quick", &exact).len(), 1);
+    // Across a line break: one quad per line.
+    let across = t.search("brown   FOX", &opts);
+    assert_eq!(across.len(), 1);
+    assert_eq!(across[0].len(), 2);
+    // A hyphen ending a line is optional.
+    assert_eq!(t.search("example", &opts).len(), 1);
+    assert_eq!(t.search("exam-ple", &opts).len(), 1);
+    assert_eq!(t.search("example", &opts)[0].len(), 2);
+    // Nothing for an empty query or a miss.
+    assert!(t.search("  ", &opts).is_empty());
+    assert!(t.search("zebra", &opts).is_empty());
+}
+
+#[test]
+fn html_places_blocks_lines_and_styled_spans() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 1 0 0 rg 20 150 Td (a < b & \"c\") Tj ET",
+        &[],
+    );
+    let h = text(&d).to_html();
+    assert!(
+        h.starts_with(
+            "<div class=\"page\" style=\"position:relative;width:300pt;height:200pt\">\n"
+        ),
+        "{h}"
+    );
+    assert!(
+        h.contains("<div class=\"block\" style=\"position:absolute;left:20pt;"),
+        "{h}"
+    );
+    assert!(h.contains(
+        "<span style=\"font-family:'Helvetica-Bold',sans-serif;font-size:10pt;font-weight:bold;color:#ff0000\">a &lt; b &amp; &quot;c&quot;</span>"
+    ), "{h}");
+    assert!(h.ends_with("</p>\n</div>\n</div>\n"), "{h}");
+}

@@ -15,7 +15,7 @@
 // Usage: node bench.mjs <pkg dir>... [--rounds 30] [--ops open,save,...]
 //   [--render-pages 5] [--only <substring>]
 // Ops: open save compress compressSubset split render redact mergeAll.
-// Needs: scripts/build-wasm.sh for each package, scripts/build-fonts.py
+// Needs: scripts/build-wasm.sh for each package, scripts/build-fonts.py (for render)
 // --latin-only, scripts/fetch-corpus.mjs, `npm ci` here.
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
@@ -51,9 +51,12 @@ for (const [i, dir] of positionals.entries()) {
   const m = await import(pathToFileURL(join(resolve(dir), "node.js")).href);
   builds.push({ label: `${i}:${dir}`, m });
 }
-const { loadFonts } = await import(pathToFileURL(join(root, "target/fonts/quire-fonts/node.js")).href);
-const fonts = await loadFonts();
-for (const b of builds) b.m.registerFonts(fonts);
+// Substitute fonts matter only to rendering; other ops run without them.
+if (opNames.includes("render")) {
+  const { loadFonts } = await import(pathToFileURL(join(root, "target/fonts/quire-fonts/node.js")).href);
+  const fonts = await loadFonts();
+  for (const b of builds) b.m.registerFonts(fonts);
+}
 
 const paths = readdirSync(join(corpus, "generated"))
   .filter((n) => n.endsWith(".pdf"))

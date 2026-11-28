@@ -17,7 +17,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
-| Text | `pageText` extracts a page's text in reading order; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad |
+| Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text and returns its quads |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 

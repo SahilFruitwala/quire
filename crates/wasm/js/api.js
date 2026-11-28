@@ -669,7 +669,9 @@ export class Pdf {
 
   /**
    * The text of page `page` (0-based, #126), in reading order: each line
-   * followed by a newline, and a blank line after each block. Options:
+   * followed by a newline, and a blank line after each block; or, with
+   * `format: "html"`, an HTML fragment with each block, line and styled
+   * span placed as on the page (#127). Options:
    * `dedupe` (default true) keeps text drawn twice over itself (fake bold)
    * once; `ligatures` (default false) keeps ﬁ-style ligature characters
    * instead of spelling them out; `readingOrder` (default true) orders
@@ -677,8 +679,40 @@ export class Pdf {
    */
   pageText(page, opts = {}) {
     const r = this.#live();
-    const a = textArgs(page, opts, "pageText takes { dedupe?, ligatures?, readingOrder? }");
-    return call(() => r.pageText(...a));
+    const a = textArgs(page, opts, "pageText takes { format?, dedupe?, ligatures?, readingOrder? }");
+    const format = opts.format ?? "text";
+    if (format !== "text" && format !== "html") throw invalid('format must be "text" or "html"');
+    return call(() => r.pageText(...a, format === "html"));
+  }
+
+  /**
+   * Find `query` in the text (#127): case-insensitive unless
+   * `caseSensitive`, whitespace and line breaks matching a space, and a
+   * hyphen that ends a line optional. Searches every page, or only `page`
+   * (0-based). Returns `[{ page, quads }]` in page and reading order, one
+   * quad per line a match touches, as `textPage` gives them.
+   */
+  search(query, opts = {}) {
+    const r = this.#live();
+    if (typeof query !== "string") throw invalid("query must be a string");
+    if (opts === null || typeof opts !== "object") throw invalid("search takes { page?, caseSensitive? }");
+    if (opts.caseSensitive !== undefined && typeof opts.caseSensitive !== "boolean") throw invalid("caseSensitive must be true or false");
+    const n = call(() => r.pageCount());
+    let pages;
+    if (opts.page === undefined) pages = Array.from({ length: n }, (_, i) => i);
+    else if (Number.isInteger(opts.page) && opts.page >= 0 && opts.page < n) pages = [opts.page];
+    else throw invalid("page must be a page index (0-based)");
+    const out = [];
+    for (const page of pages) {
+      const v = call(() => r.searchPage(page, query, opts.caseSensitive === true));
+      for (let i = 0; i < v.length; ) {
+        const count = v[i++];
+        const quads = [];
+        for (let q = 0; q < count; q++, i += 8) quads.push(Array.from(v.subarray(i, i + 8)));
+        out.push({ page, quads });
+      }
+    }
+    return out;
   }
 
   /**

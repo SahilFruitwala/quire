@@ -832,7 +832,7 @@ impl RawPdf {
         Ok(out)
     }
 
-    /// Page `page`'s text (#126) as plain text.
+    /// Page `page`'s text (#126) as plain text, or as HTML (#127).
     #[wasm_bindgen(js_name = pageText)]
     pub fn page_text(
         &self,
@@ -840,17 +840,41 @@ impl RawPdf {
         dedupe: bool,
         ligatures: bool,
         reading_order: bool,
+        html: bool,
     ) -> Result<String, JsValue> {
         let o = TextOptions {
             dedupe,
             ligatures,
             reading_order,
         };
-        Ok(self
+        let t = self.doc.page_text(page as usize, &o).map_err(js_err)?;
+        Ok(if html { t.to_html() } else { t.text() })
+    }
+
+    /// Matches of `query` on page `page` (#127), flattened: for each
+    /// match, its quad count, then 8 numbers per quad.
+    #[wasm_bindgen(js_name = searchPage)]
+    pub fn search_page(
+        &self,
+        page: u32,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<f64>, JsValue> {
+        let t = self
             .doc
-            .page_text(page as usize, &o)
-            .map_err(js_err)?
-            .text())
+            .page_text(page as usize, &TextOptions::default())
+            .map_err(js_err)?;
+        let mut out = Vec::new();
+        for m in t.search(query, &quire_pdf::SearchOptions { case_sensitive }) {
+            #[allow(clippy::cast_precision_loss)]
+            out.push(m.len() as f64);
+            for q in m {
+                for (x, y) in q {
+                    out.extend([x, y]);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Page `page`'s structured text (#126) as JSON

@@ -145,8 +145,22 @@ fn nfkc(t: &Tables, input: &[u32]) -> Vec<u32> {
         while d.get(i).is_some_and(|c| ccc(t, *c) != 0) {
             i = i.saturating_add(1);
         }
+        // An insertion sort: runs are a few marks long, and the standard
+        // sort would add 10 KB of WASM (D99).
         if let Some(run) = d.get_mut(start..i) {
-            run.sort_by_key(|c| ccc(t, *c));
+            for a in 1..run.len() {
+                let mut b = a;
+                while b > 0 {
+                    let (Some(&x), Some(&y)) = (run.get(b.saturating_sub(1)), run.get(b)) else {
+                        break;
+                    };
+                    if ccc(t, x) <= ccc(t, y) {
+                        break;
+                    }
+                    run.swap(b.saturating_sub(1), b);
+                    b = b.saturating_sub(1);
+                }
+            }
         }
         i = i.saturating_add(1).max(start.saturating_add(1));
     }
