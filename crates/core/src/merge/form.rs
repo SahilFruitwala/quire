@@ -175,12 +175,15 @@ pub(super) fn plan(
     }
 
     // Overrides: filtered /Kids, renamed roots, pushed-down /DA and /Q.
-    let mine: BTreeSet<Vec<u8>> = roots
-        .iter()
-        .filter_map(|r| src.get(*r).ok().and_then(Object::as_dict))
-        .filter_map(|d| name_of(src, d))
-        .collect();
-    let mut taken: BTreeSet<Vec<u8>> = used.union(&mine).cloned().collect();
+    let mut mine: BTreeSet<Vec<u8>> = BTreeSet::new();
+    mine.extend(
+        roots
+            .iter()
+            .filter_map(|r| src.get(*r).ok().and_then(Object::as_dict))
+            .filter_map(|d| name_of(src, d)),
+    );
+    let mut taken: BTreeSet<Vec<u8>> = used.clone();
+    taken.extend(mine.iter().cloned());
     let mut renamed = 0usize;
     let push = |key: &[u8], cur: &Option<Object>| -> Option<Object> {
         let v = acro.get(key)?;

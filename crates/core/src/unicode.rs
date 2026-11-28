@@ -226,11 +226,12 @@ impl GlyphText {
     /// From a TrueType program; `None` if it doesn't parse.
     pub(crate) fn build(data: &[u8]) -> Option<GlyphText> {
         let f = crate::ttf::Font::parse(data)?;
-        let mut text: std::collections::BTreeMap<u16, Box<str>> = f
-            .unicode_by_glyph()
-            .into_iter()
-            .filter_map(|(g, u)| char::from_u32(u).map(|c| (g, c.to_string().into())))
-            .collect();
+        let mut text: std::collections::BTreeMap<u16, Box<str>> = std::collections::BTreeMap::new();
+        text.extend(
+            f.unicode_by_glyph()
+                .into_iter()
+                .filter_map(|(g, u)| char::from_u32(u).map(|c| (g, c.to_string().into()))),
+        );
         for (g, name) in f.post_names() {
             if !text.contains_key(&g)
                 && let Some(t) = name_to_text(name.as_bytes())

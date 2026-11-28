@@ -504,7 +504,8 @@ impl Document {
     /// Every object number that exists (file entries that are not free,
     /// plus overlay objects), ascending.
     pub fn object_ids(&self) -> Vec<ObjId> {
-        let mut ids: BTreeMap<u32, u16> = self
+        // Both are ascending: merge them (a file entry's generation wins).
+        let mut file = self
             .xref
             .entries
             .iter()
@@ -513,11 +514,31 @@ impl Document {
                 XrefEntry::InUse { generation, .. } => Some((*num, *generation)),
                 XrefEntry::Compressed { .. } => Some((*num, 0)),
             })
-            .collect();
-        for num in self.overlay.keys() {
-            ids.entry(*num).or_insert(0);
+            .peekable();
+        let mut over = self.overlay.keys().copied().peekable();
+        let mut out = Vec::new();
+        loop {
+            let id = match (file.peek().copied(), over.peek().copied()) {
+                (Some((f, g)), Some(o)) if f <= o => {
+                    file.next();
+                    if f == o {
+                        over.next();
+                    }
+                    ObjId::new(f, g)
+                }
+                (_, Some(o)) => {
+                    over.next();
+                    ObjId::new(o, 0)
+                }
+                (Some((f, g)), None) => {
+                    file.next();
+                    ObjId::new(f, g)
+                }
+                (None, None) => break,
+            };
+            out.push(id);
         }
-        ids.into_iter().map(|(n, g)| ObjId::new(n, g)).collect()
+        out
     }
 
     /// Get an indirect object. Missing and free objects are `Null` (ISO

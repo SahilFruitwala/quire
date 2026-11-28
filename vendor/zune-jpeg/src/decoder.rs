@@ -350,7 +350,16 @@ where
         }
 
         // Sort by offset
-        self.extended_xmp_segments.sort_by(|a, b| a.offset.cmp(&b.offset));
+        // Insertion sort: a handful of segments, and a standard sort would be
+        // several KB of WASM for this one element type (Quire D101).
+        let segs = &mut self.extended_xmp_segments;
+        for i in 1..segs.len() {
+            let mut j = i;
+            while j > 0 && segs[j - 1].offset > segs[j].offset {
+                segs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
 
         let guid = &self.extended_xmp_segments[0].guid;
         let total_size = self.extended_xmp_segments[0].total_size;

@@ -240,7 +240,7 @@ impl Document {
                             .map_or_else(|| p.clone(), |(e, _)| e.clone())
                     })
                     .collect();
-                indices.sort_unstable();
+                crate::sortkey::sort_by(&mut indices, |a, b| a < b);
                 self.update(f.id, |d| {
                     match exports.as_slice() {
                         [] => {

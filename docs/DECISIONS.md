@@ -1328,5 +1328,17 @@ Decided 2026-11-28. Builds on D60 (outline targets).
 - **WASM size:** +11.6 KB, 2,078,592 → 2,090,214 bytes (this build of master, binaryen 133), about 6.9 KB under D6's 2 MiB. The first build was +16.0 KB. The rest came off by not using `str::replacen` (its substring searcher was 1.2 KB), building the link dictionary in one loop instead of seven inlined `Dict::insert` searches, sharing the target writer and page-id list with the outline, and keeping the shared helpers out of line. What remains is spread over the four exports, with no large monomorph left (binaryen function metrics against master).
 - **Not yet:** link quads (`/QuadPoints`), border and highlight style, actions other than `GoTo` and `URI` on write, and editing a link in place (delete and add; #135 covers editing annotations).
 
+## D101 — 67 KB of WASM back from cold-path sorts
+Decided 2026-11-28. Follows D99, which left the other standard sorts and the `BTreeMap` collects alone until there was a measured need. With links (D100), the WASM was 6.9 KB under D6's 2 MiB. That's too little for attachments, page labels and annotation editing (#131, #132, #135).
+- **Why they cost so much:** collecting into a `BTreeMap` or `BTreeSet` sorts the items first, so each key/value type got its own stable sort: a quicksort, a driftsort, a small-sort network and a bulk build, 5–7 KB after `wasm-opt`. Binaryen's function metrics put standard sorts at 82 KB in all.
+- **Changes**, all on paths where the sort isn't what's slow:
+  - **Collects become `extend`:** inserting one item at a time needs no sort. Outline page index and source items, `delete_pages`' set, merge's shared-stream map, kept pages and copied objects, merged field names, and a TrueType font's glyph text.
+  - **`object_ids`** merges the xref's and the overlay's numbers, both already in order, instead of building a map.
+  - **`sortkey::sort_by`**, a stable heapsort over indices behind one `dyn` comparator: compiled once, with a small closure per element type. It sorts DER `SET OF` elements (signing), a list box's selected indices, the font slots, and the glyph names behind substitute-font Unicode lookup. That last one was an unstable sort; it is now stable, and the output is unchanged.
+  - **Vendored zune-jpeg** puts extended-XMP segments in order by insertion sort (noted in its `QUIRE.md`).
+- **Kept:** the renderer's edge sort, the ICC interpolation sort, the xref slot map built at open, and D98/D99's text sorts. These are on hot paths, or already shared.
+- **Result:** 2,090,214 → 2,023,523 bytes (−66.7 KB), about 73.6 KB under 2 MiB.
+- **Benchmark** (`bench.mjs`, WASM in Node 22, 280 files, against D100): every operation's output is byte-identical, render included. Over 10 rounds, medians were open +13.9%, save +3.2%, compress −1.3%, compress with subsetting −2.4%, split +1.6%, render −2.9%, redact +6.1% and merge +13.2%, with every minimum within 1.6%. Over 30 rounds the outliers settled at open +3.2%, merge +1.0% and redact −2.5%. Page text over tier C (997 files, best of 2) is identical on every file and +0.3% in time. Gates: the corpus gate passes with CI's qpdf 12.4.2 (203 pass, 77 excluded), and the outline, links and redaction gates pass.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

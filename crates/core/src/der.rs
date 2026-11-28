@@ -54,7 +54,7 @@ pub(crate) fn seq(parts: &[&[u8]]) -> Vec<u8> {
 
 /// A DER `SET OF`: elements sorted by their encodings (X.690 11.6).
 pub(crate) fn set_of(mut parts: Vec<Vec<u8>>) -> Vec<u8> {
-    parts.sort();
+    crate::sortkey::sort_by(&mut parts, |a, b| a < b);
     tlv(SET, &parts.concat())
 }
 

@@ -238,7 +238,8 @@ pub(super) fn plan(
             first.insert(page.id, *id);
         }
     }
-    let kept_pages: BTreeSet<ObjId> = first.keys().copied().collect();
+    let mut kept_pages: BTreeSet<ObjId> = BTreeSet::new();
+    kept_pages.extend(first.keys().copied());
     let mut p = Pruner {
         src,
         kept_pages: &kept_pages,
@@ -341,7 +342,8 @@ pub(super) fn collect(
 ) -> Result<()> {
     // Everything copied from here on belongs to this input's tree: never
     // shared with a later input of the same document.
-    let before: BTreeSet<ObjId> = copier.map.keys().copied().collect();
+    let mut before: BTreeSet<ObjId> = BTreeSet::new();
+    before.extend(copier.map.keys().copied());
     for k in &plan.kids {
         let c = copier.copy(k, out)?;
         if !matches!(c, Object::Null) {

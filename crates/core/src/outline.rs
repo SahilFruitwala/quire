@@ -135,10 +135,14 @@ pub(crate) struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         let ids = doc.page_ids();
+        // `extend`, not `collect`: collecting sorts, and a standard sort is
+        // several KB of WASM per element type (D101).
+        let mut pages = BTreeMap::new();
+        pages.extend(ids.iter().enumerate().map(|(i, id)| (*id, i)));
         Reader {
             doc,
             page_count: ids.len(),
-            pages: ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect(),
+            pages,
             names: None,
         }
     }
@@ -384,7 +388,8 @@ impl Document {
             return Ok(());
         }
         let raw = self.raw_outline();
-        let sources: BTreeMap<ObjId, Dict> = raw.into_iter().map(|r| (r.id, r.dict)).collect();
+        let mut sources: BTreeMap<ObjId, Dict> = BTreeMap::new();
+        sources.extend(raw.into_iter().map(|r| (r.id, r.dict)));
         // An unreadable page tree has no pages (as when reading).
         let page_ids = self.page_ids();
 
