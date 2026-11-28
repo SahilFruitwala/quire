@@ -393,6 +393,19 @@ How text is assembled:
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
 
+**Search** finds text on every page, or on one with `{ page }`:
+
+```js
+for (const { page, quads } of pdf.search("annual report")) {
+  // one quad per line the match touches: [x0, y0, x1, y1, x2, y2, x3, y3]
+}
+pdf.search("Quire", { caseSensitive: true, page: 0 });
+```
+
+Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
+
+**HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
+
 Known limits: CJK text in fonts without a `/ToUnicode` map that use a predefined CMap other than Identity, or Identity with an Adobe CJK collection, comes out as U+FFFD. Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
 
 ## Errors, warnings and limits

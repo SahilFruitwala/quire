@@ -853,10 +853,17 @@ impl Document {
         {
             return Vec::new();
         }
-        let mut places: Vec<(ObjId, Placement)> = placements(self).into_iter().collect();
-        places.sort_by_key(|(id, _)| *id);
-        places
+        let places: Vec<(ObjId, Placement)> = placements(self).into_iter().collect();
+        // In object order, through the crate's shared sort (D99); the key
+        // is exact in an f64.
+        let keys: Vec<f64> = places
+            .iter()
+            .map(|(id, _)| f64::from(id.num) * 65_536.0 + f64::from(id.generation))
+            .collect();
+        let mut slots: Vec<Option<(ObjId, Placement)>> = places.into_iter().map(Some).collect();
+        crate::sortkey::order_of(&keys)
             .into_iter()
+            .filter_map(|i| slots.get_mut(i).and_then(Option::take))
             .filter_map(|(id, place)| {
                 let Ok(Object::Stream(s)) = self.get(id) else {
                     return None;

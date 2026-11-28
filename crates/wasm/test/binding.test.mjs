@@ -813,3 +813,27 @@ test("pageText and textPage extract text with layout and boxes (#126)", () => {
   throwsCode(() => pdf.textPage(0, { chars: "yes" }), "invalid-argument");
   throwsCode(() => pdf.textPage(0, null), "invalid-argument");
 });
+
+test("search finds text with quads, and pageText writes HTML (#127)", () => {
+  using pdf = Pdf.open(corpus("fonts-truetype-simple.pdf"));
+  const hits = pdf.search("world");
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].page, 0);
+  assert.equal(hits[0].quads.length, 1);
+  assert.equal(hits[0].quads[0].length, 8);
+  const word = pdf.textPage(0, { chars: true }).blocks[0].lines[0].spans.flatMap((s) => s.chars).find((c) => c.c === "W");
+  // The match starts where "W" does (textPage rounds to 3 decimals).
+  for (let i = 0; i < 2; i++) assert.ok(Math.abs(hits[0].quads[0][i] - word.quad[i]) < 1e-3, `${hits[0].quads[0]} vs ${word.quad}`);
+  assert.equal(pdf.search("World", { caseSensitive: true }).length, 1);
+  assert.equal(pdf.search("world", { caseSensitive: true }).length, 0);
+  assert.deepEqual(pdf.search("subsets", { page: 1 }).map((h) => h.page), [1]);
+  assert.equal(pdf.search("subsets", { page: 0 }).length, 0);
+  assert.deepEqual(pdf.search("   "), []);
+  throwsCode(() => pdf.search(1), "invalid-argument");
+  throwsCode(() => pdf.search("a", { page: 9 }), "invalid-argument");
+  throwsCode(() => pdf.search("a", { caseSensitive: "no" }), "invalid-argument");
+  const html = pdf.pageText(0, { format: "html" });
+  assert.match(html, /^<div class="page" style="position:relative;width:[\d.]+pt;height:[\d.]+pt">/);
+  assert.match(html, />Hello World café<\/span>/);
+  throwsCode(() => pdf.pageText(0, { format: "pdf" }), "invalid-argument");
+});

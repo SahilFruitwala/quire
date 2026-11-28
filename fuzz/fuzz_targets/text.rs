@@ -3,9 +3,10 @@
 //! page's content stream (with simple, Type 3 and vertical composite
 //! fonts, a `/ToUnicode` map and named property lists for `/ActualText`),
 //! as a `/ToUnicode` CMap, and as a whole document whose pages are
-//! extracted with every option combination.
+//! extracted with every option combination, exported as text, JSON and
+//! HTML, and searched (#127).
 use libfuzzer_sys::fuzz_target;
-use quire_pdf::{Document, OpenOptions, TextOptions};
+use quire_pdf::{Document, OpenOptions, SearchOptions, TextOptions};
 
 /// Objects into a PDF; object `i` is numbered `i + 1`.
 fn pdf(objs: &[Vec<u8>]) -> Vec<u8> {
@@ -69,6 +70,11 @@ fn extract(doc: &Document, pages: usize) {
             if let Ok(t) = doc.page_text(i, o) {
                 let _ = t.text();
                 let _ = t.to_json(true);
+                let _ = t.to_html();
+                for q in ["a", "fi", "exam-ple", "AB  ba", "-"] {
+                    let _ = t.search(q, &SearchOptions::default());
+                    let _ = t.search(q, &SearchOptions { case_sensitive: true });
+                }
             }
         }
     }

@@ -233,10 +233,19 @@ export class Pdf implements Disposable {
   renderPageImage(page: number, opts?: RenderImageOptions): RenderedImage;
   /**
    * The text of page `page` (0-based, #126) in reading order: each line
-   * followed by a newline, and a blank line after each block. Throws
+   * followed by a newline, and a blank line after each block; with
+   * `format: "html"`, an HTML fragment placing each block, line and styled
+   * span as on the page (#127). Throws
    * `invalid-argument` for an index out of range.
    */
-  pageText(page: number, opts?: TextOptions): string;
+  pageText(page: number, opts?: TextOptions & { format?: "text" | "html" }): string;
+  /**
+   * Find `query` (#127): case-insensitive unless `caseSensitive`;
+   * whitespace and line breaks match a space; a hyphen ending a line is
+   * optional. Every page, or only `page` (0-based). One quad per line a
+   * match touches, in displayed-page coordinates (as `textPage`).
+   */
+  search(query: string, opts?: { page?: number; caseSensitive?: boolean }): SearchMatch[];
   /**
    * The structured text of page `page` (0-based, #126): blocks, lines and
    * spans with boxes in displayed-page coordinates; with `chars: true`,
@@ -638,6 +647,12 @@ export interface TextChar {
   origin: [number, number];
   /** A space inserted for a gap between characters. */
   synthetic: boolean;
+}
+
+/** A search hit (#127): its page (0-based) and one quad per line it touches. */
+export interface SearchMatch {
+  page: number;
+  quads: TextChar["quad"][];
 }
 
 /** A page box `[x0, y0, x1, y1]` in PDF points, default user space (origin bottom-left, before rotation). */

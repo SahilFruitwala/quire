@@ -1288,7 +1288,27 @@ Decided 2026-11-27. Builds on D46 (content walk), D47 (glyph geometry) and #125 
   - Over tier C, 148 pages (1%, 11 files) are mostly U+FFFD.
 - **Speed** (open + text of every page, best of 3 per file, 997 tier-C files): Quire as WASM in Node takes 37.4 s and MuPDF 1.28.6 (PyMuPDF `get_text`) 36.2 s, a ratio of 1.03 in total and 0.59 geometric mean. Quire is faster on 755 files; MuPDF leads on the long documents (0000563, 1,080 pages: 3.3 s against 2.4 s). Profiling found two fixes that went in. `page_text` took one page from the cached tree instead of cloning all of them (`pages()`), which had made all-pages extraction quadratic. Block extents are kept incrementally.
 - **WASM size:** the first build was 2,165,221 bytes, 68 KB over D6's 2 MiB. Monomorphised standard sorts were about 60 KB of that, so every ordering now goes through one small heapsort on `(key, index)` pairs. One more `HashMap` type went, and JSON numbers are written with integer arithmetic instead of float formatting. Result: 2,038,516 → 2,094,153 bytes (+55.6 KB), about 3 KB under 2 MiB. #127 (search, HTML) and the CJK collection data (#125) won't fit as they are. The data could ship in an optional package, as the CJK fonts do (D66); the budget itself is a decision for D70's options.
-- **Not yet:** CID → Unicode for the Adobe CJK collections (Identity encodings without `/ToUnicode`, and predefined CMaps other than UCS-2/UTF-16), #125. Bidi reordering of right-to-left text. Dehyphenation. Search and HTML export, #127.
+- **Not yet:** CID → Unicode for the Adobe CJK collections (Identity encodings without `/ToUnicode`, and predefined CMaps other than UCS-2/UTF-16), #125. Bidi reordering of right-to-left text. Dehyphenation of extracted text (search already treats line-end hyphens as optional, D99). Search and HTML export: *done in D99*.
+
+## D99 — Search and HTML export (#127); room made by sharing one sort
+Decided 2026-11-28. Follows D98, which left the WASM about 3 KB under D6's 2 MiB.
+- **Search:** `TextPage::search(query, &SearchOptions)` in Rust, and `pdf.search(query, { page?, caseSensitive? })` in JS, which returns `[{ page, quads }]`.
+  - **Matching:** over the page's characters in reading order (D98). It's case-insensitive by default (Unicode lowercase). Whitespace runs in the query and on the page match one space, and a line break is a space.
+  - **Hyphens:** a hyphen (`-`, soft hyphen, U+2010) that ends a line inside a block may be skipped or matched, so `exam-` / `ple` is found by "example" and by "exam-ple".
+  - **Result:** each match is one quad per line it touches, spanning its characters there, in displayed-page coordinates. Matches don't overlap, and an empty query finds nothing.
+- **HTML:** `TextPage::to_html()`, and `pageText(page, { format: "html" })` in JS.
+  - **Layout:** a `<div class="page">` the size of the displayed page. Each block is an absolutely placed `<div>`, and each line a `<p>` placed within its block, in points with `white-space: pre`.
+  - **Spans:** each span (one font, size and colour) is a `<span>` with the font's name, then a generic family from its style (monospace, serif, sans-serif), its size, bold, italic and colour.
+  - **Safety:** text is escaped (`& < > "`). Font names lose quotes, backslashes and markup characters. Nothing else from the PDF reaches the markup.
+  - JSON came with D98 (`textPage`, `to_json`). Plain text, HTML and JSON make up #127's output formats.
+- **Size:** search and HTML cost 11.2 KB, which took the WASM to 2,105,393 bytes, 8.2 KB over D6. D70's remaining idea (panic and format strings) was measured first: source-path strings are 6 KB and the rest are real error messages, so it isn't worth a nightly-only `build-std`.
+  - **Where the room came from:** the standard sorts are instantiated per element type and comparator, about 116 KB before `wasm-opt`. D98's heapsort on `(key, index)` pairs is now `sortkey::order_of`, shared by the crate. Three sorts off the hot paths moved to it, or to something smaller:
+    - SASLprep's canonical ordering, over runs of a few combining marks: now an insertion sort. Its 27,770 reference cases pass.
+    - The Huffman code-length order in `deflate_small`: by weight, then symbol, as before.
+    - The order of image jobs (`image_jobs`): by object number and generation, as before.
+  - **Result:** 2,094,153 → 2,079,834 bytes (−14.3 KB) with #127 included, about 17 KB under 2 MiB.
+- **Benchmark** (`tests/harness/bench.mjs`, WASM in Node 22, 280 files, 5 rounds, against `master`): every operation's output is byte-identical (open, save, compress with and without subsetting, split, redact, whole-corpus merge). Medians are within D70's noise: open +4.0%, save −2.0%, compress −4.4%, compress with subsetting −1.8%, split +0.4%, redact +1.8%, merge −8.7%. `bench.mjs` now loads substitute fonts only when `render` is among the ops.
+- **Not taken:** the other sorts and the `BTreeMap` instantiations (about 159 KB before `wasm-opt`). They are on the merge, writer and render paths that #85 and D72 tuned, so they wait for a measured need.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
