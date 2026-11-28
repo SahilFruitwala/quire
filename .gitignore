@@ -9,3 +9,4 @@ node_modules/
 /tests/corpus/third-party/
 /tests/corpus/tier-c/
 /tests/corpus/.tier-c.zip
+/tests/corpus/.pdfjs-cache/

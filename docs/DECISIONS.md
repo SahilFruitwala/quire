@@ -1393,5 +1393,26 @@ Decided 2026-11-28. Builds on D32 (adding annotations).
 - **Benchmark** (`bench.mjs`, 280 files, 10 rounds, against D103): every operation's output is byte-identical, render included. Medians: open −0.1%, save +0.6%, compress −4.5%, compress with subsetting +0.7%, split −1.1%, render −3.1%, redact +5.6%, merge +5.3%. Every minimum is within 1%. Page text over tier C (1,000 files, best of 2) is identical on every file, +1.2%.
 - **Not yet:** other annotation types' appearances (stamps, carets, sounds, redact annotations); `/RD` for squares and circles; editing a popup's open state; moving an annotation between pages.
 
+## D105 — Gates: pdf.js references in parallel, cached, without text extraction
+Decided 2026-11-28. The outline, links, page label, attachment and annotation gates (D60, D100, D102–D104) spent nearly all their time in pdf.js: about 220 s over tier C, 120 s of it in the links gate.
+- **Where the time went:** profiling showed pdf.js workers building fonts and text content (`createOS2Table`, `buildTextContentItem`). `getAnnotations()` with any visible intent also extracts the page's whole text, to find what links and markup overlay. The gates compare none of that.
+  - **`getAnnotationsByType(types)`** returns the same annotation data without it. It can also be limited to links or file attachments, and it lists hidden annotations as Quire does. The links, attachments and annotations extractors use it, and fall back to per-page `getAnnotations` if it returns null.
+- **`tests/harness/reference.mjs`:** one place for pdf.js extraction, as plain JSON per kind (`outline`, `links`, `labels`, `attachments`, `annotations`). Attachment bytes are kept as SHA-256 hashes.
+  - **`references(kind, paths)`** extracts every input in a pool of worker threads, one per core (`QUIRE_REF_WORKERS`). Results are cached in `tests/corpus/.pdfjs-cache/<pdf.js version>-<hash of reference.mjs>/<kind>/<sha256 of file>.json`, so changing an extractor or pdf.js invalidates them. `QUIRE_REF_CACHE=0` turns the cache off. CI caches the directory.
+  - **`readBacks(kind)`** checks saved outputs in worker threads while the gate goes on. A bounded queue keeps outputs from piling up in memory. Outputs aren't cached.
+- **Stricter:** each gate now asks pdf.js about every file, including those where Quire finds nothing, and fails if pdf.js finds outline items, links or annotations there. Tier C found none.
+- **Result** (4 cores):
+
+  | Gate | Tier C before | Cold cache | Warm cache |
+  |---|---|---|---|
+  | outline | 12.1 s | 8.2 s | 6.2 s |
+  | links | 119.6 s | 10.3 s | 7.6 s |
+  | labels | 11.3 s | 11.9 s | 9.9 s |
+  | attachments | 40.4 s | 6.3 s | 4.1 s |
+  | annotations | 36.6 s | 7.3 s | 5.0 s |
+
+  Coverage and results are the same in every gate. The one extra skip in some gates is a file pdf.js can't open, which those gates didn't load before. The annotations gate's 6 "listed by Quire only" on tiers A + B are now 0, because pdf.js lists hidden annotations too. Tiers A + B take 1.5–3.5 s per gate.
+- **Not changed:** the corpus, render, redaction and text gates (D19, D51, D52, D98), which compare renders and text and use pdf.js differently.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -14,8 +14,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { readBacks, references } from "./reference.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const corpus = join(here, "../../tests/corpus");
@@ -35,16 +35,6 @@ if (args.tier === "c") {
   for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) files.push(join(corpus, "third-party", f.path));
 }
 
-async function load(data) {
-  const orig = [console.warn, console.log];
-  console.warn = console.log = () => {};
-  try {
-    return await getDocument({ data, verbosity: VerbosityLevel.ERRORS, isEvalSupported: false }).promise;
-  } finally {
-    [console.warn, console.log] = orig;
-  }
-}
-
 /** First differing page between two label lists, or null. */
 function diff(q, p) {
   if (q.length !== p.length) return `label count ${q.length} vs pdf.js ${p.length}`;
@@ -54,8 +44,10 @@ function diff(q, p) {
 
 const stats = { files: 0, known: 0, withLabels: 0, pages: 0, readOk: 0, writeFull: 0, writeInc: 0, incUnsupported: 0, skipped: 0 };
 const fails = [];
-for (const path of files) {
-  if (args.only && !path.includes(args.only)) continue;
+const selected = files.filter((p) => !args.only || p.includes(args.only));
+const refs = await references("labels", selected);
+const checks = readBacks("labels");
+for (const path of selected) {
   let data;
   try { data = new Uint8Array(readFileSync(path)); } catch { stats.skipped++; continue; }
   let pdf;
@@ -64,10 +56,9 @@ for (const path of files) {
   try {
     const n = pdf.pageCount;
     const ranges = pdf.pageLabels;
-    let pjs;
-    try { pjs = await load(data.slice()); } catch { stats.skipped++; continue; }
-    if (pjs.numPages !== n) { stats.skipped++; continue; }
-    const want = await pjs.getPageLabels();
+    const ref = refs.get(path);
+    if (!ref || ref.numPages !== n) { stats.skipped++; continue; }
+    const want = ref.labels;
     if (KNOWN.has(basename(path))) {
       stats.known++;
     } else if (want === null) {
@@ -90,11 +81,13 @@ for (const path of files) {
     try { inc = pdf.save({ incremental: true }); } catch { stats.incUnsupported++; }
     for (const [kind, bytes] of [["full", full], ["incremental", inc]]) {
       if (!bytes) continue;
-      let back;
-      try { back = await load(bytes); } catch (e) { fails.push(`${basename(path)} ${kind}: pdf.js can't open (${e.message})`); continue; }
-      const d = diff(expect, (await back.getPageLabels()) ?? []);
-      if (d) { fails.push(`${basename(path)} ${kind}: ${d}`); continue; }
-      if (kind === "full") stats.writeFull++; else stats.writeInc++;
+      await checks.add(bytes, (back) => {
+        if (!back) return `${basename(path)} ${kind}: pdf.js can't open the output`;
+        const d = diff(expect, back.labels ?? []);
+        if (d) return `${basename(path)} ${kind}: ${d}`;
+        if (kind === "full") stats.writeFull++; else stats.writeInc++;
+        return null;
+      });
     }
   } catch (e) {
     fails.push(`${basename(path)}: ${e.code ?? ""} ${e.message}`);
@@ -102,6 +95,7 @@ for (const path of files) {
     pdf.free();
   }
 }
+for (const f of await checks.run()) if (f) fails.push(f);
 for (const f of fails) console.log("FAIL", f);
 console.log(JSON.stringify(stats));
 process.exit(fails.length ? 1 : 0);

@@ -16,8 +16,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { readBacks, references } from "./reference.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const corpus = join(here, "../../tests/corpus");
@@ -29,38 +29,6 @@ if (args.tier === "c") {
 } else {
   for (const n of readdirSync(join(corpus, "generated")).filter((n) => n.endsWith(".pdf")).sort()) files.push(join(corpus, "generated", n));
   for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) files.push(join(corpus, "third-party", f.path));
-}
-
-async function load(data) {
-  const orig = [console.warn, console.log];
-  console.warn = console.log = () => {};
-  try {
-    return await getDocument({ data, verbosity: VerbosityLevel.ERRORS, isEvalSupported: false }).promise;
-  } finally {
-    [console.warn, console.log] = orig;
-  }
-}
-
-/** pdf.js annotations of a page, keyed by object number. */
-async function pdfjsAnnots(doc, page) {
-  let list = [];
-  try { list = await (await doc.getPage(page + 1)).getAnnotations(); } catch { list = []; }
-  const num = (ref) => (typeof ref === "string" && /^\d+R/.test(ref) ? parseInt(ref, 10) : null);
-  const out = new Map();
-  for (const a of list) {
-    const n = num(a.id);
-    if (n === null) continue;
-    out.set(n, {
-      subtype: a.subtype,
-      rect: Array.from(a.rect ?? []),
-      contents: a.contentsObj?.str ?? "",
-      author: a.titleObj?.str ?? "",
-      color: a.color ? Array.from(a.color) : null,
-      popup: num(a.popupRef),
-      replyTo: num(a.inReplyTo),
-    });
-  }
-  return out;
 }
 
 const close = (a, b, eps = 0.01) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= eps);
@@ -93,8 +61,12 @@ function diff(q, p) {
 
 const stats = { files: 0, withAnnots: 0, annots: 0, drawn: 0, pagesOk: 0, edited: 0, writeFull: 0, writeInc: 0, incUnsupported: 0, skipped: 0 };
 const fails = [];
-for (const path of files) {
-  if (args.only && !path.includes(args.only)) continue;
+const selected = files.filter((p) => !args.only || p.includes(args.only));
+const refs = await references("annotations", selected);
+const checks = readBacks("annotations");
+/** Page `i` of reference data as a Map by object number. */
+const pageMap = (ref, i) => new Map(ref.pages[i] ?? []);
+for (const path of selected) {
   let data;
   try { data = new Uint8Array(readFileSync(path)); } catch { stats.skipped++; continue; }
   let pdf;
@@ -104,17 +76,20 @@ for (const path of files) {
     const n = pdf.pageCount;
     const ours = [];
     for (let i = 0; i < n; i++) ours.push(pdf.annotations(i));
-    if (!ours.some((l) => l.length)) continue;
-    let pjs;
-    try { pjs = await load(data.slice()); } catch { stats.skipped++; continue; }
-    if (pjs.numPages !== n) { stats.skipped++; continue; }
+    const ref = refs.get(path);
+    if (!ref || ref.numPages !== n) { stats.skipped++; continue; }
+    if (!ours.some((l) => l.length)) {
+      const p = ref.pages.findIndex((l) => l.length);
+      if (p >= 0) fails.push(`${basename(path)} p${p + 1} read: no annotations vs pdf.js ${ref.pages[p].length}`);
+      continue;
+    }
     stats.withAnnots++;
     let bad = false;
     for (let i = 0; i < n && !bad; i++) {
       if (!ours[i].length) continue;
       stats.annots += ours[i].length;
       stats.drawn += ours[i].filter((a) => a.type).length;
-      const d = diff(ours[i], await pdfjsAnnots(pjs, i));
+      const d = diff(ours[i], pageMap(ref, i));
       if (d) { fails.push(`${basename(path)} p${i + 1} read: ${d}`); bad = true; } else stats.pagesOk++;
     }
     if (bad) continue;
@@ -141,27 +116,28 @@ for (const path of files) {
     try { inc = pdf.save({ incremental: true }); } catch { stats.incUnsupported++; }
     for (const [kind, bytes] of [["full", full], ["incremental", inc]]) {
       if (!bytes) continue;
-      let back;
-      // pdf.js takes the buffer it is given: pass a copy.
-      try { back = await load(bytes.slice()); } catch (e) { fails.push(`${basename(path)} ${kind}: pdf.js can't open (${e.message})`); continue; }
       // Object numbers change on a full save: match by order instead.
       const q = Pdf.open(bytes);
       const mine = q.annotations(page);
       q.free();
-      const theirs = await pdfjsAnnots(back, page);
-      const want = list.length - gone.size;
-      let err = null;
-      if (mine.length !== want) err = `${mine.length} annotations, expected ${want}`;
-      const e = mine.find((a) => a.contents === "quire edit");
-      if (!err && (!e || !e.color || !close(e.color, [0, 0.5, 1]))) err = "edited annotation not read back";
-      if (!err) {
-        const pe = theirs.get(e.id);
-        if (pe && (pe.contents !== "quire edit" || (pe.color && !close(pe.color, [0, 128, 255], 1)))) err = `pdf.js reads edit as ${JSON.stringify(pe)}`;
-      }
-      if (!err && other && !mine.some((a) => a.contents === "quire text")) err = "text edit not read back";
-      if (!err) err = diff(mine, theirs);
-      if (err) { fails.push(`${basename(path)} ${kind}: ${err}`); continue; }
-      if (kind === "full") stats.writeFull++; else stats.writeInc++;
+      await checks.add(bytes, (back) => {
+        if (!back) return `${basename(path)} ${kind}: pdf.js can't open the output`;
+        const theirs = pageMap(back, page);
+        const want = list.length - gone.size;
+        let err = null;
+        if (mine.length !== want) err = `${mine.length} annotations, expected ${want}`;
+        const e = mine.find((a) => a.contents === "quire edit");
+        if (!err && (!e || !e.color || !close(e.color, [0, 0.5, 1]))) err = "edited annotation not read back";
+        if (!err) {
+          const pe = theirs.get(e.id);
+          if (pe && (pe.contents !== "quire edit" || (pe.color && !close(pe.color, [0, 128, 255], 1)))) err = `pdf.js reads edit as ${JSON.stringify(pe)}`;
+        }
+        if (!err && other && !mine.some((a) => a.contents === "quire text")) err = "text edit not read back";
+        if (!err) err = diff(mine, theirs);
+        if (err) return `${basename(path)} ${kind}: ${err}`;
+        if (kind === "full") stats.writeFull++; else stats.writeInc++;
+        return null;
+      });
     }
   } catch (e) {
     fails.push(`${basename(path)}: ${e.code ?? ""} ${e.message}`);
@@ -169,6 +145,7 @@ for (const path of files) {
     pdf.free();
   }
 }
+for (const f of await checks.run()) if (f) fails.push(f);
 for (const f of fails) console.log("FAIL", f);
 console.log(JSON.stringify(stats));
 console.log(`listed by pdf.js only: ${notes.pdfjsOnly}; by Quire only: ${notes.quireOnly}`);

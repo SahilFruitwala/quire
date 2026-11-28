@@ -16,13 +16,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { readBacks, references } from "./reference.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
 const corpus = join(root, "tests/corpus");
-const pdfjsDir = join(here, "node_modules/pdfjs-dist/");
 const { values: args } = parseArgs({
   options: {
     tier: { type: "string", default: "ab" },
@@ -37,54 +36,6 @@ if (args.tier === "c") {
 } else {
   for (const n of readdirSync(join(corpus, "generated")).filter((n) => n.endsWith(".pdf")).sort()) files.push(join(corpus, "generated", n));
   for (const f of JSON.parse(readFileSync(join(corpus, "tier-b.json"), "utf8")).files) files.push(join(corpus, "third-party", f.path));
-}
-
-async function load(data) {
-  const orig = [console.warn, console.log];
-  console.warn = console.log = () => {};
-  try {
-    return await getDocument({
-      data,
-      verbosity: VerbosityLevel.ERRORS,
-      standardFontDataUrl: join(pdfjsDir, "standard_fonts/"),
-      isEvalSupported: false,
-    }).promise;
-  } finally {
-    [console.warn, console.log] = orig;
-  }
-}
-
-/** pdf.js outline in preorder: { title, page, url, action, bold, italic, color, open }. */
-async function pdfjsFlat(doc) {
-  const out = [];
-  const outline = (await doc.getOutline()) ?? [];
-  const stack = [...outline].reverse();
-  while (stack.length) {
-    const it = stack.pop();
-    let page = null;
-    try {
-      let dest = it.dest;
-      if (typeof dest === "string") dest = await doc.getDestination(dest);
-      if (Array.isArray(dest)) {
-        const p = dest[0];
-        if (Number.isInteger(p)) page = p < doc.numPages ? p : null;
-        else if (p && typeof p === "object") page = await doc.getPageIndex(p);
-      }
-    } catch { page = null; }
-    const c = it.color ? Array.from(it.color) : [0, 0, 0];
-    out.push({
-      title: it.title,
-      page,
-      url: it.url ?? it.unsafeUrl ?? null,
-      action: it.action ?? null,
-      bold: !!it.bold,
-      italic: !!it.italic,
-      color: c.some((x) => x !== 0) ? c : null,
-      open: (it.count ?? 0) > 0 && it.items.length > 0,
-    });
-    for (let i = it.items.length - 1; i >= 0; i--) stack.push(it.items[i]);
-  }
-  return out;
 }
 
 /** Quire outline in preorder, in pdf.js terms. */
@@ -137,8 +88,10 @@ const notes = { otherResolved: 0, structureResolved: 0 };
 const stats = { files: 0, withOutline: 0, items: 0, readOk: 0, writeFull: 0, writeInc: 0, incUnsupported: 0, skipped: 0 };
 const fails = [];
 const time = { read: 0, write: 0 };
-for (const path of files) {
-  if (args.only && !path.includes(args.only)) continue;
+const selected = files.filter((p) => !args.only || p.includes(args.only));
+const refs = await references("outline", selected);
+const checks = readBacks("outline");
+for (const path of selected) {
   let data;
   try { data = new Uint8Array(readFileSync(path)); } catch { stats.skipped++; continue; }
   let pdf;
@@ -148,11 +101,14 @@ for (const path of files) {
     let t = performance.now();
     const tree = pdf.outline;
     time.read += performance.now() - t;
-    if (tree.length === 0) continue;
-    let pjs;
-    try { pjs = await load(data.slice()); } catch { stats.skipped++; continue; }
+    const ref = refs.get(path);
+    if (!ref) { stats.skipped++; continue; }
+    const want = ref.items;
+    if (tree.length === 0) {
+      if (want.length) fails.push(`${basename(path)} read: no outline vs pdf.js ${want.length} items`);
+      continue;
+    }
     stats.withOutline++;
-    const want = await pdfjsFlat(pjs);
     const q = quireFlat(tree);
     stats.items += q.length;
     const d = diff(q, want);
@@ -173,16 +129,18 @@ for (const path of files) {
     // pdf.js actions of kept "other" items, by title order.
     for (const [kind, bytes] of [["full", full], ["incremental", inc]]) {
       if (!bytes) continue;
-      let back;
-      try { back = await load(bytes); } catch (e) { fails.push(`${basename(path)} ${kind}: pdf.js can't open (${e.message})`); continue; }
-      const got = await pdfjsFlat(back);
-      const d2 = diff(expect, got);
-      if (d2) { fails.push(`${basename(path)} ${kind}: ${d2}`); continue; }
-      // Kept targets: same pdf.js url/action as the original read.
-      const origOther = want.filter((_, i) => q[i].other).map((x) => JSON.stringify([x.url, x.action]));
-      const backOther = got.filter((_, i) => expect[i].other).map((x) => JSON.stringify([x.url, x.action])).sort();
-      if (JSON.stringify(origOther.sort()) !== JSON.stringify(backOther)) { fails.push(`${basename(path)} ${kind}: kept actions differ`); continue; }
-      if (kind === "full") stats.writeFull++; else stats.writeInc++;
+      await checks.add(bytes, (back) => {
+        const got = back?.items;
+        if (!got) return `${basename(path)} ${kind}: pdf.js can't open the output`;
+        const d2 = diff(expect, got);
+        if (d2) return `${basename(path)} ${kind}: ${d2}`;
+        // Kept targets: same pdf.js url/action as the original read.
+        const origOther = want.filter((_, i) => q[i].other).map((x) => JSON.stringify([x.url, x.action]));
+        const backOther = got.filter((_, i) => expect[i].other).map((x) => JSON.stringify([x.url, x.action])).sort();
+        if (JSON.stringify(origOther.sort()) !== JSON.stringify(backOther)) return `${basename(path)} ${kind}: kept actions differ`;
+        if (kind === "full") stats.writeFull++; else stats.writeInc++;
+        return null;
+      });
     }
   } catch (e) {
     fails.push(`${basename(path)}: ${e.code ?? ""} ${e.message}`);
@@ -190,6 +148,7 @@ for (const path of files) {
     pdf.free();
   }
 }
+for (const f of await checks.run()) if (f) fails.push(f);
 for (const f of fails) console.log("FAIL", f);
 console.log(JSON.stringify(stats));
 console.log(`pdf.js finds a page for (counted per check): kept targets ${notes.otherResolved}, items with only /SE ${notes.structureResolved}`);
