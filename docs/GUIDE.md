@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -323,6 +323,20 @@ pdf.destination("chapter-2");                      // { page, view } or null
 ```
 
 A link has the same target fields as an outline item: `page` and `view`, `uri`, or `other: true` for an action Quire does not model (another file, launch, JavaScript). Named destinations are resolved to their page. `rect` is in PDF user space, as `addAnnotation` takes it. New links are drawn without a border. Only links with an `id` can be deleted; the `id` changes when the file is saved and reopened.
+
+### Page labels
+
+```js
+pdf.pageLabel(0);                                  // "i" (or "1" without page labels)
+pdf.pageLabels;                                    // [{ page: 0, style: "r", start: 1 }, { page: 4, style: "D", start: 1 }]
+pdf.setPageLabels([
+  { page: 0, style: "r" },                         // i, ii, iii, iv
+  { page: 4, style: "D" },                         // 1, 2, …
+  { page: 120, style: "A", prefix: "Appendix " },  // Appendix A, Appendix B, …
+]);
+```
+
+A range runs from its `page` (0-based) to the next range. `style` is `"D"` (1, 2), `"R"` (I, II), `"r"` (i, ii), `"A"` (A … Z, AA) or `"a"`; leave it out for the prefix alone. `start` is the first page's number (default 1). The first range must start at page 0, and `[]` removes the labels. Labels are by page index, so set them again after deleting or reordering pages.
 
 ### Encrypted files
 

@@ -1340,5 +1340,19 @@ Decided 2026-11-28. Follows D99, which left the other standard sorts and the `BT
 - **Result:** 2,090,214 → 2,023,523 bytes (−66.7 KB), about 73.6 KB under 2 MiB.
 - **Benchmark** (`bench.mjs`, WASM in Node 22, 280 files, against D100): every operation's output is byte-identical, render included. Over 10 rounds, medians were open +13.9%, save +3.2%, compress −1.3%, compress with subsetting −2.4%, split +1.6%, render −2.9%, redact +6.1% and merge +13.2%, with every minimum within 1.6%. Over 30 rounds the outliers settled at open +3.2%, merge +1.0% and redact −2.5%. Page text over tier C (997 files, best of 2) is identical on every file and +0.3% in time. Gates: the corpus gate passes with CI's qpdf 12.4.2 (203 pass, 77 excluded), and the outline, links and redaction gates pass.
 
+## D102 — Page labels (#131)
+Decided 2026-11-28.
+- **API:** `Document::page_label_ranges()`, `page_labels()` (every page), `page_label(i)` and `set_page_labels(&ranges)`. A `PageLabelRange` has `start` (0-based page), `style` (`LabelStyle`: `D`, `R`, `r`, `A`, `a`, or `None` for the prefix alone), `prefix` and `first` (`/St`). In JS: the `pdf.pageLabels` getter (`[{ page, style?, prefix?, start }]`), `pdf.pageLabel(i)` and `pdf.setPageLabels(ranges)`.
+- **Read:** the catalog's `/PageLabels` number tree, through merge's number-tree reader (loops cut, depth and size capped). Keys come out in order even when a damaged tree has them out of order. Entries that aren't dictionaries, and keys outside the page range, are skipped. A missing or invalid `/St` reads as 1, and an unknown `/S` as no style.
+- **Labels:** without `/PageLabels`, the page numbers ("1", "2", …). Pages before the first range have an empty label, as in pdf.js. Letters run A … Z, AA … ZZ, AAA (§12.4.2). Roman numerals use repeated `M` for thousands, as pdf.js does. Repeats are capped at 1,000 letters or `M`s, so a hostile `/St` can't make a huge string.
+- **Write:** a new number tree with one `/Nums` array, replacing the old one. Starts must increase, the first must be page 0 (§12.4.2 requires an entry for page 0), every start must name a page of the document, and `first` must be at least 1. Defaults are left out (`/St 1`, an empty `/P`). `[]` removes `/PageLabels`.
+- **Gate:** `tests/harness/labels.mjs` compares every page's label with pdf.js `getPageLabels()` (null must mean no ranges). It then sets three ranges (roman, decimal with a prefix and start, and letters from 27) and checks pdf.js reads back the same labels after full and incremental save.
+  - **Tiers A + B:** 37 files with labels (747 pages), all match; writes 31/31 full and 22/22 incremental (9 can't be saved incrementally). In CI.
+  - **Known:** three qpdf test files whose label tree is damaged on purpose (keys out of order, a value that isn't a dictionary). pdf.js drops the whole tree, and MuPDF loses the subtree whose keys are out of order. Quire reads every usable entry; where MuPDF reads labels, they agree with Quire's.
+  - **Tier C:** 101 files with labels (1,772 pages), all match; writes 457/457 full and 442/442 incremental.
+- **Speed** (open + every page's label, best of 3, 996 tier-C files): Quire 0.55 s, MuPDF 1.28.6 (PyMuPDF `get_label`) 1.30 s; 0.42 in total, 0.29 geometric mean. `page_label(i)` reads the tree on every call, which still takes 14.6 ms for the 1,080 pages of 0000563 (MuPDF 38.4 ms), so there's no bulk call in JS.
+- **WASM size:** +10.9 KB, 2,023,523 → 2,034,427 bytes, about 62.7 KB under 2 MiB. Of that, 5 KB is the number-tree reader, now one function shared with merge.
+- **Not yet:** labels follow page indexes, so deleting, reordering or merging pages doesn't move them. Merge doesn't carry `/PageLabels` over.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

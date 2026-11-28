@@ -387,6 +387,31 @@ test("links: list, add, delete, named destinations (#130)", () => {
   throwsCode(() => pdf.deleteLink(0, 0), "invalid-argument");
 });
 
+test("page labels: read, label, set (#131)", () => {
+  const kids = [3, 4, 5, 6, 7].map((n) => `${n} 0 R`).join(" ");
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /PageLabels <</Nums [0 <</S /r>> 2 <</S /D /P (p-) /St 9>>]>>>>",
+    `<</Type /Pages /Kids [${kids}] /Count 5 /MediaBox [0 0 300 300]>>`,
+    ...Array(5).fill("<</Type /Page /Parent 2 0 R>>"),
+  ]));
+  assert.deepEqual(pdf.pageLabels, [{ page: 0, style: "r", start: 1 }, { page: 2, style: "D", prefix: "p-", start: 9 }]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((i) => pdf.pageLabel(i)), ["i", "ii", "p-9", "p-10", "p-11"]);
+  pdf.setPageLabels([{ page: 0, prefix: "Cover" }, { page: 1, style: "A", start: 26 }]);
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.pageLabels, [{ page: 0, prefix: "Cover", start: 1 }, { page: 1, style: "A", start: 26 }]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((i) => back.pageLabel(i)), ["Cover", "Z", "AA", "BB", "CC"]);
+  back.setPageLabels([]);
+  assert.deepEqual(back.pageLabels, []);
+  assert.equal(back.pageLabel(4), "5");
+
+  throwsCode(() => pdf.pageLabel(5), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 1 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0 }, { page: 0 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, style: "x" }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, start: 0 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, colour: 1 }]), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

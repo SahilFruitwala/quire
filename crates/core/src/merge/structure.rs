@@ -66,7 +66,7 @@ fn is_elem(d: &Dict) -> bool {
 }
 
 /// Every (key, value) pair of a number tree.
-fn num_tree(src: &Document, root: &Object) -> BTreeMap<i64, Object> {
+pub(crate) fn num_tree(src: &Document, root: &Object) -> BTreeMap<i64, Object> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(root.clone(), 0u32)];
     let mut seen = BTreeSet::new();

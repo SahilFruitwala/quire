@@ -144,6 +144,12 @@ export class Pdf implements Disposable {
   deleteLink(page: number, id: number): void;
   /** A named destination's page and view, or null if unknown. */
   destination(name: string): { page: number; view: OutlineView } | null;
+  /** Page label ranges by first page; `[]` when the document has none. */
+  readonly pageLabels: PageLabelRange[];
+  /** A page's label ("iv", "A-3"); without page labels, its page number. */
+  pageLabel(page: number): string;
+  /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
+  setPageLabels(ranges: PageLabelRangeInput[]): void;
   /**
    * Set a form field and regenerate its appearance. Text fields and combo
    * boxes take a string, check boxes a boolean, radio groups the option
@@ -617,6 +623,24 @@ export interface LinkInput {
   page?: number;
   view?: OutlineItemInput["view"];
   uri?: string;
+}
+
+/** A page label range (#131): pages from `page` (0-based) to the next range. */
+export interface PageLabelRange {
+  page: number;
+  /** "D" 1, 2 · "R" I, II · "r" i, ii · "A" A … Z, AA · "a" a … z, aa; absent: the prefix alone. */
+  style?: "D" | "R" | "r" | "A" | "a";
+  prefix?: string;
+  /** The number of the range's first page, at least 1. */
+  start: number;
+}
+
+/** A page label range to set; `start` defaults to 1. */
+export interface PageLabelRangeInput {
+  page: number;
+  style?: PageLabelRange["style"];
+  prefix?: string;
+  start?: number;
 }
 
 /** Options for `pageText` and `textPage` (#126). */

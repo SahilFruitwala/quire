@@ -713,6 +713,22 @@ impl Document {
         Ok(out)
     }
 
+    /// Write back an edited catalog: in place when `/Root` is a reference,
+    /// else into the trailer.
+    #[inline(never)]
+    pub(crate) fn set_catalog(&mut self, cat: Dict) {
+        match self.trailer().get(b"Root") {
+            Some(Object::Ref(id)) => {
+                let id = *id;
+                self.set(id, Object::Dict(cat));
+            }
+            _ => {
+                self.trailer_mut()
+                    .insert(Name::from("Root"), Object::Dict(cat));
+            }
+        }
+    }
+
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
         self.page_tree = OnceCell::new();

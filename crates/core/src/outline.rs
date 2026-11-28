@@ -630,16 +630,7 @@ impl Document {
             self.set(root_id, Object::Dict(root));
             cat.insert(Name::from("Outlines"), Object::Ref(root_id));
         }
-        match self.trailer().get(b"Root") {
-            Some(Object::Ref(cat_id)) => {
-                let cat_id = *cat_id;
-                self.set(cat_id, Object::Dict(cat));
-            }
-            _ => {
-                self.trailer_mut()
-                    .insert(Name::from("Root"), Object::Dict(cat));
-            }
-        }
+        self.set_catalog(cat);
         Ok(())
     }
 }

@@ -457,6 +457,48 @@ export class Pdf {
     return j === undefined ? null : JSON.parse(j);
   }
 
+  /**
+   * Page label ranges (#131), by first page: `{ page, style?, prefix?,
+   * start }`. `page` is 0-based; `style` is "D" (1, 2), "R" (I, II), "r"
+   * (i, ii), "A" (A … Z, AA) or "a", or absent for the prefix alone;
+   * `start` is the number of the range's first page. `[]` when the
+   * document has none.
+   */
+  get pageLabels() { const r = this.#live(); return JSON.parse(call(() => r.pageLabelsJson())); }
+
+  /**
+   * The label of page `page` (0-based): "iv", "A-3", … Without page labels
+   * it is the page number ("1" for page 0). Pages before the first range
+   * have an empty label.
+   */
+  pageLabel(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    return call(() => r.pageLabel(page));
+  }
+
+  /**
+   * Replace the page labels with `ranges`, shaped like `pageLabels`
+   * (`start` defaults to 1); `[]` removes them. The first range starts at
+   * page 0 and the pages increase.
+   */
+  setPageLabels(ranges) {
+    const r = this.#live();
+    if (!Array.isArray(ranges)) throw invalid("page label ranges must be an array");
+    const pages = [], styles = [], prefixes = [], starts = [];
+    for (const g of ranges) {
+      if (g === null || typeof g !== "object") throw invalid("page label ranges must be objects");
+      checkKeys(g, ["page", "style", "prefix", "start"], "page label range");
+      if (!Number.isInteger(g.page) || g.page < 0 || g.page > 0xffffffff) throw invalid("page label range page must be a 0-based page index");
+      if (g.style !== undefined && !["D", "R", "r", "A", "a"].includes(g.style)) throw invalid('page label style must be "D", "R", "r", "A" or "a"');
+      if (g.prefix !== undefined && typeof g.prefix !== "string") throw invalid("page label prefix must be a string");
+      const start = g.start ?? 1;
+      if (!Number.isInteger(start) || start < 1 || start > 0xffffffff) throw invalid("page label start must be a positive integer");
+      pages.push(g.page); styles.push(g.style ?? ""); prefixes.push(g.prefix ?? ""); starts.push(start);
+    }
+    call(() => r.setPageLabels(Uint32Array.from(pages), styles, prefixes, Uint32Array.from(starts)));
+  }
+
   /** Interactive form fields (D28). */
   get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
 

@@ -14,7 +14,9 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
 };
-use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderCache, RenderOptions};
+use quire_pdf::{
+    FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
+};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -406,6 +408,73 @@ impl RawPdf {
         s.replace_range(..1, "{");
         s.push('}');
         Some(s)
+    }
+
+    /// Page label ranges as JSON (#131): `[{ page, style?, prefix?,
+    /// start }]`.
+    #[wasm_bindgen(js_name = pageLabelsJson)]
+    pub fn page_labels_json(&self) -> String {
+        let mut s = String::from("[");
+        for (i, r) in self.doc.page_label_ranges().iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"page\":{}", r.start);
+            if let Some(st) = r.style {
+                let _ = write!(s, ",\"style\":\"{}\"", st.name());
+            }
+            if !r.prefix.is_empty() {
+                s.push_str(",\"prefix\":");
+                json_str(&mut s, &r.prefix);
+            }
+            let _ = write!(s, ",\"start\":{}}}", r.first);
+        }
+        s.push(']');
+        s
+    }
+
+    /// The label of page `page` (0-based).
+    #[wasm_bindgen(js_name = pageLabel)]
+    pub fn page_label(&self, page: u32) -> Result<String, JsValue> {
+        self.doc.page_label(page as usize).map_err(js_err)
+    }
+
+    /// Replace the page labels: per range its first page, style (`D`, `R`,
+    /// `r`, `A`, `a`, or empty for none), prefix and first number.
+    #[wasm_bindgen(js_name = setPageLabels)]
+    pub fn set_page_labels(
+        &mut self,
+        pages: Vec<u32>,
+        styles: Vec<String>,
+        prefixes: Vec<String>,
+        starts: Vec<u32>,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+        if styles.len() != pages.len()
+            || prefixes.len() != pages.len()
+            || starts.len() != pages.len()
+        {
+            return Err(bad("page label arrays differ in length"));
+        }
+        let mut ranges = Vec::with_capacity(pages.len());
+        for (((page, style), prefix), first) in
+            pages.into_iter().zip(styles).zip(prefixes).zip(starts)
+        {
+            let mut r = PageLabelRange::new(
+                page as usize,
+                match style.as_str() {
+                    "" => None,
+                    n => Some(
+                        LabelStyle::from_name(n.as_bytes())
+                            .ok_or_else(|| bad("unknown page label style"))?,
+                    ),
+                },
+            );
+            r.prefix = prefix;
+            r.first = first;
+            ranges.push(r);
+        }
+        self.doc_mut()?.set_page_labels(&ranges).map_err(js_err)
     }
 
     /// Form fields as a JSON array string (D28).

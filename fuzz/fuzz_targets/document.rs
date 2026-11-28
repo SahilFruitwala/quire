@@ -1,7 +1,8 @@
 #![no_main]
 //! Opening a document and resolving / decoding every object must never panic.
 //! An outline read from it can always be written back (D60), and every
-//! link read with an id can be deleted (#130).
+//! link read with an id can be deleted (#130). Page labels read without
+//! panicking, and ranges read can be written back (#131).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, Limits, Object, OpenOptions};
 
@@ -25,6 +26,14 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         let mut doc = doc;
+        if doc.page_labels().is_ok() {
+            let ranges = doc.page_label_ranges();
+            if ranges.first().is_some_and(|r| r.start == 0)
+                && let Err(e) = doc.set_page_labels(&ranges)
+            {
+                panic!("page labels read back are rejected: {e}");
+            }
+        }
         if let Ok(links) = doc.links(0) {
             for id in links.iter().filter_map(|l| l.id) {
                 if let Err(e) = doc.delete_link(0, id) {

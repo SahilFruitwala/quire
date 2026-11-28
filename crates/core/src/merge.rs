@@ -12,7 +12,7 @@
 
 mod form;
 pub(crate) mod nav;
-mod structure;
+pub(crate) mod structure;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

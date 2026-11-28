@@ -88,6 +88,9 @@ jobs:
       - name: Links gate (D100)
         run: node links.mjs
         working-directory: tests/harness
+      - name: Page labels gate (D102)
+        run: node labels.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

@@ -22,6 +22,7 @@ mod fontsubset;
 mod glyphnames;
 mod idhash;
 mod images;
+pub mod labels;
 pub mod lexer;
 pub mod limits;
 pub mod links;
@@ -57,6 +58,7 @@ pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, Warni
 pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::{AnnotFlatten, FlattenOptions, FlattenReport, FlattenSummary};
 pub use images::{ImageJob, ImageOptions, run_image_job};
+pub use labels::{LabelStyle, PageLabelRange};
 pub use limits::Limits;
 pub use links::Link;
 pub use merge::{MergeInput, MergeOptions, merge, merge_with};
