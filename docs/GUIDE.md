@@ -235,6 +235,18 @@ pdf.addAnnotation(0, { type: "freetext", rect: [72, 400, 300, 440], text: "Draft
 
 Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left.
 
+Existing annotations can be listed, changed and deleted:
+
+```js
+const list = pdf.annotations(0);                   // [{ id, subtype, rect, contents?, author?, … }]
+const hl = list.find((a) => a.type === "highlight");
+pdf.updateAnnotation(0, hl.id, { color: [0, 1, 0], contents: "Checked" });   // appearance regenerated
+pdf.updateAnnotation(0, list[0].id, { contents: "Reviewed", author: "Bob" }); // text fields: any type
+pdf.deleteAnnotation(0, hl.id);                    // with its popup and replies
+```
+
+Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Other types (stamps, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
+
 ### Place images
 
 ```js

@@ -53,8 +53,10 @@ pub struct Document {
     limits: Limits,
     strict: bool,
     diag: RefCell<Diagnostics>,
-    /// Object number → slot in `cells`; one slot per xref entry.
-    slots: BTreeMap<u32, usize>,
+    /// The xref's object numbers, ascending: number `slots[i]` lives in
+    /// `cells[i]`. A sorted list and a binary search, not a map: no map
+    /// code or collect sort in the WASM, and a cheaper lookup (D104).
+    slots: Vec<u32>,
     cells: Vec<OnceCell<Object>>,
     /// Objects currently being loaded (cycle detection).
     in_progress: RefCell<BTreeSet<u32>>,
@@ -328,12 +330,8 @@ impl Document {
     }
 
     fn build(data: Arc<Vec<u8>>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
-        let slots: BTreeMap<u32, usize> = xref
-            .entries
-            .keys()
-            .enumerate()
-            .map(|(i, num)| (*num, i))
-            .collect();
+        // The xref's keys come out in order.
+        let slots: Vec<u32> = xref.entries.keys().copied().collect();
         let cells = std::iter::repeat_with(OnceCell::new)
             .take(slots.len())
             .collect();
@@ -419,7 +417,7 @@ impl Document {
             )),
             strict: opts.strict,
             limits: opts.limits,
-            slots: BTreeMap::new(),
+            slots: Vec::new(),
             cells: Vec::new(),
             in_progress: RefCell::new(BTreeSet::new()),
             expanded: RefCell::new(BTreeSet::new()),
@@ -548,7 +546,7 @@ impl Document {
         if let Some(obj) = self.overlay.get(&id.num) {
             return Ok(obj);
         }
-        let Some(cell) = self.slots.get(&id.num).and_then(|i| self.cells.get(*i)) else {
+        let Some(cell) = self.cell(id.num) else {
             return Ok(&NULL);
         };
         if let Some(obj) = cell.get() {
@@ -713,6 +711,12 @@ impl Document {
         Ok(out)
     }
 
+    /// The cache cell of object `num`, if the xref has it.
+    fn cell(&self, num: u32) -> Option<&OnceCell<Object>> {
+        let i = self.slots.binary_search(&num).ok()?;
+        self.cells.get(i)
+    }
+
     /// Write back an edited catalog: in place when `/Root` is a reference,
     /// else into the trailer.
     #[inline(never)]
@@ -840,11 +844,7 @@ impl Document {
                 self.expand_objstm(stream)?;
                 // Expansion filled the cell in place; the caller's
                 // `get_or_init` keeps that value, so no copy is returned.
-                let filled = self
-                    .slots
-                    .get(&num)
-                    .and_then(|i| self.cells.get(*i))
-                    .is_some_and(|c| c.get().is_some());
+                let filled = self.cell(num).is_some_and(|c| c.get().is_some());
                 if filled {
                     Ok(Object::Null)
                 } else {
@@ -967,7 +967,7 @@ impl Document {
                 Some(XrefEntry::Compressed { stream: s, index: i })
                     if s == stream && usize::try_from(i).ok() == Some(index)
             );
-            let Some(cell) = self.slots.get(&entry.num).and_then(|i| self.cells.get(*i)) else {
+            let Some(cell) = self.cell(entry.num) else {
                 continue;
             };
             if !wanted || cell.get().is_some() {

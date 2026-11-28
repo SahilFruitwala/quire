@@ -151,7 +151,9 @@ pub(super) fn plan(
             at = p;
         }
     }
-    copier.blocked = all.difference(&kept).copied().collect();
+    // `extend`, not `collect`: a collect sorts (D101).
+    copier.blocked = BTreeSet::new();
+    copier.blocked.extend(all.difference(&kept).copied());
 
     // Top-level kept fields: /Fields order first, then roots found only by
     // walking up from widgets (field-like nodes only: /T, /FT or /Kids).

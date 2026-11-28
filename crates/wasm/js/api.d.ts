@@ -211,6 +211,16 @@ export class Pdf implements Disposable {
    * and no annotation is left (D61).
    */
   addAnnotation(page: number, spec: AnnotationSpec): void;
+  /** A page's annotations (#135); drawn types also carry their `addAnnotation` spec fields. */
+  annotations(page: number): AnnotationInfo[];
+  /**
+   * Change an annotation. Contents, author and date work on any type; geometry,
+   * colours, opacity, width and free text work on the types Quire draws and
+   * regenerate the appearance.
+   */
+  updateAnnotation(page: number, id: number, changes: AnnotationChanges): void;
+  /** Delete an annotation with its popup and replies. Form widgets can't be deleted. */
+  deleteAnnotation(page: number, id: number): void;
   /**
    * Rotate the selected pages clockwise by `degrees` (a multiple of 90;
    * negative turns counter-clockwise), added to each page's current
@@ -683,6 +693,62 @@ export interface AttachmentOptions {
   modified?: Date | string;
   /** Also lists the file in the catalog's /AF (PDF/A-3). */
   relationship?: string;
+}
+
+/** An annotation as read (#135). */
+export interface AnnotationInfo {
+  /** Object number, for `updateAnnotation` and `deleteAnnotation`. */
+  id: number;
+  /** The PDF subtype: "Highlight", "Link", "Widget", "Stamp", … */
+  subtype: string;
+  /** [x0, y0, x1, y1], PDF user space. */
+  rect: [number, number, number, number];
+  /** /F: 1 invisible, 2 hidden, 4 print, … */
+  flags: number;
+  contents?: string;
+  author?: string;
+  /** ISO 8601. */
+  modified?: string;
+  created?: string;
+  /** Object number of its popup. */
+  popup?: number;
+  /** Object number of the annotation it replies to. */
+  replyTo?: number;
+  /** For drawn types: the `addAnnotation` type and its fields. */
+  type?: AnnotationSpec["type"];
+  at?: [number, number];
+  quads?: number[][];
+  paths?: [number, number][][];
+  from?: [number, number];
+  to?: [number, number];
+  points?: [number, number][];
+  text?: string;
+  fontSize?: number;
+  color?: [number, number, number];
+  fill?: [number, number, number];
+  opacity?: number;
+  width?: number;
+}
+
+/** Fields to change with `updateAnnotation`. */
+export interface AnnotationChanges {
+  contents?: string;
+  author?: string;
+  date?: Date | string;
+  at?: [number, number];
+  quads?: number[][];
+  rects?: [number, number, number, number][];
+  paths?: [number, number][][];
+  rect?: [number, number, number, number];
+  from?: [number, number];
+  to?: [number, number];
+  points?: [number, number][];
+  text?: string;
+  fontSize?: number;
+  color?: [number, number, number];
+  fill?: [number, number, number];
+  opacity?: number;
+  width?: number;
 }
 
 /** Options for `pageText` and `textPage` (#126). */

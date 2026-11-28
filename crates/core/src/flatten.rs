@@ -181,7 +181,8 @@ impl Document {
             .get(page)
             .cloned()
             .ok_or_else(|| Error::new(ErrorKind::Internal, "page vanished"))?;
-        let ids = BTreeSet::from([id]);
+        let mut ids = BTreeSet::new();
+        ids.insert(id);
         self.flatten_pages(&[pg], Some(&BTreeSet::new()), &Sel::Ids(&ids))?;
         Ok(())
     }

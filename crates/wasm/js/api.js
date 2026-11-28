@@ -236,6 +236,55 @@ function viewArgs(v, what) {
   return [view, nums];
 }
 
+/** `addAnnotation`'s arguments after `page`, from a spec (D32). */
+function annotationArgs(spec) {
+  if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
+  const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
+  const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
+  const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
+  const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
+  const color = (c, name) => {
+    if (c === undefined) return undefined;
+    if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
+    return Float64Array.from(c.map(num));
+  };
+  const type = spec.type;
+  let geom = [], lens = [];
+  switch (type) {
+    case "note": geom = pt(spec.at); break;
+    case "highlight": case "underline": case "strikeout": {
+      if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
+      else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
+      else throw invalid(`${type} needs quads or rects`);
+      break;
+    }
+    case "ink":
+      if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
+      for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
+      break;
+    case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
+    case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
+    case "polygon": case "polyline": geom = pts(spec.points); break;
+    default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
+  }
+  const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
+  let date = spec.date;
+  if (date instanceof Date) {
+    if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
+    const z = (n, w = 2) => String(n).padStart(w, "0");
+    date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
+  } else str(date, "date");
+  if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+  return [
+    type, Float64Array.from(geom), Uint32Array.from(lens),
+    color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
+    spec.opacity === undefined ? 1 : num(spec.opacity),
+    spec.width === undefined ? 1 : num(spec.width),
+    str(spec.author, "author"), str(spec.contents, "contents"), date,
+    spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+  ];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -649,54 +698,90 @@ export class Pdf {
   addAnnotation(page, spec) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
-    if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
-    const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
-    const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
-    const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
-    const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
-    const color = (c, name) => {
-      if (c === undefined) return undefined;
-      if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
-      return Float64Array.from(c.map(num));
-    };
-    const type = spec.type;
-    let geom = [], lens = [];
-    switch (type) {
-      case "note": geom = pt(spec.at); break;
-      case "highlight": case "underline": case "strikeout": {
-        if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
-        else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
-        else throw invalid(`${type} needs quads or rects`);
-        break;
-      }
-      case "ink":
-        if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
-        for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
-        break;
-      case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
-      case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
-      case "polygon": case "polyline": geom = pts(spec.points); break;
-      default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
-    }
-    const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
-    let date = spec.date;
-    if (date instanceof Date) {
-      if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
-      const z = (n, w = 2) => String(n).padStart(w, "0");
-      date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
-    } else str(date, "date");
-    if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+    const args = annotationArgs(spec);
     const mode = spec.mode ?? "annotation";
     if (mode !== "annotation" && mode !== "content") throw invalid('mode is "annotation" or "content"');
-    call(() => r.addAnnotation(
-      page, type, Float64Array.from(geom), Uint32Array.from(lens),
-      color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
-      spec.opacity === undefined ? 1 : num(spec.opacity),
-      spec.width === undefined ? 1 : num(spec.width),
-      str(spec.author, "author"), str(spec.contents, "contents"), date,
-      spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
-      mode === "content",
-    ));
+    call(() => r.addAnnotation(page, ...args, mode === "content", 0));
+  }
+
+  /**
+   * The annotations of page `page` (0-based, #135), in order: `{ id,
+   * subtype, rect, flags, contents?, author?, modified?, created?, popup?,
+   * replyTo? }`. For the types Quire draws, also the `addAnnotation` spec
+   * fields (`type`, geometry, `color`, `fill`, `opacity`, `width`), so an
+   * entry can be edited and passed to `updateAnnotation`. Coordinates are
+   * PDF user space; dates are ISO 8601.
+   */
+  annotations(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    const list = JSON.parse(call(() => r.annotationsJson(page)));
+    // Shape the flat geometry as addAnnotation takes it.
+    for (const a of list) {
+      const g = a.geom, lens = a.lens;
+      delete a.geom; delete a.lens;
+      if (!g) continue;
+      const pairs = (v) => { const out = []; for (let i = 0; i + 1 < v.length; i += 2) out.push([v[i], v[i + 1]]); return out; };
+      switch (a.type) {
+        case "note": a.at = [g[0], g[1]]; break;
+        case "highlight": case "underline": case "strikeout":
+          a.quads = []; for (let i = 0; i + 7 < g.length; i += 8) a.quads.push(g.slice(i, i + 8)); break;
+        case "ink": { a.paths = []; let at = 0; for (const n of lens ?? []) { a.paths.push(pairs(g.slice(at, at + 2 * n))); at += 2 * n; } break; }
+        case "line": a.from = [g[0], g[1]]; a.to = [g[2], g[3]]; break;
+        case "polygon": case "polyline": a.points = pairs(g); break;
+        default: a.rect = g.slice(0, 4);
+      }
+    }
+    return list;
+  }
+
+  /**
+   * Change annotation `id` on page `page`. `changes` takes `addAnnotation`
+   * spec fields. `contents`, `author` and `date` work on any annotation
+   * (an empty string removes contents or author). Geometry, colours,
+   * opacity, width and free text's `text` and `fontSize` work on the types
+   * Quire draws, and regenerate the appearance; the type can't change.
+   */
+  updateAnnotation(page, id, changes) {
+    const r = this.#live();
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
+    if (changes === null || typeof changes !== "object") throw invalid("changes must be an object");
+    const GEOM = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize"];
+    const STYLE = ["color", "fill", "opacity", "width"];
+    const TEXT = ["contents", "author", "date"];
+    checkKeys(changes, [...GEOM, ...STYLE, ...TEXT], "annotation change");
+    const cur = this.annotations(page).find((a) => a.id === id);
+    if (!cur) throw invalid("no annotation with that id on this page");
+    const keys = Object.keys(changes).filter((k) => changes[k] !== undefined);
+    if (keys.every((k) => TEXT.includes(k)) && cur.type !== "freetext") {
+      for (const k of ["contents", "author"]) if (changes[k] !== undefined && typeof changes[k] !== "string") throw invalid(`${k} must be a string`);
+      const date = changes.date === undefined ? undefined : pdfDate(changes.date);
+      call(() => r.setAnnotationText(page, id, changes.contents, changes.author, date));
+      return;
+    }
+    if (!cur.type) throw invalid(`only contents, author and date can change on a ${cur.subtype} annotation`);
+    const spec = { ...cur, ...changes };
+    for (const k of ["id", "subtype", "flags", "modified", "created", "popup", "replyTo"]) delete spec[k];
+    if (changes.rects !== undefined) delete spec.quads;
+    // Free text draws its contents: they change together.
+    if (cur.type === "freetext") {
+      if (changes.text === undefined && changes.contents !== undefined) spec.text = changes.contents;
+      if (changes.contents === undefined) spec.contents = spec.text;
+    }
+    if (spec.author === "") delete spec.author;
+    const args = annotationArgs(spec);
+    call(() => r.addAnnotation(page, ...args, false, id));
+  }
+
+  /**
+   * Delete annotation `id` from page `page`, with its popup and the replies
+   * to it. Form widgets can't be deleted.
+   */
+  deleteAnnotation(page, id) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
+    call(() => r.deleteAnnotation(page, id));
   }
 
   /**

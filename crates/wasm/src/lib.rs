@@ -574,6 +574,159 @@ impl RawPdf {
         self.doc_mut()?.remove_attachment(name).map_err(js_err)
     }
 
+    /// The annotations of page `page` as JSON (#135); see `api.js`.
+    #[wasm_bindgen(js_name = annotationsJson)]
+    pub fn annotations_json(&self, page: u32) -> Result<String, JsValue> {
+        let list = self.doc.annotations(page as usize).map_err(js_err)?;
+        let mut s = String::from("[");
+        let nums = |s: &mut String, v: &[f64]| {
+            s.push('[');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{x}");
+            }
+            s.push(']');
+        };
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"id\":{},\"subtype\":", a.id.num);
+            json_str(&mut s, &a.subtype);
+            s.push_str(",\"rect\":");
+            nums(&mut s, &a.rect);
+            let _ = write!(s, ",\"flags\":{}", a.flags);
+            for (k, v) in [
+                ("contents", &a.contents),
+                ("author", &a.author),
+                ("modified", &a.modified),
+                ("created", &a.created),
+            ] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":");
+                    json_str(&mut s, v);
+                }
+            }
+            for (k, v) in [("popup", a.popup), ("replyTo", a.reply_to)] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":{}", v.num);
+                }
+            }
+            if let Some(m) = &a.annotation {
+                // Flat numbers and per-stroke counts; `api.js` shapes them
+                // as `addAnnotation` takes them (JS costs no WASM).
+                let mut geom: Vec<f64> = Vec::new();
+                let mut lens: Vec<usize> = Vec::new();
+                let mut flat = |p: &[(f64, f64)]| geom.extend(p.iter().flat_map(|(x, y)| [*x, *y]));
+                let ty = match &m.kind {
+                    AnnotKind::Note(p) => {
+                        flat(&[*p]);
+                        "note"
+                    }
+                    AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
+                        q.iter().for_each(|q| flat(q));
+                        match &m.kind {
+                            AnnotKind::Highlight(_) => "highlight",
+                            AnnotKind::Underline(_) => "underline",
+                            _ => "strikeout",
+                        }
+                    }
+                    AnnotKind::Ink(paths) => {
+                        for p in paths {
+                            flat(p);
+                            lens.push(p.len());
+                        }
+                        "ink"
+                    }
+                    AnnotKind::Square(r) => {
+                        flat(&[(r[0], r[1]), (r[2], r[3])]);
+                        "square"
+                    }
+                    AnnotKind::Circle(r) => {
+                        flat(&[(r[0], r[1]), (r[2], r[3])]);
+                        "circle"
+                    }
+                    AnnotKind::Line(a, b) => {
+                        flat(&[*a, *b]);
+                        "line"
+                    }
+                    AnnotKind::Polygon(p) => {
+                        flat(p);
+                        "polygon"
+                    }
+                    AnnotKind::PolyLine(p) => {
+                        flat(p);
+                        "polyline"
+                    }
+                    AnnotKind::FreeText { rect, text, size } => {
+                        flat(&[(rect[0], rect[1]), (rect[2], rect[3])]);
+                        s.push_str(",\"text\":");
+                        json_str(&mut s, text);
+                        let _ = write!(s, ",\"fontSize\":{size}");
+                        "freetext"
+                    }
+                };
+                let _ = write!(s, ",\"type\":\"{ty}\",\"geom\":");
+                nums(&mut s, &geom);
+                if !lens.is_empty() {
+                    let l: Vec<f64> = lens.iter().map(|n| *n as f64).collect();
+                    s.push_str(",\"lens\":");
+                    nums(&mut s, &l);
+                }
+                s.push_str(",\"color\":");
+                nums(&mut s, &m.color);
+                if let Some(f) = m.fill {
+                    s.push_str(",\"fill\":");
+                    nums(&mut s, &f);
+                }
+                let _ = write!(s, ",\"opacity\":{},\"width\":{}", m.opacity, m.width);
+            }
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Set an annotation's `/Contents`, `/T` and `/M` (#135); `undefined`
+    /// keeps a field, an empty string removes it.
+    #[wasm_bindgen(js_name = setAnnotationText)]
+    pub fn set_annotation_text(
+        &mut self,
+        page: u32,
+        id: u32,
+        contents: Option<String>,
+        author: Option<String>,
+        modified: Option<String>,
+    ) -> Result<(), JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .set_annotation_text(
+                page as usize,
+                id,
+                contents.as_deref(),
+                author.as_deref(),
+                modified.as_deref(),
+            )
+            .map_err(js_err)
+    }
+
+    /// Delete an annotation with its popup and replies (#135).
+    #[wasm_bindgen(js_name = deleteAnnotation)]
+    pub fn delete_annotation(&mut self, page: u32, id: u32) -> Result<(), JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .delete_annotation(page as usize, id)
+            .map_err(js_err)
+    }
+
     /// Form fields as a JSON array string (D28).
     #[wasm_bindgen(js_name = fieldsJson)]
     pub fn fields_json(&self) -> Result<String, JsValue> {
@@ -757,8 +910,9 @@ impl RawPdf {
         Ok(())
     }
 
-    /// Add an annotation (D32). `geom` holds the kind's numbers flat
-    /// (see `api.js`); `lens` the point count of each ink stroke.
+    /// Add an annotation (D32), or with `update` (an object number) replace
+    /// that annotation (#135). `geom` holds the kind's numbers flat (see
+    /// `api.js`); `lens` the point count of each ink stroke.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addAnnotation)]
     pub fn add_annotation(
@@ -777,6 +931,7 @@ impl RawPdf {
         text: Option<String>,
         size: f64,
         content: bool,
+        update: u32,
     ) -> Result<(), JsValue> {
         let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
         let pts = |g: &[f64]| -> Vec<(f64, f64)> {
@@ -854,7 +1009,13 @@ impl RawPdf {
                 "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
-        if content {
+        if update != 0 {
+            let id = ObjId {
+                num: update,
+                generation: 0,
+            };
+            doc.update_annotation(page as usize, id, &a).map_err(js_err)
+        } else if content {
             doc.draw_annotation(page as usize, &a).map_err(js_err)
         } else {
             doc.add_annotation(page as usize, &a)

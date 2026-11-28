@@ -1,6 +1,7 @@
 //! Quire PDF engine core.
 
 mod agl;
+pub mod annot_edit;
 pub mod annots;
 pub mod attachments;
 mod ccitt;
@@ -50,6 +51,7 @@ mod unicode;
 pub mod writer;
 pub mod xref;
 
+pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, Point};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};

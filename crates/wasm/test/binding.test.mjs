@@ -446,6 +446,43 @@ test("attachments: list, extract, add, remove (#132)", () => {
   throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { colour: 1 }), "invalid-argument");
 });
 
+test("annotations: list, update, delete (#135)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R]>>",
+    "<</Type /Annot /Subtype /Highlight /Rect [10 10 110 30] /QuadPoints [10 30 110 30 10 10 110 10] /C [1 1 0] /T (Ada) /Popup 5 0 R /NM (k)>>",
+    "<</Type /Annot /Subtype /Popup /Rect [0 0 1 1] /Parent 4 0 R>>",
+    "<</Type /Annot /Subtype /Stamp /Rect [200 200 280 240] /M (D:20240101000000Z)>>",
+  ]));
+  pdf.addAnnotation(0, { type: "ink", paths: [[[1, 1], [5, 9]]], color: [0, 0, 1], width: 2 });
+  pdf.addAnnotation(0, { type: "line", from: [0, 0], to: [50, 50] });
+  const list = pdf.annotations(0);
+  assert.deepEqual(list.map((a) => a.subtype), ["Highlight", "Popup", "Stamp", "Ink", "Line"]);
+  assert.deepEqual(list[0], { id: 4, subtype: "Highlight", rect: [10, 10, 110, 30], flags: 0, author: "Ada", popup: 5,
+    type: "highlight", quads: [[10, 30, 110, 30, 10, 10, 110, 10]], color: [1, 1, 0], opacity: 1, width: 1 });
+  assert.equal(list[2].type, undefined);
+  assert.equal(list[2].modified, "2024-01-01T00:00:00Z");
+  assert.deepEqual(list[3].paths, [[[1, 1], [5, 9]]]);
+  assert.deepEqual([list[4].from, list[4].to], [[0, 0], [50, 50]]);
+
+  pdf.updateAnnotation(0, 4, { color: [0, 1, 0], contents: "Seen" });
+  pdf.updateAnnotation(0, 6, { contents: "Approved", author: "Bob", date: new Date("2025-02-03T04:05:06Z") });
+  pdf.updateAnnotation(0, list[4].id, { to: [80, 20], width: 3 });
+  using back = Pdf.open(pdf.save());
+  const b = back.annotations(0);
+  assert.deepEqual([b[0].color, b[0].contents, b[0].author, b[0].popup !== undefined], [[0, 1, 0], "Seen", "Ada", true]);
+  assert.deepEqual([b[2].contents, b[2].author, b[2].modified], ["Approved", "Bob", "2025-02-03T04:05:06Z"]);
+  assert.deepEqual([b[4].to, b[4].width], [[80, 20], 3]);
+
+  throwsCode(() => pdf.updateAnnotation(0, 6, { color: [1, 0, 0] }), "invalid-argument");
+  throwsCode(() => pdf.updateAnnotation(0, 99, { contents: "x" }), "invalid-argument");
+  throwsCode(() => pdf.updateAnnotation(0, 4, { type: "square" }), "invalid-argument");
+  pdf.deleteAnnotation(0, 4);
+  assert.deepEqual(pdf.annotations(0).map((a) => a.subtype), ["Stamp", "Ink", "Line"]);
+  throwsCode(() => pdf.deleteAnnotation(0, 4), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

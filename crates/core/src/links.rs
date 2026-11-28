@@ -34,7 +34,7 @@ fn invalid(m: &str) -> Error {
 impl Document {
     /// The `/Annots` entries of page `page` (0-based), resolved one level.
     #[inline(never)]
-    fn page_annots(&self, page: usize) -> Result<(ObjId, Vec<Object>)> {
+    pub(crate) fn page_annots(&self, page: usize) -> Result<(ObjId, Vec<Object>)> {
         let tree = self.page_tree()?;
         let pg = tree
             .pages
@@ -131,27 +131,19 @@ impl Document {
     /// number (a file has one live object per number), so a generation of
     /// 0 finds it too.
     pub fn delete_link(&mut self, page: usize, id: ObjId) -> Result<()> {
-        let (pg, mut annots) = self.page_annots(page)?;
-        let at = annots.iter().position(|a| {
-            matches!(a, Object::Ref(r) if r.num == id.num)
-                && self
-                    .resolve(a)
-                    .ok()
-                    .and_then(Object::as_dict)
-                    .and_then(|d| self.get_key(d, b"Subtype").ok())
-                    .and_then(Object::as_name)
-                    == Some(b"Link")
-        });
-        let Some(at) = at else {
+        let is_link = self
+            .annotations(page)?
+            .iter()
+            .any(|a| a.id.num == id.num && a.subtype == "Link");
+        if !is_link {
             return Err(invalid("no link with that id on this page"));
-        };
-        annots.remove(at);
-        self.set_annots(pg, annots)
+        }
+        self.delete_annotation(page, id)
     }
 
     /// Write a page's `/Annots`. An indirect array is rewritten in place,
     /// so other references to it stay valid.
-    fn set_annots(&mut self, page: ObjId, annots: Vec<Object>) -> Result<()> {
+    pub(crate) fn set_annots(&mut self, page: ObjId, annots: Vec<Object>) -> Result<()> {
         let Some(mut pd) = self.get(page)?.as_dict().cloned() else {
             return Err(invalid("page object is not a dictionary"));
         };

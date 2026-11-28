@@ -94,6 +94,9 @@ jobs:
       - name: Attachments gate (D103)
         run: node attachments.mjs
         working-directory: tests/harness
+      - name: Annotations gate (D104)
+        run: node annotations.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

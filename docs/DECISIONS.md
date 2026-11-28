@@ -1372,5 +1372,26 @@ Decided 2026-11-28.
 - **WASM size:** +21.2 KB, 2,034,427 → 2,055,632 bytes, about 41.5 KB under 2 MiB. The first build was +28.6 KB. Removing a name went through `BTreeMap::remove`, whose rebalancing code was about 5 KB for this map type; the map is now rebuilt with `extend`. The JS calls also no longer go through the full attachment list to find a name or an object.
 - **Not yet:** attachments on pages (`/AF` on pages and annotations other than `/FileAttachment`), adding file attachment annotations, collections (portfolios, `/Collection`), and merge's name renaming applied to `add_attachment`.
 
+## D104 — Existing annotations: list, edit, delete (#135)
+Decided 2026-11-28. Builds on D32 (adding annotations).
+- **API:** `Document::annotations(page) -> Vec<AnnotInfo>`, `update_annotation(page, id, &Annotation)`, `set_annotation_text(page, id, contents, author, modified)` and `delete_annotation(page, id)`. In JS: `pdf.annotations(page)`, `pdf.updateAnnotation(page, id, changes)` and `pdf.deleteAnnotation(page, id)`.
+- **Read:** every annotation held by reference in `/Annots`, in order: object id, subtype, normalised rectangle, `/F`, contents, author (`/T`), `/M` and `/CreationDate` (as ISO 8601), `/Popup` and `/IRT`.
+  - **Drawn types:** for the types D32 draws (sticky note, highlight, underline, strike-out, ink, square, circle, line, polygon, polyline, free text), also an `Annotation` built from the dictionary: `/QuadPoints`, `/InkList`, `/L`, `/Vertices`, the rectangle, a free text's contents and `/DA` size, `/C`, `/IC`, `/CA`, and the width from `/BS /W` (else `/Border`).
+  - **In JS:** these become `addAnnotation`'s spec fields, so an entry can be edited and handed back. Rust emits flat numbers and JS shapes them, which keeps that code out of the WASM.
+- **Update:**
+  - **Drawn types:** `update_annotation` rebuilds the dictionary and appearance stream through the same code as `add_annotation`, now split into `build_annotation`. It clears the keys that code writes, then copies the new ones in. Everything else stays (`/NM`, `/Popup`, `/IRT`, `/CreationDate`, `/StructParent`, …), and so do the annotation's `/F`, `/P` and a sticky note's icon (`/Name`). The type can't change.
+  - **Any type:** `set_annotation_text` sets `/Contents`, `/T` and `/M` without touching the appearance. JS sends text-only changes there, except for free text, whose contents are drawn.
+- **Delete:** the annotation and, transitively, popups whose `/Parent` and replies whose `/IRT` point at something deleted. Form widgets are refused, because they belong to form fields (flatten or the form APIs handle those). `delete_link` (D100) is now a type check over this.
+- **Gate:** `tests/harness/annotations.mjs` compares every page's list with pdf.js `getAnnotations()`: subtype, rectangle, contents, author, colour of drawn types, popup and reply target. It then recolours and re-texts one drawn annotation, sets the contents of another, deletes a third (with its popup and replies), and checks Quire and pdf.js read that back after full and incremental save.
+  - **Allowed differences:** pdf.js gives a popup its parent's text and author, and draws a sticky note that has no appearance at a 22 pt icon size with a rectangle to match.
+  - **Tiers A + B:** 23 files, 1,092 annotations on 111 pages, all match; the 2 files with drawn annotations read back their edits. In CI.
+  - **Tier C:** 330 files, 11,807 annotations (968 drawn) on 3,030 pages, all match; 11 edited files read back 11/11 after full save and 9/9 after incremental (2 can't be saved incrementally).
+- **WASM size:** the feature took 28.5 KB at first, then 26.0 KB once JS shaped the geometry. It was paid for by more D101-style cuts, about 25.8 KB in all:
+  - The object cache's slot map (`BTreeMap<u32, usize>`, built at every open from the xref's ordered keys) is now a sorted `Vec<u32>` with binary search: no map code and no collect sort.
+  - `BTreeSet::from([x])` and the remaining collects into `BTreeSet<ObjId>` (merge's blocked set) and `BTreeSet<u16>` (TrueType glyph closure) each pulled in a stable sort for their type. They now use `insert` or `extend`.
+  - Net: 2,055,632 → 2,055,833 bytes (+0.2 KB), about 41.3 KB under 2 MiB.
+- **Benchmark** (`bench.mjs`, 280 files, 10 rounds, against D103): every operation's output is byte-identical, render included. Medians: open −0.1%, save +0.6%, compress −4.5%, compress with subsetting +0.7%, split −1.1%, render −3.1%, redact +5.6%, merge +5.3%. Every minimum is within 1%. Page text over tier C (1,000 files, best of 2) is identical on every file, +1.2%.
+- **Not yet:** other annotation types' appearances (stamps, carets, sounds, redact annotations); `/RD` for squares and circles; editing a popup's open state; moving an annotation between pages.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
