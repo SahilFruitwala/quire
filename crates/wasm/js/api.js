@@ -499,6 +499,60 @@ export class Pdf {
     call(() => r.setPageLabels(Uint32Array.from(pages), styles, prefixes, Uint32Array.from(starts)));
   }
 
+  /**
+   * Attached files (#132): `{ kind, name, fileName, … }` where `kind` is
+   * "embedded" (the document's embedded files, by `name`), "annotation" (a
+   * file attachment annotation: `page`, `id`) or "associated" (listed only
+   * in the catalog's `/AF`: `id`). Also `description`, `mime`, `size`,
+   * `created`, `modified` (ISO 8601), `relationship` when the file has
+   * them, and `embedded` (false for a reference to an outside file).
+   */
+  get attachments() { const r = this.#live(); return JSON.parse(call(() => r.attachmentsJson())); }
+
+  /**
+   * An attachment's bytes: pass its `name` for an embedded file, or the
+   * entry from `attachments` (`{ page, id }` or `{ id }`).
+   */
+  attachment(ref) {
+    const r = this.#live();
+    if (typeof ref === "string") return call(() => r.attachmentData(ref, 0, 0));
+    if (ref === null || typeof ref !== "object") throw invalid("attachment takes a name or an entry from attachments");
+    if (ref.kind === "embedded" && typeof ref.name === "string") return call(() => r.attachmentData(ref.name, 0, 0));
+    if (!Number.isInteger(ref.id) || ref.id <= 0 || ref.id > 0xffffffff) throw invalid("attachment id must be a positive integer");
+    if (ref.page === undefined) return call(() => r.attachmentData(undefined, 0xffffffff, ref.id));
+    if (!Number.isInteger(ref.page) || ref.page < 0 || ref.page >= 0xffffffff) throw invalid("attachment page must be a 0-based page index");
+    return call(() => r.attachmentData(undefined, ref.page, ref.id));
+  }
+
+  /**
+   * Embed `data` (Uint8Array or ArrayBuffer) as the file `name`, replacing
+   * an embedded file of that name. `opts`: `description`, `mime`
+   * ("text/csv"), `modified` (Date or ISO 8601 string), and `relationship`
+   * ("Source", "Data", "Alternative", "Supplement", "Unspecified"), which
+   * also lists the file in the catalog's `/AF` as PDF/A-3 asks.
+   */
+  addAttachment(name, data, opts = {}) {
+    const r = this.#live();
+    if (typeof name !== "string" || name === "") throw invalid("attachment name must be a non-empty string");
+    checkKeys(opts, ["description", "mime", "modified", "relationship"], "attachment option");
+    const str = (k) => { const v = opts?.[k]; if (v !== undefined && typeof v !== "string") throw invalid(`${k} must be a string`); return v; };
+    let modified = opts?.modified;
+    if (modified instanceof Date) {
+      if (Number.isNaN(modified.getTime())) throw invalid("modified is an invalid Date");
+      modified = modified.toISOString();
+    } else str("modified");
+    if (opts?.mime !== undefined && !/^[\x21-\x7e]+\/[\x21-\x7e]+$/.test(String(opts.mime))) throw invalid('mime must look like "type/subtype"');
+    if (opts?.relationship !== undefined && !/^[A-Za-z]+$/.test(String(opts.relationship))) throw invalid("relationship must be a name such as \"Source\"");
+    call(() => r.addAttachment(name, toBytes(data), str("description"), str("mime"), modified, str("relationship")));
+  }
+
+  /** Remove the embedded file `name` (and its `/AF` entry). */
+  removeAttachment(name) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("attachment name must be a string");
+    call(() => r.removeAttachment(name));
+  }
+
   /** Interactive form fields (D28). */
   get fields() { const r = this.#live(); return JSON.parse(call(() => r.fieldsJson())); }
 

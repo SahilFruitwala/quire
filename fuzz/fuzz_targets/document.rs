@@ -2,7 +2,8 @@
 //! Opening a document and resolving / decoding every object must never panic.
 //! An outline read from it can always be written back (D60), and every
 //! link read with an id can be deleted (#130). Page labels read without
-//! panicking, and ranges read can be written back (#131).
+//! panicking, and ranges read can be written back (#131). Every
+//! attachment listed can be asked for its bytes without panicking (#132).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, Limits, Object, OpenOptions};
 
@@ -23,6 +24,11 @@ fuzz_target!(|data: &[u8]| {
                 if let Object::Stream(s) = obj {
                     let _ = doc.decoded(s);
                 }
+            }
+        }
+        if let Ok(list) = doc.attachments() {
+            for a in list.iter().take(16) {
+                let _ = doc.attachment_data(&a.source);
             }
         }
         let mut doc = doc;

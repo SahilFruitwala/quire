@@ -14,6 +14,7 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
 };
+use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
     FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
 };
@@ -475,6 +476,102 @@ impl RawPdf {
             ranges.push(r);
         }
         self.doc_mut()?.set_page_labels(&ranges).map_err(js_err)
+    }
+
+    /// Attachments as JSON (#132): `[{ kind, name, fileName, page?, id?,
+    /// description?, mime?, size?, created?, modified?, relationship?,
+    /// embedded }]`.
+    #[wasm_bindgen(js_name = attachmentsJson)]
+    pub fn attachments_json(&self) -> Result<String, JsValue> {
+        let list = self.doc.attachments().map_err(js_err)?;
+        let mut s = String::from("[");
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"kind\":");
+            match &a.source {
+                AttachmentSource::Annotation { page, id } => {
+                    let _ = write!(s, "\"annotation\",\"page\":{page},\"id\":{}", id.num);
+                }
+                AttachmentSource::Associated(id) => {
+                    let _ = write!(s, "\"associated\",\"id\":{}", id.num);
+                }
+                _ => s.push_str("\"embedded\""),
+            }
+            for (k, v) in [
+                ("name", Some(&a.name)),
+                ("fileName", Some(&a.file_name)),
+                ("description", a.description.as_ref()),
+                ("mime", a.mime.as_ref()),
+                ("created", a.created.as_ref()),
+                ("modified", a.modified.as_ref()),
+                ("relationship", a.relationship.as_ref()),
+            ] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":");
+                    json_str(&mut s, v);
+                }
+            }
+            if let Some(n) = a.size {
+                let _ = write!(s, ",\"size\":{n}");
+            }
+            let _ = write!(s, ",\"embedded\":{}}}", a.embedded);
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// An attachment's bytes: by `name` (an `/EmbeddedFiles` entry), or by
+    /// `id` and `page` (an annotation), or by `id` alone (an associated
+    /// file; `page` is `u32::MAX`).
+    #[wasm_bindgen(js_name = attachmentData)]
+    pub fn attachment_data(
+        &self,
+        name: Option<String>,
+        page: u32,
+        id: u32,
+    ) -> Result<Vec<u8>, JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        let source = match name {
+            Some(n) => AttachmentSource::Embedded(self.doc.embedded_key(&n).unwrap_or_default()),
+            None if page == u32::MAX => AttachmentSource::Associated(id),
+            None => AttachmentSource::Annotation {
+                page: page as usize,
+                id,
+            },
+        };
+        self.doc.attachment_data(&source).map_err(js_err)
+    }
+
+    /// Embed `data` as attachment `name` (#132), replacing one of that name.
+    #[wasm_bindgen(js_name = addAttachment)]
+    pub fn add_attachment(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        description: Option<String>,
+        mime: Option<String>,
+        modified: Option<String>,
+        relationship: Option<String>,
+    ) -> Result<(), JsValue> {
+        let mut o = AttachOptions::default();
+        o.description = description;
+        o.mime = mime;
+        o.modified = modified;
+        o.relationship = relationship;
+        self.doc_mut()?
+            .add_attachment(name, data, &o)
+            .map_err(js_err)
+    }
+
+    /// Remove the embedded file `name` (#132).
+    #[wasm_bindgen(js_name = removeAttachment)]
+    pub fn remove_attachment(&mut self, name: &str) -> Result<(), JsValue> {
+        self.doc_mut()?.remove_attachment(name).map_err(js_err)
     }
 
     /// Form fields as a JSON array string (D28).

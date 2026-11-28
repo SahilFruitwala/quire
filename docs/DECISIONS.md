@@ -1354,5 +1354,23 @@ Decided 2026-11-28.
 - **WASM size:** +10.9 KB, 2,023,523 → 2,034,427 bytes, about 62.7 KB under 2 MiB. Of that, 5 KB is the number-tree reader, now one function shared with merge.
 - **Not yet:** labels follow page indexes, so deleting, reordering or merging pages doesn't move them. Merge doesn't carry `/PageLabels` over.
 
+## D103 — Attachments (#132)
+Decided 2026-11-28.
+- **API:** `Document::attachments()` lists every attached file as an `Attachment`: `source`, name, file name (`/UF`, else `/F`), description, MIME type (`/Subtype`), size (`/Params /Size`), creation and modification dates (ISO 8601), `/AFRelationship`, and whether the bytes are embedded. Also `attachment_data(&source)`, `add_attachment(name, data, &AttachOptions)` and `remove_attachment(name)`. In JS: the `pdf.attachments` getter, `pdf.attachment(name | entry)` (a `Uint8Array`), `pdf.addAttachment(name, data, { description, mime, modified, relationship })` and `pdf.removeAttachment(name)`.
+- **Sources** (`kind` in JS):
+  - **Embedded:** the `/Names /EmbeddedFiles` name tree, in key order, through merge's name-tree reader.
+  - **Associated:** file specifications in the catalog's `/AF` that the tree doesn't list.
+  - **Annotation:** `/FileAttachment` annotations, in page order.
+
+  Annotations and associated files are found by object number, as links are (D100). A file specification that is only a string is a reference to an outside file (`embedded: false`).
+- **Write:** an `/EmbeddedFile` stream with `/Params` (`/Size`, an MD5 `/CheckSum`, and `/ModDate` when given), and a `/Filespec` with `/F` (7-bit, other characters as `_`), `/UF` (the real name), `/EF` (both keys), `/Desc` and `/AFRelationship`. The name tree is rewritten whole by merge's writer (one leaf up to 64 entries, else leaves under a root with `/Limits`). A name that is already there is replaced, and the old file leaves `/AF`. With `relationship`, the file is also added to the catalog's `/AF`, as PDF/A-3 asks. Removing the last entry removes `/EmbeddedFiles` (and `/Names`, if nothing else is in it), and an empty `/AF` is removed. Annotations are left alone.
+- **Gate:** `tests/harness/attachments.mjs` compares embedded files with pdf.js `getAttachments()` (names, descriptions, and bytes through `getAttachmentContent`) and annotation files with `getAnnotations()`. It then adds a file, removes the first embedded one, and checks pdf.js reads back the edited set after full and incremental save.
+  - **Tiers A + B:** 5 files (4 embedded, 33 annotation files), all match, and all writes read back. In CI.
+  - **Tier C:** 6 files (5 embedded, 1 annotation), all match, and all writes read back.
+  - Neither corpus has `/AF`-only files. The unit tests cover them, and qpdf 12.4.2 checks a written file (`--check`, and `--list-attachments` with a matching checksum).
+- **Speed** (open + every attachment's bytes, best of 3, 997 tier-C files): Quire 0.61 s, MuPDF 1.28.6 (PyMuPDF `embfile_get` and annotation `get_file`) 1.18 s. PyMuPDF finds none of the embedded files in 5 of the 6 files, where Quire, pdf.js and qpdf agree on them.
+- **WASM size:** +21.2 KB, 2,034,427 → 2,055,632 bytes, about 41.5 KB under 2 MiB. The first build was +28.6 KB. Removing a name went through `BTreeMap::remove`, whose rebalancing code was about 5 KB for this map type; the map is now rebuilt with `extend`. The JS calls also no longer go through the full attachment list to find a name or an object.
+- **Not yet:** attachments on pages (`/AF` on pages and annotations other than `/FileAttachment`), adding file attachment annotations, collections (portfolios, `/Collection`), and merge's name renaming applied to `add_attachment`.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

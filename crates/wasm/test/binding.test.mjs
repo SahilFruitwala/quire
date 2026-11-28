@@ -412,6 +412,40 @@ test("page labels: read, label, set (#131)", () => {
   throwsCode(() => pdf.setPageLabels([{ page: 0, colour: 1 }]), "invalid-argument");
 });
 
+test("attachments: list, extract, add, remove (#132)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Names <</EmbeddedFiles <</Names [(a.txt) 4 0 R]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [6 0 R]>>",
+    "<</Type /Filespec /F (a.txt) /Desc (first) /EF <</F 5 0 R>>>>",
+    "<</Type /EmbeddedFile /Subtype /text#2Fplain /Params <</Size 2>> /Length 2>>\nstream\nhi\nendstream",
+    "<</Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] /FS <</F (pin.dat) /EF <</F 7 0 R>>>>>>",
+    "<</Length 1>>\nstream\nZ\nendstream",
+  ]));
+  assert.deepEqual(pdf.attachments, [
+    { kind: "embedded", name: "a.txt", fileName: "a.txt", description: "first", mime: "text/plain", size: 2, embedded: true },
+    { kind: "annotation", page: 0, id: 6, name: "pin.dat", fileName: "pin.dat", embedded: true },
+  ]);
+  assert.equal(new TextDecoder().decode(pdf.attachment("a.txt")), "hi");
+  assert.deepEqual(Array.from(pdf.attachment(pdf.attachments[1])), [90]);
+
+  pdf.addAttachment("日本.csv", new TextEncoder().encode("x,y"), { mime: "text/csv", modified: new Date("2024-02-03T04:05:06Z"), relationship: "Data" });
+  using back = Pdf.open(pdf.save());
+  const csv = back.attachments.find((a) => a.name === "日本.csv");
+  assert.deepEqual(csv, { kind: "embedded", name: "日本.csv", fileName: "日本.csv", mime: "text/csv", size: 3, modified: "2024-02-03T04:05:06Z", relationship: "Data", embedded: true });
+  assert.equal(new TextDecoder().decode(back.attachment(csv)), "x,y");
+  back.removeAttachment("a.txt");
+  back.removeAttachment("日本.csv");
+  assert.deepEqual(back.attachments.map((a) => a.kind), ["annotation"]);
+
+  throwsCode(() => pdf.attachment("nope"), "invalid-argument");
+  throwsCode(() => pdf.removeAttachment("nope"), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("", new Uint8Array(1)), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { mime: "csv" }), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { modified: "soon" }), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { colour: 1 }), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

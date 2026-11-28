@@ -91,6 +91,9 @@ jobs:
       - name: Page labels gate (D102)
         run: node labels.mjs
         working-directory: tests/harness
+      - name: Attachments gate (D103)
+        run: node attachments.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

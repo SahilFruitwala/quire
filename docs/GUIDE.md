@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -337,6 +337,18 @@ pdf.setPageLabels([
 ```
 
 A range runs from its `page` (0-based) to the next range. `style` is `"D"` (1, 2), `"R"` (I, II), `"r"` (i, ii), `"A"` (A … Z, AA) or `"a"`; leave it out for the prefix alone. `start` is the first page's number (default 1). The first range must start at page 0, and `[]` removes the labels. Labels are by page index, so set them again after deleting or reordering pages.
+
+### Attachments
+
+```js
+for (const a of pdf.attachments) console.log(a.kind, a.name, a.size);
+const bytes = pdf.attachment("invoice.xml");      // Uint8Array; or pass an entry of pdf.attachments
+pdf.addAttachment("data.csv", csvBytes, { mime: "text/csv", description: "Raw data", modified: new Date() });
+pdf.addAttachment("source.xml", xml, { relationship: "Source" });   // also listed in /AF (PDF/A-3)
+pdf.removeAttachment("data.csv");
+```
+
+`kind` is `"embedded"` (the document's embedded files, by name), `"annotation"` (a paper-clip annotation on a page: `page` and `id`) or `"associated"` (listed only in the catalog's `/AF`: `id`). `addAttachment` replaces an embedded file of the same name; `removeAttachment` removes embedded files only. `embedded: false` marks a reference to an outside file, which has no bytes to extract.
 
 ### Encrypted files
 

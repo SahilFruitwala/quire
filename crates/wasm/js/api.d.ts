@@ -150,6 +150,14 @@ export class Pdf implements Disposable {
   pageLabel(page: number): string;
   /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
   setPageLabels(ranges: PageLabelRangeInput[]): void;
+  /** Embedded files, file attachment annotations and catalog associated files. */
+  readonly attachments: AttachmentInfo[];
+  /** An attachment's bytes, by embedded-file name or by an entry of `attachments`. */
+  attachment(ref: string | AttachmentInfo | { page?: number; id: number }): Uint8Array;
+  /** Embed a file, replacing an embedded file of the same name. */
+  addAttachment(name: string, data: Uint8Array | ArrayBuffer, opts?: AttachmentOptions): void;
+  /** Remove an embedded file and its `/AF` entry. */
+  removeAttachment(name: string): void;
   /**
    * Set a form field and regenerate its appearance. Text fields and combo
    * boxes take a string, check boxes a boolean, radio groups the option
@@ -641,6 +649,40 @@ export interface PageLabelRangeInput {
   style?: PageLabelRange["style"];
   prefix?: string;
   start?: number;
+}
+
+/** An attached file (#132). */
+export interface AttachmentInfo {
+  /** "embedded": the document's embedded files; "annotation": a file attachment annotation; "associated": only in the catalog's /AF. */
+  kind: "embedded" | "annotation" | "associated";
+  /** The embedded-file name, or the file name for other kinds. */
+  name: string;
+  fileName: string;
+  /** For "annotation": its page (0-based). */
+  page?: number;
+  /** For "annotation" and "associated": an object number. */
+  id?: number;
+  description?: string;
+  mime?: string;
+  /** The size the file states (bytes). */
+  size?: number;
+  /** ISO 8601. */
+  created?: string;
+  modified?: string;
+  /** /AFRelationship: "Source", "Data", "Alternative", "Supplement", "Unspecified", … */
+  relationship?: string;
+  /** False for a reference to an outside file, which has no bytes here. */
+  embedded: boolean;
+}
+
+/** Options for `addAttachment`. */
+export interface AttachmentOptions {
+  description?: string;
+  /** MIME type, e.g. "text/csv". */
+  mime?: string;
+  modified?: Date | string;
+  /** Also lists the file in the catalog's /AF (PDF/A-3). */
+  relationship?: string;
 }
 
 /** Options for `pageText` and `textPage` (#126). */

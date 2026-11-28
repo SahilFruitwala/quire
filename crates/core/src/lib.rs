@@ -2,6 +2,7 @@
 
 mod agl;
 pub mod annots;
+pub mod attachments;
 mod ccitt;
 pub mod cms;
 mod compress;
@@ -50,6 +51,7 @@ pub mod writer;
 pub mod xref;
 
 pub use annots::{AnnotKind, Annotation, Point};
+pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
 pub use content::Rect;
 pub use create::{ImagesOptions, PageSize, images_to_pdf};

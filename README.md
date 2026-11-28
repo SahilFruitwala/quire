@@ -12,7 +12,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Area | Capabilities |
 |---|---|
 | Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages |
-| Writing | Images → PDF (JPEG, PNG), place images, fill form fields, add annotations, list, add and delete links, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
+| Writing | Images → PDF (JPEG, PNG), place images, fill form fields, add annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
