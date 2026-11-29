@@ -1412,7 +1412,8 @@ Decided 2026-11-28. The outline, links, page label, attachment and annotation ga
   | annotations | 36.6 s | 7.3 s | 5.0 s |
 
   Coverage and results are the same in every gate. The one extra skip in some gates is a file pdf.js can't open, which those gates didn't load before. The annotations gate's 6 "listed by Quire only" on tiers A + B are now 0, because pdf.js lists hidden annotations too. Tiers A + B take 1.5–3.5 s per gate.
-- **Not changed:** the corpus, render, redaction and text gates (D19, D51, D52, D98), which compare renders and text and use pdf.js differently.
+- **Text gate (D98):** pdf.js `getTextContent` comes from `reference.mjs` too (kind `text`; the loader now passes pdf.js's CMaps for every kind). On tiers A + B it went from 35.0 s to 4.8 s cold and 2.5 s warm, with identical results (1,069 pass, 41 known, 43 skipped, same means). Tier C is identical to D98 (13,982 of 14,814 pages pass); its time is now mostly Quire's own best-of-3 timing.
+- **Not changed:** the corpus, render and redaction gates (D19, D62, D52). They compare pixels, and caching pdf.js renders would need images on disk. The render gate takes 19 s on tiers A + B.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

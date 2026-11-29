@@ -15,6 +15,7 @@
 //   labels       { numPages, labels: string[] | null }
 //   attachments  { numPages, embedded: [[name, { filename, description, sha, size }]],
 //                  annots: [{ page, filename, sha, size }] }   (bytes as SHA-256)
+//   text         { numPages, pages: [string | null] }   (getTextContent; null: page unreadable)
 //   annotations  { numPages, pages: [[[objnum, { subtype, rect, contents, author, color, popup, replyTo }]]] }
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
@@ -37,6 +38,8 @@ export async function load(data) {
     return await getDocument({
       data,
       verbosity: VerbosityLevel.ERRORS,
+      cMapUrl: join(pdfjsDir, "cmaps/"),
+      cMapPacked: true,
       standardFontDataUrl: join(pdfjsDir, "standard_fonts/"),
       isEvalSupported: false,
     }).promise;
@@ -142,6 +145,17 @@ const EXTRACT = {
       }
     }
     return { embedded, annots };
+  },
+
+  async text(doc) {
+    const pages = [];
+    for (let i = 0; i < doc.numPages; i++) {
+      try {
+        const tc = await (await doc.getPage(i + 1)).getTextContent();
+        pages.push(tc.items.map((it) => (it.str ?? "") + (it.hasEOL ? "\n" : "")).join(""));
+      } catch { pages.push(null); }
+    }
+    return { pages };
   },
 
   async annotations(doc) {
