@@ -921,6 +921,21 @@ test("placeImage draws an image into the page, or as a stamp annotation", () => 
   throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
 });
 
+test("pageText dehyphenate joins words broken across lines (D106)", () => {
+  const content = "BT /F1 10 Tf 20 150 Td (an exam-) Tj 0 -12 Td (ple. See-) Tj 0 -12 Td (Also) Tj ET";
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources <</Font <</F1 5 0 R>>>>>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+  ]));
+  assert.equal(pdf.pageText(0), "an exam-\nple. See-\nAlso\n\n");
+  assert.equal(pdf.pageText(0, { dehyphenate: true }), "an example. See-\nAlso\n\n");
+  throwsCode(() => pdf.pageText(0, { dehyphenate: 1 }), "invalid-argument");
+  throwsCode(() => pdf.pageText(0, { dehyphenate: true, format: "html" }), "invalid-argument");
+});
+
 test("pageText and textPage extract text with layout and boxes (#126)", () => {
   using pdf = Pdf.open(corpus("fonts-truetype-simple.pdf"));
   assert.equal(pdf.pageText(0), "Hello World café\n\n");

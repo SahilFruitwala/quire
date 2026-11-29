@@ -440,6 +440,7 @@ How text is assembled:
 - Text drawn twice at almost the same place (fake bold) is kept once; `{ dedupe: false }` keeps every copy.
 - Ligatures such as ﬁ are spelled out (`f`, `i`, sharing the ligature's box); `{ ligatures: true }` keeps them. Accents that TeX draws over a letter become combining marks after it.
 - Blocks are ordered by layout: columns left to right where whitespace separates paragraphs, otherwise top to bottom; vertical writing reads its columns right to left. `{ readingOrder: false }` keeps blocks in the order the content draws them.
+- `{ dehyphenate: true }` (plain text only) joins words broken across lines: a line ending in a soft hyphen, or in a hyphen after a letter with the next line starting lowercase, loses the hyphen and its line break (`exam-` / `ple` → `example`). Hyphens in URLs and addresses stay. A compound broken at its own hyphen (`self-` / `deception`) is joined too. Lines, characters and boxes don't change; in Rust it's `TextPage::text_dehyphenated()`.
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
 

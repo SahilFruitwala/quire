@@ -1220,7 +1220,7 @@ impl RawPdf {
         dedupe: bool,
         ligatures: bool,
         reading_order: bool,
-        html: bool,
+        format: u8,
     ) -> Result<String, JsValue> {
         let o = TextOptions {
             dedupe,
@@ -1228,7 +1228,12 @@ impl RawPdf {
             reading_order,
         };
         let t = self.doc.page_text(page as usize, &o).map_err(js_err)?;
-        Ok(if html { t.to_html() } else { t.text() })
+        // 0 plain text, 1 HTML, 2 plain text dehyphenated (D106).
+        Ok(match format {
+            1 => t.to_html(),
+            2 => t.text_dehyphenated(),
+            _ => t.text(),
+        })
     }
 
     /// Matches of `query` on page `page` (#127), flattened: for each

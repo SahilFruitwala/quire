@@ -923,14 +923,18 @@ export class Pdf {
    * `dedupe` (default true) keeps text drawn twice over itself (fake bold)
    * once; `ligatures` (default false) keeps ﬁ-style ligature characters
    * instead of spelling them out; `readingOrder` (default true) orders
-   * blocks by layout (columns) instead of the order the content draws them.
+   * blocks by layout (columns) instead of the order the content draws them;
+   * `dehyphenate` (default false, plain text only) joins words broken
+   * across lines with a hyphen (D106).
    */
   pageText(page, opts = {}) {
     const r = this.#live();
-    const a = textArgs(page, opts, "pageText takes { format?, dedupe?, ligatures?, readingOrder? }");
+    const a = textArgs(page, opts, "pageText takes { format?, dedupe?, ligatures?, readingOrder?, dehyphenate? }");
     const format = opts.format ?? "text";
     if (format !== "text" && format !== "html") throw invalid('format must be "text" or "html"');
-    return call(() => r.pageText(...a, format === "html"));
+    if (opts.dehyphenate !== undefined && typeof opts.dehyphenate !== "boolean") throw invalid("dehyphenate must be true or false");
+    if (opts.dehyphenate && format === "html") throw invalid("dehyphenate applies to plain text only");
+    return call(() => r.pageText(...a, format === "html" ? 1 : opts.dehyphenate ? 2 : 0));
   }
 
   /**

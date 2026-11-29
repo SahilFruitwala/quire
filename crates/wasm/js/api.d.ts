@@ -274,7 +274,10 @@ export class Pdf implements Disposable {
    * span as on the page (#127). Throws
    * `invalid-argument` for an index out of range.
    */
-  pageText(page: number, opts?: TextOptions & { format?: "text" | "html" }): string;
+  pageText(
+    page: number,
+    opts?: TextOptions & { format?: "text" | "html"; /** Join words broken across lines with a hyphen (plain text only, D106). Default false. */ dehyphenate?: boolean },
+  ): string;
   /**
    * Find `query` (#127): case-insensitive unless `caseSensitive`;
    * whitespace and line breaks match a space; a hyphen ending a line is

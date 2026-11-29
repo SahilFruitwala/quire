@@ -1415,5 +1415,20 @@ Decided 2026-11-28. The outline, links, page label, attachment and annotation ga
 - **Text gate (D98):** pdf.js `getTextContent` comes from `reference.mjs` too (kind `text`; the loader now passes pdf.js's CMaps for every kind). On tiers A + B it went from 35.0 s to 4.8 s cold and 2.5 s warm, with identical results (1,069 pass, 41 known, 43 skipped, same means). Tier C is identical to D98 (13,982 of 14,814 pages pass); its time is now mostly Quire's own best-of-3 timing.
 - **Not changed:** the corpus, render and redaction gates (D19, D62, D52). They compare pixels, and caching pdf.js renders would need images on disk. The render gate takes 19 s on tiers A + B.
 
+## D106 — Dehyphenated plain text
+Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a line-end hyphen as optional.
+- **API:** `TextPage::text_dehyphenated()`, and `pdf.pageText(page, { dehyphenate: true })` in JS (plain text only; with `format: "html"` it's an error). It's off by default, so plain text and the text gate are unchanged.
+- **Rule:** within a block, a line's last non-space character is checked with the next line's first:
+  - **Soft hyphen** (U+00AD): always joined.
+  - **Hyphen** (`-`, U+2010): joined when a letter comes before it, the next line starts with a lowercase letter, and the word before it has no `/`, `@` or `:` (a URL, path or address).
+  - **Joining** drops the hyphen, the line break and the next line's leading spaces.
+- **Only the plain text changes.** Lines, characters, quads, JSON, HTML and search stay as they are, so a hyphen still has its box.
+- **Size:** `char::is_lowercase` and `is_alphabetic` brought in Unicode tables nothing else uses: +5 KB. Instead, "lowercase" means ASCII `a`–`z`, or a character below U+2000 (the cased scripts) that lowercases to itself, using the `to_lowercase` table search already has. "A letter" means an ASCII letter or any non-ASCII character. The WASM went from 2,055,833 to 2,058,033 bytes (+2.2 KB).
+- **Corpus check** (tier C, 16,248 pages):
+  - **Safety:** 2,913 pages change. 16,015 hyphens are removed, and nothing else: every page's non-space characters are the same apart from the hyphens taken out.
+  - **Against MuPDF 1.28.6** (`get_text` with `TEXT_DEHYPHENATE`), word F1 on those pages rises from 0.9671 to 0.9862. It's closer to MuPDF on 2,568 pages and further on 345.
+  - **The further ones:** mostly compounds broken at their own hyphen (`self-` / `deception`, `non-` / `dominant`), which MuPDF leaves split and Quire joins. 16 words are ones MuPDF writes with the hyphen kept. The `/ @ :` rule came from a URL (`one-` / `way`); it removed 177 joins.
+- **Not done:** telling compounds from broken words needs a dictionary per language.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
