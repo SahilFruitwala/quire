@@ -1429,6 +1429,7 @@ Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a li
   - **Against MuPDF 1.28.6** (`get_text` with `TEXT_DEHYPHENATE`), word F1 on those pages rises from 0.9671 to 0.9862. It's closer to MuPDF on 2,568 pages and further on 345.
   - **The further ones:** mostly compounds broken at their own hyphen (`self-` / `deception`, `non-` / `dominant`), which MuPDF leaves split and Quire joins. 16 words are ones MuPDF writes with the hyphen kept. The `/ @ :` rule came from a URL (`one-` / `way`); it removed 177 joins.
 - **Not done:** telling compounds from broken words needs a dictionary per language.
+- **Right-to-left reordering (D98's other gap) waits:** only 13 of tier C's 16,248 pages (4 files) have 20 or more Hebrew or Arabic characters. A bidi step (UAX #9 classes and runs) would spend WASM room the CJK data (#125) and later features need, for very few pages. It's worth doing when a user or a corpus needs it.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
