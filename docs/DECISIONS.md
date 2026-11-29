@@ -1452,6 +1452,16 @@ Decided 2026-11-29. Amends D66's "Not yet" on CJK text without `/ToUnicode`.
   - **Tiers A + B:** 1,070 pass, 40 known (VerticalText now passes and is off the known list), 43 skipped.
   - **Tier C:** 13,988 of 14,814 pages pass (was 13,982); mean chars 0.989 → 0.990, words 0.975 → 0.976.
   - **The 98 affected tier-C pages:** chars 0.860 → 0.996, words 0.846 → 0.961, 6 more pass. The 19 still failing are failing on words: CJK has no spaces, and the engines break runs differently. Repeated lines also count, since pdf.js keeps them and Quire's dedupe (D98) doesn't.
+- **Against MuPDF 1.29.0** (PyMuPDF 1.28.0, black box, D7), on the 22 tier-C pages whose text changed, scored as the text gate scores pdf.js: chars 0.361 → 0.991 and words 0.306 → 0.744, where pdf.js scores 0.999 and 0.755. The character gap is Adobe's current map against older JIS mappings (73 × `−` U+2212 and `〜` U+301C, where MuPDF and pdf.js give `-` and `~`) and repeated lines (D98's dedupe). pdf.js's words are closer to MuPDF's on 13 pages, Quire's on 6.
+- **Vertical letter-spacing:** in tier C only 0000935 changes without maps. Its letter-spaced vertical names (wide `Tc`) now get spaces (`旭 電 工 株 式 会 社`), as pdf.js gives them. Before, its font's tall boxes hid the spacing.
+- **Speed** (`text_page`, open + every page, best of 3 per run, interleaved with master, median of rounds; ±5% is noise per D70):
+  | Corpus | master | no maps | maps registered |
+  |---|---|---|---|
+  | Tier A (25 files, 5 rounds) | 8.9 ms | +0.4% | −1.6% |
+  | Tier B (255 files, 5 rounds) | 518 ms | +2.4% | +1.9% |
+  | Tier C (1,000 files, 3 rounds) | 37.3 s | +0.3% | +2.6% (same minimum) |
+
+  Outputs match master except VerticalText, 0000935 and, with maps, the 11 CJK files. `bench.mjs` (WASM, 280 files, 15 rounds, no maps): open +1.3%, render +0.3%, redact +0.8%, byte-identical output.
 - **Fuzzing:** the `text` target registers a small Japan1 map for its second and third passes, and its input as a map for the third. Seeded with tier A, VerticalText and `Adobe-Japan1-UCS2`, it ran 4,410 times over 120 s, reaching 8.9k edges, with no crashes.
 - **Size:** built here with binaryen 132, WASM 2,059,331 → 2,065,106 bytes (+5.8 KB: the registry, lookup and binding, and the vertical-gap change), about 32 KB under D6's 2 MiB. An `Arc::make_mut` registry, a JSON listing of collections and two error strings cost about 3 KB more and were cut.
 
