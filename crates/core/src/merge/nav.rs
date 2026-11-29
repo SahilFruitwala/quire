@@ -62,7 +62,7 @@ pub(crate) fn named_dests(src: &Document) -> BTreeMap<Vec<u8>, Vec<Object>> {
 
 /// Every (key, value) pair of a name tree, in tree order (at most
 /// `MAX_NAMES`; loops and shared nodes visited once, depth capped).
-pub(super) fn name_tree(src: &Document, root: &Object) -> Vec<(Vec<u8>, Object)> {
+pub(crate) fn name_tree(src: &Document, root: &Object) -> Vec<(Vec<u8>, Object)> {
     let mut out = Vec::new();
     let mut stack = vec![(root.clone(), 0u32)];
     let mut seen = BTreeSet::new();
@@ -492,7 +492,7 @@ pub(super) fn write_outline_root(out: &mut Document, tops: Vec<TopItem>) -> Resu
 
 /// Build a name tree (sorted keys) for `/Names /Dests`: one node for up to
 /// [`NAME_LEAF`] entries, otherwise a root over leaves with `/Limits`.
-pub(super) fn write_name_tree(
+pub(crate) fn write_name_tree(
     out: &mut Document,
     entries: BTreeMap<Vec<u8>, Object>,
 ) -> Result<Option<ObjId>> {

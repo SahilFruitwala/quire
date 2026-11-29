@@ -14,7 +14,10 @@ use quire_pdf::{
     MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
     SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
 };
-use quire_pdf::{FontSet, FontSlot, PixelFormat, RenderCache, RenderOptions};
+use quire_pdf::{AttachOptions, AttachmentSource};
+use quire_pdf::{
+    FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
+};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -293,36 +296,11 @@ impl RawPdf {
             while path.len() > level {
                 close(&mut path, &mut tops);
             }
-            let num = |k: usize| {
-                let x = nums[i * 4 + k];
-                (!x.is_nan()).then_some(x)
-            };
-            let req =
-                |k: usize| num(k).ok_or_else(|| bad("FitR needs left, bottom, right and top"));
             let target = match kinds[i] {
                 0 => OutlineTarget::None,
                 1 => OutlineTarget::Page {
                     page: pages[i] as usize,
-                    view: match views[i] {
-                        0 => View::Xyz {
-                            left: num(0),
-                            top: num(1),
-                            zoom: num(2),
-                        },
-                        1 => View::Fit,
-                        2 => View::FitH { top: num(0) },
-                        3 => View::FitV { left: num(0) },
-                        4 => View::FitR {
-                            left: req(0)?,
-                            bottom: req(1)?,
-                            right: req(2)?,
-                            top: req(3)?,
-                        },
-                        5 => View::FitB,
-                        6 => View::FitBH { top: num(0) },
-                        7 => View::FitBV { left: num(0) },
-                        _ => return Err(bad("unknown outline view")),
-                    },
+                    view: view_of(views[i], nums.get(i * 4..i * 4 + 4).unwrap_or(&[]))?,
                 },
                 2 => OutlineTarget::Uri(uris[i].clone()),
                 3 => OutlineTarget::Other,
@@ -353,6 +331,400 @@ impl RawPdf {
             close(&mut path, &mut tops);
         }
         self.doc_mut()?.set_outline(&tops).map_err(js_err)
+    }
+
+    /// The links of page `page` as a JSON array (#130): `{ id?, rect,
+    /// … }` with the target fields of `outlineJson`.
+    #[wasm_bindgen(js_name = linksJson)]
+    pub fn links_json(&self, page: u32) -> Result<String, JsValue> {
+        let links = self.doc.links(page as usize).map_err(js_err)?;
+        let mut s = String::from("[");
+        for (i, l) in links.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('{');
+            if let Some(id) = l.id {
+                let _ = write!(s, "\"id\":{},", id.num);
+            }
+            let [a, b, c, d] = l.rect;
+            let _ = write!(s, "\"rect\":[{a},{b},{c},{d}]");
+            target_json(&mut s, &l.target);
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Add a link (#130) to page `dest` with `view` and `nums` (as in
+    /// `setOutline`), or to `uri` when given. Returns its object number.
+    #[wasm_bindgen(js_name = addLink)]
+    pub fn add_link(
+        &mut self,
+        page: u32,
+        rect: Vec<f64>,
+        dest: u32,
+        view: u8,
+        nums: Vec<f64>,
+        uri: Option<String>,
+    ) -> Result<u32, JsValue> {
+        let [a, b, c, d] = rect[..] else {
+            return Err(js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "rect is [x0, y0, x1, y1]".to_string(),
+            )));
+        };
+        let target = match uri {
+            Some(u) => OutlineTarget::Uri(u),
+            None => OutlineTarget::Page {
+                page: dest as usize,
+                view: view_of(view, &nums)?,
+            },
+        };
+        self.doc_mut()?
+            .add_link(page as usize, [a, b, c, d], &target)
+            .map(|id| id.num)
+            .map_err(js_err)
+    }
+
+    /// Delete link `id` (an object number from `linksJson`) from `page`.
+    #[wasm_bindgen(js_name = deleteLink)]
+    pub fn delete_link(&mut self, page: u32, id: u32) -> Result<(), JsValue> {
+        let found = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .delete_link(page as usize, found)
+            .map_err(js_err)
+    }
+
+    /// A named destination as `{"page":…,"view":{…}}`, or `undefined`.
+    #[wasm_bindgen(js_name = destinationJson)]
+    pub fn destination_json(&self, name: &str) -> Option<String> {
+        let (page, view) = self.doc.named_destination(name.as_bytes())?;
+        // `target_json` writes `,"page":…`: drop its leading comma.
+        let mut s = String::new();
+        target_json(&mut s, &OutlineTarget::Page { page, view });
+        s.replace_range(..1, "{");
+        s.push('}');
+        Some(s)
+    }
+
+    /// Page label ranges as JSON (#131): `[{ page, style?, prefix?,
+    /// start }]`.
+    #[wasm_bindgen(js_name = pageLabelsJson)]
+    pub fn page_labels_json(&self) -> String {
+        let mut s = String::from("[");
+        for (i, r) in self.doc.page_label_ranges().iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"page\":{}", r.start);
+            if let Some(st) = r.style {
+                let _ = write!(s, ",\"style\":\"{}\"", st.name());
+            }
+            if !r.prefix.is_empty() {
+                s.push_str(",\"prefix\":");
+                json_str(&mut s, &r.prefix);
+            }
+            let _ = write!(s, ",\"start\":{}}}", r.first);
+        }
+        s.push(']');
+        s
+    }
+
+    /// The label of page `page` (0-based).
+    #[wasm_bindgen(js_name = pageLabel)]
+    pub fn page_label(&self, page: u32) -> Result<String, JsValue> {
+        self.doc.page_label(page as usize).map_err(js_err)
+    }
+
+    /// Replace the page labels: per range its first page, style (`D`, `R`,
+    /// `r`, `A`, `a`, or empty for none), prefix and first number.
+    #[wasm_bindgen(js_name = setPageLabels)]
+    pub fn set_page_labels(
+        &mut self,
+        pages: Vec<u32>,
+        styles: Vec<String>,
+        prefixes: Vec<String>,
+        starts: Vec<u32>,
+    ) -> Result<(), JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+        if styles.len() != pages.len()
+            || prefixes.len() != pages.len()
+            || starts.len() != pages.len()
+        {
+            return Err(bad("page label arrays differ in length"));
+        }
+        let mut ranges = Vec::with_capacity(pages.len());
+        for (((page, style), prefix), first) in
+            pages.into_iter().zip(styles).zip(prefixes).zip(starts)
+        {
+            let mut r = PageLabelRange::new(
+                page as usize,
+                match style.as_str() {
+                    "" => None,
+                    n => Some(
+                        LabelStyle::from_name(n.as_bytes())
+                            .ok_or_else(|| bad("unknown page label style"))?,
+                    ),
+                },
+            );
+            r.prefix = prefix;
+            r.first = first;
+            ranges.push(r);
+        }
+        self.doc_mut()?.set_page_labels(&ranges).map_err(js_err)
+    }
+
+    /// Attachments as JSON (#132): `[{ kind, name, fileName, page?, id?,
+    /// description?, mime?, size?, created?, modified?, relationship?,
+    /// embedded }]`.
+    #[wasm_bindgen(js_name = attachmentsJson)]
+    pub fn attachments_json(&self) -> Result<String, JsValue> {
+        let list = self.doc.attachments().map_err(js_err)?;
+        let mut s = String::from("[");
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"kind\":");
+            match &a.source {
+                AttachmentSource::Annotation { page, id } => {
+                    let _ = write!(s, "\"annotation\",\"page\":{page},\"id\":{}", id.num);
+                }
+                AttachmentSource::Associated(id) => {
+                    let _ = write!(s, "\"associated\",\"id\":{}", id.num);
+                }
+                _ => s.push_str("\"embedded\""),
+            }
+            for (k, v) in [
+                ("name", Some(&a.name)),
+                ("fileName", Some(&a.file_name)),
+                ("description", a.description.as_ref()),
+                ("mime", a.mime.as_ref()),
+                ("created", a.created.as_ref()),
+                ("modified", a.modified.as_ref()),
+                ("relationship", a.relationship.as_ref()),
+            ] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":");
+                    json_str(&mut s, v);
+                }
+            }
+            if let Some(n) = a.size {
+                let _ = write!(s, ",\"size\":{n}");
+            }
+            let _ = write!(s, ",\"embedded\":{}}}", a.embedded);
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// An attachment's bytes: by `name` (an `/EmbeddedFiles` entry), or by
+    /// `id` and `page` (an annotation), or by `id` alone (an associated
+    /// file; `page` is `u32::MAX`).
+    #[wasm_bindgen(js_name = attachmentData)]
+    pub fn attachment_data(
+        &self,
+        name: Option<String>,
+        page: u32,
+        id: u32,
+    ) -> Result<Vec<u8>, JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        let source = match name {
+            Some(n) => AttachmentSource::Embedded(self.doc.embedded_key(&n).unwrap_or_default()),
+            None if page == u32::MAX => AttachmentSource::Associated(id),
+            None => AttachmentSource::Annotation {
+                page: page as usize,
+                id,
+            },
+        };
+        self.doc.attachment_data(&source).map_err(js_err)
+    }
+
+    /// Embed `data` as attachment `name` (#132), replacing one of that name.
+    #[wasm_bindgen(js_name = addAttachment)]
+    pub fn add_attachment(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        description: Option<String>,
+        mime: Option<String>,
+        modified: Option<String>,
+        relationship: Option<String>,
+    ) -> Result<(), JsValue> {
+        let mut o = AttachOptions::default();
+        o.description = description;
+        o.mime = mime;
+        o.modified = modified;
+        o.relationship = relationship;
+        self.doc_mut()?
+            .add_attachment(name, data, &o)
+            .map_err(js_err)
+    }
+
+    /// Remove the embedded file `name` (#132).
+    #[wasm_bindgen(js_name = removeAttachment)]
+    pub fn remove_attachment(&mut self, name: &str) -> Result<(), JsValue> {
+        self.doc_mut()?.remove_attachment(name).map_err(js_err)
+    }
+
+    /// The annotations of page `page` as JSON (#135); see `api.js`.
+    #[wasm_bindgen(js_name = annotationsJson)]
+    pub fn annotations_json(&self, page: u32) -> Result<String, JsValue> {
+        let list = self.doc.annotations(page as usize).map_err(js_err)?;
+        let mut s = String::from("[");
+        let nums = |s: &mut String, v: &[f64]| {
+            s.push('[');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{x}");
+            }
+            s.push(']');
+        };
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"id\":{},\"subtype\":", a.id.num);
+            json_str(&mut s, &a.subtype);
+            s.push_str(",\"rect\":");
+            nums(&mut s, &a.rect);
+            let _ = write!(s, ",\"flags\":{}", a.flags);
+            for (k, v) in [
+                ("contents", &a.contents),
+                ("author", &a.author),
+                ("modified", &a.modified),
+                ("created", &a.created),
+            ] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":");
+                    json_str(&mut s, v);
+                }
+            }
+            for (k, v) in [("popup", a.popup), ("replyTo", a.reply_to)] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{k}\":{}", v.num);
+                }
+            }
+            if let Some(m) = &a.annotation {
+                // Flat numbers and per-stroke counts; `api.js` shapes them
+                // as `addAnnotation` takes them (JS costs no WASM).
+                let mut geom: Vec<f64> = Vec::new();
+                let mut lens: Vec<usize> = Vec::new();
+                let mut flat = |p: &[(f64, f64)]| geom.extend(p.iter().flat_map(|(x, y)| [*x, *y]));
+                let ty = match &m.kind {
+                    AnnotKind::Note(p) => {
+                        flat(&[*p]);
+                        "note"
+                    }
+                    AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
+                        q.iter().for_each(|q| flat(q));
+                        match &m.kind {
+                            AnnotKind::Highlight(_) => "highlight",
+                            AnnotKind::Underline(_) => "underline",
+                            _ => "strikeout",
+                        }
+                    }
+                    AnnotKind::Ink(paths) => {
+                        for p in paths {
+                            flat(p);
+                            lens.push(p.len());
+                        }
+                        "ink"
+                    }
+                    AnnotKind::Square(r) => {
+                        flat(&[(r[0], r[1]), (r[2], r[3])]);
+                        "square"
+                    }
+                    AnnotKind::Circle(r) => {
+                        flat(&[(r[0], r[1]), (r[2], r[3])]);
+                        "circle"
+                    }
+                    AnnotKind::Line(a, b) => {
+                        flat(&[*a, *b]);
+                        "line"
+                    }
+                    AnnotKind::Polygon(p) => {
+                        flat(p);
+                        "polygon"
+                    }
+                    AnnotKind::PolyLine(p) => {
+                        flat(p);
+                        "polyline"
+                    }
+                    AnnotKind::FreeText { rect, text, size } => {
+                        flat(&[(rect[0], rect[1]), (rect[2], rect[3])]);
+                        s.push_str(",\"text\":");
+                        json_str(&mut s, text);
+                        let _ = write!(s, ",\"fontSize\":{size}");
+                        "freetext"
+                    }
+                };
+                let _ = write!(s, ",\"type\":\"{ty}\",\"geom\":");
+                nums(&mut s, &geom);
+                if !lens.is_empty() {
+                    let l: Vec<f64> = lens.iter().map(|n| *n as f64).collect();
+                    s.push_str(",\"lens\":");
+                    nums(&mut s, &l);
+                }
+                s.push_str(",\"color\":");
+                nums(&mut s, &m.color);
+                if let Some(f) = m.fill {
+                    s.push_str(",\"fill\":");
+                    nums(&mut s, &f);
+                }
+                let _ = write!(s, ",\"opacity\":{},\"width\":{}", m.opacity, m.width);
+            }
+            s.push('}');
+        }
+        s.push(']');
+        Ok(s)
+    }
+
+    /// Set an annotation's `/Contents`, `/T` and `/M` (#135); `undefined`
+    /// keeps a field, an empty string removes it.
+    #[wasm_bindgen(js_name = setAnnotationText)]
+    pub fn set_annotation_text(
+        &mut self,
+        page: u32,
+        id: u32,
+        contents: Option<String>,
+        author: Option<String>,
+        modified: Option<String>,
+    ) -> Result<(), JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .set_annotation_text(
+                page as usize,
+                id,
+                contents.as_deref(),
+                author.as_deref(),
+                modified.as_deref(),
+            )
+            .map_err(js_err)
+    }
+
+    /// Delete an annotation with its popup and replies (#135).
+    #[wasm_bindgen(js_name = deleteAnnotation)]
+    pub fn delete_annotation(&mut self, page: u32, id: u32) -> Result<(), JsValue> {
+        let id = ObjId {
+            num: id,
+            generation: 0,
+        };
+        self.doc_mut()?
+            .delete_annotation(page as usize, id)
+            .map_err(js_err)
     }
 
     /// Form fields as a JSON array string (D28).
@@ -538,8 +910,9 @@ impl RawPdf {
         Ok(())
     }
 
-    /// Add an annotation (D32). `geom` holds the kind's numbers flat
-    /// (see `api.js`); `lens` the point count of each ink stroke.
+    /// Add an annotation (D32), or with `update` (an object number) replace
+    /// that annotation (#135). `geom` holds the kind's numbers flat (see
+    /// `api.js`); `lens` the point count of each ink stroke.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addAnnotation)]
     pub fn add_annotation(
@@ -558,6 +931,7 @@ impl RawPdf {
         text: Option<String>,
         size: f64,
         content: bool,
+        update: u32,
     ) -> Result<(), JsValue> {
         let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
         let pts = |g: &[f64]| -> Vec<(f64, f64)> {
@@ -635,7 +1009,13 @@ impl RawPdf {
                 "this Pdf is in use by a pending merge or saveAsync",
             ))
         })?;
-        if content {
+        if update != 0 {
+            let id = ObjId {
+                num: update,
+                generation: 0,
+            };
+            doc.update_annotation(page as usize, id, &a).map_err(js_err)
+        } else if content {
             doc.draw_annotation(page as usize, &a).map_err(js_err)
         } else {
             doc.add_annotation(page as usize, &a)
@@ -840,7 +1220,7 @@ impl RawPdf {
         dedupe: bool,
         ligatures: bool,
         reading_order: bool,
-        html: bool,
+        format: u8,
     ) -> Result<String, JsValue> {
         let o = TextOptions {
             dedupe,
@@ -848,7 +1228,12 @@ impl RawPdf {
             reading_order,
         };
         let t = self.doc.page_text(page as usize, &o).map_err(js_err)?;
-        Ok(if html { t.to_html() } else { t.text() })
+        // 0 plain text, 1 HTML, 2 plain text dehyphenated (D106).
+        Ok(match format {
+            1 => t.to_html(),
+            2 => t.text_dehyphenated(),
+            _ => t.text(),
+        })
     }
 
     /// Matches of `query` on page `page` (#127), flattened: for each
@@ -1411,12 +1796,6 @@ fn json_str(s: &mut String, v: &str) {
 
 /// Outline items as a JSON array (D60).
 fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
-    let opt = |s: &mut String, v: Option<f64>| match v {
-        Some(x) => {
-            let _ = write!(s, "{x}");
-        }
-        None => s.push_str("null"),
-    };
     s.push('[');
     for (i, it) in items.iter().enumerate() {
         if i > 0 {
@@ -1428,46 +1807,7 @@ fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
         }
         s.push_str("\"title\":");
         json_str(s, &it.title);
-        match &it.target {
-            OutlineTarget::Page { page, view } => {
-                let _ = write!(s, ",\"page\":{page},\"view\":{{\"type\":");
-                let (name, keys, vals): (&str, &[&str], [Option<f64>; 4]) = match *view {
-                    View::Xyz { left, top, zoom } => {
-                        ("XYZ", &["left", "top", "zoom"], [left, top, zoom, None])
-                    }
-                    View::Fit => ("Fit", &[], [None; 4]),
-                    View::FitH { top } => ("FitH", &["top"], [top, None, None, None]),
-                    View::FitV { left } => ("FitV", &["left"], [left, None, None, None]),
-                    View::FitR {
-                        left,
-                        bottom,
-                        right,
-                        top,
-                    } => (
-                        "FitR",
-                        &["left", "bottom", "right", "top"],
-                        [Some(left), Some(bottom), Some(right), Some(top)],
-                    ),
-                    View::FitB => ("FitB", &[], [None; 4]),
-                    View::FitBH { top } => ("FitBH", &["top"], [top, None, None, None]),
-                    View::FitBV { left } => ("FitBV", &["left"], [left, None, None, None]),
-                };
-                json_str(s, name);
-                for (k, v) in keys.iter().zip(vals) {
-                    s.push(',');
-                    json_str(s, k);
-                    s.push(':');
-                    opt(s, v);
-                }
-                s.push('}');
-            }
-            OutlineTarget::Uri(u) => {
-                s.push_str(",\"uri\":");
-                json_str(s, u);
-            }
-            OutlineTarget::Other => s.push_str(",\"other\":true"),
-            _ => {}
-        }
+        target_json(s, &it.target);
         let _ = write!(
             s,
             ",\"open\":{},\"bold\":{},\"italic\":{}",
@@ -1481,6 +1821,87 @@ fn outline_items_json(s: &mut String, items: &[OutlineItem]) {
         s.push('}');
     }
     s.push(']');
+}
+
+/// A target's JSON fields, each after a comma: `"page"` and `"view"`,
+/// `"uri"`, or `"other":true`; nothing for no target.
+#[inline(never)]
+fn target_json(s: &mut String, target: &OutlineTarget) {
+    let opt = |s: &mut String, v: Option<f64>| match v {
+        Some(x) => {
+            let _ = write!(s, "{x}");
+        }
+        None => s.push_str("null"),
+    };
+    match target {
+        OutlineTarget::Page { page, view } => {
+            let _ = write!(s, ",\"page\":{page},\"view\":{{\"type\":");
+            let (name, keys, vals): (&str, &[&str], [Option<f64>; 4]) = match *view {
+                View::Xyz { left, top, zoom } => {
+                    ("XYZ", &["left", "top", "zoom"], [left, top, zoom, None])
+                }
+                View::Fit => ("Fit", &[], [None; 4]),
+                View::FitH { top } => ("FitH", &["top"], [top, None, None, None]),
+                View::FitV { left } => ("FitV", &["left"], [left, None, None, None]),
+                View::FitR {
+                    left,
+                    bottom,
+                    right,
+                    top,
+                } => (
+                    "FitR",
+                    &["left", "bottom", "right", "top"],
+                    [Some(left), Some(bottom), Some(right), Some(top)],
+                ),
+                View::FitB => ("FitB", &[], [None; 4]),
+                View::FitBH { top } => ("FitBH", &["top"], [top, None, None, None]),
+                View::FitBV { left } => ("FitBV", &["left"], [left, None, None, None]),
+            };
+            json_str(s, name);
+            for (k, v) in keys.iter().zip(vals) {
+                s.push(',');
+                json_str(s, k);
+                s.push(':');
+                opt(s, v);
+            }
+            s.push('}');
+        }
+        OutlineTarget::Uri(u) => {
+            s.push_str(",\"uri\":");
+            json_str(s, u);
+        }
+        OutlineTarget::Other => s.push_str(",\"other\":true"),
+        _ => {}
+    }
+}
+
+/// A `View` from its kind (0 XYZ, 1 Fit, 2 FitH, 3 FitV, 4 FitR, 5 FitB,
+/// 6 FitBH, 7 FitBV) and four numbers (NaN is null).
+#[inline(never)]
+fn view_of(kind: u8, nums: &[f64]) -> Result<View, JsValue> {
+    let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+    let num = |k: usize| nums.get(k).copied().filter(|x| !x.is_nan());
+    let req = |k: usize| num(k).ok_or_else(|| bad("FitR needs left, bottom, right and top"));
+    Ok(match kind {
+        0 => View::Xyz {
+            left: num(0),
+            top: num(1),
+            zoom: num(2),
+        },
+        1 => View::Fit,
+        2 => View::FitH { top: num(0) },
+        3 => View::FitV { left: num(0) },
+        4 => View::FitR {
+            left: req(0)?,
+            bottom: req(1)?,
+            right: req(2)?,
+            top: req(3)?,
+        },
+        5 => View::FitB,
+        6 => View::FitBH { top: num(0) },
+        7 => View::FitBV { left: num(0) },
+        _ => return Err(bad("unknown view")),
+    })
 }
 
 /// Width, height and channels as little-endian u32s: the 12-byte header

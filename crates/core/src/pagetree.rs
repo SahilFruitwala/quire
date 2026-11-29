@@ -90,7 +90,8 @@ impl Document {
                 }
                 Some(b"Page") => {
                     let mut page = dict.clone();
-                    let mut seen = BTreeSet::from([id]);
+                    let mut seen = BTreeSet::new();
+                    seen.insert(id);
                     let mut parent = dict.get(b"Parent").and_then(Object::as_ref_id);
                     while let Some(pid) = parent {
                         if !seen.insert(pid) {

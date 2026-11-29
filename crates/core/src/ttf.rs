@@ -244,11 +244,8 @@ impl<'a> Font<'a> {
 
     /// `keep` plus glyph 0 and every component they use.
     pub(crate) fn closure(&self, keep: &BTreeSet<u16>) -> BTreeSet<u16> {
-        let mut all: BTreeSet<u16> = keep
-            .iter()
-            .copied()
-            .filter(|g| *g < self.num_glyphs)
-            .collect();
+        let mut all: BTreeSet<u16> = BTreeSet::new();
+        all.extend(keep.iter().copied().filter(|g| *g < self.num_glyphs));
         all.insert(0);
         let mut frontier: Vec<(u16, usize)> = all.iter().map(|g| (*g, 0)).collect();
         while let Some((g, depth)) = frontier.pop() {

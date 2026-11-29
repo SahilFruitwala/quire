@@ -133,6 +133,32 @@ export class Pdf implements Disposable {
   /** Interactive form fields, in form order. */
   readonly fields: Field[];
   /**
+   * The links of a page (0-based), in annotation order. `rect` is in PDF
+   * points, default user space (as `addAnnotation` takes it); named
+   * destinations are resolved to their page.
+   */
+  links(page: number): Link[];
+  /** Add a borderless link to a URI or a page of this document; returns its `id`. */
+  addLink(page: number, spec: LinkInput): number;
+  /** Delete a link by the `id` that `links` gave. */
+  deleteLink(page: number, id: number): void;
+  /** A named destination's page and view, or null if unknown. */
+  destination(name: string): { page: number; view: OutlineView } | null;
+  /** Page label ranges by first page; `[]` when the document has none. */
+  readonly pageLabels: PageLabelRange[];
+  /** A page's label ("iv", "A-3"); without page labels, its page number. */
+  pageLabel(page: number): string;
+  /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
+  setPageLabels(ranges: PageLabelRangeInput[]): void;
+  /** Embedded files, file attachment annotations and catalog associated files. */
+  readonly attachments: AttachmentInfo[];
+  /** An attachment's bytes, by embedded-file name or by an entry of `attachments`. */
+  attachment(ref: string | AttachmentInfo | { page?: number; id: number }): Uint8Array;
+  /** Embed a file, replacing an embedded file of the same name. */
+  addAttachment(name: string, data: Uint8Array | ArrayBuffer, opts?: AttachmentOptions): void;
+  /** Remove an embedded file and its `/AF` entry. */
+  removeAttachment(name: string): void;
+  /**
    * Set a form field and regenerate its appearance. Text fields and combo
    * boxes take a string, check boxes a boolean, radio groups the option
    * name (or `false` to clear), list boxes a string or an array.
@@ -185,6 +211,16 @@ export class Pdf implements Disposable {
    * and no annotation is left (D61).
    */
   addAnnotation(page: number, spec: AnnotationSpec): void;
+  /** A page's annotations (#135); drawn types also carry their `addAnnotation` spec fields. */
+  annotations(page: number): AnnotationInfo[];
+  /**
+   * Change an annotation. Contents, author and date work on any type; geometry,
+   * colours, opacity, width and free text work on the types Quire draws and
+   * regenerate the appearance.
+   */
+  updateAnnotation(page: number, id: number, changes: AnnotationChanges): void;
+  /** Delete an annotation with its popup and replies. Form widgets can't be deleted. */
+  deleteAnnotation(page: number, id: number): void;
   /**
    * Rotate the selected pages clockwise by `degrees` (a multiple of 90;
    * negative turns counter-clockwise), added to each page's current
@@ -238,7 +274,10 @@ export class Pdf implements Disposable {
    * span as on the page (#127). Throws
    * `invalid-argument` for an index out of range.
    */
-  pageText(page: number, opts?: TextOptions & { format?: "text" | "html" }): string;
+  pageText(
+    page: number,
+    opts?: TextOptions & { format?: "text" | "html"; /** Join words broken across lines with a hyphen (plain text only, D106). Default false. */ dehyphenate?: boolean },
+  ): string;
   /**
    * Find `query` (#127): case-insensitive unless `caseSensitive`;
    * whitespace and line breaks match a space; a hyphen ending a line is
@@ -583,6 +622,136 @@ export interface OutlineItemInput {
   italic?: boolean | null;
   color?: [number, number, number] | null;
   children?: OutlineItemInput[] | null;
+}
+
+/** A link annotation (#130). At most one of `page`, `uri` and `other` is set; none means no target. */
+export interface Link {
+  /** The annotation's object number, for `deleteLink`; absent for a link written inline in `/Annots`. */
+  id?: number;
+  /** `[x0, y0, x1, y1]` in PDF points, default user space, x0 ≤ x1 and y0 ≤ y1. */
+  rect: [number, number, number, number];
+  /** Destination page, 0-based. */
+  page?: number;
+  view?: OutlineView;
+  uri?: string;
+  /** An action Quire does not model (remote file, launch, named, JavaScript), or a destination outside this document. */
+  other?: true;
+}
+
+/** A link to add: exactly one of `page` and `uri`. `view` defaults to `Fit`. */
+export interface LinkInput {
+  rect: [number, number, number, number];
+  page?: number;
+  view?: OutlineItemInput["view"];
+  uri?: string;
+}
+
+/** A page label range (#131): pages from `page` (0-based) to the next range. */
+export interface PageLabelRange {
+  page: number;
+  /** "D" 1, 2 · "R" I, II · "r" i, ii · "A" A … Z, AA · "a" a … z, aa; absent: the prefix alone. */
+  style?: "D" | "R" | "r" | "A" | "a";
+  prefix?: string;
+  /** The number of the range's first page, at least 1. */
+  start: number;
+}
+
+/** A page label range to set; `start` defaults to 1. */
+export interface PageLabelRangeInput {
+  page: number;
+  style?: PageLabelRange["style"];
+  prefix?: string;
+  start?: number;
+}
+
+/** An attached file (#132). */
+export interface AttachmentInfo {
+  /** "embedded": the document's embedded files; "annotation": a file attachment annotation; "associated": only in the catalog's /AF. */
+  kind: "embedded" | "annotation" | "associated";
+  /** The embedded-file name, or the file name for other kinds. */
+  name: string;
+  fileName: string;
+  /** For "annotation": its page (0-based). */
+  page?: number;
+  /** For "annotation" and "associated": an object number. */
+  id?: number;
+  description?: string;
+  mime?: string;
+  /** The size the file states (bytes). */
+  size?: number;
+  /** ISO 8601. */
+  created?: string;
+  modified?: string;
+  /** /AFRelationship: "Source", "Data", "Alternative", "Supplement", "Unspecified", … */
+  relationship?: string;
+  /** False for a reference to an outside file, which has no bytes here. */
+  embedded: boolean;
+}
+
+/** Options for `addAttachment`. */
+export interface AttachmentOptions {
+  description?: string;
+  /** MIME type, e.g. "text/csv". */
+  mime?: string;
+  modified?: Date | string;
+  /** Also lists the file in the catalog's /AF (PDF/A-3). */
+  relationship?: string;
+}
+
+/** An annotation as read (#135). */
+export interface AnnotationInfo {
+  /** Object number, for `updateAnnotation` and `deleteAnnotation`. */
+  id: number;
+  /** The PDF subtype: "Highlight", "Link", "Widget", "Stamp", … */
+  subtype: string;
+  /** [x0, y0, x1, y1], PDF user space. */
+  rect: [number, number, number, number];
+  /** /F: 1 invisible, 2 hidden, 4 print, … */
+  flags: number;
+  contents?: string;
+  author?: string;
+  /** ISO 8601. */
+  modified?: string;
+  created?: string;
+  /** Object number of its popup. */
+  popup?: number;
+  /** Object number of the annotation it replies to. */
+  replyTo?: number;
+  /** For drawn types: the `addAnnotation` type and its fields. */
+  type?: AnnotationSpec["type"];
+  at?: [number, number];
+  quads?: number[][];
+  paths?: [number, number][][];
+  from?: [number, number];
+  to?: [number, number];
+  points?: [number, number][];
+  text?: string;
+  fontSize?: number;
+  color?: [number, number, number];
+  fill?: [number, number, number];
+  opacity?: number;
+  width?: number;
+}
+
+/** Fields to change with `updateAnnotation`. */
+export interface AnnotationChanges {
+  contents?: string;
+  author?: string;
+  date?: Date | string;
+  at?: [number, number];
+  quads?: number[][];
+  rects?: [number, number, number, number][];
+  paths?: [number, number][][];
+  rect?: [number, number, number, number];
+  from?: [number, number];
+  to?: [number, number];
+  points?: [number, number][];
+  text?: string;
+  fontSize?: number;
+  color?: [number, number, number];
+  fill?: [number, number, number];
+  opacity?: number;
+  width?: number;
 }
 
 /** Options for `pageText` and `textPage` (#126). */

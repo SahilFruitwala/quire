@@ -346,6 +346,143 @@ test("outline: read, edit, round trip (D60)", () => {
   throwsCode(() => { pdf.outline = "x"; }, "invalid-argument");
 });
 
+test("links: list, add, delete, named destinations (#130)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Names <</Dests <</Names [(intro) [4 0 R /FitH 250]]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R]>>",
+    "<</Type /Page /Parent 2 0 R>>",
+    "<</Type /Annot /Subtype /Link /Rect [20 10 0 0] /A <</S /URI /URI (https://example.com/)>>>>",
+    "<</Type /Annot /Subtype /Link /Rect [0 0 5 5] /Dest (intro)>>",
+    "<</Type /Annot /Subtype /Text /Rect [0 0 5 5]>>",
+  ]));
+  assert.deepEqual(pdf.links(0), [
+    { id: 5, rect: [0, 0, 20, 10], uri: "https://example.com/" },
+    { id: 6, rect: [0, 0, 5, 5], page: 1, view: { type: "FitH", top: 250 } },
+  ]);
+  assert.deepEqual(pdf.links(1), []);
+  assert.deepEqual(pdf.destination("intro"), { page: 1, view: { type: "FitH", top: 250 } });
+  assert.equal(pdf.destination("nope"), null);
+
+  const a = pdf.addLink(1, { rect: [10, 10, 60, 30], page: 0, view: { type: "XYZ", left: 0, top: 300 } });
+  const b = pdf.addLink(1, { rect: [10, 40, 60, 60], uri: "https://example.org/x" });
+  assert.equal(typeof a, "number");
+  pdf.deleteLink(0, 5);
+  throwsCode(() => pdf.deleteLink(0, 7), "invalid-argument"); // a note, not a link
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.links(1).map(({ id, ...l }) => l), [
+    { rect: [10, 10, 60, 30], page: 0, view: { type: "XYZ", left: 0, top: 300, zoom: null } },
+    { rect: [10, 40, 60, 60], uri: "https://example.org/x" },
+  ]);
+  assert.equal(back.links(0).length, 1);
+  assert.ok(b > a);
+
+  throwsCode(() => pdf.links(2), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1], uri: "x" }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1] }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], uri: "x", page: 0 }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], page: 2 }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], page: 0, view: { type: "Zoom" } }), "invalid-argument");
+  throwsCode(() => pdf.addLink(0, { rect: [0, 0, 1, 1], uri: "x", colour: 1 }), "invalid-argument");
+  throwsCode(() => pdf.deleteLink(0, 0), "invalid-argument");
+});
+
+test("page labels: read, label, set (#131)", () => {
+  const kids = [3, 4, 5, 6, 7].map((n) => `${n} 0 R`).join(" ");
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /PageLabels <</Nums [0 <</S /r>> 2 <</S /D /P (p-) /St 9>>]>>>>",
+    `<</Type /Pages /Kids [${kids}] /Count 5 /MediaBox [0 0 300 300]>>`,
+    ...Array(5).fill("<</Type /Page /Parent 2 0 R>>"),
+  ]));
+  assert.deepEqual(pdf.pageLabels, [{ page: 0, style: "r", start: 1 }, { page: 2, style: "D", prefix: "p-", start: 9 }]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((i) => pdf.pageLabel(i)), ["i", "ii", "p-9", "p-10", "p-11"]);
+  pdf.setPageLabels([{ page: 0, prefix: "Cover" }, { page: 1, style: "A", start: 26 }]);
+  using back = Pdf.open(pdf.save());
+  assert.deepEqual(back.pageLabels, [{ page: 0, prefix: "Cover", start: 1 }, { page: 1, style: "A", start: 26 }]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((i) => back.pageLabel(i)), ["Cover", "Z", "AA", "BB", "CC"]);
+  back.setPageLabels([]);
+  assert.deepEqual(back.pageLabels, []);
+  assert.equal(back.pageLabel(4), "5");
+
+  throwsCode(() => pdf.pageLabel(5), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 1 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0 }, { page: 0 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, style: "x" }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, start: 0 }]), "invalid-argument");
+  throwsCode(() => pdf.setPageLabels([{ page: 0, colour: 1 }]), "invalid-argument");
+});
+
+test("attachments: list, extract, add, remove (#132)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /Names <</EmbeddedFiles <</Names [(a.txt) 4 0 R]>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [6 0 R]>>",
+    "<</Type /Filespec /F (a.txt) /Desc (first) /EF <</F 5 0 R>>>>",
+    "<</Type /EmbeddedFile /Subtype /text#2Fplain /Params <</Size 2>> /Length 2>>\nstream\nhi\nendstream",
+    "<</Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] /FS <</F (pin.dat) /EF <</F 7 0 R>>>>>>",
+    "<</Length 1>>\nstream\nZ\nendstream",
+  ]));
+  assert.deepEqual(pdf.attachments, [
+    { kind: "embedded", name: "a.txt", fileName: "a.txt", description: "first", mime: "text/plain", size: 2, embedded: true },
+    { kind: "annotation", page: 0, id: 6, name: "pin.dat", fileName: "pin.dat", embedded: true },
+  ]);
+  assert.equal(new TextDecoder().decode(pdf.attachment("a.txt")), "hi");
+  assert.deepEqual(Array.from(pdf.attachment(pdf.attachments[1])), [90]);
+
+  pdf.addAttachment("日本.csv", new TextEncoder().encode("x,y"), { mime: "text/csv", modified: new Date("2024-02-03T04:05:06Z"), relationship: "Data" });
+  using back = Pdf.open(pdf.save());
+  const csv = back.attachments.find((a) => a.name === "日本.csv");
+  assert.deepEqual(csv, { kind: "embedded", name: "日本.csv", fileName: "日本.csv", mime: "text/csv", size: 3, modified: "2024-02-03T04:05:06Z", relationship: "Data", embedded: true });
+  assert.equal(new TextDecoder().decode(back.attachment(csv)), "x,y");
+  back.removeAttachment("a.txt");
+  back.removeAttachment("日本.csv");
+  assert.deepEqual(back.attachments.map((a) => a.kind), ["annotation"]);
+
+  throwsCode(() => pdf.attachment("nope"), "invalid-argument");
+  throwsCode(() => pdf.removeAttachment("nope"), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("", new Uint8Array(1)), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { mime: "csv" }), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { modified: "soon" }), "invalid-argument");
+  throwsCode(() => pdf.addAttachment("x", new Uint8Array(1), { colour: 1 }), "invalid-argument");
+});
+
+test("annotations: list, update, delete (#135)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300]>>",
+    "<</Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R]>>",
+    "<</Type /Annot /Subtype /Highlight /Rect [10 10 110 30] /QuadPoints [10 30 110 30 10 10 110 10] /C [1 1 0] /T (Ada) /Popup 5 0 R /NM (k)>>",
+    "<</Type /Annot /Subtype /Popup /Rect [0 0 1 1] /Parent 4 0 R>>",
+    "<</Type /Annot /Subtype /Stamp /Rect [200 200 280 240] /M (D:20240101000000Z)>>",
+  ]));
+  pdf.addAnnotation(0, { type: "ink", paths: [[[1, 1], [5, 9]]], color: [0, 0, 1], width: 2 });
+  pdf.addAnnotation(0, { type: "line", from: [0, 0], to: [50, 50] });
+  const list = pdf.annotations(0);
+  assert.deepEqual(list.map((a) => a.subtype), ["Highlight", "Popup", "Stamp", "Ink", "Line"]);
+  assert.deepEqual(list[0], { id: 4, subtype: "Highlight", rect: [10, 10, 110, 30], flags: 0, author: "Ada", popup: 5,
+    type: "highlight", quads: [[10, 30, 110, 30, 10, 10, 110, 10]], color: [1, 1, 0], opacity: 1, width: 1 });
+  assert.equal(list[2].type, undefined);
+  assert.equal(list[2].modified, "2024-01-01T00:00:00Z");
+  assert.deepEqual(list[3].paths, [[[1, 1], [5, 9]]]);
+  assert.deepEqual([list[4].from, list[4].to], [[0, 0], [50, 50]]);
+
+  pdf.updateAnnotation(0, 4, { color: [0, 1, 0], contents: "Seen" });
+  pdf.updateAnnotation(0, 6, { contents: "Approved", author: "Bob", date: new Date("2025-02-03T04:05:06Z") });
+  pdf.updateAnnotation(0, list[4].id, { to: [80, 20], width: 3 });
+  using back = Pdf.open(pdf.save());
+  const b = back.annotations(0);
+  assert.deepEqual([b[0].color, b[0].contents, b[0].author, b[0].popup !== undefined], [[0, 1, 0], "Seen", "Ada", true]);
+  assert.deepEqual([b[2].contents, b[2].author, b[2].modified], ["Approved", "Bob", "2025-02-03T04:05:06Z"]);
+  assert.deepEqual([b[4].to, b[4].width], [[80, 20], 3]);
+
+  throwsCode(() => pdf.updateAnnotation(0, 6, { color: [1, 0, 0] }), "invalid-argument");
+  throwsCode(() => pdf.updateAnnotation(0, 99, { contents: "x" }), "invalid-argument");
+  throwsCode(() => pdf.updateAnnotation(0, 4, { type: "square" }), "invalid-argument");
+  pdf.deleteAnnotation(0, 4);
+  assert.deepEqual(pdf.annotations(0).map((a) => a.subtype), ["Stamp", "Ink", "Line"]);
+  throwsCode(() => pdf.deleteAnnotation(0, 4), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([
@@ -782,6 +919,21 @@ test("placeImage draws an image into the page, or as a stamp annotation", () => 
   throwsCode(() => pdf.placeImage(0, img, [0, 0, 1]), "invalid-argument");
   throwsCode(() => pdf.placeImage(0, img, [0, 0, 1, 1], { fit: "cover" }), "invalid-argument");
   throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
+});
+
+test("pageText dehyphenate joins words broken across lines (D106)", () => {
+  const content = "BT /F1 10 Tf 20 150 Td (an exam-) Tj 0 -12 Td (ple. See-) Tj 0 -12 Td (Also) Tj ET";
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources <</Font <</F1 5 0 R>>>>>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+  ]));
+  assert.equal(pdf.pageText(0), "an exam-\nple. See-\nAlso\n\n");
+  assert.equal(pdf.pageText(0, { dehyphenate: true }), "an example. See-\nAlso\n\n");
+  throwsCode(() => pdf.pageText(0, { dehyphenate: 1 }), "invalid-argument");
+  throwsCode(() => pdf.pageText(0, { dehyphenate: true, format: "html" }), "invalid-argument");
 });
 
 test("pageText and textPage extract text with layout and boxes (#126)", () => {

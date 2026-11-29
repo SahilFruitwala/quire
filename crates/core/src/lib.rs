@@ -1,7 +1,9 @@
 //! Quire PDF engine core.
 
 mod agl;
+pub mod annot_edit;
 pub mod annots;
+pub mod attachments;
 mod ccitt;
 pub mod cms;
 mod compress;
@@ -22,8 +24,10 @@ mod fontsubset;
 mod glyphnames;
 mod idhash;
 mod images;
+pub mod labels;
 pub mod lexer;
 pub mod limits;
+pub mod links;
 mod md5;
 pub mod merge;
 pub mod metadata;
@@ -47,7 +51,9 @@ mod unicode;
 pub mod writer;
 pub mod xref;
 
+pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, Point};
+pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
 pub use content::Rect;
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
@@ -56,7 +62,9 @@ pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, Warni
 pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::{AnnotFlatten, FlattenOptions, FlattenReport, FlattenSummary};
 pub use images::{ImageJob, ImageOptions, run_image_job};
+pub use labels::{LabelStyle, PageLabelRange};
 pub use limits::Limits;
+pub use links::Link;
 pub use merge::{MergeInput, MergeOptions, merge, merge_with};
 pub use metadata::Metadata;
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};

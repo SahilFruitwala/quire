@@ -76,6 +76,14 @@ jobs:
       - run: node scripts/fetch-corpus.mjs
       - run: npm ci
         working-directory: tests/harness
+      # pdf.js reference data for the gates, keyed inside by pdf.js version,
+      # extractor hash and file hash (D105).
+      - name: Cache pdf.js references
+        uses: actions/cache@v4
+        with:
+          path: tests/corpus/.pdfjs-cache
+          key: pdfjs-ref-${{ hashFiles('tests/harness/package-lock.json', 'tests/harness/reference.mjs', 'tests/corpus/tier-b.json') }}
+          restore-keys: pdfjs-ref-
       - name: Corpus gate (D19)
         run: node run.mjs
         working-directory: tests/harness
@@ -84,6 +92,18 @@ jobs:
         working-directory: tests/harness
       - name: Outline gate (D60)
         run: node outline.mjs
+        working-directory: tests/harness
+      - name: Links gate (D100)
+        run: node links.mjs
+        working-directory: tests/harness
+      - name: Page labels gate (D102)
+        run: node labels.mjs
+        working-directory: tests/harness
+      - name: Attachments gate (D103)
+        run: node attachments.mjs
+        working-directory: tests/harness
+      - name: Annotations gate (D104)
+        run: node annotations.mjs
         working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4

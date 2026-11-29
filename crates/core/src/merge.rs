@@ -12,7 +12,7 @@
 
 mod form;
 pub(crate) mod nav;
-mod structure;
+pub(crate) mod structure;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -182,16 +182,18 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         }
         // Annotations belong to one page (/P), and form fields to one copy,
         // so each copy gets its own.
-        let streams: BTreeMap<ObjId, ObjId> = copier
-            .map
-            .iter()
-            .filter(|(old, _)| {
-                !is_annotation(src.get(**old))
-                    && !copier.fields.contains(old)
-                    && !copier.struct_elems.contains(old)
-            })
-            .map(|(o, n)| (*o, *n))
-            .collect();
+        let mut streams: BTreeMap<ObjId, ObjId> = BTreeMap::new();
+        streams.extend(
+            copier
+                .map
+                .iter()
+                .filter(|(old, _)| {
+                    !is_annotation(src.get(**old))
+                        && !copier.fields.contains(old)
+                        && !copier.struct_elems.contains(old)
+                })
+                .map(|(o, n)| (*o, *n)),
+        );
         match shared.iter_mut().find(|(d, _)| std::ptr::eq(*d, src)) {
             Some((_, m)) => m.extend(streams),
             None => shared.push((src, streams)),

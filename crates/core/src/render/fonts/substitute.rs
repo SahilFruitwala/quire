@@ -154,7 +154,7 @@ fn name_unicode(n: &str) -> Option<u32> {
 /// Unicode → glyph for named glyphs. Names are visited in order, so a
 /// value two names share always goes to the same one.
 fn by_unicode<T: Clone>(mut named: Vec<(&str, T)>) -> HashMap<u32, T> {
-    named.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    crate::sortkey::sort_by(&mut named, |a, b| a.0 < b.0);
     let mut out = HashMap::new();
     for (n, g) in named {
         if let Some(u) = name_unicode(n) {
@@ -331,7 +331,7 @@ impl FontSet {
     /// The slots holding at least one font, in order.
     pub fn slots(&self) -> Vec<FontSlot> {
         let mut v: Vec<FontSlot> = self.faces.keys().copied().collect();
-        v.sort();
+        crate::sortkey::sort_by(&mut v, |a, b| a < b);
         v
     }
 

@@ -116,6 +116,18 @@ impl TextLine {
     }
 }
 
+/// Whether `c` starts a word that continues a hyphenated one: ASCII
+/// `a`–`z`, or a character below U+2000 (the cased scripts) that
+/// lowercases to itself. Not `char::is_lowercase`, whose Unicode table is
+/// several KB of WASM that nothing else needs (D106).
+fn lowercase(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_lowercase()
+    } else {
+        u32::from(c) < 0x2000 && c.to_lowercase().eq(std::iter::once(c))
+    }
+}
+
 /// A block: lines of one paragraph or cell, top to bottom.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextBlock {
@@ -151,6 +163,73 @@ impl TextPage {
             for l in &b.lines {
                 out.extend(l.chars.iter().map(|c| c.c));
                 out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Plain text as [`TextPage::text`], with words broken across lines
+    /// joined again (D106). A line inside a block that ends in a soft
+    /// hyphen (U+00AD), or in a hyphen (`-`, U+2010) after a letter with
+    /// the next line starting with a lowercase letter, loses the hyphen
+    /// and its line break. A hyphen in a word with `/`, `@` or `:` (a URL,
+    /// path or address) stays. Compounds broken at their own hyphen
+    /// ("self-" / "deception") are joined too: telling them apart needs a
+    /// dictionary. Only the plain text changes: lines,
+    /// characters and quads stay as they are.
+    pub fn text_dehyphenated(&self) -> String {
+        let mut out = String::new();
+        for b in &self.blocks {
+            let mut join = false;
+            for (li, l) in b.lines.iter().enumerate() {
+                let mut chars: &[TextChar] = &l.chars;
+                if join {
+                    let start = chars
+                        .iter()
+                        .position(|c| !c.c.is_whitespace())
+                        .unwrap_or(chars.len());
+                    chars = chars.get(start..).unwrap_or_default();
+                }
+                let end = chars
+                    .iter()
+                    .rposition(|c| !c.c.is_whitespace())
+                    .map_or(0, |i| i.saturating_add(1));
+                let next = b
+                    .lines
+                    .get(li.saturating_add(1))
+                    .and_then(|n| n.chars.iter().find(|c| !c.c.is_whitespace()))
+                    .map(|c| c.c);
+                let at = |back: usize| {
+                    end.checked_sub(back)
+                        .and_then(|i| chars.get(i))
+                        .map(|c| c.c)
+                };
+                join = match (at(1), next) {
+                    (Some('\u{AD}'), Some(_)) => true,
+                    (Some('-' | '\u{2010}'), Some(n)) => {
+                        // Not in a URL, path or address ("one-way" in a
+                        // link): the word before the hyphen has no `/`,
+                        // `@` or `:`.
+                        let word = chars.get(..end.saturating_sub(1)).unwrap_or_default();
+                        let plain = word
+                            .iter()
+                            .rev()
+                            .take_while(|c| !c.c.is_whitespace())
+                            .all(|c| !matches!(c.c, '/' | '@' | ':'));
+                        plain
+                            && lowercase(n)
+                            && at(2).is_some_and(|c| c.is_ascii_alphabetic() || !c.is_ascii())
+                    }
+                    _ => false,
+                };
+                if join {
+                    let kept = chars.get(..end.saturating_sub(1)).unwrap_or_default();
+                    out.extend(kept.iter().map(|c| c.c));
+                } else {
+                    out.extend(chars.iter().map(|c| c.c));
+                    out.push('\n');
+                }
             }
             out.push('\n');
         }

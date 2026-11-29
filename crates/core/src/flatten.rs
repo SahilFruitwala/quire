@@ -181,7 +181,8 @@ impl Document {
             .get(page)
             .cloned()
             .ok_or_else(|| Error::new(ErrorKind::Internal, "page vanished"))?;
-        let ids = BTreeSet::from([id]);
+        let mut ids = BTreeSet::new();
+        ids.insert(id);
         self.flatten_pages(&[pg], Some(&BTreeSet::new()), &Sel::Ids(&ids))?;
         Ok(())
     }
@@ -348,7 +349,7 @@ impl Document {
         a.iter().all(|v| v.is_finite()).then_some((n, a))
     }
 
-    fn numbers(&self, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
+    pub(crate) fn numbers(&self, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
         let Object::Array(a) = self.get_key(d, key).ok()? else {
             return None;
         };

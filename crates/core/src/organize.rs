@@ -373,7 +373,8 @@ impl Document {
     /// viewers treat as a destination that goes nowhere. Content shared
     /// only by deleted pages drops out of the next save.
     pub fn delete_pages(&mut self, pages: &[usize]) -> Result<()> {
-        let gone: BTreeSet<ObjId> = selected(self, pages)?.iter().map(|p| p.id).collect();
+        let mut gone: BTreeSet<ObjId> = BTreeSet::new();
+        gone.extend(selected(self, pages)?.iter().map(|p| p.id));
         let tree = self.page_tree()?;
         let kept: Vec<Page> = tree
             .pages

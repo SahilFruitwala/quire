@@ -1310,5 +1310,126 @@ Decided 2026-11-28. Follows D98, which left the WASM about 3 KB under D6's 2 MiB
 - **Benchmark** (`tests/harness/bench.mjs`, WASM in Node 22, 280 files, 5 rounds, against `master`): every operation's output is byte-identical (open, save, compress with and without subsetting, split, redact, whole-corpus merge). Medians are within D70's noise: open +4.0%, save −2.0%, compress −4.4%, compress with subsetting −1.8%, split +0.4%, redact +1.8%, merge −8.7%. `bench.mjs` now loads substitute fonts only when `render` is among the ops.
 - **Not taken:** the other sorts and the `BTreeMap` instantiations (about 159 KB before `wasm-opt`). They are on the merge, writer and render paths that #85 and D72 tuned, so they wait for a measured need.
 
+## D100 — Links: read, add, delete; named destinations (#130)
+Decided 2026-11-28. Builds on D60 (outline targets).
+- **API:** `Document::links(page) -> Vec<Link>`, `add_link(page, rect, &target) -> ObjId`, `delete_link(page, id)` and `named_destination(name) -> Option<(page, View)>`. In JS: `pdf.links(page)`, `pdf.addLink(page, { rect, uri } | { rect, page, view? })` (returns the new `id`), `pdf.deleteLink(page, id)` and `pdf.destination(name)`. Pages are 0-based.
+- **Targets are the outline's** (`OutlineTarget`, D60): `page` and `view`, `uri`, `other` (remote file, launch, named, JavaScript, or a destination naming no page here) or none. `/Dest` and `/A` (`GoTo`, `URI`) are read by the outline's reader, so a named destination (name tree or catalog `/Dests`) is resolved to its page, and a page number in place of a page reference (D56) works. New links and outline items are written by one shared function.
+- **Rectangles** are in default user space, normalised, as `add_annotation` takes them (D32), not the displayed-page coordinates of text (D98): a link is an annotation, and its `/Rect` round-trips exactly. `pageInfo` gives the frame for a viewer to convert.
+- **Write:** a new link is `/Subtype /Link` with `/Border [0 0 0]` (no border, as most producers write them), `/F 4` (print) and `/P`. A URI is written as 7-bit ASCII, other characters percent-encoded as UTF-8 (as for outline items). An indirect `/Annots` array is edited in place, so other references to it stay valid.
+- **Delete** finds the link by object number (one live object per number), so JS passes only the number. Only links in `/Annots` as references have an `id`; an inline link dictionary can't be deleted by id. The object itself is left to the writer, which drops it if nothing else refers to it. Ids change when a file is saved and reopened.
+- **URIs are given as written.** A URI's bytes are read as UTF-8 when they are valid UTF-8 (pdf.js maps each byte to one character). A relative URI isn't resolved against the catalog's `/URI /Base`; pdf.js resolves it.
+- **Gate:** `tests/harness/links.mjs` compares each page's links with pdf.js `getAnnotations()`: count, rectangle, destination page and URI. It then deletes a link on page 1, adds a URI link and a page link, and checks pdf.js reads back the edited list after full and incremental save. It allows pdf.js's URL fix-ups (`new URL` normalisation, `http://` added to a bare host, bytes as Latin-1, `/Base` resolution).
+  - **Tiers A + B:** 12 files with links, 710 links on 141 pages, all match; 12/12 full and incremental saves read back. In CI.
+  - **Tier C (`--tier c`):** 324 files, 9,023 links on 7,423 pages, all match; full saves 324/324, incremental 320/320 (4 files can't be saved incrementally). Before the fix-ups were allowed, 3 pages differed, all from pdf.js URL normalisation.
+- **Speed** (open + links of every page, best of 3 per file, 996 tier-C files): Quire as WASM in Node takes 0.73 s, MuPDF 1.28.6 (PyMuPDF 2.2 `get_links`) 1.20 s and pdf.js 6.5 (`getAnnotations`) 29.6 s. Quire's ratio to MuPDF is 0.61 in total and 0.47 geometric mean, and Quire is faster on 798 files. On the 324 files with links it's 0.44 (0.40 geometric mean, faster on 282); 0000376, with 1,450 links, takes 38 ms against 165 ms. MuPDF leads mostly where opening dominates: 0000333 is a 130 MB one-page file (23.5 ms against 0.2 ms) whose bytes are copied into WASM memory first.
+  - **Counts:** Quire and pdf.js find the same 9,023 links. MuPDF finds 8,916; the 107 it leaves out, in 4 files, are 105 `other` links and 2 with no target.
+  - **Other operations** (`bench.mjs`, 280 files, against `master`): output is byte-identical for open, save, compress with and without subsetting, split, redact and whole-corpus merge. Medians over 5 rounds were −12% to +11%; at 20 rounds, open −1.2%, save −8.7%, split +0.3% and merge −2.0%, with minimums within 4%. None of these paths changed, so this is D70's noise.
+- **Fuzz:** the document target deletes every link with an id that it reads on page 1, and that must succeed.
+- **WASM size:** +11.6 KB, 2,078,592 → 2,090,214 bytes (this build of master, binaryen 133), about 6.9 KB under D6's 2 MiB. The first build was +16.0 KB. The rest came off by not using `str::replacen` (its substring searcher was 1.2 KB), building the link dictionary in one loop instead of seven inlined `Dict::insert` searches, sharing the target writer and page-id list with the outline, and keeping the shared helpers out of line. What remains is spread over the four exports, with no large monomorph left (binaryen function metrics against master).
+- **Not yet:** link quads (`/QuadPoints`), border and highlight style, actions other than `GoTo` and `URI` on write, and editing a link in place (delete and add; #135 covers editing annotations).
+
+## D101 — 67 KB of WASM back from cold-path sorts
+Decided 2026-11-28. Follows D99, which left the other standard sorts and the `BTreeMap` collects alone until there was a measured need. With links (D100), the WASM was 6.9 KB under D6's 2 MiB. That's too little for attachments, page labels and annotation editing (#131, #132, #135).
+- **Why they cost so much:** collecting into a `BTreeMap` or `BTreeSet` sorts the items first, so each key/value type got its own stable sort: a quicksort, a driftsort, a small-sort network and a bulk build, 5–7 KB after `wasm-opt`. Binaryen's function metrics put standard sorts at 82 KB in all.
+- **Changes**, all on paths where the sort isn't what's slow:
+  - **Collects become `extend`:** inserting one item at a time needs no sort. Outline page index and source items, `delete_pages`' set, merge's shared-stream map, kept pages and copied objects, merged field names, and a TrueType font's glyph text.
+  - **`object_ids`** merges the xref's and the overlay's numbers, both already in order, instead of building a map.
+  - **`sortkey::sort_by`**, a stable heapsort over indices behind one `dyn` comparator: compiled once, with a small closure per element type. It sorts DER `SET OF` elements (signing), a list box's selected indices, the font slots, and the glyph names behind substitute-font Unicode lookup. That last one was an unstable sort; it is now stable, and the output is unchanged.
+  - **Vendored zune-jpeg** puts extended-XMP segments in order by insertion sort (noted in its `QUIRE.md`).
+- **Kept:** the renderer's edge sort, the ICC interpolation sort, the xref slot map built at open, and D98/D99's text sorts. These are on hot paths, or already shared.
+- **Result:** 2,090,214 → 2,023,523 bytes (−66.7 KB), about 73.6 KB under 2 MiB.
+- **Benchmark** (`bench.mjs`, WASM in Node 22, 280 files, against D100): every operation's output is byte-identical, render included. Over 10 rounds, medians were open +13.9%, save +3.2%, compress −1.3%, compress with subsetting −2.4%, split +1.6%, render −2.9%, redact +6.1% and merge +13.2%, with every minimum within 1.6%. Over 30 rounds the outliers settled at open +3.2%, merge +1.0% and redact −2.5%. Page text over tier C (997 files, best of 2) is identical on every file and +0.3% in time. Gates: the corpus gate passes with CI's qpdf 12.4.2 (203 pass, 77 excluded), and the outline, links and redaction gates pass.
+
+## D102 — Page labels (#131)
+Decided 2026-11-28.
+- **API:** `Document::page_label_ranges()`, `page_labels()` (every page), `page_label(i)` and `set_page_labels(&ranges)`. A `PageLabelRange` has `start` (0-based page), `style` (`LabelStyle`: `D`, `R`, `r`, `A`, `a`, or `None` for the prefix alone), `prefix` and `first` (`/St`). In JS: the `pdf.pageLabels` getter (`[{ page, style?, prefix?, start }]`), `pdf.pageLabel(i)` and `pdf.setPageLabels(ranges)`.
+- **Read:** the catalog's `/PageLabels` number tree, through merge's number-tree reader (loops cut, depth and size capped). Keys come out in order even when a damaged tree has them out of order. Entries that aren't dictionaries, and keys outside the page range, are skipped. A missing or invalid `/St` reads as 1, and an unknown `/S` as no style.
+- **Labels:** without `/PageLabels`, the page numbers ("1", "2", …). Pages before the first range have an empty label, as in pdf.js. Letters run A … Z, AA … ZZ, AAA (§12.4.2). Roman numerals use repeated `M` for thousands, as pdf.js does. Repeats are capped at 1,000 letters or `M`s, so a hostile `/St` can't make a huge string.
+- **Write:** a new number tree with one `/Nums` array, replacing the old one. Starts must increase, the first must be page 0 (§12.4.2 requires an entry for page 0), every start must name a page of the document, and `first` must be at least 1. Defaults are left out (`/St 1`, an empty `/P`). `[]` removes `/PageLabels`.
+- **Gate:** `tests/harness/labels.mjs` compares every page's label with pdf.js `getPageLabels()` (null must mean no ranges). It then sets three ranges (roman, decimal with a prefix and start, and letters from 27) and checks pdf.js reads back the same labels after full and incremental save.
+  - **Tiers A + B:** 37 files with labels (747 pages), all match; writes 31/31 full and 22/22 incremental (9 can't be saved incrementally). In CI.
+  - **Known:** three qpdf test files whose label tree is damaged on purpose (keys out of order, a value that isn't a dictionary). pdf.js drops the whole tree, and MuPDF loses the subtree whose keys are out of order. Quire reads every usable entry; where MuPDF reads labels, they agree with Quire's.
+  - **Tier C:** 101 files with labels (1,772 pages), all match; writes 457/457 full and 442/442 incremental.
+- **Speed** (open + every page's label, best of 3, 996 tier-C files): Quire 0.55 s, MuPDF 1.28.6 (PyMuPDF `get_label`) 1.30 s; 0.42 in total, 0.29 geometric mean. `page_label(i)` reads the tree on every call, which still takes 14.6 ms for the 1,080 pages of 0000563 (MuPDF 38.4 ms), so there's no bulk call in JS.
+- **WASM size:** +10.9 KB, 2,023,523 → 2,034,427 bytes, about 62.7 KB under 2 MiB. Of that, 5 KB is the number-tree reader, now one function shared with merge.
+- **Not yet:** labels follow page indexes, so deleting, reordering or merging pages doesn't move them. Merge doesn't carry `/PageLabels` over.
+
+## D103 — Attachments (#132)
+Decided 2026-11-28.
+- **API:** `Document::attachments()` lists every attached file as an `Attachment`: `source`, name, file name (`/UF`, else `/F`), description, MIME type (`/Subtype`), size (`/Params /Size`), creation and modification dates (ISO 8601), `/AFRelationship`, and whether the bytes are embedded. Also `attachment_data(&source)`, `add_attachment(name, data, &AttachOptions)` and `remove_attachment(name)`. In JS: the `pdf.attachments` getter, `pdf.attachment(name | entry)` (a `Uint8Array`), `pdf.addAttachment(name, data, { description, mime, modified, relationship })` and `pdf.removeAttachment(name)`.
+- **Sources** (`kind` in JS):
+  - **Embedded:** the `/Names /EmbeddedFiles` name tree, in key order, through merge's name-tree reader.
+  - **Associated:** file specifications in the catalog's `/AF` that the tree doesn't list.
+  - **Annotation:** `/FileAttachment` annotations, in page order.
+
+  Annotations and associated files are found by object number, as links are (D100). A file specification that is only a string is a reference to an outside file (`embedded: false`).
+- **Write:** an `/EmbeddedFile` stream with `/Params` (`/Size`, an MD5 `/CheckSum`, and `/ModDate` when given), and a `/Filespec` with `/F` (7-bit, other characters as `_`), `/UF` (the real name), `/EF` (both keys), `/Desc` and `/AFRelationship`. The name tree is rewritten whole by merge's writer (one leaf up to 64 entries, else leaves under a root with `/Limits`). A name that is already there is replaced, and the old file leaves `/AF`. With `relationship`, the file is also added to the catalog's `/AF`, as PDF/A-3 asks. Removing the last entry removes `/EmbeddedFiles` (and `/Names`, if nothing else is in it), and an empty `/AF` is removed. Annotations are left alone.
+- **Gate:** `tests/harness/attachments.mjs` compares embedded files with pdf.js `getAttachments()` (names, descriptions, and bytes through `getAttachmentContent`) and annotation files with `getAnnotations()`. It then adds a file, removes the first embedded one, and checks pdf.js reads back the edited set after full and incremental save.
+  - **Tiers A + B:** 5 files (4 embedded, 33 annotation files), all match, and all writes read back. In CI.
+  - **Tier C:** 6 files (5 embedded, 1 annotation), all match, and all writes read back.
+  - Neither corpus has `/AF`-only files. The unit tests cover them, and qpdf 12.4.2 checks a written file (`--check`, and `--list-attachments` with a matching checksum).
+- **Speed** (open + every attachment's bytes, best of 3, 997 tier-C files): Quire 0.61 s, MuPDF 1.28.6 (PyMuPDF `embfile_get` and annotation `get_file`) 1.18 s. PyMuPDF finds none of the embedded files in 5 of the 6 files, where Quire, pdf.js and qpdf agree on them.
+- **WASM size:** +21.2 KB, 2,034,427 → 2,055,632 bytes, about 41.5 KB under 2 MiB. The first build was +28.6 KB. Removing a name went through `BTreeMap::remove`, whose rebalancing code was about 5 KB for this map type; the map is now rebuilt with `extend`. The JS calls also no longer go through the full attachment list to find a name or an object.
+- **Not yet:** attachments on pages (`/AF` on pages and annotations other than `/FileAttachment`), adding file attachment annotations, collections (portfolios, `/Collection`), and merge's name renaming applied to `add_attachment`.
+
+## D104 — Existing annotations: list, edit, delete (#135)
+Decided 2026-11-28. Builds on D32 (adding annotations).
+- **API:** `Document::annotations(page) -> Vec<AnnotInfo>`, `update_annotation(page, id, &Annotation)`, `set_annotation_text(page, id, contents, author, modified)` and `delete_annotation(page, id)`. In JS: `pdf.annotations(page)`, `pdf.updateAnnotation(page, id, changes)` and `pdf.deleteAnnotation(page, id)`.
+- **Read:** every annotation held by reference in `/Annots`, in order: object id, subtype, normalised rectangle, `/F`, contents, author (`/T`), `/M` and `/CreationDate` (as ISO 8601), `/Popup` and `/IRT`.
+  - **Drawn types:** for the types D32 draws (sticky note, highlight, underline, strike-out, ink, square, circle, line, polygon, polyline, free text), also an `Annotation` built from the dictionary: `/QuadPoints`, `/InkList`, `/L`, `/Vertices`, the rectangle, a free text's contents and `/DA` size, `/C`, `/IC`, `/CA`, and the width from `/BS /W` (else `/Border`).
+  - **In JS:** these become `addAnnotation`'s spec fields, so an entry can be edited and handed back. Rust emits flat numbers and JS shapes them, which keeps that code out of the WASM.
+- **Update:**
+  - **Drawn types:** `update_annotation` rebuilds the dictionary and appearance stream through the same code as `add_annotation`, now split into `build_annotation`. It clears the keys that code writes, then copies the new ones in. Everything else stays (`/NM`, `/Popup`, `/IRT`, `/CreationDate`, `/StructParent`, …), and so do the annotation's `/F`, `/P` and a sticky note's icon (`/Name`). The type can't change.
+  - **Any type:** `set_annotation_text` sets `/Contents`, `/T` and `/M` without touching the appearance. JS sends text-only changes there, except for free text, whose contents are drawn.
+- **Delete:** the annotation and, transitively, popups whose `/Parent` and replies whose `/IRT` point at something deleted. Form widgets are refused, because they belong to form fields (flatten or the form APIs handle those). `delete_link` (D100) is now a type check over this.
+- **Gate:** `tests/harness/annotations.mjs` compares every page's list with pdf.js `getAnnotations()`: subtype, rectangle, contents, author, colour of drawn types, popup and reply target. It then recolours and re-texts one drawn annotation, sets the contents of another, deletes a third (with its popup and replies), and checks Quire and pdf.js read that back after full and incremental save.
+  - **Allowed differences:** pdf.js gives a popup its parent's text and author, and draws a sticky note that has no appearance at a 22 pt icon size with a rectangle to match.
+  - **Tiers A + B:** 23 files, 1,092 annotations on 111 pages, all match; the 2 files with drawn annotations read back their edits. In CI.
+  - **Tier C:** 330 files, 11,807 annotations (968 drawn) on 3,030 pages, all match; 11 edited files read back 11/11 after full save and 9/9 after incremental (2 can't be saved incrementally).
+- **WASM size:** the feature took 28.5 KB at first, then 26.0 KB once JS shaped the geometry. It was paid for by more D101-style cuts, about 25.8 KB in all:
+  - The object cache's slot map (`BTreeMap<u32, usize>`, built at every open from the xref's ordered keys) is now a sorted `Vec<u32>` with binary search: no map code and no collect sort.
+  - `BTreeSet::from([x])` and the remaining collects into `BTreeSet<ObjId>` (merge's blocked set) and `BTreeSet<u16>` (TrueType glyph closure) each pulled in a stable sort for their type. They now use `insert` or `extend`.
+  - Net: 2,055,632 → 2,055,833 bytes (+0.2 KB), about 41.3 KB under 2 MiB.
+- **Benchmark** (`bench.mjs`, 280 files, 10 rounds, against D103): every operation's output is byte-identical, render included. Medians: open −0.1%, save +0.6%, compress −4.5%, compress with subsetting +0.7%, split −1.1%, render −3.1%, redact +5.6%, merge +5.3%. Every minimum is within 1%. Page text over tier C (1,000 files, best of 2) is identical on every file, +1.2%.
+- **Not yet:** other annotation types' appearances (stamps, carets, sounds, redact annotations); `/RD` for squares and circles; editing a popup's open state; moving an annotation between pages.
+
+## D105 — Gates: pdf.js references in parallel, cached, without text extraction
+Decided 2026-11-28. The outline, links, page label, attachment and annotation gates (D60, D100, D102–D104) spent nearly all their time in pdf.js: about 220 s over tier C, 120 s of it in the links gate.
+- **Where the time went:** profiling showed pdf.js workers building fonts and text content (`createOS2Table`, `buildTextContentItem`). `getAnnotations()` with any visible intent also extracts the page's whole text, to find what links and markup overlay. The gates compare none of that.
+  - **`getAnnotationsByType(types)`** returns the same annotation data without it. It can also be limited to links or file attachments, and it lists hidden annotations as Quire does. The links, attachments and annotations extractors use it, and fall back to per-page `getAnnotations` if it returns null.
+- **`tests/harness/reference.mjs`:** one place for pdf.js extraction, as plain JSON per kind (`outline`, `links`, `labels`, `attachments`, `annotations`). Attachment bytes are kept as SHA-256 hashes.
+  - **`references(kind, paths)`** extracts every input in a pool of worker threads, one per core (`QUIRE_REF_WORKERS`). Results are cached in `tests/corpus/.pdfjs-cache/<pdf.js version>-<hash of reference.mjs>/<kind>/<sha256 of file>.json`, so changing an extractor or pdf.js invalidates them. `QUIRE_REF_CACHE=0` turns the cache off. CI caches the directory.
+  - **`readBacks(kind)`** checks saved outputs in worker threads while the gate goes on. A bounded queue keeps outputs from piling up in memory. Outputs aren't cached.
+- **Stricter:** each gate now asks pdf.js about every file, including those where Quire finds nothing, and fails if pdf.js finds outline items, links or annotations there. Tier C found none.
+- **Result** (4 cores):
+
+  | Gate | Tier C before | Cold cache | Warm cache |
+  |---|---|---|---|
+  | outline | 12.1 s | 8.2 s | 6.2 s |
+  | links | 119.6 s | 10.3 s | 7.6 s |
+  | labels | 11.3 s | 11.9 s | 9.9 s |
+  | attachments | 40.4 s | 6.3 s | 4.1 s |
+  | annotations | 36.6 s | 7.3 s | 5.0 s |
+
+  Coverage and results are the same in every gate. The one extra skip in some gates is a file pdf.js can't open, which those gates didn't load before. The annotations gate's 6 "listed by Quire only" on tiers A + B are now 0, because pdf.js lists hidden annotations too. Tiers A + B take 1.5–3.5 s per gate.
+- **Text gate (D98):** pdf.js `getTextContent` comes from `reference.mjs` too (kind `text`; the loader now passes pdf.js's CMaps for every kind). On tiers A + B it went from 35.0 s to 4.8 s cold and 2.5 s warm, with identical results (1,069 pass, 41 known, 43 skipped, same means). Tier C is identical to D98 (13,982 of 14,814 pages pass); its time is now mostly Quire's own best-of-3 timing.
+- **Not changed:** the corpus, render and redaction gates (D19, D62, D52). They compare pixels, and caching pdf.js renders would need images on disk. The render gate takes 19 s on tiers A + B.
+
+## D106 — Dehyphenated plain text
+Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a line-end hyphen as optional.
+- **API:** `TextPage::text_dehyphenated()`, and `pdf.pageText(page, { dehyphenate: true })` in JS (plain text only; with `format: "html"` it's an error). It's off by default, so plain text and the text gate are unchanged.
+- **Rule:** within a block, a line's last non-space character is checked with the next line's first:
+  - **Soft hyphen** (U+00AD): always joined.
+  - **Hyphen** (`-`, U+2010): joined when a letter comes before it, the next line starts with a lowercase letter, and the word before it has no `/`, `@` or `:` (a URL, path or address).
+  - **Joining** drops the hyphen, the line break and the next line's leading spaces.
+- **Only the plain text changes.** Lines, characters, quads, JSON, HTML and search stay as they are, so a hyphen still has its box.
+- **Size:** `char::is_lowercase` and `is_alphabetic` brought in Unicode tables nothing else uses: +5 KB. Instead, "lowercase" means ASCII `a`–`z`, or a character below U+2000 (the cased scripts) that lowercases to itself, using the `to_lowercase` table search already has. "A letter" means an ASCII letter or any non-ASCII character. The WASM went from 2,055,833 to 2,058,033 bytes (+2.2 KB).
+- **Corpus check** (tier C, 16,248 pages):
+  - **Safety:** 2,913 pages change. 16,015 hyphens are removed, and nothing else: every page's non-space characters are the same apart from the hyphens taken out.
+  - **Against MuPDF 1.28.6** (`get_text` with `TEXT_DEHYPHENATE`), word F1 on those pages rises from 0.9671 to 0.9862. It's closer to MuPDF on 2,568 pages and further on 345.
+  - **The further ones:** mostly compounds broken at their own hyphen (`self-` / `deception`, `non-` / `dominant`), which MuPDF leaves split and Quire joins. 16 words are ones MuPDF writes with the hyphen kept. The `/ @ :` rule came from a URL (`one-` / `way`); it removed 177 joins.
+- **Not done:** telling compounds from broken words needs a dictionary per language.
+- **Right-to-left reordering (D98's other gap) waits:** only 13 of tier C's 16,248 pages (4 files) have 20 or more Hebrew or Arabic characters. A bidi step (UAX #9 classes and runs) would spend WASM room the CJK data (#125) and later features need, for very few pages. It's worth doing when a user or a corpus needs it.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

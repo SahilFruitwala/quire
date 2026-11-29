@@ -17,12 +17,11 @@ import { readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { references } from "./reference.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
 const corpus = join(root, "tests/corpus");
-const pdfjsDir = join(here, "node_modules/pdfjs-dist/");
 const { values: args } = parseArgs({
   options: {
     tier: { type: "string", default: "ab" },
@@ -47,23 +46,6 @@ const build = spawnSync("cargo", ["build", "--release", "-q", "-p", "quire-pdf",
 if (build.status !== 0) process.exit(1);
 const bin = join(root, "target/release/examples/text_page");
 
-async function load(path) {
-  const orig = [console.warn, console.log];
-  console.warn = console.log = () => {};
-  try {
-    return await getDocument({
-      data: new Uint8Array(readFileSync(path)),
-      verbosity: VerbosityLevel.ERRORS,
-      cMapUrl: join(pdfjsDir, "cmaps/"),
-      cMapPacked: true,
-      standardFontDataUrl: join(pdfjsDir, "standard_fonts/"),
-      isEvalSupported: false,
-    }).promise;
-  } finally {
-    [console.warn, console.log] = orig;
-  }
-}
-
 const norm = (s) => s.normalize("NFKC").replace(/�/g, "");
 const bag = (items) => {
   const m = new Map();
@@ -83,9 +65,11 @@ const words = (s) => norm(s).split(/\s+/).filter(Boolean);
 let pages = 0, pass = 0, fail = 0, skipped = 0, knownCount = 0;
 let charSum = 0, wordSum = 0, quireMs = 0;
 const failures = [];
-for (const path of files) {
-  if (args.only && !path.includes(args.only)) continue;
-  if (!existsSync(path)) { skipped++; continue; }
+const selected = files.filter((p) => (!args.only || p.includes(args.only)) && existsSync(p));
+skipped += files.filter((p) => (!args.only || p.includes(args.only)) && !existsSync(p)).length;
+// pdf.js text for every file, in worker threads and cached (D105).
+const refs = await references("text", selected);
+for (const path of selected) {
   const name = relative(corpus, path);
   const out = spawnSync(bin, [path], { encoding: "utf8", maxBuffer: 1 << 28, timeout: 120_000 });
   const quire = new Map();
@@ -97,15 +81,11 @@ for (const path of files) {
   // Files Quire can't open (a password, an unrecoverable file) aren't
   // text extraction's to judge.
   if (quire.size === 0) { skipped++; continue; }
-  let doc;
-  try { doc = await load(path); } catch { skipped++; continue; }
+  const doc = refs.get(path);
+  if (!doc) { skipped++; continue; }
   for (let i = 0; i < doc.numPages; i++) {
-    let ref;
-    try {
-      const page = await doc.getPage(i + 1);
-      const tc = await page.getTextContent();
-      ref = tc.items.map((it) => (it.str ?? "") + (it.hasEOL ? "\n" : "")).join("");
-    } catch { skipped++; continue; }
+    const ref = doc.pages[i];
+    if (ref === null) { skipped++; continue; }
     const q = quire.get(i);
     const text = q?.text ?? "";
     if (chars(ref).length === 0 && chars(text).length === 0) continue;
@@ -120,7 +100,6 @@ for (const path of files) {
     else { fail++; failures.push({ key, c, w, text, ref }); }
     if (args.verbose) console.log(`${ok ? "ok  " : known[key] ? "kn  " : "FAIL"} ${key} chars ${c.toFixed(3)} words ${w.toFixed(3)}`);
   }
-  await doc.loadingTask.destroy();
 }
 if (args.dump) writeFileSync(args.dump, failures.map((f) => JSON.stringify({ key: f.key, quire: f.text, pdfjs: f.ref })).join("\n") + "\n");
 for (const f of failures.sort((a, b) => a.w - b.w)) {

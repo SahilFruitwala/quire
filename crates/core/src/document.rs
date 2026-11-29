@@ -53,8 +53,10 @@ pub struct Document {
     limits: Limits,
     strict: bool,
     diag: RefCell<Diagnostics>,
-    /// Object number → slot in `cells`; one slot per xref entry.
-    slots: BTreeMap<u32, usize>,
+    /// The xref's object numbers, ascending: number `slots[i]` lives in
+    /// `cells[i]`. A sorted list and a binary search, not a map: no map
+    /// code or collect sort in the WASM, and a cheaper lookup (D104).
+    slots: Vec<u32>,
     cells: Vec<OnceCell<Object>>,
     /// Objects currently being loaded (cycle detection).
     in_progress: RefCell<BTreeSet<u32>>,
@@ -328,12 +330,8 @@ impl Document {
     }
 
     fn build(data: Arc<Vec<u8>>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
-        let slots: BTreeMap<u32, usize> = xref
-            .entries
-            .keys()
-            .enumerate()
-            .map(|(i, num)| (*num, i))
-            .collect();
+        // The xref's keys come out in order.
+        let slots: Vec<u32> = xref.entries.keys().copied().collect();
         let cells = std::iter::repeat_with(OnceCell::new)
             .take(slots.len())
             .collect();
@@ -419,7 +417,7 @@ impl Document {
             )),
             strict: opts.strict,
             limits: opts.limits,
-            slots: BTreeMap::new(),
+            slots: Vec::new(),
             cells: Vec::new(),
             in_progress: RefCell::new(BTreeSet::new()),
             expanded: RefCell::new(BTreeSet::new()),
@@ -504,7 +502,8 @@ impl Document {
     /// Every object number that exists (file entries that are not free,
     /// plus overlay objects), ascending.
     pub fn object_ids(&self) -> Vec<ObjId> {
-        let mut ids: BTreeMap<u32, u16> = self
+        // Both are ascending: merge them (a file entry's generation wins).
+        let mut file = self
             .xref
             .entries
             .iter()
@@ -513,11 +512,31 @@ impl Document {
                 XrefEntry::InUse { generation, .. } => Some((*num, *generation)),
                 XrefEntry::Compressed { .. } => Some((*num, 0)),
             })
-            .collect();
-        for num in self.overlay.keys() {
-            ids.entry(*num).or_insert(0);
+            .peekable();
+        let mut over = self.overlay.keys().copied().peekable();
+        let mut out = Vec::new();
+        loop {
+            let id = match (file.peek().copied(), over.peek().copied()) {
+                (Some((f, g)), Some(o)) if f <= o => {
+                    file.next();
+                    if f == o {
+                        over.next();
+                    }
+                    ObjId::new(f, g)
+                }
+                (_, Some(o)) => {
+                    over.next();
+                    ObjId::new(o, 0)
+                }
+                (Some((f, g)), None) => {
+                    file.next();
+                    ObjId::new(f, g)
+                }
+                (None, None) => break,
+            };
+            out.push(id);
         }
-        ids.into_iter().map(|(n, g)| ObjId::new(n, g)).collect()
+        out
     }
 
     /// Get an indirect object. Missing and free objects are `Null` (ISO
@@ -527,7 +546,7 @@ impl Document {
         if let Some(obj) = self.overlay.get(&id.num) {
             return Ok(obj);
         }
-        let Some(cell) = self.slots.get(&id.num).and_then(|i| self.cells.get(*i)) else {
+        let Some(cell) = self.cell(id.num) else {
             return Ok(&NULL);
         };
         if let Some(obj) = cell.get() {
@@ -692,6 +711,28 @@ impl Document {
         Ok(out)
     }
 
+    /// The cache cell of object `num`, if the xref has it.
+    fn cell(&self, num: u32) -> Option<&OnceCell<Object>> {
+        let i = self.slots.binary_search(&num).ok()?;
+        self.cells.get(i)
+    }
+
+    /// Write back an edited catalog: in place when `/Root` is a reference,
+    /// else into the trailer.
+    #[inline(never)]
+    pub(crate) fn set_catalog(&mut self, cat: Dict) {
+        match self.trailer().get(b"Root") {
+            Some(Object::Ref(id)) => {
+                let id = *id;
+                self.set(id, Object::Dict(cat));
+            }
+            _ => {
+                self.trailer_mut()
+                    .insert(Name::from("Root"), Object::Dict(cat));
+            }
+        }
+    }
+
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
         self.page_tree = OnceCell::new();
@@ -803,11 +844,7 @@ impl Document {
                 self.expand_objstm(stream)?;
                 // Expansion filled the cell in place; the caller's
                 // `get_or_init` keeps that value, so no copy is returned.
-                let filled = self
-                    .slots
-                    .get(&num)
-                    .and_then(|i| self.cells.get(*i))
-                    .is_some_and(|c| c.get().is_some());
+                let filled = self.cell(num).is_some_and(|c| c.get().is_some());
                 if filled {
                     Ok(Object::Null)
                 } else {
@@ -930,7 +967,7 @@ impl Document {
                 Some(XrefEntry::Compressed { stream: s, index: i })
                     if s == stream && usize::try_from(i).ok() == Some(index)
             );
-            let Some(cell) = self.slots.get(&entry.num).and_then(|i| self.cells.get(*i)) else {
+            let Some(cell) = self.cell(entry.num) else {
                 continue;
             };
             if !wanted || cell.get().is_some() {

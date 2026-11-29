@@ -84,18 +84,22 @@ fn invalid(m: &str) -> Error {
     Error::new(ErrorKind::InvalidArgument, m.to_owned())
 }
 
+#[inline(never)]
 fn nums(v: &[f64]) -> Object {
     Object::Array(v.iter().map(|x| Object::Real(*x)).collect())
 }
 
+#[inline(never)]
 fn name(s: &str) -> Object {
     Object::Name(Name::from(s))
 }
 
+#[inline(never)]
 fn rgb(c: [f64; 3]) -> String {
     format!("{} {} {}", fmt(c[0]), fmt(c[1]), fmt(c[2]))
 }
 
+#[inline(never)]
 fn norm(r: [f64; 4]) -> [f64; 4] {
     [
         r[0].min(r[2]),
@@ -105,6 +109,7 @@ fn norm(r: [f64; 4]) -> [f64; 4] {
     ]
 }
 
+#[inline(never)]
 fn bounds(points: impl Iterator<Item = Point>, pad: f64) -> Option<[f64; 4]> {
     let mut b: Option<[f64; 4]> = None;
     for (x, y) in points {
@@ -116,6 +121,7 @@ fn bounds(points: impl Iterator<Item = Point>, pad: f64) -> Option<[f64; 4]> {
     b.map(|[x0, y0, x1, y1]| [x0 - pad, y0 - pad, x1 + pad, y1 + pad])
 }
 
+#[inline(never)]
 fn path(out: &mut String, pts: &[Point], close: bool) {
     for (i, (x, y)) in pts.iter().enumerate() {
         let op = if i == 0 { "m" } else { "l" };
@@ -126,6 +132,7 @@ fn path(out: &mut String, pts: &[Point], close: bool) {
     }
 }
 
+#[inline(never)]
 fn ellipse(out: &mut String, r: [f64; 4]) {
     let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
     let (rx, ry) = ((r[2] - r[0]) / 2.0, (r[3] - r[1]) / 2.0);
@@ -219,8 +226,19 @@ impl Document {
             .page_tree()?
             .pages
             .get(page)
-            .cloned()
-            .ok_or_else(|| invalid("page index out of range"))?;
+            .ok_or_else(|| invalid("page index out of range"))?
+            .id;
+        let d = self.build_annotation(pg, annot)?;
+        let id = self.add(Object::Dict(d))?;
+        let (_, mut annots) = self.page_annots(page)?;
+        annots.push(Object::Ref(id));
+        self.set_annots(pg, annots)?;
+        Ok(id)
+    }
+
+    /// The dictionary of `annot` on page object `pg`, with its appearance
+    /// stream added to the document.
+    pub(crate) fn build_annotation(&mut self, pg: ObjId, annot: &Annotation) -> Result<Dict> {
         if !finite(annot) {
             return Err(invalid("annotation numbers must be finite"));
         }
@@ -236,7 +254,7 @@ impl Document {
         let mut d = Dict::new();
         d.insert(Name::from("Type"), name("Annot"));
         d.insert(Name::from("F"), Object::Integer(4));
-        d.insert(Name::from("P"), Object::Ref(pg.id));
+        d.insert(Name::from("P"), Object::Ref(pg));
         d.insert(Name::from("C"), nums(&color));
         let mut body = String::new();
         let mut res = Dict::new();
@@ -547,34 +565,6 @@ impl Document {
         let mut apd = Dict::new();
         apd.insert(Name::from("N"), Object::Ref(ap));
         d.insert(Name::from("AP"), Object::Dict(apd));
-        let id = self.add(Object::Dict(d))?;
-
-        // Append to the page's /Annots (an indirect array is rewritten in
-        // place so other references to it stay valid).
-        let Some(mut pd) = self.get(pg.id)?.as_dict().cloned() else {
-            return Err(Error::new(ErrorKind::Internal, "page is not a dictionary"));
-        };
-        match pd.get(b"Annots") {
-            Some(Object::Ref(r)) => {
-                let r = *r;
-                let mut a = match self.get(r)? {
-                    Object::Array(a) => a.clone(),
-                    _ => Vec::new(),
-                };
-                a.push(Object::Ref(id));
-                self.set(r, Object::Array(a));
-            }
-            Some(Object::Array(a)) => {
-                let mut a = a.clone();
-                a.push(Object::Ref(id));
-                pd.insert(Name::from("Annots"), Object::Array(a));
-                self.set(pg.id, Object::Dict(pd));
-            }
-            _ => {
-                pd.insert(Name::from("Annots"), Object::Array(vec![Object::Ref(id)]));
-                self.set(pg.id, Object::Dict(pd));
-            }
-        }
-        Ok(id)
+        Ok(d)
     }
 }

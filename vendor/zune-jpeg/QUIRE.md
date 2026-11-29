@@ -22,7 +22,11 @@ Quire's `docs/DECISIONS.md`).
   upsampling. Only sequential images with every component in the first
   scan are handled. For anything else it returns `Ok(None)` before
   touching the decoder, and the caller decodes at full size.
-- `src/decoder.rs`: two fields, `scale` and `scaled_blocks`.
+- `src/decoder.rs`: two fields, `scale` and `scaled_blocks`. In
+  `reassemble_extended_xmp`, the segments are put in offset order by an
+  insertion sort instead of `sort_by`, which was several KB of WASM for one
+  element type (Quire D101). The order is the same: offsets ascending, ties
+  kept in arrival order.
 - `src/mcu.rs`: in `inner_decode_mcu_width`, while `scale > 1`, blocks are
   written at their reduced size and position. `McuContinuation` is
   `pub(crate)`, and `decode_mcu_width_pub` exposes one sequential MCU row to
@@ -38,6 +42,6 @@ upstream.
 ## Updating
 
 Copy the new release over `src/`, then reapply the changes above. They are
-small and kept apart: `scaled.rs`, the two fields, and one branch in
-`inner_decode_mcu_width`. Quire's `render::image` tests
+small and kept apart: `scaled.rs`, the two fields, the XMP segment sort,
+and one branch in `inner_decode_mcu_width`. Quire's `render::image` tests
 (`scaled_jpeg_decoding`) check the result against full decodes.

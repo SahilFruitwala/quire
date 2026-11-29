@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -70,9 +70,9 @@ Using a `Pdf` after `free()` throws code `freed`.
 | Convention | Methods |
 |---|---|
 | **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
-| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `sign({ page })`, and `OutlineItem.page` |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
-**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation` uses *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
+**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
 
 ## Recipes
 
@@ -235,6 +235,18 @@ pdf.addAnnotation(0, { type: "freetext", rect: [72, 400, 300, 440], text: "Draft
 
 Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left.
 
+Existing annotations can be listed, changed and deleted:
+
+```js
+const list = pdf.annotations(0);                   // [{ id, subtype, rect, contents?, author?, … }]
+const hl = list.find((a) => a.type === "highlight");
+pdf.updateAnnotation(0, hl.id, { color: [0, 1, 0], contents: "Checked" });   // appearance regenerated
+pdf.updateAnnotation(0, list[0].id, { contents: "Reviewed", author: "Bob" }); // text fields: any type
+pdf.deleteAnnotation(0, hl.id);                    // with its popup and replies
+```
+
+Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Other types (stamps, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
+
 ### Place images
 
 ```js
@@ -311,6 +323,44 @@ pdf.outline = outline;                             // [] removes the outline
 ```
 
 Keep each item's `id` when writing back so actions Quire does not model are preserved. `page` is 0-based.
+
+### Links
+
+```js
+for (const l of pdf.links(0)) console.log(l.rect, l.uri ?? l.page ?? "other");
+const id = pdf.addLink(0, { rect: [72, 700, 200, 714], uri: "https://example.com/" });
+pdf.addLink(0, { rect: [72, 680, 200, 694], page: 3, view: { type: "XYZ", left: 0, top: 792 } });
+pdf.deleteLink(0, id);
+pdf.destination("chapter-2");                      // { page, view } or null
+```
+
+A link has the same target fields as an outline item: `page` and `view`, `uri`, or `other: true` for an action Quire does not model (another file, launch, JavaScript). Named destinations are resolved to their page. `rect` is in PDF user space, as `addAnnotation` takes it. New links are drawn without a border. Only links with an `id` can be deleted; the `id` changes when the file is saved and reopened.
+
+### Page labels
+
+```js
+pdf.pageLabel(0);                                  // "i" (or "1" without page labels)
+pdf.pageLabels;                                    // [{ page: 0, style: "r", start: 1 }, { page: 4, style: "D", start: 1 }]
+pdf.setPageLabels([
+  { page: 0, style: "r" },                         // i, ii, iii, iv
+  { page: 4, style: "D" },                         // 1, 2, …
+  { page: 120, style: "A", prefix: "Appendix " },  // Appendix A, Appendix B, …
+]);
+```
+
+A range runs from its `page` (0-based) to the next range. `style` is `"D"` (1, 2), `"R"` (I, II), `"r"` (i, ii), `"A"` (A … Z, AA) or `"a"`; leave it out for the prefix alone. `start` is the first page's number (default 1). The first range must start at page 0, and `[]` removes the labels. Labels are by page index, so set them again after deleting or reordering pages.
+
+### Attachments
+
+```js
+for (const a of pdf.attachments) console.log(a.kind, a.name, a.size);
+const bytes = pdf.attachment("invoice.xml");      // Uint8Array; or pass an entry of pdf.attachments
+pdf.addAttachment("data.csv", csvBytes, { mime: "text/csv", description: "Raw data", modified: new Date() });
+pdf.addAttachment("source.xml", xml, { relationship: "Source" });   // also listed in /AF (PDF/A-3)
+pdf.removeAttachment("data.csv");
+```
+
+`kind` is `"embedded"` (the document's embedded files, by name), `"annotation"` (a paper-clip annotation on a page: `page` and `id`) or `"associated"` (listed only in the catalog's `/AF`: `id`). `addAttachment` replaces an embedded file of the same name; `removeAttachment` removes embedded files only. `embedded: false` marks a reference to an outside file, which has no bytes to extract.
 
 ### Encrypted files
 
@@ -390,6 +440,7 @@ How text is assembled:
 - Text drawn twice at almost the same place (fake bold) is kept once; `{ dedupe: false }` keeps every copy.
 - Ligatures such as ﬁ are spelled out (`f`, `i`, sharing the ligature's box); `{ ligatures: true }` keeps them. Accents that TeX draws over a letter become combining marks after it.
 - Blocks are ordered by layout: columns left to right where whitespace separates paragraphs, otherwise top to bottom; vertical writing reads its columns right to left. `{ readingOrder: false }` keeps blocks in the order the content draws them.
+- `{ dehyphenate: true }` (plain text only) joins words broken across lines: a line ending in a soft hyphen, or in a hyphen after a letter with the next line starting lowercase, loses the hyphen and its line break (`exam-` / `ple` → `example`). Hyphens in URLs and addresses stay. A compound broken at its own hyphen (`self-` / `deception`) is joined too. Lines, characters and boxes don't change; in Rust it's `TextPage::text_dehyphenated()`.
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
 

@@ -368,6 +368,30 @@ fn search_across_case_lines_and_hyphens() {
 }
 
 #[test]
+fn dehyphenated_text_joins_broken_words() {
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 20 150 Td (fox jumps over an exam-) Tj 0 -12 Td (ple of text. See-) Tj \
+         0 -12 Td (Also 2020-) Tj 0 -12 Td (now con) Tj /Span <</ActualText <FEFF00AD>>> BDC (-) Tj EMC \
+         0 -12 Td (tinue. See x.org/one-) Tj 0 -12 Td (way) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    assert_eq!(
+        t.text(),
+        "fox jumps over an exam-\nple of text. See-\nAlso 2020-\nnow con\u{AD}\ntinue. See x.org/one-\nway\n\n"
+    );
+    // Joined: "exam-" + "ple" and the soft hyphen. Kept: a hyphen before a
+    // capital, one after a digit, and one in a URL.
+    assert_eq!(
+        t.text_dehyphenated(),
+        "fox jumps over an example of text. See-\nAlso 2020-\nnow continue. See x.org/one-\nway\n\n"
+    );
+    // The structure is unchanged.
+    assert_eq!(t.blocks[0].lines.len(), 6);
+}
+
+#[test]
 fn html_places_blocks_lines_and_styled_spans() {
     let d = doc(
         "",

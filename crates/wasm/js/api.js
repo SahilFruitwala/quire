@@ -214,6 +214,77 @@ function textArgs(page, opts, usage) {
   return [page, opts.dedupe !== false, opts.ligatures === true, opts.readingOrder !== false];
 }
 
+const VIEW_TYPES = ["XYZ", "Fit", "FitH", "FitV", "FitR", "FitB", "FitBH", "FitBV"];
+const VIEW_KEYS = { XYZ: ["left", "top", "zoom"], FitH: ["top"], FitV: ["left"], FitR: ["left", "bottom", "right", "top"], FitBH: ["top"], FitBV: ["left"] };
+
+function optNum(v, what) {
+  if (v === undefined || v === null) return NaN;
+  if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${what} must be a finite number or null`);
+  return v;
+}
+
+/** `[kind, nums]` for a `view` object (default `{ type: "Fit" }`), as `setOutline` and `addLink` take them. */
+function viewArgs(v, what) {
+  v ??= { type: "Fit" };
+  if (typeof v !== "object" || typeof v !== "object") throw invalid(`${what} must be an object`);
+  const view = VIEW_TYPES.indexOf(v.type);
+  if (view < 0) throw invalid(`unknown view type: ${v.type}`);
+  const keys = VIEW_KEYS[v.type] ?? [];
+  for (const k of Object.keys(v)) if (k !== "type" && !keys.includes(k)) throw invalid(`unknown ${v.type} view field: ${k}`);
+  const nums = [NaN, NaN, NaN, NaN];
+  keys.forEach((k, i) => { nums[i] = optNum(v[k], `view ${k}`); });
+  return [view, nums];
+}
+
+/** `addAnnotation`'s arguments after `page`, from a spec (D32). */
+function annotationArgs(spec) {
+  if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
+  const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
+  const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
+  const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
+  const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
+  const color = (c, name) => {
+    if (c === undefined) return undefined;
+    if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
+    return Float64Array.from(c.map(num));
+  };
+  const type = spec.type;
+  let geom = [], lens = [];
+  switch (type) {
+    case "note": geom = pt(spec.at); break;
+    case "highlight": case "underline": case "strikeout": {
+      if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
+      else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
+      else throw invalid(`${type} needs quads or rects`);
+      break;
+    }
+    case "ink":
+      if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
+      for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
+      break;
+    case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
+    case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
+    case "polygon": case "polyline": geom = pts(spec.points); break;
+    default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
+  }
+  const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
+  let date = spec.date;
+  if (date instanceof Date) {
+    if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
+    const z = (n, w = 2) => String(n).padStart(w, "0");
+    date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
+  } else str(date, "date");
+  if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+  return [
+    type, Float64Array.from(geom), Uint32Array.from(lens),
+    color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
+    spec.opacity === undefined ? 1 : num(spec.opacity),
+    spec.width === undefined ? 1 : num(spec.width),
+    str(spec.author, "author"), str(spec.contents, "contents"), date,
+    spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+  ];
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -324,14 +395,8 @@ export class Pdf {
   set outline(items) {
     const r = this.#live();
     const a = { titles: [], levels: [], ids: [], flags: [], colors: [], kinds: [], pages: [], views: [], nums: [], uris: [] };
-    const viewTypes = ["XYZ", "Fit", "FitH", "FitV", "FitR", "FitB", "FitBH", "FitBV"];
-    const viewKeys = { XYZ: ["left", "top", "zoom"], FitH: ["top"], FitV: ["left"], FitR: ["left", "bottom", "right", "top"], FitBH: ["top"], FitBV: ["left"] };
     const itemKeys = ["id", "title", "page", "view", "uri", "other", "open", "bold", "italic", "color", "children"];
-    const num = (v, what) => {
-      if (v === undefined || v === null) return NaN;
-      if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${what} must be a finite number or null`);
-      return v;
-    };
+    const num = optNum;
     // Depth-first with an explicit stack (deep trees must not overflow JS).
     if (!Array.isArray(items)) throw invalid("outline must be an array");
     const stack = items.map((it) => [it, 0]).reverse();
@@ -364,13 +429,7 @@ export class Pdf {
       if (targets[0] === "page") {
         if (!Number.isInteger(it.page) || it.page < 0) throw invalid("outline item page must be a 0-based page index");
         kind = 1; page = it.page;
-        const v = it.view ?? { type: "Fit" };
-        if (v === null || typeof v !== "object") throw invalid("outline item view must be an object");
-        view = viewTypes.indexOf(v.type);
-        if (view < 0) throw invalid(`unknown outline view type: ${v.type}`);
-        const keys = viewKeys[v.type] ?? [];
-        for (const k of Object.keys(v)) if (k !== "type" && !keys.includes(k)) throw invalid(`unknown ${v.type} view field: ${k}`);
-        keys.forEach((k, i) => { nums[i] = num(v[k], `view ${k}`); });
+        [view, nums] = viewArgs(it.view, "outline item view");
       } else if (it.view !== undefined && it.view !== null) {
         throw invalid("outline item view needs page");
       } else if (targets[0] === "uri") {
@@ -388,6 +447,159 @@ export class Pdf {
     call(() => r.setOutline(a.titles, Uint32Array.from(a.levels), Float64Array.from(a.ids), Uint8Array.from(a.flags),
       Float64Array.from(a.colors), Uint8Array.from(a.kinds), Uint32Array.from(a.pages), Uint8Array.from(a.views),
       Float64Array.from(a.nums), a.uris));
+  }
+
+  /**
+   * The links of page `page` (0-based, #130), in annotation order: `{ id?,
+   * rect, … }` with `rect` `[x0, y0, x1, y1]` in PDF points (default user
+   * space, as `addAnnotation` takes them) and the target fields of
+   * `outline` items: `page` and `view`, `uri`, `other: true`, or none.
+   * Named destinations are resolved to their page.
+   */
+  links(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    return JSON.parse(call(() => r.linksJson(page)));
+  }
+
+  /**
+   * Add a borderless link over `spec.rect` on page `page`, to `spec.uri` or
+   * to page `spec.page` (0-based) shown as `spec.view` (default
+   * `{ type: "Fit" }`). Returns the new link's `id`.
+   */
+  addLink(page, spec) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (spec === null || typeof spec !== "object") throw invalid("link spec must be an object");
+    checkKeys(spec, ["rect", "page", "view", "uri"], "link spec");
+    if (!Array.isArray(spec.rect) || spec.rect.length !== 4 || !spec.rect.every((v) => typeof v === "number" && Number.isFinite(v))) {
+      throw invalid("rect must be [x0, y0, x1, y1] of finite numbers");
+    }
+    const rect = Float64Array.from(spec.rect);
+    if ((spec.uri === undefined) === (spec.page === undefined)) throw invalid("a link has exactly one of page and uri");
+    if (spec.uri !== undefined) {
+      if (typeof spec.uri !== "string") throw invalid("uri must be a string");
+      if (spec.view !== undefined) throw invalid("view needs page");
+      return call(() => r.addLink(page, rect, 0, 0, new Float64Array(4), spec.uri));
+    }
+    if (!Number.isInteger(spec.page) || spec.page < 0) throw invalid("link page must be a 0-based page index");
+    const [view, nums] = viewArgs(spec.view, "link view");
+    return call(() => r.addLink(page, rect, spec.page, view, Float64Array.from(nums), undefined));
+  }
+
+  /** Delete the link `id` (from `links`) from page `page`. */
+  deleteLink(page, id) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("link id must be a positive integer");
+    call(() => r.deleteLink(page, id));
+  }
+
+  /**
+   * The named destination `name` as `{ page, view }`, or `null` when the
+   * document has no such name or it leads to no page here.
+   */
+  destination(name) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("destination name must be a string");
+    const j = call(() => r.destinationJson(name));
+    return j === undefined ? null : JSON.parse(j);
+  }
+
+  /**
+   * Page label ranges (#131), by first page: `{ page, style?, prefix?,
+   * start }`. `page` is 0-based; `style` is "D" (1, 2), "R" (I, II), "r"
+   * (i, ii), "A" (A … Z, AA) or "a", or absent for the prefix alone;
+   * `start` is the number of the range's first page. `[]` when the
+   * document has none.
+   */
+  get pageLabels() { const r = this.#live(); return JSON.parse(call(() => r.pageLabelsJson())); }
+
+  /**
+   * The label of page `page` (0-based): "iv", "A-3", … Without page labels
+   * it is the page number ("1" for page 0). Pages before the first range
+   * have an empty label.
+   */
+  pageLabel(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    return call(() => r.pageLabel(page));
+  }
+
+  /**
+   * Replace the page labels with `ranges`, shaped like `pageLabels`
+   * (`start` defaults to 1); `[]` removes them. The first range starts at
+   * page 0 and the pages increase.
+   */
+  setPageLabels(ranges) {
+    const r = this.#live();
+    if (!Array.isArray(ranges)) throw invalid("page label ranges must be an array");
+    const pages = [], styles = [], prefixes = [], starts = [];
+    for (const g of ranges) {
+      if (g === null || typeof g !== "object") throw invalid("page label ranges must be objects");
+      checkKeys(g, ["page", "style", "prefix", "start"], "page label range");
+      if (!Number.isInteger(g.page) || g.page < 0 || g.page > 0xffffffff) throw invalid("page label range page must be a 0-based page index");
+      if (g.style !== undefined && !["D", "R", "r", "A", "a"].includes(g.style)) throw invalid('page label style must be "D", "R", "r", "A" or "a"');
+      if (g.prefix !== undefined && typeof g.prefix !== "string") throw invalid("page label prefix must be a string");
+      const start = g.start ?? 1;
+      if (!Number.isInteger(start) || start < 1 || start > 0xffffffff) throw invalid("page label start must be a positive integer");
+      pages.push(g.page); styles.push(g.style ?? ""); prefixes.push(g.prefix ?? ""); starts.push(start);
+    }
+    call(() => r.setPageLabels(Uint32Array.from(pages), styles, prefixes, Uint32Array.from(starts)));
+  }
+
+  /**
+   * Attached files (#132): `{ kind, name, fileName, … }` where `kind` is
+   * "embedded" (the document's embedded files, by `name`), "annotation" (a
+   * file attachment annotation: `page`, `id`) or "associated" (listed only
+   * in the catalog's `/AF`: `id`). Also `description`, `mime`, `size`,
+   * `created`, `modified` (ISO 8601), `relationship` when the file has
+   * them, and `embedded` (false for a reference to an outside file).
+   */
+  get attachments() { const r = this.#live(); return JSON.parse(call(() => r.attachmentsJson())); }
+
+  /**
+   * An attachment's bytes: pass its `name` for an embedded file, or the
+   * entry from `attachments` (`{ page, id }` or `{ id }`).
+   */
+  attachment(ref) {
+    const r = this.#live();
+    if (typeof ref === "string") return call(() => r.attachmentData(ref, 0, 0));
+    if (ref === null || typeof ref !== "object") throw invalid("attachment takes a name or an entry from attachments");
+    if (ref.kind === "embedded" && typeof ref.name === "string") return call(() => r.attachmentData(ref.name, 0, 0));
+    if (!Number.isInteger(ref.id) || ref.id <= 0 || ref.id > 0xffffffff) throw invalid("attachment id must be a positive integer");
+    if (ref.page === undefined) return call(() => r.attachmentData(undefined, 0xffffffff, ref.id));
+    if (!Number.isInteger(ref.page) || ref.page < 0 || ref.page >= 0xffffffff) throw invalid("attachment page must be a 0-based page index");
+    return call(() => r.attachmentData(undefined, ref.page, ref.id));
+  }
+
+  /**
+   * Embed `data` (Uint8Array or ArrayBuffer) as the file `name`, replacing
+   * an embedded file of that name. `opts`: `description`, `mime`
+   * ("text/csv"), `modified` (Date or ISO 8601 string), and `relationship`
+   * ("Source", "Data", "Alternative", "Supplement", "Unspecified"), which
+   * also lists the file in the catalog's `/AF` as PDF/A-3 asks.
+   */
+  addAttachment(name, data, opts = {}) {
+    const r = this.#live();
+    if (typeof name !== "string" || name === "") throw invalid("attachment name must be a non-empty string");
+    checkKeys(opts, ["description", "mime", "modified", "relationship"], "attachment option");
+    const str = (k) => { const v = opts?.[k]; if (v !== undefined && typeof v !== "string") throw invalid(`${k} must be a string`); return v; };
+    let modified = opts?.modified;
+    if (modified instanceof Date) {
+      if (Number.isNaN(modified.getTime())) throw invalid("modified is an invalid Date");
+      modified = modified.toISOString();
+    } else str("modified");
+    if (opts?.mime !== undefined && !/^[\x21-\x7e]+\/[\x21-\x7e]+$/.test(String(opts.mime))) throw invalid('mime must look like "type/subtype"');
+    if (opts?.relationship !== undefined && !/^[A-Za-z]+$/.test(String(opts.relationship))) throw invalid("relationship must be a name such as \"Source\"");
+    call(() => r.addAttachment(name, toBytes(data), str("description"), str("mime"), modified, str("relationship")));
+  }
+
+  /** Remove the embedded file `name` (and its `/AF` entry). */
+  removeAttachment(name) {
+    const r = this.#live();
+    if (typeof name !== "string") throw invalid("attachment name must be a string");
+    call(() => r.removeAttachment(name));
   }
 
   /** Interactive form fields (D28). */
@@ -486,54 +698,90 @@ export class Pdf {
   addAnnotation(page, spec) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
-    if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
-    const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
-    const pt = (p) => { if (!Array.isArray(p) || p.length !== 2) throw invalid("points are [x, y]"); return [num(p[0]), num(p[1])]; };
-    const nums = (a, n) => { if (!Array.isArray(a) || a.length !== n) throw invalid(`expected ${n} numbers`); return a.map(num); };
-    const pts = (a) => { if (!Array.isArray(a)) throw invalid("points must be an array of [x, y]"); return a.flatMap(pt); };
-    const color = (c, name) => {
-      if (c === undefined) return undefined;
-      if (!Array.isArray(c) || c.length !== 3) throw invalid(`${name} must be [r, g, b] with 0–1 components`);
-      return Float64Array.from(c.map(num));
-    };
-    const type = spec.type;
-    let geom = [], lens = [];
-    switch (type) {
-      case "note": geom = pt(spec.at); break;
-      case "highlight": case "underline": case "strikeout": {
-        if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
-        else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
-        else throw invalid(`${type} needs quads or rects`);
-        break;
-      }
-      case "ink":
-        if (!Array.isArray(spec.paths)) throw invalid("ink needs paths");
-        for (const p of spec.paths) { const f = pts(p); geom.push(...f); lens.push(f.length / 2); }
-        break;
-      case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
-      case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
-      case "polygon": case "polyline": geom = pts(spec.points); break;
-      default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
-    }
-    const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
-    let date = spec.date;
-    if (date instanceof Date) {
-      if (Number.isNaN(date.getTime())) throw invalid("date is invalid");
-      const z = (n, w = 2) => String(n).padStart(w, "0");
-      date = `D:${z(date.getUTCFullYear(), 4)}${z(date.getUTCMonth() + 1)}${z(date.getUTCDate())}${z(date.getUTCHours())}${z(date.getUTCMinutes())}${z(date.getUTCSeconds())}Z`;
-    } else str(date, "date");
-    if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
+    const args = annotationArgs(spec);
     const mode = spec.mode ?? "annotation";
     if (mode !== "annotation" && mode !== "content") throw invalid('mode is "annotation" or "content"');
-    call(() => r.addAnnotation(
-      page, type, Float64Array.from(geom), Uint32Array.from(lens),
-      color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
-      spec.opacity === undefined ? 1 : num(spec.opacity),
-      spec.width === undefined ? 1 : num(spec.width),
-      str(spec.author, "author"), str(spec.contents, "contents"), date,
-      spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
-      mode === "content",
-    ));
+    call(() => r.addAnnotation(page, ...args, mode === "content", 0));
+  }
+
+  /**
+   * The annotations of page `page` (0-based, #135), in order: `{ id,
+   * subtype, rect, flags, contents?, author?, modified?, created?, popup?,
+   * replyTo? }`. For the types Quire draws, also the `addAnnotation` spec
+   * fields (`type`, geometry, `color`, `fill`, `opacity`, `width`), so an
+   * entry can be edited and passed to `updateAnnotation`. Coordinates are
+   * PDF user space; dates are ISO 8601.
+   */
+  annotations(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    const list = JSON.parse(call(() => r.annotationsJson(page)));
+    // Shape the flat geometry as addAnnotation takes it.
+    for (const a of list) {
+      const g = a.geom, lens = a.lens;
+      delete a.geom; delete a.lens;
+      if (!g) continue;
+      const pairs = (v) => { const out = []; for (let i = 0; i + 1 < v.length; i += 2) out.push([v[i], v[i + 1]]); return out; };
+      switch (a.type) {
+        case "note": a.at = [g[0], g[1]]; break;
+        case "highlight": case "underline": case "strikeout":
+          a.quads = []; for (let i = 0; i + 7 < g.length; i += 8) a.quads.push(g.slice(i, i + 8)); break;
+        case "ink": { a.paths = []; let at = 0; for (const n of lens ?? []) { a.paths.push(pairs(g.slice(at, at + 2 * n))); at += 2 * n; } break; }
+        case "line": a.from = [g[0], g[1]]; a.to = [g[2], g[3]]; break;
+        case "polygon": case "polyline": a.points = pairs(g); break;
+        default: a.rect = g.slice(0, 4);
+      }
+    }
+    return list;
+  }
+
+  /**
+   * Change annotation `id` on page `page`. `changes` takes `addAnnotation`
+   * spec fields. `contents`, `author` and `date` work on any annotation
+   * (an empty string removes contents or author). Geometry, colours,
+   * opacity, width and free text's `text` and `fontSize` work on the types
+   * Quire draws, and regenerate the appearance; the type can't change.
+   */
+  updateAnnotation(page, id, changes) {
+    const r = this.#live();
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
+    if (changes === null || typeof changes !== "object") throw invalid("changes must be an object");
+    const GEOM = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize"];
+    const STYLE = ["color", "fill", "opacity", "width"];
+    const TEXT = ["contents", "author", "date"];
+    checkKeys(changes, [...GEOM, ...STYLE, ...TEXT], "annotation change");
+    const cur = this.annotations(page).find((a) => a.id === id);
+    if (!cur) throw invalid("no annotation with that id on this page");
+    const keys = Object.keys(changes).filter((k) => changes[k] !== undefined);
+    if (keys.every((k) => TEXT.includes(k)) && cur.type !== "freetext") {
+      for (const k of ["contents", "author"]) if (changes[k] !== undefined && typeof changes[k] !== "string") throw invalid(`${k} must be a string`);
+      const date = changes.date === undefined ? undefined : pdfDate(changes.date);
+      call(() => r.setAnnotationText(page, id, changes.contents, changes.author, date));
+      return;
+    }
+    if (!cur.type) throw invalid(`only contents, author and date can change on a ${cur.subtype} annotation`);
+    const spec = { ...cur, ...changes };
+    for (const k of ["id", "subtype", "flags", "modified", "created", "popup", "replyTo"]) delete spec[k];
+    if (changes.rects !== undefined) delete spec.quads;
+    // Free text draws its contents: they change together.
+    if (cur.type === "freetext") {
+      if (changes.text === undefined && changes.contents !== undefined) spec.text = changes.contents;
+      if (changes.contents === undefined) spec.contents = spec.text;
+    }
+    if (spec.author === "") delete spec.author;
+    const args = annotationArgs(spec);
+    call(() => r.addAnnotation(page, ...args, false, id));
+  }
+
+  /**
+   * Delete annotation `id` from page `page`, with its popup and the replies
+   * to it. Form widgets can't be deleted.
+   */
+  deleteAnnotation(page, id) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
+    call(() => r.deleteAnnotation(page, id));
   }
 
   /**
@@ -675,14 +923,18 @@ export class Pdf {
    * `dedupe` (default true) keeps text drawn twice over itself (fake bold)
    * once; `ligatures` (default false) keeps ﬁ-style ligature characters
    * instead of spelling them out; `readingOrder` (default true) orders
-   * blocks by layout (columns) instead of the order the content draws them.
+   * blocks by layout (columns) instead of the order the content draws them;
+   * `dehyphenate` (default false, plain text only) joins words broken
+   * across lines with a hyphen (D106).
    */
   pageText(page, opts = {}) {
     const r = this.#live();
-    const a = textArgs(page, opts, "pageText takes { format?, dedupe?, ligatures?, readingOrder? }");
+    const a = textArgs(page, opts, "pageText takes { format?, dedupe?, ligatures?, readingOrder?, dehyphenate? }");
     const format = opts.format ?? "text";
     if (format !== "text" && format !== "html") throw invalid('format must be "text" or "html"');
-    return call(() => r.pageText(...a, format === "html"));
+    if (opts.dehyphenate !== undefined && typeof opts.dehyphenate !== "boolean") throw invalid("dehyphenate must be true or false");
+    if (opts.dehyphenate && format === "html") throw invalid("dehyphenate applies to plain text only");
+    return call(() => r.pageText(...a, format === "html" ? 1 : opts.dehyphenate ? 2 : 0));
   }
 
   /**
