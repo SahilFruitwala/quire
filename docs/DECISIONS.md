@@ -1196,6 +1196,17 @@ Decided 2026-11-26. Amends D22.
 - **Default 6:** it removes about 30% of compress time corpus-wide for 0.02–0.06% of output. Level 9 is still there for callers who want the smallest file.
 - **Not closed by a level:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. D93 adds an opt-in that skips it.
 - **Size:** WASM +107 bytes.
+- **zlib-rs's compressor instead of miniz's, measured and rejected (2026-11-29):** zlib-rs already ships for inflate (D86), so only its deflate code would be new. At level 6, against miniz at level 6:
+
+  | | miniz | zlib-rs |
+  |---|---|---|
+  | WASM | 2,065,106 B | +21.7 KB with miniz's deflate removed (+44 KB, over 2 MiB, with both) |
+  | tiers A + B compress, WASM (`bench.mjs`, 10 rounds) | 500 ms | −10.2% |
+  | tier C compress, WASM (1,000 files) | 18.1 s | −12.3%, output +0.09% |
+  | #173's four files, WASM | 4.26 s | −22.8%, output +2.4% (0000902 9% slower, 0000355 4% larger) |
+  | native, tiers A + B / tier C | 341 ms / 14.7 s | −38% / −24% |
+
+  Natively zlib-rs gains from SIMD, which the WASM build doesn't use. A 12% gain doesn't justify two thirds of the room left under D6, and #173's files stay 100× and more slower than MuPDF either way: the gap is the recompression itself, which D93's `recompressFlate: false` skips.
 
 ## D93 — Compress can keep Flate streams as they are (#173)
 Decided 2026-11-26. Amends D22 and D92.
