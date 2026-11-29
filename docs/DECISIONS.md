@@ -1476,5 +1476,18 @@ Decided 2026-11-29. Amends D66's "Not yet" on CJK text without `/ToUnicode`.
 - **Fuzzing:** the `text` target registers a small Japan1 map for its second and third passes, and its input as a map for the third. Seeded with tier A, VerticalText and `Adobe-Japan1-UCS2`, it ran 4,410 times over 120 s, reaching 8.9k edges, with no crashes.
 - **Size:** built here with binaryen 132, WASM 2,059,331 → 2,065,106 bytes (+5.8 KB: the registry, lookup and binding, and the vertical-gap change), about 32 KB under D6's 2 MiB. An `Arc::make_mut` registry, a JSON listing of collections and two error strings cost about 3 KB more and were cut.
 
+## D108 — 8-bit DeviceCMYK images skip the general conversion on a cache miss (#174)
+Decided 2026-11-29. The CMYK step left open by D87 and #174.
+- **Found by** callgrind on the 51 tier-C files with DeviceCMYK images (pages 1–3, 1.5×, 153 pages, native): converting colours (`Conv::rgb`) was 13.7% of instructions. Of that, 8.3% was the cache-miss path (`to_rgb8`), where pdf.js's polynomial itself (D71) was 4.7%. The rest of the miss went on a second cache probe, the `last` entry (a `Vec` cleared and refilled), a zeroed 32-float buffer, range arithmetic and the `to_device`/`to_srgb` dispatch. JPEG decoding was about 27% and drawing images 15%.
+- **Change:** `Conv::Space` notes 8-bit DeviceCMYK with the default `/Decode` (`cmyk8`). On a miss, `rgb8` calls the polynomial on `v/255` and rounds as `to_rgb8` does, then fills the cache. That is exactly the general path's arithmetic: `0 + v·(1 − 0)/255` is `v/255` in f64, DeviceCMYK's `to_device` passes components on, and `to_srgb`'s clamp leaves values in 0–1 unchanged. Other `/Decode` arrays, bit depths and spaces keep the general path.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×. A unit test checks the direct path against the general one for every value of each component, at six levels of the others, and 20,000 pseudo-random pixels, on the miss and on the cached hit.
+- **Result:**
+  - Native, the 153 CMYK pages at 1.5× (median of 5, builds interleaved): 10,729 → 9,883 ms (−7.9%).
+  - WASM, Node 24, the same pages (median of 5, interleaved): 1.5× 13,334 → 12,505 ms (−6.2%); 0.25× 4,834 → 4,775 ms (−1.2%).
+  - `bench.mjs` render, tiers A + B (15 rounds): −0.2%, output identical.
+- **Rejected:** a 16,384-entry cache instead of 4,096. On the CMYK pages it was about 4% faster at 1.5× but 4.5% slower at 0.25×, where clearing the larger cache for each small image costs more than the extra hits save.
+- **What's left in #174:** the polynomial must stay as it is for the same bytes. On these pages the remaining costs are JPEG decoding, drawing images (`draw_raster`, already fixed-point, D76) and Flate decoding.
+- **Size:** WASM 2,065,106 → 2,065,642 bytes (+536).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

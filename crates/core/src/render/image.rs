@@ -471,6 +471,9 @@ enum Conv {
         max: f64,
         last: Option<(Vec<u16>, [u8; 3])>,
         cache: Vec<(u64, [u8; 3])>,
+        /// 8-bit DeviceCMYK with the default `/Decode`: a cache miss in
+        /// [`Conv::rgb8`] goes straight to the polynomial (#174).
+        cmyk8: bool,
     },
 }
 
@@ -533,25 +536,45 @@ impl Conv {
         } else {
             Vec::new()
         };
+        let cmyk8 = matches!(cs, ColourSpace::Cmyk)
+            && bpc == 8
+            && ranges.len() == 4
+            && ranges.iter().all(|r| *r == (0.0, 1.0));
         Conv::Space {
             ranges,
             max,
             last: None,
             cache,
+            cmyk8,
         }
     }
 
     /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
     /// colour cache, from the bytes: the key straight from them, the cache
     /// probed inline, the colour space only on a miss. Same values.
+    ///
+    /// 8-bit DeviceCMYK misses skip the general path: with the default
+    /// `/Decode`, `d0 + v·(d1 − d0)/max` is exactly `v/255`, DeviceCMYK's
+    /// `to_device` passes it on and `to_srgb`'s clamp leaves it, so calling
+    /// the polynomial on `v/255` and rounding as `to_rgb8` does gives the
+    /// same bytes, without the dispatch, buffers and `last` bookkeeping.
     #[inline]
     fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
-        if let Conv::Space { cache, .. } = self {
+        if let Conv::Space { cache, cmyk8, .. } = self {
             let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
             if let Some(&(k, c)) = cache.get(slot)
                 && k == key
             {
                 return c;
+            }
+            if *cmyk8 && let [c, m, y, k] = *p {
+                let unit = |v: u8| f64::from(v) / 255.0;
+                let out = super::colour::cmyk_to_srgb(unit(c), unit(m), unit(y), unit(k))
+                    .map(|v| (v * 255.0 + 0.5) as u8);
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, out);
+                }
+                return out;
             }
         }
         let mut px = [0u16; 4];
@@ -580,6 +603,7 @@ impl Conv {
                 max,
                 last,
                 cache,
+                ..
             } => {
                 if let Some((k, c)) = last
                     && k.as_slice() == px
@@ -1109,6 +1133,39 @@ mod tests {
                 );
             }
         }
+        // 8-bit DeviceCMYK's direct path (#174): every value of each
+        // component with the others at a spread of levels, and a
+        // pseudo-random sample of whole pixels, against the general path,
+        // both on a miss and on the cached hit after it.
+        let ranges = vec![(0.0, 1.0); 4];
+        let mut conv = Conv::new(&ColourSpace::Cmyk, ranges.clone(), 8);
+        assert!(matches!(conv, Conv::Space { cmyk8: true, .. }));
+        let mut pixels: Vec<[u8; 4]> = Vec::new();
+        for v in 0..=255u8 {
+            for o in [0u8, 1, 77, 128, 254, 255] {
+                pixels.extend([[v, o, o, o], [o, v, o, o], [o, o, v, o], [o, o, o, v]]);
+            }
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pixels.push(x.to_le_bytes()[..4].try_into().unwrap_or([0; 4]));
+        }
+        for p in pixels {
+            let comps: Vec<f64> = p
+                .iter()
+                .map(|v| 0.0 + f64::from(*v) * (1.0 - 0.0) / 255.0)
+                .collect();
+            let want = general(&ColourSpace::Cmyk, &comps);
+            let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?}");
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?} cached");
+        }
+        // A `/Decode` other than the default keeps the general path.
+        let inverted = Conv::new(&ColourSpace::Cmyk, vec![(1.0, 0.0); 4], 8);
+        assert!(matches!(inverted, Conv::Space { cmyk8: false, .. }));
         for c in [[-0.5, 0.25, 1.5], [0.123_456, 0.999, f64::NAN], [0.5; 3]] {
             assert_eq!(
                 to_rgb8(&ColourSpace::Rgb, &c),
