@@ -7,7 +7,7 @@
     clippy::float_cmp
 )]
 
-use quire_pdf::{Document, ErrorKind, OpenOptions, TextOptions, TextPage};
+use quire_pdf::{CidMaps, Document, ErrorKind, OpenOptions, TextOptions, TextPage};
 
 fn build(bodies: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -413,4 +413,99 @@ fn html_places_blocks_lines_and_styled_spans() {
         "<span style=\"font-family:'Helvetica-Bold',sans-serif;font-size:10pt;font-weight:bold;color:#ff0000\">a &lt; b &amp; &quot;c&quot;</span>"
     ), "{h}");
     assert!(h.ends_with("</p>\n</div>\n</div>\n"), "{h}");
+}
+
+/// A page showing CIDs 1, 2 and 3 in an Identity-H font of collection
+/// `ordering`, with `to_unicode` (a CMap body) if given.
+fn cid_doc(ordering: &str, to_unicode: Option<&str>, cid_maps: CidMaps) -> Document {
+    let tu = if to_unicode.is_some() {
+        " /ToUnicode 9 0 R"
+    } else {
+        ""
+    };
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td <000100020003> Tj ET"),
+        format!(
+            "<</Type /Font /Subtype /Type0 /BaseFont /Ryumin-Light /Encoding /Identity-H \
+             /DescendantFonts [6 0 R]{tu}>>"
+        ),
+        format!(
+            "<</Type /Font /Subtype /CIDFontType0 /BaseFont /Ryumin-Light \
+             /CIDSystemInfo <</Registry (Adobe) /Ordering ({ordering}) /Supplement 6>> \
+             /FontDescriptor 7 0 R /DW 1000>>"
+        ),
+        "<</Type /FontDescriptor /FontName /Ryumin-Light /Flags 4 \
+         /FontBBox [0 -120 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 \
+         /CapHeight 700 /StemV 80>>"
+            .to_string(),
+        "null".to_string(),
+    ];
+    if let Some(body) = to_unicode {
+        objs.push(stream("", body));
+    }
+    let opts = OpenOptions {
+        cid_maps,
+        ..OpenOptions::default()
+    };
+    Document::open(build(&objs), opts).unwrap()
+}
+
+const JAPAN1_UCS2: &str = "%!PS-Adobe-3.0 Resource-CMap\n/CIDInit /ProcSet findresource begin \
+    12 dict begin begincmap /CIDSystemInfo 3 dict dup begin /Registry (Adobe) def \
+    /Ordering (UCS2) def /Supplement 0 def end def /CMapName /Adobe-Japan1-UCS2 def \
+    1 begincodespacerange <0000> <FFFF> endcodespacerange \
+    1 beginbfrange <0001> <0003> <3042> endbfrange endcmap \
+    CMapName currentdict /CMap defineresource pop end end";
+
+#[test]
+fn adobe_collections_map_cids_without_to_unicode() {
+    let mut maps = CidMaps::new();
+    assert_eq!(maps.add(JAPAN1_UCS2.as_bytes()).unwrap(), "Adobe-Japan1");
+    assert_eq!(maps.collections(), ["Adobe-Japan1"]);
+    // Adding the same collection again replaces it.
+    maps.add(JAPAN1_UCS2.as_bytes()).unwrap();
+    assert_eq!(maps.collections(), ["Adobe-Japan1"]);
+
+    let none = cid_doc("Japan1", None, CidMaps::new());
+    assert_eq!(text(&none).text(), "\u{FFFD}\u{FFFD}\u{FFFD}\n\n");
+    let mapped = cid_doc("Japan1", None, maps.clone());
+    assert_eq!(text(&mapped).text(), "あぃい\n\n");
+    // Another collection's font isn't touched.
+    let gb1 = cid_doc("GB1", None, maps.clone());
+    assert_eq!(text(&gb1).text(), "\u{FFFD}\u{FFFD}\u{FFFD}\n\n");
+    // `/ToUnicode` wins where it maps; the collection fills its gaps.
+    let partial = cid_doc(
+        "Japan1",
+        Some(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+             1 begincodespacerange <0000> <FFFF> endcodespacerange \
+             1 beginbfchar <0002> <0058> endbfchar endcmap end end",
+        ),
+        maps,
+    );
+    assert_eq!(text(&partial).text(), "あXい\n\n");
+}
+
+#[test]
+fn cid_maps_reject_other_cmaps() {
+    let mut maps = CidMaps::new();
+    for bad in [
+        // No /CMapName.
+        "begincmap 1 beginbfchar <0001> <0041> endbfchar endcmap",
+        // A code → CID CMap, not CID → Unicode.
+        "/CMapName /UniJIS-UCS2-H def begincmap 1 begincidrange <0000> <00ff> 1 endcidrange endcmap",
+        // Maps nothing.
+        "/CMapName /Adobe-Japan1-UCS2 def begincmap endcmap",
+        // A name with nothing before -UCS2.
+        "/CMapName /-UCS2 def 1 beginbfchar <0001> <0041> endbfchar",
+    ] {
+        let e = maps.add(bad.as_bytes()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgument, "{bad}");
+    }
+    assert!(maps.is_empty());
 }

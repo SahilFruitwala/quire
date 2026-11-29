@@ -8,7 +8,6 @@
  "third-party/pdf-association__pdf-differences/Type3WordSpacing/Type3Test.pdf#0": "Type 3 glyphs named /square and /triangle: Quire gives □ and △, pdf.js the codes as ASCII (a, b).",
  "third-party/pdf-association__pdf-differences/UnknownFilter/382252277877c00a92f3bb54daef1413bafe5557e2f5f7c32c23e800cd9bdcd4.pdf#0": "Fonts with no usable encoding: Quire gives U+FFFD, pdf.js shifted ASCII (\"*RXUQLHU\" for \"Gournier\"). Neither is the text.",
  "third-party/pdf-association__pdf-differences/UnknownFilter/4387ba480c6f935b8e97749d40b3c001ad584b7bda66ca2c040be67337669497.pdf#0": "Fonts with no usable encoding: Quire gives U+FFFD, pdf.js shifted ASCII. Neither is the text.",
- "third-party/pdf-association__pdf-differences/VerticalText/VerticalText.pdf#0": "Identity-V with Adobe-Japan1 and no /ToUnicode: CID → Unicode for the Adobe CJK collections isn't bundled yet (#125).",
  "third-party/pdf-association__safedocs/Miscellaneous Targeted Test PDFs/ContentStreamCycleType3insideType3.pdf#0": "Type 3 glyph named /triangle: Quire gives △, pdf.js the code as ASCII.",
  "third-party/pdf-association__safedocs/Miscellaneous Targeted Test PDFs/ContentStreamNoCycleType3insideType3.pdf#0": "Type 3 glyph named /triangle: Quire gives △, pdf.js the code as ASCII.",
  "third-party/pdf-association__safedocs/Miscellaneous Targeted Test PDFs/FontinsideType3insideType3.pdf#0": "Type 3 glyph named /triangle: Quire gives △, pdf.js the code as ASCII.",

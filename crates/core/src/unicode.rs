@@ -10,15 +10,113 @@
 //! (D98); then an embedded TrueType program's `cmap` and `post` names.
 //!
 //! Embedded Type 1 and CFF programs supply their built-in encoding where
-//! the PDF defers to it ([`crate::fontprog`]). Not covered yet: CID →
-//! Unicode for the Adobe CJK collections; codes that would need it map to
-//! nothing.
+//! the PDF defers to it ([`crate::fontprog`]). Composite fonts in an Adobe
+//! character collection (Japan1, GB1, CNS1, Korea1, KR) with an Identity
+//! encoding fall back to the caller's [`CidMaps`] (D107).
 
 use std::sync::Arc;
 
 use crate::content::parse;
 use crate::document::Document;
+use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Object};
+
+/// CID → Unicode maps for Adobe character collections, supplied by the
+/// caller (#125, D107): Adobe's `Adobe-Japan1-UCS2`, `Adobe-GB1-UCS2`,
+/// `Adobe-CNS1-UCS2`, `Adobe-Korea1-UCS2` and `Adobe-KR-UCS2` CMaps, as
+/// the `@sahilfruitwala/quire-fonts-cjk` package ships them. A composite
+/// font in one of those collections, with an Identity encoding (CID =
+/// code), uses the map for codes its `/ToUnicode` doesn't cover. Quire
+/// bundles none (they are about 1.1 MB).
+///
+/// Cheap to clone. A map is parsed on first use, once, and shared by
+/// every clone: registering all five costs nothing for the collections a
+/// document doesn't use (parsing one takes a few milliseconds).
+#[derive(Debug, Clone, Default)]
+pub struct CidMaps(Arc<[Collection]>);
+
+/// A collection name (`Adobe-Japan1`) and its map.
+type Collection = (Box<[u8]>, Arc<LazyMap>);
+
+/// A CMap program, parsed when first needed.
+#[derive(Debug)]
+struct LazyMap {
+    data: Box<[u8]>,
+    parsed: std::sync::OnceLock<Arc<ToUnicode>>,
+}
+
+impl CidMaps {
+    pub fn new() -> CidMaps {
+        CidMaps::default()
+    }
+
+    /// Add a CID → Unicode CMap. Its collection comes from `/CMapName`
+    /// (`Adobe-Japan1-UCS2` → `Adobe-Japan1`), which is returned; a map
+    /// for the same collection replaces the earlier one. The map is read
+    /// when a font first needs it; one without `bfchar`/`bfrange` entries
+    /// is refused now.
+    pub fn add(&mut self, data: &[u8]) -> Result<String> {
+        let has = |k: &[u8]| data.windows(k.len()).any(|w| w == k);
+        let name = cmap_name(data)
+            .and_then(|n| n.strip_suffix(b"-UCS2"))
+            .filter(|n| !n.is_empty() && (has(b"endbfrange") || has(b"endbfchar")))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidArgument,
+                    "not a CID to Unicode CMap (/CMapName ...-UCS2) with mappings",
+                )
+            })?;
+        let mut maps: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(k, _)| **k != *name)
+            .cloned()
+            .collect();
+        let map = LazyMap {
+            data: data.into(),
+            parsed: std::sync::OnceLock::new(),
+        };
+        maps.push((Box::from(name), Arc::new(map)));
+        self.0 = maps.into();
+        Ok(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// The collections held, such as `Adobe-Japan1`, in the order added.
+    pub fn collections(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The map for `registry`-`ordering`, parsed now if it wasn't yet.
+    fn get(&self, registry: &[u8], ordering: &[u8]) -> Option<Arc<ToUnicode>> {
+        let m = self.0.iter().find_map(|(k, m)| {
+            let rest = k.strip_prefix(registry)?.strip_prefix(b"-")?;
+            (rest == ordering).then_some(m)
+        })?;
+        Some(Arc::clone(
+            m.parsed.get_or_init(|| Arc::new(ToUnicode::parse(&m.data))),
+        ))
+    }
+}
+
+/// The name after `/CMapName` in a CMap program.
+fn cmap_name(data: &[u8]) -> Option<&[u8]> {
+    const KEY: &[u8] = b"/CMapName";
+    let at = data.windows(KEY.len()).position(|w| w == KEY)?;
+    let rest = data.get(at.checked_add(KEY.len())?..)?.trim_ascii_start();
+    let rest = rest.strip_prefix(b"/")?;
+    let end = rest
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_')
+        .unwrap_or(rest.len());
+    rest.get(..end)
+}
 
 /// A parsed `/ToUnicode` CMap: disjoint code intervals, sorted, each with
 /// the value of its first code (`bfrange` values step through the last
@@ -163,6 +261,7 @@ impl ToUnicode {
     }
 
     /// The text for `code`, if the CMap maps it.
+    #[inline(never)]
     pub(crate) fn get(&self, code: u32) -> Option<String> {
         let i = self.spans.partition_point(|s| s.0 <= code);
         if let Some(&(_, high, base, start, len)) = i.checked_sub(1).and_then(|i| self.spans.get(i))
@@ -196,6 +295,9 @@ struct Maps {
     by_name: Option<Box<[Option<Box<str>>]>>,
     /// Type 0 with a `Uni…-UCS2-`/`-UTF16-` CMap: codes are UTF-16.
     ucs2: bool,
+    /// Type 0 in an Adobe collection with an Identity encoding: the
+    /// caller's CID → Unicode map for it (D107).
+    collection: Option<Arc<ToUnicode>>,
     /// Last resort: code → glyph in the embedded TrueType program, and the
     /// glyph's text from its `cmap`/`post` tables.
     glyphs: Option<(ToGlyph, Arc<GlyphText>)>,
@@ -284,19 +386,30 @@ impl TextMap {
                         .iter()
                         .any(|s| e.ends_with(s))
             });
+        let collection = if simple || doc.cid_maps().is_empty() {
+            None
+        } else {
+            collection_map(doc, font, encoding)
+        };
         let useful_to_unicode = to_unicode.as_ref().is_some_and(|t| !t.is_empty());
-        let glyphs = if useful_to_unicode {
+        let glyphs = if useful_to_unicode || collection.is_some() {
             None
         } else {
             glyph_source(doc, font, simple, encoding, by_name.is_some())
         };
-        if to_unicode.is_none() && by_name.is_none() && !ucs2 && glyphs.is_none() {
+        if to_unicode.is_none()
+            && by_name.is_none()
+            && !ucs2
+            && collection.is_none()
+            && glyphs.is_none()
+        {
             return TextMap(None);
         }
         TextMap(Some(Arc::new(Maps {
             to_unicode,
             by_name,
             ucs2,
+            collection,
             glyphs,
         })))
     }
@@ -322,6 +435,11 @@ impl TextMap {
         if maps.ucs2 {
             return u16::try_from(code).ok().map(|u| utf16_text(&[u]));
         }
+        if let Some(t) = maps.collection.as_ref().and_then(|m| m.get(code))
+            && !t.is_empty()
+        {
+            return Some(t);
+        }
         let (to, text) = maps.glyphs.as_ref()?;
         let gid = match to {
             ToGlyph::Identity => u16::try_from(code).ok()?,
@@ -333,6 +451,33 @@ impl TextMap {
             .flatten()
             .map(str::to_owned)
     }
+}
+
+/// A Type 0 font's descendant CIDFont.
+fn descendant<'a>(doc: &'a Document, font: &'a Dict) -> Option<&'a Dict> {
+    match doc.resolve(font.get(b"DescendantFonts")?).ok()? {
+        Object::Array(a) => doc.resolve(a.first()?).ok()?.as_dict(),
+        _ => None,
+    }
+}
+
+/// The caller's CID → Unicode map for a Type 0 font with an Identity
+/// encoding (CID = code) whose descendant names an Adobe collection in
+/// `/CIDSystemInfo`.
+fn collection_map(doc: &Document, font: &Dict, encoding: Option<&[u8]>) -> Option<Arc<ToUnicode>> {
+    if !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
+        return None;
+    }
+    let desc_font = descendant(doc, font)?;
+    let info = doc
+        .resolve(desc_font.get(b"CIDSystemInfo")?)
+        .ok()?
+        .as_dict()?;
+    let text = |key: &[u8]| match doc.resolve(info.get(key)?).ok()? {
+        Object::String(s) => Some(&*s.bytes),
+        _ => None,
+    };
+    doc.cid_maps().get(text(b"Registry")?, text(b"Ordering")?)
 }
 
 /// Where codes of a font without a useful `/ToUnicode` can be looked up in
@@ -367,14 +512,11 @@ fn glyph_source(
     if !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
         return None;
     }
-    let desc_font = match doc.resolve(font.get(b"DescendantFonts")?).ok()? {
-        Object::Array(a) => doc.resolve(a.first()?).ok()?.as_dict()?.clone(),
-        _ => return None,
-    };
+    let desc_font = descendant(doc, font)?;
     if desc_font.get(b"Subtype").and_then(Object::as_name) != Some(b"CIDFontType2") {
         return None;
     }
-    let text = file_of(&desc_of(&desc_font)?)?;
+    let text = file_of(&desc_of(desc_font)?)?;
     let to = match desc_font.get(b"CIDToGIDMap").map(|o| doc.resolve(o)) {
         Some(Ok(Object::Stream(s))) => ToGlyph::Cids(
             doc.decoded(s)

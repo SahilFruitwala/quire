@@ -1431,5 +1431,29 @@ Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a li
 - **Not done:** telling compounds from broken words needs a dictionary per language.
 - **Right-to-left reordering (D98's other gap) waits:** only 13 of tier C's 16,248 pages (4 files) have 20 or more Hebrew or Arabic characters. A bidi step (UAX #9 classes and runs) would spend WASM room the CJK data (#125) and later features need, for very few pages. It's worth doing when a user or a corpus needs it.
 
+## D107 — CID → Unicode for the Adobe CJK collections, in a separate package (#125)
+Decided 2026-11-29. Amends D66's "Not yet" on CJK text without `/ToUnicode`.
+- **Problem, measured on tier C first:** composite fonts in an Adobe collection with an Identity encoding and no `/ToUnicode` (all embedded CFF, Adobe-Japan1 and one CNS1) gave 21,765 U+FFFD in 11 files (102 font-pages). That's half of all composite-font U+FFFD in tier C (43,829).
+  - **The other half isn't this:** 18,682 are one file (0000535) whose TrueType font has an empty `/ToUnicode` and no usable `cmap`. pdf.js and MuPDF print glyph IDs as ASCII there (`6FKRODUVKLSV` for "Scholarships"), which is a guess, so Quire keeps U+FFFD. The rest, about 1,100 characters, are scattered gaps in other fonts' `/ToUnicode`.
+  - **Not in tier C at all:** predefined code → CID CMaps such as `90ms-RKSJ-H`, and embedded CMap streams without `/ToUnicode`. Neither is supported yet; their codes still give U+FFFD.
+- **Data:** Adobe's ToUnicode mapping resources for PDF (`mapping-resources-pdf`, BSD-3-Clause): `Adobe-Japan1-UCS2`, `-GB1-`, `-CNS1-`, `-Korea1-` and `-KR-UCS2`, unmodified. They are ordinary ToUnicode CMaps, so Quire's existing parser reads them; no new decoder.
+- **Packaging:** a new optional npm package, `@sahilfruitwala/quire-cmaps` (`fonts/cmaps`, 1.1 MB, gzips well), built by `scripts/build-fonts.py` from files pinned by commit and SHA-256 (also with `--latin-only`). It carries Adobe's licence as `LICENSE.txt`.
+  - *Rejected:* compiling them into the WASM. Even packed (delta-coded and deflated), the five come to about 95 KB, and Japan1 alone to 24 KB, against about 38 KB of room under D6.
+  - *Rejected:* adding them to `quire-fonts-cjk`, as D66 suggested. That package is OFL-only and 23 MB, and text extraction (on a server, say) shouldn't need 23 MB of fonts for 1.1 MB of tables.
+- **API:** Rust `CidMaps` (cheap to clone) with `add(&[u8])`, which returns the collection from `/CMapName` (`Adobe-Japan1-UCS2` → `Adobe-Japan1`) and replaces an earlier map for it, on the new `OpenOptions::cid_maps` (empty by default). JS: `registerCidMap(bytes)` (returns the collection), `registerCidMaps(list)` and `clearCidMaps()`, for every document opened later in that WASM instance. The package's `loadCidMaps({ collections })` resolves to what `registerCidMaps` takes.
+  - **Per document, fixed at open:** fonts are loaded and cached per document, so a map registered later doesn't reach a document already open.
+  - **Parsed on first use:** `add` checks the name and that there are `bfchar`/`bfrange` entries, and keeps the bytes. Parsing all five up front took 38 ms; registering them now takes under 2 ms, and a map is parsed once, when a font of its collection first needs it.
+- **Lookup:** a Type 0 font with `Identity-H`/`-V` (CID = code) whose descendant's `/CIDSystemInfo` names a registered collection (`Registry`-`Ordering`) gets that map. Order: the font's `/ToUnicode` where it maps the code, a `Uni…-UCS2` encoding, the collection map, then the embedded TrueType `cmap`. Rendering uses the same mapping, so such fonts can also be drawn with CJK substitutes (D66).
+  - **Vertical forms:** pdf.js turns vertical text into presentation forms (`﹁` for `「`). Quire keeps Adobe's base characters, which NFKC treats as the same and which search finds.
+  - **Wave dash:** Adobe's current map gives U+301C `〜`, where pdf.js's bundled CMap gives U+FF5E `～`.
+- **Vertical spacing (D98 fix, found here):** spaces in vertical lines are now measured from where one glyph's advance ends to the next glyph's origin, not between boxes. A vertical box spans the font's ascent to descent, which can be much shorter than the advance: pdf-differences VerticalText has `/DW2 [880 -1600]`, so every character got a space. Horizontal lines are unchanged.
+- **Results** (maps registered; the text gate passes `target/fonts/quire-cmaps` to `text_page --cid-maps`):
+  - **Survey:** the 21,765 U+FFFD above go to 0.
+  - **Tiers A + B:** 1,070 pass, 40 known (VerticalText now passes and is off the known list), 43 skipped.
+  - **Tier C:** 13,988 of 14,814 pages pass (was 13,982); mean chars 0.989 → 0.990, words 0.975 → 0.976.
+  - **The 98 affected tier-C pages:** chars 0.860 → 0.996, words 0.846 → 0.961, 6 more pass. The 19 still failing are failing on words: CJK has no spaces, and the engines break runs differently. Repeated lines also count, since pdf.js keeps them and Quire's dedupe (D98) doesn't.
+- **Fuzzing:** the `text` target registers a small Japan1 map for its second and third passes, and its input as a map for the third. Seeded with tier A, VerticalText and `Adobe-Japan1-UCS2`, it ran 4,410 times over 120 s, reaching 8.9k edges, with no crashes.
+- **Size:** built here with binaryen 132, WASM 2,059,331 → 2,065,106 bytes (+5.8 KB: the registry, lookup and binding, and the vertical-gap change), about 32 KB under D6's 2 MiB. An `Arc::make_mut` registry, a JSON listing of collections and two error strings cost about 3 KB more and were cut.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

@@ -25,6 +25,8 @@ The package is on GitHub Packages. Point the scope at that registry and authenti
 npm install @sahilfruitwala/quire
 # optional substitute fonts for rendering (see "Render")
 npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
+# optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
+npm install @sahilfruitwala/quire-cmaps
 ```
 
 The package is ESM only and ships its own types. There are no native dependencies.
@@ -434,15 +436,25 @@ In plain text, each line ends with a newline and each block (a paragraph, a head
 
 How text is assembled:
 
-- Characters come from the fonts' `/ToUnicode` maps, their encodings and glyph names (Adobe Glyph List plus TeX's math names), or the embedded TrueType `cmap`. A code none of these can map is U+FFFD, except that printable ASCII codes in simple fonts stand for themselves. Marked content with `/ActualText` replaces the glyphs it covers.
+- Characters come from the fonts' `/ToUnicode` maps, their encodings and glyph names (Adobe Glyph List plus TeX's math names), Adobe's CID maps when registered (below), or the embedded TrueType `cmap`. A code none of these can map is U+FFFD, except that printable ASCII codes in simple fonts stand for themselves. Marked content with `/ActualText` replaces the glyphs it covers.
 - Invisible text (OCR layers) is included. Text entirely off the visible page is not.
-- Spaces are inserted where the gap between two characters is more than 0.1 of the font size. Inserted spaces have `synthetic: true`.
+- Spaces are inserted where the gap between two characters is more than 0.1 of the font size. Inserted spaces have `synthetic: true`. In vertical writing the gap is measured from the end of one character's advance to the next character's origin.
 - Text drawn twice at almost the same place (fake bold) is kept once; `{ dedupe: false }` keeps every copy.
 - Ligatures such as ﬁ are spelled out (`f`, `i`, sharing the ligature's box); `{ ligatures: true }` keeps them. Accents that TeX draws over a letter become combining marks after it.
 - Blocks are ordered by layout: columns left to right where whitespace separates paragraphs, otherwise top to bottom; vertical writing reads its columns right to left. `{ readingOrder: false }` keeps blocks in the order the content draws them.
 - `{ dehyphenate: true }` (plain text only) joins words broken across lines: a line ending in a soft hyphen, or in a hyphen after a letter with the next line starting lowercase, loses the hyphen and its line break (`exam-` / `ple` → `example`). Hyphens in URLs and addresses stay. A compound broken at its own hyphen (`self-` / `deception`) is joined too. Lines, characters and boxes don't change; in Rust it's `TextPage::text_dehyphenated()`.
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
+
+**CJK fonts without `/ToUnicode`.** Japanese, Chinese and Korean PDFs often use CID fonts that carry no `/ToUnicode`, only an Adobe character collection (Adobe-Japan1, -GB1, -CNS1, -Korea1, -KR). Their text needs Adobe's CID → Unicode tables, about 1.1 MB, which ship in a separate package rather than in the WASM:
+
+```js
+import { registerCidMaps } from "@sahilfruitwala/quire";
+import { loadCidMaps } from "@sahilfruitwala/quire-cmaps";
+registerCidMaps(await loadCidMaps());   // or loadCidMaps({ collections: ["Adobe-Japan1"] })
+```
+
+Register them before opening the documents that need them: a document uses the maps registered when it was opened, for its text and for drawing such fonts with CJK substitutes. Each map is read the first time a font needs it, so registering all five costs little. They apply to fonts with an Identity encoding; a font's own `/ToUnicode` still wins where it maps a code. `registerCidMap(bytes)` takes one map and returns its collection, and `clearCidMaps()` removes them all. In Rust: `CidMaps::add(bytes)`, passed as `OpenOptions::cid_maps`.
 
 **Search** finds text on every page, or on one with `{ page }`:
 

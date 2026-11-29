@@ -4,9 +4,11 @@
 //! fonts, a `/ToUnicode` map and named property lists for `/ActualText`),
 //! as a `/ToUnicode` CMap, and as a whole document whose pages are
 //! extracted with every option combination, exported as text, JSON and
-//! HTML, and searched (#127).
+//! HTML, and searched (#127). The last two passes register an Adobe-Japan1
+//! CID → Unicode map (D107), and the whole-document pass also the input
+//! itself as one.
 use libfuzzer_sys::fuzz_target;
-use quire_pdf::{Document, OpenOptions, SearchOptions, TextOptions};
+use quire_pdf::{CidMaps, Document, OpenOptions, SearchOptions, TextOptions};
 
 /// Objects into a PDF; object `i` is numbered `i + 1`.
 fn pdf(objs: &[Vec<u8>]) -> Vec<u8> {
@@ -86,12 +88,19 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(doc) = Document::open(page(data, cmap), OpenOptions::default()) {
         extract(&doc, 1);
     }
+    let mut maps = CidMaps::new();
+    let _ = maps.add(
+        b"/CMapName /Adobe-Japan1-UCS2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+          2 beginbfrange <0001> <0003> <3042> <0004> <0005> [<D840DC0B> <00660069>] endbfrange",
+    );
+    let with_maps = |maps: &CidMaps| OpenOptions { cid_maps: maps.clone(), ..OpenOptions::default() };
     let content = b"BT /H 9 Tf 5 50 Td (\\001\\002ab\\003c\\004) Tj /P BDC (xy) Tj EMC 3 Tr /T 7 Tf [(AB) -900 (BA)] TJ \
                     /V 8 Tf <0001000200030004> Tj 0 Tr /H -6 Tf 2 Tz (back) Tj ET /X Do";
-    if let Ok(doc) = Document::open(page(content, data), OpenOptions::default()) {
+    if let Ok(doc) = Document::open(page(content, data), with_maps(&maps)) {
         extract(&doc, 1);
     }
-    if let Ok(doc) = Document::open(data.to_vec(), OpenOptions::default()) {
+    let _ = maps.add(data);
+    if let Ok(doc) = Document::open(data.to_vec(), with_maps(&maps)) {
         let n = doc.pages().map_or(0, |p| p.len()).min(4);
         extract(&doc, n);
     }

@@ -1,0 +1,9 @@
+// Adobe's CID → Unicode CMaps (registerCidMap in @sahilfruitwala/quire), by
+// character collection.
+export const manifest = {
+  "Adobe-Japan1": "Adobe-Japan1-UCS2",
+  "Adobe-GB1": "Adobe-GB1-UCS2",
+  "Adobe-CNS1": "Adobe-CNS1-UCS2",
+  "Adobe-Korea1": "Adobe-Korea1-UCS2",
+  "Adobe-KR": "Adobe-KR-UCS2",
+};
