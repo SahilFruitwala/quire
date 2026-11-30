@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
         ..Limits::default()
     };
     for strict in [false, true] {
-        let Ok(doc) = Document::open(data.to_vec(), OpenOptions { strict, limits: limits.clone(), password: Some("user".into()) }) else {
+        let Ok(doc) = Document::open(data.to_vec(), OpenOptions { strict, limits: limits.clone(), password: Some("user".into()), ..OpenOptions::default() }) else {
             continue;
         };
         for id in doc.object_ids() {
