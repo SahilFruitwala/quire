@@ -1,5 +1,5 @@
 // Browser and bundler entry: fetch and instantiate the codecs module.
-import rawInit, { jbig2 } from "./quire_codecs.js";
+import rawInit, { jbig2, jpx } from "./quire_codecs.js";
 
 let pending;
 
@@ -9,6 +9,6 @@ let pending;
  * the `.wasm` from (default: next to this file).
  */
 export function loadCodecs(input) {
-  pending ??= rawInit(input === undefined ? undefined : { module_or_path: input }).then(() => ({ jbig2 }));
+  pending ??= rawInit(input === undefined ? undefined : { module_or_path: input }).then(() => ({ jbig2, jpx }));
   return pending;
 }

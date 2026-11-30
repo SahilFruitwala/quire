@@ -15,6 +15,8 @@ sha2 = { version = "0.10", default-features = false }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 zune-core = { version = "0.5", default-features = false, features = ["std"] }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# JPEG 2000 (JPXDecode) images (#118, D113); std only, no dependencies.
+hayro-jpeg2000 = { version = "=0.5.0", optional = true, default-features = false, features = ["std"] }
 zlib-rs = { version = "0.6.8", optional = true, default-features = false, features = ["rust-allocator"] }
 
 [dev-dependencies]
@@ -30,13 +32,20 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2"]
+default = ["jbig2", "jpx"]
 # The JBIG2 decoder (#118, D112). The WASM core leaves it out and takes it
 # from the optional codecs module instead (D68).
 jbig2 = []
+# The JPEG 2000 decoder (#118, D113), from hayro-jpeg2000; like `jbig2`,
+# the WASM core takes it from the codecs module instead.
+jpx = ["dep:hayro-jpeg2000"]
 # Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
 zlib-rs = ["dep:zlib-rs"]
 
 [[example]]
 name = "jbig2_decode"
 required-features = ["jbig2"]
+
+[[example]]
+name = "jpx_decode"
+required-features = ["jpx"]

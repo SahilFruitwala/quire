@@ -632,6 +632,35 @@ test("JBIG2 images draw with the codecs module registered (D68, D112)", async ()
   { using pdf = doc(); assert.equal(left(pdf.renderPage(0)), 255, "blank after clearCodecs"); }
 });
 
+test("JPEG 2000 images draw with the codecs module registered (D113)", async () => {
+  const jp2 = readFileSync(new URL("../../core/tests/data/jpx-rgb.jp2", import.meta.url));
+  const hex = Array.from(jp2, (b) => b.toString(16).padStart(2, "0")).join("") + ">";
+  const doc = () => Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+    "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+    `<</Type /XObject /Subtype /Image /Width 16 /Height 8 /Filter [/AHx /JPXDecode] /Length ${hex.length}>>\nstream\n${hex}\nendstream`,
+  ]));
+  const at = (p, x) => Array.from(p.data.subarray((25 * 100 + x) * 4, (25 * 100 + x) * 4 + 3));
+  { using pdf = doc(); assert.deepEqual(at(pdf.renderPage(0), 20), [255, 255, 255], "blank without the module"); }
+  const codecs = await loadCodecs();
+  registerCodecs(codecs);
+  try {
+    using pdf = doc();
+    const p = pdf.renderPage(0);
+    assert.deepEqual(at(p, 20), [255, 0, 0]);
+    assert.deepEqual(at(p, 80), [0, 0, 255]);
+    // The decoder on its own: 16 × 8, 3 channels, no alpha, RGB, no profile.
+    const out = codecs.jpx(jp2, true);
+    assert.deepEqual(Array.from(out.subarray(0, 15)), [16, 0, 0, 0, 8, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0]);
+    assert.equal(out.length, 15 + 16 * 8 * 3);
+    assert.equal(codecs.jpx(new Uint8Array([1, 2, 3]), true), undefined);
+  } finally {
+    clearCodecs();
+  }
+});
+
 test("renderPage draws annotation appearances unless asked not to (#122)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

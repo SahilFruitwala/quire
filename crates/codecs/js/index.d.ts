@@ -2,6 +2,8 @@
 export interface Codecs {
   /** JBIG2 data and globals (empty if none) to `[width, height]` (u32 LE) and the page's rows, or undefined. */
   jbig2(data: Uint8Array, globals: Uint8Array): Uint8Array | undefined;
+  /** JPEG 2000 data to the encoded image (see `Codecs` in @sahilfruitwala/quire), or undefined. */
+  jpx(data: Uint8Array, palette: boolean): Uint8Array | undefined;
 }
 /**
  * Load the codecs module once (D68, D112). In browsers `input` is where to

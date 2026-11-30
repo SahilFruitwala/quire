@@ -3,7 +3,7 @@ import {
   RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
-  setJbig2Codec as rawSetJbig2Codec,
+  setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
 
@@ -1304,9 +1304,10 @@ export function clearCidMaps() { call(() => rawClearCidMaps()); }
 
 /**
  * Use the image decoders of the optional @sahilfruitwala/quire-codecs
- * module (D68, D112): what its `loadCodecs()` resolves to. Pages then draw
- * JBIG2 images, which are otherwise left blank. Applies to every later
- * render in this WASM instance; each worker registers its own.
+ * module (D68, D112, D113): what its `loadCodecs()` resolves to. Pages then
+ * draw JBIG2 and JPEG 2000 images, which are otherwise left blank. Applies
+ * to every later render in this WASM instance; each worker registers its
+ * own.
  */
 export function registerCodecs(codecs) {
   guard();
@@ -1315,13 +1316,15 @@ export function registerCodecs(codecs) {
   }
   setCodecs(codecs);
   rawSetJbig2Codec(true);
+  rawSetJpxCodec(typeof codecs.jpx === "function");
 }
 
-/** Stop using registered codecs: JBIG2 images are left blank again. */
+/** Stop using registered codecs: JBIG2 and JPEG 2000 images are left blank again. */
 export function clearCodecs() {
   guard();
   setCodecs(null);
   rawSetJbig2Codec(false);
+  rawSetJpxCodec(false);
 }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 

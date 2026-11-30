@@ -27,6 +27,8 @@ mod idhash;
 mod images;
 #[cfg(feature = "jbig2")]
 pub mod jbig2;
+#[cfg(feature = "jpx")]
+pub mod jpx;
 pub mod labels;
 pub mod lexer;
 pub mod limits;
@@ -58,7 +60,7 @@ pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, Point};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
-pub use codecs::{Bilevel, Codecs};
+pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace};
 pub use content::Rect;
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};

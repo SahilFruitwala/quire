@@ -12,9 +12,9 @@
 //     --max-text-diff %; pages with text in fonts that aren't embedded,
 //     drawn by Quire with the quire-fonts substitutes (#116) and by pdf.js
 //     with its standard fonts, are gated at --max-substitute-diff %;
-//     pages that add images (#117) are gated at --max-image-diff %, in
-//     files with no JPX data (#118; CCITT is decoded, D110, and JBIG2 with
-//     the codecs module registered, D112); pages that add
+//     pages that add images (#117) are gated at --max-image-diff % (every
+//     codec is decoded: CCITT, D110, and JBIG2 and JPX with the codecs
+//     module registered, D112, D113); pages that add
 //     shadings or patterns (#120) at --max-shading-diff %; pages with
 //     transparency groups, soft masks or blend modes (#121) at
 //     --max-transparency-diff %.
@@ -124,6 +124,9 @@ const KNOWN = new Map([
   ["0000992.pdf p2", "a 2550×3507 gray scan drawn at 1224 px: Quire 4.1% from MuPDF, pdf.js 6.5%; resampling only"],
   ["PatternTextInsideText.pdf", "text filled with a pattern and stroked (Tr 2): pdf.js leaves the stroke out and fills the X/O overlap differently"],
   ["UnknownFilter-ImageXObject.pdf", "an image with an unknown filter: pdf.js draws its raw bytes, Quire nothing"],
+  // D113: Quire's drawing equals OpenJPEG's full decode (via poppler,
+  // black box) within 1 level; 56% of pdf.js's 2×2 pixel blocks are uniform.
+  ["balloon_a1b_jp2k.pdf", "a 10-megapixel JPEG 2000 photo that pdf.js decodes at reduced resolution and enlarges; Quire draws the full decode"],
 ]);
 
 /**
@@ -192,10 +195,6 @@ const imageOps = new Set([
   OPS.paintImageMaskXObjectGroup, OPS.paintSolidColorImageMask, OPS.paintJpegXObject,
 ].filter((v) => v !== undefined));
 const notDrawn = new Set([OPS.beginGroup, OPS.beginAnnotation].filter((v) => v !== undefined));
-/** Image codecs Quire doesn't decode yet (#118). Image dictionaries are
- * stream dictionaries, never inside object streams, so a byte scan finds
- * them; inline images use the abbreviation. */
-const undecoded = /\/JPXDecode\b/;
 
 /**
  * How pdf.js draws the page: "paths" (paths alone), "text" (paths and
@@ -657,7 +656,8 @@ for (const f of files) {
     doc = await load(new Uint8Array(bytes));
     plain = await load(new Uint8Array(bytes), false);
   } catch { pdf.free(); continue; }
-  const images = !undecoded.test(bytes.toString("latin1"));
+  // Every image codec is decoded now (#118, D113).
+  const images = true;
   const pages = [];
   for (let i = 0; i < n; i++) pages.push([i, false], [i, true]);
   const plainKinds = [];

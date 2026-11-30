@@ -16,7 +16,7 @@ use quire_pdf::{
 };
 use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
-    Bilevel, CidMaps, Codecs, FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat,
+    Bilevel, CidMaps, Codecs, FontSet, FontSlot, JpxImage, LabelStyle, PageLabelRange, PixelFormat,
     RenderCache, RenderOptions,
 };
 use wasm_bindgen::prelude::*;
@@ -36,6 +36,9 @@ thread_local! {
     /// Whether a JBIG2 decoder from the codecs module is registered
     /// (D68, D112).
     static JBIG2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a JPEG 2000 decoder from the codecs module is registered
+    /// (D113).
+    static JPX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // The codecs module's decoders, registered on the JS side
@@ -45,6 +48,9 @@ extern "C" {
     /// The page as `[width u32 LE, height u32 LE, rows…]`, or undefined.
     #[wasm_bindgen(js_name = jbig2Decode)]
     fn js_jbig2(data: &[u8], globals: &[u8]) -> Option<Vec<u8>>;
+    /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
+    #[wasm_bindgen(js_name = jpxDecode)]
+    fn js_jpx(data: &[u8], palette: bool) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -53,12 +59,22 @@ pub fn set_jbig2_codec(on: bool) {
     JBIG2.with(|j| j.set(on));
 }
 
+/// Whether renders use the registered codecs module's JPEG 2000 decoder.
+#[wasm_bindgen(js_name = setJpxCodec)]
+pub fn set_jpx_codec(on: bool) {
+    JPX.with(|j| j.set(on));
+}
+
 /// The codecs to render with: the registered module's, if any.
 fn codecs() -> Codecs {
-    if !JBIG2.with(std::cell::Cell::get) {
-        return Codecs::none();
+    let mut c = Codecs::none();
+    if JPX.with(std::cell::Cell::get) {
+        c = c.with_jpx(|data, opts| JpxImage::from_bytes(&js_jpx(data, opts.palette)?));
     }
-    Codecs::none().with_jbig2(|data, globals| {
+    if !JBIG2.with(std::cell::Cell::get) {
+        return c;
+    }
+    c.with_jbig2(|data, globals| {
         let out = js_jbig2(data, globals)?;
         let word = |i: usize| -> Option<usize> {
             let b: [u8; 4] = out.get(i..i.checked_add(4)?)?.try_into().ok()?;

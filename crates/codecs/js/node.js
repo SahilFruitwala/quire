@@ -1,6 +1,6 @@
 // Node entry: read the codecs module next to this file.
 import { readFileSync } from "node:fs";
-import { initSync, jbig2 } from "./quire_codecs.js";
+import { initSync, jbig2, jpx } from "./quire_codecs.js";
 
 let codecs;
 
@@ -8,7 +8,7 @@ let codecs;
 export async function loadCodecs() {
   if (!codecs) {
     initSync({ module: readFileSync(new URL("./quire_codecs_bg.wasm", import.meta.url)) });
-    codecs = { jbig2 };
+    codecs = { jbig2, jpx };
   }
   return codecs;
 }

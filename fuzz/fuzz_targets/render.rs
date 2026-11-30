@@ -4,7 +4,7 @@
 //! as an embedded font program of each kind (so the TrueType, CFF and
 //! Type 1 parsers and charstring interpreters see it), as a substitute font
 //! for fonts that aren't embedded (#116), as image data under several
-//! image dictionaries (#117), as JBIG2 data in streams built around it
+//! image dictionaries (#117), as JPEG 2000 data (D113), as JBIG2 data in streams built around it
 //! (D112), as mesh shading data, PostScript functions
 //! and tiling pattern content (#120), as an ICC profile (#119), and as a
 //! whole document whose first page is rendered.
@@ -90,6 +90,10 @@ const IMAGE_DICTS: &[&str] = &[
     "/Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K -1 /Columns 40 /Rows 30>>",
     "/Width 1728 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K 0 /Columns 1728 /EncodedByteAlign true /BlackIs1 true>>",
     "/Width 17 /Height 50 /ImageMask true /Filter /CCITTFaxDecode /DecodeParms <</K 4 /Columns 17>>",
+    // JPEG 2000 data (D113): its own colour space with its alpha, and
+    // indices for an Indexed space.
+    "/Width 9 /Height 7 /SMaskInData 1 /Filter /JPXDecode",
+    "/Width 9 /Height 7 /ColorSpace [/Indexed /DeviceRGB 1 <ff000000ff00>] /Filter /JPXDecode",
     // JBIG2 data (D112), on its own and as its own globals.
     "/Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
     "/Width 40 /Height 30 /ImageMask true /Filter /JBIG2Decode /DecodeParms <</JBIG2Globals 6 0 R>>",
@@ -295,6 +299,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = quire_pdf::jbig2::decode(&stream, None);
     }
     let _ = quire_pdf::jbig2::decode(data, Some(data));
+    for palette in [true, false] {
+        let _ = quire_pdf::jpx::decode(data, &quire_pdf::JpxOptions { palette });
+    }
     for dict in IMAGE_DICTS {
         if let Ok(doc) = Document::open(image_page(data, dict), OpenOptions::default()) {
             let _ = doc.render_page(0, &opts);

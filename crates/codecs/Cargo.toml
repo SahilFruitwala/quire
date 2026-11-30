@@ -13,5 +13,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Only the decoders: link-time optimisation drops the rest of the engine.
-quire-pdf = { workspace = true, features = ["jbig2"] }
+quire-pdf = { workspace = true, features = ["jbig2", "jpx"] }
 wasm-bindgen = "=0.2.130" # must equal the wasm-bindgen-cli version exactly

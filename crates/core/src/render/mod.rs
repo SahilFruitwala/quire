@@ -6,8 +6,8 @@
 //! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
-//! (#116, D66), images (#117, D67) other than JPX (#118; CCITT is
-//! D110, JBIG2 D112 through [`crate::codecs::Codecs`]), shadings and patterns (#120, D69), and transparency (#121,
+//! (#116, D66), images (#117, D67; CCITT D110, and JBIG2 and JPEG 2000
+//! through [`crate::codecs::Codecs`], D112, D113), shadings and patterns (#120, D69), and transparency (#121,
 //! D78): groups, soft masks and blend modes, and annotations' appearance
 //! streams (#122, D91). Knockout groups and group colour spaces are not
 //! drawn yet.

@@ -27,7 +27,7 @@ npm install @sahilfruitwala/quire
 npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
 # optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
 npm install @sahilfruitwala/quire-cmaps
-# optional image decoders: JBIG2 scans (see "Render")
+# optional image decoders: JBIG2 and JPEG 2000 (see "Render")
 npm install @sahilfruitwala/quire-codecs
 ```
 
@@ -418,7 +418,7 @@ registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 
 Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
 
-**JBIG2 images** (common in scanned documents) need the optional codecs module, which keeps the main WASM within its size budget. Without it they are left blank:
+**JBIG2 and JPEG 2000 images** (common in scanned and archival documents) need the optional codecs module, which keeps the main WASM within its size budget. Without it they are left blank:
 
 ```js
 import { registerCodecs } from "@sahilfruitwala/quire";
@@ -426,9 +426,9 @@ import { loadCodecs } from "@sahilfruitwala/quire-codecs";
 registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()` undoes it
 ```
 
-In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoder is built in behind the `jbig2` Cargo feature, on by default. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves JBIG2 images blank, and `Codecs::none().with_jbig2(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
+In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2` and `jpx` Cargo features, both on by default. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JPX images aren't decoded yet, so they aren't drawn. JBIG2 data that uses Huffman coding, halftones or refinement regions isn't decoded yet either (none of the 15 JBIG2 files in our 1,000-file web sample does).
+Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses Huffman coding, halftones or refinement regions isn't decoded yet (none of the 15 JBIG2 files in our 1,000-file web sample does).
 
 ### Text
 
