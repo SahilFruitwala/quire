@@ -1525,5 +1525,20 @@ Decided 2026-11-30. The first of #118's three codecs.
 - **Size:** WASM 2,069,646 → 2,074,988 bytes (+5.3 KB), about 22 KB under D6's 2 MiB.
 - **Not yet:** JPX and JBIG2 (#118). JBIG2's generic regions use MMR, which is this decoder's Group 4 coding, so a JBIG2 decoder can reuse it.
 
+## D111 — 1-bit images: whole-byte unpacking and set-bit block sums (#174)
+Decided 2026-11-30. Follows D110, which found scanned 1-bit pages at 1.9× MuPDF's time with the CCITT decoder at 1.6% of it.
+- **Found by** callgrind on a quarter of the 71 CCITT files (pages 1–3, 1.5×): loading images was 57% of instructions and drawing them 31%. Unpacking sub-byte samples did a division and a remainder per sample (5.3% exclusive), reduced 1-bit rows were summed a sample at a time through `u16` values, and unreduced one-component images took `Conv::rgb`'s dispatch per pixel (6.4%).
+- **Changes** (each gives the same values by construction):
+  - `unpack` reads 1-, 2- and 4-bit samples a byte at a time.
+  - A reduced one-component 1-bit image without a mask sums each block as its count of set bits (`add_bits`): by whole bytes when the block width is a multiple of 8, by bit groups when it divides 8. The bits past the row's width are masked. Other widths keep the general path; reduction picks powers of two, except where a block covers the whole row.
+  - Unreduced one-component images of up to 8 bits map samples straight through their `Conv::Table`.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×, against D110's build. A unit test checks `add_bits` against the per-sample sums for widths 1–257 and block widths 1–64, the row width itself and 3 (declined).
+- **Result:**
+  - Native, the 71 CCITT files' pages 1–3 (median of 5, interleaved): 1.5× 8,770 → 6,878 ms (−21.6%); 0.25× 3,876 → 2,542 ms (−34%). Against MuPDF 1.29.0's 4.6 s at 1.5× (D110), 1.9× → 1.5× its time.
+  - WASM, the same pages (median of 5; the build before also lacked the CCITT reader's four-byte peek, which is a small share of this): 1.5× −19.5%, 0.25× −46%.
+  - `bench.mjs` (tiers A + B, 10 rounds): render −5.0%, redact −4.2%, output identical.
+- **What's left on these pages:** drawing the reduced raster (`draw_raster`) and stencil masks (`fill_image_mask`, which converts each sample through `/Decode` in f64).
+- **Size:** WASM 2,074,988 → 2,076,423 bytes (+1.4 KB, with the CCITT peek), about 20.7 KB under D6's 2 MiB.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

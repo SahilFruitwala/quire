@@ -325,6 +325,21 @@ fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
                 *o = u16::from_be_bytes([hi, lo]);
             }
         }
+        // Whole bytes at a time; the same values as the general path.
+        1 | 2 | 4 => {
+            let per = 8usize.checked_div(bpc).unwrap_or(8);
+            let mask = (1u16 << bpc).saturating_sub(1);
+            let mut chunks = out.chunks_mut(per);
+            for (chunk, byte) in (&mut chunks).zip(row) {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let shift = 8usize.saturating_sub(bpc.saturating_mul(j.saturating_add(1)));
+                    *o = (u16::from(*byte) >> shift) & mask;
+                }
+            }
+            for chunk in chunks {
+                chunk.fill(0);
+            }
+        }
         _ => {
             let per = 8usize.checked_div(bpc.clamp(1, 8)).unwrap_or(1);
             let mask = (1u16 << bpc.clamp(1, 8)).saturating_sub(1);
@@ -701,6 +716,51 @@ fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
     }
 }
 
+/// [`add_samples`] for one-component 1-bit rows (scans, D111): each
+/// block's sum is its count of set bits, by whole bytes when `fx` is a
+/// multiple of 8 and by bit groups when it divides 8. False, adding
+/// nothing, for other `fx`.
+fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
+    let fx = fx.max(1);
+    let bytes = w.div_ceil(8);
+    // Bits past `w` in the last byte don't count.
+    let tail = match w % 8 {
+        0 => 0xFF,
+        r => 0xFFu8 << 8usize.saturating_sub(r),
+    };
+    let byte = |i: usize| {
+        let b = row.get(i).copied().unwrap_or(0);
+        if i.saturating_add(1) == bytes {
+            b & tail
+        } else {
+            b
+        }
+    };
+    if fx.is_multiple_of(8) {
+        let per = fx / 8;
+        for (i, s) in sums.iter_mut().enumerate() {
+            let first = i.saturating_mul(per);
+            for j in first..first.saturating_add(per).min(bytes) {
+                *s = s.saturating_add(u64::from(byte(j).count_ones()));
+            }
+        }
+        true
+    } else if 8usize.checked_rem(fx) == Some(0) {
+        let groups = 8usize.checked_div(fx).unwrap_or(1);
+        let mask = (1u16 << fx).saturating_sub(1) as u8;
+        for (i, block) in sums.chunks_mut(groups).enumerate().take(bytes) {
+            let b = byte(i);
+            for (g, s) in block.iter_mut().enumerate() {
+                let shift = 8usize.saturating_sub(fx.saturating_mul(g.saturating_add(1)));
+                *s = s.saturating_add(u64::from(((b >> shift) & mask).count_ones()));
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
 /// [`add_samples`] for any component count and sample type.
 fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]) {
     for (block, sum) in row
@@ -928,6 +988,7 @@ pub(crate) fn load(
                         &mut sums,
                     );
                 }
+                None if bpc == 1 && n == 1 && add_bits(row, w, fx, &mut sums) => {}
                 None => {
                     unpack(row, bpc, &mut vals);
                     add_any(&vals, n, fx, &mut sums);
@@ -1039,6 +1100,14 @@ pub(crate) fn load(
                 continue;
             }
             unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            // One component of up to 8 bits: straight through its table.
+            if let Conv::Table(t) = &conv {
+                for v in &vals {
+                    let [r, g, b] = t.get(usize::from(*v)).copied().unwrap_or([0; 3]);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                continue;
+            }
             for px in vals.chunks_exact(n) {
                 let [r, g, b] = conv.rgb(&cs, px);
                 out.extend_from_slice(&[r, g, b, 255]);
@@ -1312,6 +1381,36 @@ mod tests {
                         mean < 2.5 && worst <= 16,
                         "{w}x{h} {sampling:?} 1/{k}: mean {mean:.2} worst {worst}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Set-bit counts per block are exactly the sums of unpacked samples.
+    #[test]
+    fn bit_sums_match_unpacked_sums() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for w in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 100, 257] {
+            let row: Vec<u8> = (0..w.div_ceil(8) + 2)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let mut vals = vec![0u16; w];
+            unpack(&row, 1, &mut vals);
+            for fx in [1usize, 2, 4, 8, 16, 32, 64, 3, w] {
+                let ow = w.div_ceil(fx);
+                let mut want = vec![0u64; ow];
+                add_any(&vals, 1, fx, &mut want);
+                let mut got = vec![0u64; ow];
+                if add_bits(&row, w, fx, &mut got) {
+                    assert_eq!(got, want, "w {w} fx {fx}");
+                } else {
+                    assert!(got.iter().all(|v| *v == 0), "w {w} fx {fx} declined");
+                    assert!(!(fx % 8 == 0 || 8 % fx == 0));
                 }
             }
         }
