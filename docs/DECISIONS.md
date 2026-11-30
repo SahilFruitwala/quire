@@ -1501,5 +1501,29 @@ Decided 2026-11-30. Follows D90 and D108.
   - WASM, Node 24, the same pages: 1.5× −3.2% (median of 5); 0.25× −2.8% (median of 11, against ±1.5% for the same package run twice). `bench.mjs` render, tiers A + B: −0.6%, output identical.
 - **Size:** WASM 2,065,642 → 2,069,646 bytes (+4.0 KB), about 27 KB under D6's 2 MiB.
 
+## D110 — CCITT fax images decoded and drawn (#118)
+Decided 2026-11-30. The first of #118's three codecs.
+- **Why CCITT first:** it's the most used. Byte scans find `CCITTFaxDecode` in 71 of tier C's 1,000 files, `JPXDecode` in 19 and `JBIG2Decode` in 15. It's also the smallest: T.4/T.6 run-length coding, whose code tables the Group 4 encoder (D36) already has.
+- **Decoder** (`ccitt::decode`, written from ITU-T T.4 and T.6 and ISO 32000-1 Table 11):
+  - **Codings:** Group 3 one-dimensional (`/K 0`), Group 3 mixed one- and two-dimensional rows (`/K > 0`, a tag bit after each EOL), and Group 4 (`/K < 0`).
+  - **Parameters:** `/Columns` (default 1728), `/Rows` (default the image's height), `/EncodedByteAlign` and `/BlackIs1`.
+  - **EOLs:** an EOL is eleven or more zeros then a 1, so fill bits are allowed. Two in a row (EOFB, RTC) end the data, whatever `/EndOfLine` and `/EndOfBlock` say.
+  - **Code lookup:** run codes are looked up in a 13-bit table per colour, built per image; bits are read four bytes at a time.
+  - **Short or damaged data:** rows already decoded are kept and the rest are white (pdf.js draws missing rows white too). An unknown mode code (uncompressed-mode extensions) ends decoding the same way.
+  - `/DamagedRowsBeforeError` isn't used.
+- **Where:** in the renderer's image path only, as a trailing codec the way `DCTDecode` is: earlier filters are decoded first, and the result is 1-bit, 1-component samples. The generic filter decoder still refuses CCITT, so redaction, compress and image extraction behave as before.
+- **Checks:**
+  - **Group 4 round trips** through the D36 encoder: random images 1 to 5,000 pixels wide, runs over 2,560.
+  - **Group 3 one-dimensional** with and without EOLs and byte alignment, and `K > 0` with tags.
+  - **`/BlackIs1`**, EOFB with more rows than coded, and truncated and junk data.
+  - **libtiff:** 360 vectors written by libtiff through Pillow (black box, D7) decode exactly: 120 each of Group 3 1-D, Group 3 2-D (T4Options bit 0) and Group 4. That's an ignored test, `QUIRE_FAX_IN`. Pillow writes BlackIsZero TIFFs, so these are PDF's `/BlackIs1 true`.
+- **Render gate:** pages with CCITT images are compared now. Only JPX and JBIG2 still exclude a file.
+  - **Tiers A + B pass:** 51 image pages, max 1.23%.
+  - **Tier C, the CCITT files' pages:** 133 compared; 117 under 2% (median 0.058%) and 16 at 2.0–5.3%. The worst page (0000527 p1, 5.3%) is the same table in both renderers, with the same share of dark pixels (4.38% and 4.42%) and a mean difference of 3.4 levels. Pixels more than 40 levels apart are 0.5%, all on glyph edges: it's how a 1-bit scan is anti-aliased when reduced, not decoding. Every other tier-C page over its limit is one of these; no other page changed.
+- **Fuzzing:** the `render` target files its input as CCITT data three ways: Group 4; Group 3 one-dimensional with byte alignment and `/BlackIs1`; Group 3 two-dimensional as a stencil. Seeded with tier A and 40 libtiff vectors, it ran 1,952 times over 180 s, reaching 10.6k edges, with no crashes.
+- **Speed:** the 71 CCITT files' pages 1–3 at 1.5× take 8.6 s natively, against 4.6 s in MuPDF 1.29.0 (black box). The decoder is 1.6% of that time. Most of it is large 1-bit images in the general path: unpacking bits one sample at a time, a colour lookup per pixel, and box filtering at 8 bits a sample. A bilevel fast path is the next step for scanned pages (#174).
+- **Size:** WASM 2,069,646 → 2,074,988 bytes (+5.3 KB), about 22 KB under D6's 2 MiB.
+- **Not yet:** JPX and JBIG2 (#118). JBIG2's generic regions use MMR, which is this decoder's Group 4 coding, so a JBIG2 decoder can reuse it.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
