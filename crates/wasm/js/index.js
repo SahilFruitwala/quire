@@ -5,6 +5,7 @@ import { markReady } from "./api.js";
 export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
   registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps,
+  registerCodecs, clearCodecs,
 } from "./api.js";
 
 let pending;

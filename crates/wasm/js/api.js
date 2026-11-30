@@ -3,7 +3,9 @@ import {
   RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
+  setJbig2Codec as rawSetJbig2Codec,
 } from "./quire.js";
+import { setCodecs } from "./codecs-hook.js";
 
 let ready = false;
 /** @internal Called by the entry points once the WASM module is initialised. */
@@ -1299,6 +1301,28 @@ export function registerCidMaps(maps) {
 
 /** Remove every registered CID → Unicode map. */
 export function clearCidMaps() { call(() => rawClearCidMaps()); }
+
+/**
+ * Use the image decoders of the optional @sahilfruitwala/quire-codecs
+ * module (D68, D112): what its `loadCodecs()` resolves to. Pages then draw
+ * JBIG2 images, which are otherwise left blank. Applies to every later
+ * render in this WASM instance; each worker registers its own.
+ */
+export function registerCodecs(codecs) {
+  guard();
+  if (codecs === null || typeof codecs !== "object" || typeof codecs.jbig2 !== "function") {
+    throw invalid("registerCodecs takes what loadCodecs() from @sahilfruitwala/quire-codecs resolves to");
+  }
+  setCodecs(codecs);
+  rawSetJbig2Codec(true);
+}
+
+/** Stop using registered codecs: JBIG2 images are left blank again. */
+export function clearCodecs() {
+  guard();
+  setCodecs(null);
+  rawSetJbig2Codec(false);
+}
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 
 /**

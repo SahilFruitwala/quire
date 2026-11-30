@@ -121,6 +121,7 @@ jobs:
         run: |
           mkdir -p dist
           npm pack ./crates/wasm/pkg --pack-destination dist
+          npm pack ./crates/codecs/pkg --pack-destination dist
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
@@ -129,7 +130,7 @@ jobs:
       - name: Publish to GitHub Packages
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
-        run: npm publish ./dist/*.tgz
+        run: for t in ./dist/*.tgz; do npm publish "$t"; done
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

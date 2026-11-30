@@ -13,7 +13,8 @@
 //     drawn by Quire with the quire-fonts substitutes (#116) and by pdf.js
 //     with its standard fonts, are gated at --max-substitute-diff %;
 //     pages that add images (#117) are gated at --max-image-diff %, in
-//     files with no JPX or JBIG2 data (#118; CCITT is decoded, D110); pages that add
+//     files with no JPX data (#118; CCITT is decoded, D110, and JBIG2 with
+//     the codecs module registered, D112); pages that add
 //     shadings or patterns (#120) at --max-shading-diff %; pages with
 //     transparency groups, soft masks or blend modes (#121) at
 //     --max-transparency-diff %.
@@ -35,7 +36,8 @@ import { parseArgs } from "node:util";
 import { getDocument, VerbosityLevel, AnnotationMode, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createCanvas } from "@napi-rs/canvas";
 import pixelmatch from "pixelmatch";
-import { Pdf, registerFonts } from "../../crates/wasm/pkg/node.js";
+import { Pdf, registerFonts, registerCodecs } from "../../crates/wasm/pkg/node.js";
+import { loadCodecs } from "../../crates/codecs/pkg/node.js";
 import { loadFonts } from "../../target/fonts/quire-fonts/node.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -59,6 +61,7 @@ const { values: args } = parseArgs({
   },
 });
 registerFonts(await loadFonts());
+registerCodecs(await loadCodecs());
 const SCALE = 2;
 const maxDiff = Number(args["max-diff"]);
 const maxCorpusDiff = Number(args["max-corpus-diff"]);
@@ -192,7 +195,7 @@ const notDrawn = new Set([OPS.beginGroup, OPS.beginAnnotation].filter((v) => v !
 /** Image codecs Quire doesn't decode yet (#118). Image dictionaries are
  * stream dictionaries, never inside object streams, so a byte scan finds
  * them; inline images use the abbreviation. */
-const undecoded = /\/(JPXDecode|JBIG2Decode)\b/;
+const undecoded = /\/JPXDecode\b/;
 
 /**
  * How pdf.js draws the page: "paths" (paths alone), "text" (paths and

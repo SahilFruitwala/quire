@@ -16,7 +16,8 @@ use quire_pdf::{
 };
 use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
-    CidMaps, FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
+    Bilevel, CidMaps, Codecs, FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat,
+    RenderCache, RenderOptions,
 };
 use wasm_bindgen::prelude::*;
 
@@ -32,6 +33,43 @@ thread_local! {
     /// CID → Unicode maps for every document opened later in this
     /// instance (#125, D107).
     static CID_MAPS: RefCell<CidMaps> = RefCell::new(CidMaps::new());
+    /// Whether a JBIG2 decoder from the codecs module is registered
+    /// (D68, D112).
+    static JBIG2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// The codecs module's decoders, registered on the JS side
+// (`registerCodecs`) and called synchronously from here (D68).
+#[wasm_bindgen(raw_module = "./codecs-hook.js")]
+extern "C" {
+    /// The page as `[width u32 LE, height u32 LE, rows…]`, or undefined.
+    #[wasm_bindgen(js_name = jbig2Decode)]
+    fn js_jbig2(data: &[u8], globals: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// Whether renders use the registered codecs module's JBIG2 decoder.
+#[wasm_bindgen(js_name = setJbig2Codec)]
+pub fn set_jbig2_codec(on: bool) {
+    JBIG2.with(|j| j.set(on));
+}
+
+/// The codecs to render with: the registered module's, if any.
+fn codecs() -> Codecs {
+    if !JBIG2.with(std::cell::Cell::get) {
+        return Codecs::none();
+    }
+    Codecs::none().with_jbig2(|data, globals| {
+        let out = js_jbig2(data, globals)?;
+        let word = |i: usize| -> Option<usize> {
+            let b: [u8; 4] = out.get(i..i.checked_add(4)?)?.try_into().ok()?;
+            usize::try_from(u32::from_le_bytes(b)).ok()
+        };
+        Some(Bilevel {
+            width: word(0)?,
+            height: word(4)?,
+            data: out.get(8..)?.to_vec(),
+        })
+    })
 }
 
 /// Register a CID → Unicode CMap such as Adobe's `Adobe-Japan1-UCS2`.
@@ -1964,5 +2002,6 @@ fn render_options(
     o.transparent = transparent;
     o.annotations = annotations;
     o.fonts = FONTS.with(|f| f.borrow().clone());
+    o.codecs = codecs();
     Ok(o)
 }

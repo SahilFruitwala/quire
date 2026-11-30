@@ -6,8 +6,8 @@
 //! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
-//! (#116, D66), images (#117, D67) other than JPX, JBIG2 and CCITT
-//! (#118), shadings and patterns (#120, D69), and transparency (#121,
+//! (#116, D66), images (#117, D67) other than JPX (#118; CCITT is
+//! D110, JBIG2 D112 through [`crate::codecs::Codecs`]), shadings and patterns (#120, D69), and transparency (#121,
 //! D78): groups, soft masks and blend modes, and annotations' appearance
 //! streams (#122, D91). Knockout groups and group colour spaces are not
 //! drawn yet.
@@ -103,6 +103,11 @@ pub struct RenderOptions {
     pub fonts: FontSet,
     /// Draw annotations' appearances (#122, D91); on by default.
     pub annotations: bool,
+    /// Optional image decoders (D68, D112): by default those built in
+    /// (JBIG2 with the `jbig2` feature). Images in a codec without a
+    /// decoder aren't drawn, unless an earlier render of the same document
+    /// decoded them: decoded images are kept on the document (D73).
+    pub codecs: crate::codecs::Codecs,
 }
 
 impl Default for RenderOptions {
@@ -118,6 +123,7 @@ impl Default for RenderOptions {
             max_bytes: DEFAULT_MAX_RENDER_BYTES,
             fonts: FontSet::default(),
             annotations: true,
+            codecs: crate::codecs::Codecs::default(),
         }
     }
 }
@@ -386,6 +392,7 @@ impl Document {
             &opts.fonts,
             &mut cache.fonts,
             opts.annotations,
+            &opts.codecs,
         );
         cache.glyphs = std::mem::take(&mut dev.glyphs);
         run?;

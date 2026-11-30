@@ -566,6 +566,20 @@ export function registerCidMaps(maps: (Uint8Array | ArrayBuffer)[]): string[];
 /** Remove every registered CID → Unicode map. */
 export function clearCidMaps(): void;
 
+/** The decoders of @sahilfruitwala/quire-codecs, as its `loadCodecs()` resolves them. */
+export interface Codecs {
+  /** JBIG2 data and globals (empty if none) to `[width, height]` (u32 LE) and the page's rows, or undefined. */
+  jbig2(data: Uint8Array, globals: Uint8Array): Uint8Array | undefined;
+}
+/**
+ * Use the optional codecs module's decoders (D68, D112): pages then draw
+ * JBIG2 images, which are otherwise left blank. Applies to every later
+ * render in this WASM instance; each worker registers its own.
+ */
+export function registerCodecs(codecs: Codecs): void;
+/** Stop using registered codecs. */
+export function clearCodecs(): void;
+
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;
 

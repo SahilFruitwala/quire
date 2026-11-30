@@ -30,5 +30,13 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
+default = ["jbig2"]
+# The JBIG2 decoder (#118, D112). The WASM core leaves it out and takes it
+# from the optional codecs module instead (D68).
+jbig2 = []
 # Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
 zlib-rs = ["dep:zlib-rs"]
+
+[[example]]
+name = "jbig2_decode"
+required-features = ["jbig2"]

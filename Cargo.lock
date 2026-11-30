@@ -129,6 +129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "quire-codecs-wasm"
+version = "1.13.0"
+dependencies = [
+ "quire-pdf",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "quire-pdf"
 version = "1.13.0"
 dependencies = [

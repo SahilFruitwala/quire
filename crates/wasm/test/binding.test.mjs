@@ -3,7 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import init, { Pdf, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots,
-  registerCidMap, registerCidMaps, clearCidMaps } from "../pkg/node.js";
+  registerCidMap, registerCidMaps, clearCidMaps, registerCodecs, clearCodecs } from "../pkg/node.js";
+import { loadCodecs } from "../../codecs/pkg/node.js";
 
 const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
 const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
@@ -594,6 +595,41 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { scale: 0 }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { format: "cmyk" }), { code: "invalid-argument" });
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
+});
+
+test("JBIG2 images draw with the codecs module registered (D68, D112)", async () => {
+  // An 8 × 2 page, an MMR generic region black at x 0–3, end of page,
+  // as ASCIIHex ahead of JBIG2Decode.
+  const jbig2 = "000000003000010000001300000008000000020000000000000000000000" +
+    "00000001260001000000150000000800000002000000000000000000" +
+    "0126afc0" + "0000000231000100000000>";
+  const doc = () => Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+    "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+    `<</Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/AHx /JBIG2Decode] /Length ${jbig2.length}>>\nstream\n${jbig2}\nendstream`,
+  ]));
+  const left = (p) => p.data[(25 * 100 + 20) * 4];
+  const right = (p) => p.data[(25 * 100 + 80) * 4];
+  { using pdf = doc(); assert.equal(left(pdf.renderPage(0)), 255, "blank without the module"); }
+  assert.throws(() => registerCodecs({}), { code: "invalid-argument" });
+  const codecs = await loadCodecs();
+  assert.equal(await loadCodecs(), codecs);
+  registerCodecs(codecs);
+  try {
+    using pdf = doc();
+    const p = pdf.renderPage(0);
+    assert.equal(left(p), 0);
+    assert.equal(right(p), 255);
+    // The decoder on its own: width and height (u32 LE), then the rows.
+    const bytes = Uint8Array.from(jbig2.slice(0, -1).match(/../g), (h) => parseInt(h, 16));
+    assert.deepEqual(Array.from(codecs.jbig2(bytes, new Uint8Array())), [8, 0, 0, 0, 2, 0, 0, 0, 0x0f, 0x0f]);
+    assert.equal(codecs.jbig2(new Uint8Array([1, 2, 3]), new Uint8Array()), undefined);
+  } finally {
+    clearCodecs();
+  }
+  { using pdf = doc(); assert.equal(left(pdf.renderPage(0)), 255, "blank after clearCodecs"); }
 });
 
 test("renderPage draws annotation appearances unless asked not to (#122)", () => {

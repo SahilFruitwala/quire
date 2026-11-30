@@ -5,14 +5,16 @@
 //! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
 //! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
 //! here, `DCTDecode` data goes through `zune-jpeg`, and `CCITTFaxDecode`
-//! through [`crate::ccitt::decode`] (D110). JPX and JBIG2 data are #118:
-//! such images aren't drawn yet.
+//! through [`crate::ccitt::decode`] (D110), and `JBIG2Decode` through
+//! the render's [`Codecs`] (D112). JPX data is #118: such images aren't
+//! drawn yet.
 //!
 //! An image far larger than the area it's drawn on is box-filtered down
 //! while it's converted, to whole multiples of that area, so a thumbnail
 //! of a scanned page holds a thumbnail-sized raster, not the scan.
 
 use super::colour::ColourSpace;
+use crate::codecs::Codecs;
 use crate::content::number;
 use crate::document::Document;
 use crate::object::{Dict, Name, Object, Stream};
@@ -62,6 +64,7 @@ struct Src<'a> {
     doc: &'a Document,
     dict: &'a Dict,
     data: Data<'a>,
+    codecs: &'a Codecs,
 }
 
 impl<'a> Src<'a> {
@@ -97,7 +100,14 @@ impl<'a> Src<'a> {
 
 /// Whether an image dictionary is a stencil mask.
 pub(crate) fn is_stencil(doc: &Document, dict: &Dict, data: Data<'_>) -> bool {
-    Src { doc, dict, data }.flag(b"ImageMask", b"IM")
+    static NONE: Codecs = Codecs::none();
+    Src {
+        doc,
+        dict,
+        data,
+        codecs: &NONE,
+    }
+    .flag(b"ImageMask", b"IM")
 }
 
 /// An image's samples after its filters.
@@ -137,6 +147,7 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
     let codec = match last {
         b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" => true,
+        b"JBIG2Decode" if src.codecs.has_jbig2() => true,
         b"JPXDecode" | b"JBIG2Decode" => return None,
         _ => false,
     };
@@ -179,6 +190,36 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
+    if last == b"JBIG2Decode" {
+        // `/JBIG2Globals`: a stream of segments shared between images.
+        let globals = parms
+            .get(k)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get(b"JBIG2Globals"))
+            .and_then(|o| src.doc.resolve(o).ok())
+            .and_then(|o| match o {
+                Object::Stream(s) => src.doc.decoded(s).ok(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let img = src.codecs.jbig2(&jpeg_data, &globals)?;
+        let stride = img.width.div_ceil(8);
+        if img.width == 0
+            || img.height == 0
+            || img.width.checked_mul(img.height)? > MAX_PIXELS
+            || img.data.len() < stride.checked_mul(img.height)?
+        {
+            return None;
+        }
+        return Some(Samples {
+            w: img.width,
+            h: img.height,
+            n: Some(1),
+            bpc: Some(1),
+            data: img.data,
+            full: None,
+        });
+    }
     if fax {
         let parm = parms.get(k).and_then(Object::as_dict);
         let int = |key: &[u8]| {
@@ -450,11 +491,12 @@ impl Plane {
 
 /// Read a mask image into a plane. A soft mask's gray values are its
 /// alpha; a stencil (`/Mask` stream) paints where its decoded sample is 0.
-fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
+fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<Plane> {
     let src = Src {
         doc,
         dict: &s.dict,
         data: Data::Stream(s),
+        codecs,
     };
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
@@ -833,8 +875,14 @@ pub(crate) fn load(
     res: Option<&Dict>,
     fit: Option<(f64, f64)>,
     budget: usize,
+    codecs: &Codecs,
 ) -> Option<Raster> {
-    let src = Src { doc, dict, data };
+    let src = Src {
+        doc,
+        dict,
+        data,
+        codecs,
+    };
     let stencil = src.flag(b"ImageMask", b"IM");
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
@@ -880,7 +928,7 @@ pub(crate) fn load(
     let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
     if !stencil && let Data::Stream(_) = data {
         if let Some(Object::Stream(s)) = src.get(b"SMask", b"SMask") {
-            soft = plane(doc, s, false);
+            soft = plane(doc, s, false, codecs);
             matte = doc
                 .resolve(s.dict.get(b"Matte").unwrap_or(&Object::Null))
                 .ok()
@@ -894,7 +942,7 @@ pub(crate) fn load(
         }
         if soft.is_none() {
             match src.get(b"Mask", b"Mask") {
-                Some(Object::Stream(s)) => hard = plane(doc, s, true),
+                Some(Object::Stream(s)) => hard = plane(doc, s, true, codecs),
                 Some(Object::Array(a)) => {
                     let v: Vec<u32> = a
                         .iter()

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm"]
+members = ["crates/core", "crates/wasm", "crates/codecs"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
@@ -12,7 +12,7 @@ publish = false
 repository = "https://github.com/SahilFruitwala/quire"
 
 [workspace.dependencies]
-quire-pdf = { path = "crates/core" }
+quire-pdf = { path = "crates/core", default-features = false }
 
 # zune-jpeg 0.5.15 with scaled decoding added (D90); see vendor/zune-jpeg/QUIRE.md.
 [patch.crates-io]
