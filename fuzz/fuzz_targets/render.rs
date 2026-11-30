@@ -303,7 +303,10 @@ fuzz_target!(|data: &[u8]| {
         let _ = quire_pdf::jpx::decode(data, &quire_pdf::JpxOptions { palette, scale });
     }
     for dict in IMAGE_DICTS {
-        if let Ok(doc) = Document::open(image_page(data, dict), OpenOptions::default()) {
+        if let Ok(mut doc) = Document::open(image_page(data, dict), OpenOptions::default()) {
+            let _ = doc.render_page(0, &opts);
+            // Redaction paints the same images, codec data decoded (D115).
+            let _ = doc.redact(0, &[quire_pdf::Rect::new(10.0, 0.0, 40.0, 20.0)]);
             let _ = doc.render_page(0, &opts);
         }
     }

@@ -6,9 +6,11 @@
 //! black for colour images, unpainted for image masks, with a soft mask
 //! made opaque over the same area so the black shows. The image is copied
 //! under a new resource name, never edited in place, so other users of the
-//! same object keep the original. An image that can't be decoded or
-//! painted safely (CCITT, JBIG2 and JPX data, unusual colour spaces, a
-//! stencil `/Mask`, a `/Matte` soft mask) is removed from the page whole.
+//! same object keep the original. CCITT, JBIG2 and JPX images are decoded
+//! to plain samples first (D115, [`super::codec`]). An image that can't be
+//! decoded or painted safely (unusual colour spaces, a stencil `/Mask`, a
+//! `/Matte` soft mask, JBIG2 or JPX without a built-in decoder) is removed
+//! from the page whole.
 
 use std::collections::HashMap;
 
@@ -91,7 +93,7 @@ fn pair(v: &[f64], i: usize) -> Option<(f64, f64)> {
 
 /// Image pixels painted per redaction: the first draw's results, by image
 /// and regions.
-type Cache = HashMap<(ObjId, Vec<Region>), Option<(Stream, Option<Stream>)>>;
+type Cache = HashMap<(ObjId, Vec<Region>, [u64; 6]), Option<Painted>>;
 
 /// A decoded image's sample layout and the samples to paint.
 struct Paint {
@@ -381,28 +383,74 @@ fn scale_region(r: Region, w: usize, h: usize, sw: usize, sh: usize) -> Region {
     )
 }
 
-/// A painted copy of an image XObject: its new dictionary and data, plus
-/// a painted soft mask if it has one. `None` to remove the image.
-fn redact_xobject(
-    doc: &Document,
-    s: &Stream,
-    regions: &[Region],
-) -> Option<(Stream, Option<Stream>)> {
-    let d = &s.dict;
+/// A painted image XObject: the image, a painted soft mask if it has one,
+/// and an ICC profile stream for its colour space (D115).
+type Painted = (Stream, Option<Stream>, Option<Stream>);
+
+/// A soft mask (or an image) as data the painting code reads: its
+/// dictionary and a closure for its unfiltered samples, with CCITT, JBIG2
+/// and JPX data decoded first. `None` when it can't be decoded.
+fn prepared(doc: &Document, s: &Stream) -> Option<(Dict, Option<super::codec::Decoded>)> {
+    let raw = doc.raw(s).ok()?;
+    match super::codec::decode(doc, &s.dict, raw, false)? {
+        Some(dec) => Some((dec.dict.clone(), Some(dec))),
+        None => Some((s.dict.clone(), None)),
+    }
+}
+
+/// An `/ICCBased` colour space over `profile` with `n` components, its
+/// stream not yet added to the document.
+fn icc_space(profile: &[u8], n: usize) -> Option<(Object, Stream)> {
+    let mut d = Dict::new();
+    d.insert(Name::from("N"), Object::Integer(i64::try_from(n).ok()?));
+    let st = Stream {
+        dict: d,
+        data: StreamData::Owned {
+            bytes: profile.to_vec(),
+            encoded: false,
+        },
+    };
+    let cs = Object::Array(vec![
+        Object::Name(Name::from("ICCBased")),
+        Object::Stream(st.clone()),
+    ]);
+    Some((cs, st))
+}
+
+/// A painted copy of an image XObject drawn with `ctm` (see [`Painted`]).
+/// `None` to remove the image.
+fn redact_xobject(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[Rect]) -> Option<Painted> {
+    let od = &s.dict;
+    if od.get(b"F").is_some()
+        || matches!(od.get(b"Mask"), Some(o) if !matches!(o, Object::Array(_)))
+    {
+        return None;
+    }
+    let (dict, dec) = prepared(doc, s)?;
+    let d = &dict;
     let k = Keys {
         dict: d,
         inline: false,
     };
-    if d.get(b"F").is_some() || matches!(d.get(b"Mask"), Some(o) if !matches!(o, Object::Array(_)))
-    {
-        return None;
-    }
     let (w, h) = (
         int_of(doc, d.get(b"Width"))?,
         int_of(doc, d.get(b"Height"))?,
     );
-    let cs = d.get(b"ColorSpace").and_then(|o| doc.resolve(o).ok());
-    let paint = paint_for(doc, &k, cs, w, h)?;
+    // Regions at the size the data decodes to, which for CCITT and JBIG2
+    // can differ from the dictionary's: it's drawn over the same area.
+    let regions: Vec<Region> = rects.iter().filter_map(|r| region(ctm, w, h, r)).collect();
+    let icc = match dec.as_ref().and_then(|x| x.icc.as_ref()) {
+        Some((p, n)) => Some(icc_space(p, *n)?),
+        None => None,
+    };
+    let cs = match &icc {
+        Some((cs, _)) => Some(cs.clone()),
+        None => d
+            .get(b"ColorSpace")
+            .and_then(|o| doc.resolve(o).ok())
+            .cloned(),
+    };
+    let paint = paint_for(doc, &k, cs.as_ref(), w, h)?;
     if let Some(Object::Array(key)) = d.get(b"Mask") {
         // A colour key that matches the paint would make it transparent.
         let ranges: Vec<f64> = key.iter().filter_map(crate::content::number).collect();
@@ -415,68 +463,61 @@ fn redact_xobject(
         }
     }
     let raw = doc.raw(s).ok()?;
+    let samples = || match &dec {
+        Some(x) => Some(x.data.clone()),
+        None => doc.decoded(s).ok(),
+    };
     let (data, jpeg) = paint_samples(
         &k,
         &paint,
         raw,
-        &|| doc.decoded(s).ok(),
-        regions,
+        &samples,
+        &regions,
         doc.limits().max_stream_decoded,
     )?;
     let nd = painted_dict(d, jpeg, false);
-    let smask = match d.get(b"SMask") {
-        None => None,
-        Some(o) => match doc.resolve(o).ok()? {
-            Object::Stream(sm) => {
-                if sm.dict.get(b"Matte").is_some() {
-                    return None;
-                }
-                let sk = Keys {
-                    dict: &sm.dict,
-                    inline: false,
-                };
-                let (sw, sh) = (
-                    int_of(doc, sm.dict.get(b"Width"))?,
-                    int_of(doc, sm.dict.get(b"Height"))?,
-                );
-                let gray = Object::Name(Name::from("DeviceGray"));
-                let mut mp = paint_for(doc, &sk, Some(&gray), sw, sh)?;
-                // Opaque: decoded 1, which for gray paints as "white".
-                let max = max_sample(mp.bpc);
-                let dec: Vec<f64> = match sm.dict.get(b"Decode") {
-                    Some(Object::Array(a)) => a.iter().filter_map(crate::content::number).collect(),
-                    _ => vec![0.0, 1.0],
-                };
-                mp.values = vec![if dec.first().copied().unwrap_or(0.0)
-                    > dec.get(1).copied().unwrap_or(1.0)
-                {
-                    0
-                } else {
-                    max
-                }];
-                let rs: Vec<Region> = regions
-                    .iter()
-                    .map(|&r| scale_region(r, w, h, sw, sh))
-                    .collect();
-                let raw = doc.raw(sm).ok()?;
-                let (data, jpeg) = paint_samples(
-                    &sk,
-                    &mp,
-                    raw,
-                    &|| doc.decoded(sm).ok(),
-                    &rs,
-                    doc.limits().max_stream_decoded,
-                )?;
-                Some(Stream {
-                    dict: painted_dict(&sm.dict, jpeg, false),
-                    data: StreamData::Owned {
-                        bytes: data,
-                        encoded: jpeg,
-                    },
-                })
-            }
-            _ => None,
-        },
+    let smask = if let Some(alpha) = dec.as_ref().and_then(|x| x.alpha.as_ref()) {
+        // A JPX alpha channel (/SMaskInData) as an 8-bit soft mask, opaque
+        // under the rects so the paint shows.
+        let mut a = alpha.clone();
+        let mp = Paint {
+            w,
+            h,
+            ncomp: 1,
+            bpc: 8,
+            values: vec![255],
+        };
+        for &r in &regions {
+            mp.apply(&mut a, r)?;
+        }
+        let mut md = Dict::new();
+        md.insert(Name::from("Type"), Object::Name(Name::from("XObject")));
+        md.insert(Name::from("Subtype"), Object::Name(Name::from("Image")));
+        md.insert(Name::from("Width"), Object::Integer(i64::try_from(w).ok()?));
+        md.insert(
+            Name::from("Height"),
+            Object::Integer(i64::try_from(h).ok()?),
+        );
+        md.insert(
+            Name::from("ColorSpace"),
+            Object::Name(Name::from("DeviceGray")),
+        );
+        md.insert(Name::from("BitsPerComponent"), Object::Integer(8));
+        Some(Stream {
+            dict: md,
+            data: StreamData::Owned {
+                bytes: a,
+                encoded: false,
+            },
+        })
+    } else {
+        match d.get(b"SMask") {
+            None => None,
+            Some(o) => match doc.resolve(o).ok()? {
+                Object::Stream(sm) => Some(redact_smask(doc, sm, &regions, w, h)?),
+                _ => None,
+            },
+        }
     };
     Some((
         Stream {
@@ -487,7 +528,69 @@ fn redact_xobject(
             },
         },
         smask,
+        icc.map(|(_, st)| st),
     ))
+}
+
+/// A soft mask made opaque under `regions` (of its `w × h` image).
+fn redact_smask(
+    doc: &Document,
+    sm: &Stream,
+    regions: &[Region],
+    w: usize,
+    h: usize,
+) -> Option<Stream> {
+    if sm.dict.get(b"Matte").is_some() {
+        return None;
+    }
+    let (sd, sdec) = prepared(doc, sm)?;
+    let sk = Keys {
+        dict: &sd,
+        inline: false,
+    };
+    let (sw, sh) = (
+        int_of(doc, sd.get(b"Width"))?,
+        int_of(doc, sd.get(b"Height"))?,
+    );
+    let gray = Object::Name(Name::from("DeviceGray"));
+    let mut mp = paint_for(doc, &sk, Some(&gray), sw, sh)?;
+    // Opaque: decoded 1, which for gray paints as "white".
+    let max = max_sample(mp.bpc);
+    let dec: Vec<f64> = match sd.get(b"Decode") {
+        Some(Object::Array(a)) => a.iter().filter_map(crate::content::number).collect(),
+        _ => vec![0.0, 1.0],
+    };
+    mp.values = vec![
+        if dec.first().copied().unwrap_or(0.0) > dec.get(1).copied().unwrap_or(1.0) {
+            0
+        } else {
+            max
+        },
+    ];
+    let rs: Vec<Region> = regions
+        .iter()
+        .map(|&r| scale_region(r, w, h, sw, sh))
+        .collect();
+    let raw = doc.raw(sm).ok()?;
+    let samples = || match &sdec {
+        Some(x) => Some(x.data.clone()),
+        None => doc.decoded(sm).ok(),
+    };
+    let (data, jpeg) = paint_samples(
+        &sk,
+        &mp,
+        raw,
+        &samples,
+        &rs,
+        doc.limits().max_stream_decoded,
+    )?;
+    Some(Stream {
+        dict: painted_dict(&sd, jpeg, false),
+        data: StreamData::Owned {
+            bytes: data,
+            encoded: jpeg,
+        },
+    })
 }
 
 /// A painted inline image, or `None` to remove it.
@@ -506,11 +609,10 @@ fn redact_inline(
         int_of(doc, k.get(b"Width", b"W"))?,
         int_of(doc, k.get(b"Height", b"H"))?,
     );
-    let regions: Vec<Region> = rects.iter().filter_map(|r| region(ctm, w, h, r)).collect();
-    if regions.is_empty() {
+    if rects.iter().all(|r| region(ctm, w, h, r).is_none()) {
         return Some(None);
     }
-    paint_inline(doc, img, &k, colour_spaces, w, h, &regions).map(Some)
+    paint_inline(doc, img, &k, colour_spaces, ctm, rects).map(Some)
 }
 
 fn paint_inline(
@@ -518,9 +620,8 @@ fn paint_inline(
     img: &InlineImage,
     k: &Keys<'_>,
     colour_spaces: Option<&Dict>,
-    w: usize,
-    h: usize,
-    regions: &[Region],
+    ctm: &Matrix,
+    rects: &[Rect],
 ) -> Option<InlineImage> {
     let cs = match k.get(b"ColorSpace", b"CS") {
         Some(Object::Name(n))
@@ -541,8 +642,31 @@ fn paint_inline(
         }
         o => o,
     };
+    // CCITT and JBIG2 data decoded to plain samples first (D115).
+    let dec = super::codec::decode(doc, &img.dict, &img.data, true)?;
+    let ndict;
+    let k = match &dec {
+        None => k,
+        Some(x) => {
+            ndict = Keys {
+                dict: &x.dict,
+                inline: true,
+            };
+            &ndict
+        }
+    };
+    // Regions at the size the data decodes to (see `redact_xobject`).
+    let (w, h) = (
+        int_of(doc, k.get(b"Width", b"W"))?,
+        int_of(doc, k.get(b"Height", b"H"))?,
+    );
+    let regions: Vec<Region> = rects.iter().filter_map(|r| region(ctm, w, h, r)).collect();
+    let regions = regions.as_slice();
     let paint = paint_for(doc, k, cs, w, h)?;
     let decoded = || {
+        if let Some(x) = &dec {
+            return Some(x.data.clone());
+        }
         let mut diag = crate::error::Diagnostics::default();
         crate::filters::decode(
             &img.data,
@@ -561,7 +685,7 @@ fn paint_inline(
         regions,
         doc.limits().max_stream_decoded,
     )?;
-    let dict = painted_dict(&img.dict, jpeg, true);
+    let dict = painted_dict(k.dict, jpeg, true);
     Some(InlineImage { dict, data })
 }
 
@@ -570,7 +694,7 @@ enum Change {
     Remove,
     Inline(InlineImage),
     /// Draw this new image XObject instead.
-    Draw(Stream, Option<Stream>),
+    Draw(Stream, Option<Stream>, Option<Stream>),
 }
 
 /// Paint the image pixels under `rects` (default user space) in images
@@ -665,13 +789,13 @@ pub(crate) fn image_pass(
                     return;
                 }
                 let done = cache
-                    .entry((*id, regions.clone()))
-                    .or_insert_with(|| redact_xobject(doc, s, &regions))
+                    .entry((*id, regions.clone(), ctm.map(f64::to_bits)))
+                    .or_insert_with(|| redact_xobject(doc, s, ctm, rects))
                     .clone();
                 changes.insert(
                     v.location.index,
                     match done {
-                        Some((img, smask)) => Change::Draw(img, smask),
+                        Some((img, smask, icc)) => Change::Draw(img, smask, icc),
                         None => Change::Remove,
                     },
                 );
@@ -693,7 +817,14 @@ pub(crate) fn image_pass(
                 report.painted = report.painted.saturating_add(1);
                 out.push(Op::InlineImage(img));
             }
-            Some(Change::Draw(mut img, smask)) => {
+            Some(Change::Draw(mut img, smask, icc)) => {
+                if let Some(p) = icc {
+                    let pid = doc.add(Object::Stream(p))?;
+                    img.dict.insert(
+                        Name::from("ColorSpace"),
+                        Object::Array(vec![Object::Name(Name::from("ICCBased")), Object::Ref(pid)]),
+                    );
+                }
                 if let Some(sm) = smask {
                     let sid = doc.add(Object::Stream(sm))?;
                     img.dict.insert(Name::from("SMask"), Object::Ref(sid));
@@ -935,7 +1066,7 @@ mod tests {
     #[test]
     fn undecodable_image_removed() {
         let img = image(
-            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode",
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode",
             8,
             8,
             &[0; 4],
@@ -950,6 +1081,152 @@ mod tests {
             }
         );
         assert!(!content(&doc).contains("Do"));
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn one_painted(r: ImageRedaction) {
+        assert_eq!(
+            r,
+            ImageRedaction {
+                painted: 1,
+                removed: 0
+            }
+        );
+    }
+
+    #[test]
+    fn ccitt_images_painted() {
+        // 8 × 8 white (1 bits), Group 4; the left half is redacted.
+        let g4 = crate::ccitt::encode_g4(&[0xFF; 8], 8, 8).unwrap();
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode \
+             /DecodeParms << /K -1 /Columns 8 /Rows 8 >>",
+            8,
+            8,
+            &g4,
+        );
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(pdf(body, &[img], &[]), Rect::new(0.0, 0.0, 50.0, 100.0));
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(data, vec![0x0F; 8]);
+        assert_eq!(d.get(b"DecodeParms"), None);
+        // Inline, with /BlackIs1 (coded 0s are white once decoded); the
+        // right half is redacted.
+        let inv = crate::ccitt::encode_g4(&[0x00; 2], 8, 2).unwrap();
+        let hex: String = inv.iter().map(|b| format!("{b:02X}")).collect();
+        let body = format!(
+            "q 100 0 0 100 0 0 cm BI /W 8 /H 2 /CS /G /BPC 1 /F [/AHx /CCF] \
+             /DP [null << /K -1 /Columns 8 /Rows 2 /BlackIs1 true >>] ID {hex}> EI Q"
+        );
+        let (doc, r) = run(pdf(&body, &[], &[]), Rect::new(50.0, 0.0, 100.0, 100.0));
+        one_painted(r);
+        let c = doc.page_content(&doc.pages().unwrap()[0]).unwrap();
+        let ops = crate::content::parse(&c);
+        let Some(Op::InlineImage(img)) = ops.iter().find(|o| matches!(o, Op::InlineImage(_)))
+        else {
+            panic!("no inline image");
+        };
+        let mut diag = crate::error::Diagnostics::default();
+        let data = crate::filters::decode(&img.data, &img.dict, 1 << 20, 0, &mut diag).unwrap();
+        assert_eq!(data, [0xF0, 0xF0]);
+    }
+
+    #[cfg(feature = "jbig2")]
+    #[test]
+    fn jbig2_images_painted() {
+        // 8 × 2, MMR coded, the left half black; the right half redacted.
+        let mut j = Vec::new();
+        j.extend([0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19]);
+        j.extend([0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        j.extend([0, 0, 0, 1, 38, 0, 1, 0, 0, 0, 21]);
+        j.extend([0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        j.extend([0x26, 0xAF, 0xC0]);
+        j.extend([0, 0, 0, 2, 49, 0, 1, 0, 0, 0, 0]);
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            8,
+            2,
+            &j,
+        );
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(pdf(body, &[img], &[]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        one_painted(r);
+        assert_eq!(drawn(&doc, "QRedact1").1, [0, 0]);
+        // Away from the rect: the original is untouched.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            8,
+            2,
+            &j,
+        );
+        let (_, r) = run(
+            pdf(body, &[img], &[]),
+            Rect::new(150.0, 150.0, 160.0, 160.0),
+        );
+        assert_eq!(r, ImageRedaction::default());
+        // A dictionary claiming 1 × 1: the data's own 8 × 2 is drawn over
+        // the area, so the rect is mapped at that size, not the claimed one
+        // (tier-C 0000231, a stencil mask).
+        let img = image("/ImageMask true /Filter /JBIG2Decode", 1, 1, &j);
+        let (doc, r) = run(pdf(body, &[img], &[]), Rect::new(0.0, 0.0, 25.0, 100.0));
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(d.get(b"Width"), Some(&Object::Integer(8)));
+        // Only the left quarter is made unpainted (1 bits), not the whole
+        // image as the claimed 1 × 1 would give.
+        assert_eq!(data, [0xCF, 0xCF]);
+    }
+
+    #[cfg(feature = "jpx")]
+    #[test]
+    fn jpx_images_painted() {
+        // 16 × 8, red then blue, no colour space in the dictionary and a
+        // /Decode that JPX ignores; the bottom half is redacted.
+        let img = image(
+            "/Filter /JPXDecode /Decode [1 0 1 0 1 0]",
+            16,
+            8,
+            &fixture("jpx-rgb.jp2"),
+        );
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(pdf(body, &[img], &[]), Rect::new(0.0, 0.0, 100.0, 50.0));
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(
+            d.get(b"ColorSpace").and_then(Object::as_name),
+            Some(&b"DeviceRGB"[..])
+        );
+        assert_eq!(d.get(b"BitsPerComponent"), Some(&Object::Integer(8)));
+        assert_eq!(d.get(b"Decode"), None);
+        assert_eq!(data.len(), 16 * 8 * 3);
+        let at = |x: usize, y: usize| &data[(y * 16 + x) * 3..][..3];
+        assert!(at(2, 1)[0] > 240 && at(2, 1)[2] < 15, "{:?}", at(2, 1));
+        assert!(at(13, 1)[2] > 240 && at(13, 1)[0] < 15, "{:?}", at(13, 1));
+        assert_eq!(at(2, 6), [0, 0, 0]);
+        assert_eq!(at(13, 6), [0, 0, 0]);
+        // Alpha as the soft mask (/SMaskInData): opaque under the rect.
+        let img = image(
+            "/Filter /JPXDecode /SMaskInData 1",
+            16,
+            8,
+            &fixture("jpx-rgba.jp2"),
+        );
+        let (doc, r) = run(pdf(body, &[img], &[]), Rect::new(0.0, 0.0, 100.0, 50.0));
+        one_painted(r);
+        let (d, _) = drawn(&doc, "QRedact1");
+        assert_eq!(d.get(b"SMaskInData"), None);
+        let Object::Stream(sm) = doc.resolve(d.get(b"SMask").unwrap()).unwrap() else {
+            panic!("no soft mask");
+        };
+        let a = doc.decoded(sm).unwrap();
+        assert_eq!(a.len(), 16 * 8);
+        // The fixture is transparent on its right half.
+        assert!(a[2] > 240 && a[13] < 15, "{:?}", &a[..16]);
+        assert!(a[16 * 6..16 * 7].iter().all(|&v| v == 255));
     }
 
     #[test]
