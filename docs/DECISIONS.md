@@ -1489,5 +1489,16 @@ Decided 2026-11-29. The CMYK step left open by D87 and #174.
 - **What's left in #174:** the polynomial must stay as it is for the same bytes. On these pages the remaining costs are JPEG decoding, drawing images (`draw_raster`, already fixed-point, D76) and Flate decoding.
 - **Size:** WASM 2,065,106 → 2,065,642 bytes (+536).
 
+## D109 — Fixed-size copies of the scaled IDCT (#174)
+Decided 2026-11-30. Follows D90 and D108.
+- **Found by** the profile behind D108 (the 51 tier-C files with DeviceCMYK images, pages 1–3, 1.5×): `idct_scaled`, D90's reduced IDCT in the vendored zune-jpeg, was 5.0% of instructions, and range-iterator code inside it another 2.1%. Its loops took the block size at run time, so they kept their bounds checks and didn't unroll.
+- **Change:** one body, `#[inline(always)]`, called with literal sizes for 2×2, 4×4, 4×2 and 2×4 (the scales and 4:2:2 chroma give these), and with the run-time sizes otherwise. The arithmetic and its order are the same in every copy, and Rust doesn't reorder floating point, so the samples are identical. 1×1 (DC only) and 8×8 (zune's own IDCT) are unchanged. Listed in `vendor/zune-jpeg/QUIRE.md`.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×; zune-jpeg's tests and Quire's JPEG tests (D90's scaled-decode checks included) pass.
+- **Result** (instructions from callgrind, so without timing noise; native):
+  - 1.5×: `idct_scaled` 9.37 G → 2.54 G instructions (−73%); all instructions on the 153 pages −6.4%.
+  - 0.25×: `idct_scaled` 1.05 G → 0.57 G (−45%); all instructions −1.2% (most thumbnails decode at 1/8, which is DC only).
+  - WASM, Node 24, the same pages: 1.5× −3.2% (median of 5); 0.25× −2.8% (median of 11, against ±1.5% for the same package run twice). `bench.mjs` render, tiers A + B: −0.6%, output identical.
+- **Size:** WASM 2,065,642 → 2,069,646 bytes (+4.0 KB), about 27 KB under D6's 2 MiB.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
