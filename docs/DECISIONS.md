@@ -1589,7 +1589,19 @@ Decided 2026-11-30. The last of #118's three codecs, on D68's split and D112's p
 - **Fuzzing:** the `render` target draws its input as JPEG 2000 data with `/SMaskInData` and under an Indexed space, and decodes it directly with and without the palette. Seeded with the three fixtures and the heads of 30 tier-C JPX streams, it ran 2,735 times over 3 × 240 s, reaching 11.8k edges, with no crashes.
 - **Speed** (native, the 82 images, decode only): 4.9 s for 56.4 megapixels, about 88 ns a pixel; median 8.5 ms, at most 602 ms (a 2448 × 3498 scan). That page renders in 0.46 s, against 0.40 s for poppler 24 (`pdftoppm`). Decoding at reduced resolution for thumbnails, as D90 does for JPEG, is the obvious next speed-up: the crate supports a target resolution.
 - **Size** (binaryen 133): core WASM 2,076,846 → 2,081,014 bytes (+4.2 KB: the colour space, alpha split and byte format), about 16 KB under D6's 2 MiB. The codecs module grows from 45,758 to 256,922 bytes. That's more than D68's 60–150 KB estimate for JPX, but only callers who register the module download it.
-- **Not yet:** reduced-resolution decoding; JPX images under redaction are still removed whole (D52), as JBIG2 and CCITT ones are.
+- **Not yet:** reduced-resolution decoding (*done in D114*); JPX images under redaction are still removed whole (D52), as JBIG2 and CCITT ones are.
+
+## D114 — JPEG 2000 images decoded at reduced resolution (#118)
+Decided 2026-11-30. D90's speed-up for JPEG, applied to D113's JPX images.
+- **Change:** a JPX image that the reduction (D75) would shrink by k in both directions (a power of two, at most 8) is decoded at about 1/k, by skipping the wavelet's finest resolution levels. `JpxOptions` gains `scale` (1, 2, 4 or 8; `JpxOptions::FULL` is 1, palette on). The built-in decoder passes `hayro-jpeg2000`'s `target_resolution`, which skips as many levels as the image has, so the result may be larger than asked for. The renderer draws whatever size comes back over the image's area, as before.
+  - **Palette indices** aren't averaged: when the PDF's Indexed space looks them up, the decode is always full size. The crate also declines on its own when the JP2 header has a palette.
+  - **WASM:** the codecs module's `jpx(data, palette, scale?)` takes an optional third argument. An older codecs module ignores it and decodes at full size, which is still drawn correctly.
+- **Checks:**
+  - **Tests:** the RGB fixture decoded at scale 2 is 8 × 4 with the right colours; the index fixture with the PDF's palette stays 16 × 8; a caller's decoder is asked for 8 when a 1600 × 800 image is drawn 100 × 50, and for 1 at about its own size. The WASM binding test decodes at scale 2.
+  - **Pixels:** `balloon_a1b_jp2k.pdf` p1 at 0.25×: no offset (a one-pixel shift in any direction is worse), the same overall brightness (ratio 0.9999), and a mean difference of 7.1 levels per pixel that falls to 1.9 over 4 × 4 blocks. The wavelet's low-pass keeps more fine detail than a box average, so engraving and small text come out slightly sharper. As in D90, that's resampling, not error. Tier C, the 19 JPX files' pages 1–3: 40 of 69 pages change at 0.25×, 9 at 1.5×, at most 1.0 levels mean at 1.5×.
+  - **Render gate:** unchanged; it renders at full size, where scale is 1. Binding tests, smoke and the WASM build pass.
+- **Speed** (native, `render_file`, best of 3): `balloon_a1b_jp2k.pdf` p1 at 0.1× 0.23 → 0.04 s, at 0.25× 0.35 → 0.18 s; at 0.5× and 1× unchanged. Tier C, the 19 JPX files' pages 1–3: thumbnails (0.25×) 2.53 → 0.86 s in total (−66%), previews (1.5×) 7.53 → 6.95 s (−8%).
+- **Size:** core WASM 2,081,014 → 2,081,169 bytes (+155 bytes); the codecs module unchanged.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

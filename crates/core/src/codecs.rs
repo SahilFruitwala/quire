@@ -51,6 +51,18 @@ pub struct JpxOptions {
     /// Look palette indices up in the image's own palette. Off when the
     /// PDF gives an Indexed colour space, which looks them up instead.
     pub palette: bool,
+    /// Decode at about 1/`scale` of full size (1, 2, 4 or 8) where the
+    /// data allows, for an image that's drawn reduced anyway (D90, D114).
+    /// A decoder may return any size; 1 asks for full size.
+    pub scale: usize,
+}
+
+impl JpxOptions {
+    /// Full size, the image's own palette applied.
+    pub const FULL: JpxOptions = JpxOptions {
+        palette: true,
+        scale: 1,
+    };
 }
 
 /// A JPEG 2000 decoder: the data (a JP2 file or a bare codestream) to the

@@ -26,7 +26,22 @@ fn decode_inner(data: &[u8], opts: &JpxOptions) -> Option<JpxImage> {
         strict: false,
         target_resolution: None,
     };
-    let img = Image::new(data, &settings).ok()?;
+    let mut img = Image::new(data, &settings).ok()?;
+    // Fewer resolution levels for a reduced image (D114). Not for palette
+    // indices, which can't be averaged; the crate itself declines for a
+    // palette in the JP2 header.
+    if opts.scale > 1 && opts.palette {
+        let s = u32::try_from(opts.scale.min(8)).ok()?;
+        let target = (
+            img.width().checked_div(s)?.max(1),
+            img.height().checked_div(s)?.max(1),
+        );
+        let settings = DecodeSettings {
+            target_resolution: Some(target),
+            ..settings
+        };
+        img = Image::new(data, &settings).ok()?;
+    }
     let (w, h) = (
         usize::try_from(img.width()).ok()?,
         usize::try_from(img.height()).ok()?,
