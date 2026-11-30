@@ -84,6 +84,11 @@ const IMAGE_DICTS: &[&str] = &[
     "/Width 300 /Height 200 /ColorSpace /DeviceRGB /BitsPerComponent 1",
     "/Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
     "/Width 8 /Height 8 /ColorSpace /DeviceN /BitsPerComponent 8 /Filter /FlateDecode",
+    // CCITT fax data (D110): Group 4, Group 3 one-dimensional with byte
+    // alignment and Black1, and Group 3 two-dimensional as a stencil.
+    "/Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K -1 /Columns 40 /Rows 30>>",
+    "/Width 1728 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K 0 /Columns 1728 /EncodedByteAlign true /BlackIs1 true>>",
+    "/Width 17 /Height 50 /ImageMask true /Filter /CCITTFaxDecode /DecodeParms <</K 4 /Columns 17>>",
 ];
 
 /// A page drawing the input as an image enlarged, reduced, rotated and as

@@ -4,8 +4,9 @@
 //! Every colour space the renderer knows (§8.6), 1–16 bits per component,
 //! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
 //! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
-//! here, and `DCTDecode` data goes through `zune-jpeg`. JPX, JBIG2 and
-//! CCITT data are #118: such images aren't drawn yet.
+//! here, `DCTDecode` data goes through `zune-jpeg`, and `CCITTFaxDecode`
+//! through [`crate::ccitt::decode`] (D110). JPX and JBIG2 data are #118:
+//! such images aren't drawn yet.
 //!
 //! An image far larger than the area it's drawn on is box-filtered down
 //! while it's converted, to whole multiples of that area, so a thumbnail
@@ -135,10 +136,11 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
     let codec = match last {
-        b"DCTDecode" | b"DCT" => true,
-        b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF" => return None,
+        b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" => true,
+        b"JPXDecode" | b"JBIG2Decode" => return None,
         _ => false,
     };
+    let fax = matches!(last, b"CCITTFaxDecode" | b"CCF");
     let raw: &[u8] = match src.data {
         Data::Stream(s) => src.doc.raw(s).ok()?,
         Data::Inline(d) => d,
@@ -177,6 +179,43 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
+    if fax {
+        let parm = parms.get(k).and_then(Object::as_dict);
+        let int = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .and_then(Object::as_integer)
+        };
+        let flag = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .is_some_and(|o| matches!(o, Object::Bool(true)))
+        };
+        let columns = int(b"Columns")
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c > 0)
+            .unwrap_or(1728);
+        let rows = int(b"Rows")
+            .and_then(|r| usize::try_from(r).ok())
+            .filter(|r| *r > 0)
+            .unwrap_or(h);
+        let params = crate::ccitt::FaxParams {
+            k: int(b"K").unwrap_or(0),
+            columns,
+            rows,
+            byte_align: flag(b"EncodedByteAlign"),
+            black_is_1: flag(b"BlackIs1"),
+        };
+        let data = crate::ccitt::decode(&jpeg_data, &params)?;
+        return Some(Samples {
+            w: columns,
+            h: rows,
+            n: Some(1),
+            bpc: Some(1),
+            data,
+            full: None,
+        });
+    }
     let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
     Some(Samples {
         w: jw,
