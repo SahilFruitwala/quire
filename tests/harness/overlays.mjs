@@ -1,20 +1,27 @@
 #!/usr/bin/env node
-// Image placement gate (D123). For every tier-A and tier-B file F (tier C
-// with --tier c) that Quire opens and saves, with a first page at least
-// 140 × 100 points as displayed, an opaque black PNG is placed into page
-// 1's content (fit "fill") in the box BOX, displayed coordinates. Then:
-//   - Quire reopens the result;
-//   - pdf.js draws page 1 like the plain save's page 1 outside the box
-//     (pixelmatch, under 0.1% of pixels), and draws the box dark (at least
-//     98% of its pixels not under an annotation, which is drawn above);
-//   - qpdf --check finds no error the plain save doesn't have.
-// This catches content that leaves a `cm` or clip set outside any `q`
-// (Google Docs, pdfkit) moving or hiding the image.
+// Content overlay gate (D123, D124): drawings Quire appends to a page's
+// content must land where asked, whatever state the content leaves set (a
+// `cm` or clip outside any `q`, as Google Docs and pdfkit write, an
+// unbalanced `q`, an open text object). For every tier-A and tier-B file F
+// (tier C with --tier c) that Quire opens and saves, with a first page at
+// least 140 × 100 points as displayed:
+//   - placeImage: an opaque black PNG is placed into page 1's content (fit
+//     "fill") in the box BOX, displayed coordinates. Quire must reopen the
+//     result; pdf.js must draw page 1 like the plain save's page 1 outside
+//     the box (pixelmatch, under 0.1% of pixels) and draw at least 98% of
+//     the box's pixels not under an annotation (drawn above) dark; qpdf
+//     --check must find no error the plain save doesn't have.
+//   - addAnnotation in content mode: a filled black square is added to page
+//     1 once as an annotation and, in a second copy, drawn into the content.
+//     Quire must reopen the content copy and qpdf find no new error; pdf.js
+//     must draw page 1 of both copies alike (under 0.1% of the pixels not
+//     under an existing annotation, which a content drawing sits below),
+//     and the annotation copy must differ from the plain save.
 // Damaged inputs (the corpus gate's exclusions) report pdf.js differences,
-// and placeImage refusing a broken page, as known; Quire's reopen and qpdf
+// and either call refusing a broken page, as known; Quire's reopen and qpdf
 // still gate them.
 //
-// Usage: node place-image.mjs [--tier ab|c] [--only <substring>] [--verbose]
+// Usage: node overlays.mjs [--tier ab|c] [--only <substring>] [--verbose]
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,7 +91,7 @@ const image = blackPng(20, 12);
 
 const haveQpdf = spawnSync("qpdf", ["--version"]).status === 0;
 if (!haveQpdf) console.log("qpdf not found: skipping the qpdf check");
-const tmp = mkdtempSync(join(tmpdir(), "quire-place-image-"));
+const tmp = mkdtempSync(join(tmpdir(), "quire-overlays-"));
 const qpdfFails = (bytes) => {
   const path = join(tmp, "check.pdf");
   writeFileSync(path, bytes);
@@ -110,7 +117,36 @@ async function render(doc) {
   return { w, h, pixels, annots };
 }
 
-const stats = { files: 0, placed: 0, pixelPages: 0, tooSmall: 0, skipped: 0 };
+/** Pixels of `x` and `y` (same size) that differ, not under `skip` rects; and the pixels counted. */
+function differing(x, y, skip) {
+  const mask = new Uint8Array(x.w * x.h * 4);
+  pixelmatch(x.pixels, y.pixels, mask, x.w, x.h, { threshold: 0.1, diffMask: true });
+  let n = 0, total = 0;
+  for (let py = 0; py < x.h; py++) {
+    for (let px = 0; px < x.w; px++) {
+      if (skip.some(([ax0, ay0, ax1, ay1]) => px >= ax0 && px < ax1 && py >= ay0 && py < ay1)) continue;
+      total++;
+      if (mask[(py * x.w + px) * 4 + 3] !== 0) n++;
+    }
+  }
+  return [n, total];
+}
+
+/** Open `data` as the gate does, or null. */
+function open(data) {
+  try { return Pdf.open(data); } catch {
+    try { return Pdf.open(data, { password: "user" }); } catch { return null; }
+  }
+}
+
+/** pdf.js's page 1 of `bytes`, or null when pdf.js can't load it. */
+async function draw(bytes) {
+  let d;
+  try { d = await load(bytes.slice()); } catch { return null; } // pdf.js detaches the buffer it gets
+  try { return await render(d); } finally { await d.loadingTask.destroy(); }
+}
+
+const stats = { files: 0, placed: 0, pixelPages: 0, drawn: 0, drawnPixelPages: 0, tooSmall: 0, skipped: 0 };
 const fails = [];
 const known = [];
 for (const [path, key] of files) {
@@ -118,10 +154,8 @@ for (const [path, key] of files) {
   if (args.only && !id.includes(args.only)) continue;
   let data;
   try { data = new Uint8Array(readFileSync(path)); } catch { stats.skipped++; continue; }
-  let f;
-  try { f = Pdf.open(data); } catch {
-    try { f = Pdf.open(data, { password: "user" }); } catch { stats.skipped++; continue; }
-  }
+  const f = open(data);
+  if (!f) { stats.skipped++; continue; }
   const report = key in excluded ? known : fails;
   const name = basename(path);
   try {
@@ -130,6 +164,7 @@ for (const [path, key] of files) {
     stats.files++;
     const { width, height } = f.pageInfo(0);
     if (width < 140 || height < 100) { stats.tooSmall++; continue; }
+    await annotationPass(data, plain, f.pageInfo(0), report, name);
     try { f.placeImage(0, image, BOX, { fit: "fill" }); } catch (e) {
       report.push(`${name}: placeImage: ${e.code ?? ""} ${e.message}`);
       continue;
@@ -179,8 +214,46 @@ for (const [path, key] of files) {
     f.free();
   }
 }
+/** The addAnnotation check: the square as an annotation and drawn into the content. */
+async function annotationPass(data, plain, info, report, name) {
+  const [cx, cy] = info.cropBox;
+  const spec = { type: "square", rect: [cx + 20, cy + 20, cx + 120, cy + 80], color: [0, 0, 0], fill: [0, 0, 0] };
+  const copies = {};
+  for (const mode of ["annotation", "content"]) {
+    const g = open(data);
+    if (!g) return;
+    try {
+      g.addAnnotation(0, { ...spec, mode });
+      copies[mode] = g.save();
+    } catch (e) {
+      report.push(`${name}: addAnnotation (${mode}): ${e.code ?? ""} ${e.message}`);
+      return;
+    } finally {
+      g.free();
+    }
+  }
+  stats.drawn++;
+  try { Pdf.open(copies.content).free(); } catch (e) { fails.push(`${name}: reopen after drawing: ${e.code ?? ""} ${e.message}`); }
+  if (haveQpdf && !qpdfFails(plain) && qpdfFails(copies.content)) fails.push(`${name}: qpdf --check fails after drawing`);
+  try {
+    const x = await draw(plain);
+    if (!x) return; // pdf.js can't read the plain save either.
+    const a = await draw(copies.annotation);
+    const c = await draw(copies.content);
+    if (!a || !c) { report.push(`${name}: pdf.js can't load a copy with the square`); return; }
+    if (a.w !== c.w || a.h !== c.h) { report.push(`${name}: page 1 drawn ${c.w} × ${c.h}, not ${a.w} × ${a.h}`); return; }
+    stats.drawnPixelPages++;
+    const [shown] = differing(x, a, []);
+    if (shown < 30) { report.push(`${name}: pdf.js shows ${shown} pixels of the square annotation`); return; }
+    const [n, total] = differing(a, c, x.annots);
+    if (n > TOLERANCE * total) report.push(`${name}: ${n} of ${total} pixels differ between the square drawn into the content and as an annotation`);
+  } catch (e) {
+    report.push(`${name}: pdf.js: ${e?.message ?? e}`);
+  }
+}
+
 rmSync(tmp, { recursive: true, force: true });
 for (const k of known) console.log("known", k);
 for (const f of fails) console.log("FAIL", f);
-console.log(`place-image: ${stats.files} files, ${stats.placed} placed, ${stats.pixelPages} pixel-checked with pdf.js, ${fails.length} fail, ${known.length} known, ${stats.tooSmall} too small, ${stats.skipped} skipped`);
+console.log(`overlays: ${stats.files} files, ${stats.placed} images placed, ${stats.pixelPages} pixel-checked with pdf.js; ${stats.drawn} squares drawn, ${stats.drawnPixelPages} pixel-checked; ${fails.length} fail, ${known.length} known, ${stats.tooSmall} too small, ${stats.skipped} skipped`);
 process.exit(fails.length ? 1 : 0);
