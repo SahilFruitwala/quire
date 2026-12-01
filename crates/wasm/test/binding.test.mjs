@@ -121,6 +121,39 @@ test("insertBlankPage and insertPages (D119)", () => {
   throwsCode(() => all.insertPages(1, src, [99]), "invalid-argument");
 });
 
+test("setPageBox, resizePages and Pdf.impose (D121)", () => {
+  using pdf = Pdf.open(corpus("fonts-truetype-simple.pdf"));
+  const n = pdf.pageCount;
+  const { width: w, height: h } = pdf.pageInfo(0);
+  const text0 = pdf.pageText(0);
+  pdf.setPageBox("1", "crop", [10, 10, w - 10, h - 10]);
+  assert.equal(pdf.pageInfo(0).width, w - 20);
+  pdf.setPageBox([1], "crop", null);
+  assert.equal(pdf.pageInfo(0).width, w);
+  pdf.resizePages("1", { scale: 0.5 });
+  assert.equal(pdf.pageInfo(0).width, w / 2);
+  pdf.resizePages([1], { width: 300, height: 300 });
+  assert.equal(pdf.pageInfo(0).width, 300);
+  assert.equal(pdf.pageText(0), text0);
+  using sheets = Pdf.impose(pdf, { cols: 2, rows: 1 });
+  assert.equal(sheets.pageCount, Math.ceil(n / 2));
+  using a4 = Pdf.impose(pdf, { cols: 2, rows: 2, width: 595, height: 842, margin: 20, gap: 10, pages: [1] });
+  assert.equal(a4.pageCount, 1);
+  assert.equal(a4.pageInfo(0).width, 595);
+  using back = Pdf.open(sheets.save(), { strict: true });
+  assert.equal(back.pageCount, sheets.pageCount);
+  // Bad arguments.
+  throwsCode(() => pdf.setPageBox("1", "page", null), "invalid-argument");
+  throwsCode(() => pdf.setPageBox("1", "media", null), "invalid-argument");
+  throwsCode(() => pdf.setPageBox("1", "crop", [1, 2, 3]), "invalid-argument");
+  throwsCode(() => pdf.resizePages("1", { scale: 0 }), "invalid-argument");
+  throwsCode(() => pdf.resizePages("1", { width: 100 }), "invalid-argument");
+  throwsCode(() => pdf.resizePages("1", { width: 100, height: 100, scale: 2 }), "invalid-argument");
+  throwsCode(() => Pdf.impose(pdf, { cols: 0 }), "invalid-argument");
+  throwsCode(() => Pdf.impose(pdf, { width: 100 }), "invalid-argument");
+  throwsCode(() => Pdf.impose(corpus("classic.pdf")), "invalid-argument");
+});
+
 test("damaged files open with a recovery warning, and fail in strict mode", () => {
   for (const name of damaged) {
     using pdf = Pdf.open(corpus(name));

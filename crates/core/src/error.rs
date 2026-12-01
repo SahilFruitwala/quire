@@ -147,6 +147,8 @@ pub enum WarningCode {
     DroppedNames,
     DroppedStructTree,
     DroppedLinks,
+    /// Annotations left out of an imposed document (D121).
+    DroppedAnnotations,
     RenamedFields,
     RenamedAttachments,
     ClearedSignatures,
@@ -186,6 +188,7 @@ impl WarningCode {
             WarningCode::DroppedNames => "dropped-names",
             WarningCode::DroppedStructTree => "dropped-struct-tree",
             WarningCode::DroppedLinks => "dropped-links",
+            WarningCode::DroppedAnnotations => "dropped-annotations",
             WarningCode::RenamedFields => "renamed-fields",
             WarningCode::RenamedAttachments => "renamed-attachments",
             WarningCode::ClearedSignatures => "cleared-signatures",
@@ -202,6 +205,7 @@ impl WarningCode {
                 | WarningCode::DroppedNames
                 | WarningCode::DroppedStructTree
                 | WarningCode::DroppedLinks
+                | WarningCode::DroppedAnnotations
                 | WarningCode::RenamedFields
                 | WarningCode::RenamedAttachments
                 | WarningCode::ClearedSignatures

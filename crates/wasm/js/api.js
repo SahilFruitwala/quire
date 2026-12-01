@@ -391,6 +391,30 @@ export class Pdf {
   }
 
   /** One page per image (JPEG or PNG), in order (D27). */
+  /**
+   * Lay pages of `pdf` onto sheets, `cols` × `rows` per sheet (D121):
+   * `{ cols = 2, rows = 1, width?, height?, margin = 0, gap = 0, pages? }`.
+   * Without `width`/`height` each cell is the first page's size. Returns a
+   * new Pdf; `pdf` is unchanged. Annotations, form fields and tagging
+   * aren't carried; outline entries and links lead to the sheet.
+   */
+  static impose(pdf, opts) {
+    guard();
+    if (!(pdf instanceof Pdf)) throw invalid("impose needs a Pdf");
+    checkKeys(opts, ["cols", "rows", "width", "height", "margin", "gap", "pages"], "impose option");
+    const { cols = 2, rows = 1, width, height, margin = 0, gap = 0, pages } = opts ?? {};
+    for (const [k, v] of [["cols", cols], ["rows", rows]]) {
+      if (!Number.isInteger(v) || v < 1 || v > 16) throw invalid(`${k} must be an integer 1-16`);
+    }
+    if ((width === undefined) !== (height === undefined)) throw invalid("give both width and height, or neither");
+    for (const v of [width, height, margin, gap]) {
+      if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) throw invalid("width, height, margin and gap must be finite numbers");
+    }
+    const [spec, list] = pagesArgs(pages);
+    const src = pdf.#live();
+    return new Pdf(call(() => RawPdf.impose(src, spec, list, cols, rows, width, height, margin, gap)), TOKEN);
+  }
+
   static fromImages(images, opts) {
     guard();
     const [data, lengths, pw, ph, margin, dpi, strict, limits] = imagesArgs(images, opts);
@@ -869,6 +893,45 @@ export class Pdf {
     const r = this.#live();
     const [spec, list] = requiredPages(order);
     call(() => r.reorder(spec, list));
+  }
+
+  /**
+   * Set one box of the selected pages (D121): `box` is "media", "crop",
+   * "bleed", "trim" or "art"; `rect` is [x0, y0, x1, y1] in default user
+   * space (as `pageInfo` reports), or null to remove it (not the media box).
+   */
+  setPageBox(pages, box, rect) {
+    const r = this.#live();
+    const kind = ["media", "crop", "bleed", "trim", "art"].indexOf(box);
+    if (kind < 0) throw invalid("box must be 'media', 'crop', 'bleed', 'trim' or 'art'");
+    if (rect !== null && (!Array.isArray(rect) || rect.length !== 4 || !rect.every((v) => typeof v === "number" && Number.isFinite(v)))) {
+      throw invalid("rect must be [x0, y0, x1, y1] or null");
+    }
+    const [spec, list] = requiredPages(pages);
+    call(() => r.setPageBox(spec, list, kind, rect === null ? undefined : new Float64Array(rect)));
+  }
+
+  /**
+   * Resize the selected pages with their content (D121): `{ width, height }`
+   * in points as shown, content scaled to fit and centred, or `{ scale }`.
+   * Annotations and the bleed, trim and art boxes move with the content.
+   */
+  resizePages(pages, size) {
+    const r = this.#live();
+    checkKeys(size, ["width", "height", "scale"], "resize option");
+    const { width, height, scale } = size ?? {};
+    const num = (v) => typeof v === "number" && Number.isFinite(v);
+    let args;
+    if (scale !== undefined && width === undefined && height === undefined) {
+      if (!num(scale) || scale <= 0) throw invalid("scale must be a positive number");
+      args = [0, 0, scale];
+    } else if (scale === undefined && num(width) && num(height)) {
+      args = [width, height, 0];
+    } else {
+      throw invalid("give { width, height } or { scale }");
+    }
+    const [spec, list] = requiredPages(pages);
+    call(() => r.resizePages(spec, list, ...args));
   }
 
   /**
