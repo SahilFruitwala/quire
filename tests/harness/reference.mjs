@@ -31,12 +31,13 @@ const pdfjsDir = join(here, "node_modules/pdfjs-dist/");
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const cacheRoot = join(here, "../corpus/.pdfjs-cache", `${pdfjsVersion}-${sha(readFileSync(self)).slice(0, 12)}`);
 
-export async function load(data) {
+export async function load(data, password) {
   const orig = [console.warn, console.log];
   console.warn = console.log = () => {};
   try {
     return await getDocument({
       data,
+      password,
       verbosity: VerbosityLevel.ERRORS,
       cMapUrl: join(pdfjsDir, "cmaps/"),
       cMapPacked: true,
@@ -182,9 +183,9 @@ const EXTRACT = {
 };
 
 /** One extraction in this thread; null if pdf.js can't open the file. */
-export async function extract(kind, bytes) {
+export async function extract(kind, bytes, password) {
   let doc;
-  try { doc = await load(new Uint8Array(bytes)); } catch { return null; }
+  try { doc = await load(new Uint8Array(bytes), password); } catch { return null; }
   try {
     return { numPages: doc.numPages, ...(await EXTRACT[kind](doc)) };
   } finally {
@@ -247,7 +248,7 @@ export async function references(kind, paths) {
 
 /**
  * Checks of saved outputs, run by worker threads while the gate goes on:
- * `await add(bytes, check)` queues one (waiting while the queue is full, so
+ * `await add(bytes, check, password?)` queues one (waiting while the queue is full, so
  * outputs don't pile up in memory); `run()` waits for the rest and returns
  * every check's result (`check(data)`, data null if pdf.js can't open the
  * output) in the order they were added. Outputs are not cached.
@@ -272,7 +273,7 @@ export function readBacks(kind) {
           const job = queue.shift();
           signal(roomWaiters);
           w.once("message", (data) => { results[job.i] = job.check(data); pull(); });
-          w.postMessage({ kind, bytes: job.bytes }, [job.bytes.buffer]);
+          w.postMessage({ kind, bytes: job.bytes, password: job.password }, [job.bytes.buffer]);
         };
         pull();
       }));
@@ -280,11 +281,11 @@ export function readBacks(kind) {
   };
   let count = 0;
   return {
-    async add(bytes, check) {
+    async add(bytes, check, password) {
       if (!workers.length) start();
       while (queue.length >= 2 * n) await new Promise((r) => roomWaiters.push(r));
       // Our own copy: the buffer moves to the worker.
-      queue.push({ i: count++, bytes: new Uint8Array(bytes), check });
+      queue.push({ i: count++, bytes: new Uint8Array(bytes), check, password });
       signal(wake);
     },
     async run() {
@@ -297,9 +298,9 @@ export function readBacks(kind) {
 }
 
 if (!isMainThread) {
-  parentPort.on("message", async ({ kind, path, bytes }) => {
+  parentPort.on("message", async ({ kind, path, bytes, password }) => {
     let data = null;
-    try { data = await extract(kind, bytes ?? readFileSync(path)); } catch { data = null; }
+    try { data = await extract(kind, bytes ?? readFileSync(path), password); } catch { data = null; }
     parentPort.postMessage(data);
   });
 }

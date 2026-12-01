@@ -372,7 +372,20 @@ pdf.removeAttachment("data.csv");
 const pdf = Pdf.open(bytes, { password: "secret" });
 ```
 
-Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A wrong or missing password throws `password`; an unsupported handler throws `encrypted`. With no password, the empty user password is tried. Saved output is always **decrypted**.
+Supports the standard security handler: RC4 40–128-bit, AES-128 and AES-256. A wrong or missing password throws `password`; an unsupported handler throws `encrypted`. With no password, the empty user password is tried. Saved output is **decrypted** unless you encrypt it:
+
+```js
+const locked = pdf.save({
+  encrypt: {
+    userPassword: "open-me",       // "" (the default) opens without a prompt
+    ownerPassword: "full-access",  // default: the user password
+    method: "aes-256",             // or "aes-128" for older readers (Latin-1 passwords)
+    permissions: { print: false, copy: false }, // everything else stays allowed
+  },
+});
+```
+
+Keys come from `crypto.getRandomValues`, so every save gives different bytes. Permissions are honoured by readers, not enforced by the file: anyone who can open it can strip them with other tools. Encryption can't be combined with `incremental`. AES-256 adds about 25 ms to a save, for the password hashing PDF 2.0 requires.
 
 ### Render
 
@@ -529,6 +542,6 @@ The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPe
 - **Mind 0- vs 1-based pages** (see [Core concepts](#core-concepts)).
 - **Setting `metadata` replaces everything**, so spread the existing value.
 - **`incremental` save** keeps the original bytes, including anything you redacted. Use a full save after `redact`.
-- **Output is decrypted** when the input was encrypted. Re-encrypt downstream if needed.
+- **Output is decrypted** when the input was encrypted. Pass `encrypt` to `save` to keep it protected.
 - **Merging invalidates signatures**, so signed fields come out empty. Sign after merging.
 - **Warnings are not errors.** Check `pdf.warnings` for repairs and dropped features after `open` and `merge`.

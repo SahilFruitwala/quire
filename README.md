@@ -14,7 +14,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages |
 | Writing | Images → PDF (JPEG, PNG), place images, fill form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
-| Security | Open encrypted documents (RC4, AES-128, AES-256), true redaction that removes the underlying content |
+| Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
 | Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text and returns its quads. CJK fonts without `/ToUnicode` need Adobe's CID maps from the optional `@sahilfruitwala/quire-cmaps` (`registerCidMaps`, D107) |

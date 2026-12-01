@@ -19,6 +19,7 @@ use quire_pdf::{
     Bilevel, CidMaps, Codecs, FontSet, FontSlot, JpxImage, LabelStyle, PageLabelRange, PixelFormat,
     RenderCache, RenderOptions,
 };
+use quire_pdf::{EncryptMethod, Encryption, Permissions};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -1434,9 +1435,11 @@ impl RawPdf {
         max_dpi: u32,
         subset_fonts: bool,
         jobs: &RawImageJobs,
+        encrypt: Option<RawEncrypt>,
         sink: &JsSink,
     ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
+            encrypt: encrypt.map(|e| e.0),
             xref_stream: !classic,
             compress: compress > 0,
             compress_level: compress.clamp(1, 9),
@@ -1480,9 +1483,11 @@ impl RawPdf {
         max_dpi: u32,
         incremental: bool,
         subset_fonts: bool,
+        encrypt: Option<RawEncrypt>,
         sink: &JsSink,
     ) -> Result<f64, JsValue> {
         let opts = SaveOptions {
+            encrypt: encrypt.map(|e| e.0),
             xref_stream: !classic,
             compress: compress > 0,
             compress_level: compress.clamp(1, 9),
@@ -1504,6 +1509,53 @@ impl RawPdf {
             // A JS exception from the sink is rethrown as it was.
             Err(e) => Err(bridge.err.take().unwrap_or_else(|| js_err(e))),
         }
+    }
+}
+
+/// Encryption for one save (D118), built by `api.js` with a fresh seed
+/// from `crypto.getRandomValues` and consumed by the save.
+#[wasm_bindgen]
+pub struct RawEncrypt(Encryption);
+
+#[wasm_bindgen]
+impl RawEncrypt {
+    /// `permissions` bits: 1 print, 2 print high quality, 4 modify, 8 copy,
+    /// 16 annotate, 32 fill forms, 64 accessibility, 128 assemble.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        aes128: bool,
+        user: String,
+        owner: Option<String>,
+        permissions: u32,
+        seed: &[u8],
+    ) -> Result<RawEncrypt, JsValue> {
+        let seed: [u8; 32] = seed.try_into().map_err(|_| {
+            js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "seed must be 32 bytes",
+            ))
+        })?;
+        let on = |bit: u32| permissions & bit != 0;
+        Ok(RawEncrypt(Encryption {
+            method: if aes128 {
+                EncryptMethod::Aes128
+            } else {
+                EncryptMethod::Aes256
+            },
+            user_password: user,
+            owner_password: owner,
+            permissions: Permissions {
+                print: on(1),
+                print_high_quality: on(2),
+                modify: on(4),
+                copy: on(8),
+                annotate: on(16),
+                fill_forms: on(32),
+                accessibility: on(64),
+                assemble: on(128),
+            },
+            seed,
+        }))
     }
 }
 
