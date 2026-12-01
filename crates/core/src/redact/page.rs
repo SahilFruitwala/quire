@@ -373,8 +373,12 @@ pub fn redact_page(
     if changed || opts.fill.is_some() {
         let mut ops = t.ops;
         if let Some([r, g, b]) = opts.fill {
+            // The content runs inside q … Q, so a `cm` (or any other state)
+            // it leaves set at the top level doesn't move the boxes.
             let close = closers(&ops);
+            ops.insert(0, Op::new(b"q", vec![]));
             ops.extend(close);
+            ops.push(Op::new(b"Q", vec![]));
             ops.push(Op::new(b"q", vec![]));
             ops.push(Op::new(b"rg", vec![num(r), num(g), num(b)]));
             for rect in rects {
@@ -707,11 +711,12 @@ mod tests {
             d.acroform()
                 .is_none_or(|a| matches!(a.get(b"Fields"), Some(Object::Array(f)) if f.is_empty()))
         );
-        // The box comes after ET and the open q levels are closed.
+        // The box comes after ET, the open q levels closed and the
+        // content's own q … Q wrapper restored.
         let c = content(&d, 0);
         assert!(
             c.trim_end()
-                .ends_with("BT\nET\nQ\nQ\nq\n0 0 0 rg\n0 0 45 45 re\nf\nQ"),
+                .ends_with("BT\nET\nQ\nQ\nQ\nq\n0 0 0 rg\n0 0 45 45 re\nf\nQ"),
             "{c}"
         );
         let saved = d.save(&SaveOptions::default()).unwrap();
@@ -815,6 +820,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r, Redaction::default());
-        assert!(content(&d, 1).contains("150 150 10 10 re"));
+        let c = content(&d, 1);
+        assert!(c.contains("150 150 10 10 re"));
+        // The content is wrapped in q … Q, so a top-level `cm` it leaves
+        // set can't move the box (tier-C 0000773 ends in `0.36 … cm`).
+        let ops = crate::content::parse(c.as_bytes());
+        let ops: Vec<&[u8]> = ops.iter().map(Op::operator).collect();
+        assert_eq!(ops.first(), Some(&&b"q"[..]));
+        assert_eq!(
+            ops[ops.len() - 6..],
+            [&b"Q"[..], b"q", b"rg", b"re", b"f", b"Q"]
+        );
     }
 }

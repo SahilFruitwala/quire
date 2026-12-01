@@ -17,6 +17,7 @@
 //! XObjects a rect touches (as copies), removes touching annotations,
 //! widgets and links, and draws the black boxes.
 
+mod codec;
 pub mod image;
 pub mod line_art;
 pub mod page;
