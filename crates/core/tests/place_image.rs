@@ -1,0 +1,128 @@
+//! `Document::place_image` into page content, checked by rendering.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+
+use quire_pdf::content::Op;
+use quire_pdf::{
+    Document, ImageFit, ImageStamp, Object, OpenOptions, Rect, RenderOptions, SaveOptions,
+};
+
+fn blank() -> Document {
+    let mut doc = Document::empty(OpenOptions::default());
+    doc.insert_blank_page(0, Some((300.0, 200.0))).unwrap();
+    doc
+}
+
+fn reopen(doc: &Document) -> Document {
+    let bytes = doc.save(&SaveOptions::default()).unwrap();
+    Document::open(
+        bytes,
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+/// An opaque black RGB PNG, `w × h` (CRCs aren't checked).
+fn black_png(w: u32, h: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for _ in 0..h {
+        raw.push(0);
+        raw.extend(std::iter::repeat_n(0u8, (w * 3) as usize));
+    }
+    let chunk = |o: &mut Vec<u8>, k: &[u8], b: &[u8]| {
+        o.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        o.extend_from_slice(k);
+        o.extend_from_slice(b);
+        o.extend_from_slice(&[0; 4]);
+    };
+    let mut o = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut o, b"IHDR", &ihdr);
+    chunk(&mut o, b"IDAT", &quire_pdf::flate::deflate_zlib(&raw));
+    chunk(&mut o, b"IEND", &[]);
+    o
+}
+
+/// Dark pixels in `r` (displayed, top-left origin) at 72 dpi.
+fn dark(doc: &Document, r: Rect) -> usize {
+    let px = doc.render_page(0, &RenderOptions::default()).unwrap();
+    let mut n = 0;
+    for y in r.y0 as u32..r.y1 as u32 {
+        for x in r.x0 as u32..r.x1 as u32 {
+            let at = y as usize * px.stride + x as usize * 4;
+            if px.data[at] < 128 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Place a black image filling (20, 30)–(120, 90) over page content `ops`.
+fn placed_over(ops: &[Op]) -> Document {
+    let mut doc = blank();
+    let page = doc.page_tree().unwrap().pages[0].clone();
+    doc.set_page_ops(page.id, ops).unwrap();
+    doc.place_image(
+        0,
+        &black_png(10, 6),
+        Rect::new(20.0, 30.0, 120.0, 90.0),
+        &ImageStamp {
+            fit: ImageFit::Fill,
+            ..ImageStamp::default()
+        },
+    )
+    .unwrap();
+    reopen(&doc)
+}
+
+fn assert_in_box(doc: &Document) {
+    // The 100 × 60 box is (nearly) all dark; nothing outside it is.
+    assert!(dark(doc, Rect::new(21.0, 31.0, 119.0, 89.0)) >= 98 * 58);
+    let all = dark(doc, Rect::new(0.0, 0.0, 300.0, 200.0));
+    let inside = dark(doc, Rect::new(19.0, 29.0, 121.0, 91.0));
+    assert_eq!(all, inside);
+}
+
+#[test]
+fn a_cm_left_open_by_the_page_does_not_move_the_image() {
+    // As Google Docs and pdfkit write: a transform outside any q.
+    let doc = placed_over(&[Op::new(
+        b"cm",
+        [0.5, 0.0, 0.0, 0.5, 150.0, 0.0].map(Object::Real).to_vec(),
+    )]);
+    assert_in_box(&doc);
+}
+
+#[test]
+fn a_clip_left_open_by_the_page_does_not_hide_the_image() {
+    let n = |v: f64| Object::Real(v);
+    let doc = placed_over(&[
+        Op::new(b"re", vec![n(250.0), n(0.0), n(10.0), n(10.0)]),
+        Op::new(b"W", vec![]),
+        Op::new(b"n", vec![]),
+    ]);
+    assert_in_box(&doc);
+}
+
+#[test]
+fn an_unbalanced_q_and_open_text_object_are_closed() {
+    let n = |v: f64| Object::Real(v);
+    let doc = placed_over(&[
+        Op::new(b"cm", vec![n(2.0), n(0.0), n(0.0), n(2.0), n(0.0), n(0.0)]),
+        Op::new(b"q", vec![]),
+        Op::new(b"cm", vec![n(0.5), n(0.0), n(0.0), n(0.5), n(0.0), n(0.0)]),
+        Op::new(b"BT", vec![]),
+    ]);
+    assert_in_box(&doc);
+}

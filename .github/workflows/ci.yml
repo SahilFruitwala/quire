@@ -114,6 +114,9 @@ jobs:
       - name: Page layout gate (D121)
         run: node layout.mjs
         working-directory: tests/harness
+      - name: Image placement gate (D123)
+        run: node place-image.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:
