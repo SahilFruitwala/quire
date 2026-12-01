@@ -6,7 +6,7 @@
 //   - Quire reopens the result;
 //   - pdf.js draws page 1 like the plain save's page 1 outside the box
 //     (pixelmatch, under 0.1% of pixels), and draws the box dark (at least
-//     98% of its pixels);
+//     98% of its pixels not under an annotation, which is drawn above);
 //   - qpdf --check finds no error the plain save doesn't have.
 // This catches content that leaves a `cm` or clip set outside any `q`
 // (Google Docs, pdfkit) moving or hiding the image.
@@ -100,8 +100,14 @@ async function render(doc) {
   console.warn = console.log = () => {};
   try { await p.render({ canvasContext: context, canvas, viewport: vp }).promise; } finally { [console.warn, console.log] = orig; }
   const pixels = context.getImageData(0, 0, w, h).data;
+  // Annotations are drawn above the content, so they may cover the image.
+  const annots = (await p.getAnnotations()).filter((a) => Array.isArray(a.rect)).map((a) => {
+    const [ax0, ay0] = vp.convertToViewportPoint(a.rect[0], a.rect[1]);
+    const [ax1, ay1] = vp.convertToViewportPoint(a.rect[2], a.rect[3]);
+    return [Math.min(ax0, ax1) - 1, Math.min(ay0, ay1) - 1, Math.max(ax0, ax1) + 1, Math.max(ay0, ay1) + 1];
+  });
   p.cleanup();
-  return { w, h, pixels };
+  return { w, h, pixels, annots };
 }
 
 const stats = { files: 0, placed: 0, pixelPages: 0, tooSmall: 0, skipped: 0 };
@@ -149,6 +155,7 @@ for (const [path, key] of files) {
         for (let px = 0; px < x.w; px++) {
           const at = (py * x.w + px) * 4;
           if (px >= x0 + 2 && px < x1 - 2 && py >= y0 + 2 && py < y1 - 2) {
+            if (y.annots.some(([ax0, ay0, ax1, ay1]) => px >= ax0 && px < ax1 && py >= ay0 && py < ay1)) continue;
             inner++;
             if (y.pixels[at] < 64 && y.pixels[at + 1] < 64 && y.pixels[at + 2] < 64) dark++;
           } else if (!(px >= x0 - 2 && px < x1 + 2 && py >= y0 - 2 && py < y1 + 2)) {
