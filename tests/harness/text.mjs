@@ -9,6 +9,8 @@
 // Each is scored as F1 = 2·|common| / (|quire| + |pdf.js|). A page passes
 // when chars ≥ 0.98 and words ≥ 0.9; pages pdf.js can't read are skipped.
 // Known pages are listed in tests/corpus/text-known.json with the reason.
+// Quire gets Adobe's CID → Unicode CMaps (D107) from target/fonts/quire-cmaps
+// (python3 scripts/build-fonts.py --latin-only), as pdf.js gets its CMaps.
 //
 // Usage: node text.mjs [--tier ab|c] [--only <substring>] [--verbose] [--show]
 //                      [--dump <file.jsonl>]  (failing pages' texts, for a second reference)
@@ -45,6 +47,11 @@ const known = existsSync(knownPath) ? JSON.parse(readFileSync(knownPath, "utf8")
 const build = spawnSync("cargo", ["build", "--release", "-q", "-p", "quire-pdf", "--example", "text_page"], { cwd: root, stdio: "inherit" });
 if (build.status !== 0) process.exit(1);
 const bin = join(root, "target/release/examples/text_page");
+const cidMaps = join(root, "target/fonts/quire-cmaps");
+if (!existsSync(cidMaps)) {
+  console.error(`${relative(root, cidMaps)} is missing: run python3 scripts/build-fonts.py --latin-only`);
+  process.exit(1);
+}
 
 const norm = (s) => s.normalize("NFKC").replace(/�/g, "");
 const bag = (items) => {
@@ -71,7 +78,7 @@ skipped += files.filter((p) => (!args.only || p.includes(args.only)) && !existsS
 const refs = await references("text", selected);
 for (const path of selected) {
   const name = relative(corpus, path);
-  const out = spawnSync(bin, [path], { encoding: "utf8", maxBuffer: 1 << 28, timeout: 120_000 });
+  const out = spawnSync(bin, ["--cid-maps", cidMaps, path], { encoding: "utf8", maxBuffer: 1 << 28, timeout: 120_000 });
   const quire = new Map();
   for (const line of (out.stdout ?? "").split("\n").filter(Boolean)) {
     const j = JSON.parse(line);

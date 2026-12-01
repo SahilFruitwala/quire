@@ -299,6 +299,9 @@ struct Raw {
     text: String,
     quad: Quad,
     origin: (f64, f64),
+    /// Where the glyph's advance ends: the next glyph's origin when
+    /// nothing moves the pen in between.
+    next: (f64, f64),
     dir: (f64, f64),
     size: f64,
     font: usize,
@@ -469,6 +472,7 @@ impl Collector {
                 text,
                 quad,
                 origin: self.frame.to_display(g.origin.0, g.origin.1),
+                next: self.frame.to_display(g.next.0, g.next.1),
                 dir,
                 size,
                 font: font_id,
@@ -507,6 +511,9 @@ impl Collector {
         let mut merged = first.clone();
         merged.text = text;
         merged.quad = frame_quad(d, a, b);
+        if let Some(last) = group.last() {
+            merged.next = last.next;
+        }
         self.raws.push(merged);
     }
 }
@@ -923,7 +930,11 @@ fn attach_accents(line: &mut Line) {
 }
 
 /// Insert synthetic spaces into a line where two characters are further
-/// apart than [`SPACE_GAP`] of their size.
+/// apart than [`SPACE_GAP`] of their size. Horizontal gaps are measured
+/// between boxes. Vertical ones are measured from where the first glyph's
+/// advance ends to the second's origin: a vertical box spans the font's
+/// ascent to descent, which can be well short of the advance (`/W2`,
+/// `/DW2`), and the difference isn't a space.
 #[inline(never)]
 fn add_spaces(line: &mut Line) {
     let n = normal(line.dir);
@@ -933,8 +944,11 @@ fn add_spaces(line: &mut Line) {
             && !prev.is_space()
             && !r.is_space()
         {
-            let (_, end) = prev.span();
-            let (start, _) = r.span();
+            let (end, start) = if prev.vertical && r.vertical {
+                (dot(prev.next, line.dir), dot(r.origin, line.dir))
+            } else {
+                (prev.span().1, r.span().0)
+            };
             let size = prev.size.max(r.size);
             if start - end > SPACE_GAP * size {
                 let across = prev

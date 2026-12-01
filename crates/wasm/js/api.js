@@ -2,6 +2,7 @@
 import {
   RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
+  registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
 } from "./quire.js";
 
 let ready = false;
@@ -1276,6 +1277,28 @@ export function clearFonts() { call(() => rawClearFonts()); }
 
 /** The slots holding at least one registered font. */
 export function fontSlots() { return call(() => JSON.parse(rawFontSlots())); }
+
+/**
+ * Add a CID → Unicode CMap for an Adobe character collection (#125, D107),
+ * such as `Adobe-Japan1-UCS2` from @sahilfruitwala/quire-fonts-cjk. Text in
+ * a composite font of that collection with an Identity encoding and no
+ * `/ToUnicode` then extracts (and draws with substitute fonts) instead of
+ * giving U+FFFD. Applies to documents opened later in this WASM instance.
+ * Returns the collection, e.g. `"Adobe-Japan1"`.
+ */
+export function registerCidMap(data) {
+  const bytes = toBytes(data);
+  return call(() => rawRegisterCidMap(bytes));
+}
+
+/** `registerCidMap` for each map, e.g. what `loadCidMaps()` from @sahilfruitwala/quire-fonts-cjk resolves to. */
+export function registerCidMaps(maps) {
+  if (!Array.isArray(maps)) throw invalid("registerCidMaps takes an array of Uint8Array");
+  return maps.map((m) => registerCidMap(m));
+}
+
+/** Remove every registered CID → Unicode map. */
+export function clearCidMaps() { call(() => rawClearCidMaps()); }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 
 /**

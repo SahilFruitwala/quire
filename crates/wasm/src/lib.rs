@@ -16,7 +16,7 @@ use quire_pdf::{
 };
 use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
-    FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
+    CidMaps, FontSet, FontSlot, LabelStyle, PageLabelRange, PixelFormat, RenderCache, RenderOptions,
 };
 use wasm_bindgen::prelude::*;
 
@@ -29,6 +29,22 @@ pub fn version() -> String {
 thread_local! {
     /// Substitute fonts for every render in this instance (#116).
     static FONTS: RefCell<FontSet> = RefCell::new(FontSet::new());
+    /// CID → Unicode maps for every document opened later in this
+    /// instance (#125, D107).
+    static CID_MAPS: RefCell<CidMaps> = RefCell::new(CidMaps::new());
+}
+
+/// Register a CID → Unicode CMap such as Adobe's `Adobe-Japan1-UCS2`.
+/// Returns its collection (`Adobe-Japan1`).
+#[wasm_bindgen(js_name = registerCidMap)]
+pub fn register_cid_map(data: &[u8]) -> Result<String, JsValue> {
+    CID_MAPS.with(|m| m.borrow_mut().add(data)).map_err(js_err)
+}
+
+/// Remove every registered CID → Unicode map.
+#[wasm_bindgen(js_name = clearCidMaps)]
+pub fn clear_cid_maps() {
+    CID_MAPS.with(|m| *m.borrow_mut() = CidMaps::new());
 }
 
 /// Register a substitute font (`.ttf`/`.otf`/`.pfb`/`.pfa` bytes) for slot `slot`
@@ -100,6 +116,7 @@ impl RawPdf {
             strict,
             limits,
             password,
+            cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
         };
         let doc = Document::open(data, opts).map_err(js_err)?;
         Ok(RawPdf {
@@ -147,7 +164,7 @@ impl RawPdf {
         let opts = OpenOptions {
             strict,
             limits: build_limits(limits.as_deref())?,
-            password: None,
+            ..OpenOptions::default()
         };
         let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)
             .map_err(js_err)?;

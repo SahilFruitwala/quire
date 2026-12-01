@@ -4,8 +4,9 @@
 //! Every colour space the renderer knows (§8.6), 1–16 bits per component,
 //! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
 //! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
-//! here, and `DCTDecode` data goes through `zune-jpeg`. JPX, JBIG2 and
-//! CCITT data are #118: such images aren't drawn yet.
+//! here, `DCTDecode` data goes through `zune-jpeg`, and `CCITTFaxDecode`
+//! through [`crate::ccitt::decode`] (D110). JPX and JBIG2 data are #118:
+//! such images aren't drawn yet.
 //!
 //! An image far larger than the area it's drawn on is box-filtered down
 //! while it's converted, to whole multiples of that area, so a thumbnail
@@ -135,10 +136,11 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
     let codec = match last {
-        b"DCTDecode" | b"DCT" => true,
-        b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF" => return None,
+        b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" => true,
+        b"JPXDecode" | b"JBIG2Decode" => return None,
         _ => false,
     };
+    let fax = matches!(last, b"CCITTFaxDecode" | b"CCF");
     let raw: &[u8] = match src.data {
         Data::Stream(s) => src.doc.raw(s).ok()?,
         Data::Inline(d) => d,
@@ -177,6 +179,43 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
+    if fax {
+        let parm = parms.get(k).and_then(Object::as_dict);
+        let int = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .and_then(Object::as_integer)
+        };
+        let flag = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .is_some_and(|o| matches!(o, Object::Bool(true)))
+        };
+        let columns = int(b"Columns")
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c > 0)
+            .unwrap_or(1728);
+        let rows = int(b"Rows")
+            .and_then(|r| usize::try_from(r).ok())
+            .filter(|r| *r > 0)
+            .unwrap_or(h);
+        let params = crate::ccitt::FaxParams {
+            k: int(b"K").unwrap_or(0),
+            columns,
+            rows,
+            byte_align: flag(b"EncodedByteAlign"),
+            black_is_1: flag(b"BlackIs1"),
+        };
+        let data = crate::ccitt::decode(&jpeg_data, &params)?;
+        return Some(Samples {
+            w: columns,
+            h: rows,
+            n: Some(1),
+            bpc: Some(1),
+            data,
+            full: None,
+        });
+    }
     let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
     Some(Samples {
         w: jw,
@@ -284,6 +323,21 @@ fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
                 let hi = row.get(at).copied().unwrap_or(0);
                 let lo = row.get(at.saturating_add(1)).copied().unwrap_or(0);
                 *o = u16::from_be_bytes([hi, lo]);
+            }
+        }
+        // Whole bytes at a time; the same values as the general path.
+        1 | 2 | 4 => {
+            let per = 8usize.checked_div(bpc).unwrap_or(8);
+            let mask = (1u16 << bpc).saturating_sub(1);
+            let mut chunks = out.chunks_mut(per);
+            for (chunk, byte) in (&mut chunks).zip(row) {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let shift = 8usize.saturating_sub(bpc.saturating_mul(j.saturating_add(1)));
+                    *o = (u16::from(*byte) >> shift) & mask;
+                }
+            }
+            for chunk in chunks {
+                chunk.fill(0);
             }
         }
         _ => {
@@ -471,6 +525,9 @@ enum Conv {
         max: f64,
         last: Option<(Vec<u16>, [u8; 3])>,
         cache: Vec<(u64, [u8; 3])>,
+        /// 8-bit DeviceCMYK with the default `/Decode`: a cache miss in
+        /// [`Conv::rgb8`] goes straight to the polynomial (#174).
+        cmyk8: bool,
     },
 }
 
@@ -533,25 +590,45 @@ impl Conv {
         } else {
             Vec::new()
         };
+        let cmyk8 = matches!(cs, ColourSpace::Cmyk)
+            && bpc == 8
+            && ranges.len() == 4
+            && ranges.iter().all(|r| *r == (0.0, 1.0));
         Conv::Space {
             ranges,
             max,
             last: None,
             cache,
+            cmyk8,
         }
     }
 
     /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
     /// colour cache, from the bytes: the key straight from them, the cache
     /// probed inline, the colour space only on a miss. Same values.
+    ///
+    /// 8-bit DeviceCMYK misses skip the general path: with the default
+    /// `/Decode`, `d0 + v·(d1 − d0)/max` is exactly `v/255`, DeviceCMYK's
+    /// `to_device` passes it on and `to_srgb`'s clamp leaves it, so calling
+    /// the polynomial on `v/255` and rounding as `to_rgb8` does gives the
+    /// same bytes, without the dispatch, buffers and `last` bookkeeping.
     #[inline]
     fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
-        if let Conv::Space { cache, .. } = self {
+        if let Conv::Space { cache, cmyk8, .. } = self {
             let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
             if let Some(&(k, c)) = cache.get(slot)
                 && k == key
             {
                 return c;
+            }
+            if *cmyk8 && let [c, m, y, k] = *p {
+                let unit = |v: u8| f64::from(v) / 255.0;
+                let out = super::colour::cmyk_to_srgb(unit(c), unit(m), unit(y), unit(k))
+                    .map(|v| (v * 255.0 + 0.5) as u8);
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, out);
+                }
+                return out;
             }
         }
         let mut px = [0u16; 4];
@@ -580,6 +657,7 @@ impl Conv {
                 max,
                 last,
                 cache,
+                ..
             } => {
                 if let Some((k, c)) = last
                     && k.as_slice() == px
@@ -635,6 +713,51 @@ fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
         3 => add::<3>(row, fx, sums),
         4 => add::<4>(row, fx, sums),
         _ => add_any(row, n, fx, sums),
+    }
+}
+
+/// [`add_samples`] for one-component 1-bit rows (scans, D111): each
+/// block's sum is its count of set bits, by whole bytes when `fx` is a
+/// multiple of 8 and by bit groups when it divides 8. False, adding
+/// nothing, for other `fx`.
+fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
+    let fx = fx.max(1);
+    let bytes = w.div_ceil(8);
+    // Bits past `w` in the last byte don't count.
+    let tail = match w % 8 {
+        0 => 0xFF,
+        r => 0xFFu8 << 8usize.saturating_sub(r),
+    };
+    let byte = |i: usize| {
+        let b = row.get(i).copied().unwrap_or(0);
+        if i.saturating_add(1) == bytes {
+            b & tail
+        } else {
+            b
+        }
+    };
+    if fx.is_multiple_of(8) {
+        let per = fx / 8;
+        for (i, s) in sums.iter_mut().enumerate() {
+            let first = i.saturating_mul(per);
+            for j in first..first.saturating_add(per).min(bytes) {
+                *s = s.saturating_add(u64::from(byte(j).count_ones()));
+            }
+        }
+        true
+    } else if 8usize.checked_rem(fx) == Some(0) {
+        let groups = 8usize.checked_div(fx).unwrap_or(1);
+        let mask = (1u16 << fx).saturating_sub(1) as u8;
+        for (i, block) in sums.chunks_mut(groups).enumerate().take(bytes) {
+            let b = byte(i);
+            for (g, s) in block.iter_mut().enumerate() {
+                let shift = 8usize.saturating_sub(fx.saturating_mul(g.saturating_add(1)));
+                *s = s.saturating_add(u64::from(((b >> shift) & mask).count_ones()));
+            }
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -865,6 +988,7 @@ pub(crate) fn load(
                         &mut sums,
                     );
                 }
+                None if bpc == 1 && n == 1 && add_bits(row, w, fx, &mut sums) => {}
                 None => {
                     unpack(row, bpc, &mut vals);
                     add_any(&vals, n, fx, &mut sums);
@@ -976,6 +1100,14 @@ pub(crate) fn load(
                 continue;
             }
             unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            // One component of up to 8 bits: straight through its table.
+            if let Conv::Table(t) = &conv {
+                for v in &vals {
+                    let [r, g, b] = t.get(usize::from(*v)).copied().unwrap_or([0; 3]);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                continue;
+            }
             for px in vals.chunks_exact(n) {
                 let [r, g, b] = conv.rgb(&cs, px);
                 out.extend_from_slice(&[r, g, b, 255]);
@@ -1109,6 +1241,39 @@ mod tests {
                 );
             }
         }
+        // 8-bit DeviceCMYK's direct path (#174): every value of each
+        // component with the others at a spread of levels, and a
+        // pseudo-random sample of whole pixels, against the general path,
+        // both on a miss and on the cached hit after it.
+        let ranges = vec![(0.0, 1.0); 4];
+        let mut conv = Conv::new(&ColourSpace::Cmyk, ranges.clone(), 8);
+        assert!(matches!(conv, Conv::Space { cmyk8: true, .. }));
+        let mut pixels: Vec<[u8; 4]> = Vec::new();
+        for v in 0..=255u8 {
+            for o in [0u8, 1, 77, 128, 254, 255] {
+                pixels.extend([[v, o, o, o], [o, v, o, o], [o, o, v, o], [o, o, o, v]]);
+            }
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pixels.push(x.to_le_bytes()[..4].try_into().unwrap_or([0; 4]));
+        }
+        for p in pixels {
+            let comps: Vec<f64> = p
+                .iter()
+                .map(|v| 0.0 + f64::from(*v) * (1.0 - 0.0) / 255.0)
+                .collect();
+            let want = general(&ColourSpace::Cmyk, &comps);
+            let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?}");
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?} cached");
+        }
+        // A `/Decode` other than the default keeps the general path.
+        let inverted = Conv::new(&ColourSpace::Cmyk, vec![(1.0, 0.0); 4], 8);
+        assert!(matches!(inverted, Conv::Space { cmyk8: false, .. }));
         for c in [[-0.5, 0.25, 1.5], [0.123_456, 0.999, f64::NAN], [0.5; 3]] {
             assert_eq!(
                 to_rgb8(&ColourSpace::Rgb, &c),
@@ -1216,6 +1381,36 @@ mod tests {
                         mean < 2.5 && worst <= 16,
                         "{w}x{h} {sampling:?} 1/{k}: mean {mean:.2} worst {worst}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Set-bit counts per block are exactly the sums of unpacked samples.
+    #[test]
+    fn bit_sums_match_unpacked_sums() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for w in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 100, 257] {
+            let row: Vec<u8> = (0..w.div_ceil(8) + 2)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let mut vals = vec![0u16; w];
+            unpack(&row, 1, &mut vals);
+            for fx in [1usize, 2, 4, 8, 16, 32, 64, 3, w] {
+                let ow = w.div_ceil(fx);
+                let mut want = vec![0u64; ow];
+                add_any(&vals, 1, fx, &mut want);
+                let mut got = vec![0u64; ow];
+                if add_bits(&row, w, fx, &mut got) {
+                    assert_eq!(got, want, "w {w} fx {fx}");
+                } else {
+                    assert!(got.iter().all(|v| *v == 0), "w {w} fx {fx} declined");
+                    assert!(!(fx % 8 == 0 || 8 % fx == 0));
                 }
             }
         }

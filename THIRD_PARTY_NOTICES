@@ -114,6 +114,20 @@ Noto Sans CJK JP, KR, SC, TC 2.004 (quire-fonts-cjk; unmodified)
   Copyright 2014-2021 Adobe (http://www.adobe.com/)
   License: OFL-1.1
 
+Data in the optional CMap package (#125, D107)
+----------------------------------------------
+
+Not compiled into Quire: the separate npm package @sahilfruitwala/quire-cmaps
+(fonts/cmaps), built by scripts/build-fonts.py from sources pinned by URL and
+SHA-256. It carries the licence as LICENSE.txt and a NOTICE.txt.
+
+Adobe-Japan1-UCS2, Adobe-GB1-UCS2, Adobe-CNS1-UCS2, Adobe-Korea1-UCS2 and
+Adobe-KR-UCS2 (quire-cmaps; unmodified), Adobe's ToUnicode mapping resources
+for PDF, commit 2dd5e53fb74a01718b9dfd448a0d1cce6fff2aa5
+  https://github.com/adobe-type-tools/mapping-resources-pdf
+  Copyright 1990-2019 Adobe. All rights reserved.
+  License: BSD-3-Clause
+
 Build and test tools (not distributed)
 --------------------------------------
 

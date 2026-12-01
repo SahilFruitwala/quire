@@ -1002,6 +1002,7 @@ Decided 2026-11-23, following D75's "not done". At preview size the rest of the 
 - **Render gate:** tier A/B is unchanged, figure for figure. Tier C fails on the same pages as before. Image pages: p90 0.811% → 0.810%, max 8.477% → 8.414%. Shading pages: p90 0.867% → 0.865%.
 - **Result** (cold open and render of every page pdf.js finds an image on among the first three pages of each tier-A/B/C file, 1,300 pages; Node 24, builds and MuPDF.js 1.28.6 interleaved in one process, median of 3, geometric mean): 18.1% faster at 1.5×, 2.7% at 0.25×. Against MuPDF that is 1.74× → 1.42× at 1.5× and 1.10× → 1.07× at 0.25×. This page set is image pages only, so the ratios aren't comparable with D75's mixed set.
 - **Not done:** WASM SIMD (a build decision: it drops older browsers), and the same treatment for stencil masks and tiles. Those were rare in the benchmark pages.
+  - *WASM SIMD measured 2026-11-30 and not taken:* a build with `-C target-feature=+simd128` (and `wasm-opt --enable-simd`), relying on the compiler to vectorise, is 7.4 KB larger (2,069,646 → 2,077,024 bytes) and gives byte-identical output. Speed is unchanged: the 153 tier-C CMYK pages −0.4% at 1.5× (median of 7) and +0.1% at 0.25× (median of 9), against ±0.1% for the same package run twice. `bench.mjs` on tiers A + B moves only within its noise (render best run +4%, median −3.8%). Gains would need hand-written SIMD in the hot loops (bilinear sampling, the IDCT, colour conversion). That's a larger change, and it still drops browsers older than Chrome 91, Firefox 89 and Safari 16.4.
 - **Size:** WASM 2,070,190 → 2,073,212 bytes (+3.0 KB), about 24 KB under D6's 2 MiB.
 
 ## D77 — Thumbnails: Quire's image reduction, not a reduced-size JPEG decoder
@@ -1196,6 +1197,17 @@ Decided 2026-11-26. Amends D22.
 - **Default 6:** it removes about 30% of compress time corpus-wide for 0.02–0.06% of output. Level 9 is still there for callers who want the smallest file.
 - **Not closed by a level:** at any level these files stay far slower than MuPDF, which doesn't recompress them at all. Inflating and deflating again is most of the cost. D93 adds an opt-in that skips it.
 - **Size:** WASM +107 bytes.
+- **zlib-rs's compressor instead of miniz's, measured and rejected (2026-11-29):** zlib-rs already ships for inflate (D86), so only its deflate code would be new. At level 6, against miniz at level 6:
+
+  | | miniz | zlib-rs |
+  |---|---|---|
+  | WASM | 2,065,106 B | +21.7 KB with miniz's deflate removed (+44 KB, over 2 MiB, with both) |
+  | tiers A + B compress, WASM (`bench.mjs`, 10 rounds) | 500 ms | −10.2% |
+  | tier C compress, WASM (1,000 files) | 18.1 s | −12.3%, output +0.09% |
+  | #173's four files, WASM | 4.26 s | −22.8%, output +2.4% (0000902 9% slower, 0000355 4% larger) |
+  | native, tiers A + B / tier C | 341 ms / 14.7 s | −38% / −24% |
+
+  Natively zlib-rs gains from SIMD, which the WASM build doesn't use. A 12% gain doesn't justify two thirds of the room left under D6, and #173's files stay 100× and more slower than MuPDF either way: the gap is the recompression itself, which D93's `recompressFlate: false` skips.
 
 ## D93 — Compress can keep Flate streams as they are (#173)
 Decided 2026-11-26. Amends D22 and D92.
@@ -1430,6 +1442,103 @@ Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a li
   - **The further ones:** mostly compounds broken at their own hyphen (`self-` / `deception`, `non-` / `dominant`), which MuPDF leaves split and Quire joins. 16 words are ones MuPDF writes with the hyphen kept. The `/ @ :` rule came from a URL (`one-` / `way`); it removed 177 joins.
 - **Not done:** telling compounds from broken words needs a dictionary per language.
 - **Right-to-left reordering (D98's other gap) waits:** only 13 of tier C's 16,248 pages (4 files) have 20 or more Hebrew or Arabic characters. A bidi step (UAX #9 classes and runs) would spend WASM room the CJK data (#125) and later features need, for very few pages. It's worth doing when a user or a corpus needs it.
+
+## D107 — CID → Unicode for the Adobe CJK collections, in a separate package (#125)
+Decided 2026-11-29. Amends D66's "Not yet" on CJK text without `/ToUnicode`.
+- **Problem, measured on tier C first:** composite fonts in an Adobe collection with an Identity encoding and no `/ToUnicode` (all embedded CFF, Adobe-Japan1 and one CNS1) gave 21,765 U+FFFD in 11 files (102 font-pages). That's half of all composite-font U+FFFD in tier C (43,829).
+  - **The other half isn't this:** 18,682 are one file (0000535) whose TrueType font has an empty `/ToUnicode` and no usable `cmap`. pdf.js and MuPDF print glyph IDs as ASCII there (`6FKRODUVKLSV` for "Scholarships"), which is a guess, so Quire keeps U+FFFD. The rest, about 1,100 characters, are scattered gaps in other fonts' `/ToUnicode`.
+  - **Not in tier C at all:** predefined code → CID CMaps such as `90ms-RKSJ-H`, and embedded CMap streams without `/ToUnicode`. Neither is supported yet; their codes still give U+FFFD.
+- **Data:** Adobe's ToUnicode mapping resources for PDF (`mapping-resources-pdf`, BSD-3-Clause): `Adobe-Japan1-UCS2`, `-GB1-`, `-CNS1-`, `-Korea1-` and `-KR-UCS2`, unmodified. They are ordinary ToUnicode CMaps, so Quire's existing parser reads them; no new decoder.
+- **Packaging:** a new optional npm package, `@sahilfruitwala/quire-cmaps` (`fonts/cmaps`, 1.1 MB, gzips well), built by `scripts/build-fonts.py` from files pinned by commit and SHA-256 (also with `--latin-only`). It carries Adobe's licence as `LICENSE.txt`.
+  - *Rejected:* compiling them into the WASM. Even packed (delta-coded and deflated), the five come to about 95 KB, and Japan1 alone to 24 KB, against about 38 KB of room under D6.
+  - *Rejected:* adding them to `quire-fonts-cjk`, as D66 suggested. That package is OFL-only and 23 MB, and text extraction (on a server, say) shouldn't need 23 MB of fonts for 1.1 MB of tables.
+- **API:** Rust `CidMaps` (cheap to clone) with `add(&[u8])`, which returns the collection from `/CMapName` (`Adobe-Japan1-UCS2` → `Adobe-Japan1`) and replaces an earlier map for it, on the new `OpenOptions::cid_maps` (empty by default). JS: `registerCidMap(bytes)` (returns the collection), `registerCidMaps(list)` and `clearCidMaps()`, for every document opened later in that WASM instance. The package's `loadCidMaps({ collections })` resolves to what `registerCidMaps` takes.
+  - **Per document, fixed at open:** fonts are loaded and cached per document, so a map registered later doesn't reach a document already open.
+  - **Parsed on first use:** `add` checks the name and that there are `bfchar`/`bfrange` entries, and keeps the bytes. Parsing all five up front took 38 ms; registering them now takes under 2 ms, and a map is parsed once, when a font of its collection first needs it.
+- **Lookup:** a Type 0 font with `Identity-H`/`-V` (CID = code) whose descendant's `/CIDSystemInfo` names a registered collection (`Registry`-`Ordering`) gets that map. Order: the font's `/ToUnicode` where it maps the code, a `Uni…-UCS2` encoding, the collection map, then the embedded TrueType `cmap`. Rendering uses the same mapping, so such fonts can also be drawn with CJK substitutes (D66).
+  - **Vertical forms:** pdf.js turns vertical text into presentation forms (`﹁` for `「`). Quire keeps Adobe's base characters, which NFKC treats as the same and which search finds.
+  - **Wave dash:** Adobe's current map gives U+301C `〜`, where pdf.js's bundled CMap gives U+FF5E `～`.
+- **Vertical spacing (D98 fix, found here):** spaces in vertical lines are now measured from where one glyph's advance ends to the next glyph's origin, not between boxes. A vertical box spans the font's ascent to descent, which can be much shorter than the advance: pdf-differences VerticalText has `/DW2 [880 -1600]`, so every character got a space. Horizontal lines are unchanged.
+- **Results** (maps registered; the text gate passes `target/fonts/quire-cmaps` to `text_page --cid-maps`):
+  - **Survey:** the 21,765 U+FFFD above go to 0.
+  - **Tiers A + B:** 1,070 pass, 40 known (VerticalText now passes and is off the known list), 43 skipped.
+  - **Tier C:** 13,988 of 14,814 pages pass (was 13,982); mean chars 0.989 → 0.990, words 0.975 → 0.976.
+  - **The 98 affected tier-C pages:** chars 0.860 → 0.996, words 0.846 → 0.961, 6 more pass. The 19 still failing are failing on words: CJK has no spaces, and the engines break runs differently. Repeated lines also count, since pdf.js keeps them and Quire's dedupe (D98) doesn't.
+- **Against MuPDF 1.29.0** (PyMuPDF 1.28.0, black box, D7), on the 22 tier-C pages whose text changed, scored as the text gate scores pdf.js: chars 0.361 → 0.991 and words 0.306 → 0.744, where pdf.js scores 0.999 and 0.755. The character gap is Adobe's current map against older JIS mappings (73 × `−` U+2212 and `〜` U+301C, where MuPDF and pdf.js give `-` and `~`) and repeated lines (D98's dedupe). pdf.js's words are closer to MuPDF's on 13 pages, Quire's on 6.
+- **Vertical letter-spacing:** in tier C only 0000935 changes without maps. Its letter-spaced vertical names (wide `Tc`) now get spaces (`旭 電 工 株 式 会 社`), as pdf.js gives them. Before, its font's tall boxes hid the spacing.
+- **Speed** (`text_page`, open + every page, best of 3 per run, interleaved with master, median of rounds; ±5% is noise per D70):
+  | Corpus | master | no maps | maps registered |
+  |---|---|---|---|
+  | Tier A (25 files, 5 rounds) | 8.9 ms | +0.4% | −1.6% |
+  | Tier B (255 files, 5 rounds) | 518 ms | +2.4% | +1.9% |
+  | Tier C (1,000 files, 3 rounds) | 37.3 s | +0.3% | +2.6% (same minimum) |
+
+  Outputs match master except VerticalText, 0000935 and, with maps, the 11 CJK files. `bench.mjs` (WASM, 280 files, 15 rounds, no maps): open +1.3%, render +0.3%, redact +0.8%, byte-identical output.
+- **Fuzzing:** the `text` target registers a small Japan1 map for its second and third passes, and its input as a map for the third. Seeded with tier A, VerticalText and `Adobe-Japan1-UCS2`, it ran 4,410 times over 120 s, reaching 8.9k edges, with no crashes.
+- **Size:** built here with binaryen 132, WASM 2,059,331 → 2,065,106 bytes (+5.8 KB: the registry, lookup and binding, and the vertical-gap change), about 32 KB under D6's 2 MiB. An `Arc::make_mut` registry, a JSON listing of collections and two error strings cost about 3 KB more and were cut.
+
+## D108 — 8-bit DeviceCMYK images skip the general conversion on a cache miss (#174)
+Decided 2026-11-29. The CMYK step left open by D87 and #174.
+- **Found by** callgrind on the 51 tier-C files with DeviceCMYK images (pages 1–3, 1.5×, 153 pages, native): converting colours (`Conv::rgb`) was 13.7% of instructions. Of that, 8.3% was the cache-miss path (`to_rgb8`), where pdf.js's polynomial itself (D71) was 4.7%. The rest of the miss went on a second cache probe, the `last` entry (a `Vec` cleared and refilled), a zeroed 32-float buffer, range arithmetic and the `to_device`/`to_srgb` dispatch. JPEG decoding was about 27% and drawing images 15%.
+- **Change:** `Conv::Space` notes 8-bit DeviceCMYK with the default `/Decode` (`cmyk8`). On a miss, `rgb8` calls the polynomial on `v/255` and rounds as `to_rgb8` does, then fills the cache. That is exactly the general path's arithmetic: `0 + v·(1 − 0)/255` is `v/255` in f64, DeviceCMYK's `to_device` passes components on, and `to_srgb`'s clamp leaves values in 0–1 unchanged. Other `/Decode` arrays, bit depths and spaces keep the general path.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×. A unit test checks the direct path against the general one for every value of each component, at six levels of the others, and 20,000 pseudo-random pixels, on the miss and on the cached hit.
+- **Result:**
+  - Native, the 153 CMYK pages at 1.5× (median of 5, builds interleaved): 10,729 → 9,883 ms (−7.9%).
+  - WASM, Node 24, the same pages (median of 5, interleaved): 1.5× 13,334 → 12,505 ms (−6.2%); 0.25× 4,834 → 4,775 ms (−1.2%).
+  - `bench.mjs` render, tiers A + B (15 rounds): −0.2%, output identical.
+- **Rejected:** a 16,384-entry cache instead of 4,096. On the CMYK pages it was about 4% faster at 1.5× but 4.5% slower at 0.25×, where clearing the larger cache for each small image costs more than the extra hits save.
+- **What's left in #174:** the polynomial must stay as it is for the same bytes. On these pages the remaining costs are JPEG decoding, drawing images (`draw_raster`, already fixed-point, D76) and Flate decoding.
+- **Size:** WASM 2,065,106 → 2,065,642 bytes (+536).
+
+## D109 — Fixed-size copies of the scaled IDCT (#174)
+Decided 2026-11-30. Follows D90 and D108.
+- **Found by** the profile behind D108 (the 51 tier-C files with DeviceCMYK images, pages 1–3, 1.5×): `idct_scaled`, D90's reduced IDCT in the vendored zune-jpeg, was 5.0% of instructions, and range-iterator code inside it another 2.1%. Its loops took the block size at run time, so they kept their bounds checks and didn't unroll.
+- **Change:** one body, `#[inline(always)]`, called with literal sizes for 2×2, 4×4, 4×2 and 2×4 (the scales and 4:2:2 chroma give these), and with the run-time sizes otherwise. The arithmetic and its order are the same in every copy, and Rust doesn't reorder floating point, so the samples are identical. 1×1 (DC only) and 8×8 (zune's own IDCT) are unchanged. Listed in `vendor/zune-jpeg/QUIRE.md`.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×; zune-jpeg's tests and Quire's JPEG tests (D90's scaled-decode checks included) pass.
+- **Result** (instructions from callgrind, so without timing noise; native):
+  - 1.5×: `idct_scaled` 9.37 G → 2.54 G instructions (−73%); all instructions on the 153 pages −6.4%.
+  - 0.25×: `idct_scaled` 1.05 G → 0.57 G (−45%); all instructions −1.2% (most thumbnails decode at 1/8, which is DC only).
+  - WASM, Node 24, the same pages: 1.5× −3.2% (median of 5); 0.25× −2.8% (median of 11, against ±1.5% for the same package run twice). `bench.mjs` render, tiers A + B: −0.6%, output identical.
+- **Size:** WASM 2,065,642 → 2,069,646 bytes (+4.0 KB), about 27 KB under D6's 2 MiB.
+
+## D110 — CCITT fax images decoded and drawn (#118)
+Decided 2026-11-30. The first of #118's three codecs.
+- **Why CCITT first:** it's the most used. Byte scans find `CCITTFaxDecode` in 71 of tier C's 1,000 files, `JPXDecode` in 19 and `JBIG2Decode` in 15. It's also the smallest: T.4/T.6 run-length coding, whose code tables the Group 4 encoder (D36) already has.
+- **Decoder** (`ccitt::decode`, written from ITU-T T.4 and T.6 and ISO 32000-1 Table 11):
+  - **Codings:** Group 3 one-dimensional (`/K 0`), Group 3 mixed one- and two-dimensional rows (`/K > 0`, a tag bit after each EOL), and Group 4 (`/K < 0`).
+  - **Parameters:** `/Columns` (default 1728), `/Rows` (default the image's height), `/EncodedByteAlign` and `/BlackIs1`.
+  - **EOLs:** an EOL is eleven or more zeros then a 1, so fill bits are allowed. Two in a row (EOFB, RTC) end the data, whatever `/EndOfLine` and `/EndOfBlock` say.
+  - **Code lookup:** run codes are looked up in a 13-bit table per colour, built per image; bits are read four bytes at a time.
+  - **Short or damaged data:** rows already decoded are kept and the rest are white (pdf.js draws missing rows white too). An unknown mode code (uncompressed-mode extensions) ends decoding the same way.
+  - `/DamagedRowsBeforeError` isn't used.
+- **Where:** in the renderer's image path only, as a trailing codec the way `DCTDecode` is: earlier filters are decoded first, and the result is 1-bit, 1-component samples. The generic filter decoder still refuses CCITT, so redaction, compress and image extraction behave as before.
+- **Checks:**
+  - **Group 4 round trips** through the D36 encoder: random images 1 to 5,000 pixels wide, runs over 2,560.
+  - **Group 3 one-dimensional** with and without EOLs and byte alignment, and `K > 0` with tags.
+  - **`/BlackIs1`**, EOFB with more rows than coded, and truncated and junk data.
+  - **libtiff:** 360 vectors written by libtiff through Pillow (black box, D7) decode exactly: 120 each of Group 3 1-D, Group 3 2-D (T4Options bit 0) and Group 4. That's an ignored test, `QUIRE_FAX_IN`. Pillow writes BlackIsZero TIFFs, so these are PDF's `/BlackIs1 true`.
+- **Render gate:** pages with CCITT images are compared now. Only JPX and JBIG2 still exclude a file.
+  - **Tiers A + B pass:** 51 image pages, max 1.23%.
+  - **Tier C, the CCITT files' pages:** 133 compared; 117 under 2% (median 0.058%) and 16 at 2.0–5.3%. The worst page (0000527 p1, 5.3%) is the same table in both renderers, with the same share of dark pixels (4.38% and 4.42%) and a mean difference of 3.4 levels. Pixels more than 40 levels apart are 0.5%, all on glyph edges: it's how a 1-bit scan is anti-aliased when reduced, not decoding. Every other tier-C page over its limit is one of these; no other page changed.
+- **Fuzzing:** the `render` target files its input as CCITT data three ways: Group 4; Group 3 one-dimensional with byte alignment and `/BlackIs1`; Group 3 two-dimensional as a stencil. Seeded with tier A and 40 libtiff vectors, it ran 1,952 times over 180 s, reaching 10.6k edges, with no crashes.
+- **Speed:** the 71 CCITT files' pages 1–3 at 1.5× take 8.6 s natively, against 4.6 s in MuPDF 1.29.0 (black box). The decoder is 1.6% of that time. Most of it is large 1-bit images in the general path: unpacking bits one sample at a time, a colour lookup per pixel, and box filtering at 8 bits a sample. A bilevel fast path is the next step for scanned pages (#174).
+- **Size:** WASM 2,069,646 → 2,074,988 bytes (+5.3 KB), about 22 KB under D6's 2 MiB.
+- **Not yet:** JPX and JBIG2 (#118). JBIG2's generic regions use MMR, which is this decoder's Group 4 coding, so a JBIG2 decoder can reuse it.
+
+## D111 — 1-bit images: whole-byte unpacking and set-bit block sums (#174)
+Decided 2026-11-30. Follows D110, which found scanned 1-bit pages at 1.9× MuPDF's time with the CCITT decoder at 1.6% of it.
+- **Found by** callgrind on a quarter of the 71 CCITT files (pages 1–3, 1.5×): loading images was 57% of instructions and drawing them 31%. Unpacking sub-byte samples did a division and a remainder per sample (5.3% exclusive), reduced 1-bit rows were summed a sample at a time through `u16` values, and unreduced one-component images took `Conv::rgb`'s dispatch per pixel (6.4%).
+- **Changes** (each gives the same values by construction):
+  - `unpack` reads 1-, 2- and 4-bit samples a byte at a time.
+  - A reduced one-component 1-bit image without a mask sums each block as its count of set bits (`add_bits`): by whole bytes when the block width is a multiple of 8, by bit groups when it divides 8. The bits past the row's width are masked. Other widths keep the general path; reduction picks powers of two, except where a block covers the whole row.
+  - Unreduced one-component images of up to 8 bits map samples straight through their `Conv::Table`.
+- **Pixels:** byte-identical on all 2,570 pages of tiers A + B + C (pages 1–3) at 1.5× and 0.25×, against D110's build. A unit test checks `add_bits` against the per-sample sums for widths 1–257 and block widths 1–64, the row width itself and 3 (declined).
+- **Result:**
+  - Native, the 71 CCITT files' pages 1–3 (median of 5, interleaved): 1.5× 8,770 → 6,878 ms (−21.6%); 0.25× 3,876 → 2,542 ms (−34%). Against MuPDF 1.29.0's 4.6 s at 1.5× (D110), 1.9× → 1.5× its time.
+  - WASM, the same pages (median of 5; the build before also lacked the CCITT reader's four-byte peek, which is a small share of this): 1.5× −19.5%, 0.25× −46%.
+  - `bench.mjs` (tiers A + B, 10 rounds): render −5.0%, redact −4.2%, output identical.
+- **What's left on these pages:** drawing the reduced raster (`draw_raster`) and stencil masks (`fill_image_mask`, which converts each sample through `/Decode` in f64).
+- **Size:** WASM 2,074,988 → 2,076,423 bytes (+1.4 KB, with the CCITT peek), about 20.7 KB under D6's 2 MiB.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

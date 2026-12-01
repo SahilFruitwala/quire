@@ -76,6 +76,7 @@ pub use render::{FontSet, FontSlot, PixelFormat, Pixmap, RenderCache, RenderOpti
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
 pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
+pub use unicode::CidMaps;
 pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 

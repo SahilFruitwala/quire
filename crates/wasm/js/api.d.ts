@@ -552,6 +552,19 @@ export function registerFonts(fonts: Partial<Record<FontSlot, Uint8Array | Array
 export function clearFonts(): void;
 /** The slots holding at least one registered font. */
 export function fontSlots(): FontSlot[];
+/**
+ * Add a CID → Unicode CMap for an Adobe character collection, such as
+ * `Adobe-Japan1-UCS2` (`@sahilfruitwala/quire-fonts-cjk` ships Adobe's five).
+ * Text in a composite font of that collection with an Identity encoding then
+ * maps where the PDF's `/ToUnicode` doesn't. Applies to documents opened
+ * later in this WASM instance; each worker registers its own. Returns the
+ * collection (`"Adobe-Japan1"`). Throws `invalid-argument` for anything else.
+ */
+export function registerCidMap(data: Uint8Array | ArrayBuffer): string;
+/** `registerCidMap` for each, e.g. what `loadCidMaps()` from @sahilfruitwala/quire-fonts-cjk gives. */
+export function registerCidMaps(maps: (Uint8Array | ArrayBuffer)[]): string[];
+/** Remove every registered CID → Unicode map. */
+export function clearCidMaps(): void;
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

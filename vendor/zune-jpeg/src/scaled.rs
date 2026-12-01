@@ -86,6 +86,22 @@ fn cos_table(n: usize) -> &'static [[f32; 8]; 8] {
 pub(crate) fn idct_scaled(
     coeffs: &[i32; DCT_BLOCK], out: &mut [i16], stride: usize, bw: usize, bh: usize
 ) {
+    // The usual sizes get a copy with the size fixed, so the loops unroll
+    // and lose their bounds checks; the arithmetic, and its order, is the
+    // same in every copy, so the samples are identical (quire#174).
+    match (bw, bh) {
+        (2, 2) => idct_sized(coeffs, out, stride, 2, 2),
+        (4, 4) => idct_sized(coeffs, out, stride, 4, 4),
+        (4, 2) => idct_sized(coeffs, out, stride, 4, 2),
+        (2, 4) => idct_sized(coeffs, out, stride, 2, 4),
+        _ => idct_sized(coeffs, out, stride, bw, bh)
+    }
+}
+
+#[inline(always)]
+fn idct_sized(
+    coeffs: &[i32; DCT_BLOCK], out: &mut [i16], stride: usize, bw: usize, bh: usize
+) {
     if bw == 1 && bh == 1 {
         let v = ((coeffs[0].wrapping_add(4).wrapping_add(1024)) >> 3).clamp(0, 255) as i16;
         if let Some(o) = out.first_mut() {

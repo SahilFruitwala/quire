@@ -1,9 +1,12 @@
-//! CCITT Group 4 (ITU-T T.6) encoder for bilevel images (D36).
+//! CCITT fax coding of bilevel images: a Group 4 (ITU-T T.6) encoder
+//! (D36), and a decoder for Group 3 one- and two-dimensional (T.4) and
+//! Group 4 data, as PDF's `CCITTFaxDecode` describes them (ISO 32000-1
+//! §7.4.6, Table 11; #118, D110).
 //!
-//! Input is packed 1-bit rows (MSB first, rows padded to a byte), as PDF
-//! image samples. A 0 sample is coded as black, which is the
-//! `CCITTFaxDecode` default (`/BlackIs1 false`), so the samples survive
-//! unchanged. Output ends with EOFB; rows are not byte-aligned.
+//! Samples are packed 1-bit rows (MSB first, rows padded to a byte), as
+//! PDF image samples. A 0 sample is black, which is the `CCITTFaxDecode`
+//! default (`/BlackIs1 false`), so the encoder's input survives unchanged.
+//! Encoder output ends with EOFB; rows are not byte-aligned.
 
 /// (code bits, length) for run lengths 0–63, white then black.
 const WHITE_TERM: [(u16, u8); 64] = [
@@ -374,9 +377,521 @@ pub(crate) fn encode_g4(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     Some(bits.finish())
 }
 
+/// A `CCITTFaxDecode` filter's `/DecodeParms` (ISO 32000-1 Table 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FaxParams {
+    /// Below 0: Group 4. 0: Group 3 one-dimensional. Above 0: Group 3 with
+    /// one- and two-dimensional rows, each EOL followed by a tag bit.
+    pub k: i64,
+    pub columns: usize,
+    /// Rows to produce: `/Rows`, else the image's height.
+    pub rows: usize,
+    pub byte_align: bool,
+    pub black_is_1: bool,
+}
+
+/// Longest code, in bits: black make-up codes reach 13.
+const PEEK: u32 = 13;
+
+/// Code → (run, length) for one colour, indexed by the next 13 bits.
+/// Make-up runs are 64 and up; length 0 marks no code.
+fn run_table(black: bool) -> Vec<(u16, u8)> {
+    let (term, makeup) = if black {
+        (&BLACK_TERM, &BLACK_MAKEUP)
+    } else {
+        (&WHITE_TERM, &WHITE_MAKEUP)
+    };
+    let mut t = vec![(0u16, 0u8); 1 << PEEK];
+    let codes = term
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, *c))
+        .chain(
+            makeup
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i.saturating_add(1).saturating_mul(64), *c)),
+        )
+        .chain(
+            EXT_MAKEUP
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i.saturating_mul(64).saturating_add(1792), *c)),
+        );
+    for (run, (code, len)) in codes {
+        let shift = PEEK.saturating_sub(u32::from(len));
+        let base = usize::from(code) << shift;
+        for e in t.iter_mut().skip(base).take(1 << shift) {
+            *e = (u16::try_from(run).unwrap_or(0), len);
+        }
+    }
+    t
+}
+
+/// A big-endian bit reader; reads past the end give zeros.
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Reader<'_> {
+    /// The next `n` bits (1–25), from the four bytes around the reader.
+    fn peek(&self, n: u32) -> u32 {
+        let at = self.pos / 8;
+        let word = (0..4).fold(0u32, |w, i| {
+            (w << 8) | u32::from(self.data.get(at.saturating_add(i)).copied().unwrap_or(0))
+        });
+        (word << (self.pos % 8)) >> 32u32.saturating_sub(n.clamp(1, 25))
+    }
+
+    fn skip(&mut self, n: u32) {
+        self.pos = self.pos.saturating_add(n as usize);
+    }
+
+    fn done(&self) -> bool {
+        self.pos >= self.data.len().saturating_mul(8)
+    }
+
+    fn align(&mut self) {
+        self.pos = self.pos.div_ceil(8).saturating_mul(8);
+    }
+
+    /// An EOL (eleven or more zeros, then a 1, so fill bits are allowed)
+    /// at the reader: consumed if there, and reported.
+    fn eol(&mut self) -> bool {
+        let mut zeros = 0usize;
+        while zeros < 64 && !self.done() && self.peek_at(zeros) == 0 {
+            zeros = zeros.saturating_add(1);
+        }
+        if zeros >= 11 && self.peek_at(zeros) == 1 {
+            self.pos = self.pos.saturating_add(zeros).saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek_at(&self, i: usize) -> u8 {
+        let p = self.pos.saturating_add(i);
+        self.data
+            .get(p / 8)
+            .map_or(0, |b| (b >> 7usize.saturating_sub(p % 8)) & 1)
+    }
+
+    /// One run: make-up codes, then a terminating code.
+    fn run(&mut self, table: &[(u16, u8)]) -> Option<usize> {
+        let mut total = 0usize;
+        loop {
+            let &(run, len) = table.get(self.peek(PEEK) as usize)?;
+            if len == 0 {
+                return None;
+            }
+            self.skip(u32::from(len));
+            total = total.checked_add(usize::from(run))?;
+            if run < 64 {
+                return Some(total);
+            }
+        }
+    }
+}
+
+/// One one-dimensional (Modified Huffman) row into `cur`: the changing
+/// elements below `w`.
+fn row_1d(
+    r: &mut Reader<'_>,
+    tables: &[Vec<(u16, u8)>; 2],
+    w: usize,
+    cur: &mut Vec<usize>,
+) -> Option<()> {
+    let mut x = 0usize;
+    let mut black = false;
+    while x < w {
+        x = x.checked_add(r.run(tables.get(usize::from(black))?)?)?;
+        if x < w {
+            cur.push(x);
+        }
+        black = !black;
+    }
+    Some(())
+}
+
+/// One two-dimensional row (T.4 §4.2, T.6) against the reference row's
+/// changing elements `refc` (ending in two `w` sentinels).
+fn row_2d(
+    r: &mut Reader<'_>,
+    tables: &[Vec<(u16, u8)>; 2],
+    w: usize,
+    refc: &[usize],
+    cur: &mut Vec<usize>,
+) -> Option<()> {
+    // a0 starts on an imaginary white pixel before the row.
+    let mut a0: Option<usize> = None;
+    let mut black = false;
+    // First reference change right of a0; it only moves forward.
+    let mut lo = 0usize;
+    let after = |a0: Option<usize>, p: usize| a0.is_none_or(|a| p > a);
+    loop {
+        while refc.get(lo).is_some_and(|&p| p < w && !after(a0, p)) {
+            lo = lo.saturating_add(1);
+        }
+        // b1 has the colour opposite to a0's: changes alternate and the
+        // first (index 0) is to black, so parity is colour.
+        let mut bi = lo;
+        if refc.get(bi).is_some_and(|&p| p < w) && bi.is_multiple_of(2) == black {
+            bi = bi.saturating_add(1);
+        }
+        let b1 = refc.get(bi).copied().unwrap_or(w).min(w);
+        let b2 = refc.get(bi.saturating_add(1)).copied().unwrap_or(w).min(w);
+        let code = r.peek(7);
+        let start = a0.unwrap_or(0);
+        if code >= 0x40 {
+            // V0
+            r.skip(1);
+            a0 = Some(vertical(cur, start, b1, 0, w)?);
+            black = !black;
+        } else if code >= 0x20 {
+            // 011 VR1, 010 VL1
+            r.skip(3);
+            let d = if code >= 0x30 { 1 } else { -1 };
+            a0 = Some(vertical(cur, start, b1, d, w)?);
+            black = !black;
+        } else if code >= 0x10 {
+            // 001: horizontal, two runs.
+            r.skip(3);
+            let r1 = r.run(tables.get(usize::from(black))?)?;
+            let r2 = r.run(tables.get(usize::from(!black))?)?;
+            let a1 = start.checked_add(r1)?.min(w);
+            let a2 = a1.checked_add(r2)?.min(w);
+            for a in [a1, a2] {
+                if a < w {
+                    cur.push(a);
+                }
+            }
+            a0 = Some(a2);
+        } else if code >= 0x08 {
+            // 0001: pass.
+            r.skip(4);
+            a0 = Some(b2);
+        } else if code >= 0x04 {
+            // 000011 VR2, 000010 VL2
+            r.skip(6);
+            let d = if code >= 0x06 { 2 } else { -2 };
+            a0 = Some(vertical(cur, start, b1, d, w)?);
+            black = !black;
+        } else if code >= 0x02 {
+            // 0000011 VR3, 0000010 VL3
+            r.skip(7);
+            let d = if code >= 0x03 { 3 } else { -3 };
+            a0 = Some(vertical(cur, start, b1, d, w)?);
+            black = !black;
+        } else {
+            // Extensions (uncompressed mode) and EOL inside a row.
+            return None;
+        }
+        if a0.is_some_and(|a| a >= w) {
+            return Some(());
+        }
+    }
+}
+
+/// A vertical mode: a1 = b1 + d, a change unless it is at the row's end.
+fn vertical(cur: &mut Vec<usize>, a0: usize, b1: usize, d: isize, w: usize) -> Option<usize> {
+    let a1 = b1.checked_add_signed(d)?;
+    if a1 < a0 || a1 > w || cur.last().is_some_and(|&l| a1 < l) {
+        return None;
+    }
+    if a1 < w {
+        cur.push(a1);
+    }
+    Some(a1)
+}
+
+/// Decode CCITT fax data to `p.rows` packed rows of `p.columns` samples.
+/// Rows the data doesn't reach (it ends, or is damaged) are white, as far
+/// as they go; `None` only for parameters no image could have.
+pub(crate) fn decode(data: &[u8], p: &FaxParams) -> Option<Vec<u8>> {
+    let w = p.columns;
+    let stride = w.checked_add(7)? / 8;
+    if w == 0 || w > 1 << 20 {
+        return None;
+    }
+    // White is 1 unless /BlackIs1.
+    let (white, ink) = if p.black_is_1 {
+        (0x00u8, 0xFFu8)
+    } else {
+        (0xFF, 0x00)
+    };
+    let mut out = vec![white; stride.checked_mul(p.rows)?];
+    let tables = [run_table(false), run_table(true)];
+    let mut r = Reader { data, pos: 0 };
+    let mut refc: Vec<usize> = vec![w, w];
+    let mut cur: Vec<usize> = Vec::new();
+    for row in out.chunks_exact_mut(stride) {
+        if r.done() {
+            break;
+        }
+        let eol = r.eol();
+        if eol && r.peek(12) == 1 {
+            // A second EOL: EOFB (Group 4) or RTC (Group 3).
+            break;
+        }
+        if p.byte_align && !eol {
+            r.align();
+        }
+        let two_d = match p.k {
+            k if k < 0 => true,
+            0 => false,
+            _ => {
+                let tag = r.peek(1) == 0;
+                r.skip(1);
+                tag
+            }
+        };
+        cur.clear();
+        let ok = if two_d {
+            row_2d(&mut r, &tables, w, &refc, &mut cur)
+        } else {
+            row_1d(&mut r, &tables, w, &mut cur)
+        };
+        if ok.is_none() {
+            break;
+        }
+        // Black runs lie between change pairs: [c0, c1), [c2, c3), …
+        let ends = cur.iter().copied().chain([w, w]);
+        let mut it = ends;
+        while let (Some(a), Some(b)) = (it.next(), it.next()) {
+            fill(row, a.min(w), b.min(w), ink);
+        }
+        cur.push(w);
+        cur.push(w);
+        std::mem::swap(&mut refc, &mut cur);
+    }
+    Some(out)
+}
+
+/// Set samples `a..b` of a packed row to `ink`'s bit.
+fn fill(row: &mut [u8], a: usize, b: usize, ink: u8) {
+    let mut x = a;
+    while x < b {
+        let Some(byte) = row.get_mut(x / 8) else {
+            return;
+        };
+        let bit = x % 8;
+        let n = 8usize.saturating_sub(bit).min(b.saturating_sub(x));
+        // The top `n` bits of a byte, moved to start at `bit`.
+        let mask = ((0xFFu16 << 8usize.saturating_sub(n)) as u8) >> bit;
+        *byte = (*byte & !mask) | (ink & mask);
+        x = x.saturating_add(n.max(1));
+    }
+}
+
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::panic
+)]
 mod tests {
     use super::*;
+
+    /// Random bilevel rows: runs of mixed lengths, rows sometimes copied
+    /// from the one above.
+    fn random_image(seed: &mut u64, w: usize, h: usize) -> Vec<u8> {
+        let mut rnd = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let stride = w.div_ceil(8);
+        let mut data = vec![0xFFu8; stride * h];
+        for y in 0..h {
+            let mut x = 0usize;
+            let mut black = rnd() % 2 == 0;
+            let long = rnd() % 4 == 0;
+            while x < w {
+                let run = if long {
+                    (rnd() % 3000) as usize + 1
+                } else {
+                    (rnd() % 12) as usize + 1
+                };
+                if black {
+                    for p in x..(x + run).min(w) {
+                        data[y * stride + p / 8] &= !(0x80u8 >> (p % 8));
+                    }
+                }
+                x += run;
+                black = !black;
+            }
+            if y > 0 && rnd() % 3 == 0 {
+                let (a, b) = data.split_at_mut(y * stride);
+                b[..stride].copy_from_slice(&a[(y - 1) * stride..]);
+            }
+        }
+        data
+    }
+
+    fn params(k: i64, w: usize, h: usize) -> FaxParams {
+        FaxParams {
+            k,
+            columns: w,
+            rows: h,
+            byte_align: false,
+            black_is_1: false,
+        }
+    }
+
+    /// Group 3 one-dimensional data for `data`: each row an optional EOL
+    /// (with fill to a byte boundary when `align`) and a `tag` bit (for
+    /// K > 0), then its runs.
+    fn encode_g3(data: &[u8], w: usize, h: usize, eol: bool, align: bool, tag: bool) -> Vec<u8> {
+        let stride = w.div_ceil(8);
+        let mut bits = Bits {
+            out: Vec::new(),
+            acc: 0,
+            n: 0,
+        };
+        for row in data.chunks_exact(stride).take(h) {
+            if eol {
+                if align {
+                    // Fill so the EOL (and tag) ends on a byte boundary.
+                    let used = (bits.n + 12 + u32::from(tag)) % 8;
+                    if used != 0 {
+                        bits.put(0, (8 - used) as u8);
+                    }
+                }
+                bits.put(0x1, 12);
+                if tag {
+                    bits.put(1, 1);
+                }
+            } else if align && bits.n > 0 {
+                bits.put(0, (8 - bits.n) as u8);
+            }
+            let mut x = 0;
+            let mut b = false;
+            while x < w {
+                let mut e = x;
+                while e < w && black(row, e) == b {
+                    e += 1;
+                }
+                bits.run(e - x, b);
+                x = e;
+                b = !b;
+            }
+            if x == 0 {
+                bits.run(0, false);
+            }
+        }
+        bits.finish()
+    }
+
+    #[test]
+    fn decodes_group_4_round_trips() {
+        let mut seed = 0x9E37_79B9u64;
+        for (w, h) in [
+            (1, 1),
+            (7, 3),
+            (8, 8),
+            (9, 5),
+            (1728, 20),
+            (2561, 4),
+            (5000, 6),
+            (33, 64),
+        ] {
+            for _ in 0..6 {
+                let data = random_image(&mut seed, w, h);
+                let g4 = encode_g4(&data, w, h).unwrap();
+                assert_eq!(decode(&g4, &params(-1, w, h)).unwrap(), data, "{w}×{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_group_3_one_dimensional() {
+        let mut seed = 0x1234_5678u64;
+        for (w, h) in [(1, 2), (13, 4), (1728, 12), (2600, 3)] {
+            let data = random_image(&mut seed, w, h);
+            for (eol, align) in [(false, false), (true, false), (true, true), (false, true)] {
+                let g3 = encode_g3(&data, w, h, eol, align, false);
+                let mut p = params(0, w, h);
+                p.byte_align = align;
+                assert_eq!(
+                    decode(&g3, &p).unwrap(),
+                    data,
+                    "{w}×{h} eol {eol} align {align}"
+                );
+            }
+            // K > 0 with every row one-dimensional (tag 1).
+            let g3 = encode_g3(&data, w, h, true, false, true);
+            assert_eq!(decode(&g3, &params(1, w, h)).unwrap(), data, "{w}×{h} K=1");
+        }
+    }
+
+    #[test]
+    fn black_is_1_short_data_and_eofb() {
+        let mut seed = 0xABCD_EF01u64;
+        let (w, h) = (100, 10);
+        let data = random_image(&mut seed, w, h);
+        let g4 = encode_g4(&data, w, h).unwrap();
+        let mut p = params(-1, w, h);
+        p.black_is_1 = true;
+        let inverted: Vec<u8> = data.iter().map(|b| !b).collect();
+        let got = decode(&g4, &p).unwrap();
+        // Padding bits of each row stay white (0 with /BlackIs1).
+        let stride = w.div_ceil(8);
+        for (g, want) in got.chunks(stride).zip(inverted.chunks(stride)) {
+            assert_eq!(g[..stride - 1], want[..stride - 1]);
+            assert_eq!(g[stride - 1] & 0xF0, want[stride - 1] & 0xF0);
+        }
+        // More rows asked for than coded: EOFB ends the data, the rest is white.
+        let more = decode(&g4, &params(-1, w, h + 5)).unwrap();
+        assert_eq!(more[..data.len()], data[..]);
+        assert!(more[data.len()..].iter().all(|b| *b == 0xFF));
+        // Truncated data: rows decoded so far are kept, the rest is white.
+        let cut = decode(&g4[..g4.len() / 2], &params(-1, w, h)).unwrap();
+        assert_eq!(cut.len(), data.len());
+        assert!(cut[cut.len() - stride..].iter().all(|b| *b == 0xFF));
+        // Garbage never panics.
+        for junk in [&[0u8; 40][..], &[0xFF; 40], &[0x01, 0x80, 0x00, 0x7F]] {
+            for k in [-1, 0, 1] {
+                assert_eq!(decode(junk, &params(k, 50, 7)).unwrap().len(), 7 * 7);
+            }
+        }
+        assert!(decode(&g4, &params(-1, 0, 1)).is_none());
+    }
+
+    /// Decodes data from an independent encoder (libtiff via Pillow, Group
+    /// 3 one- and two-dimensional and Group 4): `$QUIRE_FAX_IN` holds
+    /// `<n>_<w>_<h>_<K>.fax` with the expected samples in the matching
+    /// `.raw` (D110).
+    #[test]
+    #[ignore]
+    fn decodes_external_vectors() {
+        let Ok(dir) = std::env::var("QUIRE_FAX_IN") else {
+            return;
+        };
+        let mut checked = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("fax") {
+                continue;
+            }
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let f: Vec<i64> = stem.split('_').map(|v| v.parse().unwrap()).collect();
+            let (w, h, k) = (f[1] as usize, f[2] as usize, f[3]);
+            let data = std::fs::read(&path).unwrap();
+            let want = std::fs::read(path.with_extension("raw")).unwrap();
+            // Pillow writes BlackIsZero TIFFs (a 0 sample is black) and
+            // libtiff codes 0 samples as white runs, so these are PDF's
+            // `/BlackIs1 true`.
+            let mut p = params(k, w, h);
+            p.black_is_1 = true;
+            assert_eq!(decode(&data, &p).unwrap(), want, "{stem}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
 
     #[test]
     fn all_white_rows_are_v0() {

@@ -8,6 +8,7 @@ markReady();
 
 export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
   registerFont, registerFonts, clearFonts, fontSlots,
+  registerCidMap, registerCidMaps, clearCidMaps,
 } from "./api.js";
 /** No-op in Node: the module is initialised synchronously at import. */
 export default async function init() {}

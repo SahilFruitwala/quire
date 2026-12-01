@@ -40,6 +40,9 @@ pub struct OpenOptions {
     /// Password for an encrypted document: the user or the owner password.
     /// `None` tries the empty user password.
     pub password: Option<String>,
+    /// CID → Unicode maps for Adobe character collections, for fonts that
+    /// have no `/ToUnicode` (#125, D107). Empty by default.
+    pub cid_maps: crate::unicode::CidMaps,
 }
 
 /// An open PDF document.
@@ -73,6 +76,8 @@ pub struct Document {
     to_unicode: RefCell<BTreeMap<ObjId, Arc<crate::unicode::ToUnicode>>>,
     /// Glyph → text of embedded TrueType programs, by font file (#125).
     glyph_text: RefCell<BTreeMap<ObjId, Arc<crate::unicode::GlyphText>>>,
+    /// From [`OpenOptions::cid_maps`].
+    cid_maps: crate::unicode::CidMaps,
     /// Parsed ICC profiles by stream (#119); `None` for unusable ones.
     icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
     /// Decoded images kept between renders (D73).
@@ -360,6 +365,7 @@ impl Document {
             page_tree: OnceCell::new(),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
+            cid_maps: opts.cid_maps.clone(),
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
@@ -428,6 +434,7 @@ impl Document {
             page_tree: OnceCell::new(),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
+            cid_maps: opts.cid_maps,
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
@@ -1010,6 +1017,11 @@ impl Document {
         let parsed = Arc::new(crate::unicode::ToUnicode::parse(&self.decoded(s).ok()?));
         self.to_unicode.borrow_mut().insert(id, Arc::clone(&parsed));
         Some(parsed)
+    }
+
+    /// The caller's CID → Unicode maps (#125, D107).
+    pub(crate) fn cid_maps(&self) -> &crate::unicode::CidMaps {
+        &self.cid_maps
     }
 
     /// See the `stamp` field.

@@ -9,9 +9,9 @@
 //! falls back to a guess and sets [`Font::approximate`], so callers such as
 //! redaction can widen their margins.
 //!
-//! Predefined CJK CMaps other than Identity are not bundled yet (#125
-//! brings that data): their codes are read as two bytes with CID = code,
-//! and the font is marked approximate.
+//! Predefined CJK CMaps other than Identity aren't bundled (D107: no
+//! tier-C file uses one): their codes are read as two bytes with CID =
+//! code, and the font is marked approximate.
 
 use crate::content::{Matrix, Op, number, parse, transform};
 use crate::document::Document;
@@ -539,8 +539,9 @@ impl Font {
 
     /// The text a character code shows (#125): from the font's
     /// `/ToUnicode`, else (simple and Type 3 fonts) the glyph name its
-    /// encoding gives it. `None` when neither says; several characters
-    /// for ligatures.
+    /// encoding gives it, else (composite fonts) the document's
+    /// [`crate::CidMaps`] or the embedded TrueType `cmap`. `None` when none
+    /// says; several characters for ligatures.
     pub fn unicode(&self, code: u32) -> Option<String> {
         self.text.get(code)
     }
