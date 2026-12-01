@@ -1,6 +1,6 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
 import {
-  RawPdf, RawMerge, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
+  RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
@@ -55,7 +55,10 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "encrypt"];
+const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
+// Permission names and their bits in RawEncrypt (D118).
+const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
 const IMAGE_KEYS = ["quality", "maxDpi"];
 const SIGN_KEYS = [
   "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
@@ -102,8 +105,44 @@ function openArgs(opts) {
   return [strict, limits, password];
 }
 
+/**
+ * The `encrypt` save option, checked: null for none, else what RawEncrypt
+ * needs apart from the seed (D118).
+ */
+function encryptArg(e) {
+  if (e === undefined || e === false) return null;
+  if (typeof e !== "object" || e === null) throw invalid("encrypt must be { userPassword?, ownerPassword?, method?, permissions? }");
+  checkKeys(e, ENCRYPT_KEYS, "encrypt option");
+  const user = e.userPassword ?? "";
+  if (typeof user !== "string") throw invalid("encrypt.userPassword must be a string");
+  const owner = e.ownerPassword;
+  if (owner !== undefined && typeof owner !== "string") throw invalid("encrypt.ownerPassword must be a string");
+  const method = e.method ?? "aes-256";
+  if (method !== "aes-256" && method !== "aes-128") throw invalid("encrypt.method must be 'aes-256' or 'aes-128'");
+  let bits = 0;
+  const p = e.permissions ?? {};
+  if (typeof p !== "object" || p === null) throw invalid("encrypt.permissions must be an object");
+  checkKeys(p, PERMISSIONS, "permission");
+  PERMISSIONS.forEach((k, i) => {
+    const v = p[k] ?? true;
+    if (typeof v !== "boolean") throw invalid(`encrypt.permissions.${k} must be a boolean`);
+    if (v) bits |= 1 << i;
+  });
+  return { aes128: method === "aes-128", user, owner, bits };
+}
+
+/** A RawEncrypt for one save, with 32 fresh random bytes. */
+function rawEncrypt(spec) {
+  if (spec === null) return undefined;
+  const c = globalThis.crypto;
+  if (typeof c?.getRandomValues !== "function") throw invalid("encrypt needs crypto.getRandomValues");
+  const seed = c.getRandomValues(new Uint8Array(32));
+  return call(() => new RawEncrypt(spec.aes128, spec.user, spec.owner, spec.bits, seed));
+}
+
 function saveArg(opts) {
   checkKeys(opts, SAVE_KEYS, "save option");
+  const enc = encryptArg(opts?.encrypt);
   const x = opts?.xref ?? "stream";
   if (x !== "stream" && x !== "classic") throw invalid("xref must be 'stream' or 'classic'");
   // compress: false/undefined = off; true = level 6; { level } = zlib
@@ -128,7 +167,8 @@ function saveArg(opts) {
   if (typeof fonts !== "boolean") throw invalid("subsetFonts must be a boolean");
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false)) throw invalid("incremental cannot be combined with compress or images");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate];
+  if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi? }");
   }
@@ -140,7 +180,7 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc];
 }
 
 function pagesArgs(pages) {
@@ -1030,7 +1070,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental, fonts, flate] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -1038,7 +1078,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, incremental, fonts, bridge));
+      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, incremental, fonts, rawEncrypt(enc), bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -1057,7 +1097,7 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
-    const [classic, compress, quality, maxDpi, , fonts, flate] = saveArg(saveOpts);
+    const [classic, compress, quality, maxDpi, , fonts, flate, enc] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
     if (quality === undefined) return this.save(saveOpts);
@@ -1070,7 +1110,7 @@ export class Pdf {
         begin(total) { out = new Uint8Array(total); },
         write(chunk) { out.set(chunk, at); at += chunk.length; },
       };
-      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, fonts, jobs, sink));
+      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, fonts, jobs, rawEncrypt(enc), sink));
       return out;
     } finally {
       jobs.free();
@@ -1089,9 +1129,9 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, bookmarks, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined && compress === undefined && images === undefined
-    ? undefined : { xref, compress, images };
+  const { xref, compress, images, encrypt, bookmarks, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined
+    ? undefined : { xref, compress, images, encrypt };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks"], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -1230,9 +1270,9 @@ async function runJobs(jobs, n) {
 /** One-shot images → PDF: build, save, free. Options: images options plus save options. */
 export function imagesToPdf(images, opts) {
   guard();
-  const { xref, compress, images: img, ...rest } = opts ?? {};
+  const { xref, compress, images: img, encrypt, ...rest } = opts ?? {};
   if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
-  const saveOpts = { xref, compress, images: img };
+  const saveOpts = { xref, compress, images: img, encrypt };
   saveArg(saveOpts);
   const pdf = Pdf.fromImages(images, rest);
   try {

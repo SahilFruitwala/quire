@@ -3,7 +3,7 @@
 //! Supports `/Filter /Standard` with `/V` 1, 2, 4 and 5 (`/R` 2–6): RC4 with
 //! 40–128-bit keys, AES-128 (`AESV2`) and AES-256 (`AESV3`) crypt filters.
 //! Objects are decrypted as they are loaded, so the rest of the engine only
-//! ever sees plain data, and documents are saved unencrypted.
+//! ever sees plain data. Encrypting on save is in `encrypt.rs` (D118).
 //!
 //! Written from the specification only (docs/CLEAN_ROOM.md). AES and the
 //! SHA-2 family come from RustCrypto (D3); MD5 and RC4 are local.
@@ -18,7 +18,7 @@ use crate::md5;
 use crate::object::{Dict, Name, ObjId, Object, PdfString};
 
 /// Password padding string (§7.6.4.3.2, Algorithm 2 step a).
-const PAD: [u8; 32] = [
+pub(crate) const PAD: [u8; 32] = [
     0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
     0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
 ];
@@ -381,7 +381,7 @@ fn bad_password(given: Option<&str>) -> Error {
 }
 
 /// R2–R4 passwords are PDFDocEncoding; Latin-1 covers the common subset.
-fn latin1(pw: &str) -> Vec<u8> {
+pub(crate) fn latin1(pw: &str) -> Vec<u8> {
     pw.chars()
         .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
         .collect()
@@ -389,7 +389,8 @@ fn latin1(pw: &str) -> Vec<u8> {
 
 /// Candidate R5/R6 password bytes: the SASLprep (RFC 4013) form, then the
 /// password as given when that differs or SASLprep rejects it.
-fn utf8_passwords(pw: &str) -> Vec<Vec<u8>> {
+#[inline(never)]
+pub(crate) fn utf8_passwords(pw: &str) -> Vec<Vec<u8>> {
     let raw = utf8_password(pw);
     match crate::saslprep::saslprep(pw) {
         Some(prepped) => {
@@ -409,7 +410,8 @@ fn utf8_password(pw: &str) -> Vec<u8> {
     pw.get(..end).unwrap_or("").as_bytes().to_vec()
 }
 
-fn padded(pw: &[u8]) -> [u8; 32] {
+#[inline(never)]
+pub(crate) fn padded(pw: &[u8]) -> [u8; 32] {
     let mut out = PAD;
     let n = pw.len().min(32);
     if let (Some(dst), Some(src)) = (out.get_mut(..n), pw.get(..n)) {
@@ -422,19 +424,20 @@ fn padded(pw: &[u8]) -> [u8; 32] {
 }
 
 /// Parameters of an R2–R4 handler.
-struct Legacy<'a> {
-    o: &'a [u8],
-    u: &'a [u8],
-    p: u32,
-    id0: &'a [u8],
-    n: usize,
-    r: i64,
-    encrypt_metadata: bool,
+pub(crate) struct Legacy<'a> {
+    pub(crate) o: &'a [u8],
+    pub(crate) u: &'a [u8],
+    pub(crate) p: u32,
+    pub(crate) id0: &'a [u8],
+    pub(crate) n: usize,
+    pub(crate) r: i64,
+    pub(crate) encrypt_metadata: bool,
 }
 
 impl Legacy<'_> {
     /// Algorithm 2: file key from a user password.
-    fn key(&self, pw: &[u8]) -> Vec<u8> {
+    #[inline(never)]
+    pub(crate) fn key(&self, pw: &[u8]) -> Vec<u8> {
         let mut m = padded(pw).to_vec();
         m.extend_from_slice(self.o.get(..32).unwrap_or(self.o));
         m.extend_from_slice(&self.p.to_le_bytes());
@@ -526,7 +529,8 @@ fn modern_key(
 }
 
 /// Algorithm 2.B (R6), or plain SHA-256 for R5.
-fn hash_2b(pw: &[u8], salt: &[u8], udata: &[u8], r6: bool) -> Vec<u8> {
+#[inline(never)]
+pub(crate) fn hash_2b(pw: &[u8], salt: &[u8], udata: &[u8], r6: bool) -> Vec<u8> {
     let mut k: Vec<u8> = Sha256::new()
         .chain_update(pw)
         .chain_update(salt)
@@ -631,7 +635,8 @@ fn aes_cbc_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 /// RC4 (ARC4) stream cipher.
-fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+#[inline(never)]
+pub(crate) fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
     if key.is_empty() {
         return data.to_vec();
     }

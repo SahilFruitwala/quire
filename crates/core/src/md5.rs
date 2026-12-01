@@ -1,7 +1,9 @@
-//! MD5 (RFC 1321), used only for the second `/ID` element (D15). Not for
+//! MD5 (RFC 1321), where the format fixes it: the standard security
+//! handler's R2–R4 keys (D21, D118) and attachment checksums. Not for
 //! security.
 
-/// MD5 digest of `data`.
+/// MD5 digest of `data`. Not inlined: callers run it in loops (D118).
+#[inline(never)]
 pub fn digest(data: &[u8]) -> [u8; 16] {
     let mut st: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
     let (blocks, rest) = data.as_chunks::<64>();

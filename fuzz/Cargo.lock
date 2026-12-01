@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "1.13.0"
+version = "1.16.2"
 dependencies = [
  "aes",
  "hayro-jpeg2000",

@@ -51,6 +51,10 @@ pub struct SaveOptions {
     /// costs a walk of every content stream and pays off mostly after a
     /// split or extraction, where fonts keep glyphs no page draws.
     pub subset_fonts: bool,
+    /// Encrypt the output with the standard security handler (D118).
+    /// `None` (the default) writes it unencrypted, also when the input was
+    /// encrypted. Cannot be combined with `incremental`.
+    pub encrypt: Option<crate::encrypt::Encryption>,
 }
 
 impl Default for SaveOptions {
@@ -64,6 +68,7 @@ impl Default for SaveOptions {
             images: None,
             incremental: false,
             subset_fonts: false,
+            encrypt: None,
         }
     }
 }
@@ -105,6 +110,12 @@ impl Document {
         images: Option<&HashMap<ObjId, Vec<u8>>>,
     ) -> Result<u64> {
         if opts.incremental {
+            if opts.encrypt.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "an incremental save cannot encrypt",
+                ));
+            }
             if opts.compress || opts.images.is_some() {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -213,9 +224,20 @@ impl Document {
         } else {
             Some(&renum)
         };
-        let version = self.output_version(opts.xref_stream);
+        let mut version = self.output_version(opts.xref_stream);
+        let mut first_id = self.first_id();
+        let crypt = match &opts.encrypt {
+            Some(e) => {
+                let c = crate::encrypt::Encrypter::new(e, first_id.take())?;
+                version = version.max(c.min_version());
+                first_id = Some(c.id0.clone());
+                Some(c)
+            }
+            None => None,
+        };
 
         let mut w = Writer::new(version);
+        w.crypt = crypt;
         let count = u32::try_from(prepared.len())
             .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?;
         if opts.xref_stream {
@@ -226,7 +248,6 @@ impl Document {
                 w.write_indirect(num, p, map);
             }
         }
-        let first_id = self.first_id();
         w.finish(new_root, new_info, first_id, opts.xref_stream);
         w.out.emit(sink)
     }
@@ -859,6 +880,8 @@ struct Writer<'a> {
     out: Out<'a>,
     /// Object number → xref entry (type, field2, field3).
     entries: BTreeMap<u32, (u8, u64, u64)>,
+    /// Encrypts each object's strings and streams (D118).
+    crypt: Option<crate::encrypt::Encrypter>,
 }
 
 impl<'a> Writer<'a> {
@@ -869,6 +892,7 @@ impl<'a> Writer<'a> {
         Writer {
             out,
             entries: BTreeMap::new(),
+            crypt: None,
         }
     }
 
@@ -877,6 +901,30 @@ impl<'a> Writer<'a> {
     }
 
     fn write_indirect(&mut self, num: u32, p: Prepared<'a>, map: Option<&Renum>) {
+        let p = match &mut self.crypt {
+            Some(c) => match p {
+                Prepared::Plain(o) => {
+                    let mut o = o.into_owned();
+                    c.encrypt_strings(num, &mut o);
+                    Prepared::Plain(Cow::Owned(o))
+                }
+                Prepared::Stream { mut dict, data } => {
+                    c.encrypt_dict(num, &mut dict);
+                    let data = c.encrypt(num, &data);
+                    dict.insert(Name::from("Length"), int(data.len()));
+                    Prepared::Stream {
+                        dict,
+                        data: Cow::Owned(data),
+                    }
+                }
+            },
+            None => p,
+        };
+        self.write_plain(num, p, map);
+    }
+
+    /// [`Writer::write_indirect`] without encryption.
+    fn write_plain(&mut self, num: u32, p: Prepared<'a>, map: Option<&Renum>) {
         self.entries.insert(num, (1, self.offset(), 0));
         write_int(&mut self.out.cur, i64::from(num));
         self.out.cur.extend_from_slice(b" 0 obj\n");
@@ -954,6 +1002,18 @@ impl<'a> Writer<'a> {
     }
 
     fn finish(&mut self, root: u32, info: Option<u32>, first_id: Option<Vec<u8>>, stream: bool) {
+        // The /Encrypt dictionary is never encrypted itself.
+        let encrypt = self.crypt.take().map(|c| {
+            let num = self
+                .entries
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.write_plain(num, Prepared::Plain(Cow::Owned(Object::Dict(c.dict))), None);
+            num
+        });
         // The second /ID hashes everything before the cross-reference data.
         self.out.hash_mark();
         let first = first_id.as_deref();
@@ -984,7 +1044,7 @@ impl<'a> Writer<'a> {
             trailer.insert(Name::from("Type"), Object::Name(Name::from("XRef")));
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
             trailer.insert(Name::from("W"), Object::Array(vec![int(1), int(4), int(2)]));
-            Self::trailer_keys(&mut trailer, root, info);
+            Self::trailer_keys(&mut trailer, root, info, encrypt);
             trailer.insert(
                 Name::from("Filter"),
                 Object::Name(Name::from("FlateDecode")),
@@ -1019,7 +1079,7 @@ impl<'a> Writer<'a> {
             }
             self.out.cur.extend_from_slice(table.as_bytes());
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
-            Self::trailer_keys(&mut trailer, root, info);
+            Self::trailer_keys(&mut trailer, root, info, encrypt);
             self.out.cur.extend_from_slice(b"trailer\n");
             self.out.id_dict(&trailer, first);
             self.out
@@ -1028,10 +1088,13 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn trailer_keys(t: &mut Dict, root: u32, info: Option<u32>) {
+    fn trailer_keys(t: &mut Dict, root: u32, info: Option<u32>, encrypt: Option<u32>) {
         t.insert(Name::from("Root"), Object::Ref(ObjId::new(root, 0)));
         if let Some(i) = info {
             t.insert(Name::from("Info"), Object::Ref(ObjId::new(i, 0)));
+        }
+        if let Some(e) = encrypt {
+            t.insert(Name::from("Encrypt"), Object::Ref(ObjId::new(e, 0)));
         }
         // Filled in by `Out::id_dict`.
         t.insert(Name::from("ID"), Object::Null);

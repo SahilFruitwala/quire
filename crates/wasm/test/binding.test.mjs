@@ -37,6 +37,55 @@ test("ArrayBuffer input; caller buffer untouched", () => {
   assert.deepEqual(new Uint8Array(bytes), copy);
 });
 
+test("save({ encrypt }): both methods, both passwords, permissions, fresh keys each save (D118)", () => {
+  using pdf = Pdf.open(corpus("objstm.pdf"));
+  const n = pdf.pageCount;
+  const text = pdf.pageText(0);
+  for (const method of [undefined, "aes-256", "aes-128"]) {
+    for (const xref of ["stream", "classic"]) {
+      const encrypt = { userPassword: "u", ownerPassword: "o", permissions: { print: false, copy: false } };
+      if (method) encrypt.method = method;
+      const out = pdf.save({ xref, encrypt });
+      throwsCode(() => Pdf.open(out), "password");
+      throwsCode(() => Pdf.open(out, { password: "nope" }), "password");
+      for (const password of ["u", "o"]) {
+        using back = Pdf.open(out, { password, strict: true });
+        assert.equal(back.pageCount, n);
+        assert.equal(back.pageText(0), text, `${method} ${xref} ${password}`);
+      }
+    }
+  }
+  // Fresh random bytes on every save.
+  const a = pdf.save({ encrypt: { userPassword: "u" } });
+  const b = pdf.save({ encrypt: { userPassword: "u" } });
+  assert.notDeepEqual(a, b);
+  // An empty user password opens without a prompt; the owner password still works.
+  const open = pdf.save({ encrypt: { ownerPassword: "o", permissions: { modify: false } } });
+  using noPrompt = Pdf.open(open);
+  assert.equal(noPrompt.pageCount, n);
+  // Unicode passwords with AES-256; AES-128 needs Latin-1.
+  using uni = Pdf.open(pdf.save({ encrypt: { userPassword: "café 日本" } }), { password: "café 日本" });
+  throwsCode(() => pdf.save({ encrypt: { userPassword: "日本", method: "aes-128" } }), "invalid-argument");
+  // Bad options.
+  for (const encrypt of [5, { userPassword: 5 }, { method: "rc4" }, { permissions: { fly: true } }, { permissions: { print: "no" } }, { foo: 1 }]) {
+    throwsCode(() => pdf.save({ encrypt }), "invalid-argument");
+  }
+  throwsCode(() => pdf.save({ incremental: true, encrypt: {} }), "invalid-argument");
+});
+
+test("encrypt through saveTo, saveAsync and the one-shot merge", async () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const chunks = [];
+  pdf.saveTo({ write(c) { chunks.push(Uint8Array.from(c)); } }, { encrypt: { userPassword: "s" } });
+  using viaSink = Pdf.open(Buffer.concat(chunks), { password: "s" });
+  using viaAsync = Pdf.open(await pdf.saveAsync({ images: true, workers: 1, encrypt: { userPassword: "a" } }), { password: "a" });
+  const { bytes } = merge([corpus("classic.pdf"), corpus("objstm.pdf")], { encrypt: { userPassword: "m", method: "aes-128" } });
+  using merged = Pdf.open(bytes, { password: "m" });
+  using second = Pdf.open(corpus("objstm.pdf"));
+  assert.equal(merged.pageCount, viaSink.pageCount + second.pageCount);
+  assert.equal(viaAsync.pageCount, viaSink.pageCount);
+});
+
 test("damaged files open with a recovery warning, and fail in strict mode", () => {
   for (const name of damaged) {
     using pdf = Pdf.open(corpus(name));

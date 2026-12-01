@@ -1,8 +1,8 @@
 #![no_main]
-//! open → save (plain, compress, lossy images) → reopen: never panics, and anything saved must reopen
-//! without xref reconstruction.
+//! open → save (plain, compress, lossy images, encrypted) → reopen: never panics, and anything saved
+//! must reopen without xref reconstruction.
 use libfuzzer_sys::fuzz_target;
-use quire_pdf::{Document, ImageOptions, Limits, OpenOptions, SaveOptions};
+use quire_pdf::{Document, EncryptMethod, Encryption, ImageOptions, Limits, OpenOptions, Permissions, SaveOptions};
 
 fuzz_target!(|data: &[u8]| {
     let limits = Limits {
@@ -29,5 +29,20 @@ fuzz_target!(|data: &[u8]| {
                 .unwrap_or_else(|e| panic!("saved output does not reopen: {e}"));
             assert!(!back.xref().reconstructed, "saved output needed reconstruction");
         }
+    }
+    // Encrypted (D118), reopened with the user password. AES-128 only: the
+    // AES-256 key derivation is slow on purpose and would dominate a run.
+    let encrypt = Encryption {
+        method: EncryptMethod::Aes128,
+        user_password: "u".into(),
+        owner_password: Some("o".into()),
+        permissions: Permissions::default(),
+        seed: [7; 32],
+    };
+    let save = SaveOptions { encrypt: Some(encrypt), ..SaveOptions::default() };
+    if let Ok(out) = doc.save(&save) {
+        let back = Document::open(out, OpenOptions { password: Some("u".into()), ..opts.clone() })
+            .unwrap_or_else(|e| panic!("encrypted output does not reopen: {e}"));
+        assert!(!back.xref().reconstructed, "encrypted output needed reconstruction");
     }
 });

@@ -9,7 +9,10 @@
     clippy::arithmetic_side_effects
 )]
 
-use quire_pdf::{Document, ErrorKind, Object, OpenOptions, SaveOptions, WarningCode};
+use quire_pdf::{
+    Document, EncryptMethod, Encryption, ErrorKind, Object, OpenOptions, Permissions, SaveOptions,
+    WarningCode,
+};
 
 fn corpus(name: &str) -> Vec<u8> {
     let path = format!(
@@ -227,4 +230,183 @@ fn saslprep_normalizes_unicode_passwords() {
         let e = open("encrypted-aes256-unicode.pdf", Some(wrong)).unwrap_err();
         assert_eq!(e.kind, quire_pdf::ErrorKind::Password, "{wrong:?}");
     }
+}
+
+// --- Encrypting on save (D118) ---
+
+fn encryption(method: EncryptMethod, user: &str, owner: Option<&str>) -> Encryption {
+    Encryption {
+        method,
+        user_password: user.into(),
+        owner_password: owner.map(str::to_owned),
+        permissions: Permissions {
+            print: false,
+            copy: false,
+            ..Permissions::default()
+        },
+        seed: [42; 32],
+    }
+}
+
+fn reopen(bytes: &[u8], password: Option<&str>) -> quire_pdf::Result<Document> {
+    Document::open(
+        bytes.to_vec(),
+        OpenOptions {
+            password: password.map(str::to_owned),
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+}
+
+#[test]
+fn encrypted_output_opens_with_either_password_and_keeps_the_content() {
+    let inputs = [
+        ("classic.pdf", None),
+        ("objstm.pdf", None),
+        ("fonts-truetype-acroform.pdf", None),
+        ("image.pdf", None),
+        ("encrypted-aes256.pdf", Some("owner")),
+    ];
+    for (name, pw) in inputs {
+        let doc = open(name, pw).unwrap();
+        let want = fingerprint(&doc);
+        for method in [EncryptMethod::Aes256, EncryptMethod::Aes128] {
+            for (xref_stream, compress) in [(true, false), (false, false), (true, true)] {
+                let what =
+                    format!("{name} {method:?} xref_stream={xref_stream} compress={compress}");
+                let out = doc
+                    .save(&SaveOptions {
+                        xref_stream,
+                        compress,
+                        encrypt: Some(encryption(method, "u-pass", Some("o-pass"))),
+                        ..SaveOptions::default()
+                    })
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                for pw in ["u-pass", "o-pass"] {
+                    let back =
+                        reopen(&out, Some(pw)).unwrap_or_else(|e| panic!("{what} / {pw}: {e:?}"));
+                    assert!(back.was_encrypted(), "{what}");
+                    assert_eq!(fingerprint(&back), want, "{what} / {pw}");
+                }
+                for pw in [None, Some("wrong")] {
+                    let err = reopen(&out, pw)
+                        .err()
+                        .unwrap_or_else(|| panic!("{what} opened with {pw:?}"));
+                    assert_eq!(err.kind, ErrorKind::Password, "{what}");
+                }
+                let back = reopen(&out, Some("o-pass")).unwrap();
+                assert!(
+                    matches!(back.trailer().get(b"Encrypt"), Some(Object::Ref(_))),
+                    "{what}: /Encrypt is not a reference"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encrypted_output_hides_strings_and_records_permissions() {
+    let doc = open("classic.pdf", None).unwrap();
+    let plain = doc.save(&SaveOptions::default()).unwrap();
+    let info: Vec<Vec<u8>> = fingerprint(&doc)
+        .into_iter()
+        .filter(|s| s.len() >= 6 && plain.windows(s.len()).any(|w| w == s.as_slice()))
+        .collect();
+    assert!(
+        !info.is_empty(),
+        "classic.pdf has a literal string to look for"
+    );
+    for method in [EncryptMethod::Aes256, EncryptMethod::Aes128] {
+        let out = doc
+            .save(&SaveOptions {
+                xref_stream: false,
+                encrypt: Some(encryption(method, "", Some("owner"))),
+                ..SaveOptions::default()
+            })
+            .unwrap();
+        for s in &info {
+            assert!(
+                !out.windows(s.len()).any(|w| w == s.as_slice()),
+                "{method:?}: string in clear"
+            );
+        }
+        // An empty user password opens without one.
+        let back = reopen(&out, None).unwrap();
+        let enc = back
+            .resolve(back.trailer().get(b"Encrypt").unwrap())
+            .unwrap();
+        let p = enc
+            .as_dict()
+            .and_then(|d| d.get(b"P"))
+            .and_then(Object::as_integer)
+            .unwrap();
+        // print (bit 3) and copy (bit 5) off, the rest on.
+        assert_eq!(p as u32, 0xFFFF_FFFC & !(1 << 2) & !(1 << 4), "{method:?}");
+    }
+}
+
+#[test]
+fn owner_password_defaults_to_the_user_password() {
+    let doc = open("classic.pdf", None).unwrap();
+    let out = doc
+        .save(&SaveOptions {
+            encrypt: Some(encryption(EncryptMethod::Aes256, "same", None)),
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    assert!(reopen(&out, Some("same")).is_ok());
+}
+
+#[test]
+fn same_seed_same_bytes() {
+    let doc = open("objstm.pdf", None).unwrap();
+    let opts = SaveOptions {
+        encrypt: Some(encryption(EncryptMethod::Aes256, "a", Some("b"))),
+        ..SaveOptions::default()
+    };
+    assert_eq!(doc.save(&opts).unwrap(), doc.save(&opts).unwrap());
+    let mut other = opts.clone();
+    if let Some(e) = &mut other.encrypt {
+        e.seed[0] ^= 1;
+    }
+    assert_ne!(doc.save(&opts).unwrap(), doc.save(&other).unwrap());
+}
+
+#[test]
+fn unicode_passwords_with_aes256() {
+    let doc = open("classic.pdf", None).unwrap();
+    let out = doc
+        .save(&SaveOptions {
+            encrypt: Some(encryption(
+                EncryptMethod::Aes256,
+                "café 日本",
+                Some("ABC file"),
+            )),
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    // SASLprep: a decomposed é opens it too (D30).
+    assert!(reopen(&out, Some("cafe\u{301} 日本")).is_ok());
+    assert!(reopen(&out, Some("ABC file")).is_ok());
+    let err = doc
+        .save(&SaveOptions {
+            encrypt: Some(encryption(EncryptMethod::Aes128, "日本", None)),
+            ..SaveOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+}
+
+#[test]
+fn incremental_save_cannot_encrypt() {
+    let doc = open("classic.pdf", None).unwrap();
+    let err = doc
+        .save(&SaveOptions {
+            incremental: true,
+            encrypt: Some(encryption(EncryptMethod::Aes256, "a", None)),
+            ..SaveOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
 }

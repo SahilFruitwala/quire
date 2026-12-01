@@ -38,7 +38,8 @@ export interface OpenOptions {
    * User or owner password of an encrypted document. Omitted: the empty
    * user password is tried. A wrong or missing password throws code
    * `password`; an unsupported security handler throws `encrypted`.
-   * Decrypted documents are always saved without encryption.
+   * Decrypted documents are saved without encryption unless `save` is
+   * given `encrypt`.
    */
   password?: string;
 }
@@ -80,6 +81,47 @@ export interface SaveOptions {
    * repaired files throw `unsupported` (save without it instead).
    */
   incremental?: boolean;
+  /**
+   * Encrypt the output with the standard security handler (D118). Keys,
+   * salts and IVs come from `crypto.getRandomValues`, so two saves never
+   * give the same bytes. Cannot be combined with `incremental`.
+   */
+  encrypt?: EncryptOptions;
+}
+
+export interface EncryptOptions {
+  /** Needed to open the document. Default "": it opens without a prompt, with `permissions` applied. */
+  userPassword?: string;
+  /** Gives full access whatever `permissions` says. Default: the user password. */
+  ownerPassword?: string;
+  /**
+   * `"aes-256"` (the default; PDF 2.0, any Unicode password) or
+   * `"aes-128"` (PDF 1.6, for older readers; Latin-1 passwords only,
+   * others throw `invalid-argument`).
+   */
+  method?: "aes-256" | "aes-128";
+  /**
+   * What a reader may do when the document is opened with the user
+   * password. Every one defaults to true. Readers enforce these, not the
+   * file: anyone who can open it can, with other tools, ignore them.
+   */
+  permissions?: {
+    print?: boolean;
+    /** Print at full quality; needs `print`. */
+    printHighQuality?: boolean;
+    /** Changes other than the ones below. */
+    modify?: boolean;
+    /** Copy or extract text and graphics. */
+    copy?: boolean;
+    /** Add or change annotations, and fill forms. */
+    annotate?: boolean;
+    /** Fill existing form fields, even with `annotate` off. */
+    fillForms?: boolean;
+    /** Extract text and graphics for accessibility tools. */
+    accessibility?: boolean;
+    /** Insert, rotate or delete pages and build bookmarks. */
+    assemble?: boolean;
+  };
 }
 
 export interface ImageOptions {
