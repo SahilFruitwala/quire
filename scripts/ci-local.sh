@@ -6,8 +6,9 @@
 #
 # Tools are pinned to the versions ci.yml uses and installed once into
 # .tools/ (gitignored): cargo-deny, wasm-bindgen-cli, cargo-fuzz (via
-# cargo install), binaryen, qpdf, and a Python venv with pyHanko and
-# fontTools. On macOS, qpdf comes from PATH (brew install qpdf).
+# cargo install), binaryen, qpdf, a Python venv with pyHanko and fontTools,
+# and Node 24 when PATH has an older one. On macOS, qpdf comes from PATH
+# (brew install qpdf).
 #
 # FUZZ_SECONDS (default 60) sets each fuzz target's run time and FUZZ_JOBS
 # (default: half the cores) how many run at once. Not covered: the Version
@@ -24,11 +25,12 @@ CARGO_DENY_VERSION=0.20.2
 CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
+NODE_MAJOR=24
 FUZZ_TARGETS=(parse_object xref document save merge inflate content render text)
 
 tools=$root/.tools
 mkdir -p "$tools/bin"
-export PATH="$tools/venv/bin:$tools/bin:$PATH"
+export PATH="$tools/venv/bin:$tools/node/bin:$tools/bin:$PATH"
 os=$(uname -s)
 arch=$(uname -m)
 
@@ -86,6 +88,26 @@ setup_python() {
   fi
 }
 
+# The binding tests use `using` declarations, which need Node 24 (as CI).
+setup_node() {
+  if [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge "$NODE_MAJOR" ]; then return; fi
+  local plat ext name z
+  case "$os-$arch" in
+    Linux-x86_64) plat=linux-x64; ext=tar.xz; z=J ;;
+    Linux-aarch64) plat=linux-arm64; ext=tar.xz; z=J ;;
+    Darwin-arm64) plat=darwin-arm64; ext=tar.gz; z=z ;;
+    Darwin-x86_64) plat=darwin-x64; ext=tar.gz; z=z ;;
+    *) echo "put Node $NODE_MAJOR on PATH" >&2; exit 1 ;;
+  esac
+  local base="https://nodejs.org/dist/latest-v$NODE_MAJOR.x"
+  name=$(curl -fsSL --retry 4 --retry-all-errors "$base/SHASUMS256.txt" | awk -v s="-$plat.$ext" 'index($2, s) { print $2; exit }')
+  [ -n "$name" ] || { echo "no Node $NODE_MAJOR build for $plat" >&2; exit 1; }
+  step "install ${name%-"$plat.$ext"}"
+  rm -rf "$tools/node" && mkdir -p "$tools/node"
+  curl -fsSL --retry 4 --retry-all-errors "$base/$name" | tar "x${z}f" - -C "$tools/node" --strip-components 1
+  hash -r
+}
+
 job_rust() {
   step "rust: fmt"
   cargo fmt --all --check
@@ -103,10 +125,8 @@ job_wasm() {
   setup_binaryen
   setup_qpdf
   setup_python
-  qpdf --version | head -1 && wasm-opt --version
-  local major
-  major=$(node -p 'process.versions.node.split(".")[0]')
-  [ "$major" -ge 24 ] || echo "note: node $(node --version); CI uses 24" >&2
+  setup_node
+  qpdf --version | head -1 && wasm-opt --version && echo "node $(node --version)"
 
   step "wasm: build (2 MB size gate)"
   scripts/build-wasm.sh
