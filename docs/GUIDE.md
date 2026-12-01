@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -278,6 +278,30 @@ pdf.placeImage(0, await readFile("logo.png"), [40, 30, 160, 90], {
 ```
 
 The rect is in displayed-page coordinates (top-left origin, y down).
+
+### Write text
+
+```js
+// A standard font: nothing embedded, Western European (WinAnsi) characters only.
+pdf.drawText(0, "Approved", [40, 30, 300, 60], { font: "Helvetica-Bold", size: 18, color: [0, 0.5, 0] });
+
+// Any TrueType font: embedded, with only the glyphs you draw.
+const noto = pdf.addFont(await readFile("NotoSansJP-Regular.ttf"));   // .ttc: { index: n }
+const r = pdf.drawText(0, "請求書 — Invoice №42\nThank you!", [40, 80, 300, 160], {
+  font: noto,
+  size: 12,
+  align: "left",        // "left", "center" or "right"
+  lineHeight: 1.2,      // × size
+  opacity: 1,
+});
+// r = { lines: 2, fits: true, missing: 0 }
+```
+
+Text wraps to the rect's width from its top, at spaces and between CJK characters, and `\n` starts a new line. Lines that don't fit the rect's height are left out and `fits` is `false`. `missing` counts characters the font has no glyph for. The rect is in displayed-page coordinates, like `placeImage`, and the text is upright as the page is shown.
+
+Text written this way extracts, searches and copies normally. An embedded font is saved as one subset however many calls use it. The handle `addFont` returns only works on that `Pdf`.
+
+Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. There is one glyph per character, with no kerning, ligatures, right-to-left or complex-script shaping (Arabic, Indic, Thai, …). Latin, Greek, Cyrillic and CJK work.
 
 ### Redact
 
