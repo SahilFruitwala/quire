@@ -17,6 +17,7 @@
 //! XObjects a rect touches (as copies), removes touching annotations,
 //! widgets and links, and draws the black boxes.
 
+mod codec;
 pub mod image;
 pub mod line_art;
 pub mod page;
@@ -99,6 +100,70 @@ impl Target {
     /// Walk the stream (and the forms it draws).
     pub(crate) fn walk(&self, doc: &Document, visit: &mut dyn FnMut(&crate::content::Visit<'_>)) {
         walk_ops(doc, &self.ops, Some(&self.res), self.start.clone(), visit);
+    }
+
+    /// Drop the `/XObject` and `/Shading` resources the stream no longer uses.
+    /// A painted or removed image, a copied form and a removed shading would
+    /// otherwise stay in the resources, and in the saved file, unredacted.
+    /// `res` is the stream's own copy (the page's, or a copied form's), so
+    /// other users of those objects keep them.
+    pub(crate) fn drop_unused(&mut self, doc: &Document) {
+        // Names drawn by this stream, and by the forms it draws that have
+        // no resources of their own and so use these (§7.8.3). A plain
+        // list: there are few, and a set's hashing costs WASM size (D6).
+        let mut used: Vec<Vec<u8>> = Vec::new();
+        self.walk(doc, &mut |v| {
+            if !matches!(v.op.operator(), b"Do" | b"sh") {
+                return;
+            }
+            let inherits = v.location.form.is_none_or(|id| {
+                matches!(doc.get(id), Ok(Object::Stream(s)) if s.dict.get(b"Resources").is_none())
+            });
+            if inherits && let Some(Object::Name(n)) = v.op.operands().first() {
+                used.push(n.as_bytes().to_vec());
+            }
+        });
+        // Type 3 glyph procedures without resources of their own use these
+        // too (§9.6.5): what they draw counts as used.
+        for (_, f) in self.sub(doc, b"Font").unwrap_or_default().iter() {
+            let Some(f) = doc.resolve(f).ok().and_then(Object::as_dict) else {
+                continue;
+            };
+            if f.get(b"Subtype").and_then(Object::as_name) != Some(b"Type3")
+                || f.get(b"Resources").is_some()
+            {
+                continue;
+            }
+            let Some(procs) = f
+                .get(b"CharProcs")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(Object::as_dict)
+            else {
+                continue;
+            };
+            for (_, g) in procs.iter() {
+                let Ok(Object::Stream(g)) = doc.resolve(g) else {
+                    continue;
+                };
+                for op in crate::content::parse(&doc.decoded(g).unwrap_or_default()) {
+                    if matches!(op.operator(), b"Do" | b"sh")
+                        && let Some(Object::Name(n)) = op.operands().first()
+                    {
+                        used.push(n.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+        for key in [&b"XObject"[..], b"Shading"] {
+            let Some(mut d) = self.sub(doc, key) else {
+                continue;
+            };
+            let before = d.len();
+            d.retain(|n| used.iter().any(|u| u.as_slice() == n.as_bytes()));
+            if d.len() != before {
+                self.res.insert(Name::new(key), Object::Dict(d));
+            }
+        }
     }
 }
 

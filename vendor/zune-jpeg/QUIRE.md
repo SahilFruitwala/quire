@@ -21,7 +21,10 @@ Quire's `docs/DECISIONS.md`).
   components are decoded straight to the reduced size, so there's no
   upsampling. Only sequential images with every component in the first
   scan are handled. For anything else it returns `Ok(None)` before
-  touching the decoder, and the caller decodes at full size.
+  touching the decoder, and the caller decodes at full size. The usual
+  block sizes (2×2, 4×4, 4×2, 2×4) get their own copy of the IDCT with the
+  size fixed, so the loops unroll; the arithmetic and its order are the
+  same, so the samples are identical (quire#174).
 - `src/decoder.rs`: two fields, `scale` and `scaled_blocks`. In
   `reassemble_extended_xmp`, the segments are put in offset order by an
   insertion sort instead of `sort_by`, which was several KB of WASM for one

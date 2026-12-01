@@ -71,6 +71,7 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
             strict: i.doc.is_strict(),
             limits: i.doc.limits().clone(),
             password: None,
+            cid_maps: i.doc.cid_maps().clone(),
         });
     let mut out = Document::empty(opts);
     let mut leaves: Vec<(ObjId, Dict)> = Vec::new();

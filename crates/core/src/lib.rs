@@ -6,6 +6,7 @@ pub mod annots;
 pub mod attachments;
 mod ccitt;
 pub mod cms;
+pub mod codecs;
 mod compress;
 pub mod content;
 pub mod create;
@@ -24,6 +25,10 @@ mod fontsubset;
 mod glyphnames;
 mod idhash;
 mod images;
+#[cfg(feature = "jbig2")]
+pub mod jbig2;
+#[cfg(feature = "jpx")]
+pub mod jpx;
 pub mod labels;
 pub mod lexer;
 pub mod limits;
@@ -55,6 +60,7 @@ pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, Point};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
+pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace};
 pub use content::Rect;
 pub use create::{ImagesOptions, PageSize, images_to_pdf};
 pub use document::{Document, OpenOptions};
@@ -76,6 +82,7 @@ pub use render::{FontSet, FontSlot, PixelFormat, Pixmap, RenderCache, RenderOpti
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
 pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
+pub use unicode::CidMaps;
 pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, Sink};
 pub use xref::{Xref, XrefEntry};
 

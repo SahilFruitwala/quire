@@ -69,6 +69,12 @@ zune-jpeg 0.5, zune-core 0.5 (crates/core; JPEG decoding, D23)
   zune-jpeg is vendored in vendor/zune-jpeg with scaled decoding added
   (D90; changes listed in vendor/zune-jpeg/QUIRE.md). Same licence.
 
+hayro-jpeg2000 0.5.0 (crates/core behind the `jpx` feature, and the optional
+codecs module crates/codecs, @sahilfruitwala/quire-codecs; JPEG 2000
+decoding, D113), built without default features (no dependencies)
+  https://github.com/LaurenzV/hayro
+  License: MIT OR Apache-2.0
+
 jpeg-encoder 0.7 (crates/core; JPEG encoding, D23)
   https://github.com/vstroebel/jpeg-encoder
   License: (MIT OR Apache-2.0) AND IJG
@@ -113,6 +119,20 @@ Noto Sans CJK JP, KR, SC, TC 2.004 (quire-fonts-cjk; unmodified)
   https://github.com/notofonts/noto-cjk
   Copyright 2014-2021 Adobe (http://www.adobe.com/)
   License: OFL-1.1
+
+Data in the optional CMap package (#125, D107)
+----------------------------------------------
+
+Not compiled into Quire: the separate npm package @sahilfruitwala/quire-cmaps
+(fonts/cmaps), built by scripts/build-fonts.py from sources pinned by URL and
+SHA-256. It carries the licence as LICENSE.txt and a NOTICE.txt.
+
+Adobe-Japan1-UCS2, Adobe-GB1-UCS2, Adobe-CNS1-UCS2, Adobe-Korea1-UCS2 and
+Adobe-KR-UCS2 (quire-cmaps; unmodified), Adobe's ToUnicode mapping resources
+for PDF, commit 2dd5e53fb74a01718b9dfd448a0d1cce6fff2aa5
+  https://github.com/adobe-type-tools/mapping-resources-pdf
+  Copyright 1990-2019 Adobe. All rights reserved.
+  License: BSD-3-Clause
 
 Build and test tools (not distributed)
 --------------------------------------

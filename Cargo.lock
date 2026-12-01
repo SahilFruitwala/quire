@@ -90,6 +90,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayro-jpeg2000"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e5e5f2b3de970707fc22fd956d8f44211602939d5e4588603afa919cb7b3740"
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -129,10 +135,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quire-codecs-wasm"
+version = "1.16.2"
+dependencies = [
+ "quire-pdf",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "quire-pdf"
-version = "1.13.0"
+version = "1.16.2"
 dependencies = [
  "aes",
+ "hayro-jpeg2000",
  "jpeg-encoder",
  "miniz_oxide",
  "sha2",
@@ -143,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "1.13.0"
+version = "1.16.2"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",

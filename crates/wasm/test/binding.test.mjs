@@ -1,8 +1,10 @@
 // Node tests for the D17 JS API, run against the built package (scripts/build-wasm.sh).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import init, { Pdf, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots } from "../pkg/node.js";
+import { existsSync, readFileSync } from "node:fs";
+import init, { Pdf, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots,
+  registerCidMap, registerCidMaps, clearCidMaps, registerCodecs, clearCodecs } from "../pkg/node.js";
+import { loadCodecs } from "../../codecs/pkg/node.js";
 
 const corpus = (name) => readFileSync(new URL(`../../../tests/corpus/generated/${name}`, import.meta.url));
 const valid = ["classic.pdf", "objstm.pdf", "incremental.pdf", "linearized.pdf", "junk-before-header.pdf"];
@@ -595,6 +597,74 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
 });
 
+test("JBIG2 images draw with the codecs module registered (D68, D112)", async () => {
+  // An 8 × 2 page, an MMR generic region black at x 0–3, end of page,
+  // as ASCIIHex ahead of JBIG2Decode.
+  const jbig2 = "000000003000010000001300000008000000020000000000000000000000" +
+    "00000001260001000000150000000800000002000000000000000000" +
+    "0126afc0" + "0000000231000100000000>";
+  const doc = () => Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+    "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+    `<</Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/AHx /JBIG2Decode] /Length ${jbig2.length}>>\nstream\n${jbig2}\nendstream`,
+  ]));
+  const left = (p) => p.data[(25 * 100 + 20) * 4];
+  const right = (p) => p.data[(25 * 100 + 80) * 4];
+  { using pdf = doc(); assert.equal(left(pdf.renderPage(0)), 255, "blank without the module"); }
+  assert.throws(() => registerCodecs({}), { code: "invalid-argument" });
+  const codecs = await loadCodecs();
+  assert.equal(await loadCodecs(), codecs);
+  registerCodecs(codecs);
+  try {
+    using pdf = doc();
+    const p = pdf.renderPage(0);
+    assert.equal(left(p), 0);
+    assert.equal(right(p), 255);
+    // The decoder on its own: width and height (u32 LE), then the rows.
+    const bytes = Uint8Array.from(jbig2.slice(0, -1).match(/../g), (h) => parseInt(h, 16));
+    assert.deepEqual(Array.from(codecs.jbig2(bytes, new Uint8Array())), [8, 0, 0, 0, 2, 0, 0, 0, 0x0f, 0x0f]);
+    assert.equal(codecs.jbig2(new Uint8Array([1, 2, 3]), new Uint8Array()), undefined);
+  } finally {
+    clearCodecs();
+  }
+  { using pdf = doc(); assert.equal(left(pdf.renderPage(0)), 255, "blank after clearCodecs"); }
+});
+
+test("JPEG 2000 images draw with the codecs module registered (D113)", async () => {
+  const jp2 = readFileSync(new URL("../../core/tests/data/jpx-rgb.jp2", import.meta.url));
+  const hex = Array.from(jp2, (b) => b.toString(16).padStart(2, "0")).join("") + ">";
+  const doc = () => Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+    "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+    `<</Type /XObject /Subtype /Image /Width 16 /Height 8 /Filter [/AHx /JPXDecode] /Length ${hex.length}>>\nstream\n${hex}\nendstream`,
+  ]));
+  const at = (p, x) => Array.from(p.data.subarray((25 * 100 + x) * 4, (25 * 100 + x) * 4 + 3));
+  { using pdf = doc(); assert.deepEqual(at(pdf.renderPage(0), 20), [255, 255, 255], "blank without the module"); }
+  const codecs = await loadCodecs();
+  registerCodecs(codecs);
+  try {
+    using pdf = doc();
+    const p = pdf.renderPage(0);
+    assert.deepEqual(at(p, 20), [255, 0, 0]);
+    assert.deepEqual(at(p, 80), [0, 0, 255]);
+    // The decoder on its own: 16 × 8, 3 channels, no alpha, RGB, no profile.
+    const out = codecs.jpx(jp2, true);
+    assert.deepEqual(Array.from(out.subarray(0, 15)), [16, 0, 0, 0, 8, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0]);
+    assert.equal(out.length, 15 + 16 * 8 * 3);
+    // At half size where asked (D114): 8 × 4.
+    const half = codecs.jpx(jp2, true, 2);
+    assert.deepEqual(Array.from(half.subarray(0, 8)), [8, 0, 0, 0, 4, 0, 0, 0]);
+    assert.equal(half.length, 15 + 8 * 4 * 3);
+    assert.equal(codecs.jpx(new Uint8Array([1, 2, 3]), true), undefined);
+  } finally {
+    clearCodecs();
+  }
+});
+
 test("renderPage draws annotation appearances unless asked not to (#122)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",
@@ -671,6 +741,37 @@ test("registerFonts draws text in fonts that aren't embedded (#116, D66)", () =>
   assert.throws(() => registerFonts(null), { code: "invalid-argument" });
   clearFonts();
   assert.equal(ink(pdf.renderPage(0)), 0);
+});
+
+test("registerCidMap maps Adobe-Japan1 CIDs in fonts without /ToUnicode (#125, D107)", () => {
+  const bytes = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Font <</J 5 0 R>>>>>>",
+    "<</Length 36>>\nstream\nBT /J 10 Tf 5 15 Td <0205020E> Tj ET\nendstream",
+    "<</Type /Font /Subtype /Type0 /BaseFont /Ryumin-Light /Encoding /Identity-H /DescendantFonts [6 0 R]>>",
+    "<</Type /Font /Subtype /CIDFontType0 /BaseFont /Ryumin-Light /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>> /FontDescriptor 7 0 R>>",
+    "<</Type /FontDescriptor /FontName /Ryumin-Light /Flags 4 /FontBBox [0 -120 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80>>",
+  ]);
+  clearCidMaps();
+  using before = Pdf.open(bytes);
+  assert.equal(before.pageText(0), "\uFFFD\uFFFD\n\n");
+  // Adobe's own map, as the quire-cmaps package ships it (built by
+  // scripts/build-fonts.py); a minimal one when it hasn't been built.
+  const built = new URL("../../../target/fonts/quire-cmaps/Adobe-Japan1-UCS2", import.meta.url);
+  const map = existsSync(built) ? readFileSync(built) : new TextEncoder().encode(
+    "/CMapName /Adobe-Japan1-UCS2 def 2 beginbfchar <0205> <3041> <020e> <3042> endbfchar");
+  assert.equal(registerCidMap(map), "Adobe-Japan1");
+  // Only documents opened from now on.
+  assert.equal(before.pageText(0), "\uFFFD\uFFFD\n\n");
+  using after = Pdf.open(bytes);
+  assert.equal(after.pageText(0), "ぁあ\n\n");
+  assert.deepEqual(registerCidMaps([map]), ["Adobe-Japan1"]);
+  throwsCode(() => registerCidMap(new Uint8Array(8)), "invalid-argument");
+  throwsCode(() => registerCidMaps(null), "invalid-argument");
+  clearCidMaps();
+  using cleared = Pdf.open(bytes);
+  assert.equal(cleared.pageText(0), "\uFFFD\uFFFD\n\n");
 });
 
 test("saveTo streams the same bytes save returns, sized up front (#53)", () => {

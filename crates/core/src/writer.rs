@@ -616,7 +616,9 @@ fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
 
 /// Reals in plain decimal notation (PDF has no exponent form).
 fn write_real(out: &mut Vec<u8>, r: f64) {
-    if !r.is_finite() {
+    // Negative zero too: "-0" would read back as the integer 0 and be
+    // written as "0" the next time (found by the `content` fuzz target).
+    if !r.is_finite() || r == 0.0 {
         out.push(b'0');
         return;
     }
@@ -1056,6 +1058,7 @@ mod tests {
         assert_eq!(s(&Object::Real(2.0)), "2");
         assert_eq!(s(&Object::Real(1e-7)), "0.0000001");
         assert_eq!(s(&Object::Real(f64::NAN)), "0");
+        assert_eq!(s(&Object::Real(-0.0)), "0");
         assert_eq!(
             s(&Object::Real(1.844_674_407_338_646e19)),
             "18446744073386460000.0"

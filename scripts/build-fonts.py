@@ -6,13 +6,17 @@
                                 Symbols and Symbols 2, cut down to the symbol
                                 ranges Symbol and ZapfDingbats need
   target/fonts/quire-fonts-cjk  Noto Sans JP/KR/SC/TC 2.004 (unmodified)
+  target/fonts/quire-cmaps      Adobe's CID → Unicode CMaps for the Japan1,
+                                GB1, CNS1, Korea1 and KR collections
+                                (unmodified, BSD-3-Clause; #125, D107)
 
 All fonts are OFL-1.1 (docs/CLEAN_ROOM.md). Sources are pinned by URL and
 SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
 the .debs) and fontTools (MIT, for subsetting:
 pip install fonttools==4.60.1).
 
-Re-run: python3 scripts/build-fonts.py [--latin-only]
+Re-run: python3 scripts/build-fonts.py [--latin-only]  (skips the CJK fonts;
+the CMaps are small and always built)
 """
 import hashlib
 import pathlib
@@ -65,6 +69,23 @@ CJK_SOURCES = {
         ("TC", "5bab0cb3c1cf89dde07c4a95a4054b195afbcfe784d69d75c340780712237537"),
     ]
 }
+
+# Adobe's mapping-resources-pdf (BSD-3-Clause), pinned to a commit.
+CMAPS = "https://raw.githubusercontent.com/adobe-type-tools/mapping-resources-pdf/2dd5e53fb74a01718b9dfd448a0d1cce6fff2aa5"
+CMAP_SOURCES = {
+    f"Adobe-{c}-UCS2": (f"{CMAPS}/pdf2unicode/Adobe-{c}-UCS2", h)
+    for c, h in [
+        ("Japan1", "6a9693361647a37996312cc57071bb79f8c06411207be7c730a83fda1254cd82"),
+        ("GB1", "368b40ec05568faf323cfbbddf23c60d566bbc88e366981eb6541b026381a3b8"),
+        ("CNS1", "8375afd535e153a7e3bcf448be93e5012b26229547a20d52520e46e3c386351f"),
+        ("Korea1", "45bcf869acdcec2507f75836919e589e7137b9f9dbaa8e4975747035024248ef"),
+        ("KR", "6861a3208f331ecd73369c5d51eacf3b72c820fe3c87524f79c9ac1bb16830ec"),
+    ]
+}
+CMAP_SOURCES["LICENSE-mapping-resources-pdf.txt"] = (
+    f"{CMAPS}/LICENSE.txt",
+    "feb8b068a417681821823ef2e8995072aa111121fa11f8664038f78717f4497c",
+)
 
 # Courier Prime file → name in the package (same bytes, no spaces).
 COURIER_PRIME = {
@@ -148,7 +169,37 @@ def package(name, src_dir, fonts, notes):
     print(f"{out.relative_to(ROOT)}: {len(fonts)} fonts, {total:,} bytes")
 
 
+def cmaps():
+    """The quire-cmaps package: Adobe's files as they are, plus licence."""
+    files = {n: fetch(n, u, h) for n, (u, h) in CMAP_SOURCES.items()}
+    out = OUT / "quire-cmaps"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts"):
+        shutil.copy(ROOT / "fonts/cmaps" / f, out / f)
+    maps = [n for n in CMAP_SOURCES if n.endswith("-UCS2")]
+    manifest = (out / "manifest.js").read_text()
+    for n in maps:
+        if f'"{n}"' not in manifest:
+            sys.exit(f"quire-cmaps: {n} is not in manifest.js")
+        shutil.copy(files[n], out / n)
+    shutil.copy(files["LICENSE-mapping-resources-pdf.txt"], out / "LICENSE.txt")
+    notes = [
+        "The CMaps in this package are Adobe's ToUnicode mapping resources for",
+        "PDF, unmodified, under the BSD 3-Clause licence (LICENSE.txt). Quire uses",
+        "them to extract text from CJK fonts that have no /ToUnicode (#125).",
+        "",
+    ]
+    for n in maps:
+        notes += [f"{n}, from", f"  {CMAP_SOURCES[n][0]}", ""]
+    (out / "NOTICE.txt").write_text("\n".join(notes))
+    total = sum((out / n).stat().st_size for n in maps)
+    print(f"{out.relative_to(ROOT)}: {len(maps)} CMaps, {total:,} bytes")
+
+
 def main():
+    cmaps()
     for name, (url, sha) in SOURCES.items():
         fetch(name, url, sha)
     work = pathlib.Path(tempfile.mkdtemp())

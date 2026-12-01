@@ -5,7 +5,10 @@
 //! the saved output whose box centre is still inside the band (Quire's
 //! own geometry over page content and forms), and `rows`, the displayed
 //! band widened to the glyphs it overlaps (whole glyphs go, so pixels
-//! there may change). The harness
+//! there may change), and `undrawn`, how many more `/XObject` resources
+//! the redacted page lists without drawing them than the plain save does
+//! (an original left behind would keep its unredacted data in the file).
+//! The harness
 //! (`tests/harness/redact.mjs`) checks the rest with pdf.js and qpdf.
 use quire_pdf::content::walk_page;
 use quire_pdf::redact::DisplayFrame;
@@ -42,7 +45,10 @@ fn run(input: &str, base: &str, redacted: &str) -> Result<(), String> {
     let data = std::fs::read(input).map_err(|e| e.to_string())?;
     let mut doc = Document::open(data, OpenOptions::default()).map_err(e)?;
     let opts = SaveOptions::default();
-    std::fs::write(base, doc.save(&opts).map_err(e)?).map_err(|e| e.to_string())?;
+    let base_bytes = doc.save(&opts).map_err(e)?;
+    std::fs::write(base, &base_bytes).map_err(|e| e.to_string())?;
+    let based = Document::open(base_bytes, OpenOptions::default()).map_err(e)?;
+    let base_pages = based.pages().map_err(e)?;
     let pages = doc.pages().map_err(e)?;
     let mut reports = Vec::new();
     for (i, page) in pages.iter().enumerate() {
@@ -66,9 +72,11 @@ fn run(input: &str, base: &str, redacted: &str) -> Result<(), String> {
             }
         })
         .map_err(e)?;
+        let undrawn =
+            undrawn(&re, page).saturating_sub(base_pages.get(i).map_or(0, |p| undrawn(&based, p)));
         println!(
             "{{\"page\":{},\"glyphs\":{},\"painted\":{},\"imagesRemoved\":{},\"paths\":{},\"shadings\":{},\
-             \"formsCopied\":{},\"formsRemoved\":{},\"annotations\":{},\"leaks\":{leaks},\"rows\":[{v0:.2},{v1:.2}]}}",
+             \"formsCopied\":{},\"formsRemoved\":{},\"annotations\":{},\"leaks\":{leaks},\"undrawn\":{undrawn},\"rows\":[{v0:.2},{v1:.2}]}}",
             i.saturating_add(1),
             r.text.glyphs,
             r.images.painted,
@@ -81,6 +89,35 @@ fn run(input: &str, base: &str, redacted: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `/XObject` resources of `page` that its own content never draws.
+fn undrawn(doc: &Document, page: &quire_pdf::Page) -> usize {
+    let drawn: std::collections::HashSet<Vec<u8>> = doc
+        .page_content(page)
+        .map(|c| quire_pdf::content::parse(&c))
+        .unwrap_or_default()
+        .iter()
+        .filter(|op| op.operator() == b"Do")
+        .filter_map(|op| {
+            op.operands()
+                .first()
+                .and_then(|o| o.as_name())
+                .map(<[u8]>::to_vec)
+        })
+        .collect();
+    page.dict
+        .get(b"Resources")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|o| o.as_dict())
+        .and_then(|r| r.get(b"XObject"))
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|o| o.as_dict())
+        .map_or(0, |x| {
+            x.iter()
+                .filter(|(n, _)| !drawn.contains(n.as_bytes()))
+                .count()
+        })
 }
 
 fn main() {

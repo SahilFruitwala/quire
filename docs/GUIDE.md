@@ -25,6 +25,10 @@ The package is on GitHub Packages. Point the scope at that registry and authenti
 npm install @sahilfruitwala/quire
 # optional substitute fonts for rendering (see "Render")
 npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
+# optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
+npm install @sahilfruitwala/quire-cmaps
+# optional image decoders: JBIG2 and JPEG 2000 (see "Render")
+npm install @sahilfruitwala/quire-codecs
 ```
 
 The package is ESM only and ships its own types. There are no native dependencies.
@@ -414,7 +418,17 @@ registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 
 Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFont(slot, bytes)`. You are responsible for their licences. Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. A slot may hold several fonts; they are tried in registration order, so register preferred fonts first. `fontSlots()` lists filled slots and `clearFonts()` empties them.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JPX, JBIG2 and CCITT images aren't decoded yet, so they aren't drawn.
+**JBIG2 and JPEG 2000 images** (common in scanned and archival documents) need the optional codecs module, which keeps the main WASM within its size budget. Without it they are left blank:
+
+```js
+import { registerCodecs } from "@sahilfruitwala/quire";
+import { loadCodecs } from "@sahilfruitwala/quire-codecs";
+registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()` undoes it
+```
+
+In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2` and `jpx` Cargo features, both on by default. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
+
+Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses Huffman coding, halftones or refinement regions isn't decoded yet (none of the 15 JBIG2 files in our 1,000-file web sample does).
 
 ### Text
 
@@ -434,15 +448,25 @@ In plain text, each line ends with a newline and each block (a paragraph, a head
 
 How text is assembled:
 
-- Characters come from the fonts' `/ToUnicode` maps, their encodings and glyph names (Adobe Glyph List plus TeX's math names), or the embedded TrueType `cmap`. A code none of these can map is U+FFFD, except that printable ASCII codes in simple fonts stand for themselves. Marked content with `/ActualText` replaces the glyphs it covers.
+- Characters come from the fonts' `/ToUnicode` maps, their encodings and glyph names (Adobe Glyph List plus TeX's math names), Adobe's CID maps when registered (below), or the embedded TrueType `cmap`. A code none of these can map is U+FFFD, except that printable ASCII codes in simple fonts stand for themselves. Marked content with `/ActualText` replaces the glyphs it covers.
 - Invisible text (OCR layers) is included. Text entirely off the visible page is not.
-- Spaces are inserted where the gap between two characters is more than 0.1 of the font size. Inserted spaces have `synthetic: true`.
+- Spaces are inserted where the gap between two characters is more than 0.1 of the font size. Inserted spaces have `synthetic: true`. In vertical writing the gap is measured from the end of one character's advance to the next character's origin.
 - Text drawn twice at almost the same place (fake bold) is kept once; `{ dedupe: false }` keeps every copy.
 - Ligatures such as ﬁ are spelled out (`f`, `i`, sharing the ligature's box); `{ ligatures: true }` keeps them. Accents that TeX draws over a letter become combining marks after it.
 - Blocks are ordered by layout: columns left to right where whitespace separates paragraphs, otherwise top to bottom; vertical writing reads its columns right to left. `{ readingOrder: false }` keeps blocks in the order the content draws them.
 - `{ dehyphenate: true }` (plain text only) joins words broken across lines: a line ending in a soft hyphen, or in a hyphen after a letter with the next line starting lowercase, loses the hyphen and its line break (`exam-` / `ple` → `example`). Hyphens in URLs and addresses stay. A compound broken at its own hyphen (`self-` / `deception`) is joined too. Lines, characters and boxes don't change; in Rust it's `TextPage::text_dehyphenated()`.
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
+
+**CJK fonts without `/ToUnicode`.** Japanese, Chinese and Korean PDFs often use CID fonts that carry no `/ToUnicode`, only an Adobe character collection (Adobe-Japan1, -GB1, -CNS1, -Korea1, -KR). Their text needs Adobe's CID → Unicode tables, about 1.1 MB, which ship in a separate package rather than in the WASM:
+
+```js
+import { registerCidMaps } from "@sahilfruitwala/quire";
+import { loadCidMaps } from "@sahilfruitwala/quire-cmaps";
+registerCidMaps(await loadCidMaps());   // or loadCidMaps({ collections: ["Adobe-Japan1"] })
+```
+
+Register them before opening the documents that need them: a document uses the maps registered when it was opened, for its text and for drawing such fonts with CJK substitutes. Each map is read the first time a font needs it, so registering all five costs little. They apply to fonts with an Identity encoding; a font's own `/ToUnicode` still wins where it maps a code. `registerCidMap(bytes)` takes one map and returns its collection, and `clearCidMaps()` removes them all. In Rust: `CidMaps::add(bytes)`, passed as `OpenOptions::cid_maps`.
 
 **Search** finds text on every page, or on one with `{ page }`:
 

@@ -552,6 +552,40 @@ export function registerFonts(fonts: Partial<Record<FontSlot, Uint8Array | Array
 export function clearFonts(): void;
 /** The slots holding at least one registered font. */
 export function fontSlots(): FontSlot[];
+/**
+ * Add a CID → Unicode CMap for an Adobe character collection, such as
+ * `Adobe-Japan1-UCS2` (`@sahilfruitwala/quire-fonts-cjk` ships Adobe's five).
+ * Text in a composite font of that collection with an Identity encoding then
+ * maps where the PDF's `/ToUnicode` doesn't. Applies to documents opened
+ * later in this WASM instance; each worker registers its own. Returns the
+ * collection (`"Adobe-Japan1"`). Throws `invalid-argument` for anything else.
+ */
+export function registerCidMap(data: Uint8Array | ArrayBuffer): string;
+/** `registerCidMap` for each, e.g. what `loadCidMaps()` from @sahilfruitwala/quire-fonts-cjk gives. */
+export function registerCidMaps(maps: (Uint8Array | ArrayBuffer)[]): string[];
+/** Remove every registered CID → Unicode map. */
+export function clearCidMaps(): void;
+
+/** The decoders of @sahilfruitwala/quire-codecs, as its `loadCodecs()` resolves them. */
+export interface Codecs {
+  /** JBIG2 data and globals (empty if none) to `[width, height]` (u32 LE) and the page's rows, or undefined. */
+  jbig2(data: Uint8Array, globals: Uint8Array): Uint8Array | undefined;
+  /**
+   * JPEG 2000 data to width and height (u32 LE), channels, alpha (0/1), colour space
+   * (0 gray, 1 RGB, 2 CMYK, 3 ICC, 4 unknown), the ICC profile's length (u32 LE) and
+   * bytes, then 8-bit samples; or undefined. `palette`: apply the image's own palette.
+   * `scale` (1, 2, 4 or 8; default 1): decode at about 1/scale size where the data allows.
+   */
+  jpx?(data: Uint8Array, palette: boolean, scale?: number): Uint8Array | undefined;
+}
+/**
+ * Use the optional codecs module's decoders (D68, D112, D113): pages then
+ * draw JBIG2 and JPEG 2000 images, which are otherwise left blank. Applies to every later
+ * render in this WASM instance; each worker registers its own.
+ */
+export function registerCodecs(codecs: Codecs): void;
+/** Stop using registered codecs. */
+export function clearCodecs(): void;
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

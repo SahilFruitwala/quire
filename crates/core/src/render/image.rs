@@ -4,14 +4,17 @@
 //! Every colour space the renderer knows (§8.6), 1–16 bits per component,
 //! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
 //! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
-//! here, and `DCTDecode` data goes through `zune-jpeg`. JPX, JBIG2 and
-//! CCITT data are #118: such images aren't drawn yet.
+//! here, `DCTDecode` data goes through `zune-jpeg`, and `CCITTFaxDecode`
+//! through [`crate::ccitt::decode`] (D110), and `JBIG2Decode` through
+//! the render's [`Codecs`] (D112), as is `JPXDecode` (D113), with the
+//! JPEG 2000 data's own colour space and alpha (`/SMaskInData`).
 //!
 //! An image far larger than the area it's drawn on is box-filtered down
 //! while it's converted, to whole multiples of that area, so a thumbnail
 //! of a scanned page holds a thumbnail-sized raster, not the scan.
 
 use super::colour::ColourSpace;
+use crate::codecs::Codecs;
 use crate::content::number;
 use crate::document::Document;
 use crate::object::{Dict, Name, Object, Stream};
@@ -61,6 +64,7 @@ struct Src<'a> {
     doc: &'a Document,
     dict: &'a Dict,
     data: Data<'a>,
+    codecs: &'a Codecs,
 }
 
 impl<'a> Src<'a> {
@@ -96,7 +100,14 @@ impl<'a> Src<'a> {
 
 /// Whether an image dictionary is a stencil mask.
 pub(crate) fn is_stencil(doc: &Document, dict: &Dict, data: Data<'_>) -> bool {
-    Src { doc, dict, data }.flag(b"ImageMask", b"IM")
+    static NONE: Codecs = Codecs::none();
+    Src {
+        doc,
+        dict,
+        data,
+        codecs: &NONE,
+    }
+    .flag(b"ImageMask", b"IM")
 }
 
 /// An image's samples after its filters.
@@ -111,6 +122,12 @@ struct Samples {
     /// The full size and the scale, when a JPEG was decoded at 1/scale
     /// (D90): `w × h` is then the full size divided by it, rounded up.
     full: Option<(usize, usize, usize)>,
+    /// The colour space the data gives (JPEG 2000's JP2 header), used
+    /// when the dictionary gives none.
+    space: Option<ColourSpace>,
+    /// An alpha plane in the data (JPEG 2000), `w × h` samples, for
+    /// `/SMaskInData`.
+    alpha: Option<Vec<u8>>,
 }
 
 /// Names in a `/Filter` or `/DecodeParms` entry, as a list.
@@ -130,15 +147,18 @@ fn list(doc: &Document, o: Option<&Object>) -> Vec<Object> {
 /// yet (#118) and for data that can't be decoded.
 /// The image's samples, a JPEG decoded at 1/`scale` (1, 2, 4 or 8) where
 /// it can be (D90).
-fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
+fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Option<Samples> {
     let filters = list(src.doc, src.get(b"Filter", b"F"));
     let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
     let codec = match last {
-        b"DCTDecode" | b"DCT" => true,
-        b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF" => return None,
+        b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" => true,
+        b"JBIG2Decode" if src.codecs.has_jbig2() => true,
+        b"JPXDecode" if src.codecs.has_jpx() => true,
+        b"JPXDecode" | b"JBIG2Decode" => return None,
         _ => false,
     };
+    let fax = matches!(last, b"CCITTFaxDecode" | b"CCF");
     let raw: &[u8] = match src.data {
         Data::Stream(s) => src.doc.raw(s).ok()?,
         Data::Inline(d) => d,
@@ -160,6 +180,8 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
             bpc: None,
             data,
             full: None,
+            space: None,
+            alpha: None,
         });
     }
     let k = filters.len().saturating_sub(1);
@@ -177,6 +199,134 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
+    if last == b"JPXDecode" {
+        // An Indexed colour space in the dictionary looks the samples up
+        // itself, so the image's own palette isn't applied (§7.4.9).
+        let img = src.codecs.jpx(
+            &jpeg_data,
+            &crate::codecs::JpxOptions {
+                palette: !indexed,
+                scale,
+            },
+        )?;
+        let n = img.channels;
+        let per = n.checked_add(usize::from(img.alpha))?;
+        if img.width == 0
+            || img.height == 0
+            || n == 0
+            || img.width.checked_mul(img.height)? > MAX_PIXELS
+            || img.data.len() != img.width.checked_mul(img.height)?.checked_mul(per)?
+        {
+            return None;
+        }
+        let (data, alpha) = if img.alpha {
+            let mut colour =
+                Vec::with_capacity(img.width.saturating_mul(img.height).saturating_mul(n));
+            let mut alpha = Vec::with_capacity(img.width.saturating_mul(img.height));
+            for px in img.data.chunks_exact(per) {
+                let (c, a) = px.split_at(n);
+                colour.extend_from_slice(c);
+                alpha.extend_from_slice(a);
+            }
+            (colour, Some(alpha))
+        } else {
+            (img.data, None)
+        };
+        let space = match img.space {
+            crate::codecs::JpxSpace::Gray => Some(ColourSpace::Gray),
+            crate::codecs::JpxSpace::Rgb => Some(ColourSpace::Rgb),
+            crate::codecs::JpxSpace::Cmyk => Some(ColourSpace::Cmyk),
+            crate::codecs::JpxSpace::Icc(p) => {
+                super::icc::Profile::parse(&p).map(|profile| ColourSpace::Icc {
+                    profile: std::sync::Arc::new(profile),
+                    alt: Box::new(ColourSpace::by_components(n)),
+                })
+            }
+            crate::codecs::JpxSpace::Unknown => None,
+        }
+        .filter(|cs| cs.components() == n);
+        return Some(Samples {
+            w: img.width,
+            h: img.height,
+            n: Some(n),
+            bpc: Some(8),
+            data,
+            full: None,
+            space,
+            alpha,
+        });
+    }
+    if last == b"JBIG2Decode" {
+        // `/JBIG2Globals`: a stream of segments shared between images.
+        let globals = parms
+            .get(k)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get(b"JBIG2Globals"))
+            .and_then(|o| src.doc.resolve(o).ok())
+            .and_then(|o| match o {
+                Object::Stream(s) => src.doc.decoded(s).ok(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let img = src.codecs.jbig2(&jpeg_data, &globals)?;
+        let stride = img.width.div_ceil(8);
+        if img.width == 0
+            || img.height == 0
+            || img.width.checked_mul(img.height)? > MAX_PIXELS
+            || img.data.len() < stride.checked_mul(img.height)?
+        {
+            return None;
+        }
+        return Some(Samples {
+            w: img.width,
+            h: img.height,
+            n: Some(1),
+            bpc: Some(1),
+            data: img.data,
+            full: None,
+            space: None,
+            alpha: None,
+        });
+    }
+    if fax {
+        let parm = parms.get(k).and_then(Object::as_dict);
+        let int = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .and_then(Object::as_integer)
+        };
+        let flag = |key: &[u8]| {
+            parm.and_then(|d| d.get(key))
+                .and_then(|o| src.doc.resolve(o).ok())
+                .is_some_and(|o| matches!(o, Object::Bool(true)))
+        };
+        let columns = int(b"Columns")
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c > 0)
+            .unwrap_or(1728);
+        let rows = int(b"Rows")
+            .and_then(|r| usize::try_from(r).ok())
+            .filter(|r| *r > 0)
+            .unwrap_or(h);
+        let params = crate::ccitt::FaxParams {
+            k: int(b"K").unwrap_or(0),
+            columns,
+            rows,
+            byte_align: flag(b"EncodedByteAlign"),
+            black_is_1: flag(b"BlackIs1"),
+        };
+        let data = crate::ccitt::decode(&jpeg_data, &params)?;
+        return Some(Samples {
+            w: columns,
+            h: rows,
+            n: Some(1),
+            bpc: Some(1),
+            data,
+            full: None,
+            space: None,
+            alpha: None,
+        });
+    }
     let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
     Some(Samples {
         w: jw,
@@ -185,6 +335,8 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
         bpc: Some(8),
         data,
         full,
+        space: None,
+        alpha: None,
     })
 }
 
@@ -284,6 +436,21 @@ fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
                 let hi = row.get(at).copied().unwrap_or(0);
                 let lo = row.get(at.saturating_add(1)).copied().unwrap_or(0);
                 *o = u16::from_be_bytes([hi, lo]);
+            }
+        }
+        // Whole bytes at a time; the same values as the general path.
+        1 | 2 | 4 => {
+            let per = 8usize.checked_div(bpc).unwrap_or(8);
+            let mask = (1u16 << bpc).saturating_sub(1);
+            let mut chunks = out.chunks_mut(per);
+            for (chunk, byte) in (&mut chunks).zip(row) {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let shift = 8usize.saturating_sub(bpc.saturating_mul(j.saturating_add(1)));
+                    *o = (u16::from(*byte) >> shift) & mask;
+                }
+            }
+            for chunk in chunks {
+                chunk.fill(0);
             }
         }
         _ => {
@@ -396,17 +563,18 @@ impl Plane {
 
 /// Read a mask image into a plane. A soft mask's gray values are its
 /// alpha; a stencil (`/Mask` stream) paints where its decoded sample is 0.
-fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
+fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<Plane> {
     let src = Src {
         doc,
         dict: &s.dict,
         data: Data::Stream(s),
+        codecs,
     };
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
-    let smp = samples(&src, w, h, 1)?;
+    let smp = samples(&src, w, h, 1, false)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -471,6 +639,9 @@ enum Conv {
         max: f64,
         last: Option<(Vec<u16>, [u8; 3])>,
         cache: Vec<(u64, [u8; 3])>,
+        /// 8-bit DeviceCMYK with the default `/Decode`: a cache miss in
+        /// [`Conv::rgb8`] goes straight to the polynomial (#174).
+        cmyk8: bool,
     },
 }
 
@@ -533,25 +704,45 @@ impl Conv {
         } else {
             Vec::new()
         };
+        let cmyk8 = matches!(cs, ColourSpace::Cmyk)
+            && bpc == 8
+            && ranges.len() == 4
+            && ranges.iter().all(|r| *r == (0.0, 1.0));
         Conv::Space {
             ranges,
             max,
             last: None,
             cache,
+            cmyk8,
         }
     }
 
     /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
     /// colour cache, from the bytes: the key straight from them, the cache
     /// probed inline, the colour space only on a miss. Same values.
+    ///
+    /// 8-bit DeviceCMYK misses skip the general path: with the default
+    /// `/Decode`, `d0 + v·(d1 − d0)/max` is exactly `v/255`, DeviceCMYK's
+    /// `to_device` passes it on and `to_srgb`'s clamp leaves it, so calling
+    /// the polynomial on `v/255` and rounding as `to_rgb8` does gives the
+    /// same bytes, without the dispatch, buffers and `last` bookkeeping.
     #[inline]
     fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
-        if let Conv::Space { cache, .. } = self {
+        if let Conv::Space { cache, cmyk8, .. } = self {
             let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
             if let Some(&(k, c)) = cache.get(slot)
                 && k == key
             {
                 return c;
+            }
+            if *cmyk8 && let [c, m, y, k] = *p {
+                let unit = |v: u8| f64::from(v) / 255.0;
+                let out = super::colour::cmyk_to_srgb(unit(c), unit(m), unit(y), unit(k))
+                    .map(|v| (v * 255.0 + 0.5) as u8);
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, out);
+                }
+                return out;
             }
         }
         let mut px = [0u16; 4];
@@ -580,6 +771,7 @@ impl Conv {
                 max,
                 last,
                 cache,
+                ..
             } => {
                 if let Some((k, c)) = last
                     && k.as_slice() == px
@@ -635,6 +827,51 @@ fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
         3 => add::<3>(row, fx, sums),
         4 => add::<4>(row, fx, sums),
         _ => add_any(row, n, fx, sums),
+    }
+}
+
+/// [`add_samples`] for one-component 1-bit rows (scans, D111): each
+/// block's sum is its count of set bits, by whole bytes when `fx` is a
+/// multiple of 8 and by bit groups when it divides 8. False, adding
+/// nothing, for other `fx`.
+fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
+    let fx = fx.max(1);
+    let bytes = w.div_ceil(8);
+    // Bits past `w` in the last byte don't count.
+    let tail = match w % 8 {
+        0 => 0xFF,
+        r => 0xFFu8 << 8usize.saturating_sub(r),
+    };
+    let byte = |i: usize| {
+        let b = row.get(i).copied().unwrap_or(0);
+        if i.saturating_add(1) == bytes {
+            b & tail
+        } else {
+            b
+        }
+    };
+    if fx.is_multiple_of(8) {
+        let per = fx / 8;
+        for (i, s) in sums.iter_mut().enumerate() {
+            let first = i.saturating_mul(per);
+            for j in first..first.saturating_add(per).min(bytes) {
+                *s = s.saturating_add(u64::from(byte(j).count_ones()));
+            }
+        }
+        true
+    } else if 8usize.checked_rem(fx) == Some(0) {
+        let groups = 8usize.checked_div(fx).unwrap_or(1);
+        let mask = (1u16 << fx).saturating_sub(1) as u8;
+        for (i, block) in sums.chunks_mut(groups).enumerate().take(bytes) {
+            let b = byte(i);
+            for (g, s) in block.iter_mut().enumerate() {
+                let shift = 8usize.saturating_sub(fx.saturating_mul(g.saturating_add(1)));
+                *s = s.saturating_add(u64::from(((b >> shift) & mask).count_ones()));
+            }
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -710,8 +947,14 @@ pub(crate) fn load(
     res: Option<&Dict>,
     fit: Option<(f64, f64)>,
     budget: usize,
+    codecs: &Codecs,
 ) -> Option<Raster> {
-    let src = Src { doc, dict, data };
+    let src = Src {
+        doc,
+        dict,
+        data,
+        codecs,
+    };
     let stencil = src.flag(b"ImageMask", b"IM");
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
@@ -723,7 +966,14 @@ pub(crate) fn load(
     } else {
         reduction(w, h, fit, 4, budget).map_or(1, |(fx, fy)| fx.min(fy).min(8))
     };
-    let smp = samples(&src, w, h, scale)?;
+    let given = if stencil {
+        None
+    } else {
+        src.get(b"ColorSpace", b"CS")
+            .map(|o| ColourSpace::resolve(doc, o, res))
+    };
+    let indexed = matches!(given, Some(ColourSpace::Indexed { .. }));
+    let mut smp = samples(&src, w, h, scale, indexed)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -733,16 +983,18 @@ pub(crate) fn load(
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
+    // The data's own colour space (JPEG 2000) where the dictionary gives
+    // none or one that doesn't fit, else by the component count.
+    let own = smp.space.take();
     let cs = if stencil {
         ColourSpace::Gray
     } else {
-        let given = src
-            .get(b"ColorSpace", b"CS")
-            .map(|o| ColourSpace::resolve(doc, o, res));
         match (given, smp.n) {
-            (Some(cs), Some(n)) if cs.components() != n => ColourSpace::by_components(n),
+            (Some(cs), Some(n)) if cs.components() != n => {
+                own.unwrap_or_else(|| ColourSpace::by_components(n))
+            }
             (Some(cs), _) => cs,
-            (None, Some(n)) => ColourSpace::by_components(n),
+            (None, Some(n)) => own.unwrap_or_else(|| ColourSpace::by_components(n)),
             (None, None) => return None,
         }
     };
@@ -750,14 +1002,21 @@ pub(crate) fn load(
     if n == 0 || n > 32 {
         return None;
     }
-    let ranges = decode_ranges(src.nums(b"Decode", b"D"), &cs, n, bpc);
+    // JPEG 2000 data ignores `/Decode` unless it's a stencil (§8.9.5.2).
+    let jpx = !stencil
+        && list(doc, src.get(b"Filter", b"F"))
+            .last()
+            .and_then(Object::as_name)
+            .is_some_and(|f| f == b"JPXDecode");
+    let decode = if jpx { None } else { src.nums(b"Decode", b"D") };
+    let ranges = decode_ranges(decode, &cs, n, bpc);
     let smooth = src.flag(b"Interpolate", b"I");
     let chans = if stencil { 1 } else { 4 };
     // Alpha: a soft mask, else an explicit mask, else a colour key.
     let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
     if !stencil && let Data::Stream(_) = data {
         if let Some(Object::Stream(s)) = src.get(b"SMask", b"SMask") {
-            soft = plane(doc, s, false);
+            soft = plane(doc, s, false, codecs);
             matte = doc
                 .resolve(s.dict.get(b"Matte").unwrap_or(&Object::Null))
                 .ok()
@@ -769,9 +1028,20 @@ pub(crate) fn load(
                     _ => None,
                 });
         }
+        // `/SMaskInData` 1 or 2: the JPEG 2000 data's alpha is the soft
+        // mask, where there's no `/SMask` (§8.9.5.2; 2's premultiplied
+        // colour is drawn as given).
+        if soft.is_none()
+            && src
+                .int(b"SMaskInData", b"SMaskInData")
+                .is_some_and(|v| v > 0)
+            && let Some(a) = smp.alpha.take()
+        {
+            soft = Some(Plane { w, h, a });
+        }
         if soft.is_none() {
             match src.get(b"Mask", b"Mask") {
-                Some(Object::Stream(s)) => hard = plane(doc, s, true),
+                Some(Object::Stream(s)) => hard = plane(doc, s, true, codecs),
                 Some(Object::Array(a)) => {
                     let v: Vec<u32> = a
                         .iter()
@@ -865,6 +1135,7 @@ pub(crate) fn load(
                         &mut sums,
                     );
                 }
+                None if bpc == 1 && n == 1 && add_bits(row, w, fx, &mut sums) => {}
                 None => {
                     unpack(row, bpc, &mut vals);
                     add_any(&vals, n, fx, &mut sums);
@@ -976,6 +1247,14 @@ pub(crate) fn load(
                 continue;
             }
             unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+            // One component of up to 8 bits: straight through its table.
+            if let Conv::Table(t) = &conv {
+                for v in &vals {
+                    let [r, g, b] = t.get(usize::from(*v)).copied().unwrap_or([0; 3]);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                continue;
+            }
             for px in vals.chunks_exact(n) {
                 let [r, g, b] = conv.rgb(&cs, px);
                 out.extend_from_slice(&[r, g, b, 255]);
@@ -1109,6 +1388,39 @@ mod tests {
                 );
             }
         }
+        // 8-bit DeviceCMYK's direct path (#174): every value of each
+        // component with the others at a spread of levels, and a
+        // pseudo-random sample of whole pixels, against the general path,
+        // both on a miss and on the cached hit after it.
+        let ranges = vec![(0.0, 1.0); 4];
+        let mut conv = Conv::new(&ColourSpace::Cmyk, ranges.clone(), 8);
+        assert!(matches!(conv, Conv::Space { cmyk8: true, .. }));
+        let mut pixels: Vec<[u8; 4]> = Vec::new();
+        for v in 0..=255u8 {
+            for o in [0u8, 1, 77, 128, 254, 255] {
+                pixels.extend([[v, o, o, o], [o, v, o, o], [o, o, v, o], [o, o, o, v]]);
+            }
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pixels.push(x.to_le_bytes()[..4].try_into().unwrap_or([0; 4]));
+        }
+        for p in pixels {
+            let comps: Vec<f64> = p
+                .iter()
+                .map(|v| 0.0 + f64::from(*v) * (1.0 - 0.0) / 255.0)
+                .collect();
+            let want = general(&ColourSpace::Cmyk, &comps);
+            let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?}");
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?} cached");
+        }
+        // A `/Decode` other than the default keeps the general path.
+        let inverted = Conv::new(&ColourSpace::Cmyk, vec![(1.0, 0.0); 4], 8);
+        assert!(matches!(inverted, Conv::Space { cmyk8: false, .. }));
         for c in [[-0.5, 0.25, 1.5], [0.123_456, 0.999, f64::NAN], [0.5; 3]] {
             assert_eq!(
                 to_rgb8(&ColourSpace::Rgb, &c),
@@ -1216,6 +1528,36 @@ mod tests {
                         mean < 2.5 && worst <= 16,
                         "{w}x{h} {sampling:?} 1/{k}: mean {mean:.2} worst {worst}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Set-bit counts per block are exactly the sums of unpacked samples.
+    #[test]
+    fn bit_sums_match_unpacked_sums() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for w in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 100, 257] {
+            let row: Vec<u8> = (0..w.div_ceil(8) + 2)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let mut vals = vec![0u16; w];
+            unpack(&row, 1, &mut vals);
+            for fx in [1usize, 2, 4, 8, 16, 32, 64, 3, w] {
+                let ow = w.div_ceil(fx);
+                let mut want = vec![0u64; ow];
+                add_any(&vals, 1, fx, &mut want);
+                let mut got = vec![0u64; ow];
+                if add_bits(&row, w, fx, &mut got) {
+                    assert_eq!(got, want, "w {w} fx {fx}");
+                } else {
+                    assert!(got.iter().all(|v| *v == 0), "w {w} fx {fx} declined");
+                    assert!(!(fx % 8 == 0 || 8 % fx == 0));
                 }
             }
         }

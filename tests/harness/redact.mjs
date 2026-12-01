@@ -7,6 +7,8 @@
 //     the band, and Quire's own glyph boxes over the saved output (which
 //     reads the decoded content streams and forms);
 //   - qpdf --check finds no error the plain save doesn't have;
+//   - no XObject left in a page's resources undrawn that the plain save
+//     doesn't also have (an original keeps its unredacted data);
 //   - outside the band, pixels are unchanged (pixelmatch, small tolerance)
 //     on pages where only glyphs were removed or pixels painted. Glyphs
 //     that overlap the band go whole, so the compared area also leaves out
@@ -18,7 +20,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import pixelmatch from "pixelmatch";
@@ -39,6 +41,14 @@ const SCALE = 0.5;
 // Share of outside-band pixels allowed to differ on gated pages (edge
 // anti-aliasing, JPEG re-encoding of painted images).
 const OUTSIDE_TOLERANCE = 0.005;
+// Files whose original pdf.js draws differently from a plain copy of the
+// same decoded samples, so a painted copy differs outside the band through
+// pdf.js alone. Their text and qpdf checks still apply; a pixel difference
+// is reported as known. Each was checked with Quire's own renders, which
+// match outside the band exactly.
+const PDFJS_DRAWS_ORIGINAL_DIFFERENTLY = new Map([
+  ["balloon_a1b_jp2k.pdf", "pdf.js decodes this 10-megapixel JPEG 2000 image at reduced resolution (D113), the painted copy at full"],
+]);
 
 const files = [];
 if (args.tier === "c") {
@@ -131,6 +141,7 @@ if (!haveQpdf) console.log("qpdf not found: skipping the qpdf check");
 
 const tmp = mkdtempSync(join(tmpdir(), "quire-redact-"));
 let pass = 0, skip = 0, gatedPages = 0, ungatedPages = 0;
+const known = [];
 const failures = [];
 for (const path of files) {
   const id = path.slice(corpus.length + 1);
@@ -142,6 +153,9 @@ for (const path of files) {
   const reports = r.stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const problems = [];
   for (const rep of reports) if (rep.leaks) problems.push(`page ${rep.page}: ${rep.leaks} glyphs left in the band`);
+  // An original image or form left in the resources keeps its unredacted
+  // data in the file even though the page no longer draws it (D116).
+  for (const rep of reports) if (rep.undrawn) problems.push(`page ${rep.page}: ${rep.undrawn} XObjects left in the resources undrawn`);
   if (haveQpdf && qpdfErr(red) && !qpdfErr(base)) problems.push("qpdf --check fails");
   let a, b;
   try {
@@ -160,7 +174,10 @@ for (const path of files) {
       const [x, y] = [await render(a, i), await render(b, i)];
       if (x.w !== y.w || x.h !== y.h) { problems.push(`page ${i}: size differs`); continue; }
       const { n, total } = outsideDiff(x, y, rep.rows ?? [0.4 * x.h / SCALE, 0.6 * x.h / SCALE]);
-      if (n > OUTSIDE_TOLERANCE * total) problems.push(`page ${i}: ${n} of ${total} pixels outside the band differ`);
+      if (n <= OUTSIDE_TOLERANCE * total) continue;
+      const why = PDFJS_DRAWS_ORIGINAL_DIFFERENTLY.get(basename(path));
+      if (why) known.push(`${id} p${i}: ${n} of ${total} pixels outside the band differ (${why})`);
+      else problems.push(`page ${i}: ${n} of ${total} pixels outside the band differ`);
     }
   } catch (e) {
     problems.push(e?.message ?? String(e));
@@ -175,6 +192,7 @@ for (const path of files) {
   }
 }
 rmSync(tmp, { recursive: true, force: true });
+for (const k of known) console.log(`known ${k}`);
 for (const f of failures) console.log(`FAIL ${f}`);
 console.log(`redaction: ${pass} pass, ${failures.length} fail, ${skip} skipped; pixels gated on ${gatedPages} pages, ${ungatedPages} with whole-object removals`);
 process.exit(failures.length ? 1 : 0);

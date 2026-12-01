@@ -984,25 +984,97 @@ pub(crate) fn encode_jpeg(
     comps: usize,
     quality: u8,
 ) -> Option<Vec<u8>> {
-    use jpeg_encoder::{ColorType, Encoder};
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
-    let mut out = Vec::new();
-    let enc = Encoder::new(&mut out, quality);
-    match comps {
-        1 => enc.encode(px, w16, h16, ColorType::Luma).ok()?,
-        3 => enc.encode(px, w16, h16, ColorType::Rgb).ok()?,
-        // The encoder stores 255 − v with an Adobe marker (transform 0);
-        // PDF readers take stored CMYK samples as is, so pass 255 − v to
-        // store v itself.
-        4 => {
-            let inv: Vec<u8> = px.iter().map(|v| !v).collect();
-            let mut enc = enc;
-            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-            enc.encode(&inv, w16, h16, ColorType::Cmyk).ok()?
-        }
-        _ => return None,
+    if !matches!(comps, 1 | 3 | 4) || px.len() < w.checked_mul(h)?.checked_mul(comps)? {
+        return None;
     }
+    let mut out = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    match comps {
+        1 => enc.encode_image(JpegSamples::<1>(px, w16, h16)),
+        3 => enc.encode_image(JpegSamples::<3>(px, w16, h16)),
+        _ => {
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+            enc.encode_image(JpegSamples::<4>(px, w16, h16))
+        }
+    }
+    .ok()?;
     Some(out)
+}
+
+/// `N`-component samples (gray, RGB or CMYK) for `jpeg_encoder`, width and
+/// height. `Encoder::encode` matches on a runtime colour type and so
+/// compiles the encoder for all nine of the crate's image types; these
+/// three are all Quire uses. The colour type is a constant per `N`, which
+/// the encoder's loops rely on for speed (a single type with a runtime
+/// count was 14% slower). Output is the same as `encode` with `Luma`,
+/// `Rgb` or `Cmyk`, except that CMYK is stored as given: the crate's own
+/// CMYK image stores 255 − v with an Adobe marker (transform 0), and PDF
+/// readers take stored CMYK samples as is.
+struct JpegSamples<'a, const N: usize>(&'a [u8], u16, u16);
+
+impl<const N: usize> jpeg_encoder::ImageBuffer for JpegSamples<'_, N> {
+    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType {
+        match N {
+            1 => jpeg_encoder::JpegColorType::Luma,
+            3 => jpeg_encoder::JpegColorType::Ycbcr,
+            _ => jpeg_encoder::JpegColorType::Cmyk,
+        }
+    }
+
+    fn width(&self) -> u16 {
+        self.1
+    }
+
+    fn height(&self) -> u16 {
+        self.2
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row = usize::from(self.1).saturating_mul(N);
+        let start = usize::from(y).saturating_mul(row);
+        let line = self
+            .0
+            .get(start..start.saturating_add(row))
+            .unwrap_or_default();
+        let [b0, b1, b2, b3] = buffers;
+        match N {
+            1 => b0.extend_from_slice(line),
+            3 => {
+                // 16 pixels at a time into local arrays, which the compiler
+                // vectorises, as the crate's own RGB image does.
+                let (groups, rest) = line.as_chunks::<48>();
+                for group in groups {
+                    let (mut ys, mut cbs, mut crs) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+                    for (i, &[r, g, b]) in group.as_chunks::<3>().0.iter().enumerate() {
+                        let (l, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
+                        if let (Some(a), Some(c), Some(d)) =
+                            (ys.get_mut(i), cbs.get_mut(i), crs.get_mut(i))
+                        {
+                            (*a, *c, *d) = (l, cb, cr);
+                        }
+                    }
+                    b0.extend_from_slice(&ys);
+                    b1.extend_from_slice(&cbs);
+                    b2.extend_from_slice(&crs);
+                }
+                for &[r, g, b] in rest.as_chunks::<3>().0 {
+                    let (l, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
+                    b0.push(l);
+                    b1.push(cb);
+                    b2.push(cr);
+                }
+            }
+            _ => {
+                for &[c, m, y, k] in line.as_chunks::<4>().0 {
+                    b0.push(c);
+                    b1.push(m);
+                    b2.push(y);
+                    b3.push(k);
+                }
+            }
+        }
+    }
 }
 
 /// Area-average (box filter) downsampling from `w×h` to `tw×th`, exact for
@@ -1140,6 +1212,48 @@ mod tests {
         // Malformed bytes keep the image instead of failing.
         assert_eq!(run_image_job(b"not a job"), Outcome::Keep.encode());
         assert_eq!(run_image_job(&[]), Outcome::Keep.encode());
+    }
+
+    #[test]
+    fn jpeg_encoding_matches_the_crates_encode() {
+        // The one-type encoder gives exactly the bytes `Encoder::encode`
+        // did: gray, RGB, and CMYK passed as 255 − v (the old way).
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+        let mut seed = 0x2545_F491u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        };
+        for (w, h) in [(1, 1), (7, 3), (16, 16), (33, 9), (100, 37)] {
+            for quality in [40, 75, 92] {
+                for (comps, ct) in [
+                    (1, ColorType::Luma),
+                    (3, ColorType::Rgb),
+                    (4, ColorType::Cmyk),
+                ] {
+                    let px: Vec<u8> = (0..w * h * comps).map(|_| next()).collect();
+                    let mut want = Vec::new();
+                    let mut enc = Encoder::new(&mut want, quality);
+                    let data: Vec<u8> = if comps == 4 {
+                        enc.set_sampling_factor(SamplingFactor::R_4_4_4);
+                        px.iter().map(|v| !v).collect()
+                    } else {
+                        px.clone()
+                    };
+                    enc.encode(&data, w as u16, h as u16, ct).unwrap();
+                    assert_eq!(
+                        encode_jpeg(&px, w, h, comps, quality).unwrap(),
+                        want,
+                        "{comps} components, {w}×{h}, quality {quality}"
+                    );
+                }
+            }
+        }
+        // Too little data, or an unsupported component count: none.
+        assert_eq!(encode_jpeg(&[0; 5], 2, 3, 1, 90), None);
+        assert_eq!(encode_jpeg(&[0; 8], 2, 2, 2, 90), None);
     }
 
     #[test]

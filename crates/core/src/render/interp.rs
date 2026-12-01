@@ -188,6 +188,7 @@ pub(crate) fn run_page(
     sub_fonts: &FontSet,
     fonts: &mut FontCache,
     annotations: bool,
+    codecs: &crate::codecs::Codecs,
 ) -> Result<()> {
     let ops = parse(&page_content(doc, page));
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -197,6 +198,7 @@ pub(crate) fn run_page(
         active: HashSet::new(),
         fonts: std::mem::take(fonts),
         sub_fonts,
+        codecs,
         masks: Vec::new(),
         oc: OptionalContent::of(doc).map(Rc::new),
         hidden: 0,
@@ -314,6 +316,8 @@ struct Interp<'a> {
     fonts: HashMap<ObjId, Rc<RenderFont>>,
     /// Substitutes for fonts that aren't embedded (#116).
     sub_fonts: &'a FontSet,
+    /// Optional image decoders (D112).
+    codecs: &'a crate::codecs::Codecs,
     /// Soft masks drawn so far (#121).
     masks: MaskCache,
     /// The document's optional content (D95); `None` shows everything.
@@ -1188,6 +1192,7 @@ impl Interp<'_> {
                 active: self.active.clone(),
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
+                codecs: self.codecs,
                 masks: Vec::new(),
                 oc: self.oc.clone(),
                 hidden: 0,
@@ -1466,6 +1471,7 @@ impl Interp<'_> {
                 active: self.active.clone(),
                 fonts: std::mem::take(&mut self.fonts),
                 sub_fonts: self.sub_fonts,
+                codecs: self.codecs,
                 masks: Vec::new(),
                 oc: self.oc.clone(),
                 hidden: 0,
@@ -1572,7 +1578,15 @@ impl Interp<'_> {
         if gs.paint(false).is_none() && image::is_stencil(self.doc, dict, data) {
             return None;
         }
-        image::load(self.doc, dict, data, res, fit, self.dev.spare_bytes())
+        image::load(
+            self.doc,
+            dict,
+            data,
+            res,
+            fit,
+            self.dev.spare_bytes(),
+            self.codecs,
+        )
     }
 
     fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {
