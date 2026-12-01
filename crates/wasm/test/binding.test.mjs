@@ -1143,7 +1143,7 @@ test("addFont and drawText write wrapped text that extracts (#138)", () => {
   const data = (name) => readFileSync(new URL(`../../core/tests/data/${name}`, import.meta.url));
   using pdf = Pdf.open(corpus("classic.pdf"));
   const latin = pdf.addFont(data("text-latin.ttf"));
-  const cjk = pdf.addFont(data("text-cjk.ttc").buffer.slice(0), { index: 1 });
+  const cjk = pdf.addFont(new Uint8Array(data("text-cjk.ttc")).buffer, { index: 1 });
   assert.deepEqual(
     pdf.drawText(0, "Привет, Ωμέγα", [20, 20, 400, 60], { font: latin, size: 14, color: [0, 0, 1] }),
     { lines: 1, fits: true, missing: 0 },
