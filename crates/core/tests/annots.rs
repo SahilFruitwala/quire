@@ -431,3 +431,29 @@ fn a_cm_left_open_under_an_unbalanced_q_does_not_move_drawn_annotations() {
     let inside = dark(&d, [18, 118, 122, 182]) + dark(&d, [178, 118, 282, 182]);
     assert_eq!(all, inside);
 }
+
+#[test]
+fn a_hidden_layer_left_open_by_the_page_does_not_hide_drawn_annotations() {
+    // Marked content for a hidden optional content group, never closed; the
+    // page's fill inside it doesn't show.
+    let body = "/OC /oc1 BDC 0 0 300 200 re f";
+    let mut d = Document::open(
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R] /D <</OFF [5 0 R]>>>>>>",
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources <</Properties <</oc1 5 0 R>>>>>>",
+            &format!("<</Length {}>>\nstream\n{body}\nendstream", body.len()),
+            "<</Type /OCG /Name (hidden)>>",
+        ]),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(dark(&d, [0, 0, 300, 200]), 0);
+    let mut a = Annotation::new(AnnotKind::Square([20.0, 20.0, 120.0, 80.0]));
+    a.color = [0.0; 3];
+    a.fill = Some([0.0; 3]);
+    d.draw_annotation(0, &a).unwrap();
+    let d = reopen(&d);
+    assert!(dark(&d, [22, 122, 118, 178]) >= 96 * 56);
+    assert_eq!(dark(&d, [0, 0, 300, 200]), dark(&d, [18, 118, 122, 182]));
+}

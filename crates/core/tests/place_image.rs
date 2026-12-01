@@ -126,3 +126,49 @@ fn an_unbalanced_q_and_open_text_object_are_closed() {
     ]);
     assert_in_box(&doc);
 }
+
+/// A 300 × 200 page whose content opens marked content for a hidden
+/// optional content group, fills the page inside it, and never closes it.
+fn hidden_layer_left_open() -> Document {
+    let body = "/OC /oc1 BDC 0 0 300 200 re f";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Properties << /oc1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()),
+        "<< /Type /OCG /Name (hidden) >>".to_string(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    Document::open(out, OpenOptions::default()).unwrap()
+}
+
+#[test]
+fn a_hidden_layer_left_open_by_the_page_does_not_hide_the_image() {
+    let mut doc = hidden_layer_left_open();
+    // The layer is off: the page draws nothing.
+    assert_eq!(dark(&doc, Rect::new(0.0, 0.0, 300.0, 200.0)), 0);
+    doc.place_image(
+        0,
+        &black_png(10, 6),
+        Rect::new(20.0, 30.0, 120.0, 90.0),
+        &ImageStamp {
+            fit: ImageFit::Fill,
+            ..ImageStamp::default()
+        },
+    )
+    .unwrap();
+    assert_in_box(&reopen(&doc));
+}

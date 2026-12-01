@@ -1705,5 +1705,13 @@ Decided 2026-12-01. Amends D31 and D61; follows D123.
 - **Tests:** rendered with Quire's renderer, two squares drawn into content that leaves a bare `cm`, an unclosed `q` and an open `BT` both land in their rects, with nothing drawn outside them, and the second joins the first's wrap (three streams). It fails without the fix. The flatten test with an unbalanced `q` now checks that no `q` is open when the appearance is drawn. Before, it checked the old output, where the wrapper's `Q` closed the page's `q` instead.
 - **Size:** core WASM 2,011,101 → 2,012,224 bytes (+1.1 KB).
 
+## D125 — Appended drawings close marked content the page leaves open
+Decided 2026-12-01. Follows D123 and D124.
+- **Problem:** `content::closers`, which placed images (D123), redaction boxes and flattened annotations (D124) use to start from a clean state, closed open `q` levels and a text object but not marked content. A `BMC`/`BDC` left without its `EMC` kept everything appended after it inside the sequence. When that is `/OC … BDC`, the drawing became part of an optional content group and was hidden whenever the group is off.
+- **Fix:** `closers` tracks `q` and marked-content levels on one stack and closes them innermost first (`ET`, then `Q`s and `EMC`s), so the two kinds stay nested. A `Q` removes only its own `q`, not marked content opened inside it, because marked content isn't part of the graphics state; an `EMC` likewise removes only its own sequence. Stray `Q`s and `EMC`s are ignored, as readers do. `flattened_tail` accepts an `EMC` before the wrapper's `Q`, so a later flatten still reuses the wrap.
+- **Tests:** a unit test of `closers` (nesting, interleaving, stray closers). Rendered with Quire's renderer (which applies optional content, D95), a page that opens `/OC` marked content for a group that is off and fills itself inside it (drawing nothing) shows an image placed on it, and a square drawn into it, in their boxes only. Both fail without the fix.
+- **Gate:** the content overlay gate (D124); results pending the CI run.
+- **Size:** pending the CI run.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
