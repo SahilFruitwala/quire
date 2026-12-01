@@ -92,6 +92,11 @@ impl Dict {
         Some(self.0.remove(idx).1)
     }
 
+    /// Keep only the entries whose key `keep` accepts.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Name) -> bool) {
+        self.0.retain(|(k, _)| keep(k));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&Name, &Object)> {
         self.0.iter().map(|(k, v)| (k, v))
     }

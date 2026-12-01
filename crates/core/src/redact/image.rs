@@ -703,6 +703,7 @@ pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<
     let mut t = Target::of_page(doc, page)?;
     let report = image_pass(doc, &mut t, rects)?;
     if report != ImageRedaction::default() {
+        t.drop_unused(doc);
         doc.set_page_ops(page.id, &t.ops)?;
         set_resources(doc, page.id, t.res)?;
     }

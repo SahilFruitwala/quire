@@ -7,6 +7,8 @@
 //     the band, and Quire's own glyph boxes over the saved output (which
 //     reads the decoded content streams and forms);
 //   - qpdf --check finds no error the plain save doesn't have;
+//   - no XObject left in a page's resources undrawn that the plain save
+//     doesn't also have (an original keeps its unredacted data);
 //   - outside the band, pixels are unchanged (pixelmatch, small tolerance)
 //     on pages where only glyphs were removed or pixels painted. Glyphs
 //     that overlap the band go whole, so the compared area also leaves out
@@ -151,6 +153,9 @@ for (const path of files) {
   const reports = r.stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const problems = [];
   for (const rep of reports) if (rep.leaks) problems.push(`page ${rep.page}: ${rep.leaks} glyphs left in the band`);
+  // An original image or form left in the resources keeps its unredacted
+  // data in the file even though the page no longer draws it (D116).
+  for (const rep of reports) if (rep.undrawn) problems.push(`page ${rep.page}: ${rep.undrawn} XObjects left in the resources undrawn`);
   if (haveQpdf && qpdfErr(red) && !qpdfErr(base)) problems.push("qpdf --check fails");
   let a, b;
   try {

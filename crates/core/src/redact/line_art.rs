@@ -63,7 +63,10 @@ pub fn redact_line_art(
     let mut t = Target::of_page(doc, page)?;
     let report = line_art_pass(doc, &mut t, rects);
     if report != LineArtRedaction::default() {
+        // A removed shading's resource goes too (see `Target::drop_unused`).
+        t.drop_unused(doc);
         doc.set_page_ops(page.id, &t.ops)?;
+        super::set_resources(doc, page.id, t.res)?;
     }
     Ok(report)
 }
