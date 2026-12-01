@@ -19,7 +19,7 @@ use quire_pdf::{
     Bilevel, CidMaps, Codecs, FontSet, FontSlot, JpxImage, LabelStyle, PageLabelRange, PixelFormat,
     RenderCache, RenderOptions,
 };
-use quire_pdf::{EncryptMethod, Encryption, Permissions};
+use quire_pdf::{EncryptMethod, Encryption, ImposeOptions, PageBox, Permissions, Rect, Resize};
 use wasm_bindgen::prelude::*;
 
 /// Engine version string.
@@ -1190,6 +1190,94 @@ impl RawPdf {
     ) -> Result<(), JsValue> {
         let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
         self.doc_mut()?.delete_pages(&pages).map_err(js_err)
+    }
+
+    /// Set box `kind` (0 media, 1 crop, 2 bleed, 3 trim, 4 art) of the
+    /// selected pages (1-based `spec` or `list`) to `rect` (4 numbers,
+    /// default user space), or remove it when `rect` is absent (D121).
+    #[wasm_bindgen(js_name = setPageBox)]
+    pub fn set_page_box(
+        &mut self,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        kind: u8,
+        rect: Option<Vec<f64>>,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        let kind = match kind {
+            0 => PageBox::Media,
+            1 => PageBox::Crop,
+            2 => PageBox::Bleed,
+            3 => PageBox::Trim,
+            _ => PageBox::Art,
+        };
+        let rect = match rect.as_deref() {
+            None => None,
+            Some([a, b, c, d]) => Some(Rect::new(*a, *b, *c, *d)),
+            Some(_) => {
+                return Err(js_err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "a box is 4 numbers",
+                )));
+            }
+        };
+        self.doc_mut()?
+            .set_page_box(&pages, kind, rect)
+            .map_err(js_err)
+    }
+
+    /// Resize the selected pages (1-based `spec` or `list`) with their
+    /// content (D121): by `scale` when it is positive, else to `width` ×
+    /// `height` points as shown.
+    #[wasm_bindgen(js_name = resizePages)]
+    pub fn resize_pages(
+        &mut self,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        width: f64,
+        height: f64,
+        scale: f64,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        let size = if scale > 0.0 {
+            Resize::Scale(scale)
+        } else {
+            Resize::To(width, height)
+        };
+        self.doc_mut()?.resize_pages(&pages, size).map_err(js_err)
+    }
+
+    /// Impose the selected pages of `src` (1-based `spec` or `list`, all
+    /// when neither) onto `cols` × `rows` sheets, `width` × `height` points
+    /// or fitted to the first page (D121). Returns a new document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn impose(
+        src: &RawPdf,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        cols: u32,
+        rows: u32,
+        width: Option<f64>,
+        height: Option<f64>,
+        margin: f64,
+        gap: f64,
+    ) -> Result<RawPdf, JsValue> {
+        let pages = selection(&src.doc, spec, list)?;
+        let opts = ImposeOptions {
+            cols,
+            rows,
+            sheet: width.zip(height),
+            margin,
+            gap,
+        };
+        let out = quire_pdf::impose(&src.doc, pages.as_deref(), &opts).map_err(js_err)?;
+        let mut inherited: Vec<Warning> = src.inherited.iter().cloned().collect();
+        inherited.extend(src.doc.warnings());
+        Ok(RawPdf {
+            doc: Rc::new(out),
+            inherited: Rc::from(inherited),
+            render: RefCell::default(),
+        })
     }
 
     /// Insert a blank page so it becomes page index `at` (0-based,

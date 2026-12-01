@@ -150,6 +150,16 @@ export class Pdf implements Disposable {
    * Document JavaScript is dropped with a notice. The structure tree
    * (tagging) is kept, pruned to the selected pages.
    */
+  /**
+   * Lay pages of `pdf` onto sheets, `cols` × `rows` per sheet in reading
+   * order, each page scaled uniformly into its cell and centred as shown.
+   * Without `width`/`height`, each cell is the first page's size. Returns a
+   * new Pdf; `pdf` is unchanged. Each page becomes a form XObject on its
+   * sheet; outline entries and links lead to the sheet. Annotations, form
+   * fields and tagging aren't carried (warning `dropped-annotations` counts
+   * the annotations).
+   */
+  static impose(pdf: Pdf, opts?: { cols?: number; rows?: number; width?: number; height?: number; margin?: number; gap?: number; pages?: PageSelection }): Pdf;
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection; title?: string })[], opts?: MergeOptions): Pdf;
   /**
    * One page per image (JPEG or PNG), in order. JPEGs are embedded as they
@@ -291,6 +301,20 @@ export class Pdf implements Disposable {
    * appending).
    */
   insertBlankPage(at: number, opts?: { width: number; height: number }): void;
+  /**
+   * Set one box of the selected pages to `[x0, y0, x1, y1]` in default
+   * user space (as `pageInfo` reports), or remove it with `null` (not the
+   * media box; a removed crop box shows the media box).
+   */
+  setPageBox(pages: PageSelection, box: "media" | "crop" | "bleed" | "trim" | "art", rect: [number, number, number, number] | null): void;
+  /**
+   * Resize the selected pages with their content: to `width` × `height`
+   * points as shown (content scaled uniformly to fit and centred), or by
+   * `scale`. Annotations and the bleed, trim and art boxes move with the
+   * content; the crop box is dropped and `/UserUnit` folded into the scale.
+   * Destinations keep their old coordinates on the page.
+   */
+  resizePages(pages: PageSelection, size: { width: number; height: number } | { scale: number }): void;
   /**
    * Copy pages of `source` (1-based selection; all pages by default), in
    * the order given (repeats allowed), so the first becomes page `at` of

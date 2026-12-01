@@ -18,7 +18,7 @@ fn invalid(msg: impl Into<String>) -> Error {
 }
 
 /// The pages at 0-based `indices`, each once, in document order.
-fn selected(doc: &Document, indices: &[usize]) -> Result<Vec<Page>> {
+pub(crate) fn selected(doc: &Document, indices: &[usize]) -> Result<Vec<Page>> {
     let tree = doc.page_tree()?;
     let count = tree.pages.len();
     let mut set = BTreeSet::new();
@@ -41,7 +41,7 @@ fn selected(doc: &Document, indices: &[usize]) -> Result<Vec<Page>> {
 
 /// The page's own dictionary, or for a page whose object is missing (a
 /// blank stand-in, see the page-tree walk) the stand-in dictionary.
-fn own_dict(doc: &Document, page: &Page) -> Dict {
+pub(crate) fn own_dict(doc: &Document, page: &Page) -> Dict {
     match doc.get(page.id) {
         Ok(Object::Dict(d)) => d.clone(),
         _ => page.dict.clone(),
@@ -51,7 +51,7 @@ fn own_dict(doc: &Document, page: &Page) -> Dict {
 /// Give `pages` a new balanced page tree in the given order and point the
 /// catalog at it. Inherited attributes are copied onto each page, since
 /// the old intermediate nodes become unreachable and drop out of the save.
-fn rebuild_tree(doc: &mut Document, pages: &[Page]) -> Result<()> {
+pub(crate) fn rebuild_tree(doc: &mut Document, pages: &[Page]) -> Result<()> {
     let leaves: Vec<(ObjId, Dict)> = pages
         .iter()
         .map(|p| {

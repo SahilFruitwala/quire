@@ -128,6 +128,15 @@ pdf.insertPages(1, pdf, [5]);                        // duplicate page 5 as the 
 
 Reordering keeps page identity, so outline entries, links, named destinations and form widgets still point at the right pages.
 
+```js
+pdf.setPageBox("1-3", "crop", [36, 36, 576, 756]); // default user space, as pageInfo reports; null removes
+pdf.resizePages("1-3", { width: 595, height: 842 }); // as shown; content scaled to fit and centred
+pdf.resizePages([4], { scale: 0.5 });
+using sheets = Pdf.impose(pdf, { cols: 2, rows: 2, width: 842, height: 595, margin: 18, gap: 9 }); // 4-up on A4 landscape
+```
+
+`resizePages` moves annotations and the bleed, trim and art boxes with the content, drops the crop box and folds `/UserUnit` into the new size; destinations keep their old coordinates. `Pdf.impose` returns a new Pdf with each page drawn as a form XObject in its cell, scaled to fit as shown; outline entries and links lead to the sheet, and annotations, form fields and tagging aren't carried (`dropped-annotations` counts the annotations).
+
 `insertPages` copies pages, not documents: content, fonts and images come over once per call, and each copy gets its own annotations. The other document's outline, named destinations, attachments and tagging stay behind. Links to pages you didn't copy and form widgets are left out, with a warning (use `Pdf.merge` to combine forms). Duplicating pages within one Pdf shares their content instead of copying it.
 
 ### Merge, split, extract

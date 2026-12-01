@@ -2,9 +2,10 @@
 //! Page tree + merge on fuzzed input: never panics; merged output saves and
 //! reopens without reconstruction, with the expected page count. Then the
 //! input's pages are inserted into the merged document, and copied within
-//! it, with a blank page (D119): the same holds.
+//! it, with a blank page (D119), and the result resized and imposed 2 × 2
+//! (D121): the same holds.
 use libfuzzer_sys::fuzz_target;
-use quire_pdf::{Document, Limits, MergeInput, OpenOptions, SaveOptions, merge};
+use quire_pdf::{Document, ImposeOptions, Limits, MergeInput, OpenOptions, Resize, SaveOptions, impose, merge};
 
 fuzz_target!(|data: &[u8]| {
     let limits = Limits {
@@ -43,7 +44,18 @@ fuzz_target!(|data: &[u8]| {
     }
     assert_eq!(merged.pages().map(|p| p.len()).ok(), Some(count));
     let Ok(out) = merged.save(&SaveOptions::default()) else { return };
-    let back = Document::open(out, opts).unwrap_or_else(|e| panic!("edited output does not reopen: {e}"));
+    let back = Document::open(out, opts.clone()).unwrap_or_else(|e| panic!("edited output does not reopen: {e}"));
     assert!(!back.xref().reconstructed);
     assert_eq!(back.pages().map(|p| p.len()).ok(), Some(count));
+
+    // Resize and impose (D121): page counts hold and the output reopens.
+    let all: Vec<usize> = (0..count).collect();
+    let _ = merged.resize_pages(&all, Resize::Scale(0.5));
+    let opts2 = ImposeOptions { cols: 2, rows: 2, ..ImposeOptions::default() };
+    let Ok(sheets) = impose(&merged, None, &opts2) else { return };
+    assert_eq!(sheets.pages().map(|p| p.len()).ok(), Some(count.div_ceil(4)));
+    let Ok(out) = sheets.save(&SaveOptions::default()) else { return };
+    let back = Document::open(out, opts).unwrap_or_else(|e| panic!("imposed output does not reopen: {e}"));
+    assert!(!back.xref().reconstructed);
+    assert_eq!(back.pages().map(|p| p.len()).ok(), Some(count.div_ceil(4)));
 });
