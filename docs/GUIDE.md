@@ -119,9 +119,16 @@ pdf.rotate("1-2", 90);        // clockwise, added to current rotation; negative 
 pdf.deletePages([3, 5]);      // at least one page must remain
 pdf.reorder("3-1");           // must name every page exactly once: also [3, 1, 2]
 const info = pdf.pageInfo(0); // { mediaBox, cropBox, rotate, width, height, userUnit, … }
+
+pdf.insertBlankPage(1, { width: 595, height: 842 }); // becomes page 1; without a size, it copies the neighbour's
+pdf.insertPages(pdf.pageCount + 1, other);           // all of another Pdf's pages at the end
+pdf.insertPages(2, other, "3-4");                    // its pages 3-4 as pages 2-3
+pdf.insertPages(1, pdf, [5]);                        // duplicate page 5 as the new page 1
 ```
 
 Reordering keeps page identity, so outline entries, links, named destinations and form widgets still point at the right pages.
+
+`insertPages` copies pages, not documents: content, fonts and images come over once per call, and each copy gets its own annotations. The other document's outline, named destinations, attachments and tagging stay behind. Links to pages you didn't copy and form widgets are left out, with a warning (use `Pdf.merge` to combine forms). Duplicating pages within one Pdf shares their content instead of copying it.
 
 ### Merge, split, extract
 

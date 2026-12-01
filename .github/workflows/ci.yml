@@ -108,6 +108,9 @@ jobs:
       - name: Encryption gate (D118)
         run: node encrypt.mjs
         working-directory: tests/harness
+      - name: Page insertion gate (D119)
+        run: node pages.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

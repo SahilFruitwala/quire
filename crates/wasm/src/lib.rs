@@ -1192,6 +1192,56 @@ impl RawPdf {
         self.doc_mut()?.delete_pages(&pages).map_err(js_err)
     }
 
+    /// Insert a blank page so it becomes page index `at` (0-based,
+    /// `0..=count`) (D119). Without `width` and `height`, it takes the
+    /// displayed size of the page it goes before (the last when appending).
+    #[wasm_bindgen(js_name = insertBlankPage)]
+    pub fn insert_blank_page(
+        &mut self,
+        at: u32,
+        width: Option<f64>,
+        height: Option<f64>,
+    ) -> Result<(), JsValue> {
+        let size = width.zip(height);
+        self.doc_mut()?
+            .insert_blank_page(at as usize, size)
+            .map_err(js_err)
+    }
+
+    /// Copy the selected pages of `src` (1-based `spec` or `list`), in that
+    /// order, so the first becomes page index `at` (0-based) (D119). `src`
+    /// must be another document.
+    #[wasm_bindgen(js_name = insertPagesFrom)]
+    pub fn insert_pages_from(
+        &mut self,
+        at: u32,
+        src: &RawPdf,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&src.doc, spec, list)?.ok_or_else(no_pages)?;
+        let src = Rc::clone(&src.doc);
+        self.doc_mut()?
+            .insert_pages_from(at as usize, &src, &pages)
+            .map_err(js_err)
+    }
+
+    /// Copy the selected pages of this document (1-based `spec` or `list`),
+    /// in that order, so the first becomes page index `at` (0-based, counted
+    /// before the copy) (D119).
+    #[wasm_bindgen(js_name = copyPages)]
+    pub fn copy_pages(
+        &mut self,
+        at: u32,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+    ) -> Result<(), JsValue> {
+        let pages = selection(&self.doc, spec, list)?.ok_or_else(no_pages)?;
+        self.doc_mut()?
+            .copy_pages(at as usize, &pages)
+            .map_err(js_err)
+    }
+
     /// Geometry of page `page` (0-based, #110): media, crop, bleed, trim
     /// and art boxes (4 numbers each), then rotate, user unit, displayed
     /// width and height.

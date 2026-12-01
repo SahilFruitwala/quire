@@ -1,6 +1,8 @@
 #![no_main]
 //! Page tree + merge on fuzzed input: never panics; merged output saves and
-//! reopens without reconstruction, with the expected page count.
+//! reopens without reconstruction, with the expected page count. Then the
+//! input's pages are inserted into the merged document, and copied within
+//! it, with a blank page (D119): the same holds.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, Limits, MergeInput, OpenOptions, SaveOptions, merge};
 
@@ -22,9 +24,26 @@ fuzz_target!(|data: &[u8]| {
         MergeInput { doc: &doc, pages: None },
         MergeInput { doc: &doc, pages: Some(&reversed) },
     ];
-    let Ok(merged) = merge(&inputs) else { return };
+    let Ok(mut merged) = merge(&inputs) else { return };
     let Ok(out) = merged.save(&SaveOptions::default()) else { return };
-    let back = Document::open(out, opts).unwrap_or_else(|e| panic!("merged output does not reopen: {e}"));
+    let back = Document::open(out, opts.clone()).unwrap_or_else(|e| panic!("merged output does not reopen: {e}"));
     assert!(!back.xref().reconstructed);
     assert_eq!(back.pages().map(|p| p.len()).ok(), Some(2 * n));
+
+    // Insert and copy pages (D119); each call adds its pages or fails.
+    let mut count = 2 * n;
+    if merged.insert_pages_from(n, &doc, &reversed).is_ok() {
+        count += n;
+    }
+    if merged.copy_pages(0, &reversed).is_ok() {
+        count += n;
+    }
+    if merged.insert_blank_page(count, None).is_ok() {
+        count += 1;
+    }
+    assert_eq!(merged.pages().map(|p| p.len()).ok(), Some(count));
+    let Ok(out) = merged.save(&SaveOptions::default()) else { return };
+    let back = Document::open(out, opts).unwrap_or_else(|e| panic!("edited output does not reopen: {e}"));
+    assert!(!back.xref().reconstructed);
+    assert_eq!(back.pages().map(|p| p.len()).ok(), Some(count));
 });

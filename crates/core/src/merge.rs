@@ -123,7 +123,15 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         let first_page = page_ids.first().copied();
         let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
         let splan = structure::plan(&mut copier, &mut out, &selected, &page_ids, &mut tagged)?;
+        let first_leaf = leaves.len();
+        let mut seen = BTreeSet::new();
         for (page, new_id) in selected.iter().zip(page_ids) {
+            // A page selected twice: each copy gets its own annotations
+            // (they belong to one page, /P). Widgets stay shared, since a
+            // field lists each widget once.
+            if !seen.insert(page.id) {
+                copier.forget_markup();
+            }
             let mut dict = copier.page_dict(page, &mut out)?;
             if let Some(k) = splan.as_ref().and_then(|p| p.page_keys.get(&new_id)) {
                 dict.insert(Name::from("StructParents"), Object::Integer(*k));
@@ -131,6 +139,10 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
             leaves.push((new_id, dict));
         }
         copier.drain(&mut out)?;
+        // /P names a page's first copy; point each annotation at its own.
+        for (page, dict) in leaves.get(first_leaf..).unwrap_or_default() {
+            set_owner(&mut out, dict, *page);
+        }
         if let Some(plan) = &plan {
             form::collect(&mut copier, &mut out, plan, &mut acro)?;
             if plan.renamed > 0 {
@@ -454,7 +466,7 @@ fn out_array(out: &Document, o: Option<&Object>) -> Vec<Object> {
 /// base and later inputs add to its `/ON`, `/OFF`, `/Order`, `/RBGroups` and
 /// `/Locked`, with OFF/ON derived from their own `/BaseState` when it differs.
 /// Alternate configurations (`/Configs`) are not carried.
-fn merge_oc(acc: &mut Option<Dict>, out: &Document, copied: &Object) {
+pub(crate) fn merge_oc(acc: &mut Option<Dict>, out: &Document, copied: &Object) {
     let Some(props) = out_dict(out, copied) else {
         return;
     };
@@ -641,25 +653,60 @@ pub(crate) fn build_tree_at(
     Ok(())
 }
 
-fn is_annotation(o: Result<&Object>) -> bool {
+pub(crate) fn is_annotation(o: Result<&Object>) -> bool {
     matches!(o, Ok(Object::Dict(d)) if d.get(b"Rect").is_some() && d.get(b"Subtype").is_some())
 }
 
-/// Deep copy from one source document into the output.
-struct Copier<'s> {
+/// An annotation other than a form widget.
+pub(crate) fn is_markup(o: Result<&Object>) -> bool {
+    match o {
+        Ok(Object::Dict(d)) => {
+            d.get(b"Rect").is_some()
+                && d.get(b"Subtype")
+                    .is_some_and(|t| t.as_name() != Some(b"Widget"))
+        }
+        _ => false,
+    }
+}
+
+/// Point `/P` of each annotation (other than widgets) in the page
+/// dictionary `dict` at `page`.
+pub(crate) fn set_owner(out: &mut Document, dict: &Dict, page: ObjId) {
+    let Some(Object::Array(annots)) = dict.get(b"Annots") else {
+        return;
+    };
+    for a in annots {
+        let Object::Ref(aid) = a else { continue };
+        let Ok(o) = out.get(*aid) else { continue };
+        if !is_markup(Ok(o)) {
+            continue;
+        }
+        if let Object::Dict(d) = o
+            && d.get(b"P").is_some_and(|p| *p != Object::Ref(page))
+        {
+            let mut d = d.clone();
+            d.insert(Name::from("P"), Object::Ref(page));
+            out.set(*aid, Object::Dict(d));
+        }
+    }
+}
+
+/// Deep copy from one source document into the output (also used by
+/// [`Document::insert_pages_from`], D119).
+pub(crate) struct Copier<'s> {
     src: &'s Document,
     /// Every page-tree node of the source (never followed).
     tree_nodes: &'s BTreeSet<ObjId>,
     /// Selected source page → its (first) copy.
-    page_map: BTreeMap<ObjId, ObjId>,
+    pub(crate) page_map: BTreeMap<ObjId, ObjId>,
     /// Source object → output object, for everything else.
-    map: BTreeMap<ObjId, ObjId>,
+    pub(crate) map: BTreeMap<ObjId, ObjId>,
     /// Allocated but not yet filled.
     queue: VecDeque<(ObjId, ObjId)>,
-    dropped_links: usize,
-    dropped_widgets: usize,
+    pub(crate) dropped_links: usize,
+    pub(crate) dropped_widgets: usize,
     /// Named destinations of the source (D24), as explicit arrays.
-    names: BTreeMap<Vec<u8>, Vec<Object>>,
+    pub(crate) names: BTreeMap<Vec<u8>, Vec<Object>>,
     /// Source objects written with a different value (links whose
     /// destination was made explicit).
     overrides: BTreeMap<ObjId, Object>,
@@ -676,7 +723,7 @@ struct Copier<'s> {
 }
 
 impl<'s> Copier<'s> {
-    fn new(src: &'s Document, tree_nodes: &'s BTreeSet<ObjId>) -> Self {
+    pub(crate) fn new(src: &'s Document, tree_nodes: &'s BTreeSet<ObjId>) -> Self {
         Copier {
             src,
             tree_nodes,
@@ -697,7 +744,7 @@ impl<'s> Copier<'s> {
 
     /// The output dictionary for a page: flattened, `/Parent` and
     /// tagging/thread keys removed, annotations filtered.
-    fn page_dict(&mut self, page: &Page, out: &mut Document) -> Result<Dict> {
+    pub(crate) fn page_dict(&mut self, page: &Page, out: &mut Document) -> Result<Dict> {
         let mut d = page.dict.clone();
         for key in [&b"Parent"[..], b"StructParents", b"B", b"PieceInfo"] {
             d.remove(key);
@@ -777,7 +824,7 @@ impl<'s> Copier<'s> {
     }
 
     /// Copy a value, allocating output objects for references it reaches.
-    fn copy(&mut self, v: &Object, out: &mut Document) -> Result<Object> {
+    pub(crate) fn copy(&mut self, v: &Object, out: &mut Document) -> Result<Object> {
         Ok(match v {
             Object::Ref(id) => self.copy_ref(*id, out)?,
             Object::Array(a) => {
@@ -847,9 +894,26 @@ impl<'s> Copier<'s> {
         Ok(Object::Ref(new))
     }
 
+    /// Forget the copies of annotations other than widgets, so the next
+    /// page that reaches them gets its own; returns the forgotten copies.
+    /// (Rebuilt with `extend`: `BTreeMap::retain` costs WASM size, D119.)
+    pub(crate) fn forget_markup(&mut self) -> Vec<ObjId> {
+        let mut forgotten = Vec::new();
+        let old = std::mem::take(&mut self.map);
+        let src = self.src;
+        self.map.extend(old.into_iter().filter(|(o, n)| {
+            let keep = !is_markup(src.get(*o));
+            if !keep {
+                forgotten.push(*n);
+            }
+            keep
+        }));
+        forgotten
+    }
+
     /// Fill every allocated object (iterative, so deep graphs can't
     /// overflow the stack through references).
-    fn drain(&mut self, out: &mut Document) -> Result<()> {
+    pub(crate) fn drain(&mut self, out: &mut Document) -> Result<()> {
         while let Some((old, new)) = self.queue.pop_front() {
             let mut obj = match self.overrides.get(&old) {
                 Some(o) => o.clone(),

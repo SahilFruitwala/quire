@@ -285,6 +285,25 @@ export class Pdf implements Disposable {
    */
   reorder(order: PageSelection): void;
   /**
+   * Insert a blank page so it becomes page `at` (1-based; `pageCount + 1`
+   * appends). Width and height in points (3–14,400); without them the page
+   * takes the displayed size of the page it goes before (the last when
+   * appending).
+   */
+  insertBlankPage(at: number, opts?: { width: number; height: number }): void;
+  /**
+   * Copy pages of `source` (1-based selection; all pages by default), in
+   * the order given (repeats allowed), so the first becomes page `at` of
+   * this document (1-based; `pageCount + 1` appends). Content, fonts and
+   * images are copied once per call and shared by the copies; each copy
+   * gets its own annotations. Only pages come over: the source's outline,
+   * named destinations, attachments and tagging stay behind. Links to pages
+   * not copied and form widgets are left out, with a warning.
+   * `source` may be this Pdf, to duplicate pages: copies then share the
+   * originals' content and resources.
+   */
+  insertPages(at: number, source: Pdf, pages?: PageSelection): void;
+  /**
    * Sign (PAdES B-B, or B-T with `timestamp`) as an incremental update, so
    * earlier signatures stay valid. Resolves to the signed file; this Pdf is
    * unchanged. Throws `unsupported` for encrypted or repaired files, which
