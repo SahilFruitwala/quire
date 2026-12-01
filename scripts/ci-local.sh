@@ -70,7 +70,7 @@ setup_qpdf() {
   fi
   step "install qpdf $QPDF_VERSION"
   rm -rf "$tools/qpdf" && mkdir -p "$tools/qpdf"
-  curl -fsSL --retry 4 --retry-all-errorso "$tools/qpdf.zip" "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}-bin-linux-x86_64.zip"
+  curl -fsSL --retry 4 --retry-all-errors -o "$tools/qpdf.zip" "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}-bin-linux-x86_64.zip"
   unzip -q "$tools/qpdf.zip" -d "$tools/qpdf" && rm "$tools/qpdf.zip"
   ln -sf "$(find "$tools/qpdf" -type f -name qpdf -path '*/bin/*' | head -1)" "$tools/bin/qpdf"
 }
