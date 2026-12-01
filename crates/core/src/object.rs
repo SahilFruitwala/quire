@@ -36,6 +36,7 @@ impl fmt::Debug for Name {
 }
 
 impl From<&str> for Name {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn from(s: &str) -> Self {
         Name(s.as_bytes().into())
     }
@@ -57,6 +58,7 @@ impl Dict {
         Dict(Vec::new())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn get(&self, key: &[u8]) -> Option<&Object> {
         self.0
             .iter()
@@ -64,6 +66,7 @@ impl Dict {
             .map(|(_, v)| v)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Object> {
         self.0
             .iter_mut()
@@ -72,6 +75,7 @@ impl Dict {
     }
 
     /// Insert or replace. Returns the previous value if the key existed.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn insert(&mut self, key: Name, value: Object) -> Option<Object> {
         match self.get_mut(key.as_bytes()) {
             Some(slot) => Some(std::mem::replace(slot, value)),
@@ -87,6 +91,7 @@ impl Dict {
         self.0.push((key, value));
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn remove(&mut self, key: &[u8]) -> Option<Object> {
         let idx = self.0.iter().position(|(k, _)| k.as_bytes() == key)?;
         Some(self.0.remove(idx).1)
