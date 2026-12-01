@@ -299,8 +299,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = quire_pdf::jbig2::decode(&stream, None);
     }
     let _ = quire_pdf::jbig2::decode(data, Some(data));
-    for palette in [true, false] {
-        let _ = quire_pdf::jpx::decode(data, &quire_pdf::JpxOptions { palette });
+    for (palette, scale) in [(true, 1), (false, 1), (true, 4)] {
+        let _ = quire_pdf::jpx::decode(data, &quire_pdf::JpxOptions { palette, scale });
     }
     for dict in IMAGE_DICTS {
         if let Ok(doc) = Document::open(image_page(data, dict), OpenOptions::default()) {

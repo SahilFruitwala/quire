@@ -202,9 +202,13 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
     if last == b"JPXDecode" {
         // An Indexed colour space in the dictionary looks the samples up
         // itself, so the image's own palette isn't applied (§7.4.9).
-        let img = src
-            .codecs
-            .jpx(&jpeg_data, &crate::codecs::JpxOptions { palette: !indexed })?;
+        let img = src.codecs.jpx(
+            &jpeg_data,
+            &crate::codecs::JpxOptions {
+                palette: !indexed,
+                scale,
+            },
+        )?;
         let n = img.channels;
         let per = n.checked_add(usize::from(img.alpha))?;
         if img.width == 0

@@ -16,7 +16,16 @@ fn main() {
     };
     let data = std::fs::read(input).expect("read input");
     let t = std::time::Instant::now();
-    let Some(img) = quire_pdf::jpx::decode(&data, &quire_pdf::JpxOptions { palette: true }) else {
+    let Some(img) = quire_pdf::jpx::decode(
+        &data,
+        &quire_pdf::JpxOptions {
+            scale: std::env::var("SCALE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1),
+            ..quire_pdf::JpxOptions::FULL
+        },
+    ) else {
         eprintln!("{input}: not decoded");
         std::process::exit(1);
     };

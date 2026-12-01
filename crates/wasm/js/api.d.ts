@@ -574,8 +574,9 @@ export interface Codecs {
    * JPEG 2000 data to width and height (u32 LE), channels, alpha (0/1), colour space
    * (0 gray, 1 RGB, 2 CMYK, 3 ICC, 4 unknown), the ICC profile's length (u32 LE) and
    * bytes, then 8-bit samples; or undefined. `palette`: apply the image's own palette.
+   * `scale` (1, 2, 4 or 8; default 1): decode at about 1/scale size where the data allows.
    */
-  jpx?(data: Uint8Array, palette: boolean): Uint8Array | undefined;
+  jpx?(data: Uint8Array, palette: boolean, scale?: number): Uint8Array | undefined;
 }
 /**
  * Use the optional codecs module's decoders (D68, D112, D113): pages then

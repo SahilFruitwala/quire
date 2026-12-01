@@ -655,6 +655,10 @@ test("JPEG 2000 images draw with the codecs module registered (D113)", async () 
     const out = codecs.jpx(jp2, true);
     assert.deepEqual(Array.from(out.subarray(0, 15)), [16, 0, 0, 0, 8, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0]);
     assert.equal(out.length, 15 + 16 * 8 * 3);
+    // At half size where asked (D114): 8 × 4.
+    const half = codecs.jpx(jp2, true, 2);
+    assert.deepEqual(Array.from(half.subarray(0, 8)), [8, 0, 0, 0, 4, 0, 0, 0]);
+    assert.equal(half.length, 15 + 8 * 4 * 3);
     assert.equal(codecs.jpx(new Uint8Array([1, 2, 3]), true), undefined);
   } finally {
     clearCodecs();

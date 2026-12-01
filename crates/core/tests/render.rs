@@ -839,6 +839,63 @@ fn jpx_images_decode() {
 }
 
 #[test]
+fn reduced_jpx_images_decode_at_lower_resolution() {
+    use std::sync::{Arc, Mutex};
+    // A caller's decoder is asked for 1/scale of an image drawn reduced
+    // (D114), and whatever size it returns is drawn over the image's area.
+    let d = image_doc("/Width 1600 /Height 800", "/JPXDecode", b"J2K", &[]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut o = RenderOptions::default();
+    let log = Arc::clone(&seen);
+    o.codecs = Codecs::none().with_jpx(move |_, opts| {
+        log.lock().unwrap().push(opts.scale);
+        Some(quire_pdf::JpxImage {
+            width: 2,
+            height: 1,
+            channels: 1,
+            alpha: false,
+            space: quire_pdf::JpxSpace::Gray,
+            data: vec![0, 255],
+        })
+    });
+    let p = d.render_page(0, &o).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [8]);
+    assert_eq!(px(&p, 20, 25), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 255, 255]);
+    // Drawn at about its own size: full size.
+    seen.lock().unwrap().clear();
+    let d = image_doc("/Width 16 /Height 8", "/JPXDecode", b"J2K", &[]);
+    d.render_page(0, &o).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1]);
+
+    #[cfg(feature = "jpx")]
+    {
+        use quire_pdf::JpxOptions;
+        // The built-in decoder drops a resolution level for scale 2.
+        let half = JpxOptions {
+            scale: 2,
+            ..JpxOptions::FULL
+        };
+        let img = quire_pdf::jpx::decode(&jpx("jpx-rgb.jp2"), &half).unwrap();
+        assert_eq!((img.width, img.height, img.channels), (8, 4, 3));
+        assert!(
+            img.data[0] > 240 && img.data[2] < 15,
+            "{:?}",
+            &img.data[..3]
+        );
+        let last = img.data.len() - 3;
+        assert!(img.data[last + 2] > 240 && img.data[last] < 15);
+        // Palette indices can't be averaged: always full size.
+        let indices = JpxOptions {
+            palette: false,
+            scale: 2,
+        };
+        let img = quire_pdf::jpx::decode(&jpx("jpx-index.j2k"), &indices).unwrap();
+        assert_eq!((img.width, img.height), (16, 8));
+    }
+}
+
+#[test]
 fn large_images_are_reduced_and_smoothed() {
     // A 400 × 200 1-bit checkerboard drawn 100 × 50: averages to mid gray.
     let mut data = Vec::new();

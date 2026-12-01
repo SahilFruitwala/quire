@@ -50,7 +50,7 @@ extern "C" {
     fn js_jbig2(data: &[u8], globals: &[u8]) -> Option<Vec<u8>>;
     /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
     #[wasm_bindgen(js_name = jpxDecode)]
-    fn js_jpx(data: &[u8], palette: bool) -> Option<Vec<u8>>;
+    fn js_jpx(data: &[u8], palette: bool, scale: u32) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -69,7 +69,10 @@ pub fn set_jpx_codec(on: bool) {
 fn codecs() -> Codecs {
     let mut c = Codecs::none();
     if JPX.with(std::cell::Cell::get) {
-        c = c.with_jpx(|data, opts| JpxImage::from_bytes(&js_jpx(data, opts.palette)?));
+        c = c.with_jpx(|data, opts| {
+            let scale = u32::try_from(opts.scale).unwrap_or(1);
+            JpxImage::from_bytes(&js_jpx(data, opts.palette, scale)?)
+        });
     }
     if !JBIG2.with(std::cell::Cell::get) {
         return c;
