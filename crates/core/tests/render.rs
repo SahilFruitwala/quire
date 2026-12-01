@@ -7,7 +7,9 @@
     clippy::cast_possible_truncation
 )]
 
-use quire_pdf::{Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderOptions};
+use quire_pdf::{
+    Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderOptions,
+};
 
 fn build(bodies: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -672,6 +674,168 @@ fn jpeg_images_decode() {
     let (l, r) = (px(&p, 20, 25), px(&p, 80, 25));
     assert!(l[0] > 240 && l[2] < 20, "{l:?}");
     assert!(r[2] > 240 && r[0] < 20, "{r:?}");
+}
+
+/// A JBIG2 stream (T.88 embedded organisation): page information, an
+/// 8 × 2 MMR generic region black at x 0–3 in both rows, end of page.
+fn jbig2_mmr() -> Vec<u8> {
+    let mut s = Vec::new();
+    // Segment 0: page information, 19 bytes.
+    s.extend([0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19]);
+    s.extend([0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Segment 1: immediate generic region, MMR, 21 bytes.
+    s.extend([0, 0, 0, 1, 38, 0, 1, 0, 0, 0, 21]);
+    s.extend([0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    s.extend([0x26, 0xAF, 0xC0]);
+    // Segment 2: end of page.
+    s.extend([0, 0, 0, 2, 49, 0, 1, 0, 0, 0, 0]);
+    s
+}
+
+#[test]
+fn jbig2_images_decode() {
+    let dict = "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1";
+    // Built in (the `jbig2` feature): the left half is black.
+    #[cfg(feature = "jbig2")]
+    {
+        let d = image_doc(dict, "/JBIG2Decode", &jbig2_mmr(), &[]);
+        let p = render(&d);
+        assert!(px(&p, 20, 25)[0] < 20, "{:?}", px(&p, 20, 25));
+        assert!(px(&p, 80, 25)[0] > 235, "{:?}", px(&p, 80, 25));
+    }
+    // Without a decoder the image isn't drawn. (A new document: the
+    // first keeps the image it decoded, D73.)
+    let d = image_doc(dict, "/JBIG2Decode", &jbig2_mmr(), &[]);
+    let mut o = RenderOptions::default();
+    o.codecs = Codecs::none();
+    assert!(!o.codecs.has_jbig2());
+    let p = d.render_page(0, &o).unwrap();
+    assert!(px(&p, 20, 25)[0] > 235, "{:?}", px(&p, 20, 25));
+    // A decoder of the caller's own gets the data after the filters
+    // ahead of JBIG2Decode, and `/JBIG2Globals` decoded. Its 2 × 1
+    // image is black on the left; the sizes in the dictionary don't
+    // matter.
+    let globals = stream("/Filter /AHx", "474C4F42414C53>");
+    let d = image_doc(
+        &format!("{dict} /DecodeParms [null <</JBIG2Globals 6 0 R>>]"),
+        "/JBIG2Decode",
+        b"DATA",
+        &[globals],
+    );
+    o.codecs = Codecs::none().with_jbig2(|data, globals| {
+        (data == b"DATA" && globals == b"GLOBALS").then(|| Bilevel {
+            width: 2,
+            height: 1,
+            data: vec![0x40],
+        })
+    });
+    let p = d.render_page(0, &o).unwrap();
+    assert!(px(&p, 20, 25)[0] < 20, "{:?}", px(&p, 20, 25));
+    assert!(px(&p, 80, 25)[0] > 235, "{:?}", px(&p, 80, 25));
+    // Too little data for the size it gives: not drawn.
+    let d = image_doc(
+        &format!("{dict} /DecodeParms [null <</JBIG2Globals 6 0 R>>]"),
+        "/JBIG2Decode",
+        b"DATA",
+        &[stream("", "")],
+    );
+    o.codecs = Codecs::none().with_jbig2(|_, _| {
+        Some(Bilevel {
+            width: 64,
+            height: 64,
+            data: vec![0; 8],
+        })
+    });
+    let p = d.render_page(0, &o).unwrap();
+    assert!(px(&p, 20, 25)[0] > 235);
+    // The built-in decoder is shared, so defaults compare equal.
+    assert_eq!(Codecs::default(), Codecs::builtin());
+    assert_eq!(Codecs::default().has_jbig2(), cfg!(feature = "jbig2"));
+}
+
+/// A JPEG 2000 fixture from `tests/data` (written losslessly by Pillow
+/// with OpenJPEG, black box, D7): `jpx-rgb.jp2` 16 × 8 red then blue,
+/// `jpx-rgba.jp2` green, transparent on the right half, `jpx-index.j2k`
+/// a bare codestream, gray 0 then 1.
+fn jpx(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+#[test]
+fn jpx_images_decode() {
+    let none = || {
+        let mut o = RenderOptions::default();
+        o.codecs = Codecs::none();
+        o
+    };
+    // The colour space from the JP2 header when the dictionary has none;
+    // the dictionary's /Decode is ignored (§8.9.5.2).
+    let dict = "/Width 16 /Height 8 /Decode [1 0 1 0 1 0]";
+    #[cfg(feature = "jpx")]
+    {
+        let d = image_doc(dict, "/JPXDecode", &jpx("jpx-rgb.jp2"), &[]);
+        let p = render(&d);
+        let (l, r) = (px(&p, 20, 25), px(&p, 80, 25));
+        assert!(l[0] > 240 && l[2] < 15, "{l:?}");
+        assert!(r[2] > 240 && r[0] < 15, "{r:?}");
+        // /SMaskInData 1: the alpha channel is the soft mask.
+        let d = image_doc(
+            "/Width 16 /Height 8 /SMaskInData 1",
+            "/JPXDecode",
+            &jpx("jpx-rgba.jp2"),
+            &[],
+        );
+        let p = render(&d);
+        let (l, r) = (px(&p, 20, 25), px(&p, 80, 25));
+        assert!(l[1] > 100 && l[0] < 20, "{l:?}");
+        assert_eq!(r, [255, 255, 255, 255]);
+        // Without /SMaskInData the alpha is ignored.
+        let d = image_doc(
+            "/Width 16 /Height 8",
+            "/JPXDecode",
+            &jpx("jpx-rgba.jp2"),
+            &[],
+        );
+        let r = px(&render(&d), 80, 25);
+        assert!(r[1] > 100 && r[0] < 20, "{r:?}");
+        // An Indexed colour space looks up the samples as indices.
+        let d = image_doc(
+            "/Width 16 /Height 8 /ColorSpace [/Indexed /DeviceRGB 1 <00ff00ff00ff>]",
+            "/JPXDecode",
+            &jpx("jpx-index.j2k"),
+            &[],
+        );
+        let p = render(&d);
+        assert_eq!(px(&p, 20, 25), [0, 255, 0, 255]);
+        assert_eq!(px(&p, 80, 25), [255, 0, 255, 255]);
+        // Damaged data draws nothing.
+        let mut bad = jpx("jpx-rgb.jp2");
+        bad.truncate(60);
+        let d = image_doc(dict, "/JPXDecode", &bad, &[]);
+        assert_eq!(px(&render(&d), 20, 25), [255, 255, 255, 255]);
+    }
+    // Without a decoder: not drawn.
+    let d = image_doc(dict, "/JPXDecode", &jpx("jpx-rgb.jp2"), &[]);
+    let p = d.render_page(0, &none()).unwrap();
+    assert_eq!(px(&p, 20, 25), [255, 255, 255, 255]);
+    // A caller's decoder: told to resolve the palette unless the
+    // dictionary is Indexed, and given the data after earlier filters.
+    let d = image_doc("/Width 2 /Height 1", "/JPXDecode", b"J2K", &[]);
+    let mut o = none();
+    o.codecs = Codecs::none().with_jpx(|data, opts| {
+        (data == b"J2K" && opts.palette).then(|| quire_pdf::JpxImage {
+            width: 2,
+            height: 1,
+            channels: 1,
+            alpha: false,
+            space: quire_pdf::JpxSpace::Gray,
+            data: vec![0, 255],
+        })
+    });
+    let p = d.render_page(0, &o).unwrap();
+    assert_eq!(px(&p, 20, 25), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 255, 255]);
+    assert_eq!(Codecs::default().has_jpx(), cfg!(feature = "jpx"));
 }
 
 #[test]

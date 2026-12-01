@@ -4,7 +4,8 @@
 //! as an embedded font program of each kind (so the TrueType, CFF and
 //! Type 1 parsers and charstring interpreters see it), as a substitute font
 //! for fonts that aren't embedded (#116), as image data under several
-//! image dictionaries (#117), as mesh shading data, PostScript functions
+//! image dictionaries (#117), as JPEG 2000 data (D113), as JBIG2 data in streams built around it
+//! (D112), as mesh shading data, PostScript functions
 //! and tiling pattern content (#120), as an ICC profile (#119), and as a
 //! whole document whose first page is rendered.
 use libfuzzer_sys::fuzz_target;
@@ -89,7 +90,82 @@ const IMAGE_DICTS: &[&str] = &[
     "/Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K -1 /Columns 40 /Rows 30>>",
     "/Width 1728 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms <</K 0 /Columns 1728 /EncodedByteAlign true /BlackIs1 true>>",
     "/Width 17 /Height 50 /ImageMask true /Filter /CCITTFaxDecode /DecodeParms <</K 4 /Columns 17>>",
+    // JPEG 2000 data (D113): its own colour space with its alpha, and
+    // indices for an Indexed space.
+    "/Width 9 /Height 7 /SMaskInData 1 /Filter /JPXDecode",
+    "/Width 9 /Height 7 /ColorSpace [/Indexed /DeviceRGB 1 <ff000000ff00>] /Filter /JPXDecode",
+    // JBIG2 data (D112), on its own and as its own globals.
+    "/Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+    "/Width 40 /Height 30 /ImageMask true /Filter /JBIG2Decode /DecodeParms <</JBIG2Globals 6 0 R>>",
 ];
+
+/// A JBIG2 segment: header (short forms, page 1) and data.
+fn segment(number: u8, kind: u8, refs: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s = vec![0, 0, 0, number, kind, (refs.len() as u8) << 5];
+    s.extend_from_slice(refs);
+    s.push(1);
+    s.extend((data.len() as u32).to_be_bytes());
+    s.extend_from_slice(data);
+    s
+}
+
+/// JBIG2 streams with the input as the coded data of each kind of region
+/// (D112): page information, then a generic region (arithmetic, each
+/// template, with and without TPGDON; MMR), or a symbol dictionary
+/// (plain, and with refinement and aggregation) and a text region using
+/// it, its coded data split from the input at its first byte.
+fn jbig2_streams(data: &[u8]) -> Vec<Vec<u8>> {
+    let page = |w: u32, h: u32| {
+        let mut d = Vec::new();
+        for v in [w, h, 0, 0] {
+            d.extend(v.to_be_bytes());
+        }
+        d.extend([0, 0, 0]);
+        segment(0, 48, &[], &d)
+    };
+    let region = |w: u32, h: u32, x: u32, y: u32| {
+        let mut d = Vec::new();
+        for v in [w, h, x, y] {
+            d.extend(v.to_be_bytes());
+        }
+        d.push(0);
+        d
+    };
+    let mut out = Vec::new();
+    for flags in [0u8, 0x08, 0x02, 0x0A, 0x04, 0x06, 0x01] {
+        let mut d = region(60, 40, 2, 3);
+        d.push(flags);
+        if flags & 1 == 0 {
+            let at: &[u8] = if flags & 6 == 0 { &[3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE] } else { &[2, 0xFF] };
+            d.extend_from_slice(at);
+        }
+        d.extend_from_slice(data);
+        let mut s = page(64, 48);
+        s.extend(segment(1, 38, &[], &d));
+        out.push(s);
+    }
+    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let (dict, text) = data.split_at(split);
+    for refagg in [false, true] {
+        let mut d = vec![0, if refagg { 2 } else { 0 }, 3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE];
+        if refagg {
+            d.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        d.extend(8u32.to_be_bytes());
+        d.extend(8u32.to_be_bytes());
+        d.extend_from_slice(dict);
+        let mut t = region(64, 48, 0, 0);
+        // Refinement, 2 strips, top left, RTEMPLATE 0 with its pixels.
+        t.extend([0x00, 0x16, 0xFF, 0xFF, 0xFF, 0xFF]);
+        t.extend(50u32.to_be_bytes());
+        t.extend_from_slice(text);
+        let mut s = page(64, 48);
+        s.extend(segment(1, 0, &[], &d));
+        s.extend(segment(2, 6, &[1], &t));
+        out.push(s);
+    }
+    out
+}
 
 /// A page drawing the input as an image enlarged, reduced, rotated and as
 /// an inline image; the input is also object 6, a soft or stencil mask.
@@ -218,6 +294,13 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(doc) = Document::open(icc_page(data, n), OpenOptions::default()) {
             let _ = doc.render_page(0, &opts);
         }
+    }
+    for stream in jbig2_streams(data) {
+        let _ = quire_pdf::jbig2::decode(&stream, None);
+    }
+    let _ = quire_pdf::jbig2::decode(data, Some(data));
+    for palette in [true, false] {
+        let _ = quire_pdf::jpx::decode(data, &quire_pdf::JpxOptions { palette });
     }
     for dict in IMAGE_DICTS {
         if let Ok(doc) = Document::open(image_page(data, dict), OpenOptions::default()) {

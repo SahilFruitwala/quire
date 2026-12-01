@@ -5,14 +5,16 @@
 //! `/Decode` arrays, stencil masks (`/ImageMask`), colour-key `/Mask`
 //! arrays, explicit `/Mask` images and `/SMask` (with `/Matte`) are read
 //! here, `DCTDecode` data goes through `zune-jpeg`, and `CCITTFaxDecode`
-//! through [`crate::ccitt::decode`] (D110). JPX and JBIG2 data are #118:
-//! such images aren't drawn yet.
+//! through [`crate::ccitt::decode`] (D110), and `JBIG2Decode` through
+//! the render's [`Codecs`] (D112), as is `JPXDecode` (D113), with the
+//! JPEG 2000 data's own colour space and alpha (`/SMaskInData`).
 //!
 //! An image far larger than the area it's drawn on is box-filtered down
 //! while it's converted, to whole multiples of that area, so a thumbnail
 //! of a scanned page holds a thumbnail-sized raster, not the scan.
 
 use super::colour::ColourSpace;
+use crate::codecs::Codecs;
 use crate::content::number;
 use crate::document::Document;
 use crate::object::{Dict, Name, Object, Stream};
@@ -62,6 +64,7 @@ struct Src<'a> {
     doc: &'a Document,
     dict: &'a Dict,
     data: Data<'a>,
+    codecs: &'a Codecs,
 }
 
 impl<'a> Src<'a> {
@@ -97,7 +100,14 @@ impl<'a> Src<'a> {
 
 /// Whether an image dictionary is a stencil mask.
 pub(crate) fn is_stencil(doc: &Document, dict: &Dict, data: Data<'_>) -> bool {
-    Src { doc, dict, data }.flag(b"ImageMask", b"IM")
+    static NONE: Codecs = Codecs::none();
+    Src {
+        doc,
+        dict,
+        data,
+        codecs: &NONE,
+    }
+    .flag(b"ImageMask", b"IM")
 }
 
 /// An image's samples after its filters.
@@ -112,6 +122,12 @@ struct Samples {
     /// The full size and the scale, when a JPEG was decoded at 1/scale
     /// (D90): `w × h` is then the full size divided by it, rounded up.
     full: Option<(usize, usize, usize)>,
+    /// The colour space the data gives (JPEG 2000's JP2 header), used
+    /// when the dictionary gives none.
+    space: Option<ColourSpace>,
+    /// An alpha plane in the data (JPEG 2000), `w × h` samples, for
+    /// `/SMaskInData`.
+    alpha: Option<Vec<u8>>,
 }
 
 /// Names in a `/Filter` or `/DecodeParms` entry, as a list.
@@ -131,12 +147,14 @@ fn list(doc: &Document, o: Option<&Object>) -> Vec<Object> {
 /// yet (#118) and for data that can't be decoded.
 /// The image's samples, a JPEG decoded at 1/`scale` (1, 2, 4 or 8) where
 /// it can be (D90).
-fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
+fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Option<Samples> {
     let filters = list(src.doc, src.get(b"Filter", b"F"));
     let parms = list(src.doc, src.get(b"DecodeParms", b"DP"));
     let last = filters.last().and_then(Object::as_name).unwrap_or_default();
     let codec = match last {
         b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" => true,
+        b"JBIG2Decode" if src.codecs.has_jbig2() => true,
+        b"JPXDecode" if src.codecs.has_jpx() => true,
         b"JPXDecode" | b"JBIG2Decode" => return None,
         _ => false,
     };
@@ -162,6 +180,8 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
             bpc: None,
             data,
             full: None,
+            space: None,
+            alpha: None,
         });
     }
     let k = filters.len().saturating_sub(1);
@@ -179,6 +199,91 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
     } else {
         std::borrow::Cow::Owned(src.doc.decode_bytes(raw, &d, 0).ok()?)
     };
+    if last == b"JPXDecode" {
+        // An Indexed colour space in the dictionary looks the samples up
+        // itself, so the image's own palette isn't applied (§7.4.9).
+        let img = src
+            .codecs
+            .jpx(&jpeg_data, &crate::codecs::JpxOptions { palette: !indexed })?;
+        let n = img.channels;
+        let per = n.checked_add(usize::from(img.alpha))?;
+        if img.width == 0
+            || img.height == 0
+            || n == 0
+            || img.width.checked_mul(img.height)? > MAX_PIXELS
+            || img.data.len() != img.width.checked_mul(img.height)?.checked_mul(per)?
+        {
+            return None;
+        }
+        let (data, alpha) = if img.alpha {
+            let mut colour =
+                Vec::with_capacity(img.width.saturating_mul(img.height).saturating_mul(n));
+            let mut alpha = Vec::with_capacity(img.width.saturating_mul(img.height));
+            for px in img.data.chunks_exact(per) {
+                let (c, a) = px.split_at(n);
+                colour.extend_from_slice(c);
+                alpha.extend_from_slice(a);
+            }
+            (colour, Some(alpha))
+        } else {
+            (img.data, None)
+        };
+        let space = match img.space {
+            crate::codecs::JpxSpace::Gray => Some(ColourSpace::Gray),
+            crate::codecs::JpxSpace::Rgb => Some(ColourSpace::Rgb),
+            crate::codecs::JpxSpace::Cmyk => Some(ColourSpace::Cmyk),
+            crate::codecs::JpxSpace::Icc(p) => {
+                super::icc::Profile::parse(&p).map(|profile| ColourSpace::Icc {
+                    profile: std::sync::Arc::new(profile),
+                    alt: Box::new(ColourSpace::by_components(n)),
+                })
+            }
+            crate::codecs::JpxSpace::Unknown => None,
+        }
+        .filter(|cs| cs.components() == n);
+        return Some(Samples {
+            w: img.width,
+            h: img.height,
+            n: Some(n),
+            bpc: Some(8),
+            data,
+            full: None,
+            space,
+            alpha,
+        });
+    }
+    if last == b"JBIG2Decode" {
+        // `/JBIG2Globals`: a stream of segments shared between images.
+        let globals = parms
+            .get(k)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get(b"JBIG2Globals"))
+            .and_then(|o| src.doc.resolve(o).ok())
+            .and_then(|o| match o {
+                Object::Stream(s) => src.doc.decoded(s).ok(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let img = src.codecs.jbig2(&jpeg_data, &globals)?;
+        let stride = img.width.div_ceil(8);
+        if img.width == 0
+            || img.height == 0
+            || img.width.checked_mul(img.height)? > MAX_PIXELS
+            || img.data.len() < stride.checked_mul(img.height)?
+        {
+            return None;
+        }
+        return Some(Samples {
+            w: img.width,
+            h: img.height,
+            n: Some(1),
+            bpc: Some(1),
+            data: img.data,
+            full: None,
+            space: None,
+            alpha: None,
+        });
+    }
     if fax {
         let parm = parms.get(k).and_then(Object::as_dict);
         let int = |key: &[u8]| {
@@ -214,6 +319,8 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
             bpc: Some(1),
             data,
             full: None,
+            space: None,
+            alpha: None,
         });
     }
     let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
@@ -224,6 +331,8 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize) -> Option<Samples> {
         bpc: Some(8),
         data,
         full,
+        space: None,
+        alpha: None,
     })
 }
 
@@ -450,17 +559,18 @@ impl Plane {
 
 /// Read a mask image into a plane. A soft mask's gray values are its
 /// alpha; a stencil (`/Mask` stream) paints where its decoded sample is 0.
-fn plane(doc: &Document, s: &Stream, stencil: bool) -> Option<Plane> {
+fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<Plane> {
     let src = Src {
         doc,
         dict: &s.dict,
         data: Data::Stream(s),
+        codecs,
     };
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
-    let smp = samples(&src, w, h, 1)?;
+    let smp = samples(&src, w, h, 1, false)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -833,8 +943,14 @@ pub(crate) fn load(
     res: Option<&Dict>,
     fit: Option<(f64, f64)>,
     budget: usize,
+    codecs: &Codecs,
 ) -> Option<Raster> {
-    let src = Src { doc, dict, data };
+    let src = Src {
+        doc,
+        dict,
+        data,
+        codecs,
+    };
     let stencil = src.flag(b"ImageMask", b"IM");
     let (w, h) = (src.int(b"Width", b"W")?, src.int(b"Height", b"H")?);
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
@@ -846,7 +962,14 @@ pub(crate) fn load(
     } else {
         reduction(w, h, fit, 4, budget).map_or(1, |(fx, fy)| fx.min(fy).min(8))
     };
-    let smp = samples(&src, w, h, scale)?;
+    let given = if stencil {
+        None
+    } else {
+        src.get(b"ColorSpace", b"CS")
+            .map(|o| ColourSpace::resolve(doc, o, res))
+    };
+    let indexed = matches!(given, Some(ColourSpace::Indexed { .. }));
+    let mut smp = samples(&src, w, h, scale, indexed)?;
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -856,16 +979,18 @@ pub(crate) fn load(
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
+    // The data's own colour space (JPEG 2000) where the dictionary gives
+    // none or one that doesn't fit, else by the component count.
+    let own = smp.space.take();
     let cs = if stencil {
         ColourSpace::Gray
     } else {
-        let given = src
-            .get(b"ColorSpace", b"CS")
-            .map(|o| ColourSpace::resolve(doc, o, res));
         match (given, smp.n) {
-            (Some(cs), Some(n)) if cs.components() != n => ColourSpace::by_components(n),
+            (Some(cs), Some(n)) if cs.components() != n => {
+                own.unwrap_or_else(|| ColourSpace::by_components(n))
+            }
             (Some(cs), _) => cs,
-            (None, Some(n)) => ColourSpace::by_components(n),
+            (None, Some(n)) => own.unwrap_or_else(|| ColourSpace::by_components(n)),
             (None, None) => return None,
         }
     };
@@ -873,14 +998,21 @@ pub(crate) fn load(
     if n == 0 || n > 32 {
         return None;
     }
-    let ranges = decode_ranges(src.nums(b"Decode", b"D"), &cs, n, bpc);
+    // JPEG 2000 data ignores `/Decode` unless it's a stencil (§8.9.5.2).
+    let jpx = !stencil
+        && list(doc, src.get(b"Filter", b"F"))
+            .last()
+            .and_then(Object::as_name)
+            .is_some_and(|f| f == b"JPXDecode");
+    let decode = if jpx { None } else { src.nums(b"Decode", b"D") };
+    let ranges = decode_ranges(decode, &cs, n, bpc);
     let smooth = src.flag(b"Interpolate", b"I");
     let chans = if stencil { 1 } else { 4 };
     // Alpha: a soft mask, else an explicit mask, else a colour key.
     let (mut soft, mut hard, mut key, mut matte) = (None, None, None, None);
     if !stencil && let Data::Stream(_) = data {
         if let Some(Object::Stream(s)) = src.get(b"SMask", b"SMask") {
-            soft = plane(doc, s, false);
+            soft = plane(doc, s, false, codecs);
             matte = doc
                 .resolve(s.dict.get(b"Matte").unwrap_or(&Object::Null))
                 .ok()
@@ -892,9 +1024,20 @@ pub(crate) fn load(
                     _ => None,
                 });
         }
+        // `/SMaskInData` 1 or 2: the JPEG 2000 data's alpha is the soft
+        // mask, where there's no `/SMask` (§8.9.5.2; 2's premultiplied
+        // colour is drawn as given).
+        if soft.is_none()
+            && src
+                .int(b"SMaskInData", b"SMaskInData")
+                .is_some_and(|v| v > 0)
+            && let Some(a) = smp.alpha.take()
+        {
+            soft = Some(Plane { w, h, a });
+        }
         if soft.is_none() {
             match src.get(b"Mask", b"Mask") {
-                Some(Object::Stream(s)) => hard = plane(doc, s, true),
+                Some(Object::Stream(s)) => hard = plane(doc, s, true, codecs),
                 Some(Object::Array(a)) => {
                     let v: Vec<u32> = a
                         .iter()

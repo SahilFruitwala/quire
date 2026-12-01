@@ -1,0 +1,15 @@
+{
+  "name": "@sahilfruitwala/quire-codecs",
+  "version": "1.13.0",
+  "description": "Optional image decoders (JBIG2, JPEG 2000) for @sahilfruitwala/quire",
+  "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
+  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "type": "module",
+  "types": "./index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
+    "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm"
+  },
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm"]
+}
