@@ -1630,5 +1630,14 @@ Decided 2026-11-30. Found while comparing redaction with MuPDF (black box, D7).
 - **Size:** core WASM 2,092,869 → 2,096,067 bytes (+3.2 KB), about 1.1 KB under D6's 2 MiB. A `HashSet` of names cost 3.9 KB; a plain list and a crate-private `Dict::retain` brought it down. The budget is now nearly spent: the next core feature needs room found first.
 - **Not yet:** other resource kinds a redaction can orphan (a pattern whose only use was a removed path, an ExtGState soft mask) still stay; they hold no page text or image pixels of their own unless a soft-mask form draws them.
 
+## D117 — 36 KB of WASM back from the JPEG encoder's image types
+Decided 2026-11-30. D116 left the core WASM about 1.1 KB under D6's 2 MiB.
+- **Found by** binaryen's function metrics on a build with symbols (`CARGO_PROFILE_WASM_RELEASE_STRIP=none`, then `wasm-opt -O3 -g`): `jpeg_encoder` was compiled for nine image types (RGB, BGR, RGBA, BGRA, YCbCr, gray, CMYK, CMYK as YCCK, YCCK), about 6.5 KB each. `Encoder::encode` matches on a runtime colour type, so every type it can name is instantiated. Quire only encodes gray, RGB and CMYK (`images::encode_jpeg`: lossy recompression, D23, and painted DCT images under redaction, D49).
+- **Change:** `encode_jpeg` calls `Encoder::encode_image` with its own `JpegSamples<N>` (`N` = 1, 3 or 4), so three types are compiled. The output is the same as `encode` with `Luma`, `Rgb` or `Cmyk`, except that CMYK samples are stored as given; before, Quire inverted them into a copy so the crate's 255 − v would undo it. The length check `encode` made is kept.
+  - *Measured on the way:* one type with a runtime component count saved 52.7 KB but was 14% slower natively, because the encoder's loops depend on the colour type being a constant. Making `N` a const generic fixed that only in part: RGB was still 15% slower until it converted 16 pixels at a time into local arrays, as the crate's RGB image does, which the compiler vectorises.
+- **Checks:** a test encodes gray, RGB and CMYK images of five sizes (1 × 1 to 100 × 37) at three qualities and requires the bytes `Encoder::encode` gives (CMYK through the old inverted copy). Lossy save (quality 75, no downsampling, 120 tier-C files with images, best of 3, native): 2.86 → 2.83 s, same output hash. `bench.mjs` (WASM in Node, 280 files, 10 rounds, against D116's build): open, save, compress, compress with subsetting and redact give byte-identical output, medians −0.1% to +0.3%.
+- **Size:** core WASM 2,096,067 → 2,059,627 bytes (−36.4 KB), about 37.5 KB under 2 MiB.
+- **Next, if more is needed:** the metrics also show 29 `hashbrown` table instantiations (27 KB), `BTreeMap` code (24 KB, D99's list) and `merge_with` at 64 KB as one function.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
