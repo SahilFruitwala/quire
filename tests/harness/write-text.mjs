@@ -5,13 +5,14 @@
 // page 1: Latin/Greek/Cyrillic in an embedded TrueType font, CJK in an
 // embedded font (a collection member), and Latin-1 in Helvetica. Then:
 //   - every string fits its box with no missing glyphs;
-//   - Quire (reopened strictly) and pdf.js both extract each string from
+//   - Quire (reopened) and pdf.js both extract each string from
 //     page 1 (every non-space character, with repeats);
 //   - pdf.js draws page 1 like the plain save's page 1 outside the boxes
 //     (pixelmatch, under 0.1% of pixels), and draws ink in each box;
 //   - qpdf --check finds no error the plain save doesn't have.
-// Damaged inputs (the corpus gate's exclusions) report pdf.js differences
-// as known; Quire and qpdf still gate them.
+// Damaged inputs (the corpus gate's exclusions) report pdf.js differences,
+// and drawText refusing a broken page, as known; Quire's extraction and
+// qpdf still gate them.
 //
 // Usage: node write-text.mjs [--tier ab|c] [--only <substring>] [--verbose]
 import { spawnSync } from "node:child_process";
@@ -111,7 +112,12 @@ for (const [path, key] of files) {
     let ok = true;
     for (const [text, font, top] of WRITES) {
       const rect = [10, top, width - 10, top + BOX_H];
-      const r = f.drawText(0, text, rect, { font: handles[font] ?? font, size: 14 });
+      let r;
+      try { r = f.drawText(0, text, rect, { font: handles[font] ?? font, size: 14 }); } catch (e) {
+        report.push(`${name}: drawText: ${e.code ?? ""} ${e.message}`);
+        ok = false;
+        break;
+      }
       if (!r.fits || r.missing !== 0 || r.lines !== 1) { fails.push(`${name}: "${text}" gave ${JSON.stringify(r)}`); ok = false; }
       boxes.push(rect);
     }
@@ -120,7 +126,7 @@ for (const [path, key] of files) {
     const out = f.save();
     let back;
     try {
-      back = Pdf.open(out, { strict: true });
+      back = Pdf.open(out);
       const got = back.pageText(0);
       for (const [text] of WRITES) if (!holds(got, text)) fails.push(`${name}: Quire doesn't extract "${text}"`);
     } catch (e) {

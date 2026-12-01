@@ -853,8 +853,15 @@ impl Document {
         if let Some(id) = embedded {
             self.write_font(id)?;
         }
-        let mut all = self.page_ops(page)?;
-        all.extend(closers(&all));
+        // The page's content in `q … Q`: a `cm` or clip it sets outside
+        // any `q` (Google Docs, pdfkit) must not move or hide the text.
+        let old = self.page_ops(page)?;
+        let mut all = Vec::with_capacity(old.len().saturating_add(ops.len()).saturating_add(4));
+        let close = closers(&old);
+        all.push(Op::new(b"q", vec![]));
+        all.extend(old);
+        all.extend(close);
+        all.push(Op::new(b"Q", vec![]));
         all.extend(ops);
         self.set_page_ops(page.id, &all)?;
         crate::redact::set_resources(self, page.id, res)?;

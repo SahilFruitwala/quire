@@ -486,3 +486,29 @@ fn composite_glyphs_bring_their_components() {
     assert!(dark(&doc, Rect::new(10.0, 90.0, 150.0, 140.0)) > 200);
     assert!(dark(&doc, Rect::new(10.0, 25.0, 150.0, 60.0)) > 50);
 }
+
+#[test]
+fn a_cm_left_open_by_the_page_does_not_move_the_text() {
+    // As Google Docs and pdfkit write: a transform outside any q.
+    let mut doc = blank();
+    let page = doc.page_tree().unwrap().pages[0].clone();
+    let ops = vec![quire_pdf::content::Op::new(
+        b"cm",
+        [0.5, 0.0, 0.0, 0.5, 150.0, 0.0].map(Object::Real).to_vec(),
+    )];
+    doc.set_page_ops(page.id, &ops).unwrap();
+    let f = doc.add_font(&font("text-cjk.ttf"), 0).unwrap();
+    doc.draw_text(
+        0,
+        "日本",
+        Rect::new(10.0, 10.0, 290.0, 60.0),
+        &DrawTextOptions {
+            size: 40.0,
+            ..with(DrawFont::Embedded(f))
+        },
+    )
+    .unwrap();
+    let doc = reopen(&doc, false);
+    assert!(dark(&doc, Rect::new(10.0, 10.0, 120.0, 60.0)) > 200);
+    assert_eq!(dark(&doc, Rect::new(0.0, 60.0, 300.0, 200.0)), 0);
+}
