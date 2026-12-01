@@ -86,6 +86,41 @@ test("encrypt through saveTo, saveAsync and the one-shot merge", async () => {
   assert.equal(viaAsync.pageCount, viaSink.pageCount);
 });
 
+test("insertBlankPage and insertPages (D119)", () => {
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  using src = Pdf.open(corpus("fonts-truetype-simple.pdf"));
+  const n = pdf.pageCount;
+  const text = (p) => Array.from({ length: p.pageCount }, (_, i) => p.pageText(i));
+  const before = text(pdf);
+  const from = text(src);
+  pdf.insertBlankPage(1, { width: 300, height: 400 });
+  pdf.insertBlankPage(n + 2);
+  assert.equal(pdf.pageCount, n + 2);
+  assert.deepEqual(pdf.pageInfo(0).width, 300);
+  assert.equal(pdf.pageInfo(n + 1).width, pdf.pageInfo(n).width);
+  // Source pages 2 then 1, after the first blank page.
+  pdf.insertPages(2, src, [2, 1]);
+  // Duplicate this document's (new) page 2 at the end.
+  pdf.insertPages(pdf.pageCount + 1, pdf, "2");
+  const got = text(pdf);
+  assert.deepEqual(got, ["", from[1], from[0], ...before, "", from[1]]);
+  using back = Pdf.open(pdf.save(), { strict: true });
+  assert.deepEqual(text(back), got);
+  using inc = Pdf.open(pdf.save({ incremental: true }), { strict: true });
+  assert.deepEqual(text(inc), got);
+  // All of a source by default.
+  using all = Pdf.open(corpus("classic.pdf"));
+  all.insertPages(1, src);
+  assert.equal(all.pageCount, n + src.pageCount);
+  // Bad arguments.
+  for (const at of [0, n + 100, 1.5, "1"]) throwsCode(() => all.insertBlankPage(at), "invalid-argument");
+  throwsCode(() => all.insertBlankPage(1, { width: 100 }), "invalid-argument");
+  throwsCode(() => all.insertBlankPage(1, { width: 1, height: 100 }), "invalid-argument");
+  throwsCode(() => all.insertBlankPage(1, { size: 1 }), "invalid-argument");
+  throwsCode(() => all.insertPages(1, corpus("classic.pdf")), "invalid-argument");
+  throwsCode(() => all.insertPages(1, src, [99]), "invalid-argument");
+});
+
 test("damaged files open with a recovery warning, and fail in strict mode", () => {
   for (const name of damaged) {
     using pdf = Pdf.open(corpus(name));

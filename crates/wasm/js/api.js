@@ -195,6 +195,13 @@ function pagesArgs(pages) {
   throw invalid("pages must be a range string or an array of page numbers");
 }
 
+/** A 1-based insertion position (1..pageCount + 1) as a 0-based index. */
+function insertAt(at, raw) {
+  const count = call(() => raw.pageCount());
+  if (!Number.isInteger(at) || at < 1 || at > count + 1) throw invalid(`at must be an integer 1-${count + 1}`);
+  return at - 1;
+}
+
 function requiredPages(pages) {
   if (pages === undefined) throw invalid("pages are required");
   return pagesArgs(pages);
@@ -862,6 +869,46 @@ export class Pdf {
     const r = this.#live();
     const [spec, list] = requiredPages(order);
     call(() => r.reorder(spec, list));
+  }
+
+  /**
+   * Insert a blank page so it becomes page `at` (1-based; pageCount + 1
+   * appends) (D119). `{ width, height }` in points; without them it takes
+   * the displayed size of the page it goes before (the last when
+   * appending).
+   */
+  insertBlankPage(at, opts) {
+    const r = this.#live();
+    const index = insertAt(at, r);
+    checkKeys(opts, ["width", "height"], "insertBlankPage option");
+    const { width, height } = opts ?? {};
+    if ((width === undefined) !== (height === undefined)) throw invalid("give both width and height, or neither");
+    for (const v of [width, height]) {
+      if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) throw invalid("width and height must be finite numbers");
+    }
+    call(() => r.insertBlankPage(index, width, height));
+  }
+
+  /**
+   * Copy pages of `source` (a 1-based selection; all pages by default) so
+   * the first becomes page `at` of this document (1-based; pageCount + 1
+   * appends) (D119). `source` may be this Pdf: the copies then share the
+   * originals' content. Content, fonts and images are copied once per
+   * call; each copy gets its own annotations. Links to pages not copied,
+   * and form widgets, are left out (see warnings).
+   */
+  insertPages(at, source, pages) {
+    const r = this.#live();
+    if (!(source instanceof Pdf)) throw invalid("source must be a Pdf");
+    const index = insertAt(at, r);
+    // All of the source's pages by default.
+    const [spec, list] = pages === undefined ? [`1-${source.pageCount}`, undefined] : pagesArgs(pages);
+    if (source === this) {
+      call(() => r.copyPages(index, spec, list));
+    } else {
+      const s = source.#live();
+      call(() => r.insertPagesFrom(index, s, spec, list));
+    }
   }
 
   /**

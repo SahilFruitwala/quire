@@ -1,13 +1,15 @@
-//! Organize pages in place (D42, D56): rotate, delete and reorder.
+//! Organize pages in place (D42, D56, D119): rotate, delete, reorder,
+//! insert blank pages, and copy pages in from another document or within
+//! this one.
 //!
-//! Both are ordinary edits of the open document, like filling or
+//! All are ordinary edits of the open document, like filling or
 //! annotating: they go through the overlay, so later edits, a full save or
 //! an incremental signature all see them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::document::Document;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, Warning, WarningCode};
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::pagetree::{INHERITABLE, Page};
 
@@ -427,6 +429,301 @@ impl Document {
         }
         pin_page_numbers(self, &tree.pages)?;
         rebuild_tree(self, &pages)
+    }
+}
+
+/// Largest page side in points: ISO 32000-1 Annex C's 14,400 units.
+const MAX_SIDE: f64 = 14_400.0;
+/// Smallest page side in points (Annex C: 3 units).
+const MIN_SIDE: f64 = 3.0;
+
+/// `at` as an insertion index (0..=count) into `pages`.
+fn insertion(at: usize, count: usize) -> Result<usize> {
+    if at > count {
+        return Err(out_of_range("insertion index", at, count));
+    }
+    Ok(at)
+}
+
+/// "`what` `i` out of range (document has `count`)": one formatting site
+/// for the insert and copy errors (WASM size, D119).
+#[inline(never)]
+fn out_of_range(what: &str, i: usize, count: usize) -> Error {
+    invalid(format!("{what} {i} out of range (document has {count})"))
+}
+
+/// The pages at 0-based `indices`, in that order (repeats allowed).
+#[inline(never)]
+fn pick<'p>(pages: &'p [Page], indices: &[usize]) -> Result<Vec<&'p Page>> {
+    if indices.is_empty() {
+        return Err(invalid("empty page selection"));
+    }
+    indices
+        .iter()
+        .map(|&i| {
+            pages
+                .get(i)
+                .ok_or_else(|| out_of_range("page index", i, pages.len()))
+        })
+        .collect()
+}
+
+/// Warn that `n` items weren't copied, for `why`.
+#[inline(never)]
+fn not_copied(doc: &Document, code: WarningCode, n: usize, why: &str) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    doc.warn(Warning::about(code, None, format!("{n} {why}")))
+}
+
+/// Put `new` (pages already written to the document) into `before`, the
+/// page list taken before they were added, at `at`, and rebuild the tree,
+/// pinning destinations that name a page by number first (D56). The list
+/// must be taken first: a document whose pages were found by scanning
+/// would find the new pages too (D119).
+fn insert_into_tree(
+    doc: &mut Document,
+    at: usize,
+    before: Vec<Page>,
+    new: Vec<Page>,
+) -> Result<()> {
+    let mut pages = before.clone();
+    let tail = pages.split_off(at.min(pages.len()));
+    pages.extend(new);
+    pages.extend(tail);
+    pin_page_numbers(doc, &before)?;
+    rebuild_tree(doc, &pages)
+}
+
+/// Remove keys that tie an object to its source's structure tree (D34):
+/// they would point into this document's parent tree at someone else's
+/// entries. Returns whether any were there.
+fn strip_struct_keys(o: &mut Object) -> bool {
+    let d = match o {
+        Object::Dict(d) => d,
+        Object::Stream(s) => &mut s.dict,
+        _ => return false,
+    };
+    let a = d.remove(b"StructParent").is_some();
+    let b = d.remove(b"StructParents").is_some();
+    a || b
+}
+
+impl Document {
+    /// Insert a blank page so that it becomes page `at` (0-based, `0..=count`;
+    /// `count` appends). `size` is width and height in points; `None` uses
+    /// the displayed size of the page now at `at` (the last page when
+    /// appending), or US Letter in a document without pages.
+    pub fn insert_blank_page(&mut self, at: usize, size: Option<(f64, f64)>) -> Result<()> {
+        let before = self.page_tree()?.pages.clone();
+        let count = before.len();
+        let at = insertion(at, count)?;
+        let (w, h) = match size {
+            Some(s) => s,
+            None if count == 0 => (612.0, 792.0),
+            None => {
+                let i = self.page_info(at.min(count.saturating_sub(1)))?;
+                (i.width, i.height)
+            }
+        };
+        for v in [w, h] {
+            if !v.is_finite() || !(MIN_SIDE..=MAX_SIDE).contains(&v) {
+                return Err(invalid(format!(
+                    "page sides must be {MIN_SIDE}–{MAX_SIDE} points, not {v}"
+                )));
+            }
+        }
+        let mut d = Dict::new();
+        d.insert(Name::from("Type"), Object::Name(Name::from("Page")));
+        d.insert(
+            Name::from("MediaBox"),
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(w),
+                Object::Real(h),
+            ]),
+        );
+        d.insert(Name::from("Resources"), Object::Dict(Dict::new()));
+        let id = self.add(Object::Dict(d.clone()))?;
+        insert_into_tree(self, at, before, vec![Page { id, dict: d }])
+    }
+
+    /// Copy the pages at 0-based `pages` of `src`, in the order given
+    /// (repeats allowed), into this document so that the first becomes page
+    /// `at` (`0..=count`). Everything a page reaches (content, fonts,
+    /// images, annotations) is copied once per call and shared by the
+    /// copies; each copy gets its own annotations.
+    ///
+    /// Only pages are copied: the source's outline, named destinations,
+    /// attachments and structure tree stay behind. Links to pages that
+    /// aren't copied are dropped, as are form widgets (their fields would
+    /// need merging into this document's form), each with a warning.
+    /// Optional content the pages use is added to this document's.
+    pub fn insert_pages_from(&mut self, at: usize, src: &Document, pages: &[usize]) -> Result<()> {
+        let before = self.page_tree()?.pages.clone();
+        let count = before.len();
+        let at = insertion(at, count)?;
+        let tree = src.page_tree()?;
+        let selected = pick(&tree.pages, pages)?;
+        let mut copier = crate::merge::Copier::new(src, &tree.nodes);
+        copier.names = crate::merge::nav::named_dests(src);
+        // New ids first, so links between copied pages are remapped.
+        let mut ids = Vec::with_capacity(selected.len());
+        for page in &selected {
+            let id = self.add(Object::Null)?;
+            copier.page_map.entry(page.id).or_insert(id);
+            ids.push(id);
+        }
+        let mut new = Vec::with_capacity(selected.len());
+        let mut copied = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (page, id) in selected.iter().zip(ids) {
+            // Annotations belong to one page (/P): a repeated page's copy
+            // gets its own.
+            if !seen.insert(page.id) {
+                copied.extend(copier.forget_markup());
+            }
+            let mut dict = copier.page_dict(page, self)?;
+            copier.drain(self)?;
+            dict.remove(b"StructParents");
+            // /P names the page's first copy; point each at its own.
+            crate::merge::set_owner(self, &dict, id);
+            self.set(id, Object::Dict(dict.clone()));
+            new.push(Page { id, dict });
+        }
+        copied.extend(copier.map.values().copied());
+        // Optional content: groups the pages use must be listed in the
+        // catalog's /OCProperties, or viewers may ignore them.
+        let uses_oc = copied.iter().any(|id| {
+            matches!(self.get(*id), Ok(Object::Dict(d))
+                if d.get(b"Type").and_then(Object::as_name) == Some(b"OCG"))
+        });
+        let src_oc = src.catalog()?.get(b"OCProperties").cloned();
+        if uses_oc && let Some(props) = src_oc {
+            let props = copier.copy(&props, self)?;
+            copier.drain(self)?;
+            copied.extend(copier.map.values().copied());
+            let mut cat = self.catalog()?.clone();
+            let mut acc = cat
+                .get(b"OCProperties")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(Object::as_dict)
+                .cloned();
+            crate::merge::merge_oc(&mut acc, self, &props);
+            if let Some(acc) = acc {
+                cat.insert(Name::from("OCProperties"), Object::Dict(acc));
+                self.set_catalog(cat);
+            }
+        }
+        for id in &copied {
+            let Ok(o) = self.get(*id) else { continue };
+            let mut o = o.clone();
+            if strip_struct_keys(&mut o) {
+                self.set(*id, o);
+            }
+        }
+        not_copied(
+            self,
+            WarningCode::DroppedLinks,
+            copier.dropped_links,
+            "link annotation(s) not copied (target page not copied)",
+        )?;
+        not_copied(
+            self,
+            WarningCode::DroppedAcroform,
+            copier.dropped_widgets,
+            "form widget(s) not copied (fields can't be copied between documents)",
+        )?;
+        insert_into_tree(self, at, before, new)
+    }
+
+    /// Copy pages of this document: the pages at 0-based `pages`, in the
+    /// order given (repeats allowed), are copied so that the first becomes
+    /// page `at` (`0..=count`, counted before the copy). Copies share the
+    /// originals' content and resources; each gets its own annotations.
+    /// Form widgets aren't copied (a field's widgets are its own), with a
+    /// warning, and copies leave the structure tree.
+    pub fn copy_pages(&mut self, at: usize, pages: &[usize]) -> Result<()> {
+        let before = self.page_tree()?.pages.clone();
+        let count = before.len();
+        let at = insertion(at, count)?;
+        let sources: Vec<Page> = pick(&before, pages)?.into_iter().cloned().collect();
+        let mut new = Vec::with_capacity(sources.len());
+        let mut widgets = 0usize;
+        for page in sources {
+            let id = self.add(Object::Null)?;
+            let mut dict = page.dict.clone();
+            for key in [&b"Parent"[..], b"StructParents", b"B", b"PieceInfo"] {
+                dict.remove(key);
+            }
+            if let Some(annots) = dict.remove(b"Annots") {
+                let (kept, dropped) = self.copy_annots(&annots, id)?;
+                widgets = widgets.saturating_add(dropped);
+                if !kept.is_empty() {
+                    dict.insert(Name::from("Annots"), Object::Array(kept));
+                }
+            }
+            self.set(id, Object::Dict(dict.clone()));
+            new.push(Page { id, dict });
+        }
+        not_copied(
+            self,
+            WarningCode::DroppedAcroform,
+            widgets,
+            "form widget(s) not copied (a field's widgets are its own)",
+        )?;
+        insert_into_tree(self, at, before, new)
+    }
+
+    /// New copies of a page's annotations for page `page`: `/P` points at
+    /// it, and popups, replies and parents among them at each other's
+    /// copies; everything else they reference (appearances) is shared.
+    /// Widgets are left out; returns the copies and how many were.
+    fn copy_annots(&mut self, annots: &Object, page: ObjId) -> Result<(Vec<Object>, usize)> {
+        let list = match self.resolve(annots)? {
+            Object::Array(a) => a.clone(),
+            _ => return Ok((Vec::new(), 0)),
+        };
+        let mut widgets = 0usize;
+        let mut kept: Vec<(Option<ObjId>, Dict)> = Vec::new();
+        for a in &list {
+            let Some(d) = self.resolve(a)?.as_dict() else {
+                continue;
+            };
+            if d.get(b"Subtype").and_then(Object::as_name) == Some(b"Widget") {
+                widgets = widgets.saturating_add(1);
+                continue;
+            }
+            kept.push((a.as_ref_id(), d.clone()));
+        }
+        let mut map = BTreeMap::new();
+        for (old, _) in &kept {
+            if let Some(old) = old {
+                map.insert(*old, self.add(Object::Null)?);
+            }
+        }
+        let mut out = Vec::with_capacity(kept.len());
+        for (old, mut d) in kept {
+            d.insert(Name::from("P"), Object::Ref(page));
+            d.remove(b"StructParent");
+            for (_, v) in d.iter_mut() {
+                if let Object::Ref(r) = v
+                    && let Some(n) = map.get(r)
+                {
+                    *v = Object::Ref(*n);
+                }
+            }
+            match old.and_then(|o| map.get(&o)) {
+                Some(n) => {
+                    self.set(*n, Object::Dict(d));
+                    out.push(Object::Ref(*n));
+                }
+                None => out.push(Object::Dict(d)),
+            }
+        }
+        Ok((out, widgets))
     }
 }
 
