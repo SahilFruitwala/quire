@@ -1796,5 +1796,16 @@ Decided 2026-12-02. Amends D6's bundle goal (2 MiB), which D68 and D70 kept. Aft
   - **`opt-level = "s"`:** about 255 KB back, but compress about 15% slower, undoing #85.
 - **Unchanged:** each feature still reports its size in its decision, and the codecs module stays separate (D68).
 
+## D131 — Creating form fields, reset and calculation order
+Decided 2026-12-02. Closes #137. `Document::add_field(page, &NewField)` (JS `pdf.addField(page, spec)`) makes text, check box, radio, combo, list, push-button and signature fields. `reset_fields` (JS `resetFields`) and `calculation_order` (JS `calculationOrder`) complete the form API. The core WASM grows from 2,076,615 to 2,118,404 bytes (+41.8 KB), within D130's 2.5 MiB.
+- **Placement:** rects are in displayed-page coordinates (D53), as for `draw` and `redact`. On a rotated page the widget gets `/MK /R` and its appearances get a `/Matrix`, so the field reads upright as shown (and stays upright when a viewer regenerates it).
+- **One appearance generator:** new widgets use the generator that `set_field` uses (D28, D94, D96), so a created field looks the same before and after it's filled. Check boxes get `/AP /N` with `Yes` and `Off`, radio buttons get their option name and `Off`, and both use ZapfDingbats marks from `/MK /CA` (check `4`, circle `l`).
+- **The form:** `/AcroForm` is created as its own object when missing, with `/DR` fonts `Helv` (WinAnsi) and `ZaDb` and a default `/DA`. Existing `/DR` fonts are kept. Field and widget are one dictionary, except a radio group, which is a parent with one widget per option. `/F` is 4 (print).
+- **Defaults:** the initial value is written as both `/V` and `/DV`, so `reset_fields` restores it. A field without `/DV` resets to empty (text, choice) or `Off` (buttons). Push buttons and signature fields aren't reset. Unknown names throw `invalid-argument`.
+- **Validation:** names must be non-empty, contain no `.`, and not clash with an existing field or its parent (`a` vs `a.b`). Radio option names must be unique, non-empty and not `Off`. Combo values must be options unless editable. Comb fields need `maxLength` and can't be multiline or a password. Colours are 0–1. A rect needs positive width and height.
+- **No JavaScript:** Quire doesn't run `/AA` or calculation scripts (D45 puts running PDF JavaScript out of scope). `calculation_order` reports `/CO` as field names, a `/CO` entry pointing at a widget merged with its field included, so callers can recalculate in the viewer's order themselves. Actions on new push buttons are left for callers to add.
+- **Fixed along the way:** field-attribute inheritance (`/FT`, `/Ff`, `/DA`, `/V`, `/DV` from a parent) read a missing key as null and stopped. It now walks up `/Parent` as the spec says (null and absent are the same). This affected filling and listing hierarchical forms whose kids don't repeat inherited keys.
+- **Weighed and rejected:** separate field and widget dictionaries for every field. That's more objects and no gain for single-widget fields; viewers and our own reader treat merged dictionaries the same.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

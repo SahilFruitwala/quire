@@ -228,6 +228,22 @@ pdf.fill({ name: "Ada", agree: true });     // several at once
 
 Appearances are regenerated. Unknown names, wrong value types and unknown options throw `invalid-argument`; push buttons and signature fields throw `unsupported`.
 
+To add fields (#137, D131), give rects in displayed-page coordinates as for `redact` (origin top-left). Appearances are generated, and the form is created if the document has none:
+
+```js
+pdf.addField(0, { type: "text", name: "email", rect: [72, 72, 300, 92], value: "", tooltip: "Email" });
+pdf.addField(0, { type: "text", name: "zip", rect: [72, 100, 172, 120], maxLength: 5, comb: true });
+pdf.addField(0, { type: "checkbox", name: "agree", rect: [72, 130, 86, 144], checked: false });
+pdf.addField(0, { type: "radio", name: "plan", value: "Free",
+  options: [{ value: "Free", rect: [72, 150, 86, 164] }, { value: "Pro", rect: [100, 150, 114, 164] }] });
+pdf.addField(0, { type: "combo", name: "country", rect: [72, 170, 200, 190], options: ["FR", "IN", "US"], editable: true });
+pdf.addField(0, { type: "list", name: "langs", rect: [72, 200, 200, 260], options: ["en", "fr"], multiSelect: true });
+pdf.addField(0, { type: "button", name: "go", rect: [72, 270, 140, 290], caption: "Go", backgroundColor: [0.9, 0.9, 1] });
+pdf.addField(0, { type: "signature", name: "signature", rect: [72, 300, 272, 350] });
+```
+
+Style options: `fontSize` (0, the default, fits the text), `color`, `borderColor` (`null` for none), `backgroundColor`, `borderWidth`, `align`, `readOnly`, `required`. Names must be new and contain no `.`. A field's initial value is also its default, so `pdf.resetFields()` (or `pdf.resetFields(["email"])`) puts it back. `pdf.calculationOrder` lists the fields in the form's `/CO` order. Quire runs no JavaScript, so calculated fields keep the values they have until a viewer recalculates them.
+
 To make filled values permanent and remove the interactive fields:
 
 ```js

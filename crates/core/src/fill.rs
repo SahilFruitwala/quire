@@ -368,12 +368,15 @@ impl Document {
     }
 
     /// An inheritable field attribute (walks `/Parent`).
-    fn inherited(&self, id: ObjId, key: &[u8]) -> Option<Object> {
+    pub(crate) fn inherited(&self, id: ObjId, key: &[u8]) -> Option<Object> {
         let mut at = id;
         for _ in 0..MAX_DEPTH {
             let d = self.dict_of(at)?;
-            if let Ok(v) = self.get_key(d, key) {
-                return Some(v.clone());
+            // A missing key reads as null: look further up (null and
+            // absent mean the same).
+            match self.get_key(d, key) {
+                Ok(Object::Null) | Err(_) => {}
+                Ok(v) => return Some(v.clone()),
             }
             at = d.get(b"Parent").and_then(Object::as_ref_id)?;
         }
@@ -387,7 +390,7 @@ impl Document {
         }
     }
 
-    fn field_kind(&self, id: ObjId) -> FieldKind {
+    pub(crate) fn field_kind(&self, id: ObjId) -> FieldKind {
         let ff = self.inherited_int(id, b"Ff").unwrap_or(0);
         match self.inherited(id, b"FT") {
             Some(Object::Name(n)) => match n.as_bytes() {
@@ -404,7 +407,7 @@ impl Document {
         }
     }
 
-    fn text_of(&self, v: &Object) -> Option<String> {
+    pub(crate) fn text_of(&self, v: &Object) -> Option<String> {
         match self.resolve(v).ok()? {
             Object::String(s) => Some(decode_text(&s.bytes)),
             Object::Name(n) => Some(String::from_utf8_lossy(n.as_bytes()).into_owned()),
@@ -420,7 +423,7 @@ impl Document {
     }
 
     /// (export value, display text) of each choice option.
-    fn choice_options(&self, id: ObjId) -> Vec<(String, String)> {
+    pub(crate) fn choice_options(&self, id: ObjId) -> Vec<(String, String)> {
         let Some(Object::Array(opts)) = self.inherited(id, b"Opt") else {
             return Vec::new();
         };
@@ -440,7 +443,7 @@ impl Document {
     }
 
     /// Names of a button widget's non-Off normal appearance states.
-    fn on_states(&self, w: ObjId) -> Vec<String> {
+    pub(crate) fn on_states(&self, w: ObjId) -> Vec<String> {
         let Some(d) = self.dict_of(w) else {
             return Vec::new();
         };
@@ -459,14 +462,14 @@ impl Document {
 
     // ---- writing ----
 
-    fn update(&mut self, id: ObjId, f: impl FnOnce(&mut Dict)) {
+    pub(crate) fn update(&mut self, id: ObjId, f: impl FnOnce(&mut Dict)) {
         if let Some(mut d) = self.dict_of(id).cloned() {
             f(&mut d);
             self.set(id, Object::Dict(d));
         }
     }
 
-    fn select_state(&mut self, f: &Located, state: &str, need: &mut bool) {
+    pub(crate) fn select_state(&mut self, f: &Located, state: &str, need: &mut bool) {
         let v = Object::Name(Name::new(state.as_bytes().to_vec()));
         self.update(f.id, |d| {
             d.insert(Name::from("V"), v.clone());
@@ -493,7 +496,7 @@ impl Document {
         }
     }
 
-    fn set_need_appearances(&mut self) -> Result<()> {
+    pub(crate) fn set_need_appearances(&mut self) -> Result<()> {
         let root = self
             .trailer()
             .get(b"Root")
@@ -648,7 +651,12 @@ impl Document {
     /// (else `/V`) isn't `Off`; a radio button needs an `/AP /N`
     /// dictionary, and is on when `/AS` or the field's `/V` names its on
     /// state.
-    fn button_appearance(&self, field: ObjId, widget: ObjId, radio: bool) -> Option<Stream> {
+    pub(crate) fn button_appearance(
+        &self,
+        field: ObjId,
+        widget: ObjId,
+        radio: bool,
+    ) -> Option<Stream> {
         let wd = self.dict_of(widget)?.clone();
         let rect = match self.get_key(&wd, b"Rect") {
             Ok(Object::Array(r)) => r.iter().filter_map(num_of).collect::<Vec<f64>>(),
@@ -798,7 +806,7 @@ impl Document {
     /// Helvetica, when `/DR` has no font for `/DA`, as a direct dictionary)
     /// and whether the value could not be shown exactly. `None` without a
     /// usable `/Rect`.
-    fn build_text_appearance(
+    pub(crate) fn build_text_appearance(
         &self,
         field: ObjId,
         widget: ObjId,
@@ -1078,7 +1086,7 @@ impl Document {
 }
 
 #[derive(Clone, Copy)]
-enum Layout {
+pub(crate) enum Layout {
     Single,
     Multi,
     Comb(i64),

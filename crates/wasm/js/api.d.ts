@@ -280,6 +280,12 @@ export class Pdf implements Disposable {
   setField(name: string, value: string | boolean | string[]): void;
   /** `setField` for each entry. */
   fill(values: Record<string, string | boolean | string[]>): void;
+  /** Add a form field with generated appearances (#137). `page` is 0-based. */
+  addField(page: number, spec: NewField): void;
+  /** Reset the named fields (all when omitted) to their defaults; returns how many. */
+  resetFields(names?: string[]): number;
+  /** Field names in the form's calculation order (`/CO`). No JavaScript is run. */
+  readonly calculationOrder: string[];
   /**
    * Draw form widgets' appearances into the page content and remove the
    * widgets and fields: all of them, or the fields named in `fields`
@@ -638,6 +644,46 @@ export type AnnotationSpec = AnnotationCommon & (
   /** Helvetica, wrapped to the box; `fontSize` default 12. */
   | { type: "freetext"; rect: Rect; text: string; fontSize?: number }
 );
+
+/** A field for `Pdf.addField`. Rects are `[x0, y0, x1, y1]` in displayed-page coordinates. */
+export interface NewField {
+  type: "text" | "checkbox" | "radio" | "combo" | "list" | "button" | "signature";
+  /** Not empty, no ".", and not an existing field's name. */
+  name: string;
+  /** The widget rect (not used for "radio"). */
+  rect?: [number, number, number, number];
+  /** Text, combo value, or the selected radio option. */
+  value?: string;
+  /** Check box state. */
+  checked?: boolean;
+  /** Choices for "combo" and "list"; for "radio", one `{ value, rect }` per button. */
+  options?: string[] | { value: string; rect: [number, number, number, number] }[];
+  /** Selected options of a "list". */
+  selected?: string[];
+  /** Push button caption. */
+  caption?: string;
+  multiline?: boolean;
+  password?: boolean;
+  maxLength?: number;
+  /** Spread `maxLength` characters over equal cells. */
+  comb?: boolean;
+  /** Combo box accepts typed values. */
+  editable?: boolean;
+  multiSelect?: boolean;
+  /** Points; 0 (default) fits the text. */
+  fontSize?: number;
+  /** RGB 0–1; default black. */
+  color?: [number, number, number];
+  /** Default grey; null for no border. */
+  borderColor?: [number, number, number] | null;
+  /** Default none. */
+  backgroundColor?: [number, number, number] | null;
+  borderWidth?: number;
+  align?: "left" | "center" | "right";
+  readOnly?: boolean;
+  required?: boolean;
+  tooltip?: string;
+}
 
 export interface Field {
   /** Fully qualified name (`parent.child`). */
