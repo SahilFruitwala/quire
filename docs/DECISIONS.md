@@ -1727,5 +1727,31 @@ Decided 2026-12-01. Follows D123 and D124.
 - **Gate:** the content overlay gate (D124) passes unchanged: 259 files, 245 images placed and 245 squares drawn, all pixel-checked, 0 fail, 4 known. Every other gate passes too (`scripts/ci-local.sh rust wasm`).
 - **Size:** core WASM 2,012,224 → 2,012,526 bytes (+302 bytes).
 
+## D126 — Overlays and text writing: benchmarks and a MuPDF comparison
+Decided 2026-12-02. Measures D122–D125. MuPDF runs outside this repo (D18).
+- **Speed** (`bench.mjs`, WASM in Node 24, 280 files, 10 rounds, builds interleaved). New ops, each on page 1 then a save: `placeImage` (a 64 × 48 PNG), `drawText` (Latin in an embedded font and Helvetica), `drawAnnotation` (a filled square in content mode) and `flatten` (every annotation and widget). The build against a copy of itself varies from −1.1% to +2.7% on medians.
+  - **v1.19.0 against D123–D125:** save −1.5%, `placeImage` −4.3%, `drawAnnotation` −2.1%, `flatten` +0.6%, `redact` +2.3%, all within noise. The extra work (decoding the content once when flatten first wraps a page) doesn't show.
+  - **Before and after merging D123–D125 into D122:** `drawText` +2.2%, within noise.
+  - **Output:** `redact` and `drawText` are byte-identical (no corpus file leaves marked content open, so D125's `closers` gives the same operators). `placeImage` differs on all 248 files it succeeds on, as intended: the page's content is now wrapped. `drawAnnotation` (249) and `flatten` (11, the files with annotations) differ only in the closing stream, which lost a leading newline (`Q` instead of `\nQ`); what is drawn is the same.
+- **MuPDF 1.28.6 (PyMuPDF 2.2)**, same jobs on page 1 of every tier-A/B file that both engines and pdf.js read, with page 1 unrotated and at least 310 × 100 points (208 files). pdf.js judges both engines' output by the gates' criteria. Image: the box at least 98% dark, nothing outside it changed. Text: pdf.js extracts both strings, ink in each box, nothing outside changed.
+
+  | | Quire | MuPDF |
+  |---|---|---|
+  | Image placed correctly | 207 of 207 | 207 of 208 |
+  | Text written correctly | 207 of 207 | 1 of 208 (206 without `€`) |
+  | Image: median time, open + place + save | 0.19 ms | 1.79 ms |
+  | Text: median time, open + write + save | 1.45 ms | 14.70 ms (15.85 ms with `subset_fonts`) |
+  | Text: median growth over a plain save | 8.0 KB | 84.7 KB whole font, 23.1 KB with `subset_fonts` |
+
+  - **Not like for like:** Quire is WASM in Node; MuPDF is native code called through Python. Each engine's time is the best of 3 for each file.
+  - **What failed:** Quire refuses `bad34.pdf` (a damaged page that isn't a dictionary), so it has 207 files.
+    - MuPDF's image changes the page outside the box on `CompactedPDFSyntaxTest.pdf` (damaged).
+    - MuPDF's built-in Helvetica can't encode `€` and writes `?` on every file. Quire writes WinAnsi, which has `€`.
+    - Without that check, MuPDF's text fails `CompactedPDFSyntaxTest.pdf` and `LineCap-Degenerate.pdf`, where its text doesn't show in pdf.js. That file has `/UserUnit 10`, which pdf.js ignores.
+  - **Content that leaves state set:** MuPDF handles a top-level `cm` on the Google Docs, pdfkit and habibi files, like Quire since D123.
+  - **Synthetic pages** (300 × 200 points, a black image in `[20, 15, 120, 75]`, checked with pdf.js and with MuPDF's own renderer):
+    - **Bare `cm`, and `cm` with an unclosed `q`:** both engines place the image correctly.
+    - **A hidden `/OC` layer opened and never closed:** MuPDF puts the image inside the layer, so neither renderer shows it. Quire, with D125, shows it.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
