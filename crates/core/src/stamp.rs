@@ -236,9 +236,23 @@ impl Document {
                 let gs = (opts.opacity < 1.0).then(|| {
                     add_resource(self, &mut res, "ExtGState", "QGs", gstate(opts.opacity))
                 });
-                let mut ops = self.page_ops(page)?;
-                ops.extend(closers(&ops));
-                ops.extend(draw_ops(&name, gs.as_ref(), &ctm));
+                // The page's content in `q … Q`: a `cm` or clip it sets
+                // outside any `q` (Google Docs, pdfkit) must not move or
+                // hide the image (as for drawn text, D122).
+                let old = self.page_ops(page)?;
+                let close = closers(&old);
+                let draw = draw_ops(&name, gs.as_ref(), &ctm);
+                let mut ops = Vec::with_capacity(
+                    old.len()
+                        .saturating_add(close.len())
+                        .saturating_add(draw.len())
+                        .saturating_add(2),
+                );
+                ops.push(Op::new(b"q", vec![]));
+                ops.extend(old);
+                ops.extend(close);
+                ops.push(Op::new(b"Q", vec![]));
+                ops.extend(draw);
                 self.set_page_ops(page.id, &ops)?;
                 crate::redact::set_resources(self, page.id, res)?;
                 Ok(None)
@@ -382,9 +396,10 @@ mod tests {
         assert!(r.is_none());
         let ops = ops(&d);
         let names: Vec<&[u8]> = ops.iter().map(Op::operator).collect();
-        // The unbalanced q is closed first.
+        // The content is wrapped in q … Q, its unbalanced q closed first.
+        assert_eq!(names.first(), Some(&&b"q"[..]));
         assert!(
-            names.ends_with(&[&b"f"[..], b"Q", b"q", b"cm", b"Do", b"Q"]),
+            names.ends_with(&[&b"f"[..], b"Q", b"Q", b"q", b"cm", b"Do", b"Q"]),
             "{names:?}"
         );
         // Displayed y 10..30 is user y 70..90 on a 100 pt tall page.

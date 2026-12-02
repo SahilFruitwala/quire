@@ -420,6 +420,9 @@ impl Document {
                 Some(Object::Array(a)) => a.clone(),
                 _ => Vec::new(),
             };
+            // Only streams belong in the array; readers skip anything else
+            // (a damaged file's missing object), and qpdf reports it.
+            contents.retain(|c| matches!(self.resolve(c), Ok(Object::Stream(_))));
             // Reuse an earlier flatten's wrap: the closing `Q` and the
             // draws after it are the last stream, so new draws join it.
             let mut body = match self.flattened_tail(&contents) {
@@ -428,8 +431,13 @@ impl Document {
                     tail
                 }
                 None => {
+                    // Close what the content leaves open first, so the `Q`
+                    // pops the wrapper and a `cm` or clip it sets outside
+                    // any `q` doesn't move or hide the draws (D124).
+                    let mut tail = self.content_closers(&contents);
+                    tail.extend_from_slice(b"Q\n");
                     contents.insert(0, Object::Ref(self.add(owned_stream(b"q\n".to_vec()))?));
-                    b"\nQ\n".to_vec()
+                    tail
                 }
             };
             let (mut kx, mut kp) = (0u32, 0u32);
@@ -470,9 +478,33 @@ impl Document {
         Ok(())
     }
 
+    /// `content::closers` of the page content `contents`, written out with
+    /// a trailing newline; empty when nothing is left open or a stream
+    /// can't be decoded (viewers stop at such a stream anyway).
+    fn content_closers(&self, contents: &[Object]) -> Vec<u8> {
+        let mut all = Vec::new();
+        for c in contents {
+            if let Ok(Object::Stream(s)) = self.resolve(c) {
+                let Ok(b) = self.decoded(s) else {
+                    return Vec::new();
+                };
+                all.extend_from_slice(&b);
+                all.push(b'\n');
+            }
+        }
+        let close = crate::content::closers(&crate::content::parse(&all));
+        if close.is_empty() {
+            return Vec::new();
+        }
+        let mut out = crate::content::write(&close);
+        out.push(b'\n');
+        out
+    }
+
     /// The bytes of `contents`' last stream when an earlier flatten wrote
-    /// it: the first stream is `q` alone, and the last is a `Q` followed
-    /// only by appearance draws. New draws can then be appended to it
+    /// it: the first stream is `q` alone, and the last is a `Q` (after the
+    /// content's closers: `ET`, `Q`s and `EMC`s) followed only by appearance
+    /// draws. New draws can then be appended to it
     /// without wrapping the page again.
     fn flattened_tail(&self, contents: &[Object]) -> Option<Vec<u8>> {
         let (first, last) = (contents.first()?, contents.last()?);
@@ -488,8 +520,11 @@ impl Document {
         }
         let tail = bytes(last)?;
         let ops = crate::content::parse(&tail);
-        let (head, rest) = ops.split_first()?;
-        let ok = head.operator() == b"Q"
+        let (mut head, mut rest) = ops.split_first()?;
+        if head.operator() == b"ET" {
+            (head, rest) = rest.split_first()?;
+        }
+        let ok = matches!(head.operator(), b"Q" | b"EMC")
             && rest
                 .iter()
                 .all(|o| matches!(o.operator(), b"q" | b"Q" | b"cm" | b"Do" | b"BDC" | b"EMC"));

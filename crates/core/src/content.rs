@@ -979,24 +979,45 @@ fn set_colour(c: &mut Colour, operands: &[Object], space: Option<&str>) {
 }
 
 /// Operations that close whatever `ops` leave open (a text object, `q`
-/// levels), so content appended after them starts from the stream's
-/// initial state. Extra `Q`s in `ops` are ignored, as readers do.
+/// levels, marked-content sequences), so content appended after them starts
+/// from the stream's initial state, outside any optional content group.
+/// Levels are closed innermost first, so `q`/`Q` and `BMC`/`BDC`/`EMC` stay
+/// nested. Extra `Q`s and `EMC`s in `ops` are ignored, as readers do.
 pub fn closers(ops: &[Op]) -> Vec<Op> {
-    let (mut depth, mut in_text) = (0usize, false);
+    #[derive(PartialEq)]
+    enum Level {
+        Save,
+        Marked,
+    }
+    let mut open: Vec<Level> = Vec::new();
+    let mut in_text = false;
+    // Remove the innermost `level` only: a `Q` doesn't end marked content
+    // opened inside its `q`, nor an `EMC` a `q` (content that interleaves
+    // them). None open is a stray closer.
+    let close = |open: &mut Vec<Level>, level: Level| {
+        if let Some(i) = open.iter().rposition(|l| *l == level) {
+            open.remove(i);
+        }
+    };
     for op in ops {
         match op.operator() {
-            b"q" => depth = depth.saturating_add(1),
-            b"Q" => depth = depth.saturating_sub(1),
+            b"q" => open.push(Level::Save),
+            b"Q" => close(&mut open, Level::Save),
+            b"BMC" | b"BDC" => open.push(Level::Marked),
+            b"EMC" => close(&mut open, Level::Marked),
             b"BT" => in_text = true,
             b"ET" => in_text = false,
             _ => {}
         }
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(open.len().saturating_add(1));
     if in_text {
         out.push(Op::new(b"ET", vec![]));
     }
-    out.extend(std::iter::repeat_n(Op::new(b"Q", vec![]), depth));
+    out.extend(open.iter().rev().map(|l| match l {
+        Level::Save => Op::new(b"Q", vec![]),
+        Level::Marked => Op::new(b"EMC", vec![]),
+    }));
     out
 }
 
@@ -1314,6 +1335,23 @@ mod tests {
         let once = write(&ops);
         assert_eq!(once, b"0 11 0 -3 Td\n");
         assert_eq!(write(&parse(&once)), once);
+    }
+
+    #[test]
+    fn closers_close_text_saves_and_marked_content_innermost_first() {
+        let names = |src: &[u8]| -> Vec<String> {
+            closers(&parse(src))
+                .iter()
+                .map(|o| String::from_utf8_lossy(o.operator()).into_owned())
+                .collect()
+        };
+        assert!(names(b"q Q /P BMC EMC BT ET").is_empty());
+        assert_eq!(names(b"q /OC /a BDC q BT"), ["ET", "Q", "EMC", "Q"]);
+        // Interleaved: the Q ends the first q, not the BMC inside it.
+        assert_eq!(names(b"q /P BMC Q"), ["EMC"]);
+        assert_eq!(names(b"/P BMC q EMC"), ["Q"]);
+        // Stray closers are ignored.
+        assert_eq!(names(b"Q EMC q"), ["Q"]);
     }
 
     #[test]
