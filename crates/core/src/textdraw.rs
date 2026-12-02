@@ -18,7 +18,6 @@
 //! for punctuation that must not start or end a line; a word wider than
 //! the box is broken anywhere.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::content::{Op, Rect, closers};
@@ -114,10 +113,27 @@ pub(crate) struct Embedded {
     /// is the missing glyph. A CID is its glyph's number in the written
     /// subset, so content drawn earlier stays valid as glyphs are added.
     order: Vec<u16>,
-    /// Glyph in the font → CID.
-    cids: BTreeMap<u16, u16>,
-    /// The text each CID stands for.
-    text: BTreeMap<u16, char>,
+    /// (glyph in the font, CID), sorted by glyph.
+    cids: Vec<(u16, u16)>,
+    /// The text each CID stands for, by CID; `'\0'` for none.
+    text: Vec<char>,
+}
+
+impl Embedded {
+    /// The CID for glyph `gid`, assigning the next one if it is new.
+    fn cid(&mut self, gid: u16) -> Result<u16> {
+        match self.cids.binary_search_by_key(&gid, |&(g, _)| g) {
+            Ok(i) => Ok(self.cids.get(i).map_or(0, |&(_, c)| c)),
+            Err(i) => {
+                let c = u16::try_from(self.order.len())
+                    .map_err(|_| bad("too many different characters for one font"))?;
+                self.order.push(gid);
+                self.text.push('\0');
+                self.cids.insert(i, (gid, c));
+                Ok(c)
+            }
+        }
+    }
 }
 
 fn bad(m: &str) -> Error {
@@ -202,19 +218,23 @@ fn postscript_name(font: &Font) -> String {
             let Some(b) = t.get(at..at.saturating_add(usize::from(len))) else {
                 continue;
             };
-            let s: String = match pid {
-                0 | 3 => {
-                    char::decode_utf16(b.as_chunks::<2>().0.iter().map(|p| u16::from_be_bytes(*p)))
-                        .filter_map(std::result::Result::ok)
-                        .collect()
-                }
-                1 => b.iter().map(|&c| char::from(c)).collect(),
+            // Only printable ASCII is kept, so UTF-16 needs no decoding.
+            let units: Vec<u16> = match pid {
+                0 | 3 => b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_be_bytes(*p))
+                    .collect(),
+                1 => b.iter().map(|&c| u16::from(c)).collect(),
                 _ => continue,
             };
-            out = s
-                .chars()
-                .filter(|c| c.is_ascii_graphic() && !"()<>[]{}/%#".contains(*c))
+            out = units
+                .iter()
+                .filter_map(|&u| u8::try_from(u).ok())
+                .filter(|c| c.is_ascii_graphic() && !b"()<>[]{}/%#".contains(c))
                 .take(56)
+                .map(char::from)
                 .collect();
             if !out.is_empty() {
                 break;
@@ -245,14 +265,19 @@ fn tag(glyphs: &[u16]) -> String {
         .collect()
 }
 
-fn to_unicode(used: &BTreeMap<u16, char>) -> Vec<u8> {
+fn to_unicode(text: &[char]) -> Vec<u8> {
     let mut s = String::from(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
          /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
          /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
          1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
     );
-    let entries: Vec<_> = used.iter().collect();
+    let entries: Vec<(usize, char)> = text
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| c != '\0')
+        .collect();
     for chunk in entries.chunks(100) {
         s.push_str(&format!("{} beginbfchar\n", chunk.len()));
         for (g, c) in chunk {
@@ -267,6 +292,21 @@ fn to_unicode(used: &BTreeMap<u16, char>) -> Vec<u8> {
     }
     s.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
     s.into_bytes()
+}
+
+/// `text`'s paragraphs (split at `\n`, `\r\n` or `\r`) as glyphs: tabs
+/// become spaces, other control characters are dropped.
+fn paragraphs(text: &str, glyph: &dyn Fn(char) -> Glyph) -> Vec<Vec<Glyph>> {
+    text.split('\n')
+        .flat_map(|p| p.strip_suffix('\r').unwrap_or(p).split('\r'))
+        .map(|p| {
+            p.chars()
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .map(glyph)
+                .collect()
+        })
+        .collect()
 }
 
 /// One character as laid out.
@@ -455,8 +495,8 @@ impl Document {
             file,
             to_unicode,
             order: vec![0],
-            cids: BTreeMap::from([(0, 0)]),
-            text: BTreeMap::new(),
+            cids: vec![(0, 0)],
+            text: vec!['\0'],
         });
         self.write_font(id)?;
         Ok(FontId(id))
@@ -478,11 +518,11 @@ impl Document {
             .ok_or_else(|| Error::new(ErrorKind::Internal, "font subsetting failed"))?;
         let base = format!("{}+{}", tag(&e.order), e.name);
 
-        let mut fd = Dict::new();
-        fd.insert(Name::from("Length1"), Object::Integer(program.len() as i64));
-        fd.insert(Name::from("Filter"), name("FlateDecode"));
         let file = Object::Stream(Stream {
-            dict: fd,
+            dict: Dict::of(vec![
+                ("Length1", Object::Integer(program.len() as i64)),
+                ("Filter", name("FlateDecode")),
+            ]),
             data: StreamData::Owned {
                 bytes: crate::flate::deflate_zlib(&program),
                 encoded: true,
@@ -507,17 +547,18 @@ impl Document {
             .iter()
             .map(|&at| real(em(f64::from(i16_at(head, at).unwrap_or(0)))))
             .collect();
-        let mut desc = Dict::new();
-        desc.insert(Name::from("Type"), name("FontDescriptor"));
-        desc.insert(Name::from("FontName"), name(&base));
-        desc.insert(Name::from("Flags"), Object::Integer(flags));
-        desc.insert(Name::from("FontBBox"), Object::Array(bbox));
-        desc.insert(Name::from("ItalicAngle"), real(italic));
-        desc.insert(Name::from("Ascent"), real(ascent));
-        desc.insert(Name::from("Descent"), real(descent));
-        desc.insert(Name::from("CapHeight"), real(cap));
-        desc.insert(Name::from("StemV"), Object::Integer(80));
-        desc.insert(Name::from("FontFile2"), Object::Ref(e.file));
+        let desc = Dict::of(vec![
+            ("Type", name("FontDescriptor")),
+            ("FontName", name(&base)),
+            ("Flags", Object::Integer(flags)),
+            ("FontBBox", Object::Array(bbox)),
+            ("ItalicAngle", real(italic)),
+            ("Ascent", real(ascent)),
+            ("Descent", real(descent)),
+            ("CapHeight", real(cap)),
+            ("StemV", Object::Integer(80)),
+            ("FontFile2", Object::Ref(e.file)),
+        ]);
 
         // /W: every CID, in one run.
         let w = vec![
@@ -529,48 +570,39 @@ impl Document {
                     .collect(),
             ),
         ];
-        let mut sys = Dict::new();
-        sys.insert(
-            Name::from("Registry"),
+        let string = |b: &[u8]| {
             Object::String(PdfString {
-                bytes: b"Adobe".to_vec(),
+                bytes: b.to_vec(),
                 hex: false,
-            }),
-        );
-        sys.insert(
-            Name::from("Ordering"),
-            Object::String(PdfString {
-                bytes: b"Identity".to_vec(),
-                hex: false,
-            }),
-        );
-        sys.insert(Name::from("Supplement"), Object::Integer(0));
-        let mut cid = Dict::new();
-        cid.insert(Name::from("Type"), name("Font"));
-        cid.insert(Name::from("Subtype"), name("CIDFontType2"));
-        cid.insert(Name::from("BaseFont"), name(&base));
-        cid.insert(Name::from("CIDSystemInfo"), Object::Dict(sys));
-        cid.insert(Name::from("FontDescriptor"), Object::Ref(e.descriptor));
-        cid.insert(Name::from("DW"), Object::Integer(1000));
-        cid.insert(Name::from("W"), Object::Array(w));
-        cid.insert(Name::from("CIDToGIDMap"), name("Identity"));
-
-        let mut t0 = Dict::new();
-        t0.insert(Name::from("Type"), name("Font"));
-        t0.insert(Name::from("Subtype"), name("Type0"));
-        t0.insert(Name::from("BaseFont"), name(&base));
-        t0.insert(Name::from("Encoding"), name("Identity-H"));
-        t0.insert(
-            Name::from("DescendantFonts"),
-            Object::Array(vec![Object::Ref(e.cid)]),
-        );
-        t0.insert(Name::from("ToUnicode"), Object::Ref(e.to_unicode));
+            })
+        };
+        let sys = Dict::of(vec![
+            ("Registry", string(b"Adobe")),
+            ("Ordering", string(b"Identity")),
+            ("Supplement", Object::Integer(0)),
+        ]);
+        let cid = Dict::of(vec![
+            ("Type", name("Font")),
+            ("Subtype", name("CIDFontType2")),
+            ("BaseFont", name(&base)),
+            ("CIDSystemInfo", Object::Dict(sys)),
+            ("FontDescriptor", Object::Ref(e.descriptor)),
+            ("DW", Object::Integer(1000)),
+            ("W", Object::Array(w)),
+            ("CIDToGIDMap", name("Identity")),
+        ]);
+        let t0 = Dict::of(vec![
+            ("Type", name("Font")),
+            ("Subtype", name("Type0")),
+            ("BaseFont", name(&base)),
+            ("Encoding", name("Identity-H")),
+            ("DescendantFonts", Object::Array(vec![Object::Ref(e.cid)])),
+            ("ToUnicode", Object::Ref(e.to_unicode)),
+        ]);
 
         let cmap = to_unicode(&e.text);
-        let mut ud = Dict::new();
-        ud.insert(Name::from("Filter"), name("FlateDecode"));
         let tu = Object::Stream(Stream {
-            dict: ud,
+            dict: Dict::of(vec![("Filter", name("FlateDecode"))]),
             data: StreamData::Owned {
                 bytes: crate::flate::deflate_zlib(&cmap),
                 encoded: true,
@@ -622,44 +654,29 @@ impl Document {
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
 
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let chars = |line: &str| -> Vec<char> {
-            line.chars()
-                .map(|c| if c == '\t' { ' ' } else { c })
-                .filter(|c| !c.is_control())
-                .collect()
-        };
-
         // Glyphs per paragraph, the font resource and vertical metrics.
         let (paras, font_obj, ascent, descent, embedded) = match &opts.font {
             DrawFont::Standard(n) => {
                 let f = standard(n)?;
-                let paras: Vec<Vec<Glyph>> = text
-                    .split('\n')
-                    .map(|p| {
-                        chars(p)
-                            .into_iter()
-                            .map(|ch| {
-                                let (b, _) = crate::fill::win_ansi(ch.encode_utf8(&mut [0; 4]));
-                                let code = b.first().copied().unwrap_or(b'?');
-                                Glyph {
-                                    ch: if code == b'?' && ch != '?' {
-                                        '\u{FFFD}'
-                                    } else {
-                                        ch
-                                    },
-                                    code: u16::from(code),
-                                    adv: std_width(f, code),
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let mut d = Dict::new();
-                d.insert(Name::from("Type"), name("Font"));
-                d.insert(Name::from("Subtype"), name("Type1"));
-                d.insert(Name::from("BaseFont"), name(f.name));
-                d.insert(Name::from("Encoding"), name("WinAnsiEncoding"));
+                let paras = paragraphs(text, &|ch| {
+                    let (b, _) = crate::fill::win_ansi(ch.encode_utf8(&mut [0; 4]));
+                    let code = b.first().copied().unwrap_or(b'?');
+                    Glyph {
+                        ch: if code == b'?' && ch != '?' {
+                            '\u{FFFD}'
+                        } else {
+                            ch
+                        },
+                        code: u16::from(code),
+                        adv: std_width(f, code),
+                    }
+                });
+                let d = Dict::of(vec![
+                    ("Type", name("Font")),
+                    ("Subtype", name("Type1")),
+                    ("BaseFont", name(f.name)),
+                    ("Encoding", name("WinAnsiEncoding")),
+                ]);
                 (
                     paras,
                     Object::Dict(d),
@@ -680,23 +697,15 @@ impl Document {
                     Error::new(ErrorKind::Internal, "embedded font no longer parses")
                 })?;
                 let upm = font.units_per_em();
-                let paras: Vec<Vec<Glyph>> = text
-                    .split('\n')
-                    .map(|p| {
-                        chars(p)
-                            .into_iter()
-                            .map(|ch| {
-                                let g = glyph_for(&font, ch);
-                                let gid = g.unwrap_or(0);
-                                Glyph {
-                                    ch: if g.is_some() { ch } else { '\u{FFFD}' },
-                                    code: gid,
-                                    adv: advance(&font, gid) * 1000.0 / upm,
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect();
+                let paras = paragraphs(text, &|ch| {
+                    let g = glyph_for(&font, ch);
+                    let gid = g.unwrap_or(0);
+                    Glyph {
+                        ch: if g.is_some() { ch } else { '\u{FFFD}' },
+                        code: gid,
+                        adv: advance(&font, gid) * 1000.0 / upm,
+                    }
+                });
                 let hhea = font.table(b"hhea").unwrap_or(&[]);
                 let asc = f64::from(i16_at(hhea, 4).unwrap_or(800)) * 1000.0 / upm;
                 let desc = f64::from(i16_at(hhea, 6).unwrap_or(-200)) * 1000.0 / upm;
@@ -799,36 +808,25 @@ impl Document {
             opts.color.iter().map(|v| real(*v)).collect(),
         ));
         // Embedded fonts: CIDs for the glyphs drawn, new ones appended.
-        let mut cids = BTreeMap::new();
-        if let Some(e) = embedded.and_then(|id| self.fonts.get_mut(usize::try_from(id).ok()?)) {
-            for x in lines.iter().flat_map(|(_, _, g)| g.iter()) {
-                let cid = match e.cids.get(&x.code) {
-                    Some(c) => *c,
-                    None => {
-                        let c = u16::try_from(e.order.len())
-                            .map_err(|_| bad("too many different characters for one font"))?;
-                        e.order.push(x.code);
-                        e.cids.insert(x.code, c);
-                        c
-                    }
-                };
-                if cid != 0 {
-                    e.text.entry(cid).or_insert(x.ch);
-                }
-                cids.insert(x.code, cid);
-            }
-        }
+        let mut font = embedded.and_then(|id| self.fonts.get_mut(usize::try_from(id).ok()?));
         for (x, y, g) in &lines {
             if g.is_empty() {
                 continue;
             }
             let mut bytes = Vec::with_capacity(g.len().saturating_mul(2));
             for x in *g {
-                if embedded.is_some() {
-                    let cid = cids.get(&x.code).copied().unwrap_or(0);
-                    bytes.extend_from_slice(&cid.to_be_bytes());
-                } else {
-                    bytes.push(x.code as u8);
+                match font.as_deref_mut() {
+                    Some(e) => {
+                        let cid = e.cid(x.code)?;
+                        if let Some(t) = e.text.get_mut(usize::from(cid))
+                            && cid != 0
+                            && *t == '\0'
+                        {
+                            *t = x.ch;
+                        }
+                        bytes.extend_from_slice(&cid.to_be_bytes());
+                    }
+                    None => bytes.push(x.code as u8),
                 }
             }
             ops.push(Op::new(
@@ -919,9 +917,9 @@ mod tests {
 
     #[test]
     fn to_unicode_uses_surrogates() {
-        let mut m = BTreeMap::new();
-        m.insert(3u16, 'A');
-        m.insert(9u16, '😀');
+        let mut m = vec!['\0'; 10];
+        m[3] = 'A';
+        m[9] = '😀';
         let s = String::from_utf8(to_unicode(&m)).unwrap();
         assert!(s.contains("2 beginbfchar\n<0003> <0041>\n<0009> <D83DDE00>\n"));
     }

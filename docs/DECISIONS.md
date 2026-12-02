@@ -1753,5 +1753,18 @@ Decided 2026-12-02. Measures D122–D125. MuPDF runs outside this repo (D18).
     - **Bare `cm`, and `cm` with an unclosed `q`:** both engines place the image correctly.
     - **A hidden `/OC` layer opened and never closed:** MuPDF puts the image inside the layer, so neither renderer shows it. Quire, with D125, shows it.
 
+## D127 — 16.7 KB of D122's WASM back: no new generic containers
+Decided 2026-12-02. D122 grew the core WASM by 53.0 KB (v1.19.1's 2,012,526 → 2,065,551 bytes), with the drawing API (#139) next. Found with twiggy on the pre-`wasm-opt` builds, names stripped of their crate hashes so the two builds line up.
+- **Where it went:** `write_font` 16.4 KB (with `subset_renumbered` inlined), `draw_text` 8.7 KB, `add_font` 5.6 KB. About 12 KB was instantiations that D122 alone used: `BTreeMap<u16, u16>`, `BTreeMap<u16, char>` (insert, entry, clone, drop) and `BTreeMap<[u8; 4], Vec<u8>>`. Another 3 KB was two copies of the per-paragraph glyph closure and `str::replace` twice.
+- **Changes**, none affecting output:
+  - The embedded font's glyph → CID map is a sorted `Vec<(u16, u16)>` (binary search, insert in place), and the text per CID is a `Vec<char>` indexed by CID.
+  - `subset_renumbered`'s old → new glyph map is a `Vec<Option<u16>>` indexed by glyph.
+  - `write_sfnt` takes a `Vec` of tables and sorts it with an insertion sort. There are a dozen tables, and `sort_unstable` cost 4.4 KB for this element type.
+  - Dictionaries are built through `Dict::of(Vec<(&str, Object)>)` (out of line on WASM, as in D120), which `encrypt.rs` already had as a local helper.
+  - One `paragraphs(text, &dyn Fn(char) -> Glyph)` serves both font kinds and splits `\n`, `\r\n` and `\r` in one pass. The PostScript name keeps only printable ASCII, so it no longer decodes UTF-16 first.
+- **Size:** core WASM 2,065,551 → 2,048,846 bytes (−16.7 KB), so D122 now costs 36.3 KB and the build is about 48.3 KB under 2 MiB. Most of what is left is the subsetter and the font objects.
+- **Speed** (`bench.mjs`, WASM in Node 24, 280 files, 10 rounds, against D126's build): `drawText` −1.0%, save +1.6%, both within noise, with byte-identical output.
+- **Checks:** fmt, clippy and the workspace tests; the WASM binding tests and every corpus gate pass (`scripts/ci-local.sh rust wasm`): write-text 233 written, 0 fail; overlays 245 and 245, 0 fail.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
