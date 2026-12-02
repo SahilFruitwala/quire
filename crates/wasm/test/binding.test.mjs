@@ -959,7 +959,7 @@ test("trimVectors rounds page content numbers; incremental refuses it (D133)", (
   // Drawn the same: the rectangles moved by at most 0.005 pt.
   using a = Pdf.open(plain, { strict: true });
   using b = Pdf.open(trimmed, { strict: true });
-  const [x, y] = [a.renderPage(1, { scale: 1 }), b.renderPage(1, { scale: 1 })];
+  const [x, y] = [a.renderPage(0, { scale: 1 }), b.renderPage(0, { scale: 1 })];
   let worst = 0;
   for (let i = 0; i < x.data.length; i++) worst = Math.max(worst, Math.abs(x.data[i] - y.data[i]));
   assert.ok(worst <= 8, `largest channel difference ${worst}`);
