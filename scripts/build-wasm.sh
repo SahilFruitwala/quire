@@ -19,7 +19,7 @@ cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/
 
 size=$(wc -c < crates/wasm/pkg/quire_bg.wasm | tr -d ' ')
 echo "quire_bg.wasm: $size bytes"
-if [ "$size" -gt 2097152 ]; then echo "WASM exceeds 2 MB budget (D6)" >&2; exit 1; fi
+if [ "$size" -gt 2621440 ]; then echo "WASM exceeds 2.5 MiB budget (D6, D130)" >&2; exit 1; fi
 
 # The optional codecs module (D68, D112) into crates/codecs/pkg.
 cargo build -p quire-codecs-wasm --profile wasm-release --target wasm32-unknown-unknown

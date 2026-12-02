@@ -602,7 +602,7 @@ The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPe
 - **Lossy image work is the slow part.** `saveAsync` and `compressAsync` run it on Web Workers (`worker_threads` in Node). `workers` defaults to the core count, up to 8; with `1`, without `images`, or where workers can't start, it runs on the calling thread. The result is byte-identical to `save()`. Edits to the `Pdf` throw until the promise settles.
 - **Large outputs:** `saveTo` streams into a sink instead of holding the file twice.
 - **Browsers:** run Quire in a Web Worker so the UI thread stays responsive; each worker needs its own `init()` and its own `registerFonts()`.
-- **Binary size** is under 2 MB. Fonts are separate packages loaded only when you render.
+- **Binary size** is under 2.5 MiB. Fonts are separate packages loaded only when you render.
 
 ## Gotchas
 

@@ -2,7 +2,7 @@
 
 A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScript as WebAssembly. It parses, edits, signs, compresses and renders PDFs in Node and in the browser, with no native dependencies and no copyleft code anywhere in the tree.
 
-- **Small:** the WASM binary stays under a hard 2 MB gate (`scripts/build-wasm.sh` fails above it).
+- **Small:** the WASM binary stays under a hard 2.5 MiB gate (`scripts/build-wasm.sh` fails above it).
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
@@ -102,7 +102,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 cargo test                      # unit tests
 cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
-./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2 MB
+./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)

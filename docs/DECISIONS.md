@@ -18,7 +18,7 @@ v1: Structure (merge, split, extract, organize), Writing (images→PDF, sign, fi
 
 ## D6 — Success criteria (benchmarked vs MuPDF-WASM on a fixed corpus)
 Release blockers: correctness 100% on corpus (opens cleanly in Acrobat/Chrome/pdf.js, pages & content preserved); robustness ≥ MuPDF on malformed files.
-Tracked goals: speed ≤ MuPDF on merge/split/extract (500 pages); compress ratio within 5% at equal quality; WASM bundle < 2 MB (MuPDF ≈ 10 MB).
+Tracked goals: speed ≤ MuPDF on merge/split/extract (500 pages); compress ratio within 5% at equal quality; WASM bundle < 2 MB (MuPDF ≈ 10 MB; *raised to 2.5 MiB in D130*).
   - *Amended 2026-11-13 (#85):* compress speed is tracked too: lossless compress (open + save) ≤ MuPDF `garbage=deduplicate,compress,objstms` time, per file and in total. It was measured in wasm (Node, best of 3) on a 28-ebook set, with MuPDF 1.28.6 as a black box (D7). With font subsetting off, Quire takes 540 ms in total against MuPDF's 3920 ms, and MuPDF is faster on 0 of 28 books; sizes are 83.0% vs 83.2%. With subsetting on, Quire takes 808 ms, and MuPDF is still faster on most small books, because the subset walk reads every page's content. The bundle trade for speed (opt-level 2, `wasm-opt -O3`, zlib-rs inflate with a miniz redo for corrupt streams: 1.29 MB) stays inside the 2 MB goal.
 
 ## D7 — Clean-room policy
@@ -1786,6 +1786,15 @@ Decided 2026-12-02, at the owner's request. Amends D19's "per-PR gate" and its m
 - **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs on master, or locally with `scripts/ci-local.sh fuzz`.
 - **Version markers:** `version.yml` no longer checks the PR body before merge. On merge it reads the marker as before, but a missing or conflicting one bumps the patch version with a workflow warning instead of failing, so a merge always releases.
 - **Trade-off:** a broken change is found after it lands on `master`, not before. Fix forward with a new PR.
+
+## D130 — WASM budget raised to 2.5 MiB
+Decided 2026-12-02. Amends D6's bundle goal (2 MiB), which D68 and D70 kept. After D128 the core WASM is 2,076,615 bytes, about 20.5 KB under 2 MiB, and the passes that found room (D70, D101, D117, D120, D127) have used up the cheap wins. What's left is mostly real error messages and the two inflaters D86 keeps on purpose.
+- **Chosen:** the size gate in `scripts/build-wasm.sh` is now 2,621,440 bytes (2.5 MiB). That leaves about 535 KB, still about a quarter of MuPDF-WASM's size.
+- **Weighed and rejected:**
+  - **Moving merge and signing to a second module:** the only features with a bytes-in, bytes-out boundary (D68's rule). It frees about 110 KB, but `merge()` and `sign()` would need a second package loaded first, an API break and a major version, for features most users use.
+  - **Light and full builds (D68's option 4):** every feature built, gated and tested twice, and callers choose a build up front. Still the best structure if download size becomes a real complaint later, and nothing here rules it out.
+  - **`opt-level = "s"`:** about 255 KB back, but compress about 15% slower, undoing #85.
+- **Unchanged:** each feature still reports its size in its decision, and the codecs module stays separate (D68).
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
