@@ -17,6 +17,10 @@
 //     must draw page 1 of both copies alike (under 0.1% of the pixels not
 //     under an existing annotation, which a content drawing sits below),
 //     and the annotation copy must differ from the plain save.
+//   - draw (#139): a third copy has a black rectangle drawn over BOX with
+//     a Drawing. Quire must reopen it and qpdf find no new error; pdf.js
+//     must draw page 1 like the placeImage copy (under 0.1% of the pixels
+//     not under an annotation).
 // Damaged inputs (the corpus gate's exclusions) report pdf.js differences,
 // and either call refusing a broken page, as known; Quire's reopen and qpdf
 // still gate them.
@@ -30,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { deflateSync } from "node:zlib";
 import pixelmatch from "pixelmatch";
-import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { Drawing, Pdf } from "../../crates/wasm/pkg/node.js";
 import { load } from "./reference.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -146,7 +150,7 @@ async function draw(bytes) {
   try { return await render(d); } finally { await d.loadingTask.destroy(); }
 }
 
-const stats = { files: 0, placed: 0, pixelPages: 0, drawn: 0, drawnPixelPages: 0, tooSmall: 0, skipped: 0 };
+const stats = { files: 0, drawings: 0, placed: 0, pixelPages: 0, drawn: 0, drawnPixelPages: 0, tooSmall: 0, skipped: 0 };
 const fails = [];
 const known = [];
 for (const [path, key] of files) {
@@ -201,6 +205,7 @@ for (const [path, key] of files) {
       }
       if (outside > TOLERANCE * total) report.push(`${name}: ${outside} of ${total} pixels outside the box differ`);
       if (dark < COVER * inner) report.push(`${name}: pdf.js draws ${dark} of ${inner} pixels in the box dark`);
+      await drawPass(data, plain, y, report, name);
     } catch (e) {
       report.push(`${name}: pdf.js: ${e?.message ?? e}`);
     } finally {
@@ -214,6 +219,31 @@ for (const [path, key] of files) {
     f.free();
   }
 }
+/** The draw check: a black rectangle over BOX, drawn like the placed image `img`. */
+async function drawPass(data, plain, img, report, name) {
+  const g = open(data);
+  if (!g) return;
+  let out;
+  try {
+    const [x0, y0, x1, y1] = BOX;
+    g.draw(0, new Drawing().fillColor(0).rect(x0, y0, x1 - x0, y1 - y0).fill());
+    out = g.save();
+  } catch (e) {
+    report.push(`${name}: draw: ${e.code ?? ""} ${e.message}`);
+    return;
+  } finally {
+    g.free();
+  }
+  stats.drawings++;
+  try { Pdf.open(out).free(); } catch (e) { fails.push(`${name}: reopen after draw: ${e.code ?? ""} ${e.message}`); }
+  if (haveQpdf && !qpdfFails(plain) && qpdfFails(out)) fails.push(`${name}: qpdf --check fails after draw`);
+  const z = await draw(out);
+  if (!z) { report.push(`${name}: pdf.js can't load the drawn copy`); return; }
+  if (z.w !== img.w || z.h !== img.h) { report.push(`${name}: drawn copy's page 1 is ${z.w} × ${z.h}, not ${img.w} × ${img.h}`); return; }
+  const [n, total] = differing(img, z, img.annots);
+  if (n > TOLERANCE * total) report.push(`${name}: ${n} of ${total} pixels differ between the drawn rectangle and the placed image`);
+}
+
 /** The addAnnotation check: the square as an annotation and drawn into the content. */
 async function annotationPass(data, plain, info, report, name) {
   const [cx, cy] = info.cropBox;
@@ -255,5 +285,5 @@ async function annotationPass(data, plain, info, report, name) {
 rmSync(tmp, { recursive: true, force: true });
 for (const k of known) console.log("known", k);
 for (const f of fails) console.log("FAIL", f);
-console.log(`overlays: ${stats.files} files, ${stats.placed} images placed, ${stats.pixelPages} pixel-checked with pdf.js; ${stats.drawn} squares drawn, ${stats.drawnPixelPages} pixel-checked; ${fails.length} fail, ${known.length} known, ${stats.tooSmall} too small, ${stats.skipped} skipped`);
+console.log(`overlays: ${stats.files} files, ${stats.placed} images placed, ${stats.pixelPages} pixel-checked with pdf.js; ${stats.drawn} squares drawn, ${stats.drawnPixelPages} pixel-checked; ${stats.drawings} drawings; ${fails.length} fail, ${known.length} known, ${stats.tooSmall} too small, ${stats.skipped} skipped`);
 process.exit(fails.length ? 1 : 0);

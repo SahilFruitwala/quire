@@ -56,7 +56,7 @@ impl Default for ImageStamp {
 
 /// The image space → unit square map for an EXIF orientation, so the
 /// picture shows upright.
-fn orientation(o: u8) -> Matrix {
+pub(crate) fn orientation(o: u8) -> Matrix {
     match o {
         2 => [-1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
         3 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
@@ -166,6 +166,36 @@ impl Document {
         Ok(id)
     }
 
+    /// Image `image` as an XObject (stored once, #172), the box it fills
+    /// in `rect` under `fit`, and its EXIF orientation.
+    pub(crate) fn fitted_image(
+        &mut self,
+        image: &[u8],
+        rect: Rect,
+        fit: ImageFit,
+    ) -> Result<(ObjId, Rect, u8)> {
+        let img = read(image, self.limits().max_stream_decoded)?;
+
+        // The displayed box the picture fills.
+        let mut r = rect;
+        if fit == ImageFit::Contain {
+            let dpi = |v: f64| if v.is_finite() && v > 1.0 { v } else { 72.0 };
+            let (mut w, mut h) = (
+                f64::from(img.w) / dpi(img.dpi.0),
+                f64::from(img.h) / dpi(img.dpi.1),
+            );
+            if img.orient >= 5 {
+                std::mem::swap(&mut w, &mut h);
+            }
+            let s = ((rect.x1 - rect.x0) / w).min((rect.y1 - rect.y0) / h);
+            let (bw, bh) = (w * s, h * s);
+            let (cx, cy) = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
+            r = Rect::new(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0);
+        }
+        let im = self.image_object(img.dict, img.data, img.smask)?;
+        Ok((im, r, img.orient))
+    }
+
     /// Place a JPEG or PNG image on page `index` (0-based) in `rect`
     /// (displayed-page coordinates, see [`Document::redact`]). Returns the
     /// annotation's object for [`StampMode::Annotation`], else `None`.
@@ -192,24 +222,7 @@ impl Document {
         let page = pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
-        let img = read(image, self.limits().max_stream_decoded)?;
-
-        // The displayed box the picture fills.
-        let mut r = rect;
-        if opts.fit == ImageFit::Contain {
-            let dpi = |v: f64| if v.is_finite() && v > 1.0 { v } else { 72.0 };
-            let (mut w, mut h) = (
-                f64::from(img.w) / dpi(img.dpi.0),
-                f64::from(img.h) / dpi(img.dpi.1),
-            );
-            if img.orient >= 5 {
-                std::mem::swap(&mut w, &mut h);
-            }
-            let s = ((rect.x1 - rect.x0) / w).min((rect.y1 - rect.y0) / h);
-            let (bw, bh) = (w * s, h * s);
-            let (cx, cy) = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
-            r = Rect::new(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0);
-        }
+        let (im, r, orient) = self.fitted_image(image, rect, opts.fit)?;
         // Unit square → displayed box, upright: (0,0) is the box's bottom
         // left as shown, (1,0) its bottom right, (0,1) its top left.
         let frame = DisplayFrame::of(self, page);
@@ -219,9 +232,7 @@ impl Document {
         };
         let (o, x, y) = (pt(r.x0, r.y1), pt(r.x1, r.y1), pt(r.x0, r.y0));
         let place = [x.0 - o.0, x.1 - o.1, y.0 - o.0, y.1 - o.1, o.0, o.1];
-        let ctm = concat(&orientation(img.orient), &place);
-
-        let im = self.image_object(img.dict, img.data, img.smask)?;
+        let ctm = concat(&orientation(orient), &place);
 
         match opts.mode {
             StampMode::Content => {

@@ -134,9 +134,69 @@ export interface ImageOptions {
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */
 export type PageSelection = string | number[];
 
+/** A colour: gray (a number), `[r, g, b]` or `[c, m, y, k]`, components 0–1. */
+export type Color = number | [number, number, number] | [number, number, number, number];
+
+export type BlendMode =
+  | "Normal" | "Multiply" | "Screen" | "Overlay" | "Darken" | "Lighten" | "ColorDodge" | "ColorBurn"
+  | "HardLight" | "SoftLight" | "Difference" | "Exclusion" | "Hue" | "Saturation" | "Color" | "Luminosity";
+
+/**
+ * Commands to draw on a page with `Pdf.draw`. Coordinates are displayed-page
+ * points, as for `drawText` and `placeImage`: origin at the top left of the
+ * page as shown (after rotation and the CropBox), y down. Build a path with
+ * `moveTo`, `lineTo`, `curveTo`, `close` and `rect`, then `fill`, `stroke`,
+ * `fillStroke` or `clip` it. State (colours, line style, opacity, blend
+ * mode, transform, clip) lasts until the `restore` matching a `save`, and
+ * can't change while a path is open. Text and images use the current
+ * transform and clip; text uses the fill colour. Methods chain.
+ */
+export class Drawing {
+  constructor();
+  moveTo(x: number, y: number): this;
+  lineTo(x: number, y: number): this;
+  /** A cubic Bézier curve through two control points to (`x`, `y`). */
+  curveTo(x1: number, y1: number, x2: number, y2: number, x: number, y: number): this;
+  close(): this;
+  /** A rectangle from its top-left corner. */
+  rect(x: number, y: number, w: number, h: number): this;
+  fill(rule?: "nonzero" | "evenodd"): this;
+  stroke(): this;
+  fillStroke(rule?: "nonzero" | "evenodd"): this;
+  /** Intersect the clip with the path; nothing is painted. */
+  clip(rule?: "nonzero" | "evenodd"): this;
+  save(): this;
+  restore(): this;
+  /** Transform later drawing by `[a, b, c, d, e, f]` (a PDF `cm`). */
+  transform(m: [number, number, number, number, number, number]): this;
+  fillColor(c: Color): this;
+  strokeColor(c: Color): this;
+  /** In points; 0 is the thinnest line the device can draw. */
+  lineWidth(w: number): this;
+  lineCap(cap: "butt" | "round" | "square"): this;
+  lineJoin(join: "miter" | "round" | "bevel"): this;
+  miterLimit(m: number): this;
+  /** Dash lengths (`[]` for solid) and the phase to start at (default 0). */
+  dash(lengths: number[], phase?: number): this;
+  /** Fill and stroke opacity, 0–1; `stroke` defaults to `fill`. */
+  opacity(fill: number, stroke?: number): this;
+  blendMode(mode: BlendMode): this;
+  /** A JPEG or PNG image in `rect` (`[x0, y0, x1, y1]`), upright. */
+  image(image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill" }): this;
+  /**
+   * One line of `text`, baseline starting at (`x`, `y`), in the fill colour.
+   * Line breaks become spaces; for wrapped text in a box use `drawText`.
+   * `font`: a handle from `addFont` or a standard font name (default
+   * "Helvetica"); `size` defaults to 12.
+   */
+  text(x: number, y: number, text: string, opts?: { font?: FontHandle | string; size?: number }): this;
+}
+
 export class Pdf implements Disposable {
   private constructor();
   static open(data: Uint8Array | ArrayBuffer, opts?: OpenOptions): Pdf;
+  /** A new document with no pages; add them with `insertBlankPage`. */
+  static create(): Pdf;
   /**
    * Copy pages of several documents, in order, into a new one. Outlines,
    * named destinations and internal links are kept, pointing at the copied
@@ -283,6 +343,14 @@ export class Pdf implements Disposable {
       opacity?: number;
     },
   ): { lines: number; fits: boolean; missing: number };
+  /**
+   * Draw `drawing` on page `page` (0-based). `mode`: "append" (default, on
+   * top of the content), "behind" (under it; content with an opaque
+   * background hides it) or "replace" (instead of it; the page keeps its
+   * resources). Returns `missing`: characters drawn that their font has no
+   * glyph for. Nothing changes if the drawing is refused.
+   */
+  draw(page: number, drawing: Drawing, opts?: { mode?: "append" | "behind" | "replace" }): { missing: number };
   /**
    * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
    * displayed-page coordinates: PDF points, origin at the top-left of the

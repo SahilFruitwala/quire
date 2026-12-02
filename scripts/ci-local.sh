@@ -26,7 +26,7 @@ CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
 NODE_MAJOR=24
-FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font)
+FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw)
 
 tools=$root/.tools
 mkdir -p "$tools/bin"

@@ -311,12 +311,24 @@ fn paragraphs(text: &str, glyph: &dyn Fn(char) -> Glyph) -> Vec<Vec<Glyph>> {
 
 /// One character as laid out.
 #[derive(Clone, Copy)]
-struct Glyph {
-    ch: char,
+pub(crate) struct Glyph {
+    pub(crate) ch: char,
     /// The bytes shown: a WinAnsi code, or a glyph ID.
     code: u16,
     /// Advance in text space units (1/1000 em).
-    adv: f64,
+    pub(crate) adv: f64,
+}
+
+/// Text shaped in a font, ready to lay out and encode.
+pub(crate) struct Shaped {
+    pub(crate) paras: Vec<Vec<Glyph>>,
+    /// The font resource: a direct dictionary or the Type 0 font's ref.
+    pub(crate) font: Object,
+    /// Vertical metrics in 1/1000 em.
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+    /// The embedded font, whose objects need rewriting after encoding.
+    pub(crate) embedded: Option<u32>,
 }
 
 fn is_space(c: char) -> bool {
@@ -404,7 +416,7 @@ fn break_lines(g: &[Glyph], max: f64) -> Vec<(usize, usize)> {
 }
 
 /// A standard font usable with WinAnsi text.
-fn standard(n: &str) -> Result<&'static Std14> {
+pub(crate) fn standard(n: &str) -> Result<&'static Std14> {
     FONTS
         .iter()
         .find(|f| f.name == n && f.name != "Symbol" && f.name != "ZapfDingbats")
@@ -424,7 +436,7 @@ fn std_width(f: &Std14, code: u8) -> f64 {
 }
 
 /// A key in `d` whose value is `obj`, else a new `prefix<n>` key.
-fn key_for(d: &mut Dict, prefix: &str, obj: Object) -> Name {
+pub(crate) fn key_for(d: &mut Dict, prefix: &str, obj: Object) -> Name {
     if let Some((k, _)) = d.iter().find(|(_, v)| **v == obj) {
         return k.clone();
     }
@@ -503,7 +515,7 @@ impl Document {
     }
 
     /// (Re)write embedded font `id`'s objects for the glyphs used so far.
-    fn write_font(&mut self, id: u32) -> Result<()> {
+    pub(crate) fn write_font(&mut self, id: u32) -> Result<()> {
         let e = self
             .fonts
             .get(usize::try_from(id).unwrap_or(usize::MAX))
@@ -617,45 +629,10 @@ impl Document {
         Ok(())
     }
 
-    /// Write `text` on page `index` (0-based) in `rect` (displayed-page
-    /// coordinates, see [`Document::redact`]), upright as the page is
-    /// shown, wrapped to the rect's width from its top. `\n` starts a new
-    /// line. Lines that don't fit the rect's height are left out
-    /// ([`DrawTextLayout::fits`]).
-    pub fn draw_text(
-        &mut self,
-        index: usize,
-        text: &str,
-        rect: Rect,
-        opts: &DrawTextOptions,
-    ) -> Result<DrawTextLayout> {
-        if ![rect.x0, rect.y0, rect.x1, rect.y1]
-            .iter()
-            .all(|v| v.is_finite())
-            || rect.x1 - rect.x0 <= 0.0
-            || rect.y1 - rect.y0 <= 0.0
-        {
-            return Err(bad("rect must be finite with a positive width and height"));
-        }
-        if !(opts.size.is_finite() && opts.size > 0.0 && opts.size <= 10_000.0) {
-            return Err(bad("size must be above 0 and at most 10000"));
-        }
-        if !(opts.line_height.is_finite() && opts.line_height > 0.0 && opts.line_height <= 100.0) {
-            return Err(bad("lineHeight must be above 0 and at most 100"));
-        }
-        if !opts.color.iter().all(|c| (0.0..=1.0).contains(c)) {
-            return Err(bad("color components must be between 0 and 1"));
-        }
-        if !(opts.opacity.is_finite() && (0.0..=1.0).contains(&opts.opacity)) {
-            return Err(bad("opacity must be between 0 and 1"));
-        }
-        let pages = self.pages()?;
-        let page = pages
-            .get(index)
-            .ok_or_else(|| bad("page index out of range"))?;
-
-        // Glyphs per paragraph, the font resource and vertical metrics.
-        let (paras, font_obj, ascent, descent, embedded) = match &opts.font {
+    /// `text` shaped in `font`: one glyph per character, paragraphs split
+    /// at line breaks.
+    pub(crate) fn shape(&self, font: &DrawFont, text: &str) -> Result<Shaped> {
+        let (paras, font, ascent, descent, embedded) = match font {
             DrawFont::Standard(n) => {
                 let f = standard(n)?;
                 let paras = paragraphs(text, &|ch| {
@@ -712,6 +689,108 @@ impl Document {
                 (paras, Object::Ref(e.type0), asc, desc, Some(id.0))
             }
         };
+        Ok(Shaped {
+            paras,
+            font,
+            ascent,
+            descent,
+            embedded,
+        })
+    }
+
+    /// The bytes that show `glyphs` in the shaped font: WinAnsi codes, or
+    /// CIDs of embedded font `embedded` (new glyphs get the next CIDs).
+    pub(crate) fn encode(&mut self, embedded: Option<u32>, glyphs: &[Glyph]) -> Result<Vec<u8>> {
+        let mut font = embedded.and_then(|id| self.fonts.get_mut(usize::try_from(id).ok()?));
+        let mut bytes = Vec::with_capacity(glyphs.len().saturating_mul(2));
+        for x in glyphs {
+            match font.as_deref_mut() {
+                Some(e) => {
+                    let cid = e.cid(x.code)?;
+                    if let Some(t) = e.text.get_mut(usize::from(cid))
+                        && cid != 0
+                        && *t == '\0'
+                    {
+                        *t = x.ch;
+                    }
+                    bytes.extend_from_slice(&cid.to_be_bytes());
+                }
+                None => bytes.push(x.code as u8),
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Append `ops` to page `page`'s content with resources `res`. The old
+    /// content goes in `q … Q` first: a `cm` or clip it sets outside any
+    /// `q` (Google Docs, pdfkit) must not move or hide what is added.
+    pub(crate) fn append_page_ops(
+        &mut self,
+        page: &crate::pagetree::Page,
+        ops: Vec<Op>,
+        res: Dict,
+    ) -> Result<()> {
+        let old = self.page_ops(page)?;
+        let close = closers(&old);
+        let mut all = Vec::with_capacity(
+            old.len()
+                .saturating_add(close.len())
+                .saturating_add(ops.len())
+                .saturating_add(2),
+        );
+        all.push(Op::new(b"q", vec![]));
+        all.extend(old);
+        all.extend(close);
+        all.push(Op::new(b"Q", vec![]));
+        all.extend(ops);
+        self.set_page_ops(page.id, &all)?;
+        crate::redact::set_resources(self, page.id, res)
+    }
+
+    /// Write `text` on page `index` (0-based) in `rect` (displayed-page
+    /// coordinates, see [`Document::redact`]), upright as the page is
+    /// shown, wrapped to the rect's width from its top. `\n` starts a new
+    /// line. Lines that don't fit the rect's height are left out
+    /// ([`DrawTextLayout::fits`]).
+    pub fn draw_text(
+        &mut self,
+        index: usize,
+        text: &str,
+        rect: Rect,
+        opts: &DrawTextOptions,
+    ) -> Result<DrawTextLayout> {
+        if ![rect.x0, rect.y0, rect.x1, rect.y1]
+            .iter()
+            .all(|v| v.is_finite())
+            || rect.x1 - rect.x0 <= 0.0
+            || rect.y1 - rect.y0 <= 0.0
+        {
+            return Err(bad("rect must be finite with a positive width and height"));
+        }
+        if !(opts.size.is_finite() && opts.size > 0.0 && opts.size <= 10_000.0) {
+            return Err(bad("size must be above 0 and at most 10000"));
+        }
+        if !(opts.line_height.is_finite() && opts.line_height > 0.0 && opts.line_height <= 100.0) {
+            return Err(bad("lineHeight must be above 0 and at most 100"));
+        }
+        if !opts.color.iter().all(|c| (0.0..=1.0).contains(c)) {
+            return Err(bad("color components must be between 0 and 1"));
+        }
+        if !(opts.opacity.is_finite() && (0.0..=1.0).contains(&opts.opacity)) {
+            return Err(bad("opacity must be between 0 and 1"));
+        }
+        let pages = self.pages()?;
+        let page = pages
+            .get(index)
+            .ok_or_else(|| bad("page index out of range"))?;
+
+        let Shaped {
+            paras,
+            font: font_obj,
+            ascent,
+            descent,
+            embedded,
+        } = self.shape(&opts.font, text)?;
 
         // Lay out and keep the lines that fit.
         let s = opts.size / 1000.0;
@@ -808,27 +887,11 @@ impl Document {
             opts.color.iter().map(|v| real(*v)).collect(),
         ));
         // Embedded fonts: CIDs for the glyphs drawn, new ones appended.
-        let mut font = embedded.and_then(|id| self.fonts.get_mut(usize::try_from(id).ok()?));
         for (x, y, g) in &lines {
             if g.is_empty() {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(g.len().saturating_mul(2));
-            for x in *g {
-                match font.as_deref_mut() {
-                    Some(e) => {
-                        let cid = e.cid(x.code)?;
-                        if let Some(t) = e.text.get_mut(usize::from(cid))
-                            && cid != 0
-                            && *t == '\0'
-                        {
-                            *t = x.ch;
-                        }
-                        bytes.extend_from_slice(&cid.to_be_bytes());
-                    }
-                    None => bytes.push(x.code as u8),
-                }
-            }
+            let bytes = self.encode(embedded, g)?;
             ops.push(Op::new(
                 b"Tm",
                 vec![
@@ -851,18 +914,7 @@ impl Document {
         if let Some(id) = embedded {
             self.write_font(id)?;
         }
-        // The page's content in `q … Q`: a `cm` or clip it sets outside
-        // any `q` (Google Docs, pdfkit) must not move or hide the text.
-        let old = self.page_ops(page)?;
-        let mut all = Vec::with_capacity(old.len().saturating_add(ops.len()).saturating_add(4));
-        let close = closers(&old);
-        all.push(Op::new(b"q", vec![]));
-        all.extend(old);
-        all.extend(close);
-        all.push(Op::new(b"Q", vec![]));
-        all.extend(ops);
-        self.set_page_ops(page.id, &all)?;
-        crate::redact::set_resources(self, page.id, res)?;
+        self.append_page_ops(page, ops, res)?;
         Ok(layout)
     }
 }
