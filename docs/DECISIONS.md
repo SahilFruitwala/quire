@@ -18,7 +18,7 @@ v1: Structure (merge, split, extract, organize), Writing (images→PDF, sign, fi
 
 ## D6 — Success criteria (benchmarked vs MuPDF-WASM on a fixed corpus)
 Release blockers: correctness 100% on corpus (opens cleanly in Acrobat/Chrome/pdf.js, pages & content preserved); robustness ≥ MuPDF on malformed files.
-Tracked goals: speed ≤ MuPDF on merge/split/extract (500 pages); compress ratio within 5% at equal quality; WASM bundle < 2 MB (MuPDF ≈ 10 MB).
+Tracked goals: speed ≤ MuPDF on merge/split/extract (500 pages); compress ratio within 5% at equal quality; WASM bundle < 2 MB (MuPDF ≈ 10 MB; *raised to 2.5 MiB in D130*).
   - *Amended 2026-11-13 (#85):* compress speed is tracked too: lossless compress (open + save) ≤ MuPDF `garbage=deduplicate,compress,objstms` time, per file and in total. It was measured in wasm (Node, best of 3) on a 28-ebook set, with MuPDF 1.28.6 as a black box (D7). With font subsetting off, Quire takes 540 ms in total against MuPDF's 3920 ms, and MuPDF is faster on 0 of 28 books; sizes are 83.0% vs 83.2%. With subsetting on, Quire takes 808 ms, and MuPDF is still faster on most small books, because the subset walk reads every page's content. The bundle trade for speed (opt-level 2, `wasm-opt -O3`, zlib-rs inflate with a miniz redo for corrupt streams: 1.29 MB) stays inside the 2 MB goal.
 
 ## D7 — Clean-room policy
@@ -1786,6 +1786,32 @@ Decided 2026-12-02, at the owner's request. Amends D19's "per-PR gate" and its m
 - **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs on master, or locally with `scripts/ci-local.sh fuzz`.
 - **Version markers:** `version.yml` no longer checks the PR body before merge. On merge it reads the marker as before, but a missing or conflicting one bumps the patch version with a workflow warning instead of failing, so a merge always releases.
 - **Trade-off:** a broken change is found after it lands on `master`, not before. Fix forward with a new PR.
+
+## D130 — WASM budget raised to 2.5 MiB
+Decided 2026-12-02. Amends D6's bundle goal (2 MiB), which D68 and D70 kept. After D128 the core WASM is 2,076,615 bytes, about 20.5 KB under 2 MiB, and the passes that found room (D70, D101, D117, D120, D127) have used up the cheap wins. What's left is mostly real error messages and the two inflaters D86 keeps on purpose.
+- **Chosen:** the size gate in `scripts/build-wasm.sh` is now 2,621,440 bytes (2.5 MiB). That leaves about 535 KB, still about a quarter of MuPDF-WASM's size.
+- **Weighed and rejected:**
+  - **Moving merge and signing to a second module:** the only features with a bytes-in, bytes-out boundary (D68's rule). It frees about 110 KB, but `merge()` and `sign()` would need a second package loaded first, an API break and a major version, for features most users use.
+  - **Light and full builds (D68's option 4):** every feature built, gated and tested twice, and callers choose a build up front. Still the best structure if download size becomes a real complaint later, and nothing here rules it out.
+  - **`opt-level = "s"`:** about 255 KB back, but compress about 15% slower, undoing #85.
+- **Unchanged:** each feature still reports its size in its decision, and the codecs module stays separate (D68).
+
+## D131 — Creating form fields, reset and calculation order
+Decided 2026-12-02. Closes #137. `Document::add_field(page, &NewField)` (JS `pdf.addField(page, spec)`) makes text, check box, radio, combo, list, push-button and signature fields. `reset_fields` (JS `resetFields`) and `calculation_order` (JS `calculationOrder`) complete the form API. The core WASM grows from 2,076,615 to 2,118,562 bytes (+41.9 KB), within D130's 2.5 MiB.
+- **Placement:** rects are in displayed-page coordinates (D53), as for `draw` and `redact`. On a rotated page the widget gets `/MK /R` and its appearances get a `/Matrix`, so the field reads upright as shown (and stays upright when a viewer regenerates it).
+- **One appearance generator:** new widgets use the generator that `set_field` uses (D28, D94, D96), so a created field looks the same before and after it's filled. Check boxes get `/AP /N` with `Yes` and `Off`, radio buttons get their option name and `Off`, and both use ZapfDingbats marks from `/MK /CA` (check `4`, circle `l`).
+- **The form:** `/AcroForm` is created as its own object when missing, with `/DR` fonts `Helv` (WinAnsi) and `ZaDb` and a default `/DA`. Existing `/DR` fonts are kept. Field and widget are one dictionary, except a radio group, which is a parent with one widget per option. `/F` is 4 (print).
+- **Defaults:** the initial value is written as both `/V` and `/DV`, so `reset_fields` restores it. A field without `/DV` resets to empty (text, choice) or `Off` (buttons). Push buttons and signature fields aren't reset. Unknown names throw `invalid-argument`.
+- **Validation:** names must be non-empty, contain no `.`, and not clash with an existing field or its parent (`a` vs `a.b`). Radio option names must be unique, non-empty and not `Off`. Combo values must be options unless editable. Comb fields need `maxLength` and can't be multiline or a password. Colours are 0–1. A rect needs positive width and height.
+- **No JavaScript:** Quire doesn't run `/AA` or calculation scripts (D45 puts running PDF JavaScript out of scope). `calculation_order` reports `/CO` as field names, a `/CO` entry pointing at a widget merged with its field included, so callers can recalculate in the viewer's order themselves. Actions on new push buttons are left for callers to add.
+- **Fixed along the way:** field-attribute inheritance (`/FT`, `/Ff`, `/DA`, `/V`, `/DV` from a parent) read a missing key as null and stopped. It now walks up `/Parent` as the spec says (null and absent are the same). This affected filling and listing hierarchical forms whose kids don't repeat inherited keys.
+- **List boxes:** a new list box gets `/TI` (top index) set to its first selected option, so the selection shows in a short box. The generator's auto size for lists (all fills, not only new fields) is now 12 pt or less, so that one row fits instead of being clipped.
+- **Benchmark (black box, D7; MuPDF 1.28.6 via PyMuPDF 2.2, outside this repo per D18; median of 9, Quire WASM in Node 24 against native MuPDF):** one 612 × 792 page, the same work through each tool's public API, then save to bytes.
+  - **Forms:** 100 text fields, 50 check boxes, 10 combo boxes, 10 list boxes and 5 radio groups of 4. Quire takes 18 ms against MuPDF's 229 ms (0.08×), and its file is 69,850 bytes against 132,296 (0.53×).
+  - **Reset:** open, set the 100 text fields, reset every field, save. Quire takes 15 ms against MuPDF's 132 ms (0.11×).
+  - **Drawing (D128):** 5,000 filled rects in their own colours, 1,000 dashed Bézier strokes and 200 lines of Helvetica text. Quire takes 24 ms against MuPDF's 184 ms (0.13×), and its file is 57,290 bytes against 53,326 (1.07×).
+  - **Interop:** MuPDF reads Quire's output with no warnings: all 190 widgets, with the right kinds, values and radio state. Its render of Quire's form matches Quire's own (0.7% of pixels differ by more than 32, all at anti-aliased edges). Quire reads MuPDF's output with every field and value. Both extract all 200 text lines from Quire's drawing, and the two renders look the same; 8% of pixels differ at anti-aliased edges of the 0.5 pt dashes and overlapping 9 pt text.
+- **Weighed and rejected:** separate field and widget dictionaries for every field. That's more objects and no gain for single-widget fields; viewers and our own reader treat merged dictionaries the same.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

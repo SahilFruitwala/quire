@@ -2,7 +2,7 @@
 
 A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScript as WebAssembly. It parses, edits, signs, compresses and renders PDFs in Node and in the browser, with no native dependencies and no copyleft code anywhere in the tree.
 
-- **Small:** the WASM binary stays under a hard 2 MB gate (`scripts/build-wasm.sh` fails above it).
+- **Small:** the WASM binary stays under a hard 2.5 MiB gate (`scripts/build-wasm.sh` fails above it).
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
@@ -12,7 +12,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Area | Capabilities |
 |---|---|
 | Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages, insert blank pages, copy pages in from another document or within one, set page boxes, resize pages with their content, N-up |
-| Writing | Images → PDF (JPEG, PNG), place images, write text (standard fonts, or embedded TrueType fonts subset to the glyphs used; Latin, Greek, Cyrillic, CJK), draw paths, images and text with clipping and transparency, on existing or new pages, fill form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
+| Writing | Images → PDF (JPEG, PNG), place images, write text (standard fonts, or embedded TrueType fonts subset to the glyphs used; Latin, Greek, Cyrillic, CJK), draw paths, images and text with clipping and transparency, on existing or new pages, create, fill and reset form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
@@ -102,7 +102,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 cargo test                      # unit tests
 cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
-./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2 MB
+./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)

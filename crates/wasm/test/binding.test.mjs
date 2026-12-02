@@ -1216,6 +1216,45 @@ test("Drawing and draw: paths, state, images and text (#139)", () => {
   throwsCode(() => new Drawing().text(0, 0, "x", { font: 0 }), "invalid-argument");
 });
 
+test("addField, resetFields and calculationOrder (#137)", () => {
+  using pdf = Pdf.create();
+  pdf.insertBlankPage(1, { width: 300, height: 200 });
+  pdf.addField(0, { type: "text", name: "name", rect: [10, 10, 150, 30], value: "Ada", tooltip: "Your name" });
+  pdf.addField(0, { type: "checkbox", name: "agree", rect: [10, 40, 24, 54], checked: true });
+  pdf.addField(0, { type: "radio", name: "size", options: [{ value: "S", rect: [10, 60, 24, 74] }, { value: "M", rect: [30, 60, 44, 74] }], value: "S" });
+  pdf.addField(0, { type: "combo", name: "colour", rect: [10, 80, 150, 100], options: ["red", "blue"], value: "red" });
+  pdf.addField(0, { type: "list", name: "pets", rect: [160, 10, 290, 70], options: ["cat", "dog"], selected: ["cat", "dog"], multiSelect: true });
+  pdf.addField(0, { type: "button", name: "go", rect: [160, 80, 220, 100], caption: "Go", backgroundColor: [0, 0, 1], borderColor: null });
+  pdf.addField(0, { type: "signature", name: "sig", rect: [10, 120, 150, 160], required: true });
+  assert.throws(() => pdf.addField(0, { type: "text", name: "name", rect: [0, 0, 10, 10] }), /already exists/);
+  assert.throws(() => pdf.addField(0, { type: "dial", name: "x", rect: [0, 0, 10, 10] }), /type is one of/);
+  assert.throws(() => pdf.addField(0, { type: "text", name: "x", rect: [0, 0, 10] }), /rect/);
+
+  using again = Pdf.open(pdf.save(), { strict: true });
+  const f = Object.fromEntries(again.fields.map((x) => [x.name, x]));
+  assert.deepEqual(Object.keys(f), ["name", "agree", "size", "colour", "pets", "go", "sig"]);
+  assert.deepEqual(f.name.value, ["Ada"]);
+  assert.deepEqual(f.agree.value, ["Yes"]);
+  assert.deepEqual(f.size.value, ["S"]);
+  assert.deepEqual(f.colour.value, ["red"]);
+  assert.deepEqual(f.pets.value, ["cat", "dog"]);
+  assert.equal(f.go.kind, "button");
+  assert.equal(f.sig.required, true);
+  // The button's background is painted.
+  const p = again.renderPage(0);
+  const px = (x, y) => Array.from(p.data.subarray(y * p.stride + x * 4, y * p.stride + x * 4 + 3));
+  assert.deepEqual(px(165, 85), [0, 0, 255]);
+
+  again.fill({ name: "Grace", agree: false, size: "M" });
+  assert.equal(again.resetFields(["name"]), 1);
+  assert.deepEqual(again.fields.find((x) => x.name === "name").value, ["Ada"]);
+  assert.deepEqual(again.fields.find((x) => x.name === "agree").value, []);
+  assert.equal(again.resetFields(), 5);
+  assert.deepEqual(again.fields.find((x) => x.name === "agree").value, ["Yes"]);
+  assert.deepEqual(again.fields.find((x) => x.name === "size").value, ["S"]);
+  assert.deepEqual(again.calculationOrder, []);
+});
+
 test("pageText dehyphenate joins words broken across lines (D106)", () => {
   const content = "BT /F1 10 Tf 20 150 Td (an exam-) Tj 0 -12 Td (ple. See-) Tj 0 -12 Td (Also) Tj ET";
   using pdf = Pdf.open(buildPdf([

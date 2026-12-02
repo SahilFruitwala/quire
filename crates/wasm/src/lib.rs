@@ -883,6 +883,136 @@ impl RawPdf {
         doc.set_field(&name, value).map_err(js_err)
     }
 
+    /// Add a form field (#137). `kind` is "text", "checkbox", "radio",
+    /// "combo", "list", "button" or "signature"; `rects` is one displayed
+    /// rect, or one per option for a radio group. `colors` is the text
+    /// colour then the border and background colours, each three numbers
+    /// or NaN for none. `flags`: 1 read-only, 2 required, 4 multiline,
+    /// 8 password, 16 comb, 32 checked, 64 editable, 128 multi-select.
+    /// `value` is the text, combo value, selected radio option or button
+    /// caption; `options` the choices or radio option names; `selected`
+    /// the selected list options.
+    #[wasm_bindgen(js_name = addField)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_field(
+        &mut self,
+        page: u32,
+        kind: String,
+        name: String,
+        rects: Vec<f64>,
+        font_size: f64,
+        border_width: f64,
+        colors: Vec<f64>,
+        align: String,
+        flags: u32,
+        max_len: Option<u32>,
+        value: Option<String>,
+        options: Vec<String>,
+        selected: Vec<String>,
+        tooltip: Option<String>,
+    ) -> Result<(), JsValue> {
+        use quire_pdf::{NewField, NewFieldKind, TextAlign};
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        if rects.is_empty() || !rects.len().is_multiple_of(4) {
+            return Err(bad("rects take 4 numbers each"));
+        }
+        let rects: Vec<Rect> = rects
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|[a, b, c, d]| Rect::new(*a, *b, *c, *d))
+            .collect();
+        let color = |i: usize| -> Option<[f64; 3]> {
+            let v = colors.get(i..i.checked_add(3)?)?;
+            if v.iter().any(|x| x.is_nan()) {
+                None
+            } else {
+                Some([v[0], v[1], v[2]])
+            }
+        };
+        if colors.len() != 9 {
+            return Err(bad("colors take 9 numbers"));
+        }
+        let flag = |b: u32| flags & b != 0;
+        let fk = match kind.as_str() {
+            "text" => NewFieldKind::Text {
+                value: value.unwrap_or_default(),
+                multiline: flag(4),
+                password: flag(8),
+                max_len,
+                comb: flag(16),
+            },
+            "checkbox" => NewFieldKind::Checkbox { checked: flag(32) },
+            "radio" => {
+                if options.len() != rects.len() {
+                    return Err(bad("a radio group takes one rect per option"));
+                }
+                NewFieldKind::Radio {
+                    options: options.into_iter().zip(rects.iter().copied()).collect(),
+                    selected: value,
+                }
+            }
+            "combo" => NewFieldKind::ComboBox {
+                options,
+                value,
+                editable: flag(64),
+            },
+            "list" => NewFieldKind::ListBox {
+                options,
+                selected,
+                multi: flag(128),
+            },
+            "button" => NewFieldKind::PushButton {
+                caption: value.unwrap_or_default(),
+            },
+            "signature" => NewFieldKind::Signature,
+            _ => return Err(bad("unknown field type")),
+        };
+        let align = match align.as_str() {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            _ => return Err(bad(r#"align is "left", "center" or "right""#)),
+        };
+        let mut f = NewField::new(
+            &name,
+            fk,
+            rects
+                .first()
+                .copied()
+                .ok_or_else(|| bad("rects is empty"))?,
+        );
+        f.font_size = font_size;
+        f.border_width = border_width;
+        f.color = color(0).ok_or_else(|| bad("color is [r, g, b]"))?;
+        f.border_color = color(3);
+        f.background = color(6);
+        f.align = align;
+        f.read_only = flag(1);
+        f.required = flag(2);
+        f.tooltip = tooltip;
+        let page = usize::try_from(page).map_err(|_| bad("page out of range"))?;
+        self.doc_mut()?.add_field(page, &f).map_err(js_err)?;
+        Ok(())
+    }
+
+    /// Reset the named fields (all when absent) to their defaults; returns
+    /// how many were reset.
+    #[wasm_bindgen(js_name = resetFields)]
+    pub fn reset_fields(&mut self, names: Option<Vec<String>>) -> Result<u32, JsValue> {
+        let n = self
+            .doc_mut()?
+            .reset_fields(names.as_deref())
+            .map_err(js_err)?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// The form's calculation order (`/CO`), as field names.
+    #[wasm_bindgen(js_name = calculationOrder)]
+    pub fn calculation_order(&self) -> Result<Vec<String>, JsValue> {
+        self.doc.calculation_order().map_err(js_err)
+    }
+
     /// Flatten form fields (D31): the named fields, or every widget when
     /// `names` is absent. `annots` picks other annotations (D61): 0 none,
     /// 1 all, 2 those whose subtype is in `subtypes`. Returns

@@ -818,6 +818,98 @@ export class Pdf {
   }
 
   /**
+   * Add a form field on page `page` (0-based) with generated appearances
+   * (#137). `spec.type`: "text", "checkbox", "radio", "combo", "list",
+   * "button" or "signature"; `spec.name` (no "."); `spec.rect`
+   * (`[x0, y0, x1, y1]`, displayed-page coordinates as for `redact`), or
+   * for a radio group `spec.options` as `[{ value, rect }, …]`. Optional:
+   * `value` (text, combo value, selected radio option), `checked`,
+   * `options` (choice strings), `selected` (list options), `caption`
+   * (button), `multiline`, `password`, `maxLength`, `comb`, `editable`,
+   * `multiSelect`, `fontSize` (0 = auto), `color`, `borderColor` (null for
+   * none), `backgroundColor`, `borderWidth`, `align`, `readOnly`,
+   * `required`, `tooltip`.
+   */
+  addField(page, spec) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (spec === null || typeof spec !== "object") throw invalid("addField takes a field spec object");
+    const type = spec.type;
+    const types = ["text", "checkbox", "radio", "combo", "list", "button", "signature"];
+    if (!types.includes(type)) throw invalid(`type is one of ${types.map((t) => `"${t}"`).join(", ")}`);
+    if (typeof spec.name !== "string") throw invalid("name must be a string");
+    const isRect = (v) => Array.isArray(v) && v.length === 4 && v.every((x) => typeof x === "number" && Number.isFinite(x));
+    const isRgb = (v) => Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === "number" && Number.isFinite(x));
+    const strs = (k) => {
+      const v = spec[k] ?? [];
+      if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) throw invalid(`${k} must be an array of strings`);
+      return v;
+    };
+    const optStr = (k) => {
+      const v = spec[k];
+      if (v !== undefined && v !== null && typeof v !== "string") throw invalid(`${k} must be a string`);
+      return v ?? undefined;
+    };
+    let rects, options = [], value;
+    if (type === "radio") {
+      const o = spec.options;
+      if (!Array.isArray(o) || o.length === 0 || !o.every((x) => x && typeof x.value === "string" && isRect(x.rect))) throw invalid("radio options are [{ value, rect }, …]");
+      rects = o.flatMap((x) => x.rect);
+      options = o.map((x) => x.value);
+      value = optStr("value");
+    } else {
+      if (!isRect(spec.rect)) throw invalid("rect is [x0, y0, x1, y1]");
+      rects = spec.rect;
+      if (type === "combo" || type === "list") options = strs("options");
+      value = type === "button" ? optStr("caption") : optStr("value");
+    }
+    const colour = (k, dflt) => {
+      const v = spec[k] === undefined ? dflt : spec[k];
+      if (v === null) return [NaN, NaN, NaN];
+      if (!isRgb(v)) throw invalid(`${k} is [r, g, b] (0–1)${k === "color" ? "" : " or null"}`);
+      return v;
+    };
+    const colors = [...colour("color", [0, 0, 0]), ...colour("borderColor", [0.5, 0.5, 0.5]), ...colour("backgroundColor", null)];
+    const num = (k, dflt) => {
+      const v = spec[k] ?? dflt;
+      if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${k} must be a number`);
+      return v;
+    };
+    const fontSize = num("fontSize", 0), borderWidth = num("borderWidth", 1);
+    const align = spec.align ?? "left";
+    if (!["left", "center", "right"].includes(align)) throw invalid('align is "left", "center" or "right"');
+    const bits = [["readOnly", 1], ["required", 2], ["multiline", 4], ["password", 8], ["comb", 16], ["checked", 32], ["editable", 64], ["multiSelect", 128]];
+    let flags = 0;
+    for (const [k, b] of bits) {
+      const v = spec[k];
+      if (v !== undefined && typeof v !== "boolean") throw invalid(`${k} must be a boolean`);
+      if (v) flags |= b;
+    }
+    const maxLength = spec.maxLength;
+    if (maxLength !== undefined && !(Number.isInteger(maxLength) && maxLength > 0 && maxLength < 2 ** 32)) throw invalid("maxLength must be a positive integer");
+    const selected = type === "list" ? strs("selected") : [];
+    const tooltip = optStr("tooltip");
+    call(() => r.addField(page, type, spec.name, Float64Array.from(rects), fontSize, borderWidth, Float64Array.from(colors), align, flags, maxLength, value, options, selected, tooltip));
+  }
+
+  /**
+   * Reset form fields to their default values (`/DV`, else empty or off)
+   * with new appearances: the fields named in `names`, or all. Returns how
+   * many were reset.
+   */
+  resetFields(names) {
+    const r = this.#live();
+    if (names !== undefined && !(Array.isArray(names) && names.every((n) => typeof n === "string"))) throw invalid("names must be an array of strings");
+    return call(() => r.resetFields(names));
+  }
+
+  /**
+   * The form's calculation order (`/CO`) as field names. Quire runs no
+   * JavaScript; viewers recalculate in this order.
+   */
+  get calculationOrder() { const r = this.#live(); return call(() => r.calculationOrder()); }
+
+  /**
    * Flatten form fields into the page content (D31): every widget, or only
    * the fields named in `opts.fields`. Returns `{ drawn, removed }`.
    */
