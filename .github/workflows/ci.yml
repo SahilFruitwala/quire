@@ -117,6 +117,9 @@ jobs:
       - name: Text writing gate (D122)
         run: node write-text.mjs
         working-directory: tests/harness
+      - name: Content overlay gate (D123, D124)
+        run: node overlays.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

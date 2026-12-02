@@ -363,8 +363,15 @@ fn flatten_keeps_markup_skips_hidden_and_maps_bbox() {
     };
     assert_eq!(a.len(), 1);
     let c = content(&doc);
-    // Unbalanced original `q` is closed before the appearances.
-    assert!(c.starts_with("q\nq\n\nQ\n"), "{c:?}");
+    // Unbalanced original `q` is closed, then the wrapper's, before the
+    // appearances (D124).
+    let before = &c[..c.find("/QFlat2").unwrap()];
+    let level = |s: &str| {
+        s.split_whitespace().filter(|&w| w == "q").count() as i64
+            - s.split_whitespace().filter(|&w| w == "Q").count() as i64
+    };
+    assert!(c.starts_with("q\nq\nQ\n"), "{c:?}");
+    assert_eq!(level(before), 1, "{c:?}"); // the draw's own `q`
     // BBox rotated by the Matrix spans x∈[-20,0], y∈[0,40]; Rect is 20x40.
     assert!(c.contains("q 1 0 0 1 120 100 cm /QFlat2 Do Q"), "{c}");
 }

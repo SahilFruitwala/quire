@@ -373,3 +373,87 @@ fn flatten_by_subtype() {
     assert_eq!(r, FlattenSummary::default());
     assert_eq!(annots(&d).len(), 5);
 }
+
+/// Dark pixels in `r` (displayed, top-left origin) at 72 dpi.
+fn dark(doc: &Document, r: [u32; 4]) -> usize {
+    let px = doc
+        .render_page(0, &quire_pdf::RenderOptions::default())
+        .unwrap();
+    let mut n = 0;
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            if px.data[y as usize * px.stride + x as usize * 4] < 128 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn a_cm_left_open_under_an_unbalanced_q_does_not_move_drawn_annotations() {
+    // A transform outside any q, then a q never closed, so a plain
+    // `q … Q` wrap leaves the transform set.
+    let mut d = Document::empty(OpenOptions::default());
+    d.insert_blank_page(0, Some((300.0, 200.0))).unwrap();
+    let page = d.page_tree().unwrap().pages[0].clone();
+    let n = |v: f64| Object::Real(v);
+    let ops = [
+        quire_pdf::content::Op::new(
+            b"cm",
+            vec![n(0.5), n(0.0), n(0.0), n(0.5), n(150.0), n(0.0)],
+        ),
+        quire_pdf::content::Op::new(b"q", vec![]),
+        quire_pdf::content::Op::new(b"BT", vec![]),
+    ];
+    d.set_page_ops(page.id, &ops).unwrap();
+    let square = |r: [f64; 4]| {
+        let mut a = Annotation::new(AnnotKind::Square(r));
+        a.color = [0.0; 3];
+        a.fill = Some([0.0; 3]);
+        a
+    };
+    // User space, y up: displayed x 20..120, y 120..180.
+    d.draw_annotation(0, &square([20.0, 20.0, 120.0, 80.0]))
+        .unwrap();
+    // A second draw joins the first's wrap, and isn't moved either.
+    d.draw_annotation(0, &square([180.0, 20.0, 280.0, 80.0]))
+        .unwrap();
+    let d = reopen(&d);
+    let p = &d.pages().unwrap()[0];
+    let Ok(Object::Array(streams)) = d.get_key(&p.dict, b"Contents") else {
+        panic!()
+    };
+    assert_eq!(streams.len(), 3);
+    assert!(dark(&d, [22, 122, 118, 178]) >= 96 * 56);
+    assert!(dark(&d, [182, 122, 278, 178]) >= 96 * 56);
+    let all = dark(&d, [0, 0, 300, 200]);
+    let inside = dark(&d, [18, 118, 122, 182]) + dark(&d, [178, 118, 282, 182]);
+    assert_eq!(all, inside);
+}
+
+#[test]
+fn a_hidden_layer_left_open_by_the_page_does_not_hide_drawn_annotations() {
+    // Marked content for a hidden optional content group, never closed; the
+    // page's fill inside it doesn't show.
+    let body = "/OC /oc1 BDC 0 0 300 200 re f";
+    let mut d = Document::open(
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [5 0 R] /D <</OFF [5 0 R]>>>>>>",
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources <</Properties <</oc1 5 0 R>>>>>>",
+            &format!("<</Length {}>>\nstream\n{body}\nendstream", body.len()),
+            "<</Type /OCG /Name (hidden)>>",
+        ]),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(dark(&d, [0, 0, 300, 200]), 0);
+    let mut a = Annotation::new(AnnotKind::Square([20.0, 20.0, 120.0, 80.0]));
+    a.color = [0.0; 3];
+    a.fill = Some([0.0; 3]);
+    d.draw_annotation(0, &a).unwrap();
+    let d = reopen(&d);
+    assert!(dark(&d, [22, 122, 118, 178]) >= 96 * 56);
+    assert_eq!(dark(&d, [0, 0, 300, 200]), dark(&d, [18, 118, 122, 182]));
+}
