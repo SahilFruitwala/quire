@@ -495,7 +495,7 @@ impl<'a> Font<'a> {
         // checkSumAdjustment is recomputed over the whole file below.
         head.get_mut(8..12)?.copy_from_slice(&[0; 4]);
 
-        let mut out_tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        let mut out_tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(self.tables.len());
         for (tag, body) in &self.tables {
             if DROP.contains(&tag) {
                 continue;
@@ -506,9 +506,9 @@ impl<'a> Font<'a> {
                 b"head" => std::mem::take(&mut head),
                 _ => body.to_vec(),
             };
-            out_tables.insert(*tag, body);
+            out_tables.push((*tag, body));
         }
-        let out = write_sfnt(u32_at(self.data, self.header)?, &out_tables)?;
+        let out = write_sfnt(u32_at(self.data, self.header)?, out_tables)?;
         (out.len() < self.data.len()).then_some(out)
     }
 
@@ -519,11 +519,12 @@ impl<'a> Font<'a> {
     /// and vertical metrics are not carried over, and only the tables a
     /// PDF renderer reads are kept.
     pub(crate) fn subset_renumbered(&self, order: &[u16]) -> Option<Vec<u8>> {
-        let mut new: BTreeMap<u16, u16> = BTreeMap::new();
+        // Old glyph → new glyph.
+        let mut new: Vec<Option<u16>> = vec![None; usize::from(self.num_glyphs)];
         let mut list: Vec<u16> = Vec::new();
-        let push = |g: u16, new: &mut BTreeMap<u16, u16>, list: &mut Vec<u16>| -> Option<()> {
-            if g < self.num_glyphs && !new.contains_key(&g) {
-                new.insert(g, u16::try_from(list.len()).ok()?);
+        let push = |g: u16, new: &mut [Option<u16>], list: &mut Vec<u16>| -> Option<()> {
+            if let Some(slot @ None) = new.get_mut(usize::from(g)) {
+                *slot = Some(u16::try_from(list.len()).ok()?);
                 list.push(g);
             }
             Some(())
@@ -532,8 +533,9 @@ impl<'a> Font<'a> {
         // `order[i]`: one past the font's glyphs (a damaged `cmap`) becomes
         // an empty glyph, and a repeat a copy.
         for &g in order {
-            if g < self.num_glyphs {
-                new.entry(g).or_insert(u16::try_from(list.len()).ok()?);
+            let at = u16::try_from(list.len()).ok()?;
+            if let Some(slot @ None) = new.get_mut(usize::from(g)) {
+                *slot = Some(at);
             }
             list.push(g);
         }
@@ -579,7 +581,7 @@ impl<'a> Font<'a> {
             let data = self.glyph(g);
             glyf.extend_from_slice(data);
             for (at, old) in component_refs(data) {
-                let to = new.get(&old).copied().unwrap_or(0);
+                let to = new.get(usize::from(old)).copied().flatten().unwrap_or(0);
                 glyf.get_mut(start.checked_add(at)?..start.checked_add(at)?.checked_add(2)?)?
                     .copy_from_slice(&to.to_be_bytes());
             }
@@ -627,21 +629,22 @@ impl<'a> Font<'a> {
         .flat_map(|v| v.to_be_bytes())
         .collect();
 
-        let mut out: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
-        out.insert(*b"glyf", glyf);
-        out.insert(*b"loca", loca_bytes);
-        out.insert(*b"head", head);
-        out.insert(*b"hhea", hhea);
-        out.insert(*b"hmtx", mtx);
-        out.insert(*b"maxp", maxp);
-        out.insert(*b"post", post);
-        out.insert(*b"cmap", cmap);
+        let mut out: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"glyf", glyf),
+            (*b"loca", loca_bytes),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", mtx),
+            (*b"maxp", maxp),
+            (*b"post", post),
+            (*b"cmap", cmap),
+        ];
         for tag in [b"name", b"OS/2", b"cvt ", b"fpgm", b"prep", b"gasp"] {
             if let Some(t) = self.tables.get(tag) {
-                out.insert(*tag, t.to_vec());
+                out.push((*tag, t.to_vec()));
             }
         }
-        write_sfnt(0x0001_0000, &out)
+        write_sfnt(0x0001_0000, out)
     }
 }
 
@@ -719,9 +722,20 @@ fn checksum(b: &[u8]) -> u32 {
     sum
 }
 
-/// A complete sfnt from its tables (sorted by tag, 4-byte aligned), with
-/// table checksums and `head.checkSumAdjustment` set.
-fn write_sfnt(version: u32, tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Option<Vec<u8>> {
+/// A complete sfnt from its tables (written sorted by tag, 4-byte
+/// aligned), with table checksums and `head.checkSumAdjustment` set. Tags
+/// are unique.
+fn write_sfnt(version: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Option<Vec<u8>> {
+    // Insertion sort: a dozen tables, and no sort code for this type.
+    for i in 1..tables.len() {
+        let mut j = i;
+        while let Some(k) = j.checked_sub(1)
+            && tables.get(k).map(|t| t.0) > tables.get(j).map(|t| t.0)
+        {
+            tables.swap(k, j);
+            j = k;
+        }
+    }
     let n = u16::try_from(tables.len()).ok()?;
     let mut pow = 1u16;
     let mut log = 0u16;

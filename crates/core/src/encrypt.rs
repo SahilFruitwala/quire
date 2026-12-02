@@ -177,14 +177,6 @@ fn name(n: &str) -> Object {
     Object::Name(Name::from(n))
 }
 
-fn dict_of(entries: Vec<(&str, Object)>) -> Dict {
-    let mut d = Dict::new();
-    for (k, v) in entries {
-        d.insert(Name::from(k), v);
-    }
-    d
-}
-
 /// The `/Encrypt` strings of one method, by key.
 type Strings = Vec<(&'static str, Vec<u8>)>;
 
@@ -285,7 +277,7 @@ impl Encrypter {
             }
         };
         let bits = i64::try_from(key.len()).unwrap_or(0).saturating_mul(8);
-        let std_cf = dict_of(vec![
+        let std_cf = Dict::of(vec![
             ("Type", name("CryptFilter")),
             ("CFM", name(cfm)),
             ("AuthEvent", name("DocOpen")),
@@ -299,7 +291,7 @@ impl Encrypter {
             ("Length", Object::Integer(bits)),
             (
                 "CF",
-                Object::Dict(dict_of(vec![("StdCF", Object::Dict(std_cf))])),
+                Object::Dict(Dict::of(vec![("StdCF", Object::Dict(std_cf))])),
             ),
             ("StmF", name("StdCF")),
             ("StrF", name("StdCF")),
@@ -322,7 +314,7 @@ impl Encrypter {
             method: opts.method,
             key,
             rng,
-            dict: dict_of(entries),
+            dict: Dict::of(entries),
             id0,
         })
     }

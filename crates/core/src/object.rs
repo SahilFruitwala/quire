@@ -58,6 +58,17 @@ impl Dict {
         Dict(Vec::new())
     }
 
+    /// A dictionary from `(key, value)` pairs; a later key replaces an
+    /// earlier one.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn of(entries: Vec<(&str, Object)>) -> Self {
+        let mut d = Dict(Vec::with_capacity(entries.len()));
+        for (k, v) in entries {
+            d.insert(Name::from(k), v);
+        }
+        d
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn get(&self, key: &[u8]) -> Option<&Object> {
         self.0
