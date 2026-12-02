@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 // Vector precision gate (#108, D133). For every tier-A and tier-B file (or
 // tier C with --tier c), saves it with lossless compression, and again with
-// vector precision trimmed too (examples/vector_trim.rs), then checks that
-// pdf.js gives identical text for each page, apart from whitespace (pdf.js
-// inserts spaces where a gap crosses a threshold, so a gap right at it can
-// flip; those are counted), and pixels within the gate:
-// at most MAX_DIFF of a page's pixels differ by more than MAX_DELTA in any
-// channel. Prints the size saved.
+// vector precision trimmed too (examples/vector_trim.rs), then checks pdf.js:
+// - text identical for each page apart from whitespace (pdf.js inserts a
+//   space where a gap crosses a threshold, so a gap right at it can flip;
+//   those pages are counted);
+// - pixels: at most MAX_DIFF of a page's pixels differ by more than
+//   MAX_DELTA in any channel, and no 3 × 3 block differs by more than SOLID
+//   throughout (a changed area, not an edge). A page over either limit is
+//   rendered again at RESCALE times the scale and fails only if it is over
+//   there too: canvas text snaps baselines to whole pixels, so a line on a
+//   half pixel jumps a pixel at one scale for any shift at all.
+// Prints the size saved.
 //
 // Usage: node vectors.mjs [--tier ab|c] [--only <substring>] [--scale <n>] [--verbose] [--sizes]
 // Needs: scripts/fetch-corpus.mjs (and fetch-tier-c.mjs for --tier c),
@@ -37,6 +42,10 @@ const SCALE = Number(args.scale);
 // Anti-aliased edges moved by a fraction of a pixel change a little.
 const MAX_DELTA = 64;
 const MAX_DIFF = 0.001;
+// A changed area: every pixel of a 3 × 3 block differs by more than this.
+const SOLID = 128;
+// A page over the limit is rendered again at this many times the scale.
+const RESCALE = 1.15;
 
 const files = [];
 if (args.tier === "c") {
@@ -69,10 +78,10 @@ async function load(path) {
   }
 }
 
-async function page(doc, i) {
+async function page(doc, i, scale = SCALE) {
   const p = await doc.getPage(i);
   const text = (await p.getTextContent()).items.map((it) => it.str ?? "").join("\u0001");
-  const vp = p.getViewport({ scale: SCALE });
+  const vp = p.getViewport({ scale });
   const w = Math.max(1, Math.ceil(vp.width)), h = Math.max(1, Math.ceil(vp.height));
   const { canvas, context } = doc.canvasFactory.create(w, h);
   const orig = [console.warn, console.log];
@@ -87,19 +96,33 @@ async function page(doc, i) {
   return { text, w, h, pixels };
 }
 
-// Pixels whose largest channel difference is above `delta`.
-function diff(a, b, delta) {
+// Pixels whose largest channel difference is above `delta`, the largest
+// difference, and `solid`: pixels whose whole 3 × 3 neighbourhood differs by
+// more than SOLID. Anti-aliasing changes and a line snapping a pixel differ
+// along edges one pixel wide; a cap that vanished or a shape that moved
+// differs over an area.
+function diff(a, b, delta, w = 0, h = 0) {
   let n = 0, max = 0;
+  const big = w ? new Uint8Array(w * h) : null;
   for (let i = 0; i < a.length; i += 4) {
     const d = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2]), Math.abs(a[i + 3] - b[i + 3]));
     if (d > max) max = d;
     if (d > delta) n++;
+    if (big && d > SOLID) big[i / 4] = 1;
   }
-  return { n, max };
+  let solid = 0;
+  for (let y = 1; big && y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      let all = true;
+      for (let dy = -1; dy <= 1 && all; dy++) for (let dx = -1; dx <= 1 && all; dx++) all = big[(y + dy) * w + x + dx] === 1;
+      if (all) solid++;
+    }
+  }
+  return { n, max, solid };
 }
 
 const tmp = mkdtempSync(join(tmpdir(), "quire-vectors-"));
-let spaces = 0;
+let spaces = 0, snapped = 0;
 const glyphs = (t) => t.replace(/[\s\u0001]/g, "");
 let pass = 0, skip = 0, changed = 0, sizeA = 0, sizeB = 0, touched = 0, worst = 0;
 const failures = [];
@@ -133,11 +156,20 @@ for (const path of files) {
       if (glyphs(x.text) !== glyphs(y.text)) problem = `page ${i}: text differs`;
       else if (x.w !== y.w || x.h !== y.h) problem = `page ${i}: size differs`;
       else {
-        const d = diff(x.pixels, y.pixels, MAX_DELTA);
+        const d = diff(x.pixels, y.pixels, MAX_DELTA, x.w, x.h);
         const any = diff(x.pixels, y.pixels, 0);
         fileMax = Math.max(fileMax, d.max);
         fileN += any.n;
-        if (d.n > MAX_DIFF * x.w * x.h) problem = `page ${i}: ${d.n} pixels differ by more than ${MAX_DELTA} (max ${d.max})`;
+        if (d.n > MAX_DIFF * x.w * x.h || d.solid) {
+          // Canvas text snaps baselines to whole pixels, so a line sitting
+          // on a half pixel jumps a pixel for any shift at all (every line
+          // of a page at once when they share the fraction). A shape that
+          // really changed differs at every scale; a snap flip only at one.
+          const [u, v] = [await page(a, i, SCALE * RESCALE), await page(b, i, SCALE * RESCALE)];
+          const e = diff(u.pixels, v.pixels, MAX_DELTA, u.w, u.h);
+          if (e.n > MAX_DIFF * u.w * u.h || e.solid) problem = `page ${i}: ${d.n} pixels differ by more than ${MAX_DELTA} (max ${d.max}, ${d.solid} in solid areas); ${e.n} (${e.solid}) at scale ${SCALE * RESCALE}`;
+          else snapped++;
+        }
       }
     }
     worst = Math.max(worst, fileMax);
@@ -155,5 +187,5 @@ for (const path of files) {
 rmSync(tmp, { recursive: true, force: true });
 for (const f of failures) console.log(`FAIL ${f}`);
 const saved = sizeA ? (100 * (1 - sizeB / sizeA)).toFixed(2) : "0";
-console.log(`vector trim: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files trimmed, ${spaces} pages with whitespace moved, ${changed} with any pixel changed (largest channel difference ${worst}); ${sizeA} -> ${sizeB} bytes (${saved}% smaller)`);
+console.log(`vector trim: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files trimmed, ${spaces} pages with whitespace moved, ${snapped} pages within the limit only at scale ${SCALE * RESCALE}, ${changed} with any pixel changed (largest channel difference ${worst}); ${sizeA} -> ${sizeB} bytes (${saved}% smaller)`);
 process.exit(failures.length ? 1 : 0);
