@@ -426,6 +426,9 @@ pub(crate) struct Pixels {
     /// `/Decode` pairs applied before a gray conversion of CMYK (identity
     /// otherwise; colour output keeps `/Decode` in the dictionary).
     decode: [f32; 8],
+    /// A gray JPEG of a JPEG at its own size reuses the source's luminance
+    /// table (natural order), so its coefficients barely change (D134).
+    table: Option<[u16; 64]>,
 }
 
 /// `/Decode` for four components that maps samples as they are.
@@ -578,11 +581,27 @@ pub(crate) fn prepare(
         gray,
         lossless: false,
         decode,
+        table: None,
     };
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
             if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() {
                 return None; // ColorTransform overrides
+            }
+            // A gray copy is always written, so it shouldn't spend more
+            // bits than the source did. At its own size, each entry of its
+            // table is the coarser of the source's and the standard one at
+            // `quality`: where the source's is coarser its coefficients
+            // carry over almost unchanged. Resized, no higher quality than
+            // the source's.
+            if gray && !resized {
+                px.table = luma_table(raw).map(|t| coarser(&t, px.quality));
+            }
+            if gray
+                && px.table.is_none()
+                && let Some(q) = jpeg_quality(raw)
+            {
+                px.quality = px.quality.min(q);
             }
             Some(Job::Jpeg(px, raw.to_vec()))
         }
@@ -750,7 +769,11 @@ fn run_inner(job: &Job) -> Option<Outcome> {
     if p.lossless {
         return Some(flate(&pixels));
     }
-    let jpeg = encode_jpeg(&pixels, w, h, comps, p.quality)?;
+    let jpeg = if gray {
+        encode_gray_jpeg(&pixels, w, h, p.quality, p.table.as_ref())?
+    } else {
+        encode_jpeg(&pixels, w, h, comps, p.quality)?
+    };
     if gray && !matches!(job, Job::Jpeg(..)) {
         // A Flate or Indexed source: the smaller of the gray JPEG and the
         // lossless gray (a gray palette keeps the data's size).
@@ -918,8 +941,13 @@ impl Job {
             }
             out.push(p.quality);
             out.extend_from_slice(&p.keep_below.to_le_bytes());
-            out.push(u8::from(p.gray) | u8::from(p.lossless) << 1);
+            out.push(
+                u8::from(p.gray) | u8::from(p.lossless) << 1 | u8::from(p.table.is_some()) << 2,
+            );
             for v in p.decode {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in p.table.iter().flatten() {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         };
@@ -979,13 +1007,22 @@ impl Job {
             let quality = r.byte()?;
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let flags = r.byte()?;
-            if flags > 3 {
+            if flags > 7 {
                 return None;
             }
             let mut decode = NO_DECODE;
             for v in &mut decode {
                 *v = f32::from_le_bytes(r.take(4)?.try_into().ok()?);
             }
+            let table = if flags & 4 != 0 {
+                let mut t = [0u16; 64];
+                for v in &mut t {
+                    *v = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+                }
+                Some(t)
+            } else {
+                None
+            };
             Some(Pixels {
                 w,
                 h,
@@ -998,6 +1035,7 @@ impl Job {
                 gray: flags & 1 != 0,
                 lossless: flags & 2 != 0,
                 decode,
+                table,
             })
         };
         let job = match kind {
@@ -1201,6 +1239,156 @@ pub(crate) fn jpeg_sampling(raw: &[u8]) -> Option<Vec<u8>> {
         i = i.checked_add(2)?.checked_add(len)?;
     }
     None
+}
+
+/// The IJG luminance quantization table (JPEG Annex K) in zigzag order,
+/// as DQT segments store tables.
+const STD_LUMA: [u16; 64] = [
+    16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37,
+    29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81,
+    87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99,
+];
+
+/// The first quantization table with id 0 (the luminance one) in a JPEG,
+/// in zigzag order as stored, and whether it has 16-bit entries.
+fn dqt_luma(raw: &[u8]) -> Option<(Vec<u16>, bool)> {
+    let mut i = 2usize;
+    while let (Some(&0xFF), Some(&m)) = (raw.get(i), raw.get(i.saturating_add(1))) {
+        if m == 0xFF {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if matches!(m, 0xDA | 0xD9) {
+            return None; // scan data: no table came first
+        }
+        let len = usize::from(*raw.get(i.checked_add(2)?)?) << 8
+            | usize::from(*raw.get(i.checked_add(3)?)?);
+        if m == 0xDB {
+            let body = raw.get(i.checked_add(4)?..i.checked_add(2)?.checked_add(len)?)?;
+            let mut at = 0usize;
+            while let Some(&pq_tq) = body.get(at) {
+                let wide = pq_tq >> 4 != 0;
+                let n = if wide { 128 } else { 64 };
+                let table = body.get(at.checked_add(1)?..at.checked_add(1)?.checked_add(n)?)?;
+                if pq_tq & 0x0F == 0 {
+                    let values = if wide {
+                        table
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&[a, b]| u16::from_be_bytes([a, b]))
+                            .collect()
+                    } else {
+                        table.iter().map(|&v| u16::from(v)).collect()
+                    };
+                    return Some((values, wide));
+                }
+                at = at.checked_add(1)?.checked_add(n)?;
+            }
+        }
+        i = i.checked_add(2)?.checked_add(len)?;
+    }
+    None
+}
+
+/// Zigzag position → natural (row-major) position in an 8 × 8 block.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// A JPEG's 8-bit luminance table in natural order, for reuse by the
+/// encoder.
+fn luma_table(raw: &[u8]) -> Option<[u16; 64]> {
+    let (values, wide) = dqt_luma(raw)?;
+    if wide {
+        return None;
+    }
+    let mut out = [0u16; 64];
+    for (&v, &at) in values.iter().zip(&ZIGZAG) {
+        *out.get_mut(usize::from(at))? = v.max(1);
+    }
+    Some(out)
+}
+
+/// Each entry the larger of `source`'s and the standard luminance table
+/// scaled to `quality` as the encoder scales it (both natural order).
+fn coarser(source: &[u16; 64], quality: u8) -> [u16; 64] {
+    let q = u32::from(quality.clamp(1, 100));
+    let scale = if q < 50 {
+        5000u32.checked_div(q).unwrap_or(5000)
+    } else {
+        200u32.saturating_sub(q.saturating_mul(2))
+    };
+    let mut std = [0u16; 64];
+    for (&v, &at) in STD_LUMA.iter().zip(&ZIGZAG) {
+        let v = (u32::from(v).saturating_mul(scale).saturating_add(50) / 100).clamp(1, 255);
+        if let Some(slot) = std.get_mut(usize::from(at)) {
+            *slot = u16::try_from(v).unwrap_or(255);
+        }
+    }
+    let mut out = *source;
+    for (o, s) in out.iter_mut().zip(std) {
+        *o = (*o).max(s);
+    }
+    out
+}
+
+/// Estimated IJG quality (1–100) of a JPEG, from how its luminance table
+/// scales the standard one. `None` without one.
+pub(crate) fn jpeg_quality(raw: &[u8]) -> Option<u8> {
+    let (values, wide) = dqt_luma(raw)?;
+    // IJG: table = std × scale / 100, scale = 200 − 2q (q ≥ 50) or
+    // 5000 / q, each entry clamped to 1..=255 (8-bit tables): clamped
+    // entries say nothing.
+    let top = if wide { u16::MAX } else { 255 };
+    let (mut sum, mut std) = (0u32, 0u32);
+    for (&v, &s) in values.iter().zip(&STD_LUMA) {
+        if v > 1 && v < top {
+            sum = sum.saturating_add(u32::from(v));
+            std = std.saturating_add(u32::from(s));
+        }
+    }
+    if std == 0 {
+        // Every entry clamped: all 1 is quality 100.
+        return Some(if values.iter().all(|&v| v <= 1) {
+            100
+        } else {
+            1
+        });
+    }
+    let scale = f64::from(sum) * 100.0 / f64::from(std);
+    let q = if scale <= 100.0 {
+        (200.0 - scale) / 2.0
+    } else {
+        5000.0 / scale
+    };
+    Some(q.round().clamp(1.0, 100.0) as u8)
+}
+
+/// A gray JPEG for the grayscale conversion (D134): `table` (natural order)
+/// or the standard table at `quality`, with optimised Huffman tables.
+fn encode_gray_jpeg(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    quality: u8,
+    table: Option<&[u16; 64]>,
+) -> Option<Vec<u8>> {
+    let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    if px.len() < w.checked_mul(h)? {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
+    if let Some(t) = table {
+        use jpeg_encoder::QuantizationTableType::{Custom, Default};
+        enc.set_quantization_tables(Custom(Box::new(*t)), Default);
+    }
+    enc.set_optimized_huffman_tables(true);
+    enc.encode_image(JpegSamples::<1>(px, w16, h16)).ok()?;
+    Some(out)
 }
 
 pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
@@ -1445,6 +1633,7 @@ mod tests {
             gray: false,
             lossless: false,
             decode: NO_DECODE,
+            table: None,
         }
     }
 
@@ -1453,6 +1642,19 @@ mod tests {
         let px = [0u8, 100, 200, 255, 50, 150, 0, 255].to_vec();
         let jobs = [
             Job::Raw(pixels(), None, px.clone()),
+            Job::Raw(
+                Pixels {
+                    gray: true,
+                    table: Some([7; 64]),
+                    ..pixels()
+                },
+                None,
+                px.clone(),
+            ),
+            Job::Palette {
+                comps: 3,
+                lookup: vec![1, 2, 3, 4, 5, 6],
+            },
             Job::Raw(pixels(), Some(vec![0, 255]), vec![0b1010_0000, 0b0101_0000]),
             Job::Jpeg(pixels(), vec![0xFF, 0xD8, 0xFF, 0xD9]),
             Job::Bilevel {
@@ -1571,6 +1773,29 @@ mod tests {
             downsample(&[10, 20, 30, 30, 40, 50], 2, 1, 3, 1, 1),
             vec![20, 30, 40]
         );
+    }
+
+    #[test]
+    fn jpeg_quality_is_read_back_from_the_tables() {
+        let px: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 256) as u8).collect();
+        for q in [10u8, 30, 50, 75, 90] {
+            let j = encode_jpeg(&px, 32, 32, 1, q).unwrap();
+            let got = jpeg_quality(&j).unwrap();
+            assert!(got.abs_diff(q) <= 2, "quality {q} read as {got}");
+        }
+        assert_eq!(jpeg_quality(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        // The table read back in natural order re-encodes to the same table.
+        let j = encode_jpeg(&px, 32, 32, 1, 60).unwrap();
+        let t = luma_table(&j).unwrap();
+        let again = encode_gray_jpeg(&px, 32, 32, 90, Some(&t)).unwrap();
+        assert_eq!(luma_table(&again), Some(t));
+        assert_eq!(jpeg_quality(&again), Some(60));
+        // The coarser of a quality-60 source and quality 75 is the source;
+        // of the source and quality 40, quality 40's table.
+        assert_eq!(coarser(&t, 75), t);
+        let q40 = luma_table(&encode_jpeg(&px, 32, 32, 1, 40).unwrap()).unwrap();
+        assert_eq!(coarser(&t, 40), q40);
+        assert_eq!(jpeg_quality(b"not a jpeg"), None);
     }
 
     #[test]
