@@ -6,7 +6,7 @@ import { markReady } from "./api.js";
 initSync({ module: readFileSync(new URL("./quire_bg.wasm", import.meta.url)) });
 markReady();
 
-export { Pdf, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
+export { Pdf, Drawing, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
   registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps,
   registerCodecs, clearCodecs,

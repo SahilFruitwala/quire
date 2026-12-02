@@ -335,6 +335,115 @@ function annotationArgs(spec) {
   ];
 }
 
+/**
+ * Commands to draw on a page with `Pdf.draw` (#139). Coordinates are
+ * displayed-page points: origin at the top left of the page as shown, y
+ * down. Build a path with `moveTo`, `lineTo`, `curveTo`, `close` and
+ * `rect`, then `fill`, `stroke`, `fillStroke` or `clip` it. State lasts
+ * until the `restore` matching a `save`, and can't change while a path is
+ * open. Every method returns the drawing, so calls chain.
+ */
+export class Drawing {
+  #codes = []; #nums = []; #strs = []; #blobs = [];
+  #op(code, ...nums) {
+    for (const v of nums) if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("drawing numbers must be finite");
+    this.#codes.push(code); this.#nums.push(...nums); return this;
+  }
+  static #rule(r) {
+    if (r === undefined || r === "nonzero") return 0;
+    if (r === "evenodd") return 1;
+    throw invalid('rule is "nonzero" or "evenodd"');
+  }
+  static #color(c) {
+    if (typeof c === "number") c = [c];
+    if (!Array.isArray(c) || ![1, 3, 4].includes(c.length)) throw invalid("a colour is gray, [r, g, b] or [c, m, y, k], components 0–1");
+    return [c.length, ...c];
+  }
+  moveTo(x, y) { return this.#op(1, x, y); }
+  lineTo(x, y) { return this.#op(2, x, y); }
+  curveTo(x1, y1, x2, y2, x, y) { return this.#op(3, x1, y1, x2, y2, x, y); }
+  close() { return this.#op(4); }
+  /** A rectangle from its top-left corner. */
+  rect(x, y, w, h) { return this.#op(5, x, y, w, h); }
+  fill(rule) { return this.#op(6, Drawing.#rule(rule)); }
+  stroke() { return this.#op(7); }
+  fillStroke(rule) { return this.#op(8, Drawing.#rule(rule)); }
+  clip(rule) { return this.#op(9, Drawing.#rule(rule)); }
+  save() { return this.#op(10); }
+  restore() { return this.#op(11); }
+  /** Transform later drawing by `[a, b, c, d, e, f]`. */
+  transform(m) {
+    if (!Array.isArray(m) || m.length !== 6) throw invalid("a transform is [a, b, c, d, e, f]");
+    return this.#op(12, ...m);
+  }
+  /** Gray (a number), `[r, g, b]` or `[c, m, y, k]`, components 0–1. */
+  fillColor(c) { return this.#op(13, ...Drawing.#color(c)); }
+  strokeColor(c) { return this.#op(14, ...Drawing.#color(c)); }
+  lineWidth(w) { return this.#op(15, w); }
+  /** "butt", "round" or "square". */
+  lineCap(cap) {
+    const i = ["butt", "round", "square"].indexOf(cap);
+    if (i < 0) throw invalid('lineCap is "butt", "round" or "square"');
+    return this.#op(16, i);
+  }
+  /** "miter", "round" or "bevel". */
+  lineJoin(join) {
+    const i = ["miter", "round", "bevel"].indexOf(join);
+    if (i < 0) throw invalid('lineJoin is "miter", "round" or "bevel"');
+    return this.#op(17, i);
+  }
+  miterLimit(m) { return this.#op(18, m); }
+  /** Dash lengths (`[]` for solid) and the phase to start at. */
+  dash(lengths, phase = 0) {
+    if (!Array.isArray(lengths)) throw invalid("dash lengths are an array of numbers");
+    return this.#op(19, lengths.length, ...lengths, phase);
+  }
+  /** Fill and stroke opacity, 0–1; `stroke` defaults to `fill`. */
+  opacity(fill, stroke = fill) { return this.#op(20, fill, stroke); }
+  /** A PDF blend mode: "Normal", "Multiply", "Screen", … */
+  blendMode(mode) {
+    if (typeof mode !== "string") throw invalid("blendMode takes a blend mode name");
+    this.#strs.push(mode); return this.#op(21);
+  }
+  /**
+   * A JPEG or PNG image in `rect` (`[x0, y0, x1, y1]`), upright.
+   * `opts.fit`: "contain" (default) or "fill".
+   */
+  image(image, rect, opts = {}) {
+    const bytes = image instanceof Uint8Array ? image : image instanceof ArrayBuffer ? new Uint8Array(image) : null;
+    if (!bytes) throw invalid("image must be a Uint8Array or ArrayBuffer");
+    if (!Array.isArray(rect) || rect.length !== 4) throw invalid("rect is [x0, y0, x1, y1]");
+    const fit = opts?.fit ?? "contain";
+    if (fit !== "contain" && fit !== "fill") throw invalid('fit is "contain" or "fill"');
+    this.#op(22, bytes.length, ...rect, fit === "fill" ? 1 : 0);
+    this.#blobs.push(bytes); return this;
+  }
+  /**
+   * One line of `text` with its baseline starting at (`x`, `y`), in the
+   * fill colour. `opts.font`: a handle from `Pdf.addFont` or a standard font
+   * name (default "Helvetica"); `opts.size` (12).
+   */
+  text(x, y, text, opts = {}) {
+    if (typeof text !== "string") throw invalid("text must be a string");
+    const f = opts?.font ?? "Helvetica", size = opts?.size ?? 12;
+    let id = -1;
+    if (f !== null && typeof f === "object" && Number.isInteger(f.font)) id = f.font;
+    else if (typeof f !== "string") throw invalid("font must be a standard font name or a handle from addFont");
+    this.#op(23, x, y, size, id);
+    this.#strs.push(text);
+    if (id < 0) this.#strs.push(f);
+    return this;
+  }
+  /** @internal */
+  encoded() {
+    const total = this.#blobs.reduce((n, b) => n + b.length, 0);
+    const blob = new Uint8Array(total);
+    let at = 0;
+    for (const b of this.#blobs) { blob.set(b, at); at += b.length; }
+    return [Uint8Array.from(this.#codes), Float64Array.from(this.#nums), this.#strs.slice(), blob];
+  }
+}
+
 export class Pdf {
   #raw;
   constructor(raw, token) {
@@ -413,6 +522,15 @@ export class Pdf {
     const [spec, list] = pagesArgs(pages);
     const src = pdf.#live();
     return new Pdf(call(() => RawPdf.impose(src, spec, list, cols, rows, width, height, margin, gap)), TOKEN);
+  }
+
+  /**
+   * A new, empty document (#139). Add pages with `insertBlankPage`, then
+   * draw on them with `draw` or `drawText`.
+   */
+  static create() {
+    guard();
+    return new Pdf(RawPdf.create(), TOKEN);
   }
 
   static fromImages(images, opts) {
@@ -780,6 +898,23 @@ export class Pdf {
     if (!Array.isArray(color) || color.length !== 3 || !color.every((v) => typeof v === "number")) throw invalid("color is [r, g, b]");
     if (typeof align !== "string") throw invalid('align is "left", "center" or "right"');
     return JSON.parse(call(() => r.drawText(page, text, Float64Array.from(rect), id, standard, size, Float64Array.from(color), align, lineHeight, opacity)));
+  }
+
+  /**
+   * Draw `drawing` (a `Drawing`) on page `page` (0-based) (#139).
+   * `opts.mode`: "append" (default, on top of the content), "behind" (under
+   * it) or "replace" (instead of it). Returns `{ missing }`: characters
+   * drawn that their font has no glyph for.
+   */
+  draw(page, drawing, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (!(drawing instanceof Drawing)) throw invalid("drawing must be a Drawing");
+    if (opts === null || typeof opts !== "object") throw invalid("draw takes { mode? }");
+    const mode = opts.mode ?? "append";
+    if (!["append", "behind", "replace"].includes(mode)) throw invalid('mode is "append", "behind" or "replace"');
+    const [codes, nums, strs, blob] = drawing.encoded();
+    return JSON.parse(call(() => r.draw(page, codes, nums, strs, blob, mode)));
   }
 
   /**

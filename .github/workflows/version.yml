@@ -1,16 +1,14 @@
 # Semver from the PR body: every PR into the default branch (master or main)
-# must carry exactly one of #major#, #minor#, #patch#. On merge, the version
-# files are bumped, committed and tagged vX.Y.Z.
+# should carry exactly one of #major#, #minor#, #patch#. On merge, the version
+# files are bumped, committed and tagged vX.Y.Z. Nothing runs on the PR itself
+# (D129), so a missing or conflicting marker bumps the patch version with a
+# warning rather than failing the release.
 #
-# Only PRs whose base is master/main are versioned. Stacked PRs (base = another
-# feature branch) are skipped; when their base is retargeted to master/main the
-# `edited` event runs the marker check, and the bump happens when they merge.
+# Only PRs merged into master/main are versioned; a stacked PR merged into its
+# parent branch is not.
 name: Version
 
 on:
-  pull_request:
-    branches: [master, main]
-    types: [opened, edited, reopened, synchronize]
   push:
     branches: [master, main]
 
@@ -19,24 +17,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-marker:
-    name: PR has a version marker
-    if: >-
-      github.event_name == 'pull_request' &&
-      contains(fromJSON('["master", "main"]'), github.event.pull_request.base.ref)
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check #major# / #minor# / #patch#
-        env:
-          BODY: ${{ github.event.pull_request.body }}
-        run: |
-          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
-          level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md")
-          echo "Merging this PR bumps $(node scripts/version.mjs current) by: $level" >> "$GITHUB_STEP_SUMMARY"
-
   bump:
     name: Bump version and tag
     if: >-
@@ -69,7 +49,10 @@ jobs:
         id: bump
         if: env.SKIP != '1'
         run: |
-          level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md")
+          if ! level=$(node scripts/version.mjs level "$RUNNER_TEMP/body.md"); then
+            echo "::warning::No single #major#/#minor#/#patch# marker in the PR body; bumping patch."
+            level=patch
+          fi
           version=$(node scripts/version.mjs bump "$level")
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "version=$version" >> "$GITHUB_OUTPUT"

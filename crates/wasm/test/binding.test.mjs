@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import init, { Pdf, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots,
+import init, { Pdf, Drawing, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps, registerCodecs, clearCodecs } from "../pkg/node.js";
 import { loadCodecs } from "../../codecs/pkg/node.js";
 
@@ -1166,6 +1166,54 @@ test("addFont and drawText write wrapped text that extracts (#138)", () => {
   throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { align: "justify" }), "invalid-argument");
   throwsCode(() => pdf.drawText(0, "x", [0, 0, 10]), "invalid-argument");
   throwsCode(() => pdf.drawText(0, 5, [0, 0, 10, 10]), "invalid-argument");
+});
+
+test("Drawing and draw: paths, state, images and text (#139)", () => {
+  const data = (name) => readFileSync(new URL(`../../core/tests/data/${name}`, import.meta.url));
+  using pdf = Pdf.create();
+  assert.equal(pdf.pageCount, 0);
+  pdf.insertBlankPage(1, { width: 300, height: 200 });
+  const latin = pdf.addFont(data("text-latin.ttf"));
+  const d = new Drawing()
+    .fillColor([1, 0, 0]).rect(10, 20, 50, 30).fill()
+    .save().strokeColor(0).lineWidth(4).lineCap("round").lineJoin("bevel").miterLimit(2).dash([6, 3], 1)
+    .moveTo(100, 20).lineTo(200, 20).curveTo(210, 30, 210, 40, 200, 50).close().stroke().restore()
+    .save().rect(100, 100, 20, 20).clip("evenodd").opacity(0.5).blendMode("Multiply")
+    .fillColor([0, 0, 0, 1]).rect(90, 90, 60, 60).fillStroke("evenodd").restore()
+    .transform([1, 0, 0, 1, 0, 0])
+    .image(png(4, 3), [200, 100, 280, 160], { fit: "fill" })
+    .fillColor(0).text(10, 150, "Hello Привет", { font: latin, size: 14 }).text(10, 180, "a→b");
+  assert.deepEqual(pdf.draw(0, d), { missing: 1 });
+  const p = pdf.renderPage(0);
+  const px = (x, y) => Array.from(p.data.subarray(y * p.stride + x * 4, y * p.stride + x * 4 + 3));
+  assert.deepEqual(px(30, 30), [255, 0, 0]);
+  assert.deepEqual(px(30, 60), [255, 255, 255]);
+  using again = Pdf.open(pdf.save(), { strict: true });
+  assert.ok(again.pageText(0).includes("Hello Привет"));
+
+  // Behind and replace.
+  const blue = new Drawing().fillColor([0, 0, 1]).rect(0, 0, 300, 200).fill();
+  pdf.draw(0, blue, { mode: "behind" });
+  assert.deepEqual(Array.from(pdf.renderPage(0).data.subarray(30 * p.stride + 120, 30 * p.stride + 123)), [255, 0, 0]);
+  pdf.draw(0, blue, { mode: "replace" });
+  assert.deepEqual(Array.from(pdf.renderPage(0).data.subarray(30 * p.stride + 120, 30 * p.stride + 123)), [0, 0, 255]);
+
+  const before = pdf.save();
+  throwsCode(() => pdf.draw(0, new Drawing().fill()), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().moveTo(0, 0)), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().restore()), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().blendMode("Plus")), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().fillColor([2, 0, 0])), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().text(0, 0, "x", { font: "Arial" })), "invalid-argument");
+  throwsCode(() => pdf.draw(0, new Drawing().rect(0, 0, 1, 1).fill().image(new Uint8Array([1, 2]), [0, 0, 1, 1])), "unsupported");
+  assert.deepEqual(pdf.save(), before);
+  throwsCode(() => pdf.draw(0, {}), "invalid-argument");
+  throwsCode(() => pdf.draw(0, blue, { mode: "over" }), "invalid-argument");
+  throwsCode(() => new Drawing().moveTo(NaN, 0), "invalid-argument");
+  throwsCode(() => new Drawing().fillColor([1, 0]), "invalid-argument");
+  throwsCode(() => new Drawing().fill("odd"), "invalid-argument");
+  throwsCode(() => new Drawing().lineCap("flat"), "invalid-argument");
+  throwsCode(() => new Drawing().text(0, 0, "x", { font: 0 }), "invalid-argument");
 });
 
 test("pageText dehyphenate joins words broken across lines (D106)", () => {

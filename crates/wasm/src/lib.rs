@@ -233,6 +233,16 @@ impl RawPdf {
         })
     }
 
+    /// A new document with no pages (#139); add them with
+    /// `insertBlankPage`.
+    pub fn create() -> RawPdf {
+        RawPdf {
+            doc: Rc::new(quire_pdf::Document::empty(OpenOptions::default())),
+            inherited: Rc::from(Vec::new()),
+            render: RefCell::default(),
+        }
+    }
+
     /// Document metadata as a JSON object string (D54); absent fields are
     /// left out.
     #[wasm_bindgen(js_name = metadataJson)]
@@ -1044,6 +1054,115 @@ impl RawPdf {
             "{{\"lines\":{},\"fits\":{},\"missing\":{}}}",
             l.lines, l.fits, l.missing
         ))
+    }
+
+    /// Draw on page `page` (0-based) (#139). The drawing comes encoded by
+    /// `api.js`'s `Drawing`: one opcode per command in `codes`, its numbers
+    /// in order in `nums`, its strings in `strs` and image bytes in `blob`.
+    /// `mode` is `"append"`, `"behind"` or `"replace"`. Returns
+    /// `{"missing"}`.
+    pub fn draw(
+        &mut self,
+        page: u32,
+        codes: &[u8],
+        nums: Vec<f64>,
+        strs: Vec<String>,
+        blob: &[u8],
+        mode: String,
+    ) -> Result<String, JsValue> {
+        use quire_pdf::{Color, DrawFont, FillRule, ImageFit};
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let mut n = nums.into_iter();
+        let mut s = strs.into_iter();
+        let mut num = || n.next().ok_or_else(|| bad("drawing is truncated"));
+        let mut text = || s.next().ok_or_else(|| bad("drawing is truncated"));
+        let mut at = 0usize;
+        let mut d = quire_pdf::Drawing::new();
+        let rule = |v: f64| {
+            if v == 1.0 {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            }
+        };
+        for &c in codes {
+            match c {
+                1 => d.move_to(num()?, num()?),
+                2 => d.line_to(num()?, num()?),
+                3 => d.curve_to(num()?, num()?, num()?, num()?, num()?, num()?),
+                4 => d.close(),
+                5 => d.rect(num()?, num()?, num()?, num()?),
+                6 => d.fill(rule(num()?)),
+                7 => d.stroke(),
+                8 => d.fill_stroke(rule(num()?)),
+                9 => d.clip(rule(num()?)),
+                10 => d.save(),
+                11 => d.restore(),
+                12 => d.transform([num()?, num()?, num()?, num()?, num()?, num()?]),
+                13 | 14 => {
+                    let col = match num()? as u8 {
+                        1 => Color::Gray(num()?),
+                        3 => Color::Rgb(num()?, num()?, num()?),
+                        4 => Color::Cmyk(num()?, num()?, num()?, num()?),
+                        _ => return Err(bad("a colour has 1, 3 or 4 components")),
+                    };
+                    if c == 13 {
+                        d.fill_color(col)
+                    } else {
+                        d.stroke_color(col)
+                    }
+                }
+                15 => d.line_width(num()?),
+                16 => d.line_cap(num()? as u8),
+                17 => d.line_join(num()? as u8),
+                18 => d.miter_limit(num()?),
+                19 => {
+                    let k = num()? as usize;
+                    let mut v = Vec::new();
+                    for _ in 0..k {
+                        v.push(num()?);
+                    }
+                    d.dash(&v, num()?)
+                }
+                20 => d.opacity(num()?, num()?),
+                21 => d.blend_mode(&text()?),
+                22 => {
+                    let len = num()? as usize;
+                    let end = at.saturating_add(len);
+                    let img = blob
+                        .get(at..end)
+                        .ok_or_else(|| bad("drawing is truncated"))?;
+                    at = end;
+                    let r = Rect::new(num()?, num()?, num()?, num()?);
+                    let fit = if num()? == 1.0 {
+                        ImageFit::Fill
+                    } else {
+                        ImageFit::Contain
+                    };
+                    d.image(img, r, fit)
+                }
+                23 => {
+                    let (x, y, size, id) = (num()?, num()?, num()?, num()?);
+                    let t = text()?;
+                    let font = if id < 0.0 {
+                        DrawFont::Standard(text()?)
+                    } else {
+                        DrawFont::Embedded(quire_pdf::FontId(id as u32))
+                    };
+                    d.text(x, y, &t, font, size)
+                }
+                _ => return Err(bad("unknown drawing command")),
+            };
+        }
+        let mode = match mode.as_str() {
+            "append" => quire_pdf::DrawMode::Append,
+            "behind" => quire_pdf::DrawMode::Behind,
+            "replace" => quire_pdf::DrawMode::Replace,
+            _ => return Err(bad("mode is \"append\", \"behind\" or \"replace\"")),
+        };
+        let page = usize::try_from(page).map_err(|_| bad("page out of range"))?;
+        let r = self.doc_mut()?.draw(page, &d, mode).map_err(js_err)?;
+        Ok(format!("{{\"missing\":{}}}", r.missing))
     }
 
     /// Add an annotation (D32), or with `update` (an object number) replace

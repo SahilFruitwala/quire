@@ -74,9 +74,9 @@ Using a `Pdf` after `free()` throws code `freed`.
 | Convention | Methods |
 |---|---|
 | **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
-| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
-**Coordinates.** `redact` and `placeImage` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
+**Coordinates.** `redact`, `placeImage`, `drawText` and `draw` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
 
 ## Recipes
 
@@ -302,6 +302,34 @@ Text wraps to the rect's width from its top, at spaces and between CJK character
 Text written this way extracts, searches and copies normally. An embedded font is saved as one subset however many calls use it. The handle `addFont` returns only works on that `Pdf`.
 
 Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. There is one glyph per character, with no kerning, ligatures, right-to-left or complex-script shaping (Arabic, Indic, Thai, …). Latin, Greek, Cyrillic and CJK work.
+
+### Draw
+
+```js
+import { Drawing } from "@sahilfruitwala/quire";
+
+const d = new Drawing()
+  .fillColor([0.95, 0.95, 1]).strokeColor([0, 0, 0.6]).lineWidth(1.5)
+  .rect(40, 200, 220, 80).fillStroke()                 // a framed box
+  .save().dash([4, 2]).lineCap("round")
+  .moveTo(50, 260).lineTo(250, 260).stroke().restore()
+  .save().opacity(0.4).blendMode("Multiply")
+  .fillColor([1, 0.8, 0]).moveTo(60, 210)
+  .curveTo(100, 180, 140, 240, 180, 210).close().fill("evenodd").restore()
+  .image(await readFile("logo.png"), [200, 210, 250, 250])   // { fit: "fill" } to stretch
+  .fillColor(0).text(50, 230, "Total: €42", { font: "Helvetica-Bold", size: 14 });
+
+pdf.draw(0, d);                         // on top of the page
+pdf.draw(0, d, { mode: "behind" });     // under the content
+pdf.draw(0, d, { mode: "replace" });    // instead of it
+
+// A new document from nothing:
+using doc = Pdf.create();
+doc.insertBlankPage(1, { width: 595, height: 842 });
+doc.draw(0, d);
+```
+
+Coordinates are displayed-page points, like `placeImage` and `drawText`: origin at the top left of the page as shown, y down. A path is built with `moveTo`, `lineTo`, `curveTo`, `close` and `rect`, then painted with `fill`, `stroke` or `fillStroke`, or turned into a clip with `clip`. Colours are gray (a number), `[r, g, b]` or `[c, m, y, k]`. State (colours, line style, opacity, blend mode, `transform`, clip) lasts until the `restore` matching a `save`, and saves left open are closed at the end of the drawing. State can't change while a path is open, and text and images can't be drawn then either. `text` writes one line from its baseline in the fill colour. For wrapped text in a box, use `drawText`. If any command is invalid, `draw` throws and the page is unchanged.
 
 ### Redact
 
