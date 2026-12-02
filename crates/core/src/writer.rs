@@ -657,12 +657,19 @@ fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
     out.extend_from_slice(b">>");
 }
 
-/// A content stream with new decoded content (#108): Flate-encoded at
-/// `level` (zlib's default without compress), its other filters dropped.
+/// A content stream with new decoded content (#108), encoded as the save
+/// would encode it: Flate at `level`, or, without compress, left unfiltered
+/// when the input was (a plain save copies such streams as they are) and
+/// Flate at zlib's default otherwise. Its other filters are dropped.
 fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'static, [u8]>) {
     let mut dict = s.dict.clone();
+    let unfiltered = s
+        .dict
+        .get(b"Filter")
+        .is_none_or(|f| matches!(f, Object::Null));
     for k in [
-        &b"DecodeParms"[..],
+        &b"Filter"[..],
+        b"DecodeParms",
         b"DP",
         b"F",
         b"FFilter",
@@ -670,14 +677,17 @@ fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'
     ] {
         dict.remove(k);
     }
-    dict.insert(
-        Name::from("Filter"),
-        Object::Name(Name::from("FlateDecode")),
-    );
     let data = match level {
         Some(level) => crate::flate::deflate_zlib_at(content, level),
+        None if unfiltered => content.to_vec(),
         None => crate::flate::deflate_zlib(content),
     };
+    if level.is_some() || !unfiltered {
+        dict.insert(
+            Name::from("Filter"),
+            Object::Name(Name::from("FlateDecode")),
+        );
+    }
     dict.insert(Name::from("Length"), int(data.len()));
     (dict, Cow::Owned(data))
 }
