@@ -452,3 +452,43 @@ fn adds_to_an_existing_form() {
     let names: Vec<_> = doc.fields().unwrap().into_iter().map(|f| f.name).collect();
     assert_eq!(names, vec!["a", "b"]);
 }
+
+#[test]
+fn list_box_scrolls_to_its_selection() {
+    let mut doc = blank();
+    doc.add_field(
+        0,
+        &NewField::new(
+            "pick",
+            NewFieldKind::ListBox {
+                options: (0..10).map(|i| format!("option {i}")).collect(),
+                selected: vec!["option 6".into()],
+                multi: false,
+            },
+            r(10.0, 10.0, 150.0, 28.0),
+        ),
+    )
+    .unwrap();
+    let doc = reopen(&doc);
+    let id = doc.annotations(0).unwrap()[0].id;
+    let w = doc.get(id).unwrap().as_dict().unwrap().clone();
+    assert_eq!(w.get(b"TI"), Some(&Object::Integer(6)), "{w:?}");
+    let n = w
+        .get(b"AP")
+        .and_then(Object::as_dict)
+        .unwrap()
+        .get(b"N")
+        .unwrap();
+    let Object::Stream(s) = doc.get(n.as_ref_id().unwrap()).unwrap() else {
+        panic!("not a stream")
+    };
+    let body = String::from_utf8_lossy(&doc.decoded(s).unwrap()).into_owned();
+    // The selected option is the first row drawn, highlighted, at a size
+    // that fits the 18 pt box.
+    assert!(body.contains("(option 6) Tj"), "{body}");
+    assert!(!body.contains("(option 0) Tj"), "{body}");
+    assert!(
+        body.contains(" rg ") && !body.contains("/Helv 12 Tf"),
+        "{body}"
+    );
+}

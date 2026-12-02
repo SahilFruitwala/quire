@@ -331,6 +331,13 @@ impl Document {
                 if let Some(v) = v {
                     d.insert(Name::from("V"), v.clone());
                     d.insert(Name::from("DV"), v);
+                    // Scroll to the first selected option.
+                    if let Some(first) = idx.first().filter(|i| **i > 0) {
+                        d.insert(
+                            Name::from("TI"),
+                            Object::Integer(i64::try_from(*first).unwrap_or(0)),
+                        );
+                    }
                     d.insert(
                         Name::from("I"),
                         Object::Array(

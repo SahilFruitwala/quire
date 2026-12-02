@@ -945,7 +945,12 @@ impl Document {
         let auto = da.size <= 0.0;
         match layout {
             Layout::List => {
-                let size = if auto { 12.0 } else { da.size };
+                // Auto size: 12 pt, smaller when one row wouldn't fit.
+                let size = if auto {
+                    12.0_f64.min(ih / 1.15).max(1.0)
+                } else {
+                    da.size
+                };
                 let top = self
                     .inherited_int(field, b"TI")
                     .and_then(|t| usize::try_from(t).ok())
