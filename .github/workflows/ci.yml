@@ -1,11 +1,11 @@
-# D19 per-PR gate. Long fuzzing stays local (>= 1M runs per target before the
-# skeleton map closes); CI runs a 60 s smoke per target.
+# D19 gate, run on master after each merge (D129: nothing runs on pull
+# requests; run scripts/ci-local.sh before opening one). Long fuzzing stays
+# local (>= 1M runs per target); CI runs a 60 s smoke per target.
 name: CI
 
 on:
-  pull_request:
   push:
-    branches: [master, main, "skeleton/**"]
+    branches: [master, main]
   workflow_dispatch:
 
 concurrency:

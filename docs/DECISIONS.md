@@ -101,7 +101,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D20 — Versioning
 - **Semver, one version for everything:** the workspace crates (`quire-pdf`, `quire-pdf-wasm`) and the npm package `@sahilfruitwala/quire` share one version, starting at 0.0.0.
-- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body (outside code spans, so quoted markers do not count), and CI fails without it. On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
+- **The PR decides the bump:** every PR into `master` carries exactly one of `#major#`, `#minor#`, `#patch#` in its body (outside code spans, so quoted markers do not count), and CI fails without it (*since D129, a missing marker bumps patch*). On merge, `.github/workflows/version.yml` runs `scripts/version.mjs`, which bumps `Cargo.toml`, `Cargo.lock` and `crates/wasm/js/package.json`, commits `chore(release): vX.Y.Z` and pushes the tag `vX.Y.Z`.
 - Direct pushes to `master` (no PR) leave the version unchanged.
 - *Amended 2026-11-11:* `main` is treated the same as `master`. Only PRs whose base is `master`/`main` need a marker or bump the version; stacked PRs (based on another branch) are skipped until retargeted, and the bump on push looks only for a PR merged into the pushed branch.
 
@@ -1779,6 +1779,13 @@ Decided 2026-12-02. Builds on D122 (text writing), D123 (wrapping the page's con
 - **Not done:** writing a display list back as PDF through the render `Device` (D62), which this issue also names. The `Device` trait is crate-internal and its images, fonts and shadings are decoded render handles. Writing them back means re-encoding images and fonts, which is a separate project, best done with SVG output (#144), which needs the same device shape. Also not done: shadings, patterns, Type 3 fonts, transparency groups and soft masks as drawing commands, and SVG path strings in the JS API.
 - **Size:** core WASM 2,048,846 → 2,076,615 bytes (+27.8 KB), about 20.5 KB under 2 MiB. That covers `Drawing`, `draw`, the binding's command decoder and `Pdf.create`. It is the smallest margin since D119, so the next feature should start by finding room.
 - **Checks:** Rust tests in `tests/draw.rs`, rendered with Quire's renderer: y-down placement, upright on a `/Rotate 90` page, a `cm` the page leaves open, the three modes, stroke style, clip, even-odd, curves and transforms, opacity and blend states (shared when identical), text in a standard and an embedded font (extracted after a strict reopen, upright), `missing`, images upright and stored once, open saves closed, and 18 refused drawings that leave the save unchanged. `draw_text` and `place_image` now share D122's shaping, encoding and appending, and their tests pass unchanged. A JS binding test covers every `Drawing` method, the modes, `Pdf.create` and the errors. The `overlays.mjs` gate draws a black rectangle over its box on every tier-A and tier-B file and requires pdf.js to draw page 1 like the `placeImage` copy, with Quire reopening it and no new qpdf error. A new `draw` fuzz target turns its input into commands on a rotated page in each mode: a refused drawing must leave the document unchanged, and an accepted one must save, reopen strictly and render.
+
+## D129 — CI runs on master only, after merge
+Decided 2026-12-02, at the owner's request. Amends D19's "per-PR gate" and its marker rule.
+- **No workflow runs on pull requests.** `ci.yml` runs on pushes to `master`/`main` (each merge) and by hand (`workflow_dispatch`). `skeleton/**` pushes no longer trigger it. The nightly tier-C run is unchanged.
+- **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs on master, or locally with `scripts/ci-local.sh fuzz`.
+- **Version markers:** `version.yml` no longer checks the PR body before merge. On merge it reads the marker as before, but a missing or conflicting one bumps the patch version with a workflow warning instead of failing, so a merge always releases.
+- **Trade-off:** a broken change is found after it lands on `master`, not before. Fix forward with a new PR.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
