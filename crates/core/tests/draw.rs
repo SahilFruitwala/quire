@@ -422,7 +422,11 @@ fn bad_drawings_are_refused() {
         Box::new(|d| {
             d.image(&png(4, 4), Rect::new(0.0, 0.0, 10.0, 10.0), ImageFit::Fill)
                 .text(0.0, 50.0, "x", DrawFont::default(), 12.0)
-                .image(b"not an image", Rect::new(0.0, 0.0, 10.0, 10.0), ImageFit::Fill);
+                .image(
+                    b"not an image",
+                    Rect::new(0.0, 0.0, 10.0, 10.0),
+                    ImageFit::Fill,
+                );
         }),
         Box::new(|d| {
             for _ in 0..29 {
