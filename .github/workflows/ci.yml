@@ -120,6 +120,9 @@ jobs:
       - name: Content overlay gate (D123, D124)
         run: node overlays.mjs
         working-directory: tests/harness
+      - name: Vector precision gate (D133)
+        run: node vectors.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:
@@ -145,7 +148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw]
+        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw, vectors]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)

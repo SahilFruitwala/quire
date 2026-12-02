@@ -66,6 +66,17 @@ export interface SaveOptions {
    */
   subsetFonts?: boolean;
   /**
+   * Trim vector precision (#108, D133): numbers in page content streams
+   * (path coordinates, line widths, text positions and kerning) are
+   * rounded to the fewest decimals that keep what they position within
+   * 0.01 pt on the page, measured through the page's transforms. Relative
+   * text moves carry their rounding forward, so lines don't drift; dashed
+   * strokes, and strokes whose short segments would turn, are kept exact.
+   * Form XObjects and annotations are left alone. Cannot be combined with
+   * `incremental`. Default false.
+   */
+  trimVectors?: boolean;
+  /**
    * Lossy image recompression (D23, D36). Images drawn at more than
    * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
    * Indexed over those) are re-encoded as JPEG at `quality`, each only
@@ -534,16 +545,16 @@ export interface MergeOptions {
   bookmarks?: boolean;
 }
 
-/** One-shot compress (open, `save({ compress: true, images })`, free). Lossless unless `images` is set. */
+/** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 type Pt = [number, number];

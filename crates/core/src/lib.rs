@@ -58,6 +58,7 @@ pub mod text;
 pub mod textdraw;
 mod ttf;
 mod unicode;
+pub mod vectors;
 pub mod writer;
 pub mod xref;
 

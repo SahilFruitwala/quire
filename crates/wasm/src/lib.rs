@@ -1882,6 +1882,7 @@ impl RawPdf {
         image_quality: u8,
         max_dpi: u32,
         subset_fonts: bool,
+        trim_vectors: bool,
         jobs: &RawImageJobs,
         encrypt: Option<RawEncrypt>,
         sink: &JsSink,
@@ -1897,6 +1898,7 @@ impl RawPdf {
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
             }),
             subset_fonts,
+            trim_vectors,
             ..SaveOptions::default()
         };
         let results: std::collections::HashMap<_, _> = jobs
@@ -1931,6 +1933,7 @@ impl RawPdf {
         max_dpi: u32,
         incremental: bool,
         subset_fonts: bool,
+        trim_vectors: bool,
         encrypt: Option<RawEncrypt>,
         sink: &JsSink,
     ) -> Result<f64, JsValue> {
@@ -1946,6 +1949,7 @@ impl RawPdf {
             }),
             incremental,
             subset_fonts,
+            trim_vectors,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {
