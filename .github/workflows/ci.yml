@@ -114,6 +114,9 @@ jobs:
       - name: Page layout gate (D121)
         run: node layout.mjs
         working-directory: tests/harness
+      - name: Text writing gate (D122)
+        run: node write-text.mjs
+        working-directory: tests/harness
       - name: Content overlay gate (D123, D124)
         run: node overlays.mjs
         working-directory: tests/harness
@@ -142,7 +145,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge, inflate, content, render, text]
+        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)
@@ -154,8 +157,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz@0.13.2
-      - name: Seed from tier-A corpus
-        run: mkdir -p fuzz/corpus/${{ matrix.target }} && cp tests/corpus/generated/*.pdf fuzz/corpus/${{ matrix.target }}/
+      - name: Seed from tier-A corpus and the test fonts
+        run: mkdir -p fuzz/corpus/${{ matrix.target }} && cp tests/corpus/generated/*.pdf crates/core/tests/data/text-*.tt? fuzz/corpus/${{ matrix.target }}/
       - name: Run 60 s
         working-directory: fuzz
         run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60

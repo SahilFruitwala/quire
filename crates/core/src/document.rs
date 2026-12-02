@@ -85,6 +85,10 @@ pub struct Document {
     /// Image objects added by [`Document::place_image`], so placing the
     /// same picture again reuses its object (#172).
     pub(crate) placed_images: Vec<ObjId>,
+    /// Fonts embedded by [`Document::add_font`] (#138), by [`FontId`].
+    ///
+    /// [`FontId`]: crate::textdraw::FontId
+    pub(crate) fonts: Vec<crate::textdraw::Embedded>,
     /// Decryption context when the source file is encrypted.
     crypt: Option<Crypt>,
     /// Identifies this document's current contents: a new, globally unique
@@ -369,6 +373,7 @@ impl Document {
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
+            fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
         }
@@ -438,6 +443,7 @@ impl Document {
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
+            fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
         };

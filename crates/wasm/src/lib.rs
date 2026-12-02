@@ -985,6 +985,67 @@ impl RawPdf {
         Ok(())
     }
 
+    /// Embed TrueType font `data` (collection member `index`) for
+    /// `drawText` (#138); returns its handle.
+    #[wasm_bindgen(js_name = addFont)]
+    pub fn add_font(&mut self, data: &[u8], index: u32) -> Result<u32, JsValue> {
+        Ok(self.doc_mut()?.add_font(data, index).map_err(js_err)?.0)
+    }
+
+    /// Write `text` on page `page` (0-based) in `rect` (displayed-page
+    /// coordinates), wrapped (#138). `font` is a handle from `addFont`, or
+    /// `None` for the standard font `standard`. `align` is `"left"`,
+    /// `"center"` or `"right"`. Returns `{"lines","fits","missing"}`.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = drawText)]
+    pub fn draw_text(
+        &mut self,
+        page: u32,
+        text: &str,
+        rect: Vec<f64>,
+        font: Option<u32>,
+        standard: String,
+        size: f64,
+        color: Vec<f64>,
+        align: String,
+        line_height: f64,
+        opacity: f64,
+    ) -> Result<String, JsValue> {
+        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let [x0, y0, x1, y1] = rect.as_slice() else {
+            return Err(bad("rect is [x0, y0, x1, y1]"));
+        };
+        let [r, g, b] = color.as_slice() else {
+            return Err(bad("color is [r, g, b]"));
+        };
+        let align = match align.as_str() {
+            "left" => quire_pdf::TextAlign::Left,
+            "center" => quire_pdf::TextAlign::Center,
+            "right" => quire_pdf::TextAlign::Right,
+            _ => return Err(bad("align is \"left\", \"center\" or \"right\"")),
+        };
+        let opts = quire_pdf::DrawTextOptions {
+            font: match font {
+                Some(id) => quire_pdf::DrawFont::Embedded(quire_pdf::FontId(id)),
+                None => quire_pdf::DrawFont::Standard(standard),
+            },
+            size,
+            color: [*r, *g, *b],
+            align,
+            line_height,
+            opacity,
+        };
+        let page = usize::try_from(page).map_err(|_| bad("page out of range"))?;
+        let l = self
+            .doc_mut()?
+            .draw_text(page, text, Rect::new(*x0, *y0, *x1, *y1), &opts)
+            .map_err(js_err)?;
+        Ok(format!(
+            "{{\"lines\":{},\"fits\":{},\"missing\":{}}}",
+            l.lines, l.fits, l.missing
+        ))
+    }
+
     /// Add an annotation (D32), or with `update` (an object number) replace
     /// that annotation (#135). `geom` holds the kind's numbers flat (see
     /// `api.js`); `lens` the point count of each ink stroke.

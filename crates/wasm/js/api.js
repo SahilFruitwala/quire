@@ -738,6 +738,51 @@ export class Pdf {
   }
 
   /**
+   * Embed a TrueType font (`.ttf`, TrueType-flavoured `.otf`, or member
+   * `opts.index` of a `.ttc`) for `drawText` (#138). Returns a handle for
+   * this `Pdf`. Only the glyphs drawn are saved.
+   */
+  addFont(font, opts = {}) {
+    const r = this.#live();
+    const bytes = font instanceof Uint8Array ? font : font instanceof ArrayBuffer ? new Uint8Array(font) : null;
+    if (!bytes) throw invalid("font must be a Uint8Array or ArrayBuffer");
+    if (opts === null || typeof opts !== "object") throw invalid("addFont takes { index? }");
+    const index = opts.index ?? 0;
+    if (!Number.isInteger(index) || index < 0) throw invalid("index must be a non-negative integer");
+    return { font: call(() => r.addFont(bytes, index)) };
+  }
+
+  /**
+   * Write `text` on page `page` (0-based) in `rect` (`[x0, y0, x1, y1]`,
+   * displayed-page coordinates as for `redact`), upright as the page is
+   * shown, wrapped to the rect's width from its top (#138). `opts.font`: a
+   * handle from `addFont`, or a standard font name (default "Helvetica");
+   * `size` (12), `color` ([0, 0, 0]), `align` ("left", "center", "right"),
+   * `lineHeight` (1.2 × size), `opacity` (1). Returns
+   * `{ lines, fits, missing }`.
+   */
+  drawText(page, text, rect, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    if (typeof text !== "string") throw invalid("text must be a string");
+    if (!Array.isArray(rect) || rect.length !== 4 || !rect.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("rect is [x0, y0, x1, y1]");
+    if (opts === null || typeof opts !== "object") throw invalid("drawText takes { font?, size?, color?, align?, lineHeight?, opacity? }");
+    const f = opts.font ?? "Helvetica";
+    let id, standard = "";
+    if (typeof f === "string") standard = f;
+    else if (f !== null && typeof f === "object" && Number.isInteger(f.font)) id = f.font;
+    else throw invalid("font must be a standard font name or a handle from addFont");
+    const size = opts.size ?? 12, color = opts.color ?? [0, 0, 0], align = opts.align ?? "left";
+    const lineHeight = opts.lineHeight ?? 1.2, opacity = opts.opacity ?? 1;
+    for (const [k, v] of [["size", size], ["lineHeight", lineHeight], ["opacity", opacity]]) {
+      if (typeof v !== "number" || !Number.isFinite(v)) throw invalid(`${k} must be a number`);
+    }
+    if (!Array.isArray(color) || color.length !== 3 || !color.every((v) => typeof v === "number")) throw invalid("color is [r, g, b]");
+    if (typeof align !== "string") throw invalid('align is "left", "center" or "right"');
+    return JSON.parse(call(() => r.drawText(page, text, Float64Array.from(rect), id, standard, size, Float64Array.from(color), align, lineHeight, opacity)));
+  }
+
+  /**
    * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
    * displayed-page coordinates (D52): text, image pixels, line art, forms,
    * annotations and widgets under them are removed and a box is drawn over

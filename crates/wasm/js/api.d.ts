@@ -244,6 +244,46 @@ export class Pdf implements Disposable {
    */
   placeImage(page: number, image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill"; mode?: "content" | "annotation"; opacity?: number }): void;
   /**
+   * Embed a TrueType font for `drawText`: a `.ttf`, a TrueType-flavoured
+   * `.otf`, or member `index` (default 0) of a `.ttc` collection. Only the
+   * glyphs drawn are saved, as one subset however many calls use it.
+   * Fonts with PostScript (CFF) outlines, and fonts whose licence forbids
+   * embedding, are rejected (`unsupported`). The handle is valid for this
+   * `Pdf` only.
+   */
+  addFont(font: Uint8Array | ArrayBuffer, opts?: { index?: number }): FontHandle;
+  /**
+   * Write `text` on page `page` (0-based) in `rect` (`[x0, y0, x1, y1]` in
+   * displayed-page coordinates, as for `redact`), upright as the page is
+   * shown. Text wraps to the rect's width from its top, at spaces and
+   * between CJK characters; `\n` starts a new line. Lines that don't fit
+   * the rect's height are left out (`fits: false`).
+   *
+   * `font`: a handle from `addFont` (any script the font covers that needs
+   * no shaping: Latin, Greek, Cyrillic, CJK, …), or a standard font name
+   * (default "Helvetica"; also "Helvetica-Bold", "Helvetica-Oblique",
+   * "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic",
+   * "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique",
+   * "Courier-BoldOblique"), which is not embedded and covers WinAnsi
+   * (Western European) characters only. `missing` counts characters the
+   * font has no glyph for. No kerning, ligatures, right-to-left or complex
+   * scripts.
+   */
+  drawText(
+    page: number,
+    text: string,
+    rect: [number, number, number, number],
+    opts?: {
+      font?: FontHandle | string;
+      size?: number;
+      color?: [number, number, number];
+      align?: "left" | "center" | "right";
+      /** Baseline-to-baseline distance as a multiple of `size`; default 1.2. */
+      lineHeight?: number;
+      opacity?: number;
+    },
+  ): { lines: number; fits: boolean; missing: number };
+  /**
    * Redact page `page` (0-based) under `rects`, each `[x0, y0, x1, y1]` in
    * displayed-page coordinates: PDF points, origin at the top-left of the
    * visible page (CropBox) as shown after rotation, y down — a pdf.js
@@ -497,6 +537,11 @@ export interface RenderedPage {
 }
 
 /** Counts from `Pdf.flatten`. */
+/** A font embedded with `Pdf.addFont`; pass it as `drawText`'s `font`. */
+export interface FontHandle {
+  readonly font: number;
+}
+
 export interface FlattenReport {
   /** Drawn into the page content. */
   drawn: number;

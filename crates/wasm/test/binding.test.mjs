@@ -1139,6 +1139,35 @@ test("placeImage draws an image into the page, or as a stamp annotation", () => 
   throwsCode(() => pdf.placeImage(0, new Uint8Array([1, 2, 3]), [0, 0, 1, 1]), "unsupported");
 });
 
+test("addFont and drawText write wrapped text that extracts (#138)", () => {
+  const data = (name) => readFileSync(new URL(`../../core/tests/data/${name}`, import.meta.url));
+  using pdf = Pdf.open(corpus("classic.pdf"));
+  const latin = pdf.addFont(data("text-latin.ttf"));
+  const cjk = pdf.addFont(new Uint8Array(data("text-cjk.ttc")).buffer, { index: 1 });
+  assert.deepEqual(
+    pdf.drawText(0, "Привет, Ωμέγα", [20, 20, 400, 60], { font: latin, size: 14, color: [0, 0, 1] }),
+    { lines: 1, fits: true, missing: 0 },
+  );
+  assert.deepEqual(pdf.drawText(0, "日本語です。𠮟Ж", [20, 80, 400, 120], { font: cjk, align: "center" }),
+    { lines: 1, fits: true, missing: 1 });
+  const r = pdf.drawText(0, "one two three four five six seven", [20, 140, 70, 160], { font: "Times-Bold", lineHeight: 1 });
+  assert.equal(r.fits, false);
+  using again = Pdf.open(pdf.save(), { strict: true });
+  const text = again.pageText(0);
+  assert.ok(text.includes("Привет, Ωμέγα"), text);
+  assert.ok(text.includes("日本語です。𠮟"), text);
+  assert.ok(text.includes("one"), text);
+
+  throwsCode(() => pdf.addFont(new Uint8Array([1, 2, 3])), "unsupported");
+  throwsCode(() => pdf.addFont(data("text-cjk.ttf"), { index: 1 }), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { font: "Symbol" }), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { font: { font: 99 } }), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { font: 0 }), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { align: "justify" }), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, "x", [0, 0, 10]), "invalid-argument");
+  throwsCode(() => pdf.drawText(0, 5, [0, 0, 10, 10]), "invalid-argument");
+});
+
 test("pageText dehyphenate joins words broken across lines (D106)", () => {
   const content = "BT /F1 10 Tf 20 150 Td (an exam-) Tj 0 -12 Td (ple. See-) Tj 0 -12 Td (Also) Tj ET";
   using pdf = Pdf.open(buildPdf([
