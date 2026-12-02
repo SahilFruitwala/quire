@@ -1856,10 +1856,11 @@ impl RawPdf {
     /// The lossy image work of a save with these image options, as jobs
     /// to run anywhere with [`run_image_job`] (#54).
     #[wasm_bindgen(js_name = imageJobs)]
-    pub fn image_jobs(&self, image_quality: u8, max_dpi: u32) -> RawImageJobs {
+    pub fn image_jobs(&self, image_quality: u8, max_dpi: u32, grayscale: bool) -> RawImageJobs {
         let io = ImageOptions {
             quality: image_quality,
             max_dpi: (max_dpi > 0).then_some(max_dpi),
+            grayscale,
         };
         let jobs = self.doc.image_jobs(&io);
         let results = vec![None; jobs.len()];
@@ -1881,6 +1882,7 @@ impl RawPdf {
         recompress_flate: bool,
         image_quality: u8,
         max_dpi: u32,
+        grayscale: bool,
         subset_fonts: bool,
         trim_vectors: bool,
         jobs: &RawImageJobs,
@@ -1896,6 +1898,7 @@ impl RawPdf {
             images: Some(ImageOptions {
                 quality: image_quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
+                grayscale,
             }),
             subset_fonts,
             trim_vectors,
@@ -1921,7 +1924,8 @@ impl RawPdf {
     /// size, then `sink.write(chunk)` in order. Each chunk is a view into
     /// WASM memory, valid only during the call. `image_quality` enables
     /// lossy image recompression (D23); `max_dpi` 0 keeps every image's
-    /// pixel size. Returns the size.
+    /// pixel size; `grayscale` converts colour images to gray (D134).
+    /// Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -1931,6 +1935,7 @@ impl RawPdf {
         recompress_flate: bool,
         image_quality: Option<u8>,
         max_dpi: u32,
+        grayscale: bool,
         incremental: bool,
         subset_fonts: bool,
         trim_vectors: bool,
@@ -1946,6 +1951,7 @@ impl RawPdf {
             images: image_quality.map(|quality| ImageOptions {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
+                grayscale,
             }),
             incremental,
             subset_fonts,

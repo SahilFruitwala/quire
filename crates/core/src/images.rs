@@ -11,6 +11,10 @@
 //! single DCTDecode or FlateDecode filter and no colour-key `/Mask` or
 //! `/Matte` (D23, D36). Bilevel images (1-bit gray and image masks) are
 //! re-encoded losslessly as CCITT G4 instead, never resampled.
+//!
+//! With [`ImageOptions::grayscale`], the colour images among those become
+//! DeviceGray (D134): photos as gray JPEGs, line art and palettes
+//! losslessly.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +31,9 @@ pub struct ImageOptions {
     /// Downsample images drawn at more than this resolution (pixels per
     /// inch on the page). `None` keeps every image's pixel size.
     pub max_dpi: Option<u32>,
+    /// Convert the RGB, CMYK and Indexed images this pass handles to
+    /// DeviceGray (D134).
+    pub grayscale: bool,
 }
 
 impl Default for ImageOptions {
@@ -34,6 +41,7 @@ impl Default for ImageOptions {
         ImageOptions {
             quality: 75,
             max_dpi: Some(150),
+            grayscale: false,
         }
     }
 }
@@ -384,6 +392,9 @@ pub(crate) enum Job {
     /// Re-encode decoded samples (`FlateDecode`): direct `comps`-channel
     /// samples, or packed `/Indexed` indices with their lookup table.
     Raw(Pixels, Option<Vec<u8>>, Vec<u8>),
+    /// Convert an `/Indexed` lookup table of `comps`-component colours to
+    /// gray; the indices stay as they are (D134).
+    Palette { comps: usize, lookup: Vec<u8> },
     /// Re-encode decoded 1-bit samples as CCITT G4 when smaller than
     /// `keep_below` bytes.
     Bilevel {
@@ -408,14 +419,38 @@ pub(crate) struct Pixels {
     quality: u8,
     /// The new data is kept only when smaller than this many bytes.
     keep_below: f64,
+    /// Convert to one gray channel before resampling (D134).
+    gray: bool,
+    /// Line art, with `gray`: written as lossless gray Flate, never JPEG.
+    lossless: bool,
+    /// `/Decode` pairs applied before a gray conversion of CMYK (identity
+    /// otherwise; colour output keeps `/Decode` in the dictionary).
+    decode: [f32; 8],
 }
+
+/// `/Decode` for four components that maps samples as they are.
+const NO_DECODE: [f32; 8] = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
 
 /// What [`run`] produced.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Outcome {
     Keep,
-    Jpeg { w: usize, h: usize, data: Vec<u8> },
+    /// A JPEG, gray (DeviceGray, 8-bit) when `gray`.
+    Jpeg {
+        w: usize,
+        h: usize,
+        gray: bool,
+        data: Vec<u8>,
+    },
     G4(Vec<u8>),
+    /// 8-bit DeviceGray samples, zlib-compressed.
+    Flate {
+        w: usize,
+        h: usize,
+        data: Vec<u8>,
+    },
+    /// A gray lookup table for the image's `/Indexed` space; its data stays.
+    Palette(Vec<u8>),
 }
 
 /// Re-encode a bilevel image (1-bit gray or an image mask) as CCITT G4,
@@ -483,6 +518,12 @@ pub(crate) fn prepare(
     if d.get(b"Decode").is_some() && (comps != 4 || ix.is_some()) {
         return None;
     }
+    let gray = opts.grayscale && comps > 1;
+    // A gray conversion applies CMYK's /Decode itself and drops it.
+    let decode = match d.get(b"Decode") {
+        Some(o) if gray => decode_pairs(doc, o)?,
+        _ => NO_DECODE,
+    };
     let bpc = bpc?;
     match &ix {
         Some(_) if matches!(bpc, 1 | 2 | 4 | 8) => {}
@@ -516,12 +557,16 @@ pub(crate) fn prepare(
         }
     }
     let resized = (tw, th) != (w, h);
-    let keep_below = if resized || !is_jpeg {
+    let keep_below = if gray && is_jpeg {
+        // Every converted image is written gray, so a document comes out
+        // all gray (D134).
+        f64::INFINITY
+    } else if resized || !is_jpeg {
         raw.len() as f64
     } else {
         raw.len() as f64 * (1.0 - MIN_JPEG_SAVING)
     };
-    let px = Pixels {
+    let mut px = Pixels {
         w,
         h,
         comps,
@@ -530,6 +575,9 @@ pub(crate) fn prepare(
         th,
         quality: opts.quality.clamp(1, 100),
         keep_below,
+        gray,
+        lossless: false,
+        decode,
     };
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
@@ -545,10 +593,17 @@ pub(crate) fn prepare(
                 Some(_) => (w.checked_mul(bpc)?.checked_add(7)? / 8).checked_mul(h)?,
                 None => samples,
             };
-            if (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64 {
+            // Line art stays exact: kept, or with `gray` converted
+            // losslessly at its own size.
+            let line_art = (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64;
+            if line_art && !gray {
                 return None;
             }
             match ix {
+                Some(ix) if line_art => Some(Job::Palette {
+                    comps,
+                    lookup: ix.lookup,
+                }),
                 Some(ix) => Some(Job::Raw(px, Some(ix.lookup), data)),
                 None => {
                     if data.len() < samples {
@@ -556,11 +611,88 @@ pub(crate) fn prepare(
                     }
                     let mut data = data;
                     data.truncate(samples);
+                    if line_art {
+                        (px.tw, px.th, px.lossless) = (w, h, true);
+                    }
                     Some(Job::Raw(px, None, data))
                 }
             }
         }
         _ => None,
+    }
+}
+
+/// A four-component `/Decode` array as pairs, or `None` when malformed.
+fn decode_pairs(doc: &Document, o: &Object) -> Option<[f32; 8]> {
+    let Object::Array(a) = doc.resolve(o).ok()? else {
+        return None;
+    };
+    let v: Vec<f32> = a.iter().filter_map(num).map(|v| v as f32).collect();
+    (v.len() == 8 && a.len() == 8).then(|| {
+        let mut out = NO_DECODE;
+        out.copy_from_slice(&v);
+        out
+    })
+}
+
+/// Rec. 601 luma of 8-bit RGB, the weights a JPEG's Y channel uses.
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    // At most 255 000 + 500: no overflow.
+    let y = 299u32
+        .saturating_mul(u32::from(r))
+        .saturating_add(587u32.saturating_mul(u32::from(g)))
+        .saturating_add(114u32.saturating_mul(u32::from(b)))
+        .saturating_add(500);
+    u8::try_from(y / 1000).unwrap_or(u8::MAX)
+}
+
+/// Gray of an 8-bit CMYK sample after `/Decode`, through the renderer's
+/// DeviceCMYK conversion, so it matches how Quire draws the colour.
+fn cmyk_gray(px: [u8; 4], decode: &[f32; 8]) -> u8 {
+    let mut v = [0.0f64; 4];
+    for ((out, s), pair) in v.iter_mut().zip(px).zip(decode.as_chunks::<2>().0) {
+        let [lo, hi] = pair.map(f64::from);
+        *out = (lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0);
+    }
+    let [c, m, y, k] = v;
+    let [r, g, b] = crate::render::colour::cmyk_to_srgb(c, m, y, k);
+    let y = (0.299 * r + 0.587 * g + 0.114 * b) * 255.0;
+    y.round().clamp(0.0, 255.0) as u8
+}
+
+/// One gray sample per pixel of `comps`-component samples (3 or 4).
+fn to_gray(px: &[u8], comps: usize, decode: &[f32; 8]) -> Vec<u8> {
+    match comps {
+        3 => px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| luma(r, g, b))
+            .collect(),
+        4 => {
+            // Flat colours repeat: a small direct-mapped cache saves most
+            // of the conversions. Every slot starts as pixel 0 with its
+            // real gray, so no key can hit an empty entry.
+            let mut cache = vec![(0u32, cmyk_gray([0; 4], decode)); 4096];
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| {
+                    let key = u32::from_be_bytes(p);
+                    let slot = (key.wrapping_mul(0x9E37_79B1) >> 20) as usize;
+                    match cache.get_mut(slot) {
+                        Some((k, g)) if *k == key => *g,
+                        Some(e) => {
+                            let g = cmyk_gray(p, decode);
+                            *e = (key, g);
+                            g
+                        }
+                        None => cmyk_gray(p, decode),
+                    }
+                })
+                .collect()
+        }
+        _ => px.to_vec(),
     }
 }
 
@@ -581,6 +713,12 @@ fn run_inner(job: &Job) -> Option<Outcome> {
             let g4 = crate::ccitt::encode_g4(data, *w, *h)?;
             return (g4.len() < *keep_below).then_some(Outcome::G4(g4));
         }
+        Job::Palette { comps, lookup } => {
+            let usable = lookup.len().checked_div(*comps)?.checked_mul(*comps)?;
+            let table = lookup.get(..usable)?;
+            return Some(Outcome::Palette(to_gray(table, *comps, &NO_DECODE)));
+        }
+        Job::Jpeg(p, raw) if p.gray && p.comps == 3 => (p, decode_jpeg_luma(raw, p.w, p.h)?),
         Job::Jpeg(p, raw) => (p, decode_jpeg(raw, p.w, p.h, p.comps)?),
         Job::Raw(p, Some(lookup), data) => {
             let ix = Indexed {
@@ -592,18 +730,51 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         }
         Job::Raw(p, None, data) => (p, data.clone()),
     };
+    // Gray before resampling: CMYK's conversion isn't linear.
+    let (pixels, comps) = match p.gray {
+        true if pixels.len() == p.w.checked_mul(p.h)? => (pixels, 1),
+        true => (to_gray(&pixels, p.comps, &p.decode), 1),
+        false => (pixels, p.comps),
+    };
     let pixels = if (p.tw, p.th) != (p.w, p.h) {
-        downsample(&pixels, p.w, p.h, p.comps, p.tw, p.th)
+        downsample(&pixels, p.w, p.h, comps, p.tw, p.th)
     } else {
         pixels
     };
-    let jpeg = encode_jpeg(&pixels, p.tw, p.th, p.comps, p.quality)?;
-    if jpeg.len() as f64 >= p.keep_below {
+    let (w, h, gray) = (p.tw, p.th, p.gray);
+    let flate = |px: &[u8]| Outcome::Flate {
+        w,
+        h,
+        data: crate::flate::deflate_zlib(px),
+    };
+    if p.lossless {
+        return Some(flate(&pixels));
+    }
+    let jpeg = encode_jpeg(&pixels, w, h, comps, p.quality)?;
+    if gray && !matches!(job, Job::Jpeg(..)) {
+        // A Flate or Indexed source: the smaller of the gray JPEG and the
+        // lossless gray (a gray palette keeps the data's size).
+        let lossless = match job {
+            Job::Raw(_, Some(lookup), _) => run_inner(&Job::Palette {
+                comps: p.comps,
+                lookup: lookup.clone(),
+            })?,
+            _ => flate(&pixels),
+        };
+        let lossless_len = match &lossless {
+            Outcome::Flate { data, .. } => data.len() as f64,
+            _ => p.keep_below,
+        };
+        if jpeg.len() as f64 >= lossless_len {
+            return Some(lossless);
+        }
+    } else if jpeg.len() as f64 >= p.keep_below {
         return Some(Outcome::Keep);
     }
     Some(Outcome::Jpeg {
-        w: p.tw,
-        h: p.th,
+        w,
+        h,
+        gray,
         data: jpeg,
     })
 }
@@ -632,20 +803,66 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
             nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
             Some((nd, g4))
         }
-        Outcome::Jpeg { w, h, data } => {
+        Outcome::Jpeg { w, h, gray, data } => {
             let mut nd = d.clone();
             nd.remove(b"DecodeParms");
             nd.remove(b"DP");
             nd.insert(Name::from("Filter"), Object::Name(Name::from("DCTDecode")));
             nd.insert(Name::from("Width"), int(w));
             nd.insert(Name::from("Height"), int(h));
-            if let Some(ix) = indexed(doc, d.get(b"ColorSpace")) {
+            if gray {
+                set_gray(&mut nd);
+            } else if let Some(ix) = indexed(doc, d.get(b"ColorSpace")) {
                 nd.insert(Name::from("ColorSpace"), ix.base);
                 nd.insert(Name::from("BitsPerComponent"), int(8));
             }
             Some((nd, data))
         }
+        Outcome::Flate { w, h, data } => {
+            let mut nd = d.clone();
+            nd.remove(b"DecodeParms");
+            nd.remove(b"DP");
+            nd.insert(
+                Name::from("Filter"),
+                Object::Name(Name::from("FlateDecode")),
+            );
+            nd.insert(Name::from("Width"), int(w));
+            nd.insert(Name::from("Height"), int(h));
+            set_gray(&mut nd);
+            Some((nd, data))
+        }
+        Outcome::Palette(lookup) => {
+            let Some(Object::Array(cs)) = d.get(b"ColorSpace").and_then(|o| doc.resolve(o).ok())
+            else {
+                return None;
+            };
+            let hival = cs.get(2)?.clone();
+            let mut nd = d.clone();
+            nd.insert(
+                Name::from("ColorSpace"),
+                Object::Array(vec![
+                    Object::Name(Name::from("Indexed")),
+                    Object::Name(Name::from("DeviceGray")),
+                    hival,
+                    Object::String(crate::object::PdfString {
+                        bytes: lookup,
+                        hex: true,
+                    }),
+                ]),
+            );
+            Some((nd, doc.raw(s).ok()?.to_vec()))
+        }
     }
+}
+
+/// DeviceGray, 8 bits, no `/Decode` (a gray conversion applied it).
+fn set_gray(nd: &mut Dict) {
+    nd.insert(
+        Name::from("ColorSpace"),
+        Object::Name(Name::from("DeviceGray")),
+    );
+    nd.insert(Name::from("BitsPerComponent"), int(8));
+    nd.remove(b"Decode");
 }
 
 /// Recompress one image stream. Returns the new dictionary (without
@@ -664,7 +881,7 @@ pub(crate) fn recompress(
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
 // little-endian u32 sizes, then the data. Malformed input decodes to None.
 
-const JOB_TAG: [u8; 3] = *b"QJ1";
+const JOB_TAG: [u8; 3] = *b"QJ2";
 
 fn put(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
@@ -701,6 +918,10 @@ impl Job {
             }
             out.push(p.quality);
             out.extend_from_slice(&p.keep_below.to_le_bytes());
+            out.push(u8::from(p.gray) | u8::from(p.lossless) << 1);
+            for v in p.decode {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         };
         let blob = |out: &mut Vec<u8>, b: &[u8]| {
             put(out, b.len());
@@ -718,6 +939,11 @@ impl Job {
                 out.push(u8::from(lookup.is_some()));
                 blob(&mut out, lookup.as_deref().unwrap_or_default());
                 blob(&mut out, data);
+            }
+            Job::Palette { comps, lookup } => {
+                out.push(3);
+                put(&mut out, *comps);
+                blob(&mut out, lookup);
             }
             Job::Bilevel {
                 w,
@@ -752,6 +978,14 @@ impl Job {
             );
             let quality = r.byte()?;
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            let flags = r.byte()?;
+            if flags > 3 {
+                return None;
+            }
+            let mut decode = NO_DECODE;
+            for v in &mut decode {
+                *v = f32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            }
             Some(Pixels {
                 w,
                 h,
@@ -761,6 +995,9 @@ impl Job {
                 th,
                 quality,
                 keep_below,
+                gray: flags & 1 != 0,
+                lossless: flags & 2 != 0,
+                decode,
             })
         };
         let job = match kind {
@@ -780,6 +1017,10 @@ impl Job {
                 keep_below: r.size()?,
                 data: r.bytes()?,
             },
+            3 => Job::Palette {
+                comps: r.size()?,
+                lookup: r.bytes()?,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(job)
@@ -792,14 +1033,25 @@ impl Outcome {
         let mut out = Vec::new();
         match self {
             Outcome::Keep => out.push(0),
-            Outcome::Jpeg { w, h, data } => {
+            Outcome::Jpeg { w, h, gray, data } => {
                 out.push(1);
                 put(&mut out, *w);
                 put(&mut out, *h);
+                out.push(u8::from(*gray));
                 out.extend_from_slice(data);
             }
             Outcome::G4(data) => {
                 out.push(2);
+                out.extend_from_slice(data);
+            }
+            Outcome::Flate { w, h, data } => {
+                out.push(3);
+                put(&mut out, *w);
+                put(&mut out, *h);
+                out.extend_from_slice(data);
+            }
+            Outcome::Palette(data) => {
+                out.push(4);
                 out.extend_from_slice(data);
             }
         }
@@ -812,13 +1064,28 @@ impl Outcome {
             0 if r.0.is_empty() => Outcome::Keep,
             1 => {
                 let (w, h) = (r.size()?, r.size()?);
+                let gray = match r.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
                 Outcome::Jpeg {
+                    w,
+                    h,
+                    gray,
+                    data: r.0.to_vec(),
+                }
+            }
+            2 => Outcome::G4(r.0.to_vec()),
+            3 => {
+                let (w, h) = (r.size()?, r.size()?);
+                Outcome::Flate {
                     w,
                     h,
                     data: r.0.to_vec(),
                 }
             }
-            2 => Outcome::G4(r.0.to_vec()),
+            4 => Outcome::Palette(r.0.to_vec()),
             _ => return None,
         })
     }
@@ -975,6 +1242,32 @@ pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Optio
     }
     let px = dec.decode().ok()?;
     (px.len() == w.checked_mul(h)?.checked_mul(comps)?).then_some(px)
+}
+
+/// A colour JPEG's gray: the Y channel of YCbCr data (Rec. 601 luma,
+/// which is what [`luma`] computes); RGB-stored data is decoded and
+/// converted.
+fn decode_jpeg_luma(raw: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+    let probe = DecoderOptions::default()
+        .set_max_width(w.max(1))
+        .set_max_height(h.max(1));
+    let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), probe);
+    dec.decode_headers().ok()?;
+    if dec.input_colorspace()? != ColorSpace::YCbCr {
+        let rgb = decode_jpeg(raw, w, h, 3)?;
+        return Some(to_gray(&rgb, 3, &NO_DECODE));
+    }
+    let info = dec.info()?;
+    if usize::from(info.width) != w || usize::from(info.height) != h {
+        return None;
+    }
+    let opts = probe.jpeg_set_out_colorspace(ColorSpace::Luma);
+    let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
+    let px = dec.decode().ok()?;
+    (px.len() == w.checked_mul(h)?).then_some(px)
 }
 
 pub(crate) fn encode_jpeg(
@@ -1149,6 +1442,9 @@ mod tests {
             th: 1,
             quality: 70,
             keep_below: 1e9,
+            gray: false,
+            lossless: false,
+            decode: NO_DECODE,
         }
     }
 
@@ -1184,8 +1480,15 @@ mod tests {
             Outcome::Jpeg {
                 w: 3,
                 h: 4,
+                gray: true,
                 data: vec![9; 10],
             },
+            Outcome::Flate {
+                w: 5,
+                h: 6,
+                data: vec![1; 4],
+            },
+            Outcome::Palette(vec![0, 128, 255]),
         ] {
             assert_eq!(Outcome::decode(&out.encode()), Some(out));
         }
@@ -1267,6 +1570,29 @@ mod tests {
         assert_eq!(
             downsample(&[10, 20, 30, 30, 40, 50], 2, 1, 3, 1, 1),
             vec![20, 30, 40]
+        );
+    }
+
+    #[test]
+    fn cmyk_gray_follows_decode_and_the_cache_never_misreads() {
+        let inv = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        // Stored 255 with an inverting /Decode is no ink: white.
+        assert_eq!(cmyk_gray([255; 4], &inv), 255);
+        assert!(cmyk_gray([255, 255, 255, 0], &inv) < 64, "K is near black");
+        // Every key, including 0 and u32::MAX, converts as it would uncached.
+        let px = [
+            0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 10, 20, 30, 40, 255, 255, 255, 255,
+        ];
+        let want: Vec<u8> = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&p| cmyk_gray(p, &NO_DECODE))
+            .collect();
+        assert_eq!(to_gray(&px, 4, &NO_DECODE), want);
+        assert_eq!(
+            to_gray(&[255, 0, 0, 0, 255, 0], 3, &NO_DECODE),
+            vec![76, 150]
         );
     }
 
