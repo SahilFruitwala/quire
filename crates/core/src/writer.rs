@@ -41,6 +41,11 @@ pub struct SaveOptions {
     /// `max_dpi` and re-encode them as JPEG. `None` (the default) never
     /// changes image data.
     pub images: Option<crate::images::ImageOptions>,
+    /// Trim vector precision (#108, D133): round numbers in page content
+    /// streams to the fewest decimals that keep what they position within
+    /// [`crate::vectors::DEFAULT_TOLERANCE`] on the page. Off by default.
+    /// Cannot be combined with `incremental`.
+    pub trim_vectors: bool,
     /// Incremental update (D29): keep the original bytes and append only
     /// changed and new objects with a new cross-reference section. Ignores
     /// `xref_stream` (the section matches the file's last one) and cannot
@@ -66,6 +71,7 @@ impl Default for SaveOptions {
             compress_level: DEFAULT_COMPRESS_LEVEL,
             recompress_flate: true,
             images: None,
+            trim_vectors: false,
             incremental: false,
             subset_fonts: false,
             encrypt: None,
@@ -116,10 +122,10 @@ impl Document {
                     "an incremental save cannot encrypt",
                 ));
             }
-            if opts.compress || opts.images.is_some() {
+            if opts.compress || opts.images.is_some() || opts.trim_vectors {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    "an incremental save cannot compress or recompress images",
+                    "an incremental save cannot compress, recompress images or trim vectors",
                 ));
             }
             return self.save_incremental(sink);
@@ -162,6 +168,11 @@ impl Document {
             Some(_) => crate::images::placements(self),
             None => Default::default(),
         };
+        let trimmed = if opts.trim_vectors {
+            crate::vectors::plan(self, crate::vectors::DEFAULT_TOLERANCE)
+        } else {
+            HashMap::new()
+        };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = match fonts.objects.get(&id) {
@@ -182,12 +193,23 @@ impl Document {
                             .and_then(|raw| crate::images::recompress(self, s, raw, *place, io)),
                         _ => None,
                     };
-                    let (dict, data) = match lossy {
-                        Some((mut dict, jpeg)) => {
+                    let (dict, data) = match (lossy, trimmed.get(&id)) {
+                        (Some((mut dict, jpeg)), _) => {
                             dict.insert(Name::from("Length"), int(jpeg.len()));
                             (dict, Cow::Owned(jpeg))
                         }
-                        None => self.prepare_stream(s, level, opts.recompress_flate)?,
+                        // Kept only when smaller encoded too: the input may
+                        // be deflated harder than `level` (#108).
+                        (None, Some(content)) => {
+                            let trimmed = trimmed_stream(s, content, level);
+                            let plain = self.prepare_stream(s, level, opts.recompress_flate)?;
+                            if trimmed.1.len() < plain.1.len() {
+                                trimmed
+                            } else {
+                                plain
+                            }
+                        }
+                        (None, None) => self.prepare_stream(s, level, opts.recompress_flate)?,
                     };
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
@@ -633,6 +655,41 @@ fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
         write_obj(out, v, map);
     }
     out.extend_from_slice(b">>");
+}
+
+/// A content stream with new decoded content (#108), encoded as the save
+/// would encode it: Flate at `level`, or, without compress, left unfiltered
+/// when the input was (a plain save copies such streams as they are) and
+/// Flate at zlib's default otherwise. Its other filters are dropped.
+fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'static, [u8]>) {
+    let mut dict = s.dict.clone();
+    let unfiltered = s
+        .dict
+        .get(b"Filter")
+        .is_none_or(|f| matches!(f, Object::Null));
+    for k in [
+        &b"Filter"[..],
+        b"DecodeParms",
+        b"DP",
+        b"F",
+        b"FFilter",
+        b"FDecodeParms",
+    ] {
+        dict.remove(k);
+    }
+    let data = match level {
+        Some(level) => crate::flate::deflate_zlib_at(content, level),
+        None if unfiltered => content.to_vec(),
+        None => crate::flate::deflate_zlib(content),
+    };
+    if level.is_some() || !unfiltered {
+        dict.insert(
+            Name::from("Filter"),
+            Object::Name(Name::from("FlateDecode")),
+        );
+    }
+    dict.insert(Name::from("Length"), int(data.len()));
+    (dict, Cow::Owned(data))
 }
 
 /// Reals in plain decimal notation (PDF has no exponent form).

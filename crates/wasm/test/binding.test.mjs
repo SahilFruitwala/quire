@@ -940,6 +940,36 @@ test("compress keeps fonts by default; subsetFonts: true subsets them (D41)", ()
   assert.equal(compress(form, { subsetFonts: true }).bytes.length, compress(form).bytes.length);
 });
 
+test("trimVectors rounds page content numbers; incremental refuses it (D133)", () => {
+  let body = "";
+  for (let i = 0; i < 200; i++) body += `${(i * 1.234567).toFixed(6)} ${(i * 2.345678).toFixed(6)} ${(10.123456).toFixed(6)} ${(10.654321).toFixed(6)} re\n`;
+  body += "f\n";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R>>",
+    `<</Length ${body.length}>>\nstream\n${body}\nendstream`,
+  ]);
+  const plain = compress(input).bytes;
+  const trimmed = compress(input, { trimVectors: true }).bytes;
+  assert.ok(trimmed.length < plain.length * 0.9, `${trimmed.length} vs ${plain.length}`);
+  using pdf = Pdf.open(input);
+  assert.equal(pdf.save({ compress: true, trimVectors: true }).length, trimmed.length);
+  assert.equal(pdf.save({ compress: true, trimVectors: false }).length, plain.length);
+  // Drawn the same: the rectangles moved by at most 0.005 pt.
+  using a = Pdf.open(plain, { strict: true });
+  using b = Pdf.open(trimmed, { strict: true });
+  const [x, y] = [a.renderPage(0, { scale: 1 }), b.renderPage(0, { scale: 1 })];
+  let worst = 0;
+  for (let i = 0; i < x.data.length; i++) worst = Math.max(worst, Math.abs(x.data[i] - y.data[i]));
+  assert.ok(worst <= 8, `largest channel difference ${worst}`);
+  // Merge passes it on.
+  assert.ok(merge([input], { compress: true, trimVectors: true }).bytes.length < merge([input], { compress: true }).bytes.length);
+  throwsCode(() => pdf.save({ trimVectors: "yes" }), "invalid-argument");
+  throwsCode(() => pdf.save({ incremental: true, trimVectors: true }), "invalid-argument");
+  throwsCode(() => compress(input, { trimVectors: 1 }), "invalid-argument");
+});
+
 test("rotate and delete pages in place (D42)", () => {
   const orig = buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

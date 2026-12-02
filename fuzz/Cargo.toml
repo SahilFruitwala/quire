@@ -88,3 +88,9 @@ doc = false
 # The vendored zune-jpeg with scaled decoding (D90), as in the main workspace.
 [patch.crates-io]
 zune-jpeg = { path = "../vendor/zune-jpeg" }
+
+[[bin]]
+name = "vectors"
+path = "fuzz_targets/vectors.rs"
+test = false
+doc = false

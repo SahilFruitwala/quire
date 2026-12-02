@@ -99,7 +99,8 @@ await writeFile("out.pdf", pdf.save());
 | `compress` | Lossless recompression and duplicate-object merging |
 | `subsetFonts` | With `compress`: subset embedded TrueType fonts |
 | `images` | Lossy image recompression (see [Compress](#compress)) |
-| `incremental` | Append changes and keep the original bytes (keeps existing signatures valid). Cannot combine with `compress` or `images` |
+| `trimVectors` | Round page content numbers to what can be seen (see [Compress](#compress)) |
+| `incremental` | Append changes and keep the original bytes (keeps existing signatures valid). Cannot combine with `compress`, `images` or `trimVectors` |
 
 To write without building the whole file in memory, use `saveTo` with a synchronous sink; it returns the size:
 
@@ -204,12 +205,17 @@ pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as t
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
 pdf.save({ compress: true, images: true });   // same defaults
 
+// Vector precision: round path coordinates and text positions to 0.01 pt
+pdf.save({ compress: true, trimVectors: true });
+
 // One-shot, from bytes
 import { compress, compressAsync } from "@sahilfruitwala/quire";
-const { bytes, warnings } = compress(input, { images: true, subsetFonts: true });
+const { bytes, warnings } = compress(input, { images: true, subsetFonts: true, trimVectors: true });
 ```
 
 The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output. `recompressFlate: false` leaves streams that are already Flate-compressed untouched, as MuPDF does. On tier C it took 58% less time than level 6, for 0.6% larger output (still 4.9% smaller than MuPDF's), and it is much faster on files with weakly compressed images.
+
+`trimVectors` rounds numbers in page content streams (path coordinates, line widths, text positions and kerning) to the fewest decimals that keep what they position within 0.01 pt on the page, through the page's transforms. Relative text moves carry their rounding into the next one, so lines and columns don't drift. Dashed strokes, and strokes with a segment short enough to turn when rounded, are kept exact, and so are colours, `cm` and text spacing. Form XObjects and annotations aren't touched. It pays off on documents written with many decimals (charts, CAD exports, some LaTeX and web-to-PDF output): see D133 for measurements.
 
 Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
