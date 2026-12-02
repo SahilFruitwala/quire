@@ -589,19 +589,14 @@ pub(crate) fn prepare(
                 return None; // ColorTransform overrides
             }
             // A gray copy is always written, so it shouldn't spend more
-            // bits than the source did. At its own size, each entry of its
-            // table is the coarser of the source's and the standard one at
-            // `quality`: where the source's is coarser its coefficients
-            // carry over almost unchanged. Resized, no higher quality than
-            // the source's.
-            if gray && !resized {
+            // bits than the source did. At the source's size, each entry
+            // of its table is the coarser of the source's and the standard
+            // one at `quality`: where the source's is coarser, its
+            // coefficients carry over almost unchanged. A resized copy is
+            // kept only when smaller than that same-size one, as the
+            // colour pass keeps a resize only when it pays.
+            if gray {
                 px.table = luma_table(raw).map(|t| coarser(&t, px.quality));
-            }
-            if gray
-                && px.table.is_none()
-                && let Some(q) = jpeg_quality(raw)
-            {
-                px.quality = px.quality.min(q);
             }
             Some(Job::Jpeg(px, raw.to_vec()))
         }
@@ -755,11 +750,10 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         true => (to_gray(&pixels, p.comps, &p.decode), 1),
         false => (pixels, p.comps),
     };
-    let pixels = if (p.tw, p.th) != (p.w, p.h) {
-        downsample(&pixels, p.w, p.h, comps, p.tw, p.th)
-    } else {
-        pixels
-    };
+    let full = pixels;
+    let resized = (p.tw, p.th) != (p.w, p.h);
+    let small = resized.then(|| downsample(&full, p.w, p.h, comps, p.tw, p.th));
+    let pixels = small.as_deref().unwrap_or(&full);
     let (w, h, gray) = (p.tw, p.th, p.gray);
     let flate = |px: &[u8]| Outcome::Flate {
         w,
@@ -767,13 +761,27 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         data: crate::flate::deflate_zlib(px),
     };
     if p.lossless {
-        return Some(flate(&pixels));
+        return Some(flate(pixels));
     }
+    let table = if resized { None } else { p.table.as_ref() };
     let jpeg = if gray {
-        encode_gray_jpeg(&pixels, w, h, p.quality, p.table.as_ref())?
+        encode_gray_jpeg(pixels, w, h, p.quality, table)?
     } else {
-        encode_jpeg(&pixels, w, h, comps, p.quality)?
+        encode_jpeg(pixels, w, h, comps, p.quality)?
     };
+    if gray
+        && resized
+        && let (Job::Jpeg(..), Some(t)) = (job, p.table.as_ref())
+        && let Some(same) = encode_gray_jpeg(&full, p.w, p.h, p.quality, Some(t))
+        && same.len() < jpeg.len()
+    {
+        return Some(Outcome::Jpeg {
+            w: p.w,
+            h: p.h,
+            gray,
+            data: same,
+        });
+    }
     if gray && !matches!(job, Job::Jpeg(..)) {
         // A Flate or Indexed source: the smaller of the gray JPEG and the
         // lossless gray (a gray palette keeps the data's size).
@@ -782,7 +790,7 @@ fn run_inner(job: &Job) -> Option<Outcome> {
                 comps: p.comps,
                 lookup: lookup.clone(),
             })?,
-            _ => flate(&pixels),
+            _ => flate(pixels),
         };
         let lossless_len = match &lossless {
             Outcome::Flate { data, .. } => data.len() as f64,
@@ -1335,38 +1343,6 @@ fn coarser(source: &[u16; 64], quality: u8) -> [u16; 64] {
     out
 }
 
-/// Estimated IJG quality (1–100) of a JPEG, from how its luminance table
-/// scales the standard one. `None` without one.
-pub(crate) fn jpeg_quality(raw: &[u8]) -> Option<u8> {
-    let (values, wide) = dqt_luma(raw)?;
-    // IJG: table = std × scale / 100, scale = 200 − 2q (q ≥ 50) or
-    // 5000 / q, each entry clamped to 1..=255 (8-bit tables): clamped
-    // entries say nothing.
-    let top = if wide { u16::MAX } else { 255 };
-    let (mut sum, mut std) = (0u32, 0u32);
-    for (&v, &s) in values.iter().zip(&STD_LUMA) {
-        if v > 1 && v < top {
-            sum = sum.saturating_add(u32::from(v));
-            std = std.saturating_add(u32::from(s));
-        }
-    }
-    if std == 0 {
-        // Every entry clamped: all 1 is quality 100.
-        return Some(if values.iter().all(|&v| v <= 1) {
-            100
-        } else {
-            1
-        });
-    }
-    let scale = f64::from(sum) * 100.0 / f64::from(std);
-    let q = if scale <= 100.0 {
-        (200.0 - scale) / 2.0
-    } else {
-        5000.0 / scale
-    };
-    Some(q.round().clamp(1.0, 100.0) as u8)
-}
-
 /// A gray JPEG for the grayscale conversion (D134): `table` (natural order)
 /// or the standard table at `quality`, with optimised Huffman tables.
 fn encode_gray_jpeg(
@@ -1776,26 +1752,20 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_quality_is_read_back_from_the_tables() {
+    fn source_tables_are_read_back_and_reused() {
         let px: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 256) as u8).collect();
-        for q in [10u8, 30, 50, 75, 90] {
-            let j = encode_jpeg(&px, 32, 32, 1, q).unwrap();
-            let got = jpeg_quality(&j).unwrap();
-            assert!(got.abs_diff(q) <= 2, "quality {q} read as {got}");
-        }
-        assert_eq!(jpeg_quality(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        assert_eq!(luma_table(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        assert_eq!(luma_table(b"not a jpeg"), None);
         // The table read back in natural order re-encodes to the same table.
         let j = encode_jpeg(&px, 32, 32, 1, 60).unwrap();
         let t = luma_table(&j).unwrap();
         let again = encode_gray_jpeg(&px, 32, 32, 90, Some(&t)).unwrap();
         assert_eq!(luma_table(&again), Some(t));
-        assert_eq!(jpeg_quality(&again), Some(60));
         // The coarser of a quality-60 source and quality 75 is the source;
         // of the source and quality 40, quality 40's table.
         assert_eq!(coarser(&t, 75), t);
         let q40 = luma_table(&encode_jpeg(&px, 32, 32, 1, 40).unwrap()).unwrap();
         assert_eq!(coarser(&t, 40), q40);
-        assert_eq!(jpeg_quality(b"not a jpeg"), None);
     }
 
     #[test]
