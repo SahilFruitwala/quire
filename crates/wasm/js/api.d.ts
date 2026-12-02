@@ -140,6 +140,15 @@ export interface ImageOptions {
   quality?: number;
   /** Downsample above this resolution on the page; `null` keeps pixel sizes. Default 150. */
   maxDpi?: number | null;
+  /**
+   * Turn colour images (RGB, CMYK, ICC-based, and Indexed over those)
+   * into DeviceGray, even when that isn't smaller (D134). Photo-like
+   * images become gray JPEG; line art stays lossless as gray Flate;
+   * Indexed line art only gets a gray palette. Text, vector colours and
+   * images outside page content (annotations, patterns, inline images)
+   * keep their colour. Default false.
+   */
+  grayscale?: boolean;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */

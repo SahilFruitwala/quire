@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true })) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }), save({ compress: true, images: true }) and the same with images.grayscale) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -154,11 +154,21 @@ async function pageInfo(doc, i, cache, annotationMode = 1) {
 // pixels the mean absolute channel difference must stay small. That still
 // catches a blank, shifted, wrong-size or wrong-colour image.
 const LOSSY_MEAN_DIFF = 6;
+// Grayscale (D134) outputs are compared by luminance (0.3 R + 0.59 G +
+// 0.11 B, as the conversion), against the same mean difference: colour that
+// stays (text, vectors) and images turned into their luminance both match.
+const luma = (p, i) => 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2];
 
 function comparePage(a, b, lossy = false) {
   if (a.text !== b.text) return "text differs";
   if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
   if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
+  if (lossy === "gray") {
+    let sum = 0;
+    for (let i = 0; i < a.pixels.length; i += 4) sum += Math.abs(luma(a.pixels, i) - luma(b.pixels, i));
+    const mean = sum / (a.pixels.length / 4);
+    return mean > LOSSY_MEAN_DIFF ? `mean luminance difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}` : null;
+  }
   if (lossy) {
     let sum = 0;
     for (let i = 0; i < a.pixels.length; i++) if (i % 4 !== 3) sum += Math.abs(a.pixels[i] - b.pixels[i]);
@@ -331,6 +341,17 @@ async function runFile(f) {
         if (problem) fail(`images: ${problem}`);
       } catch (e) {
         fail(`images: ${e.code ?? ""} ${e.message}`);
+      }
+      // D134: grayscale gives a valid file with the same pages and text,
+      // whose pages match the input's by luminance. Its size is recorded,
+      // not gated: converting is what was asked, smaller or not.
+      try {
+        const out = pdf.save({ compress: true, images: { grayscale: true } });
+        r.grayscale = { lossy: r.images?.lossy, gray: out.length };
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray");
+        if (problem) fail(`grayscale: ${problem}`);
+      } catch (e) {
+        fail(`grayscale: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

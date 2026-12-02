@@ -613,11 +613,11 @@ fn lut(t: &[u8], n: usize, pcs_lab: bool) -> Option<Lut> {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A profile of class `mntr` with `tags` (signature, element bytes).
-    fn profile(space: &[u8; 4], pcs: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    pub(crate) fn profile(space: &[u8; 4], pcs: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut head = vec![0u8; 128];
         head[12..16].copy_from_slice(b"mntr");
         head[16..20].copy_from_slice(space);
@@ -641,7 +641,7 @@ mod tests {
         ((v * 65536.0).round() as i32).to_be_bytes()
     }
 
-    fn xyz(v: [f64; 3]) -> Vec<u8> {
+    pub(crate) fn xyz(v: [f64; 3]) -> Vec<u8> {
         [
             b"XYZ ".to_vec(),
             vec![0; 4],
@@ -652,7 +652,7 @@ mod tests {
         .concat()
     }
 
-    fn gamma(g: f64) -> Vec<u8> {
+    pub(crate) fn gamma(g: f64) -> Vec<u8> {
         [
             b"curv".to_vec(),
             vec![0; 4],

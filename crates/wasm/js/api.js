@@ -59,7 +59,7 @@ const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
-const IMAGE_KEYS = ["quality", "maxDpi"];
+const IMAGE_KEYS = ["quality", "maxDpi", "grayscale"];
 const SIGN_KEYS = [
   "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
   "digest", "date", "name", "reason", "location", "contactInfo", "contentsSize",
@@ -160,7 +160,8 @@ function saveArg(opts) {
     if (typeof flate !== "boolean") throw invalid("compress.recompressFlate must be a boolean");
   }
   // images: false/undefined = never touch image data; true = defaults;
-  // { quality = 75, maxDpi = 150 }, maxDpi null = keep pixel sizes (D23).
+  // { quality = 75, maxDpi = 150, grayscale = false }, maxDpi null = keep
+  // pixel sizes (D23); grayscale turns colour images gray (D134).
   const incremental = opts?.incremental ?? false;
   if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
   const fonts = opts?.subsetFonts ?? false;
@@ -171,9 +172,9 @@ function saveArg(opts) {
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false || trim)) throw invalid("incremental cannot be combined with compress, images or trimVectors");
   if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, trim];
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, trim, false];
   if (images !== true && (typeof images !== "object" || images === null)) {
-    throw invalid("images must be a boolean or { quality?, maxDpi? }");
+    throw invalid("images must be a boolean or { quality?, maxDpi?, grayscale? }");
   }
   const io = images === true ? {} : images;
   checkKeys(io, IMAGE_KEYS, "images option");
@@ -183,7 +184,9 @@ function saveArg(opts) {
   if (maxDpi !== null && (!Number.isInteger(maxDpi) || maxDpi < 1 || maxDpi > 0xffffffff)) {
     throw invalid("images.maxDpi must be a positive integer or null");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, trim];
+  const gray = io.grayscale ?? false;
+  if (typeof gray !== "boolean") throw invalid("images.grayscale must be a boolean");
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, trim, gray];
 }
 
 function pagesArgs(pages) {
@@ -1455,7 +1458,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, trim] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, trim, gray] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -1463,7 +1466,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, incremental, fonts, trim, rawEncrypt(enc), bridge));
+      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, gray, incremental, fonts, trim, rawEncrypt(enc), bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -1482,11 +1485,11 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
-    const [classic, compress, quality, maxDpi, , fonts, flate, enc, trim] = saveArg(saveOpts);
+    const [classic, compress, quality, maxDpi, , fonts, flate, enc, trim, gray] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
     if (quality === undefined) return this.save(saveOpts);
-    const jobs = call(() => r.imageJobs(quality, maxDpi));
+    const jobs = call(() => r.imageJobs(quality, maxDpi, gray));
     try {
       await runJobs(jobs, n);
       const live = this.#live();
@@ -1495,7 +1498,7 @@ export class Pdf {
         begin(total) { out = new Uint8Array(total); },
         write(chunk) { out.set(chunk, at); at += chunk.length; },
       };
-      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, fonts, trim, jobs, rawEncrypt(enc), sink));
+      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, gray, fonts, trim, jobs, rawEncrypt(enc), sink));
       return out;
     } finally {
       jobs.free();

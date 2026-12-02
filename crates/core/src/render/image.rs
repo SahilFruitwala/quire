@@ -342,12 +342,12 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
 
 /// A decoded JPEG: width, height, components, samples, and the full size
 /// when it was decoded smaller.
-type Jpeg = (usize, usize, usize, Vec<u8>, Option<(usize, usize, usize)>);
+pub(crate) type Jpeg = (usize, usize, usize, Vec<u8>, Option<(usize, usize, usize)>);
 
 /// Decode a JPEG to its own components (gray, RGB or CMYK as stored;
 /// Adobe YCCK becomes CMYK), 8 bits each; at 1/`scale` through the DCT
 /// (D90) when `scale` is 2, 4 or 8 and the JPEG allows it.
-fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
+pub(crate) fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;

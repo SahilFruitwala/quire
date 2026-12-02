@@ -204,6 +204,7 @@ pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as t
 // Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
 pdf.save({ compress: true, images: true });   // same defaults
+pdf.save({ compress: true, images: { grayscale: true } });   // colour images become gray, too
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
@@ -217,7 +218,9 @@ The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 too
 
 `trimVectors` rounds numbers in page content streams (path coordinates, line widths, text positions and kerning) to the fewest decimals that keep what they position within 0.01 pt on the page, through the page's transforms. Relative text moves carry their rounding into the next one, so lines and columns don't drift. Dashed strokes, and strokes with a segment short enough to turn when rounded, are kept exact, and so are colours, `cm` and text spacing. Form XObjects and annotations aren't touched. It pays off on documents written with many decimals (charts, CAD exports, some LaTeX and web-to-PDF output): see D133 for measurements.
 
-Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
+Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled.
+
+`grayscale` turns colour images (RGB, CMYK, ICC-based, and Indexed over those, Lab or DeviceN) into DeviceGray, even when the gray image isn't smaller than the colour one. Each pixel becomes the luminance (0.3 R + 0.59 G + 0.11 B) of the colour Quire renders it in, so ICC profiles and CMYK's `/Decode` are honoured. Photo-like images become gray JPEG at `quality` and `maxDpi` (a JPEG source keeps its own lower quality); line art and flat colour stay lossless as gray Flate at full size; Indexed line art keeps its samples and only gets a gray palette. Only images drawn in page content are converted. These keep their colour: text and vector colours, inline images, images in annotations or patterns, Lab, Separation and DeviceN images, JPEG 2000, images with a colour-key `/Mask` or a `/Matte` soft mask, and RGB and Indexed images with a non-default `/Decode` (D134). For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
 ### Forms
 

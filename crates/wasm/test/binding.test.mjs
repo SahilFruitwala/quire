@@ -337,9 +337,27 @@ test("images: lossy recompression shrinks image pages and validates options", ()
   using text = Pdf.open(corpus("classic.pdf"));
   assert.deepEqual(text.save({ images: true }), text.save());
   for (const bad of [{ images: "yes" }, { images: { quality: 0 } }, { images: { quality: 101 } },
-    { images: { maxDpi: 0 } }, { images: { maxDpi: 1.5 } }, { images: { dpi: 72 } }]) {
+    { images: { maxDpi: 0 } }, { images: { maxDpi: 1.5 } }, { images: { dpi: 72 } }, { images: { grayscale: 1 } }]) {
     throwsCode(() => pdf.save(bad), "invalid-argument");
   }
+});
+
+test("images.grayscale: the RGB image becomes DeviceGray, the same through every path (D134)", async () => {
+  const bytes = corpus("image.pdf");
+  const latin1 = (b) => Buffer.from(b).toString("latin1");
+  using pdf = Pdf.open(bytes);
+  const opts = { compress: true, images: { grayscale: true } };
+  const gray = pdf.save(opts);
+  assert.match(latin1(gray), /\/ColorSpace\s*\/DeviceGray/);
+  assert.doesNotMatch(latin1(gray), /DeviceRGB/);
+  assert.match(latin1(pdf.save({ compress: true, images: true })), /DeviceRGB/);
+  using again = Pdf.open(gray, { strict: true });
+  assert.equal(again.pageCount, 1);
+  assert.deepEqual(compress(bytes, { images: { grayscale: true } }).bytes, gray);
+  for (const workers of [1, 2]) assert.deepEqual(await pdf.saveAsync({ ...opts, workers }), gray);
+  assert.deepEqual((await compressAsync(bytes, { images: { grayscale: true }, workers: 2 })).bytes, gray);
+  // An explicit false is the plain lossy save.
+  assert.deepEqual(pdf.save({ compress: true, images: { grayscale: false } }), pdf.save({ compress: true, images: true }));
 });
 
 
