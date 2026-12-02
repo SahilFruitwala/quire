@@ -1813,5 +1813,13 @@ Decided 2026-12-02. Closes #137. `Document::add_field(page, &NewField)` (JS `pdf
   - **Interop:** MuPDF reads Quire's output with no warnings: all 190 widgets, with the right kinds, values and radio state. Its render of Quire's form matches Quire's own (0.7% of pixels differ by more than 32, all at anti-aliased edges). Quire reads MuPDF's output with every field and value. Both extract all 200 text lines from Quire's drawing, and the two renders look the same; 8% of pixels differ at anti-aliased edges of the 0.5 pt dashes and overlapping 9 pt text.
 - **Weighed and rejected:** separate field and widget dictionaries for every field. That's more objects and no gain for single-widget fields; viewers and our own reader treat merged dictionaries the same.
 
+## D132 — Priorities: compression reaches filemite's level before more breadth
+Decided 2026-12-02, at the owner's request. Amends D45's order. D45 kept the goal of being a processor and compressor, then widened it to a full MuPDF replacement. Since then nearly all work has gone to breadth (rendering, text, document data, writing, forms: D62–D131). The compress tasks filed with D45 (#104–#109) haven't been started, even though they are what filemite's compressor already does through MuPDF and #108's blocker (#93) closed the same day.
+- **First: compression at filemite's level, in this order.** #108 (trim vector precision; unblocked), then #104 (grayscale) and #107 (black-and-white scans to 1-bit), then #105 (JPEG quality by SSIM target) and #106 (palette reduction), then #109 (fit a target size, built on the others). Each still gets a decision, a corpus gate and a MuPDF comparison (D6).
+- **Rendering: finish, don't widen.** Render work is limited to #174 and the speed goal that keeps #124 open, plus fixes. Stage 2 items in #118–#121 wait unless they block #124.
+- **Paused until #104–#109 are closed:** #136 (more annotation types), #139's remaining part (display lists written back as PDF), #141 (clean and sanitize), #142 (object API), #143 (CBZ and images as documents), #144 (SVG and text output), #145 (C ABI) and #146 (Python). Fixes to shipped features are not paused.
+- **Unchanged:** D45's goal and scope, D130's 2.5 MiB budget (which the compress features need room in too) and D129's CI.
+- **Afterwards:** #147 resumes, starting with #141, which shares the content rewriter with #108.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
