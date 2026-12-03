@@ -156,11 +156,50 @@ async function pageInfo(doc, i, cache, annotationMode = 1) {
 
 // Lossy (D23) outputs: JPEG artefacts are expected, so instead of exact
 // pixels the mean absolute channel difference must stay small. That still
-// catches a blank, shifted, wrong-size or wrong-colour image.
+// catches a blank, shifted, wrong-size or wrong-colour image. The mean is
+// taken on renders averaged over 3x3 pixels: an image downsampled to
+// max_dpi is scaled to the page from another size, so sharp text in a scan
+// aliases differently at the harness's 0.5 scale (tier-C 0000101.pdf: 7.65
+// raw, 3.6 averaged, 4.0 raw at scale 2, no shift). The raw mean must also
+// stay within LOSSY_RAW_DIFF, which the averaging would let a 1-pixel shift
+// pass (on that page 13.5 raw, 4.1 averaged).
 const LOSSY_MEAN_DIFF = 6;
+const LOSSY_RAW_DIFF = 10;
+
+/** RGB averaged over each pixel's 3x3 neighbourhood (clamped at edges), cached. */
+function blurred(info) {
+  if (info.blurred) return info.blurred;
+  const { w, h, pixels: p } = info;
+  const out = new Float32Array(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++) {
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) {
+          const i = (yy * w + xx) * 4;
+          r += p[i]; g += p[i + 1]; b += p[i + 2]; n++;
+        }
+      }
+      const o = (y * w + x) * 3;
+      out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n;
+    }
+  }
+  return (info.blurred = out);
+}
 
 // Rec. 601 luma, the weights the grayscale conversion uses (D134).
 const luma = (p, i) => 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+
+/** Mean difference of RGB triples `step` apart (4 raw RGBA, 3 averaged), in luma when `gray`. */
+function meanDiff(pa, pb, step, gray) {
+  let sum = 0;
+  for (let i = 0; i < pa.length; i += step) {
+    sum += gray
+      ? Math.abs(luma(pa, i) - luma(pb, i))
+      : (Math.abs(pa[i] - pb[i]) + Math.abs(pa[i + 1] - pb[i + 1]) + Math.abs(pa[i + 2] - pb[i + 2])) / 3;
+  }
+  return sum / (pa.length / step);
+}
 
 // `lossy`: false (exact), true (D23 mean difference) or "gray" (D134: the
 // mean difference in luma, since colour images turn gray).
@@ -168,17 +207,13 @@ function comparePage(a, b, lossy = false) {
   if (a.text !== b.text) return "text differs";
   if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
   if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
-  if (lossy === "gray") {
-    let sum = 0;
-    for (let i = 0; i < a.pixels.length; i += 4) sum += Math.abs(luma(a.pixels, i) - luma(b.pixels, i));
-    const mean = sum / (a.pixels.length / 4);
-    return mean > LOSSY_MEAN_DIFF ? `mean luma difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}` : null;
-  }
   if (lossy) {
-    let sum = 0;
-    for (let i = 0; i < a.pixels.length; i++) if (i % 4 !== 3) sum += Math.abs(a.pixels[i] - b.pixels[i]);
-    const mean = sum / (a.pixels.length * 0.75);
-    return mean > LOSSY_MEAN_DIFF ? `mean pixel difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}` : null;
+    const gray = lossy === "gray";
+    const what = gray ? "luma" : "pixel";
+    const mean = meanDiff(blurred(a), blurred(b), 3, gray);
+    if (mean > LOSSY_MEAN_DIFF) return `mean ${what} difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}`;
+    const raw = meanDiff(a.pixels, b.pixels, 4, gray);
+    return raw > LOSSY_RAW_DIFF ? `raw mean ${what} difference ${raw.toFixed(2)} > ${LOSSY_RAW_DIFF}` : null;
   }
   const n = pixelmatch(a.pixels, b.pixels, null, a.w, a.h, { threshold: 0 });
   return n ? `${n} pixels differ` : null;

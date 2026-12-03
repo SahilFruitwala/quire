@@ -1988,5 +1988,15 @@ Decided 2026-12-03. Fifth in D132's compress order. `ImageOptions::min_palette_p
   - A JS binding test: line art exactly as before in a render, smaller; `compress`, `save` and workers agree; `null` is off; validation.
   - A palette save (36 dB, 100 dpi) in the `save` fuzz target.
 
+## D138 — Tier C runs by hand
+Decided 2026-12-03, at the owner's request. Amends D129 ("the nightly tier-C run is unchanged").
+- **The tier-C workflow no longer runs on a schedule**, only by hand (`workflow_dispatch`). It had never finished: 17 of 21 daily runs were not started because the account's Actions quota was used up, and the 4 that started took 68 to 90 minutes before pdf.js ran out of memory on 0000849.pdf. A daily run alone needs more minutes than a private repository's free quota.
+- **Run it locally** (`node tests/harness/run.mjs --tier c`) before releasing a change to merge, compress or images, as D136 and D137 did.
+- **Fixed with it:**
+  - The harness clears pdf.js's per-document caches once its heap passes 512 MB. `page.cleanup()` leaves decoded images in them, and they filled the 2 GB heap on 0000849.pdf.
+  - Merges that report `cleared-signatures` are compared without annotations, as with `dropped-acroform`: D33 removes the signed appearance on purpose (5 files).
+  - A G4 or bilevel image is kept only when its whole object, dictionary included, is smaller than the original as the save writes it, as D137 does for palettes. On small image masks `/DecodeParms` outweighed the bytes G4 saved: 0000347.pdf came out 345 bytes larger than lossless compress.
+  - Lossy pages are compared on renders averaged over 3x3 pixels (mean at most 6), and the raw mean must stay at most 10. Full-page text scans downsampled to 150 dpi alias differently at the harness's 0.5 scale: 0000101.pdf measured 7.65 raw, 3.6 averaged and 4.0 raw at scale 2, with no shift (5 files). The raw limit still fails a 1-pixel shift, which measures 13.5 on that page.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
