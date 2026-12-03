@@ -249,7 +249,14 @@ impl Document {
                         (None, Some((content, false))) => {
                             let trimmed = trimmed_stream(s, content, level);
                             let plain = self.prepare_stream(s, level, opts.recompress_flate)?;
-                            if trimmed.1.len() < plain.1.len() {
+                            // Dictionaries included: the rewrite adds a
+                            // /Filter a small stream stored plain lacks.
+                            let size = |d: &Dict, n: usize| {
+                                let mut b = Vec::new();
+                                write_object(&mut b, &Object::Dict(d.clone()));
+                                b.len().saturating_add(n)
+                            };
+                            if size(&trimmed.0, trimmed.1.len()) < size(&plain.0, plain.1.len()) {
                                 trimmed
                             } else {
                                 plain
