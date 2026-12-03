@@ -154,6 +154,7 @@ Amends D24 (it listed these as later work).
 v1 scope item (D5).
 - **API:** core `images_to_pdf(&[&[u8]], &ImagesOptions { page: PageSize, margin, dpi }, OpenOptions) -> Document`. JS `Pdf.fromImages(images, { pageSize?, margin?, dpi?, strict?, limits? })` and one-shot `imagesToPdf(images, opts & SaveOptions) → { bytes, warnings }`. One page per image, in order. An empty list gives an empty document in core; JS rejects it with `invalid-argument`.
 - **Inputs:** JPEG and PNG, detected by signature. Anything else throws `unsupported`, and errors are prefixed `image N:`. TIFF, GIF, WebP and HEIC are not supported (convert them in the app first).
+  - *Amended 2026-12-03 (#143, D145):* BMP, GIF (first frame), TIFF (a page per image) and WebP (first frame) are read too. HEIC is still not supported.
   - **JPEG** is embedded byte for byte as `DCTDecode`. Only the header is read: baseline, extended and progressive, 8-bit, 1/3/4 components. An Adobe CMYK JPEG gets `/Decode [1 0 …]`. Lossless, hierarchical, arithmetic-coded and 12-bit JPEGs throw `unsupported`.
   - **PNG**: non-interlaced gray, RGB or palette images without per-pixel alpha are passed through. The concatenated IDAT becomes `FlateDecode` with `/Predictor 15` (PNG rows are exactly what that predictor reads), any bit depth, and a palette becomes `[/Indexed /DeviceRGB …]`. A gray/RGB `tRNS` becomes a colour-key `/Mask`. All other PNGs (alpha channel, palette with `tRNS`, interlaced) are decoded to 8-bit samples (16-bit keeps the high byte), deflated, and get an `/SMask` when any pixel is not opaque. IDAT is always inflated once (capped at the expected size) to reject truncated or corrupt data up front. CRCs are not checked. Colour profiles (`iCCP`, JPEG ICC) and gamma are not carried yet.
 - **Page size:** `"image"` (default): the image's size at its resolution, from JFIF density or PNG `pHYs`, else `dpi` (default 96), plus margins. A side over 14,400 pt is scaled down. A fixed paper size (`a4`, `a3`, `a5`, `letter`, `legal` or `[w, h]` in points): the image is scaled up or down to fit inside the margins and centred, and the page turns landscape for a landscape image (and portrait for a portrait one).
@@ -2142,3 +2143,40 @@ Decided 2026-12-03, at the owner's request. Amends D129.
 - **On a merge to `master`/`main`:** only `version.yml` runs. It bumps the version from the PR body's marker, tags, builds the WASM package (with `scripts/build-wasm.sh`'s 2.5 MiB size gate), publishes it to GitHub Packages and attaches it to a release. The package job no longer runs the smoke test or the binding tests.
 - **`ci.yml`:** runs by hand only (`workflow_dispatch`), with every job as before: Rust checks, the WASM build, binding tests, corpus gates and the fuzz smoke. The nightly tier-C run was already started by hand.
 - **Tests run before the PR:** `scripts/ci-local.sh rust wasm` (and `fuzz`), as D129 already asks. Nothing on GitHub checks a change any more, so a PR that skipped the local run can release broken code; fix forward with a new PR.
+
+## D145 — CBZ, CBT and image files as documents (#143)
+Decided 2026-12-03, at the owner's request: WebP through `image-webp`, built first and recorded after. It completes the input side of #147, which lists PDF, CBZ and images as inputs.
+- **API:**
+  - Rust: `quire_pdf::formats::{detect, open, open_as, Format}`. `Document::open` stays PDF only.
+  - JS: `Pdf.open(data, { format })`, with format `"auto"` (default), `"pdf"`, `"cbz"`, `"cbt"` or `"image"`, and `detectFormat(bytes)`.
+  - The result is an ordinary document, built as `images_to_pdf` builds one (D27, default options): one page per image, the image's size at its resolution, 96 dpi when it states none. It renders, extracts, edits and saves like any other.
+- **Detection:** `%PDF-` in the first 1024 bytes (`looks_like_pdf`) always means PDF, so a PDF with a stray signature in front still opens as PDF. Otherwise `PK\x03\x04` or an empty-archive end record is ZIP, a known image signature is an image, a 512-byte header with a valid checksum is TAR, and anything else goes to the lenient PDF reader as before.
+- **Archives:**
+  - **ZIP:** the central directory (with ZIP64 sizes and offsets), stored and deflated members. Encrypted members and other methods are unreadable members.
+  - **TAR:** ustar and old headers, GNU long names, pax `path`.
+  - **Members:** only names ending in an image extension count. Hidden files and `__MACOSX/` are left out. Order is by name with case ignored and digit runs compared as numbers (`P1`, `p2`, `p10`).
+  - **Unreadable members:** a member that doesn't decode is skipped with warning `unreadable-image`. Strict mode makes it an error, which keeps its code, as D14's escalation does. An archive with no readable image fails with `syntax`.
+  - **Limits:** each member is held to `max_stream_decoded`, and all members together to `max_total_decoded`. Hitting a limit fails the open instead of skipping the member.
+  - **Not read:** CBR/RAR and 7z (no permissive decoder worth its size), ComicInfo.xml page order and metadata.
+- **Images:** `images_to_pdf` takes the same formats, so `fromImages` gains them too.
+  - **BMP:** core, info, V4 and V5 headers. 1, 4 and 8 bits through a palette (also RLE4 and RLE8), and 16, 24 and 32 bits with bit fields. Alpha only where a mask names it and isn't all zero. Bottom-up and top-down.
+  - **GIF:** the first image, on the logical screen. The transparent index and the area outside the image become a soft mask. Interlaced images too. An animation shows its first frame, as image viewers that print do.
+  - **TIFF:** every image in the IFD chain; reduced-resolution copies (thumbnails) are skipped, and loops in the chain are caught.
+    - Compression: none, CCITT (modified Huffman, Group 3, Group 4), LZW, JPEG (TIFF 6.0 with `JPEGTables`), Deflate and PackBits.
+    - Layout: strips or tiles, chunky or planar, fill order 2, and predictor 2 for 8- and 16-bit samples.
+    - Colour: bilevel and gray (`WhiteIsZero` inverted), RGB, palette, CMYK, and YCbCr through JPEG. An extra sample marked as alpha becomes a soft mask. 16-bit samples keep their high byte, as D27 does for PNG.
+    - Passed through: a single-strip Group 4 image as `CCITTFaxDecode` (`BlackIs1` for `BlackIsZero`, since fax data codes white runs as 0 bits, as in libtiff) and a single-strip JPEG image as `DCTDecode`.
+    - Not read: BigTIFF, old-style JPEG, floating-point samples, CIE Lab and uncompressed YCbCr.
+  - **WebP:** `image-webp` 0.2.5 (MIT or Apache-2.0, `forbid(unsafe_code)`, two small dependencies) decodes lossy, lossless and the first frame of an animation. Alpha becomes a soft mask, and the EXIF orientation is applied as for JPEG. Its memory limit is set to `max_stream_decoded`.
+- **LZW fix (found here):** `LZWDecode` widened its codes one step late: `>` where the encoder's table, one entry ahead of the decoder's, calls for `>=`. Every stream past 511 table entries went wrong: an LZW PDF written by ImageMagick stopped after 290 of 2,553 bytes, and so did every LZW TIFF. The spec's example is too short to reach the switch, and the corpus gates passed before and after the fix (tier A/B: 203 pass, 0 fail). `tests/data/images/lzw.pdf` is the regression test.
+- **Size (WASM core):**
+  - 2,459,586 bytes, up from 2,269,797 after D143 (+185.3 KiB) and inside D130's 2.5 MiB with 161,854 bytes to spare.
+  - `image-webp` is 132,932 bytes of that, measured by building with the WebP reader stubbed out (2,326,654). The readers, archives and detection are the other 56,857.
+  - WebP could move to the optional codecs module as JBIG2 and JPEG 2000 did (D68, D112, D113), if the room is needed.
+- **Checks:**
+  - **Fixtures:** `scripts/gen-image-fixtures.py` writes 31 images and two archives with Pillow and ImageMagick as black-box encoders, each image next to the pixels Pillow decodes from it.
+  - **Unit tests:** every fixture matches Pillow, exactly for lossless files and within a tolerance for JPEG and lossy WebP (`formats::fixtures`). Also: the passed-through filters, an RLE4 bitmap built by hand, the limit, BigTIFF and truncated files refused without panics, LZW past 511 entries, natural order, member filtering and detection.
+  - **Integration (`tests/formats.rs`):** detection, CBZ reading order and its `unreadable-image` warning, CBT with a long name, strict mode, image documents rendering and saving to files that reopen strictly, a PDF opening the same through `formats::open`, per-image and total limits, and empty archives.
+  - **JS (`formats.test.mjs`):** `detectFormat`, CBZ open, render and save, every format's page count, forced formats, and `imagesToPdf` with the new formats.
+  - `scripts/ci-local.sh rust wasm` passes, with the clean gate (D142) now in it and in `ci.yml`.
+- **Fuzzing:** a `formats` target opens its input as ZIP, TAR and image. A document that opens must have pages, save, and reopen strictly with the same page count. Its first run found a TIFF of zero height reaching `clamp(1, 0)`, which now fails as `syntax` (`fuzz-zero-height.tif`). After the fix: about 694,000 runs in 600 s on 4 workers, no failures. The fuzz seeds now include the image fixtures.
