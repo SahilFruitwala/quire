@@ -1432,8 +1432,9 @@ fn set_gray(nd: &mut Dict) {
 }
 
 /// Recompress one image stream. Returns the new dictionary (without
-/// `/Length`), the new data and whether it is a palette (see
-/// [`Outcome::is_palette`]), or `None` to keep the stream as it is.
+/// `/Length`), the new data and whether the writer must compare whole
+/// objects (see [`Outcome::checked_whole`]), or `None` to keep the stream
+/// as it is.
 pub(crate) fn recompress(
     doc: &Document,
     s: &Stream,
@@ -1443,8 +1444,8 @@ pub(crate) fn recompress(
 ) -> Option<(Dict, Vec<u8>, bool)> {
     let job = prepare(doc, s, raw, place, opts)?;
     let out = run(&job);
-    let palette = out.is_palette();
-    finish(doc, s, out).map(|(d, data)| (d, data, palette))
+    let whole = out.checked_whole();
+    finish(doc, s, out).map(|(d, data)| (d, data, whole))
 }
 
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
@@ -1641,11 +1642,18 @@ impl Job {
 }
 
 impl Outcome {
-    /// A palette (D137) replaces the image only when smaller than the
-    /// original as the save writes it: compress may deflate the original
-    /// harder than its input was, and harder than the palette's level 6.
-    pub(crate) fn is_palette(&self) -> bool {
-        matches!(self, Outcome::Indexed { .. })
+    /// Whether the writer must compare whole objects before using this:
+    /// it replaces the image only when its dictionary and data together
+    /// are smaller than the original as the save writes it. A palette
+    /// (D137) carries its lookup table in the dictionary, and compress may
+    /// deflate the original harder than its input was; CCITT data adds
+    /// `/DecodeParms`, which outweighs the few bytes G4 saves on a small
+    /// image mask (tier-C 0000347.pdf grew by 345 bytes).
+    pub(crate) fn checked_whole(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Indexed { .. } | Outcome::G4(_) | Outcome::Scan { .. }
+        )
     }
 
     /// Serialize for the trip back from a worker ([`Outcome::decode`]).
