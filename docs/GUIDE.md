@@ -206,6 +206,7 @@ pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
 pdf.save({ compress: true, images: true });   // same defaults
 pdf.save({ compress: true, images: { grayscale: true } });   // colour images to gray
 pdf.save({ compress: true, images: { bilevel: true } });     // black-and-white scans to 1-bit, 300 dpi
+pdf.save({ compress: true, images: { minSsim: 0.955, minQuality: 45, quality: 85 } });   // quality per image by similarity
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
@@ -222,6 +223,8 @@ The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 too
 Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. With `grayscale` (D134), RGB, CMYK and Indexed images become DeviceGray, and every converted image is written gray even when that isn't smaller. Photos become gray JPEGs. Line art becomes lossless gray. An Indexed image keeps its data and gets a gray palette. Gray follows Rec. 601 luma, and CMYK is converted the way Quire draws it. Text and vector colours are not changed yet, and neither are images the lossy pass leaves alone, such as those drawn only in annotations or patterns.
 
 With `bilevel` (D135), gray and colour images that are really black and white, such as scanned text, forms and line drawings, become 1-bit CCITT G4 at up to 300 dpi (or the dpi you pass). That is usually several times smaller than a JPEG and keeps text sharp. Only images drawn at 200 dpi or more with at least 250,000 pixels are considered. An image is converted only when it has almost no colour, its grays sit near one ink and one paper level, no part of it is a gray area, gradient or photo, and the result saves at least 10%. The ink and paper grays are kept, so a scan on off-white paper stays off-white. Strokes lose their anti-aliasing. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
+
+With `minSsim` (D136), each JPEG gets its own quality instead of one for all: the lowest from `minQuality` (default 30) up to `quality` whose mean SSIM against the image it encodes reaches `minSsim`, found by bisection in about four encodes. Flat images and soft photos drop to low qualities without visible change, while detailed ones keep more. On tier C, 0.955 over 45–85 was 6% smaller than a fixed quality of 75 on the files it changed, and 11% smaller than a fixed 85. Each probe encodes and decodes the image, so the image work takes about twice as long; workers spread it. A good starting point is `{ minSsim: 0.955, minQuality: 45, quality: 85 }`, or 0.93 over 35–75 for smaller files.
 
 ### Forms
 

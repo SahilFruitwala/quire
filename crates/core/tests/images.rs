@@ -158,6 +158,8 @@ fn flate_photo_is_downsampled_to_max_dpi_and_jpeg_encoded() {
             max_dpi: Some(150),
             grayscale: false,
             bilevel: None,
+            min_ssim: None,
+            min_quality: 30,
         },
     );
     let (w, h, filter, n) = image_of(&doc);
@@ -202,6 +204,8 @@ fn jpeg_is_downsampled_and_kept_when_already_small_enough() {
             max_dpi: Some(150),
             grayscale: false,
             bilevel: None,
+            min_ssim: None,
+            min_quality: 30,
         },
     );
     let (w, _, _, _) = image_of(&doc);
@@ -923,4 +927,192 @@ fn bilevel_jobs_on_workers_give_the_same_bytes() {
         doc.save_with_images(&opts, &results).unwrap(),
         doc.save(&opts).unwrap()
     );
+}
+
+fn ssim_target(min_ssim: u16, min_quality: u8, quality: u8) -> ImageOptions {
+    ImageOptions {
+        quality,
+        min_quality,
+        min_ssim: Some(min_ssim),
+        ..ImageOptions::default()
+    }
+}
+
+/// Mean SSIM over 8×8 blocks (Wang et al. 2004, K1 0.01, K2 0.03), as
+/// D136 measures it, written out separately here.
+fn mean_ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
+    let (c1, c2) = (6.5025, 58.5225);
+    let (mut total, mut n) = (0.0, 0.0);
+    for by in (0..h / 8).map(|i| i * 8) {
+        for bx in (0..w / 8).map(|i| i * 8) {
+            let at = |p: &[u8], x: usize, y: usize| f64::from(p[(by + y) * w + bx + x]);
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for y in 0..8 {
+                for x in 0..8 {
+                    let (va, vb) = (at(a, x, y), at(b, x, y));
+                    sa += va;
+                    sb += vb;
+                    saa += va * va;
+                    sbb += vb * vb;
+                    sab += va * vb;
+                }
+            }
+            let (ma, mb) = (sa / 64.0, sb / 64.0);
+            let (va, vb, cov) = (
+                (saa - sa * ma) / 63.0,
+                (sbb - sb * mb) / 63.0,
+                (sab - sa * mb) / 63.0,
+            );
+            total += (2.0 * ma * mb + c1) * (2.0 * cov + c2)
+                / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            n += 1.0;
+        }
+    }
+    total / n
+}
+
+/// The luma of the saved image's JPEG, decoded to RGB.
+fn jpeg_luma(doc: &Document) -> Vec<u8> {
+    let (d, enc) = raw_stream(doc);
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"DCTDecode"[..])
+    );
+    let opts = zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
+    let rgb = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(enc), opts)
+        .decode()
+        .unwrap();
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[r, g, b]| luma(r, g, b))
+        .collect()
+}
+
+/// The only image's dictionary and stored (still encoded) bytes.
+fn raw_stream(doc: &Document) -> (Dict, Vec<u8>) {
+    for n in 1..100 {
+        if let Ok(Object::Stream(s)) = doc.get(quire_pdf::ObjId::new(n, 0))
+            && s.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
+        {
+            return (s.dict.clone(), doc.raw(s).unwrap().to_vec());
+        }
+    }
+    panic!("no image");
+}
+
+/// Noise over a mid gray: detail SSIM punishes losing.
+fn busy(w: usize, h: usize) -> Vec<u8> {
+    let mut seed = 0x2545_f491_u32;
+    (0..w * h * 3)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (64 + seed % 128) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn min_ssim_picks_the_lowest_quality_that_stays_similar() {
+    // 600 px over 4 in: 150 dpi, so nothing is resampled.
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let ratio = |px: &[u8]| {
+        let input = pdf(dict, &flate(px), 288.0, 192.0, false);
+        let fixed = ImageOptions {
+            quality: 90,
+            ..ImageOptions::default()
+        };
+        let (fixed_len, _) = save_lossy(input.clone(), fixed);
+        let (len, doc) = save_lossy(input, ssim_target(955, 30, 90));
+        let want: Vec<u8> = px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| luma(r, g, b))
+            .collect();
+        let got = mean_ssim(&want, &jpeg_luma(&doc), 600, 400);
+        assert!(got >= 0.955, "mean SSIM {got}");
+        len as f64 / fixed_len as f64
+    };
+    // A smooth photo needs far less than quality 90; noise keeps more.
+    let smooth = ratio(&photo(600, 400, 3));
+    let noisy = ratio(&busy(600, 400));
+    assert!(smooth < 0.6, "smooth: {smooth}");
+    assert!(noisy > smooth, "noisy {noisy} vs smooth {smooth}");
+}
+
+#[test]
+fn min_ssim_falls_back_to_quality_and_caps_min_quality() {
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&photo(600, 400, 3)), 288.0, 192.0, false);
+    let save = |o: ImageOptions| {
+        Document::open(input.clone(), OpenOptions::default())
+            .unwrap()
+            .save(&SaveOptions {
+                images: Some(o),
+                ..SaveOptions::default()
+            })
+            .unwrap()
+    };
+    let fixed = |quality| {
+        save(ImageOptions {
+            quality,
+            ..ImageOptions::default()
+        })
+    };
+    // A target of 1.000 is never reached by a lossy copy: `quality` it is.
+    assert_eq!(save(ssim_target(1000, 30, 80)), fixed(80));
+    // `min_quality` above `quality` leaves no range: `quality` again.
+    assert_eq!(save(ssim_target(500, 95, 60)), fixed(60));
+    // Off by default.
+    assert_eq!(ImageOptions::default().min_ssim, None);
+}
+
+#[test]
+fn min_ssim_works_with_grayscale_jpegs_and_on_workers() {
+    let px = photo(800, 600, 3);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 95)
+        .encode(&px, 800, 600, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 800 /Height 600 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+    // 800 px over 2 in = 400 dpi -> 150 dpi = 300 px; and at its own size.
+    for (w_pt, max_dpi) in [(144.0, Some(150)), (144.0, None)] {
+        let doc =
+            Document::open(pdf(dict, &jpeg, w_pt, 108.0, false), OpenOptions::default()).unwrap();
+        for grayscale in [false, true] {
+            let io = ImageOptions {
+                grayscale,
+                max_dpi,
+                ..ssim_target(955, 30, 90)
+            };
+            let opts = SaveOptions {
+                images: Some(io.clone()),
+                ..SaveOptions::default()
+            };
+            let single = doc.save(&opts).unwrap();
+            let fixed = doc
+                .save(&SaveOptions {
+                    images: Some(ImageOptions {
+                        grayscale,
+                        max_dpi,
+                        quality: 90,
+                        ..ImageOptions::default()
+                    }),
+                    ..SaveOptions::default()
+                })
+                .unwrap();
+            assert!(single.len() < fixed.len(), "{grayscale} {max_dpi:?}");
+            let jobs = doc.image_jobs(&io);
+            assert_eq!(jobs.len(), 1);
+            let results = jobs
+                .iter()
+                .map(|j| (j.id, quire_pdf::run_image_job(&j.data)))
+                .collect();
+            assert_eq!(doc.save_with_images(&opts, &results).unwrap(), single);
+        }
+    }
 }

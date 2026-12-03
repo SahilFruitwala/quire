@@ -1912,5 +1912,40 @@ Decided 2026-12-03. Third in D132's compress order. `ImageOptions::bilevel: Opti
   - A JS binding test: `true` is 300, `compress`, `save` and workers agree, a dpi of 150 halves the size, and the option is validated.
   - A grayscale + bilevel save in the `save` fuzz target.
 
+## D136 — JPEG quality by SSIM target (#105)
+Decided 2026-12-03. Fourth in D132's compress order. `ImageOptions::min_ssim: Option<u16>` (thousandths) and `min_quality: u8` (JS `images: { minSsim, minQuality }`, so also on `compress`, `compressAsync`, `merge` and `saveAsync`) give each JPEG its own quality: the lowest from `min_quality` (default 30) up to `quality` whose mean SSIM against the image it encodes reaches `min_ssim`. Off by default; without it every JPEG is encoded at `quality`, byte for byte as before.
+- **Why:** one fixed quality is too high for flat images and soft photos, and can be too low for detailed ones. filemite (the author's app, through MuPDF) already picks quality per image this way. Its presets are the reference: light 0.975 over 60–92, balanced 0.955 over 45–85, strong 0.93 over 35–75. Only those numbers and the idea were taken. filemite's MuPDF compress layer wasn't read (CLEAN_ROOM).
+- **Similarity:** mean SSIM over non-overlapping 8×8 blocks of luma (Rec. 601, as D134), with the constants of Wang, Bovik, Sheikh and Simoncelli, "Image quality assessment: from error visibility to structural similarity" (IEEE TIP, 2004): K1 0.01, K2 0.03, L 255, and sample variances.
+  - It is measured against the pixels being encoded: after any downsampling (`max_dpi`) and gray conversion, so it judges the JPEG step alone.
+  - The candidate is decoded and compared with that reference. Colour JPEGs are compared by their Y channel and CMYK through D134's conversion.
+  - An image without a full 8×8 block counts as 0, so it keeps `quality`.
+- **Search:** bisection between `min_quality` and `quality`. It stops when the range is 3 or narrower and takes its top, which is known to pass, so it may pick up to 3 steps above the true minimum. That is about four encodes over a range of 40, each also decoded once. If no probe passes, the image is encoded at `quality`. `min_quality` above `quality` leaves only `quality`.
+  - Every JPEG this pass writes goes through it: colour and gray, Flate and JPEG sources, and D134's same-size gray copy with the source's table (made coarser at each probe's quality).
+  - The result then meets the same keep rules as before (D23's 10% for a same-size JPEG re-encode, D134's lossless comparison).
+- **Workers (D43):** job wire format `QJ4`. Pixels carry `min_quality` and the target. A gray JPEG job now carries the source's own luminance table, made coarser in the worker at each quality tried.
+- **Gate:** `run.mjs` also saves each file with filemite's balanced setting, `{ compress: true, images: { quality: 85, minQuality: 45, minSsim: 0.955 } }`. The file must pass qpdf, open in pdf.js with the same page count and text, have every page within D23's mean difference of 6, and be no larger than lossless compress.
+  - **Tier A/B:** 203 pass, 0 fail. 11 files differ from the default lossy save. Ten are smaller (0.1–29.5%); one is 66.9% larger, because its detailed images need quality up to 85 to reach 0.955.
+  - **Tier C** (the same checks, first 30 pages, scale 1, by hand): all 470 changed files (3,838 pages) pass. Worst page per file: median 0.44, 99th percentile 5.70, largest 5.96 (0000095.pdf, D134's quality-31 source, 3.74 at fixed 75). Fixed quality 75 gives median 0.19, largest 5.78. The search spends what the target allows, so mean differences rise while staying in D23's limit. On 30 files it is more than 1 worse than fixed 75; on none is it more than 1 better.
+- **Size, tier C (WASM, Node 24, a fresh document per save, #209):**
+
+  | 997 files | total | time |
+  |---|---|---|
+  | fixed 75 (`images: true`) | 918.6 MB | 92.6 s |
+  | fixed 85 | 951.3 MB | 89.9 s |
+  | balanced (0.955, 45–85) | 882.4 MB | 177.0 s |
+  | fixed 75 at 100 dpi | 851.0 MB | 83.2 s |
+  | strong (0.93, 35–75, 100 dpi) | 809.8 MB | 128.6 s |
+
+  - Balanced against fixed 75: 470 files change, 600.0 → 563.9 MB (−6.0%), median −3.4%. 20 grow (largest +30.6%), where 0.955 needs more than 75.
+  - Against fixed 85, its own top quality: −10.9%, none larger. Strong against fixed 75 at the same 100 dpi: −7.6%, none larger.
+- **Time:** each probe encodes and decodes, so balanced takes 1.9× fixed 75 over tier C (strong 1.5×, its images being smaller). Workers spread it. On 0000849.pdf (1,478 images): fixed 75 takes 7.9 s, or 3.2 s on 4 workers; balanced takes 23.6 s, or 7.1 s on 4 workers. On 0000826.pdf: 1.5 s / 1.1 s, and 2.4 s / 1.4 s.
+- **MuPDF (1.28.6, npm WASM build, black box, D6, D7):** it has no per-image quality or lossy image pass. `garbage=deduplicate,compress,objstms` gives 1,328.8 MB on the 997 files (input 1,378.6 MB) in 24.4 s. Quire is smaller in total: 30.9% at fixed 75 (smaller on 947 files), 33.6% balanced (950) and 39.1% strong (952). Not like for like: the gap is the lossy pass, and this option adds 3–6 points.
+- **WASM:** the core grows from 2,157,590 to 2,161,327 bytes (+3.7 KB), within D130's 2.5 MiB.
+- **Checks:**
+  - Unit tests: SSIM is 1 for equal images, falls with noise, and is 0 for mismatched sizes and images without a full block. The search tries at most 6 qualities inside its range, picks one of them that reaches the target, and makes one encode without a target. The wire format round-trips the new fields.
+  - Three Rust tests in `tests/images.rs`: an independent SSIM of the saved JPEG reaches 0.955, a smooth photo comes out under 60% of fixed quality 90's size, and noise keeps relatively more. A target of 1.000, or `min_quality` above `quality`, gives exactly the fixed-quality bytes. Colour and gray JPEG sources, resized and not, are smaller than fixed 90, and the worker path gives the same bytes.
+  - A JS binding test: smaller than fixed 90 and within a mean difference of 6; one-shot `compress`, `save` and workers agree; validation.
+  - A balanced save in the `save` fuzz target.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

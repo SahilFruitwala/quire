@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true } or { bilevel: true }) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }, { bilevel: true } or an SSIM target) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -365,6 +365,19 @@ async function runFile(f) {
         if (problem) fail(`bilevel: ${problem}`);
       } catch (e) {
         fail(`bilevel: ${e.code ?? ""} ${e.message}`);
+      }
+      // D136: quality picked by SSIM (filemite's balanced setting) gives a
+      // valid file with the same pages and text, pages within D23's mean
+      // difference, and never a larger file than lossless compress.
+      try {
+        const lossless = r.images?.lossless ?? pdf.save({ compress: true }).length;
+        const out = pdf.save({ compress: true, images: { quality: 85, minQuality: 45, minSsim: 0.955 } });
+        r.ssim = { lossy: r.images?.lossy, ssim: out.length };
+        if (out.length > lossless) fail(`ssim: ${out.length} bytes > lossless ${lossless}`);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        if (problem) fail(`ssim: ${problem}`);
+      } catch (e) {
+        fail(`ssim: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

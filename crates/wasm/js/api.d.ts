@@ -136,7 +136,7 @@ export interface EncryptOptions {
 }
 
 export interface ImageOptions {
-  /** JPEG quality, integer 1–100. Default 75. */
+  /** JPEG quality, integer 1–100 (with `minSsim`, the highest it may pick). Default 75. */
   quality?: number;
   /** Downsample above this resolution on the page; `null` keeps pixel sizes. Default 150. */
   maxDpi?: number | null;
@@ -159,6 +159,18 @@ export interface ImageOptions {
    * lose their anti-aliasing. Default false.
    */
   bilevel?: boolean | number;
+  /**
+   * Pick each JPEG's quality by similarity (D136): the lowest quality from
+   * `minQuality` up to `quality` whose mean SSIM against the image it
+   * encodes (8×8 blocks, on luma, after any downsampling) is at least
+   * this, found in about four encodes. Busy photos keep more quality and
+   * flat ones get less, so every image looks about equally good.
+   * Rounded to thousandths. `null` (the default) uses `quality` for every
+   * image.
+   */
+  minSsim?: number | null;
+  /** The lowest quality `minSsim` may pick, 1–100. Default 30. */
+  minQuality?: number;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */

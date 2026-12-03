@@ -1862,12 +1862,16 @@ impl RawPdf {
         max_dpi: u32,
         grayscale: bool,
         bilevel: u32,
+        min_ssim: u16,
+        min_quality: u8,
     ) -> RawImageJobs {
         let io = ImageOptions {
             quality: image_quality,
             max_dpi: (max_dpi > 0).then_some(max_dpi),
             grayscale,
             bilevel: (bilevel > 0).then_some(bilevel),
+            min_ssim: (min_ssim > 0).then_some(min_ssim),
+            min_quality,
         };
         let jobs = self.doc.image_jobs(&io);
         let results = vec![None; jobs.len()];
@@ -1891,6 +1895,8 @@ impl RawPdf {
         max_dpi: u32,
         grayscale: bool,
         bilevel: u32,
+        min_ssim: u16,
+        min_quality: u8,
         subset_fonts: bool,
         trim_vectors: bool,
         jobs: &RawImageJobs,
@@ -1908,6 +1914,8 @@ impl RawPdf {
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
                 grayscale,
                 bilevel: (bilevel > 0).then_some(bilevel),
+                min_ssim: (min_ssim > 0).then_some(min_ssim),
+                min_quality,
             }),
             subset_fonts,
             trim_vectors,
@@ -1934,8 +1942,10 @@ impl RawPdf {
     /// WASM memory, valid only during the call. `image_quality` enables
     /// lossy image recompression (D23); `max_dpi` 0 keeps every image's
     /// pixel size; `grayscale` converts colour images to gray (D134);
-    /// `bilevel` (dpi, 0 off) stores black-and-white scans as 1-bit (D135).
-    /// Returns the size.
+    /// `bilevel` (dpi, 0 off) stores black-and-white scans as 1-bit (D135);
+    /// `min_ssim` (thousandths, 0 off) picks each JPEG's quality from
+    /// `min_quality` to `image_quality` by similarity (D136). Returns the
+    /// size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -1947,6 +1957,8 @@ impl RawPdf {
         max_dpi: u32,
         grayscale: bool,
         bilevel: u32,
+        min_ssim: u16,
+        min_quality: u8,
         incremental: bool,
         subset_fonts: bool,
         trim_vectors: bool,
@@ -1964,6 +1976,8 @@ impl RawPdf {
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
                 grayscale,
                 bilevel: (bilevel > 0).then_some(bilevel),
+                min_ssim: (min_ssim > 0).then_some(min_ssim),
+                min_quality,
             }),
             incremental,
             subset_fonts,
