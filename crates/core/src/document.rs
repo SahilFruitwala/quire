@@ -707,6 +707,35 @@ impl Document {
     /// [`Document::decoded`]. Image code uses it for inline images and for
     /// the filters ahead of an image codec.
     pub(crate) fn decode_bytes(&self, raw: &[u8], dict: &Dict, offset: usize) -> Result<Vec<u8>> {
+        self.decode_checked(raw, dict, offset, false)
+    }
+
+    /// [`Document::decoded`], failing where lenient decoding would recover
+    /// (damaged data, a filter it can't apply), so the result is the whole
+    /// stream (D142).
+    pub(crate) fn decoded_whole(&self, stream: &Stream) -> Result<Vec<u8>> {
+        if let StreamData::Owned {
+            bytes,
+            encoded: false,
+        } = &stream.data
+        {
+            return Ok(bytes.clone());
+        }
+        let raw = self.raw(stream)?;
+        let offset = match stream.data {
+            StreamData::Raw { offset, .. } => offset,
+            StreamData::Owned { .. } | StreamData::Shared { .. } => 0,
+        };
+        self.decode_checked(raw, &stream.dict, offset, true)
+    }
+
+    fn decode_checked(
+        &self,
+        raw: &[u8],
+        dict: &Dict,
+        offset: usize,
+        whole: bool,
+    ) -> Result<Vec<u8>> {
         let remaining = self
             .limits
             .max_total_decoded
@@ -714,7 +743,10 @@ impl Document {
         let per_stream = self.limits.max_stream_decoded;
         let cap = per_stream.min(remaining);
         let mut local = self.local_diag();
-        let res = filters::decode(raw, dict, cap, offset, &mut local);
+        let mut res = filters::decode(raw, dict, cap, offset, &mut local);
+        if whole && res.is_ok() && local.counts().keys().any(|c| !c.is_notice()) {
+            res = Err(Error::new(ErrorKind::Syntax, "stream data is damaged"));
+        }
         self.diag.borrow_mut().merge(local);
         // Unfiltered data is not capped by the filter chain; check here.
         let res = res.and_then(|out| {

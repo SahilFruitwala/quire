@@ -59,7 +59,8 @@ pub struct TargetOptions {
     /// compress is then skipped, as it can't convert images.
     pub grayscale: bool,
     /// Settings every try starts from: the xref form, zlib level,
-    /// `recompress_flate`, font subsetting, vector trimming and encryption.
+    /// `recompress_flate`, font subsetting, vector trimming, clean and
+    /// encryption.
     /// `compress` is always on and `images` is set by each step;
     /// `incremental` is refused.
     pub save: SaveOptions,

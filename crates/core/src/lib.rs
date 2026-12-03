@@ -5,6 +5,7 @@ pub mod annot_edit;
 pub mod annots;
 pub mod attachments;
 mod ccitt;
+mod clean;
 pub mod cms;
 pub mod codecs;
 mod compress;

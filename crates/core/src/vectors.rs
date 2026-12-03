@@ -51,7 +51,13 @@ const MAX_MAGNITUDE: f64 = 1e15;
 
 /// New decoded content for each page content stream that trimming
 /// shortens, by object. Streams that don't get shorter are left out.
-pub(crate) fn plan(doc: &Document, tolerance: f64) -> HashMap<ObjId, Vec<u8>> {
+/// Pages in `skip` are left out (clean has rewritten them, trimming its
+/// output through [`trim_ops`]).
+pub(crate) fn plan(
+    doc: &Document,
+    tolerance: f64,
+    skip: &std::collections::HashSet<ObjId>,
+) -> HashMap<ObjId, Vec<u8>> {
     let mut out = HashMap::new();
     let Ok(pages) = doc.pages() else {
         return out;
@@ -66,6 +72,9 @@ pub(crate) fn plan(doc: &Document, tolerance: f64) -> HashMap<ObjId, Vec<u8>> {
         let Some(ids) = ids else {
             continue;
         };
+        if skip.contains(&page.id) {
+            continue;
+        }
         trim_page(doc, page, ids, &uses, tolerance, &mut out);
     }
     out
@@ -126,9 +135,34 @@ fn trim_page(
         }
         streams.push((id, data.len(), ops));
     }
+    let Some(mut t) = trimmer(doc, page, tolerance) else {
+        return;
+    };
+    for (id, len, ops) in &mut streams {
+        let mine = uses.get(id).copied().unwrap_or(0) == 1;
+        if !t.run(ops, mine) {
+            continue;
+        }
+        let bytes = content::write(ops);
+        if bytes.len() < *len {
+            out.insert(*id, bytes);
+        }
+    }
+}
+
+/// Trim one page's whole content, given as operations (#141: clean's
+/// combined stream). Returns whether anything changed.
+pub(crate) fn trim_ops(doc: &Document, page: &Page, ops: &mut [Op], tolerance: f64) -> bool {
+    match trimmer(doc, page, tolerance) {
+        Some(mut t) => t.run(ops, true),
+        None => false,
+    }
+}
+
+fn trimmer<'a>(doc: &'a Document, page: &'a Page, tolerance: f64) -> Option<Trimmer<'a>> {
     let unit = PageInfo::of(doc, page).user_unit;
     if !(unit.is_finite() && unit > 0.0) {
-        return;
+        return None;
     }
     let gstates = doc
         .resolve(page.dict.get(b"Resources").unwrap_or(&Object::Null))
@@ -141,27 +175,7 @@ fn trim_page(
             Object::Dict(d) => Some(d),
             _ => None,
         });
-    let mut t = Trimmer::new(doc, gstates, tolerance / unit);
-    for (id, len, ops) in &mut streams {
-        let mine = uses.get(id).copied().unwrap_or(0) == 1;
-        let mut edits = Vec::new();
-        for (i, op) in ops.iter().enumerate() {
-            t.step(i, op, mine, &mut edits);
-        }
-        t.end_stream();
-        if edits.is_empty() {
-            continue;
-        }
-        for (i, op) in edits {
-            if let Some(slot) = ops.get_mut(i) {
-                *slot = op;
-            }
-        }
-        let bytes = content::write(ops);
-        if bytes.len() < *len {
-            out.insert(*id, bytes);
-        }
-    }
+    Some(Trimmer::new(doc, gstates, tolerance / unit))
 }
 
 /// A point in user space as written in the input and as it will be
@@ -217,6 +231,23 @@ impl<'a> Trimmer<'a> {
             current: [(0.0, 0.0); 2],
             subpath: [(0.0, 0.0); 2],
         }
+    }
+
+    /// Trim one stream in place (nothing written when `write` is false);
+    /// returns whether anything changed.
+    fn run(&mut self, ops: &mut [Op], write: bool) -> bool {
+        let mut edits = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            self.step(i, op, write, &mut edits);
+        }
+        self.end_stream();
+        let changed = !edits.is_empty();
+        for (i, op) in edits {
+            if let Some(slot) = ops.get_mut(i) {
+                *slot = op;
+            }
+        }
+        changed
     }
 
     /// Look at operation `i` of a stream, adding what to write instead to

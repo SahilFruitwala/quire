@@ -78,6 +78,19 @@ export interface SaveOptions {
    */
   trimVectors?: boolean;
   /**
+   * Clean (#141, D142): each page's content streams are combined into one
+   * and sanitized, dropping what readers skip (unknown operators outside
+   * `BX`/`EX`, operators with missing or wrong operands, unmatched `Q`,
+   * `ET` and `EMC`) and closing what is left open, plus empty `q Q` and
+   * `BT ET` and paths that are neither painted nor clip. Resources nothing
+   * draws (fonts, images, forms, graphics states, colour spaces, patterns,
+   * shadings, marked-content properties) are dropped from pages, forms and
+   * annotation appearances, except from dictionaries something else in the
+   * file also refers to. Cannot be combined with `incremental`. Default
+   * false.
+   */
+  clean?: boolean;
+  /**
    * Lossy image recompression (D23, D36). Images drawn at more than
    * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
    * Indexed over those) are re-encoded as JPEG at `quality`, each only
@@ -603,13 +616,13 @@ export interface MergeOptions {
 /** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; level?: number; recompressFlate?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 /** Options for a save to a target size (D141), used by every try. */
@@ -620,6 +633,8 @@ export interface TargetOptions {
   subsetFonts?: boolean;
   /** Trim vector precision in every try; steps from balanced on trim anyway. */
   trimVectors?: boolean;
+  /** Clean in every try (D142). */
+  clean?: boolean;
   level?: number;
   recompressFlate?: boolean;
   encrypt?: SaveOptions["encrypt"];

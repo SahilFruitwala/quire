@@ -993,6 +993,30 @@ test("trimVectors rounds page content numbers; incremental refuses it (D133)", (
   throwsCode(() => compress(input, { trimVectors: 1 }), "invalid-argument");
 });
 
+test("clean drops unused resources and sanitizes content; incremental refuses it (D142)", () => {
+  const body = "q BT /F1 12 Tf 10 10 Td (a) Tj ET Q Q foo";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+    "<</Type /Page /Parent 2 0 R /Resources <</Font <</F1 5 0 R /F2 6 0 R>>>> /Contents 4 0 R>>",
+    `<</Length ${body.length}>>\nstream\n${body}\nendstream`,
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Courier>>",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  using pdf = Pdf.open(input);
+  const out = text(pdf.save({ xref: "classic", clean: true }));
+  assert.match(out, /Helvetica/);
+  assert.doesNotMatch(out, /Courier/);
+  assert.match(text(pdf.save({ xref: "classic" })), /Courier/);
+  assert.doesNotMatch(text(compress(input, { xref: "classic", clean: true }).bytes), /Courier/);
+  assert.doesNotMatch(text(merge([input], { xref: "classic", clean: true }).bytes), /Courier/);
+  using back = Pdf.open(pdf.save({ clean: true }), { strict: true });
+  assert.equal(back.pageText(0).trim(), "a");
+  throwsCode(() => pdf.save({ clean: "yes" }), "invalid-argument");
+  throwsCode(() => pdf.save({ incremental: true, clean: true }), "invalid-argument");
+});
+
 test("rotate and delete pages in place (D42)", () => {
   const orig = buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",
