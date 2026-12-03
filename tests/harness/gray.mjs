@@ -9,7 +9,10 @@
 //   that Quire takes as written (ICC-based RGB, D134). At most MAX_DIFF of
 //   a page's pixels may differ by more than MAX_DELTA in luma, no 3 × 3
 //   block may differ by more than SOLID throughout, and the page's mean
-//   difference must be at most MAX_MEAN.
+//   difference must be at most MAX_MEAN. Blend modes other than Normal
+//   don't commute with gray (the luma of a blend isn't the blend of the
+//   lumas), so files using one get D134's limits instead (mean at most 6)
+//   and are counted apart.
 // Also measured, not gated: colourful pixels (channels more than 16 apart)
 // before and after, over the pages checked.
 // With --all images are converted too (D134, JS `grayscale`), and the
@@ -50,6 +53,7 @@ const MAX_DELTA = 24;
 const MAX_DIFF = 0.001;
 const SOLID = 48;
 const MAX_MEAN = args.all ? 6 : 1;
+const BLEND_MEAN = 6;
 const COLOURFUL = 16;
 
 const files = [];
@@ -137,6 +141,7 @@ function diff(a, b, w, h) {
 
 const tmp = mkdtempSync(join(tmpdir(), "quire-gray-"));
 const glyphs = (t) => t.replace(/[\s\u0001]/g, "");
+let blended = 0;
 let pass = 0, skip = 0, touched = 0, sizeA = 0, sizeB = 0, timeA = 0, timeB = 0, worstMean = 0;
 // Per file with more than 1% colourful pixels before: the share left.
 const left = [];
@@ -150,10 +155,12 @@ for (const path of files) {
   const base = join(tmp, "base.pdf"), gray = join(tmp, "gray.pdf");
   const r = spawnSync(bin, [path, base, gray, ...extra], { encoding: "utf8" });
   if (r.status !== 0) { skip++; continue; } // Quire can't open it: not this gate's concern.
-  const [la, lb, ta, tb] = r.stdout.trim().split(" ").map(Number);
+  const [la, lb, ta, tb, blend] = r.stdout.trim().split(" ").map(Number);
+  const loose = args.all || blend === 1;
   sizeA += la; sizeB += lb; timeA += ta; timeB += tb;
   if (la === lb && readFileSync(base).equals(readFileSync(gray))) { pass++; continue; }
   touched++;
+  if (blend === 1) blended++;
   let a, b;
   try {
     a = await load(base);
@@ -178,8 +185,9 @@ for (const path of files) {
       else {
         const d = diff(x.pixels, y.pixels, x.w, x.h);
         fileMean = Math.max(fileMean, d.mean);
-        if (d.mean > MAX_MEAN) problem = `page ${i}: mean luma difference ${d.mean.toFixed(2)} > ${MAX_MEAN}`;
-        else if (!args.all && (d.n > MAX_DIFF * x.w * x.h || d.solid)) problem = `page ${i}: ${d.n} pixels differ in luma by more than ${MAX_DELTA} (max ${d.max.toFixed(0)}, ${d.solid} in solid areas)`;
+        const limit = blend === 1 ? Math.max(MAX_MEAN, BLEND_MEAN) : MAX_MEAN;
+        if (d.mean > limit) problem = `page ${i}: mean luma difference ${d.mean.toFixed(2)} > ${limit}`;
+        else if (!loose && (d.n > MAX_DIFF * x.w * x.h || d.solid)) problem = `page ${i}: ${d.n} pixels differ in luma by more than ${MAX_DELTA} (max ${d.max.toFixed(0)}, ${d.solid} in solid areas)`;
         before += colourful(x.pixels);
         after += colourful(y.pixels);
         total += x.w * x.h;
@@ -207,5 +215,5 @@ for (const f of failures) console.log(`FAIL ${f}`);
 left.sort((x, y) => x - y);
 const median = left.length ? left[Math.floor(left.length / 2)] : 0;
 const pct = (v) => `${(100 * v).toFixed(1)}%`;
-console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed, worst page mean luma difference ${worstMean.toFixed(2)}; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
+console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
 process.exit(failures.length ? 1 : 0);

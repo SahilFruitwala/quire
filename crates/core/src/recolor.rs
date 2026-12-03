@@ -20,7 +20,10 @@
 //! operands by their count, as its caller's colour operators have already
 //! become gray. A stream drawn in two places that would be rewritten
 //! differently (a form without resources drawn with two resource
-//! dictionaries that name colours differently) is left as written.
+//! dictionaries that name colours differently) is left as written. A page
+//! whose streams split an operation between them is read as one stream,
+//! as readers do, and written back as one when the streams are its own;
+//! otherwise it is left as written.
 //!
 //! **Left as written:** pattern spaces (the pattern itself is converted:
 //! a coloured tiling pattern's content, a shading pattern's shading), the
