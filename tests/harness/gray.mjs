@@ -5,8 +5,8 @@
 // - the same page count, and text identical for each page;
 // - brightness: the luma of each pixel stays as it was. Luma is linear, so
 //   anti-aliased edges keep it too; what moves is rounding, gradients
-//   sampled into segments, and colours pdf.js converts through a profile
-//   that Quire takes as written (ICC-based RGB, D134). At most MAX_DIFF of
+//   sampled into segments, and colours pdf.js and Quire draw differently
+//   (below). At most MAX_DIFF of
 //   a page's pixels may differ by more than MAX_DELTA in luma, no 3 × 3
 //   block may differ by more than SOLID throughout, and the page's mean
 //   difference must be at most MAX_MEAN. Blend modes other than Normal
@@ -14,7 +14,8 @@
 //   lumas), so files using one get D134's limits instead (mean at most 6)
 //   and are counted apart. Gray follows how Quire draws a colour (D134),
 //   and pdf.js draws some colours differently (Separation and DeviceN
-//   through Lab or ICC alternates, found on tier C), so a page over the
+//   through Lab or ICC alternates, and some ICC-based RGB, found on tier C),
+//   so a page over the
 //   limits is checked again with Quire's renderer on both sides, and fails
 //   only when it is over them there too.
 // Also measured, not gated: colourful pixels (channels more than 16 apart)
