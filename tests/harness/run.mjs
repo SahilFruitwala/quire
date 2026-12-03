@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true } or { bilevel: true }) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -353,6 +353,18 @@ async function runFile(f) {
         if (problem) fail(`grayscale: ${problem}`);
       } catch (e) {
         fail(`grayscale: ${e.code ?? ""} ${e.message}`);
+      }
+      // D135: bilevel gives a valid file with the same pages and text,
+      // pages within D23's mean difference, and never a larger file than
+      // the lossy save without it.
+      try {
+        const out = pdf.save({ compress: true, images: { bilevel: true } });
+        r.bilevel = { lossy: r.images?.lossy, bilevel: out.length };
+        if (r.images && out.length > r.images.lossy) fail(`bilevel: ${out.length} bytes > lossy ${r.images.lossy}`);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        if (problem) fail(`bilevel: ${problem}`);
+      } catch (e) {
+        fail(`bilevel: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();
