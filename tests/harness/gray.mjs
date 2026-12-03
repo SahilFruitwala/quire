@@ -12,7 +12,11 @@
 //   difference must be at most MAX_MEAN. Blend modes other than Normal
 //   don't commute with gray (the luma of a blend isn't the blend of the
 //   lumas), so files using one get D134's limits instead (mean at most 6)
-//   and are counted apart.
+//   and are counted apart. Gray follows how Quire draws a colour (D134),
+//   and pdf.js draws some colours differently (Separation and DeviceN
+//   through Lab or ICC alternates, found on tier C), so a page over the
+//   limits is checked again with Quire's renderer on both sides, and fails
+//   only when it is over them there too.
 // Also measured, not gated: colourful pixels (channels more than 16 apart)
 // before and after, over the pages checked.
 // With --all images are converted too (D134, JS `grayscale`), and the
@@ -30,6 +34,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { Pdf } from "../../crates/wasm/pkg/node.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
@@ -139,6 +144,22 @@ function diff(a, b, w, h) {
   return { n, max, solid, mean: sum / (w * h) };
 }
 
+/** Page `i` drawn by Quire, as RGBA. */
+function quirePage(path, i) {
+  using pdf = Pdf.open(readFileSync(path));
+  const px = pdf.renderPage(i - 1, { scale: SCALE });
+  return { w: px.width, h: px.height, pixels: px.data };
+}
+
+/** A problem with page `i` by `limit`, or null. */
+function judge(x, y, i, limit, loose) {
+  const d = diff(x.pixels, y.pixels, x.w, x.h);
+  if (d.mean > limit) return { d, problem: `page ${i}: mean luma difference ${d.mean.toFixed(2)} > ${limit}` };
+  if (!loose && (d.n > MAX_DIFF * x.w * x.h || d.solid)) return { d, problem: `page ${i}: ${d.n} pixels differ in luma by more than ${MAX_DELTA} (max ${d.max.toFixed(0)}, ${d.solid} in solid areas)` };
+  return { d, problem: null };
+}
+
+let rejudged = 0;
 const tmp = mkdtempSync(join(tmpdir(), "quire-gray-"));
 const glyphs = (t) => t.replace(/[\s\u0001]/g, "");
 let blended = 0;
@@ -183,11 +204,14 @@ for (const path of files) {
       if (!same) problem = `page ${i}: text differs`;
       else if (x.w !== y.w || x.h !== y.h) problem = `page ${i}: size differs`;
       else {
-        const d = diff(x.pixels, y.pixels, x.w, x.h);
-        fileMean = Math.max(fileMean, d.mean);
         const limit = blend === 1 ? Math.max(MAX_MEAN, BLEND_MEAN) : MAX_MEAN;
-        if (d.mean > limit) problem = `page ${i}: mean luma difference ${d.mean.toFixed(2)} > ${limit}`;
-        else if (!loose && (d.n > MAX_DIFF * x.w * x.h || d.solid)) problem = `page ${i}: ${d.n} pixels differ in luma by more than ${MAX_DELTA} (max ${d.max.toFixed(0)}, ${d.solid} in solid areas)`;
+        const { d, problem: p } = judge(x, y, i, limit, loose);
+        fileMean = Math.max(fileMean, d.mean);
+        if (p) {
+          const q = judge(quirePage(base, i), quirePage(gray, i), i, limit, loose);
+          if (q.problem) problem = `${p}; in Quire: ${q.problem}`;
+          else rejudged++;
+        }
         before += colourful(x.pixels);
         after += colourful(y.pixels);
         total += x.w * x.h;
@@ -215,5 +239,5 @@ for (const f of failures) console.log(`FAIL ${f}`);
 left.sort((x, y) => x - y);
 const median = left.length ? left[Math.floor(left.length / 2)] : 0;
 const pct = (v) => `${(100 * v).toFixed(1)}%`;
-console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
+console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}, ${rejudged} pages within the limits only as Quire draws them; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
 process.exit(failures.length ? 1 : 0);

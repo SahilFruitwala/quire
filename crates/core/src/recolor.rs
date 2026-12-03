@@ -4,11 +4,13 @@
 //!
 //! **Gray value.** D134's mapping, so images and vectors agree: Rec. 601
 //! luma (0.299 R + 0.587 G + 0.114 B) of RGB components as written (Cal
-//! and ICC-based RGB taken as sRGB); CMYK (device, Cal or ICC-based)
-//! through the renderer's DeviceCMYK conversion (D71); ICC-based gray and
-//! CalGray as they are. Lab, Indexed, Separation and DeviceN go through the
-//! renderer to sRGB (their lookup table or tint transform first), then
-//! luma.
+//! RGB taken as sRGB); CMYK (device or Cal) through the renderer's
+//! DeviceCMYK conversion (D71); CalGray and ICC-based gray as they are.
+//! ICC-based colour, Lab, Indexed, Separation and DeviceN go through the
+//! renderer to sRGB (their profile, lookup table or tint transform), then
+//! luma: unlike images (D134), an ICC-based colour isn't taken as written,
+//! as its profile may not be RGB at all (a tint transform into a Lab-based
+//! profile, found on tier C).
 //!
 //! **Content.** In page content, form XObjects, coloured tiling patterns, Type 3 glyph procedures and annotation
 //! appearances: `rg`/`RG` and `k`/`K` become `g`/`G`; `cs`/`CS` naming a
@@ -34,7 +36,7 @@
 //! are D134's).
 //!
 //! **Shadings** become DeviceGray. A function becomes a function of gray:
-//! exactly for RGB spaces when it is exponential or stitches exponential
+//! exactly for DeviceRGB and CalRGB when it is exponential or stitches exponential
 //! ones (luma is linear); otherwise by sampling it (128 points per
 //! stitched part) into stitched linear segments within half a level of
 //! 8-bit gray. A function of two inputs (function-based shadings) becomes
@@ -143,14 +145,6 @@ pub(crate) fn gray_of(cs: &ColourSpace, c: &[f64]) -> Option<f64> {
         ColourSpace::Gray => Some(at(0)),
         ColourSpace::Rgb => Some(luma([at(0), at(1), at(2)])),
         ColourSpace::Cmyk => Some(luma(cmyk_to_srgb(at(0), at(1), at(2), at(3)))),
-        ColourSpace::Icc { alt, .. }
-            if matches!(
-                **alt,
-                ColourSpace::Gray | ColourSpace::Rgb | ColourSpace::Cmyk
-            ) =>
-        {
-            gray_of(alt, c)
-        }
         ColourSpace::Indexed {
             base,
             hival,
@@ -209,7 +203,6 @@ fn is_kept(cs: &ColourSpace) -> bool {
 fn linear(cs: &ColourSpace) -> Option<[f64; 3]> {
     match cs {
         ColourSpace::Rgb => Some(LUMA),
-        ColourSpace::Icc { alt, .. } if matches!(**alt, ColourSpace::Rgb) => Some(LUMA),
         _ => None,
     }
 }
