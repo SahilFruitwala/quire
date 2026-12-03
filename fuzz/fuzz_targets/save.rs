@@ -1,6 +1,6 @@
 #![no_main]
 //! open → save (plain, compress, lossy images, grayscale, 1-bit, SSIM, encrypted) → reopen: never panics, and anything saved
-//! must reopen without xref reconstruction.
+//! must reopen without xref reconstruction and with the same page count.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, EncryptMethod, Encryption, ImageOptions, Limits, OpenOptions, Permissions, SaveOptions};
 
@@ -15,6 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(doc) = Document::open(data.to_vec(), opts.clone()) else {
         return;
     };
+    let pages = doc.pages().map(|p| p.len()).ok();
     // Compress (D22) with object streams; plain saves in both xref modes;
     // lossy image recompression (D23), which decodes and re-encodes images,
     // the same converting them to gray (D134), with black-and-white images
@@ -35,6 +36,9 @@ fuzz_target!(|data: &[u8]| {
             let back = Document::open(out, opts.clone())
                 .unwrap_or_else(|e| panic!("saved output does not reopen: {e}"));
             assert!(!back.xref().reconstructed, "saved output needed reconstruction");
+            if let Some(n) = pages {
+                assert_eq!(back.pages().map(|p| p.len()).ok(), Some(n), "page count changed");
+            }
         }
     }
     // Encrypted (D118), reopened with the user password. AES-128 only: the

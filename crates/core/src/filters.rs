@@ -358,7 +358,9 @@ fn tiff_undo(mut data: Vec<u8>, row_len: usize, bpp: usize) -> Vec<u8> {
 /// a short final row is decoded as far as it goes.
 fn png_undo(data: &[u8], row_len: usize, bpp: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    let mut prev = vec![0u8; row_len];
+    // A row never reads past the data it has, so a huge `/Columns` needs no
+    // buffer larger than the data.
+    let mut prev = vec![0u8; row_len.min(data.len())];
     for encoded in data.chunks(row_len.saturating_add(1)) {
         let Some((&tag, body)) = encoded.split_first() else {
             break;
@@ -431,6 +433,13 @@ mod tests {
         assert_eq!(png_undo(&[1, 5, 1, 1], 3, 1), vec![5, 6, 7]);
         assert_eq!(png_undo(&[0, 10, 20, 3, 4, 6], 2, 1), vec![10, 20, 9, 20]);
         assert_eq!(png_undo(&[4, 1, 2], 2, 1), vec![1, 3]);
+    }
+
+    #[test]
+    fn png_huge_columns_allocates_by_data() {
+        // `/Columns 4000000000` on a short stream (found by fuzzing): the
+        // short row decodes as it would with any row length past it.
+        assert_eq!(png_undo(&[1, 5, 1, 1], 4_000_000_000, 1), vec![5, 6, 7]);
     }
 
     #[test]
