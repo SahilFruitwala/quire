@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Quire</title>
-<meta name="description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.2 MB of WebAssembly. See how it compares with MuPDF on measured speed, size and memory, and what comes next.">
+<meta name="description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.2 MB of WebAssembly. See how it compares with MuPDF 1.28.6 on measured speed, size and memory, and what comes next.">
 <meta name="color-scheme" content="light dark">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Quire">
-<meta property="og:description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.2 MB of WebAssembly. See how it compares with MuPDF on measured speed, size and memory, and what comes next.">
+<meta property="og:description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.2 MB of WebAssembly. See how it compares with MuPDF 1.28.6 on measured speed, size and memory, and what comes next.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -109,8 +109,8 @@ pdf.deletePages([5]);
       </div>
 
       <div class="stats">
-        <div class="stat rv" style="--i:0"><b><span data-count="5" data-dec="0">5</span> ms</b><span>Time to start the engine</span><small>MuPDF takes 135 ms (Quire 1.0.0). 1.25.0 starts about 1.6× slower than 1.0.0 because of its larger download.</small></div>
-        <div class="stat rv" style="--i:1"><b><span data-count="2.5" data-dec="1">2.5</span>×</b><span>Less memory on large files, at best</span><small>542 MB vs 1,340 MB organizing a 270 MB scan. Extracting uses 2.2× less.</small></div>
+        <div class="stat rv" style="--i:0"><b><span data-count="15" data-dec="0">15</span> ms</b><span>Time to start the engine</span><small>MuPDF takes 42 ms. Median of 15 fresh Node processes.</small></div>
+        <div class="stat rv" style="--i:1"><b><span data-count="1.6" data-dec="1">1.6</span>×</b><span>Less memory on large files, at best</span><small>1,393 MB vs 2,249 MB compressing a 272 MB scan. Organizing uses 1.4× less.</small></div>
         <div class="stat rv" style="--i:2"><b><span data-count="1068" data-dec="0">1,068</span></b><span>Valid files from 1,190 damaged ones</span><small>837 for MuPDF, on the project’s own malformed-file test (version 0.12.0)</small></div>
         <div class="stat rv" style="--i:3"><b><span data-count="3.4" data-dec="1">3.4</span>×</b><span>Faster compression with workers</span><small>100-page scan: 4.9 s on one thread, 1.5 s with the worker pool. 4.2× on a 500-page scan.</small></div>
       </div>
@@ -121,13 +121,13 @@ pdf.deletePages([5]);
   <section class="band alt" id="faster">
     <div class="wrap">
       <p class="kicker rv">Performance</p>
-      <h2 class="rv" style="--i:1">Faster to first result. Much faster on big files.</h2>
-      <p class="lede rv" style="--i:2">Measured against the MuPDF code that powers filemite today, on the same files, on the same Mac. Pick a case and replay it.</p>
+      <h2 class="rv" style="--i:1">Faster on most files. Up to 2.2× on big ones.</h2>
+      <p class="lede rv" style="--i:2">Quire 1.25.0 measured against MuPDF 1.28.6 on the same files, on the same machine. Pick a case and replay it.</p>
 
       <div class="ctl rv">
         <div class="seg" id="dataset" role="group" aria-label="File type">
           <button aria-pressed="true" data-v="typical">Typical real file</button>
-          <button aria-pressed="false" data-v="large">270 MB scan</button>
+          <button aria-pressed="false" data-v="large">272 MB scan</button>
         </div>
         <div class="seg" id="ops" role="group" aria-label="Operation">
           <button aria-pressed="true" data-v="extract">Extract pages</button>
@@ -156,7 +156,7 @@ pdf.deletePages([5]);
     <div class="wrap">
       <p class="kicker rv">Quire vs MuPDF</p>
       <h2 class="rv" style="--i:1">Where it wins today, and where it doesn’t yet.</h2>
-      <p class="lede rv" style="--i:2">Every Quire output passed validation with the right page count and the same text. Lossless operations matched the original pixel for pixel in pdf.js, except on one file where every engine differed the same way.</p>
+      <p class="lede rv" style="--i:2">Every sampled Quire output passed <code>qpdf --check</code> with the right page count. One sampled MuPDF output did not.</p>
 
       <div class="ctl rv">
         <div class="seg" id="filter" role="group" aria-label="Filter results">
@@ -170,24 +170,24 @@ pdf.deletePages([5]);
         <table>
           <thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead>
           <tbody id="rows">
-            <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.2 MB, against 10.4 MB. Start-up was 5 ms against 135 ms on 1.0.0; 1.25.0 takes about 1.6× as long as 1.0.0, still far below MuPDF. This is most of the gap on small files.</p></td></tr>
-            <tr data-r="good"><td>Large documents</td><td><span class="tag good">Quire ahead</span></td><td><p>Up to 3.7× faster once the engine is warm, and 2.2 to 2.5× less peak memory. In this test filemite’s MuPDF code also completed every large file.</p></td></tr>
-            <tr data-r="tie"><td>Small files, warm</td><td><span class="tag tie">Even</span></td><td><p>Extract, organize and merge land within about 8% of each other once the engine is loaded. Split is 1.35× faster in Quire.</p></td></tr>
-            <tr data-r="good"><td>Lossless file size</td><td><span class="tag good">Quire ahead</span></td><td><p>0.95× to 1.0× of MuPDF’s output, using Quire’s compressing save.</p></td></tr>
+            <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.2 MB and 15 ms, against 10.4 MB and 42 ms.</p></td></tr>
+            <tr data-r="good"><td>Large documents</td><td><span class="tag good">Quire ahead</span></td><td><p>1.2 to 2.2× faster on a 272 MB scan, with 1.2 to 1.6× less peak memory. Quire merged two copies (544 MB out); MuPDF ran out of WebAssembly memory.</p></td></tr>
+            <tr data-r="good"><td>Real-world files</td><td><span class="tag good">Quire ahead</span></td><td><p>Over 1,000 PDFs from a public web crawl, Quire takes 0.84× MuPDF’s time to extract, 0.80× to organize, 0.83× to merge and 0.55× to compress losslessly. It opened 997 files; MuPDF opened 998.</p></td></tr>
+            <tr data-r="warn"><td>Splitting into pages</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>On the same 1,000 files Quire takes 3.35× MuPDF’s time in total. The gap grows with page count: 2.8 s against 38 ms on one 136-page file.</p></td></tr>
+            <tr data-r="good"><td>Lossless file size</td><td><span class="tag good">Quire ahead</span></td><td><p>0.94× of MuPDF’s output across the 1,000 real-world files, using Quire’s compressing save.</p></td></tr>
             <tr data-r="good"><td>Damaged files</td><td><span class="tag good">Quire ahead</span></td><td><p>Valid output from 1,068 of 1,190 deliberately damaged files, against 837. That is the project’s own test, not mine.</p></td></tr>
-            <tr data-r="warn"><td>Lossy compression of real files</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>filemite’s own pipeline reaches about 0.47 of the original size. Quire reaches about 0.59 at quality 75, and it is faster.</p></td></tr>
-            <tr data-r="warn"><td>Scanned documents</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>filemite turns black-and-white scans into 1-bit images: 1 MB from a 54 MB synthetic test scan. Quire produces 30 MB, because it doesn’t convert grayscale scans to 1-bit yet.</p></td></tr>
+            <tr data-r="warn"><td>Lossy compression of real files</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>Measured on 1.0.0, not re-run: filemite’s own pipeline reached about 0.47 of the original size, Quire about 0.59 at quality 75. Palette images have landed since.</p></td></tr>
+            <tr data-r="warn"><td>Scanned documents</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>Measured on 1.0.0, not re-run: filemite turns black-and-white scans into 1-bit images, 1 MB from a 54 MB synthetic test scan, against 30 MB for Quire.</p></td></tr>
             <tr data-r="warn"><td>Rendering to pixels</td><td><span class="tag warn">Not included</span></td><td><p>Quire has no renderer. Its output is meant to be shown by stock pdf.js.</p></td></tr>
-            <tr data-r="warn"><td>Redaction</td><td><span class="tag warn">Not yet</span></td><td><p>Planned for version 1.1.</p></td></tr>
+            <tr data-r="tie"><td>Redaction</td><td><span class="tag tie">Both</span></td><td><p>Quire removes content under redaction areas, not just covers it. Not benchmarked.</p></td></tr>
             <tr data-r="good"><td>Licence</td><td><span class="tag good">Quire ahead</span></td><td><p>MuPDF is AGPL. Quire uses permissive dependencies only. Its own package licence is still being decided.</p></td></tr>
           </tbody>
         </table>
       </div>
       <ul class="notes">
         <li>Merging in filemite adds a bookmark per file. Quire keeps each file’s own bookmarks but has no option to add one per file.</li>
-        <li>On small text files Quire used more memory when merging (47 MB against 9 MB).</li>
-        <li>Tested in Node on one Mac, not in a browser. On small files, most of the first-use gap is engine start-up, not the work itself.</li>
-        <li>Large test files were generated by the project’s benchmark scripts. Real-world numbers come from 40 PDFs picked at random with a fixed seed from a public web crawl.</li>
+                <li>Tested in Node 22 on Linux (4 cores), not in a browser.</li>
+        <li>The large file is a synthetic 85-page colour scan (300 dpi JPEGs). Real-world numbers come from the first 1,000 files of the SafeDocs CC-MAIN-2021-31 crawl, the project’s tier-C set.</li>
       </ul>
     </div>
   </section>
@@ -202,7 +202,6 @@ pdf.deletePages([5]);
         <div class="lane rv" style="--i:0">
           <h3><span class="dot a"></span>Next</h3>
           <ul>
-            <li><b>Redaction</b>Remove content from pages for good, not just cover it up. Scoped for version 1.1.</li>
             <li><b>A rendering worker</b>Quire’s own renderer, in a separate worker. Today pdf.js draws Quire’s output.</li>
             <li><b>Adoption in filemite</b>Switch tools over one at a time, not all at once. That is the plan in the log.</li>
           </ul>
@@ -211,7 +210,7 @@ pdf.deletePages([5]);
           <h3><span class="dot b"></span>Then</h3>
           <ul>
             <li><b>Smarter scan compression</b>Suggested by these benchmarks, not on the roadmap: 1-bit and palette image strategies to close the size gap on scans.</li>
-            <li><b>Speed on real-world files</b>On the full test set including its hardest tier, lossless compress takes 1.35× MuPDF’s time at 0.946× the size. The log names that tier as where speed work should look.</li>
+            <li><b>Faster splitting</b>Suggested by these benchmarks: split takes 3.35× MuPDF’s time on real-world files, and the gap grows with page count.</li>
             <li><b>More font subsetting</b>Support for CFF and Type 1 fonts, beyond TrueType.</li>
           </ul>
         </div>
@@ -233,19 +232,18 @@ pdf.deletePages([5]);
       <p class="kicker rv">How we measured</p>
       <h3 class="rv" style="font-size:32px;letter-spacing:-.03em;max-width:24ch;--i:1">A comparison you can check.</h3>
       <ul class="notes rv" style="--i:2">
-        <li>filemite’s real MuPDF code ran unmodified against Quire 1.0.0 on identical inputs.</li>
-        <li>Quire 1.25.0 was re-measured against 1.0.0 on the project’s 280-file test set (Node 22, Linux, interleaved runs): open, save, split and merge are within 3%, flatten is 6% faster and compress is 9% faster. Start-up rose from 8.4 to 13.5 ms. The MuPDF comparison has not been re-run.</li>
-        <li>Each measurement ran in a fresh process, one at a time, with the two engines interleaved so drift hits both equally.</li>
-        <li>A result counted only if the output passed <code>qpdf --check</code>, had the right page count and kept the same text. Pixel comparison through pdf.js was reported separately: one file differed in every engine, and MuPDF’s merge of one more differed.</li>
-        <li>Quire’s compressing save was used, because it matches filemite’s own save options. Its default save writes uncompressed files that are about 9 to 15% larger.</li>
-        <li>Ratios are geometric means across files. Failures and invalid outputs are all reported, and none were dropped.</li>
+        <li>MuPDF 1.28.6 ran through its official npm package as a black box, with the same operations as Quire: <code>garbage</code> saves for page operations and <code>garbage=4,compress</code> for lossless compression. filemite’s own lossy and 1-bit pipelines are not part of that package, so those rows still come from the 1.0.0 run.</li>
+        <li>Real-world files: each operation timed twice per file with the engine warm, keeping the faster run. Both engines ran side by side, each restarted every 100 files.</li>
+        <li>Large file: each operation in a fresh process, three runs each, engines alternated, repeated twice. Peak memory is the process’s maximum resident size.</li>
+        <li>One output in five, and every large-file output, was checked with <code>qpdf --check</code> and a page count. Quire passed 791 of 791; MuPDF 790 of 791. Text and pixels were not compared this time.</li>
+        <li>Ratios are total time across files. Failures are all reported, and none were dropped.</li>
       </ul>
     </div>
   </section>
 </main>
 
 <footer class="band alt">
-  <div><span>Quire 1.25.0 · MuPDF comparison from Quire 1.0.0 vs MuPDF 1.28.1 as used in filemite 0.5.1</span><span>Benchmarks run on macOS with Node 26</span></div>
+  <div><span>Quire 1.25.0 compared with MuPDF 1.28.6</span><span>Benchmarks run on Linux with Node 22, December 2026</span></div>
 </footer>
 <script src="assets/app.js"></script>
 </body>

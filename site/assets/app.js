@@ -132,18 +132,18 @@
   /* ---------- interactive comparison (measured values, ms and MB) ---------- */
   var D = {
     typical: {
-      note: "Average per file over the sampled real-world PDFs (30 to 40 files per operation, 12 sets of three for merge), from loading the engine to a finished file.",
-      ops: { extract: [147, 23], organize: [152, 25], split: [160, 30], merge: [171, 38] }, mem: null
+      note: "Average per file over 1,000 real-world PDFs from a public web crawl, with the engine already running (merge: the first 50 files into one).",
+      ops: { extract: [5.06, 4.25], organize: [6.52, 5.24], split: [6.26, 21.01], merge: [225, 186] }, mem: null
     },
     large: {
-      note: "A 270 MB, 500-page scan with the engine already running. Peak memory was measured in a separate run.",
-      ops: { extract: [219, 84], organize: [321, 128], split: [390, 136] },
-      mem: { extract: [881, 406], organize: [1340, 542], split: [1331, 551] }
+      note: "A 272 MB, 85-page colour scan with the engine already running. MuPDF could not merge two copies: its WebAssembly memory ran out.",
+      ops: { extract: [528, 288], organize: [1158, 536], split: [572, 470] },
+      mem: { extract: [1732, 1358], organize: [2247, 1615], split: [1639, 1392] }
     }
   };
   var ds = "typical", op = "extract", raf = 0;
   var fm = $("#fm"), fq = $("#fq"), om = $("#om"), oq = $("#oq"), ratio = $("#ratio"), ratiotxt = $("#ratiotxt"), mem = $("#mem");
-  var fmt = function (n) { return Math.round(n).toLocaleString("en-US"); };
+  var fmt = function (n) { return n < 10 ? n.toFixed(1) : Math.round(n).toLocaleString("en-US"); };
 
   function setPressed(group, v) { $$("button", group).forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.v === v)); }); }
   function refreshOps() {
@@ -159,21 +159,21 @@
     var final = function () {
       fm.style.width = "100%"; fq.style.width = "100%"; om.textContent = fmt(m) + " ms"; oq.textContent = fmt(q) + " ms";
     };
-    ratio.textContent = x.toFixed(1) + "× faster";
+    ratio.textContent = x >= 1 ? x.toFixed(1) + "× faster" : (1 / x).toFixed(1) + "× slower";
     ratiotxt.textContent = "Quire takes " + share + "% of MuPDF’s time (" + fmt(q) + " ms vs " + fmt(m) + " ms).";
     var mm = d.mem && d.mem[op];
     mem.hidden = !mm;
     if (mm) mem.innerHTML = "Peak memory: <b>" + fmt(mm[1]) + " MB</b> for Quire against <b>" + fmt(mm[0]) + " MB</b> for MuPDF, " + (mm[0] / mm[1]).toFixed(1) + "× less.";
     if (reduce) { final(); return; }
     fm.style.width = "0%"; fq.style.width = "0%"; om.textContent = "0 ms"; oq.textContent = "0 ms";
-    var slow = 2800, k = m / slow, t0 = null;   // the slower engine takes 2.8 s on screen
+    var top = Math.max(m, q), k = top / 2800, t0 = null;   // the slower engine takes 2.8 s on screen
     raf = requestAnimationFrame(function step(ts) {
       if (t0 === null) t0 = ts;
       var el = (ts - t0) * k;                    // simulated ms elapsed
       var a = clamp(el / m, 0, 1), b = clamp(el / q, 0, 1);
       fm.style.width = a * 100 + "%"; fq.style.width = b * 100 + "%";
       om.textContent = fmt(Math.min(el, m)) + " ms"; oq.textContent = fmt(Math.min(el, q)) + " ms";
-      if (a < 1) raf = requestAnimationFrame(step);
+      if (a < 1 || b < 1) raf = requestAnimationFrame(step);
     });
   }
   $("#dataset").addEventListener("click", function (e) { var b = e.target.closest("button"); if (!b) return; ds = b.dataset.v; setPressed(this, ds); refreshOps(); run(); });
