@@ -1947,5 +1947,46 @@ Decided 2026-12-03. Fourth in D132's compress order. `ImageOptions::min_ssim: Op
   - A JS binding test: smaller than fixed 90 and within a mean difference of 6; one-shot `compress`, `save` and workers agree; validation.
   - A balanced save in the `save` fuzz target.
 
+## D137 — Palettes of up to 256 colours (#106)
+Decided 2026-12-03. Fifth in D132's compress order. `ImageOptions::min_palette_psnr: Option<u16>` (tenths of a dB; JS `images: { minPalettePsnr }` in dB, so also on `compress`, `compressAsync`, `merge` and `saveAsync`) offers each image the lossy pass encodes a palette: its colours cut to at most 256 and stored as `/Indexed` over its own colour space, with Flate data. Off by default; without it saves are byte for byte as before.
+- **Why:** charts, diagrams, screenshots and logos have few colours and sharp edges. JPEG spends bits on those edges and rings around them; a palette stores them exactly or nearly. filemite (the author's app, through MuPDF) tries a palette when the PSNR stays above a threshold and prefers it to a JPEG that is only slightly smaller. Its thresholds are the reference: 45 dB (light), 40 (balanced), 36 (strong). Only those numbers and the idea were taken; filemite's MuPDF compress layer wasn't read (CLEAN_ROOM).
+- **Which images:** those the lossy pass already encodes (D23, D36, D136): gray, RGB and CMYK samples and Indexed indices, Flate or DCT, after any downsampling. Also colour line art (D23's guard: Flate data under 15% of its samples), which the lossy pass otherwise keeps; it is offered only an exact palette, at its own size. Not with `grayscale` (D134 already chooses between a gray JPEG and lossless gray), not over a `/Decode` (on `/Indexed` it maps indices), and Indexed line art keeps its own palette.
+- **The palette** (`palette.rs`):
+  - An image with 256 colours or fewer gets exactly those, at the fewest bits per index (1, 2, 4 or 8).
+  - Otherwise the distinct colours (radix-sorted, with counts) are split into 256 boxes: always the box with the largest squared error, along its channel of largest variance, between the two values that leave the least error on both sides, found from 256 per-value sums so each split is one pass. That is a greedy variance cut in the spirit of Wu, "Efficient statistical computations for optimal color quantization" (Graphics Gems II, 1991), on the exact colours rather than a histogram. Each box becomes its rounded mean.
+  - Its PSNR is computed exactly, over all samples, against the pixels being encoded; below the target there is no palette. No dithering: it adds noise that Flate can't compress and that the target would have to pay for.
+- **Choice:**
+  - A palette replaces the JPEG when it is at most 10% larger (`PALETTE_SLACK`), and is always within the keep rules (D23's 10% saving on a same-size JPEG source).
+  - Line art becomes an exact palette only when that is smaller than its data.
+  - In the writer, a palette is kept only when its object (dictionary, lookup table included, and data) is smaller than the original's as the save writes it. Compress may deflate the original harder than its input was, and harder than the palette's level 6. Found on tier C: comparing with the input's size let 36 files grow, and comparing stream data alone let 4 grow by the hex lookup table (up to 1.5 KB). The table is now a literal string, about half that.
+- **Speed:** the JPEG is made first, so the palette has a byte budget. An image 256 rows or taller is first tried on every 8th band of 16 rows; if the palette misses the target there, or its size scaled up from there is over 1.25 × the budget, no full palette is made. Before that, colour scans (2 megapixels, 256 colours at 40 dB, palettes 2–3 × the JPEG) spent about 150 ms each in cutting and deflating: compress at fixed quality 75 took 3.5 × as long. A box split that sorted its colours was replaced by the per-value sums for the same reason (greedy splits on skewed scans re-sorted one large box hundreds of times).
+- **Workers (D43):** job wire format `QJ5`. Pixels carry the target and the line-art flag, and there is an Indexed outcome (size, bits, lookup table, data).
+- **Gate:** `run.mjs` also saves each file with filemite's balanced setting and palettes, `{ compress: true, images: { quality: 85, minQuality: 45, minSsim: 0.955, minPalettePsnr: 40 } }`. The file must pass qpdf, open in pdf.js with the same page count and text, have every page within D23's mean difference of 6, and be no larger than lossless compress.
+  - **Tier A/B:** 203 pass, 0 fail. 4 files differ from the balanced save without palettes, all smaller (−4.6% over the 4; two UTF text samples −25%).
+  - **Tier C** (the same checks, first 30 pages, scale 1, by hand, on every file the palette changes): balanced, 155 files (1,768 pages), and strong with 36 dB, 159 files (1,822 pages), all pass. 0000540.pdf fails qpdf's check with and without palettes, as its input does (a direct kid in a name tree); its pages pass. Worst page per file: balanced median 0.29, 99th percentile 3.52, largest 5.79 (0000462.pdf, the same as without palettes). On no file does the palette raise the worst page by more than 0.03: exact palettes change nothing, and 36–40 dB is well inside D23's limit.
+- **Size, tier C (WASM, Node 24, a fresh document per save, #209):**
+
+  | 997 files | without palettes | with palettes | files changed | change on those |
+  |---|---|---|---|---|
+  | fixed 75 (40 dB) | 918.6 MB | 914.2 MB | 177 | −1.41% |
+  | balanced (0.955, 45–85, 40 dB) | 882.4 MB | 878.4 MB | 155 | −1.43% |
+  | strong (0.93, 35–75, 100 dpi, 36 dB) | 809.8 MB | 805.8 MB | 158 | −1.44% |
+
+  - Balanced, per changed file: median −0.5%, best −41.2% (0000409.pdf), then −40.7% (0000641.pdf) and −33.2% (0000902.pdf); 9 files save 10% or more. 6 grow, by at most 0.1%: the slack over a JPEG. None is larger than lossless compress. Over all of tier C, balanced with palettes is 4.4% smaller than fixed quality 75.
+  - Most of the saving is exact palettes for colour line art, the rest palettes in place of JPEGs. Counted natively at fixed 75 on the changed files, before the writer's check below: 1,689 line-art images saved 9.9 MB of stream data against their input, and 1,251 palettes replaced JPEGs (in 0000466.pdf, a 1299 × 1681 JPEG source: 46.0 KB re-encoded, 12.9 KB as a palette).
+- **Time:** four processes on 4 cores, so totals are higher than D136's single-process ones; the ratios are what matter. Fixed 75 takes 1.47 × as long (123.3 s → 181.7 s), balanced 1.23 × (242.8 s → 297.8 s), strong 1.29 × (176.9 s → 228.2 s). On 0000849.pdf (1,478 images), balanced takes 34.2 s → 38.5 s on one worker and 10.0 s → 11.2 s on 4. On 0000826.pdf: 3.4 s → 5.0 s, and 2.0 s → 2.5 s.
+- **MuPDF (1.28.6, npm WASM build, black box, D6, D7):** it has no palette reduction or lossy image pass; D136's run of `garbage=deduplicate,compress,objstms` on the same 997 files gave 1,328.8 MB. Balanced with palettes is 33.9% smaller in total (D136: 33.6% without). Not like for like: the gap is the lossy pass, and palettes add 0.3 points.
+- **WASM:** the core grows from 2,161,327 to 2,177,792 bytes (+16.5 KB), within D130's 2.5 MiB.
+- **Weighed and rejected:**
+  - **Dithering:** see above.
+  - **A k-means refinement** (each colour to its nearest entry, then new means), not tried: it would raise PSNR a little, but costs colours × 256 per pass, a large share of the time on photos with 100,000 colours, which mostly lose to their JPEG anyway.
+  - **PNG predictors on the indices**, not tried: indices are labels, so differences between neighbours carry no meaning.
+  - **No slack** (a palette only when smaller than the JPEG): measured natively at fixed 75 before the writer's check, it saved about the same (−1.24% against −1.22% on the 184 files then changed). The slack follows filemite: a palette has no artefacts, so a few percent are worth it, and it costs at most 0.1% on a balanced file.
+- **Checks:**
+  - Unit tests: few colours kept exactly at the fewest bits (2 to 256 colours; gray and CMYK); a banded gradient cut within 40 dB and noise refused at 40 dB but cut at a loose target, its error measured; determinism and short input; the radix sort; the wire format with the new fields and outcome, and a bad bit depth refused.
+  - Five Rust tests in `tests/images.rs`: a quality-95 JPEG of a chart becomes a palette within 36 dB and smaller than the JPEG, and an unreachable target gives the JPEG's bytes; a photo is unchanged, it is off by default, and with `grayscale` it changes nothing; RGB line art becomes an exact 4-bit palette at its own size, Indexed line art is left alone; CMYK line art and the chart come out Indexed over their own space, and workers give the same bytes.
+  - A JS binding test: line art exactly as before in a render, smaller; `compress`, `save` and workers agree; `null` is off; validation.
+  - A palette save (36 dB, 100 dpi) in the `save` fuzz target.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
