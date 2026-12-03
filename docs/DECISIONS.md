@@ -2076,54 +2076,63 @@ Decided 2026-12-03. The first task D132 resumes after the compress list. `SaveOp
 - **Checks:** Rust unit tests for sanitizing (dropped operators, balancing, redundant operations, `BX`/`EX`, colour operands, unused `Tf`) and `tests/clean.rs` (shared resources keep their union, a dictionary also used as `/DR` kept whole, shared category dictionaries pruned in place, forms with and without resources, inherited resources pruned on the node, Type 3 fonts, patterns, soft masks, appearances and `DefaultRGB`, unreadable content keeps everything, streams combined and sanitized, shared streams kept while resources still prune, nothing to clean gives the same bytes, clean with trimming, incremental refused); a JS binding test. `scripts/ci-local.sh rust wasm` passes.
 - **Fuzzing (added 2026-12-03):** a `clean` fuzz target saves its input as page content with `clean`, requires the result to reopen strictly, balanced (no stray `Q`, `ET`, `EMC` or `EX`, no nested `BT`, nothing left open) and unchanged by a second clean; and saves its input as a file with `clean` (alone, with compress, with trimming), requiring a reopen without reconstruction, the same page count and balanced rewritten pages. Its first run found compress dropping pages (amended in D22), which the `save` target now also checks. The `save` target then found `/Columns 4000000000` on a PNG predictor allocating 4 GB before reading the data; the row buffer is now sized by the data. Local runs after the fixes: `clean` 61,000 runs in 300 s on 3 workers, `save` 14,800 runs in 300 s, no failures.
 
-## D143 — Object API in the JS binding (#142) — *proposed*
-Proposed 2026-12-03, not yet decided: this records the design for the owner to accept or change before any code is written. It is the next task after D142 and before #145 (C ABI) and #146 (Python), which can expose the same model. The Rust side already has it (`Document::get`, `resolve`, `raw`, `decoded`, `set`, `add`, `trailer`, `catalog`); #142 is about JS.
-- **Copies, not live handles.** Reading an object returns a plain JS value, a copy taken at that moment. Changing one means writing the whole object back with `setObject` (or adding one with `addObject`), as Rust's `set` and `add` do. #142 asked for "typed wrappers with lifetime rules matching the Rust API". Rust's rule is that a borrowed `&Object` lives only until the next edit, which JS can't enforce, so a live handle would have to be either a pointer that can dangle or a lookup that runs on every access. Copies need neither, and they match the rest of the binding: `annotations`, `links`, `fields` and `attachments` already return copies keyed by object number, and their update functions take that number. A copy stays valid after `free`, a save or another edit; it just goes out of date, as an annotation list does.
-- **Values.** One JS form per PDF type, chosen so a read followed by a write changes nothing in the file:
+## D143 — Object API in the JS binding (#142)
+Decided 2026-12-03, at the owner's request, after a proposal the owner accepted with its recommended answers: copies rather than live handles, integral reals written back as integers, plain JS strings as text strings, and a budget of 20 KB. The next task after D142 and before #145 (C ABI) and #146 (Python), which can expose the same model. Rust already had the operations (`Document::get`, `resolve`, `raw`, `decoded`, `set`, `add`, `trailer`); #142 brings them to JS.
+- **Copies, not live handles.** Reading an object returns a plain JS value, a copy taken at that moment. To change one, the caller writes the whole object back with `setObject`, or adds a new one with `addObject`, as Rust's `set` and `add` do. #142 asked for "typed wrappers with lifetime rules matching the Rust API". Rust's rule is that a borrowed `&Object` lives only until the next edit, which JS can't enforce, so a live handle would either dangle or need a lookup on every access. Copies need neither, and they match the rest of the binding: `annotations`, `links` and `attachments` return copies keyed by object number. A copy stays usable after `free`, a save or an edit; it only goes out of date.
+- **Values:**
 
   | PDF | JS |
   |---|---|
   | null, boolean | `null`, `boolean` |
-  | integer | `number`; `bigint` outside ±2⁵³ |
+  | integer | `number`; `bigint` outside ±(2⁵³ − 1) |
   | real | `number` |
   | name | `PdfName`, interned: `PdfName.of("Page") === PdfName.of("Page")` |
-  | string | `PdfString`: `bytes` (Uint8Array), `hex` (boolean), `text` (decoded from PDFDocEncoding or UTF-16BE, as the rest of the binding decodes) |
+  | string | `PdfString`: `bytes`, `hex`, and `text` decoded from UTF-16 or UTF-8 with a byte-order mark, else PDFDocEncoding |
   | array | `Array` |
-  | dictionary | plain object with a null prototype; keys are the name's bytes, with `#xx` escapes where they aren't printable UTF-8 |
-  | stream | `PdfStream`: `dict` only; the data is read separately (below) |
+  | dictionary | a plain object with a null prototype |
+  | stream | `PdfStream` with `dict` only; the data is read and written separately |
   | indirect reference | `PdfRef`: `num`, `gen`, `equals()` |
 
-  An integral real reads as a `number` and is written back as an integer. That is the only change a round trip can make, and it is allowed: §7.3.3 accepts an integer wherever a real is expected. When writing, a plain JS string becomes a text string (PDFDocEncoding when it fits, otherwise UTF-16BE with a BOM). `NaN` and infinities are refused.
+  - **Names and keys:** a name is spelled in UTF-8 where its bytes are valid UTF-8. `#xx` stands for `#`, whitespace and control bytes, and for every byte past 0x7f when the bytes aren't valid UTF-8, so the spelling maps back to the bytes exactly. `PdfName.of` canonicalizes, so `PdfName.of("#41") === PdfName.of("A")`. Dictionary keys use the same spelling. Interned names are held through `WeakRef`, so a long-running process reading untrusted files doesn't keep every name it ever saw.
+  - **Numbers:** a safe integer writes as an integer, and any other finite number as a real. An integral real therefore writes back as an integer, which §7.3.3 allows. In practice it changes nothing, because the writer already prints `2.0` as `2`.
+  - **Text:** a plain JS string writes as a text string, encoded as `fill::text_string` encodes text: PDFDocEncoding when it fits, otherwise UTF-16BE with a byte-order mark.
+  - **Refused when writing:** `NaN` and infinities; bigints outside 64 bits; functions and symbols; `undefined` inside arrays (it is left out of dictionaries); byte arrays, which are ambiguous here (use `new PdfString(bytes)`); objects that aren't plain, such as a `Map`; and values nested more than 1000 deep, which also catches cyclic values.
 - **Reading:**
-  - `object(ref)` returns the object one level deep: direct objects are included, references stay `PdfRef`.
-  - `resolve(value)` follows references until it reaches a direct object.
-  - `trailer` returns the trailer dictionary, and `catalogRef` the root's reference.
-  - `pageRef(page)` returns a page dictionary's reference. That is where "iterating pages' objects" starts, and the caller walks it with `object` and `resolve`.
-  - `objectRefs()` lists every object in the file and in the edits, as `PdfRef`s.
-  
-  Missing and free objects read as `null`, and a generation that doesn't match reads as `null` too, as in Rust (§7.3.10). Nothing is followed implicitly, so cycles can't hang a read.
-- **Stream data:** `streamData(ref, { decoded })` returns a copy, raw by default. Decoded data counts toward D10's limits like any other decode. Image codecs stay out of scope: `decoded` reverses only the generic filters (Flate, LZW, ASCII85, ASCIIHex, RunLength, with predictors), and it refuses DCT, JPX, JBIG2 and CCITT with `unsupported`. Images already have `renderPage` and the image save options.
+  - `object(ref)` returns one level: references stay `PdfRef`, so a read can't loop. A plain number means generation 0.
+  - `resolve(value)` follows references and throws `reference-cycle` on a loop or after 100 steps.
+  - `trailer`, `catalogRef` and `pageRef(page)` give the starting points, and `objectRefs()` lists every object in the file and the edits.
+  - Missing objects and object 0 read as `null`. Files do contain `0 0 R`: the `wire` fuzz target found that the codec refused them, so such files couldn't be written back. A reference whose generation doesn't match reads as it does in Rust, the object with a `generation-mismatch` warning (an error in strict mode). The proposal had said `null` here.
+- **Stream data:** `streamData(ref, { decoded })` returns a copy, raw by default. Decoding is its own operation with the whole D140 budget (`Document::decoded_alone`), so reading many streams never uses up the per-document limit. Image codecs are refused with `unsupported`, as in `filters::decode`.
 - **Writing:**
-  - `setObject(ref, value)` replaces or creates an object, and `addObject(value)` returns a new `PdfRef`.
-  - `setStream(ref, dict, data, opts)` and `addStream(dict, data, opts)` handle streams, because a stream must be an indirect object (§7.3.8). They store `data` as given, with the dictionary's `/Filter`. With `{ encode: true }` they deflate it and set `/Filter /FlateDecode` themselves. `/Length` is always set by Quire.
-  - `setTrailerEntry(key, value)` covers the trailer keys a caller may own (`/Root`, `/Info`, `/ID`). `/Size`, `/Prev`, `/XRefStm` and `/Encrypt` are refused, because the writer computes them.
-  - Nothing is validated beyond syntax: a caller can break a page tree, as with MuPDF's object API. Every high-level call sees the edit, because Rust's `set` already clears the page tree, font and image caches. Incremental saves write exactly the objects changed, since the edits are the overlay (D15). A save in progress (`saveAsync`, `merge`) refuses edits, as other edits are refused today.
-- **Across the boundary:** a compact tagged JSON, written and read in Rust, and turned into the classes above in `api.js`. String and stream bytes go as base64 inside it, or as a separate `Uint8Array` for stream data. This is the pattern `annotationsJson` and `linksJson` already use, so it adds no dependency (no serde).
+  - `setObject(ref, value)` needs an object that exists with that generation (`Document::generation`). Anything else is refused, as is object 0. New objects come from `addObject`.
+  - `setStream(ref, dict, data?, { encode })` and `addStream(dict, data, { encode })` write streams, because a stream must be an indirect object (§7.3.8). `data` is stored as given, under the dictionary's `/Filter`. With `encode`, `data` is given decoded and is deflated at save time, and the dictionary may not name a filter. Leaving `data` out of `setStream` keeps the existing data, so a read and write-back of a stream copies nothing. `/Length` is always set by the writer.
+  - `setTrailerEntry` sets `/Root` and `/Info` (references) and `/ID` (two strings), and `null` removes `/Info` or `/ID`. The other keys belong to the writer and are refused.
+  - Nothing is checked beyond syntax: a caller can break a page tree, as with MuPDF's object API. Every other call sees the edit at once, because `Document::set` already clears the page tree and the font and image caches; the binding test checks that `pageInfo` sees a changed `/Rotate`. A pending `merge` or `saveAsync` refuses edits, as it refuses other edits.
+  - A full save drops objects nothing refers to and renumbers the rest (D15). An added object therefore has to be referenced from something the document uses. The guide says so, and an incremental save keeps the numbers.
+- **Across the boundary:** a binary form, `quire_pdf::wire`, in place of the tagged JSON the proposal named. It is faster, carries name and string bytes exactly without escaping or base64, and needs no JSON parser in Rust. Each value is a tag byte and a little-endian payload (the table is in the module). `wire::decode` treats its input as untrusted:
+  - it checks every length and count against the bytes left before allocating;
+  - it caps nesting at the document's `max_nesting_depth`;
+  - it refuses non-finite reals, generations past 65535, stream tags and trailing bytes.
+  
+  #145 and #146 can use the same form.
 - **Size and speed:**
-  - **Budget:** at most 20 KB of WASM, measured. About 372 KB of D130's 2.5 MiB is left after D142.
-  - **Speed:** an `object` call costs a JSON encode and decode, which is fine for scripts that walk a document and slow for bulk work. If benchmarks show it matters, a batched `objects(refs)` can follow.
-- **Not in this task:**
-  - typed wrappers (`Page`, `Font` and so on) over the generic values;
-  - live handles and change notification;
-  - deleting objects (`setObject(ref, null)` writes null, and unreferenced objects already drop out on a full save, D15);
-  - image decoding through `streamData`;
-  - the same API in Rust beyond what exists. Rust gains only the conversion code, so #145 and #146 can reuse the tagged format.
-- **Checks planned:**
-  - JS binding tests: every value type round trips; names are interned; integers and bigints; non-UTF-8 name bytes; hex strings; streams raw, decoded and encoded on add; trailer keys refused; a pending save refuses edits; `free` leaves earlier copies usable.
-  - A corpus gate on tiers A and B (`tests/harness/objects.mjs`): read every object and write it back unchanged, save, then require qpdf-clean output, the same page count and text, and identical renders against a plain save.
-  - A fuzz target that does the same per file in Rust, through the conversion code.
-- **Open questions for the owner:**
-  1. Copies (above), or live handles despite the cost?
-  2. Should integral reals be written back as reals, which needs a separate `PdfReal` type, instead of the integer change §7.3.3 allows?
-  3. Should a plain JS string mean a text string (above), or should it be refused so that names and strings are always explicit?
-  4. Is 20 KB the right budget?
+  - **Size:** the WASM core grows from 2,251,792 to 2,269,797 bytes (+17.6 KiB), inside the 20 KB budget.
+  - **Speed:** on tiers A and B, reading every object and writing it back takes 20 µs per object in total (11,289 objects in 228 ms, Node 24).
+- **Not done:** typed wrappers (`Page`, `Font` and so on); live handles; deleting objects (write `null`, or stop referring to them); image decoding in `streamData`; a batched `objects(refs)`, which can follow if a benchmark needs it.
+- **Gate:** `tests/harness/objects.mjs` reads every object of every tier A/B file, writes each back (streams with `setStream`, keeping the data) and saves. The save must give the same bytes as a plain save. If it doesn't, the output must reopen strictly with the same page count and text. Result: 251 files, all byte-identical; 29 files skipped because they don't open or save.
+- **Checks:**
+  - **Rust:** unit tests for `wire` (every type round trips, including non-UTF-8 name bytes and `0 0 R`; 11 kinds of bad input are refused; nesting is capped exactly).
+  - **JS:** `crates/wasm/test/objects.test.mjs`, 12 tests covering:
+    - names interned and canonical;
+    - text encoding and PDFDocEncoding;
+    - trailer, catalog, pages and missing objects;
+    - every object of the generated files written back byte-identically;
+    - all value types through a compress save;
+    - edits seen by `metadata` and `pageInfo` and kept by full, incremental and compress saves;
+    - streams raw, decoded, encoded and kept;
+    - 10 refused values plus refused writes and trailer keys, leaving the save unchanged;
+    - `__proto__` and `constructor` keys as plain data;
+    - reference cycles;
+    - copies outliving `free`;
+    - a pending `saveAsync`.
+  - **Fuzzing:** a `wire` fuzz target decodes arbitrary bytes, and anything accepted must round trip. It also encodes and decodes every object of the input as a file. About 131,000 runs in 240 s on 4 workers, with no failures after the object 0 fix.

@@ -123,6 +123,9 @@ jobs:
       - name: Vector precision gate (D133)
         run: node vectors.mjs
         working-directory: tests/harness
+      - name: Object API gate (D143)
+        run: node objects.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:
@@ -148,7 +151,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw, vectors, clean]
+        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw, vectors, clean, wire]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)

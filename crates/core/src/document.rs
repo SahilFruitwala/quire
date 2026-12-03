@@ -528,6 +528,16 @@ impl Document {
         self.diag.borrow().counts().clone()
     }
 
+    /// The generation of object `num` if it exists (a file entry that is
+    /// not free, or an edit), as [`Document::object_ids`] lists it.
+    pub fn generation(&self, num: u32) -> Option<u16> {
+        match self.xref.get(num) {
+            Some(XrefEntry::InUse { generation, .. }) => Some(generation),
+            Some(XrefEntry::Compressed { .. }) => Some(0),
+            _ => self.overlay.contains_key(&num).then_some(0),
+        }
+    }
+
     /// Every object number that exists (file entries that are not free,
     /// plus overlay objects), ascending.
     pub fn object_ids(&self) -> Vec<ObjId> {
@@ -688,6 +698,14 @@ impl Document {
             StreamData::Owned { .. } | StreamData::Shared { .. } => 0,
         };
         self.decode_bytes(raw, &stream.dict, offset)
+    }
+
+    /// [`Document::decoded`] as an operation of its own, with the whole
+    /// `Limits::max_total_decoded` budget (D140): for bindings reading one
+    /// stream at a time (D143).
+    pub fn decoded_alone(&self, stream: &Stream) -> Result<Vec<u8>> {
+        let _op = self.operation();
+        self.decoded(stream)
     }
 
     /// Start one operation (a save, image jobs, a render or a text

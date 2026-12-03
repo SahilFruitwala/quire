@@ -26,7 +26,7 @@ CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
 NODE_MAJOR=24
-FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean)
+FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire)
 
 tools=$root/.tools
 mkdir -p "$tools/bin"
@@ -139,7 +139,7 @@ job_wasm() {
   (cd tests/harness && npm ci --silent)
   python3 scripts/build-fonts.py --latin-only
   local gate
-  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors render; do
+  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors objects render; do
     step "wasm: gate $gate.mjs"
     (cd tests/harness && node "$gate.mjs")
   done

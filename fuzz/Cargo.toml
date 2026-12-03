@@ -100,3 +100,9 @@ name = "clean"
 path = "fuzz_targets/clean.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false

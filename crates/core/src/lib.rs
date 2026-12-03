@@ -62,6 +62,7 @@ pub mod textdraw;
 mod ttf;
 mod unicode;
 pub mod vectors;
+pub mod wire;
 pub mod writer;
 pub mod xref;
 
