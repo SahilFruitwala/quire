@@ -262,6 +262,57 @@ export class Drawing {
   text(x: number, y: number, text: string, opts?: { font?: FontHandle | string; size?: number }): this;
 }
 
+/**
+ * A PDF value as the object API reads and writes it (#142, D143). Values
+ * are copies: change one and write it back with `setObject`.
+ *
+ * Integers read as `number` (`bigint` past ±2⁵³), reals as `number`; a
+ * whole number writes back as an integer. A plain JS string writes as a
+ * text string. In a dictionary, `undefined` values are left out.
+ */
+export type PdfValue =
+  | null | boolean | number | bigint | string
+  | PdfName | PdfString | PdfRef | PdfValue[] | PdfDict;
+/** A dictionary: keys are names without the slash, spelled as `PdfName.name`. */
+export interface PdfDict { [key: string]: PdfValue | undefined }
+
+/** A PDF name. Interned: `PdfName.of("Page") === PdfName.of("Page")`. */
+export class PdfName {
+  private constructor();
+  /** `name` without the slash; `#xx` stands for byte xx (`#23` for `#`). */
+  static of(name: string): PdfName;
+  /** Canonical spelling: UTF-8, with `#xx` for `#`, whitespace, controls and invalid bytes. */
+  readonly name: string;
+  /** The name's bytes (a copy). */
+  readonly bytes: Uint8Array;
+}
+
+/** A PDF string, as stored. */
+export class PdfString {
+  constructor(bytes: Uint8Array, opts?: { hex?: boolean });
+  /** A text string: PDFDocEncoding when it fits, else UTF-16BE. */
+  static text(s: string): PdfString;
+  bytes: Uint8Array;
+  /** Written as `<…>`. */
+  hex: boolean;
+  /** The bytes decoded as a text string. */
+  readonly text: string;
+}
+
+/** An indirect reference. */
+export class PdfRef {
+  constructor(num: number, gen?: number);
+  readonly num: number;
+  readonly gen: number;
+  equals(other: unknown): boolean;
+}
+
+/** A stream as `object` reads it: the dictionary only. */
+export class PdfStream {
+  constructor(dict: PdfDict);
+  dict: PdfDict;
+}
+
 export class Pdf implements Disposable {
   private constructor();
   static open(data: Uint8Array | ArrayBuffer, opts?: OpenOptions): Pdf;
@@ -592,6 +643,30 @@ export class Pdf implements Disposable {
   saveToTarget(target: number, opts?: TargetOptions): TargetResult;
   /** `saveToTarget` with the image work on a worker pool; see `saveAsync`. */
   saveToTargetAsync(target: number, opts?: TargetOptions & { workers?: number }): Promise<TargetResult>;
+  /** Object `ref` (a number means generation 0), one level deep: nested references stay `PdfRef`. Missing objects are `null`. */
+  object(ref: PdfRef | number): PdfValue | PdfStream;
+  /** Follow references from `value` until a direct object. */
+  resolve(value: PdfValue): PdfValue | PdfStream;
+  /** The trailer dictionary. */
+  readonly trailer: PdfDict;
+  /** The catalog's reference, or null when `/Root` is direct. */
+  readonly catalogRef: PdfRef | null;
+  /** Page `page`'s dictionary reference (0-based). */
+  pageRef(page: number): PdfRef;
+  /** Every object in the file and the edits, ascending. */
+  objectRefs(): PdfRef[];
+  /** Replace object `ref`, which must exist with that generation. Nothing is checked beyond syntax. */
+  setObject(ref: PdfRef | number, value: PdfValue): void;
+  /** Add an object; returns its reference. Refer to it from something the document uses: a full save drops objects nothing refers to, and renumbers the rest (an incremental save keeps numbers). */
+  addObject(value: PdfValue): PdfRef;
+  /** A stream's data as stored, or with Flate, LZW, ASCII85, ASCIIHex and RunLength undone (`decoded`; image filters are `unsupported`). */
+  streamData(ref: PdfRef | number, opts?: { decoded?: boolean }): Uint8Array;
+  /** Replace stream `ref`. `data` undefined keeps its data. With `encode`, `data` is decoded bytes, deflated on save, and `dict` may not name a filter. `/Length` is always set by Quire. */
+  setStream(ref: PdfRef | number, dict: PdfDict, data?: Uint8Array | ArrayBuffer, opts?: { encode?: boolean }): void;
+  /** Add a stream; returns its reference. */
+  addStream(dict: PdfDict, data: Uint8Array | ArrayBuffer, opts?: { encode?: boolean }): PdfRef;
+  /** Set `/Root` or `/Info` (references) or `/ID` (two strings) in the trailer; null removes `/Info` or `/ID`. The writer owns the other keys. */
+  setTrailerEntry(key: "Root" | "Info" | "ID", value: PdfValue): void;
   free(): void;
   [Symbol.dispose](): void;
 }

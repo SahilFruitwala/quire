@@ -115,7 +115,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 
 ## D22 — Compress (lossless)
 - **API:** `SaveOptions.compress` (JS `save({ compress: true })`, one-shot `compress(data, opts)`, and `compress` in one-shot `merge` options). Default off.
-- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 (*amended by D92:* level 6 by default, chosen with `compress_level`) and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). Unused objects already drop out (D15); object streams are deflated at level 9.
+- **What it does:** Flate streams (single FlateDecode, predictors kept) are re-deflated at level 9 (*amended by D92:* level 6 by default, chosen with `compress_level`) and unfiltered streams Flate-encoded, each only when smaller; Flate streams whose zlib header marks the default or maximum level (FLEVEL ≥ 2) are kept as they are (*amended 2026-11-11:* on tier B they gained 77 KB of 5.2 MB at level 9 for ~70% of compress time; compress time 941 → 298 ms, output +0.83%); streams with any other filter or external `/F` data are copied raw. Identical objects are merged to a fixpoint (first one kept, deterministic). Pages, page-tree nodes, annotations, form fields and structure elements are never merged (their containers require distinct objects). *Amended 2026-12-03:* neither is anything listed in a `/Kids` or `/Annots` array, whatever its `/Type`. Readers accept leaf pages without `/Type /Page`, and two identical ones were merged, so `/Kids` listed one page twice and the file lost a page (found by the `clean` fuzz target). Unused objects already drop out (D15); object streams are deflated at level 9.
 - **Not done (lossy, later):** image downsampling/re-encoding, font subsetting, content-stream rewriting. (*Amended:* images in D23; TrueType font subsetting in D41.)
 - **Gate:** the corpus harness compresses every passing file and requires qpdf-clean output, identical per-page text and pixels, and size ≤ plain save. D6 measures it against MuPDF `garbage=deduplicate,compress,objstms`.
 - **Save fix (same change):** a document whose pages were recovered by scanning, or that has placeholder pages, is saved through merge so the pages are written under a fresh page tree (previously a plain save dropped them all).
@@ -1782,8 +1782,8 @@ Decided 2026-12-02. Builds on D122 (text writing), D123 (wrapping the page's con
 
 ## D129 — CI runs on master only, after merge
 Decided 2026-12-02, at the owner's request. Amends D19's "per-PR gate" and its marker rule.
-- **No workflow runs on pull requests.** `ci.yml` runs on pushes to `master`/`main` (each merge) and by hand (`workflow_dispatch`). `skeleton/**` pushes no longer trigger it. The nightly tier-C run is unchanged.
-- **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs on master, or locally with `scripts/ci-local.sh fuzz`.
+- **No workflow runs on pull requests.** `ci.yml` runs on pushes to `master`/`main` (each merge) and by hand (`workflow_dispatch`). *Amended by D144:* `ci.yml` now runs by hand only. `skeleton/**` pushes no longer trigger it. The nightly tier-C run is unchanged.
+- **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs locally with `scripts/ci-local.sh fuzz` (or by hand in CI, D144).
 - **Version markers:** `version.yml` no longer checks the PR body before merge. On merge it reads the marker as before, but a missing or conflicting one bumps the patch version with a workflow warning instead of failing, so a merge always releases.
 - **Trade-off:** a broken change is found after it lands on `master`, not before. Fix forward with a new PR.
 
@@ -2074,3 +2074,71 @@ Decided 2026-12-03. The first task D132 resumes after the compress list. `SaveOp
 - **Time (native, tier C):** compress takes 14.6 s in total, compress with `clean` 84.4 s before images were skipped. Most of what is left is parsing large content: 0000943 (forms with 2.9 MB of compressed content) takes 3.1 s against 40 ms, 0000888 (910 pages of 8 streams each) 1.9 s against 32 ms. It is off by default, and D6's goal is for lossless compress, which is unchanged.
 - **WASM:** the core grows from 2,196,431 to 2,249,148 bytes (+52.7 KB), within D130's 2.5 MiB. That is three times D133's cost and worth shrinking (D120, D127).
 - **Checks:** Rust unit tests for sanitizing (dropped operators, balancing, redundant operations, `BX`/`EX`, colour operands, unused `Tf`) and `tests/clean.rs` (shared resources keep their union, a dictionary also used as `/DR` kept whole, shared category dictionaries pruned in place, forms with and without resources, inherited resources pruned on the node, Type 3 fonts, patterns, soft masks, appearances and `DefaultRGB`, unreadable content keeps everything, streams combined and sanitized, shared streams kept while resources still prune, nothing to clean gives the same bytes, clean with trimming, incremental refused); a JS binding test. `scripts/ci-local.sh rust wasm` passes.
+- **Fuzzing (added 2026-12-03):** a `clean` fuzz target saves its input as page content with `clean`, requires the result to reopen strictly, balanced (no stray `Q`, `ET`, `EMC` or `EX`, no nested `BT`, nothing left open) and unchanged by a second clean; and saves its input as a file with `clean` (alone, with compress, with trimming), requiring a reopen without reconstruction, the same page count and balanced rewritten pages. Its first run found compress dropping pages (amended in D22), which the `save` target now also checks. The `save` target then found `/Columns 4000000000` on a PNG predictor allocating 4 GB before reading the data; the row buffer is now sized by the data. Local runs after the fixes: `clean` 61,000 runs in 300 s on 3 workers, `save` 14,800 runs in 300 s, no failures.
+
+## D143 — Object API in the JS binding (#142)
+Decided 2026-12-03, at the owner's request, after a proposal the owner accepted with its recommended answers: copies rather than live handles, integral reals written back as integers, plain JS strings as text strings, and a budget of 20 KB. The next task after D142 and before #145 (C ABI) and #146 (Python), which can expose the same model. Rust already had the operations (`Document::get`, `resolve`, `raw`, `decoded`, `set`, `add`, `trailer`); #142 brings them to JS.
+- **Copies, not live handles.** Reading an object returns a plain JS value, a copy taken at that moment. To change one, the caller writes the whole object back with `setObject`, or adds a new one with `addObject`, as Rust's `set` and `add` do. #142 asked for "typed wrappers with lifetime rules matching the Rust API". Rust's rule is that a borrowed `&Object` lives only until the next edit, which JS can't enforce, so a live handle would either dangle or need a lookup on every access. Copies need neither, and they match the rest of the binding: `annotations`, `links` and `attachments` return copies keyed by object number. A copy stays usable after `free`, a save or an edit; it only goes out of date.
+- **Values:**
+
+  | PDF | JS |
+  |---|---|
+  | null, boolean | `null`, `boolean` |
+  | integer | `number`; `bigint` outside ±(2⁵³ − 1) |
+  | real | `number` |
+  | name | `PdfName`, interned: `PdfName.of("Page") === PdfName.of("Page")` |
+  | string | `PdfString`: `bytes`, `hex`, and `text` decoded from UTF-16 or UTF-8 with a byte-order mark, else PDFDocEncoding |
+  | array | `Array` |
+  | dictionary | a plain object with a null prototype |
+  | stream | `PdfStream` with `dict` only; the data is read and written separately |
+  | indirect reference | `PdfRef`: `num`, `gen`, `equals()` |
+
+  - **Names and keys:** a name is spelled in UTF-8 where its bytes are valid UTF-8. `#xx` stands for `#`, whitespace and control bytes, and for every byte past 0x7f when the bytes aren't valid UTF-8, so the spelling maps back to the bytes exactly. `PdfName.of` canonicalizes, so `PdfName.of("#41") === PdfName.of("A")`. Dictionary keys use the same spelling. Interned names are held through `WeakRef`, so a long-running process reading untrusted files doesn't keep every name it ever saw.
+  - **Numbers:** a safe integer writes as an integer, and any other finite number as a real. An integral real therefore writes back as an integer, which §7.3.3 allows. In practice it changes nothing, because the writer already prints `2.0` as `2`.
+  - **Text:** a plain JS string writes as a text string, encoded as `fill::text_string` encodes text: PDFDocEncoding when it fits, otherwise UTF-16BE with a byte-order mark.
+  - **Refused when writing:** `NaN` and infinities; bigints outside 64 bits; functions and symbols; `undefined` inside arrays (it is left out of dictionaries); byte arrays, which are ambiguous here (use `new PdfString(bytes)`); objects that aren't plain, such as a `Map`; and values nested more than 1000 deep, which also catches cyclic values.
+- **Reading:**
+  - `object(ref)` returns one level: references stay `PdfRef`, so a read can't loop. A plain number means generation 0.
+  - `resolve(value)` follows references and throws `reference-cycle` on a loop or after 100 steps.
+  - `trailer`, `catalogRef` and `pageRef(page)` give the starting points, and `objectRefs()` lists every object in the file and the edits.
+  - Missing objects and object 0 read as `null`. Files do contain `0 0 R`: the `wire` fuzz target found that the codec refused them, so such files couldn't be written back. A reference whose generation doesn't match reads as it does in Rust, the object with a `generation-mismatch` warning (an error in strict mode). The proposal had said `null` here.
+- **Stream data:** `streamData(ref, { decoded })` returns a copy, raw by default. Decoding is its own operation with the whole D140 budget (`Document::decoded_alone`), so reading many streams never uses up the per-document limit. Image codecs are refused with `unsupported`, as in `filters::decode`.
+- **Writing:**
+  - `setObject(ref, value)` needs an object that exists with that generation (`Document::generation`). Anything else is refused, as is object 0. New objects come from `addObject`.
+  - `setStream(ref, dict, data?, { encode })` and `addStream(dict, data, { encode })` write streams, because a stream must be an indirect object (§7.3.8). `data` is stored as given, under the dictionary's `/Filter`. With `encode`, `data` is given decoded and is deflated at save time, and the dictionary may not name a filter. Leaving `data` out of `setStream` keeps the existing data, so a read and write-back of a stream copies nothing. `/Length` is always set by the writer.
+  - `setTrailerEntry` sets `/Root` and `/Info` (references) and `/ID` (two strings), and `null` removes `/Info` or `/ID`. The other keys belong to the writer and are refused.
+  - Nothing is checked beyond syntax: a caller can break a page tree, as with MuPDF's object API. Every other call sees the edit at once, because `Document::set` already clears the page tree and the font and image caches; the binding test checks that `pageInfo` sees a changed `/Rotate`. A pending `merge` or `saveAsync` refuses edits, as it refuses other edits.
+  - A full save drops objects nothing refers to and renumbers the rest (D15). An added object therefore has to be referenced from something the document uses. The guide says so, and an incremental save keeps the numbers.
+- **Across the boundary:** a binary form, `quire_pdf::wire`, in place of the tagged JSON the proposal named. It is faster, carries name and string bytes exactly without escaping or base64, and needs no JSON parser in Rust. Each value is a tag byte and a little-endian payload (the table is in the module). `wire::decode` treats its input as untrusted:
+  - it checks every length and count against the bytes left before allocating;
+  - it caps nesting at the document's `max_nesting_depth`;
+  - it refuses non-finite reals, generations past 65535, stream tags and trailing bytes.
+  
+  #145 and #146 can use the same form.
+- **Size and speed:**
+  - **Size:** the WASM core grows from 2,251,792 to 2,269,797 bytes (+17.6 KiB), inside the 20 KB budget.
+  - **Speed:** on tiers A and B, reading every object and writing it back takes 20 µs per object in total (11,289 objects in 228 ms, Node 24).
+- **Not done:** typed wrappers (`Page`, `Font` and so on); live handles; deleting objects (write `null`, or stop referring to them); image decoding in `streamData`; a batched `objects(refs)`, which can follow if a benchmark needs it.
+- **Gate:** `tests/harness/objects.mjs` reads every object of every tier A/B file, writes each back (streams with `setStream`, keeping the data) and saves. The save must give the same bytes as a plain save. If it doesn't, the output must reopen strictly with the same page count and text. Result: 251 files, all byte-identical; 29 files skipped because they don't open or save.
+- **Checks:**
+  - **Rust:** unit tests for `wire` (every type round trips, including non-UTF-8 name bytes and `0 0 R`; 11 kinds of bad input are refused; nesting is capped exactly).
+  - **JS:** `crates/wasm/test/objects.test.mjs`, 12 tests covering:
+    - names interned and canonical;
+    - text encoding and PDFDocEncoding;
+    - trailer, catalog, pages and missing objects;
+    - every object of the generated files written back byte-identically;
+    - all value types through a compress save;
+    - edits seen by `metadata` and `pageInfo` and kept by full, incremental and compress saves;
+    - streams raw, decoded, encoded and kept;
+    - 10 refused values plus refused writes and trailer keys, leaving the save unchanged;
+    - `__proto__` and `constructor` keys as plain data;
+    - reference cycles;
+    - copies outliving `free`;
+    - a pending `saveAsync`.
+  - **Fuzzing:** a `wire` fuzz target decodes arbitrary bytes, and anything accepted must round trip. It also encodes and decodes every object of the input as a file. About 131,000 runs in 240 s on 4 workers, with no failures after the object 0 fix.
+
+## D144 — A merge runs only the version bump and the package build
+Decided 2026-12-03, at the owner's request. Amends D129.
+- **On a merge to `master`/`main`:** only `version.yml` runs. It bumps the version from the PR body's marker, tags, builds the WASM package (with `scripts/build-wasm.sh`'s 2.5 MiB size gate), publishes it to GitHub Packages and attaches it to a release. The package job no longer runs the smoke test or the binding tests.
+- **`ci.yml`:** runs by hand only (`workflow_dispatch`), with every job as before: Rust checks, the WASM build, binding tests, corpus gates and the fuzz smoke. The nightly tier-C run was already started by hand.
+- **Tests run before the PR:** `scripts/ci-local.sh rust wasm` (and `fuzz`), as D129 already asks. Nothing on GitHub checks a change any more, so a PR that skipped the local run can release broken code; fix forward with a new PR.

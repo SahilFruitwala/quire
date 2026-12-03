@@ -2031,6 +2031,224 @@ impl RawPdf {
             Err(e) => Err(bridge.err.take().unwrap_or_else(|| js_err(e))),
         }
     }
+
+    // ---- Object API (#142, D143): values in `quire_pdf::wire` form ----
+
+    /// Object `num gen` as one level of values (references not followed).
+    #[wasm_bindgen(js_name = objectWire)]
+    pub fn object_wire(&self, num: u32, generation: u32) -> Result<Vec<u8>, JsValue> {
+        let id = obj_id(num, generation)?;
+        let mut out = Vec::new();
+        quire_pdf::wire::encode(self.doc.get(id).map_err(js_err)?, &mut out);
+        Ok(out)
+    }
+
+    /// The trailer dictionary.
+    #[wasm_bindgen(js_name = trailerWire)]
+    pub fn trailer_wire(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        quire_pdf::wire::encode(
+            &quire_pdf::Object::Dict(self.doc.trailer().clone()),
+            &mut out,
+        );
+        out
+    }
+
+    /// Every object that exists, as number and generation pairs.
+    #[wasm_bindgen(js_name = objectRefs)]
+    pub fn object_refs(&self) -> Vec<u32> {
+        self.doc
+            .object_ids()
+            .iter()
+            .flat_map(|id| [id.num, u32::from(id.generation)])
+            .collect()
+    }
+
+    /// Page `page`'s dictionary reference, as number and generation.
+    #[wasm_bindgen(js_name = pageRef)]
+    pub fn page_ref(&self, page: u32) -> Result<Vec<u32>, JsValue> {
+        let tree = self.doc.page_tree().map_err(js_err)?;
+        let p = tree
+            .pages
+            .get(page as usize)
+            .ok_or_else(|| js_err(Error::new(ErrorKind::InvalidArgument, "page out of range")))?;
+        Ok(vec![p.id.num, u32::from(p.id.generation)])
+    }
+
+    /// Replace object `num gen`, which must exist with that generation.
+    #[wasm_bindgen(js_name = setObjectWire)]
+    pub fn set_object_wire(
+        &mut self,
+        num: u32,
+        generation: u32,
+        value: &[u8],
+    ) -> Result<(), JsValue> {
+        let id = existing(&self.doc, num, generation)?;
+        let obj = self.wire_value(value)?;
+        self.doc_mut()?.set(id, obj);
+        Ok(())
+    }
+
+    /// Add an object; returns its number (generation 0).
+    #[wasm_bindgen(js_name = addObjectWire)]
+    pub fn add_object_wire(&mut self, value: &[u8]) -> Result<u32, JsValue> {
+        let obj = self.wire_value(value)?;
+        Ok(self.doc_mut()?.add(obj).map_err(js_err)?.num)
+    }
+
+    /// A stream's data: raw (as stored) or with its filters undone.
+    #[wasm_bindgen(js_name = streamData)]
+    pub fn stream_data(
+        &self,
+        num: u32,
+        generation: u32,
+        decoded: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let id = obj_id(num, generation)?;
+        let quire_pdf::Object::Stream(s) = self.doc.get(id).map_err(js_err)? else {
+            return Err(js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "not a stream",
+            )));
+        };
+        if decoded {
+            self.doc.decoded_alone(s).map_err(js_err)
+        } else {
+            self.doc.raw(s).map(<[u8]>::to_vec).map_err(js_err)
+        }
+    }
+
+    /// Replace (`num` > 0) or add (`num` 0) a stream; returns its number.
+    /// `data` undefined keeps an existing stream's data. With `encode`, the
+    /// data is given decoded and is deflated on save; the dictionary may
+    /// not name a filter then.
+    #[wasm_bindgen(js_name = setStreamWire)]
+    pub fn set_stream_wire(
+        &mut self,
+        num: u32,
+        generation: u32,
+        dict: &[u8],
+        data: Option<Vec<u8>>,
+        encode: bool,
+    ) -> Result<u32, JsValue> {
+        let depth = self.doc.limits().max_nesting_depth;
+        let dict = quire_pdf::wire::decode_dict(dict, depth).map_err(js_err)?;
+        let invalid = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+        if encode && (dict.get(b"Filter").is_some() || dict.get(b"DecodeParms").is_some()) {
+            return Err(invalid(
+                "encode can't be combined with a /Filter or /DecodeParms in the dictionary",
+            ));
+        }
+        let id = if num == 0 {
+            None
+        } else {
+            Some(existing(&self.doc, num, generation)?)
+        };
+        let data = match (data, id) {
+            (Some(bytes), _) => quire_pdf::StreamData::Owned {
+                bytes,
+                encoded: !encode,
+            },
+            (None, Some(id)) => match self.doc.get(id).map_err(js_err)? {
+                quire_pdf::Object::Stream(s) if !encode => s.data.clone(),
+                quire_pdf::Object::Stream(_) => return Err(invalid("encode needs data")),
+                _ => return Err(invalid("not a stream; give the data")),
+            },
+            (None, None) => return Err(invalid("a new stream needs data")),
+        };
+        let obj = quire_pdf::Object::Stream(quire_pdf::Stream { dict, data });
+        let doc = self.doc_mut()?;
+        match id {
+            Some(id) => {
+                doc.set(id, obj);
+                Ok(id.num)
+            }
+            None => Ok(doc.add(obj).map_err(js_err)?.num),
+        }
+    }
+
+    /// Set or remove (empty `value`) a trailer entry a caller may own:
+    /// `/Root` (a reference), `/Info` (a reference) or `/ID` (two strings).
+    #[wasm_bindgen(js_name = setTrailerEntry)]
+    pub fn set_trailer_entry(&mut self, key: &str, value: &[u8]) -> Result<(), JsValue> {
+        use quire_pdf::Object as O;
+        let invalid = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_string()));
+        let obj = if value.is_empty() {
+            None
+        } else {
+            Some(self.wire_value(value)?)
+        };
+        let ok = match (key, &obj) {
+            ("Root", None) => return Err(invalid("/Root can't be removed")),
+            ("Root" | "Info", Some(O::Ref(_))) | ("Info" | "ID", None) => true,
+            ("ID", Some(O::Array(a))) => {
+                a.len() == 2 && a.iter().all(|o| matches!(o, O::String(_)))
+            }
+            ("Root" | "Info" | "ID", _) => false,
+            _ => {
+                return Err(invalid(
+                    "only /Root, /Info and /ID can be set; the writer owns the other trailer keys",
+                ));
+            }
+        };
+        if !ok {
+            return Err(invalid(match key {
+                "ID" => "/ID must be an array of two strings",
+                _ => "/Root and /Info must be references",
+            }));
+        }
+        let doc = self.doc_mut()?;
+        let t = doc.trailer_mut();
+        match obj {
+            Some(o) => {
+                t.insert(quire_pdf::Name::from(key), o);
+            }
+            None => {
+                t.remove(key.as_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RawPdf {
+    fn wire_value(&self, value: &[u8]) -> Result<quire_pdf::Object, JsValue> {
+        quire_pdf::wire::decode(value, self.doc.limits().max_nesting_depth).map_err(js_err)
+    }
+}
+
+fn obj_id(num: u32, generation: u32) -> Result<ObjId, JsValue> {
+    let generation = u16::try_from(generation).map_err(|_| {
+        js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            "generation past 65535",
+        ))
+    })?;
+    // Object 0 reads as null (files do refer to it); `existing` refuses
+    // writes to it.
+    Ok(ObjId::new(num, generation))
+}
+
+/// `num gen` as an object that exists with that generation.
+fn existing(doc: &Document, num: u32, generation: u32) -> Result<ObjId, JsValue> {
+    let id = obj_id(num, generation)?;
+    if num == 0 {
+        return Err(js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            "object 0 can't be written",
+        )));
+    }
+    match doc.generation(num) {
+        Some(g) if g == id.generation => Ok(id),
+        Some(g) => Err(js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("object {num} has generation {g}, not {generation}"),
+        ))),
+        None => Err(js_err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("object {num} doesn't exist; add new objects with addObject"),
+        ))),
+    }
 }
 
 /// Encryption for one save (D118), built by `api.js` with a fresh seed

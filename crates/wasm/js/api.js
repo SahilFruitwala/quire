@@ -6,6 +6,9 @@ import {
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
+import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
+
+export { PdfName, PdfString, PdfRef, PdfStream };
 
 let ready = false;
 /** @internal Called by the entry points once the WASM module is initialised. */
@@ -1558,6 +1561,98 @@ export class Pdf {
     const { workers, ...rest } = opts ?? {};
     const plan = targetPlan(target, rest, TARGET_KEYS);
     return driveAsync(fitSteps(target, plan.grayscale), (step) => this.saveAsync({ ...plan.options(step), workers }));
+  }
+
+  // ---- Object API (#142, D143). Values are copies; see objects.js. ----
+
+  /** Object `ref` one level deep: nested references stay `PdfRef`. */
+  object(ref) {
+    const r = this.#live(), id = toRef(ref);
+    return decodeValue(call(() => r.objectWire(id.num, id.gen)));
+  }
+
+  /** Follow references from `value` until a direct object. */
+  resolve(value) {
+    const seen = new Set();
+    while (value instanceof PdfRef) {
+      const key = `${value.num} ${value.gen}`;
+      if (seen.has(key) || seen.size >= 100) throw new QuireError("reference-cycle", `reference chain loops or is too long at ${value}`);
+      seen.add(key);
+      value = this.object(value);
+    }
+    return value;
+  }
+
+  /** The trailer dictionary. */
+  get trailer() { const r = this.#live(); return decodeValue(call(() => r.trailerWire())); }
+
+  /** The catalog's reference, or null when `/Root` is direct. */
+  get catalogRef() { const root = this.trailer.Root; return root instanceof PdfRef ? root : null; }
+
+  /** Page `page`'s dictionary reference. */
+  pageRef(page) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    const [num, gen] = call(() => r.pageRef(page));
+    return new PdfRef(num, gen);
+  }
+
+  /** Every object in the file and the edits, ascending. */
+  objectRefs() {
+    const r = this.#live();
+    const v = call(() => r.objectRefs());
+    const out = new Array(v.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = new PdfRef(v[2 * i], v[2 * i + 1]);
+    return out;
+  }
+
+  /** Replace object `ref`, which must exist with that generation. */
+  setObject(ref, value) {
+    const r = this.#live(), id = toRef(ref), bytes = encodeValue(value);
+    call(() => r.setObjectWire(id.num, id.gen, bytes));
+  }
+
+  /** Add an object; returns its reference. */
+  addObject(value) {
+    const r = this.#live(), bytes = encodeValue(value);
+    return new PdfRef(call(() => r.addObjectWire(bytes)));
+  }
+
+  /** A stream's data: as stored, or with its filters undone (`decoded`). */
+  streamData(ref, opts) {
+    checkKeys(opts, ["decoded"], "streamData option");
+    const r = this.#live(), id = toRef(ref);
+    return call(() => r.streamData(id.num, id.gen, opts?.decoded === true));
+  }
+
+  /** Replace stream `ref`. `data` undefined keeps its data. With `encode`,
+   * `data` is given decoded and is deflated on save. */
+  setStream(ref, dict, data, opts) {
+    checkKeys(opts, ["encode"], "setStream option");
+    const r = this.#live(), id = toRef(ref);
+    this.#putStream(r, id.num, id.gen, dict, data, opts);
+  }
+
+  /** Add a stream; returns its reference. */
+  addStream(dict, data, opts) {
+    checkKeys(opts, ["encode"], "addStream option");
+    if (data === undefined) throw invalid("a new stream needs data");
+    const r = this.#live();
+    return new PdfRef(this.#putStream(r, 0, 0, dict, data, opts));
+  }
+
+  #putStream(r, num, gen, dict, data, opts) {
+    const d = encodeValue(dict, true);
+    const bytes = data === undefined ? undefined : toBytes(data);
+    return call(() => r.setStreamWire(num, gen, d, bytes, opts?.encode === true));
+  }
+
+  /** Set `/Root`, `/Info` or `/ID` in the trailer; null removes. */
+  setTrailerEntry(key, value) {
+    const r = this.#live();
+    if (typeof key !== "string") throw invalid("key must be a string");
+    const bytes = value === null || value === undefined ? new Uint8Array(0) : encodeValue(value);
+    call(() => r.setTrailerEntry(key.replace(/^\//, ""), bytes));
   }
 
   free() {

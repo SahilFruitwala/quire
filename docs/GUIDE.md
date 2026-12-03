@@ -605,6 +605,30 @@ Matching is case-insensitive by default. Runs of spaces and line breaks match on
 
 Known limits: CJK text in fonts without a `/ToUnicode` map that use a predefined CMap other than Identity, or Identity with an Adobe CJK collection, comes out as U+FFFD. Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
 
+### Objects (low level)
+
+For anything the functions above don't cover, read and write the PDF's objects directly:
+
+```js
+import { PdfName, PdfString, PdfRef } from "@sahilfruitwala/quire";
+
+const catalog = pdf.object(pdf.catalogRef);         // a plain object, one level deep
+catalog.PageMode = PdfName.of("UseOutlines");       // names are PdfName; plain strings are text
+pdf.setObject(pdf.catalogRef, catalog);             // write the whole object back
+
+const page = pdf.object(pdf.pageRef(0));
+const resources = pdf.resolve(page.Resources);      // follows PdfRef until a direct object
+const content = pdf.streamData(page.Contents, { decoded: true });   // when /Contents is one stream
+
+const xmp = pdf.addStream({ Type: PdfName.of("Metadata"), Subtype: PdfName.of("XML") }, xmlBytes, { encode: true });
+catalog.Metadata = xmp;                             // refer to it, or a full save drops it
+pdf.setObject(pdf.catalogRef, catalog);
+```
+
+Values are **copies**: changing one does nothing until you write it back with `setObject` (or `setStream` for streams, whose data you pass separately; leave the data out to keep it). Dictionaries are plain objects (keys without the slash), arrays are arrays, references are `PdfRef`, strings are `PdfString` (`.text`, `.bytes`), numbers are numbers (`bigint` past ±2⁵³). A whole number writes back as an integer, which readers accept wherever a real is expected; reading and writing back every object of a file gives the same bytes.
+
+`setObject` needs an object that exists, with its generation; `addObject` and `addStream` return new references. A full save drops objects nothing refers to and renumbers the rest, so keep references by finding them again from the catalog or a page. Quire checks syntax, not meaning: a broken page tree saves as broken. `/Size`, `/Prev`, `/XRefStm` and `/Encrypt` belong to the writer; `setTrailerEntry` sets `/Root`, `/Info` and `/ID`.
+
 ## Errors, warnings and limits
 
 Failures throw `QuireError` with a stable `code`, and where known `objId` and `offset`:

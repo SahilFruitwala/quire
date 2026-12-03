@@ -1,11 +1,10 @@
-# D19 gate, run on master after each merge (D129: nothing runs on pull
-# requests; run scripts/ci-local.sh before opening one). Long fuzzing stays
-# local (>= 1M runs per target); CI runs a 60 s smoke per target.
+# D19 gate, started by hand only (D129, D144: nothing runs on pull requests,
+# and a merge to master runs only version.yml; run scripts/ci-local.sh before
+# opening a PR). Long fuzzing stays local (>= 1M runs per target); this runs a
+# 60 s smoke per target.
 name: CI
 
 on:
-  push:
-    branches: [master, main]
   workflow_dispatch:
 
 concurrency:
@@ -123,6 +122,9 @@ jobs:
       - name: Vector precision gate (D133)
         run: node vectors.mjs
         working-directory: tests/harness
+      - name: Object API gate (D143)
+        run: node objects.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:
@@ -148,7 +150,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw, vectors]
+        target: [parse_object, xref, document, save, merge, inflate, content, render, text, font, draw, vectors, clean, wire]
     steps:
       - uses: actions/checkout@v4
       - name: Nightly toolchain (fuzz/rust-toolchain.toml)

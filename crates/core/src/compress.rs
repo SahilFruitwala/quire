@@ -3,7 +3,7 @@
 //! (D15), and object streams are the default.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::flate::{End, deflate_zlib_at, inflate_capped};
 use crate::idhash;
@@ -111,6 +111,41 @@ fn protected(p: &Prepared) -> bool {
         || (has(b"S") && has(b"P"))
 }
 
+/// Object numbers listed in a `/Kids` or `/Annots` array anywhere. Each
+/// entry there must stay a distinct object, whatever it is labelled: a leaf
+/// page without `/Type /Page` is still a page, and merging two identical
+/// ones lists one page twice, which readers count once.
+fn listed(objs: &[Prepared<'_>]) -> HashSet<u32> {
+    fn walk(o: &Object, out: &mut HashSet<u32>) {
+        match o {
+            Object::Dict(d) => walk_dict(d, out),
+            Object::Array(a) => a.iter().for_each(|o| walk(o, out)),
+            _ => {}
+        }
+    }
+    fn walk_dict(d: &Dict, out: &mut HashSet<u32>) {
+        for (k, v) in d.iter() {
+            if matches!(k.as_bytes(), b"Kids" | b"Annots")
+                && let Object::Array(a) = v
+            {
+                out.extend(a.iter().filter_map(|o| match o {
+                    Object::Ref(id) => Some(id.num),
+                    _ => None,
+                }));
+            }
+            walk(v, out);
+        }
+    }
+    let mut out = HashSet::new();
+    for p in objs {
+        match p {
+            Prepared::Plain(o) => walk(o, &mut out),
+            Prepared::Stream { dict, .. } => walk_dict(dict, &mut out),
+        }
+    }
+    out
+}
+
 /// Merge identical objects. `objs[i]` is object number `i + 1` and every
 /// reference already uses those numbers. Repeats until nothing changes (two
 /// objects can become identical once the objects they point to merge), then
@@ -125,6 +160,7 @@ pub(crate) fn dedup(
     // alias[num] = the number `num` now stands for (index 0 unused).
     let mut alias: Vec<u32> = (0..=u32::try_from(n).unwrap_or(u32::MAX)).collect();
     let mut live: Vec<bool> = vec![true; n];
+    let listed = listed(objs);
     loop {
         let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut changed = false;
@@ -135,6 +171,7 @@ pub(crate) fn dedup(
                 || num == root
                 || Some(num) == info
                 || protected(p)
+                || listed.contains(&num)
             {
                 continue;
             }
@@ -333,6 +370,22 @@ mod tests {
         let page = Object::Dict(d(&[("Type", Object::Name(Name::from("Page")))]));
         let mut objs = vec![
             plain(Object::Dict(d(&[("K", Object::Array(vec![r(2), r(3)]))]))),
+            plain(page.clone()),
+            plain(page),
+        ];
+        dedup(&mut objs, 1, None);
+        assert_eq!(objs.len(), 3);
+    }
+
+    #[test]
+    fn keeps_untyped_kids_apart() {
+        // Leaf pages without `/Type /Page`, as readers accept them.
+        let page = Object::Dict(d(&[("Parent", r(1))]));
+        let mut objs = vec![
+            plain(Object::Dict(d(&[(
+                "Kids",
+                Object::Array(vec![r(2), r(3)]),
+            )]))),
             plain(page.clone()),
             plain(page),
         ];
