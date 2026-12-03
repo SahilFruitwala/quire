@@ -26,7 +26,7 @@ use crate::object::{Dict, Name, ObjId, Object, Stream};
 /// Options for lossy image recompression ([`crate::SaveOptions::images`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageOptions {
-    /// JPEG quality, 1–100.
+    /// JPEG quality, 1–100 (with `min_ssim`, the highest it may pick).
     pub quality: u8,
     /// Downsample images drawn at more than this resolution (pixels per
     /// inch on the page). `None` keeps every image's pixel size.
@@ -39,6 +39,14 @@ pub struct ImageOptions {
     /// this resolution (pixels per inch on the page) (D135). `None` leaves
     /// them to the rest of this pass.
     pub bilevel: Option<u32>,
+    /// Pick each JPEG's quality by similarity (D136): the lowest quality
+    /// from `min_quality` up to `quality` whose mean SSIM (8×8 blocks, on
+    /// luma) against the image it encodes is at least this, in thousandths
+    /// (955 means 0.955). `None` encodes every image at `quality`.
+    pub min_ssim: Option<u16>,
+    /// The lowest quality the `min_ssim` search may pick, 1–100 (capped at
+    /// `quality`). Unused without `min_ssim`.
+    pub min_quality: u8,
 }
 
 impl Default for ImageOptions {
@@ -48,6 +56,8 @@ impl Default for ImageOptions {
             max_dpi: Some(150),
             grayscale: false,
             bilevel: None,
+            min_ssim: None,
+            min_quality: 30,
         }
     }
 }
@@ -426,6 +436,10 @@ pub(crate) struct Pixels {
     tw: usize,
     th: usize,
     quality: u8,
+    /// With `ssim`, the search's lowest quality (`quality` is its highest).
+    min_quality: u8,
+    /// Mean SSIM target in thousandths, 0 for a fixed `quality` (D136).
+    ssim: u16,
     /// The new data is kept only when smaller than this many bytes.
     keep_below: f64,
     /// Convert to one gray channel before resampling (D134).
@@ -436,7 +450,8 @@ pub(crate) struct Pixels {
     /// otherwise; colour output keeps `/Decode` in the dictionary).
     decode: [f32; 8],
     /// A gray JPEG of a JPEG at its own size reuses the source's luminance
-    /// table (natural order), so its coefficients barely change (D134).
+    /// table (natural order) where it is coarser than the one at the
+    /// quality used, so its coefficients barely change (D134).
     table: Option<[u16; 64]>,
     /// Try 1-bit first (D135): written as CCITT G4 when the image is black
     /// and white.
@@ -616,6 +631,8 @@ pub(crate) fn prepare(
         tw,
         th,
         quality: opts.quality.clamp(1, 100),
+        min_quality: opts.min_quality.clamp(1, opts.quality.clamp(1, 100)),
+        ssim: opts.min_ssim.map_or(0, |v| v.clamp(1, 1000)),
         keep_below,
         gray,
         lossless: false,
@@ -636,7 +653,7 @@ pub(crate) fn prepare(
             // kept only when smaller than that same-size one, as the
             // colour pass keeps a resize only when it pays.
             if gray {
-                px.table = luma_table(raw).map(|t| coarser(&t, px.quality));
+                px.table = luma_table(raw);
             }
             Some(Job::Jpeg(px, raw.to_vec()))
         }
@@ -1101,16 +1118,19 @@ fn run_inner(job: &Job) -> Option<Outcome> {
     if p.lossless {
         return Some(flate(pixels));
     }
-    let table = if resized { None } else { p.table.as_ref() };
+    let table = if resized { None } else { p.table };
     let jpeg = if gray {
-        encode_gray_jpeg(pixels, w, h, p.quality, table)?
+        let at = |q| encode_gray_jpeg(pixels, w, h, q, table.map(|t| coarser(&t, q)).as_ref());
+        by_ssim(p, pixels, w, h, 1, &at)?
     } else {
-        encode_jpeg(pixels, w, h, comps, p.quality)?
+        by_ssim(p, pixels, w, h, comps, &|q| encode_jpeg(pixels, w, h, comps, q))?
     };
     if gray
         && resized
-        && let (Job::Jpeg(..), Some(t)) = (job, p.table.as_ref())
-        && let Some(same) = encode_gray_jpeg(&full, p.w, p.h, p.quality, Some(t))
+        && let (Job::Jpeg(..), Some(t)) = (job, p.table)
+        && let Some(same) = by_ssim(p, &full, p.w, p.h, 1, &|q| {
+            encode_gray_jpeg(&full, p.w, p.h, q, Some(&coarser(&t, q)))
+        })
         && same.len() < jpeg.len()
     {
         return Some(Outcome::Jpeg {
@@ -1280,7 +1300,7 @@ pub(crate) fn recompress(
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
 // little-endian u32 sizes, then the data. Malformed input decodes to None.
 
-const JOB_TAG: [u8; 3] = *b"QJ3";
+const JOB_TAG: [u8; 3] = *b"QJ4";
 
 fn put(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
@@ -1316,6 +1336,8 @@ impl Job {
                 put(out, n);
             }
             out.push(p.quality);
+            out.push(p.min_quality);
+            out.extend_from_slice(&p.ssim.to_le_bytes());
             out.extend_from_slice(&p.keep_below.to_le_bytes());
             out.push(
                 u8::from(p.gray)
@@ -1389,6 +1411,8 @@ impl Job {
                 r.size()?,
             );
             let quality = r.byte()?;
+            let min_quality = r.byte()?;
+            let ssim = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let flags = r.byte()?;
             if flags > 15 {
@@ -1424,6 +1448,8 @@ impl Job {
                 tw,
                 th,
                 quality,
+                min_quality,
+                ssim,
                 keep_below,
                 gray: flags & 1 != 0,
                 lossless: flags & 2 != 0,
@@ -1723,6 +1749,112 @@ fn luma_table(raw: &[u8]) -> Option<[u16; 64]> {
     Some(out)
 }
 
+/// Below this width of the quality range the SSIM search stops and takes
+/// the range's top, which is known to pass (D136).
+const SSIM_STEP: u8 = 3;
+
+/// The JPEG `encode` makes of `px` (`w×h`, `comps` components): at
+/// `p.quality`, or with `p.ssim` at the lowest quality from
+/// `p.min_quality` up whose mean SSIM against `px` reaches the target,
+/// found by bisection (about four encodes). When none does, `p.quality`.
+fn by_ssim(
+    p: &Pixels,
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    encode: &dyn Fn(u8) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if p.ssim == 0 {
+        return encode(p.quality);
+    }
+    let target = f64::from(p.ssim) / 1000.0;
+    let reference = gray_of(px, comps);
+    let (mut lo, mut hi) = (p.min_quality.min(p.quality), p.quality);
+    let mut best = None;
+    while hi.saturating_sub(lo) > SSIM_STEP {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let data = encode(mid)?;
+        let got = decoded_gray(&data, w, h, comps).map_or(0.0, |g| ssim(&reference, &g, w, h));
+        if got >= target {
+            hi = mid;
+            best = Some(data);
+        } else {
+            lo = mid.saturating_add(1);
+        }
+    }
+    match best {
+        Some(data) => Some(data),
+        None => encode(p.quality),
+    }
+}
+
+/// One gray sample per pixel: `px` itself for one component.
+fn gray_of(px: &[u8], comps: usize) -> std::borrow::Cow<'_, [u8]> {
+    match comps {
+        1 => std::borrow::Cow::Borrowed(px),
+        _ => std::borrow::Cow::Owned(to_gray(px, comps, &NO_DECODE)),
+    }
+}
+
+/// The gray of a JPEG made by [`by_ssim`]'s encoders, as [`gray_of`]
+/// takes it from the source (a colour JPEG's Y channel is that luma).
+fn decoded_gray(data: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
+    match comps {
+        1 => decode_jpeg(data, w, h, 1),
+        3 => decode_jpeg_luma(data, w, h),
+        _ => Some(to_gray(&decode_jpeg(data, w, h, comps)?, comps, &NO_DECODE)),
+    }
+}
+
+/// Mean SSIM of two `w×h` gray images over non-overlapping 8×8 blocks,
+/// with the constants of Wang, Bovik, Sheikh and Simoncelli, "Image
+/// quality assessment: from error visibility to structural similarity"
+/// (IEEE Trans. Image Processing, 2004): K1 0.01, K2 0.03, L 255, and
+/// sample (n − 1) variances. 0 when the sizes don't match or there is no
+/// full block, so the search keeps its top quality.
+fn ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
+    const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+    const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+    let Some(n) = w.checked_mul(h) else {
+        return 0.0;
+    };
+    let Some(band) = w.checked_mul(8) else {
+        return 0.0;
+    };
+    if a.len() != n || b.len() != n || w < 8 || h < 8 {
+        return 0.0;
+    }
+    let mut sums = vec![[0.0f64; 5]; w / 8];
+    let (mut total, mut blocks) = (0.0, 0.0);
+    for (ba, bb) in a.chunks_exact(band).zip(b.chunks_exact(band)) {
+        sums.fill([0.0; 5]);
+        for (ra, rb) in ba.chunks_exact(w).zip(bb.chunks_exact(w)) {
+            for (s, (ca, cb)) in sums.iter_mut().zip(ra.chunks_exact(8).zip(rb.chunks_exact(8))) {
+                for (&x, &y) in ca.iter().zip(cb) {
+                    let (x, y) = (f64::from(x), f64::from(y));
+                    let [sx, sy, sxx, syy, sxy] = s;
+                    *sx += x;
+                    *sy += y;
+                    *sxx += x * x;
+                    *syy += y * y;
+                    *sxy += x * y;
+                }
+            }
+        }
+        for &[sx, sy, sxx, syy, sxy] in &sums {
+            let (mx, my) = (sx / 64.0, sy / 64.0);
+            let vx = (sxx - sx * mx) / 63.0;
+            let vy = (syy - sy * my) / 63.0;
+            let cov = (sxy - sx * my) / 63.0;
+            total += (2.0 * mx * my + C1) * (2.0 * cov + C2)
+                / ((mx * mx + my * my + C1) * (vx + vy + C2));
+            blocks += 1.0;
+        }
+    }
+    if blocks > 0.0 { total / blocks } else { 0.0 }
+}
+
 /// Each entry the larger of `source`'s and the standard luminance table
 /// scaled to `quality` as the encoder scales it (both natural order).
 fn coarser(source: &[u16; 64], quality: u8) -> [u16; 64] {
@@ -2008,6 +2140,8 @@ mod tests {
             tw: 2,
             th: 1,
             quality: 70,
+            min_quality: 40,
+            ssim: 955,
             keep_below: 1e9,
             gray: false,
             lossless: false,
@@ -2015,6 +2149,65 @@ mod tests {
             table: None,
             scan: None,
         }
+    }
+
+    #[test]
+    fn ssim_is_one_for_equal_images_and_falls_with_noise() {
+        let (w, h) = (64, 48);
+        let img: Vec<u8> = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 2) as u8).collect();
+        assert!((ssim(&img, &img, w, h) - 1.0).abs() < 1e-9);
+        let noisy: Vec<u8> = img
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v.saturating_add(((i * 7919) % 31) as u8))
+            .collect();
+        let s = ssim(&img, &noisy, w, h);
+        assert!(s > 0.0 && s < 0.99, "{s}");
+        // Sizes that don't match, or no full block: 0, so nothing passes.
+        assert_eq!(ssim(&img, &img[1..], w, h), 0.0);
+        assert_eq!(ssim(&img[..7 * w], &img[..7 * w], w, 7), 0.0);
+    }
+
+    #[test]
+    fn ssim_search_bisects_within_its_range() {
+        let (w, h) = (96, 64);
+        let px: Vec<u8> = (0..w * h * 3)
+            .map(|i| (128.0 + 60.0 * ((i / 3 % w) as f64 * 0.1).sin() + ((i * 7919) % 9) as f64) as u8)
+            .collect();
+        let p = Pixels {
+            w,
+            h,
+            comps: 3,
+            tw: w,
+            th: h,
+            quality: 90,
+            min_quality: 20,
+            ssim: 950,
+            ..pixels()
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let encode = |q: u8| {
+            calls.borrow_mut().push(q);
+            encode_jpeg(&px, w, h, 3, q)
+        };
+        let out = by_ssim(&p, &px, w, h, 3, &encode).unwrap();
+        let tried = calls.borrow().clone();
+        // About four encodes over a range of 70, each inside it; the result
+        // is one of them and similar enough.
+        assert!(tried.len() <= 6, "{tried:?}");
+        assert!(tried.iter().all(|q| (20..=90).contains(q)), "{tried:?}");
+        let q = tried
+            .iter()
+            .copied()
+            .find(|&q| encode_jpeg(&px, w, h, 3, q).as_ref() == Some(&out))
+            .unwrap();
+        let got = ssim(&to_gray(&px, 3, &NO_DECODE), &decode_jpeg_luma(&out, w, h).unwrap(), w, h);
+        assert!(got >= 0.95 && q < 90, "quality {q}, SSIM {got}");
+        // Without a target, one encode at `quality`.
+        calls.borrow_mut().clear();
+        let fixed = Pixels { ssim: 0, ..p };
+        assert_eq!(by_ssim(&fixed, &px, w, h, 3, &encode), encode_jpeg(&px, w, h, 3, 90));
+        assert_eq!(calls.borrow().len(), 2);
     }
 
     #[test]

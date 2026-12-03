@@ -59,7 +59,7 @@ const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
-const IMAGE_KEYS = ["quality", "maxDpi", "grayscale", "bilevel"];
+const IMAGE_KEYS = ["quality", "maxDpi", "grayscale", "bilevel", "minSsim", "minQuality"];
 const SIGN_KEYS = [
   "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
   "digest", "date", "name", "reason", "location", "contactInfo", "contentsSize",
@@ -163,7 +163,8 @@ function saveArg(opts) {
   // { quality = 75, maxDpi = 150, grayscale = false, bilevel = false },
   // maxDpi null = keep pixel sizes (D23); grayscale converts colour images
   // to gray (D134); bilevel (true = 300, or a dpi) stores black-and-white
-  // scans as 1-bit (D135).
+  // scans as 1-bit (D135); minSsim (0-1) picks each JPEG's quality from
+  // minQuality (default 30) up to quality by similarity (D136).
   const incremental = opts?.incremental ?? false;
   if (typeof incremental !== "boolean") throw invalid("incremental must be a boolean");
   const fonts = opts?.subsetFonts ?? false;
@@ -174,9 +175,9 @@ function saveArg(opts) {
   const images = opts?.images ?? false;
   if (incremental && (compress || images !== false || trim)) throw invalid("incremental cannot be combined with compress, images or trimVectors");
   if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, trim, false, 0];
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, trim, false, 0, 0, 30];
   if (images !== true && (typeof images !== "object" || images === null)) {
-    throw invalid("images must be a boolean or { quality?, maxDpi?, grayscale?, bilevel? }");
+    throw invalid("images must be a boolean or { quality?, maxDpi?, grayscale?, bilevel?, minSsim?, minQuality? }");
   }
   const io = images === true ? {} : images;
   checkKeys(io, IMAGE_KEYS, "images option");
@@ -193,7 +194,17 @@ function saveArg(opts) {
   if (!Number.isInteger(bilevel) || bilevel < 0 || bilevel > 0xffffffff || (bilevel === 0 && bl !== false)) {
     throw invalid("images.bilevel must be a boolean or a positive integer (dpi)");
   }
-  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, trim, gray, bilevel];
+  const ms = io.minSsim ?? null;
+  if (ms !== null && (typeof ms !== "number" || !(ms > 0 && ms <= 1))) {
+    throw invalid("images.minSsim must be a number above 0 and at most 1, or null");
+  }
+  // Sent in thousandths; at least 1 so a tiny target still turns it on.
+  const minSsim = ms === null ? 0 : Math.max(1, Math.round(ms * 1000));
+  const minQuality = io.minQuality ?? 30;
+  if (!Number.isInteger(minQuality) || minQuality < 1 || minQuality > 100) {
+    throw invalid("images.minQuality must be an integer 1-100");
+  }
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality];
 }
 
 function pagesArgs(pages) {
@@ -1465,7 +1476,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, trim, gray, bilevel] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -1473,7 +1484,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, gray, bilevel, incremental, fonts, trim, rawEncrypt(enc), bridge));
+      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, incremental, fonts, trim, rawEncrypt(enc), bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -1492,11 +1503,11 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
-    const [classic, compress, quality, maxDpi, , fonts, flate, enc, trim, gray, bilevel] = saveArg(saveOpts);
+    const [classic, compress, quality, maxDpi, , fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
     if (quality === undefined) return this.save(saveOpts);
-    const jobs = call(() => r.imageJobs(quality, maxDpi, gray, bilevel));
+    const jobs = call(() => r.imageJobs(quality, maxDpi, gray, bilevel, minSsim, minQuality));
     try {
       await runJobs(jobs, n);
       const live = this.#live();
@@ -1505,7 +1516,7 @@ export class Pdf {
         begin(total) { out = new Uint8Array(total); },
         write(chunk) { out.set(chunk, at); at += chunk.length; },
       };
-      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, gray, bilevel, fonts, trim, jobs, rawEncrypt(enc), sink));
+      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, fonts, trim, jobs, rawEncrypt(enc), sink));
       return out;
     } finally {
       jobs.free();
