@@ -1928,7 +1928,7 @@ impl RawPdf {
         min_quality: u8,
         min_palette_psnr: u16,
         subset_fonts: bool,
-        trim_vectors: bool,
+        content: u8,
         jobs: &RawImageJobs,
         encrypt: Option<RawEncrypt>,
         sink: &JsSink,
@@ -1949,7 +1949,8 @@ impl RawPdf {
                 min_palette_psnr: (min_palette_psnr > 0).then_some(min_palette_psnr),
             }),
             subset_fonts,
-            trim_vectors,
+            trim_vectors: content & 1 != 0,
+            clean: content & 2 != 0,
             ..SaveOptions::default()
         };
         let results: std::collections::HashMap<_, _> = jobs
@@ -1977,7 +1978,8 @@ impl RawPdf {
     /// `min_ssim` (thousandths, 0 off) picks each JPEG's quality from
     /// `min_quality` to `image_quality` by similarity (D136);
     /// `min_palette_psnr` (tenths of a dB, 0 off) offers images a palette
-    /// (D137). Returns the size.
+    /// (D137); `content` flags trim vector precision (1, D133) and clean
+    /// (2, D142). Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -1994,7 +1996,7 @@ impl RawPdf {
         min_palette_psnr: u16,
         incremental: bool,
         subset_fonts: bool,
-        trim_vectors: bool,
+        content: u8,
         encrypt: Option<RawEncrypt>,
         sink: &JsSink,
     ) -> Result<f64, JsValue> {
@@ -2015,7 +2017,8 @@ impl RawPdf {
             }),
             incremental,
             subset_fonts,
-            trim_vectors,
+            trim_vectors: content & 1 != 0,
+            clean: content & 2 != 0,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {

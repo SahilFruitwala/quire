@@ -55,7 +55,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password"];
-const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "encrypt"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "encrypt"];
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
@@ -173,10 +173,15 @@ function saveArg(opts) {
   // trimVectors: round page content numbers to what can be seen (#108, D133).
   const trim = opts?.trimVectors ?? false;
   if (typeof trim !== "boolean") throw invalid("trimVectors must be a boolean");
+  // clean: sanitize and combine page content, drop unused resources (#141, D142).
+  const clean = opts?.clean ?? false;
+  if (typeof clean !== "boolean") throw invalid("clean must be a boolean");
+  // Passed on as flags: 1 trims vectors, 2 cleans.
+  const content = (trim ? 1 : 0) | (clean ? 2 : 0);
   const images = opts?.images ?? false;
-  if (incremental && (compress || images !== false || trim)) throw invalid("incremental cannot be combined with compress, images or trimVectors");
+  if (incremental && (compress || images !== false || trim || clean)) throw invalid("incremental cannot be combined with compress, images, trimVectors or clean");
   if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
-  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, trim, false, 0, 0, 30, 0];
+  if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, content, false, 0, 0, 30, 0];
   if (images !== true && (typeof images !== "object" || images === null)) {
     throw invalid("images must be a boolean or { quality?, maxDpi?, grayscale?, bilevel?, minSsim?, minQuality?, minPalettePsnr? }");
   }
@@ -211,7 +216,7 @@ function saveArg(opts) {
   }
   // Sent in tenths of a dB; at least 1 so a tiny target still turns it on.
   const minPalettePsnr = mp === null ? 0 : Math.max(1, Math.round(mp * 10));
-  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality, minPalettePsnr];
+  return [x === "classic", compress, quality, maxDpi ?? 0, false, fonts, flate, enc, content, gray, bilevel, minSsim, minQuality, minPalettePsnr];
 }
 
 function pagesArgs(pages) {
@@ -1483,7 +1488,7 @@ export class Pdf {
   saveTo(sink, opts) {
     const r = this.#live();
     if (sink === null || typeof sink !== "object" || typeof sink.write !== "function") throw invalid("sink must be { begin?(total), write(chunk) }");
-    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality, minPalettePsnr] = saveArg(opts);
+    const [classic, compress, quality, maxDpi, incremental, fonts, flate, enc, content, gray, bilevel, minSsim, minQuality, minPalettePsnr] = saveArg(opts);
     let thrown;
     const guarded = (fn) => (x) => { try { fn(x); } catch (e) { thrown = { e }; throw e; } };
     const bridge = {
@@ -1491,7 +1496,7 @@ export class Pdf {
       write: guarded((chunk) => sink.write(chunk)),
     };
     try {
-      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, minPalettePsnr, incremental, fonts, trim, rawEncrypt(enc), bridge));
+      return call(() => r.saveTo(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, minPalettePsnr, incremental, fonts, content, rawEncrypt(enc), bridge));
     } catch (e) {
       // The sink's own exception comes through unchanged.
       if (thrown) throw thrown.e;
@@ -1510,7 +1515,7 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
-    const [classic, compress, quality, maxDpi, , fonts, flate, enc, trim, gray, bilevel, minSsim, minQuality, minPalettePsnr] = saveArg(saveOpts);
+    const [classic, compress, quality, maxDpi, , fonts, flate, enc, content, gray, bilevel, minSsim, minQuality, minPalettePsnr] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
     if (quality === undefined) return this.save(saveOpts);
@@ -1523,7 +1528,7 @@ export class Pdf {
         begin(total) { out = new Uint8Array(total); },
         write(chunk) { out.set(chunk, at); at += chunk.length; },
       };
-      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, minPalettePsnr, fonts, trim, jobs, rawEncrypt(enc), sink));
+      call(() => live.saveToWithImages(classic, compress, flate, quality, maxDpi, gray, bilevel, minSsim, minQuality, minPalettePsnr, fonts, content, jobs, rawEncrypt(enc), sink));
       return out;
     } finally {
       jobs.free();
@@ -1567,9 +1572,9 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, encrypt, trimVectors, bookmarks, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined
-    ? undefined : { xref, compress, images, encrypt, trimVectors };
+  const { xref, compress, images, encrypt, trimVectors, clean, bookmarks, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined
+    ? undefined : { xref, compress, images, encrypt, trimVectors, clean };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks"], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -1607,9 +1612,9 @@ export function merge(inputs, opts) {
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "level", "recompressFlate"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, level, recompressFlate, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, level, recompressFlate, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1625,9 +1630,9 @@ export function compress(data, opts) {
  */
 export async function compressAsync(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "level", "recompressFlate", "workers"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, level, recompressFlate, workers, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate", "workers"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, level, recompressFlate, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1638,7 +1643,7 @@ export async function compressAsync(data, opts) {
 }
 
 // Saving to a target size (#109, D141).
-const TARGET_KEYS = ["grayscale", "xref", "subsetFonts", "trimVectors", "level", "recompressFlate", "encrypt"];
+const TARGET_KEYS = ["grayscale", "xref", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate", "encrypt"];
 let ladder;
 
 /**
@@ -1655,11 +1660,11 @@ export function targetLadder() {
 function targetPlan(target, opts, keys) {
   if (!Number.isSafeInteger(target) || target < 1) throw invalid("target must be a positive integer (bytes)");
   if (opts !== undefined) checkKeys(opts, keys, "target option");
-  const { grayscale = false, xref, subsetFonts, trimVectors = false, level, recompressFlate, encrypt } = opts ?? {};
+  const { grayscale = false, xref, subsetFonts, trimVectors = false, clean, level, recompressFlate, encrypt } = opts ?? {};
   if (typeof grayscale !== "boolean") throw invalid("grayscale must be a boolean");
   const steps = targetLadder();
   const options = (step) => {
-    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, encrypt };
+    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, clean, encrypt };
     const s = steps[step - 1];
     if (s) {
       o.images = { ...s.images, grayscale };
@@ -1717,8 +1722,8 @@ async function driveAsync(gen, save) {
 export function compressToTarget(data, target, opts) {
   guard();
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS], "compress option");
-  const { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt, ...openOpts } = opts ?? {};
-  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt };
+  const { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt };
   targetPlan(target, targetOpts, TARGET_KEYS);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1732,8 +1737,8 @@ export function compressToTarget(data, target, opts) {
 export async function compressToTargetAsync(data, target, opts) {
   guard();
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS, "workers"], "compress option");
-  const { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt, workers, ...openOpts } = opts ?? {};
-  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt };
+  const { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt, workers, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt };
   targetPlan(target, targetOpts, TARGET_KEYS);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1816,9 +1821,9 @@ async function runJobs(jobs, n) {
 /** One-shot images → PDF: build, save, free. Options: images options plus save options. */
 export function imagesToPdf(images, opts) {
   guard();
-  const { xref, compress, images: img, encrypt, trimVectors, ...rest } = opts ?? {};
+  const { xref, compress, images: img, encrypt, trimVectors, clean, ...rest } = opts ?? {};
   if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
-  const saveOpts = { xref, compress, images: img, encrypt, trimVectors };
+  const saveOpts = { xref, compress, images: img, encrypt, trimVectors, clean };
   saveArg(saveOpts);
   const pdf = Pdf.fromImages(images, rest);
   try {

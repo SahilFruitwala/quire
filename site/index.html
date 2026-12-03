@@ -89,7 +89,7 @@ pdf.deletePages([5]);
         <div class="tile rv" style="--i:0"><h3>Organize</h3><p>Merge, split, extract, reorder, rotate and delete. Merging keeps bookmarks, links, form fields and tagging.</p></div>
         <div class="tile rv" style="--i:1"><h3>Forms and markup</h3><p>Fill fields, flatten them into the page, and add highlights, notes, ink, shapes and free text.</p></div>
         <div class="tile rv" style="--i:2"><h3>Sign</h3><p>PAdES signatures, with optional RFC 3161 timestamps, saved as incremental updates so earlier signatures stay valid.</p></div>
-        <div class="tile rv" style="--i:3"><h3>Compress</h3><p>Lossless repacking, JPEG recompression with downsampling, font subsetting, and a worker pool for big files.</p></div>
+        <div class="tile rv" style="--i:3"><h3>Compress</h3><p>Lossless repacking, JPEG recompression with downsampling, font subsetting, cleaning out unused resources, saving to a target size, and a worker pool for big files.</p></div>
         <div class="tile rv" style="--i:4"><h3>Images to PDF</h3><p>One page per JPEG or PNG. JPEGs embed as they are, with EXIF orientation honoured.</p></div>
         <div class="tile rv" style="--i:5"><h3>Encrypted files</h3><p>Opens password-protected documents and saves them unlocked.</p></div>
       </div>
@@ -122,7 +122,7 @@ pdf.deletePages([5]);
     <div class="wrap">
       <p class="kicker rv">Performance</p>
       <h2 class="rv" style="--i:1">Faster on most files. Up to 2.2× on big ones.</h2>
-      <p class="lede rv" style="--i:2">Quire 1.25.0 measured against MuPDF 1.28.6 on the same files, on the same machine. Pick a case and replay it.</p>
+      <p class="lede rv" style="--i:2">Quire 1.25.0 (splitting: 1.25.4) measured against MuPDF 1.28.6 on the same files, on the same machine. Pick a case and replay it.</p>
 
       <div class="ctl rv">
         <div class="seg" id="dataset" role="group" aria-label="File type">
@@ -173,7 +173,7 @@ pdf.deletePages([5]);
             <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.2 MB and 15 ms, against 10.4 MB and 42 ms.</p></td></tr>
             <tr data-r="good"><td>Large documents</td><td><span class="tag good">Quire ahead</span></td><td><p>1.2 to 2.2× faster on a 272 MB scan, with 1.2 to 1.6× less peak memory. Quire merged two copies (544 MB out); MuPDF ran out of WebAssembly memory.</p></td></tr>
             <tr data-r="good"><td>Real-world files</td><td><span class="tag good">Quire ahead</span></td><td><p>Over 1,000 PDFs from a public web crawl, Quire takes 0.84× MuPDF’s time to extract, 0.80× to organize, 0.83× to merge and 0.55× to compress losslessly. It opened 997 files; MuPDF opened 998.</p></td></tr>
-            <tr data-r="warn"><td>Splitting into pages</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>On the same 1,000 files Quire takes 3.35× MuPDF’s time in total. The gap grows with page count: 2.8 s against 38 ms on one 136-page file.</p></td></tr>
+            <tr data-r="warn"><td>Splitting into pages</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>On the same 1,000 files Quire takes about 1.4× MuPDF’s time in total, with a median of 1.12× per file. It was 3.35× before 1.25.4. The worst file, 136 pages, went from 2.8 s to 228 ms; MuPDF takes 38 ms.</p></td></tr>
             <tr data-r="good"><td>Lossless file size</td><td><span class="tag good">Quire ahead</span></td><td><p>0.94× of MuPDF’s output across the 1,000 real-world files, using Quire’s compressing save.</p></td></tr>
             <tr data-r="good"><td>Damaged files</td><td><span class="tag good">Quire ahead</span></td><td><p>Valid output from 1,068 of 1,190 deliberately damaged files, against 837. That is the project’s own test, not mine.</p></td></tr>
             <tr data-r="warn"><td>Lossy compression of real files</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>Measured on 1.0.0, not re-run: filemite’s own pipeline reached about 0.47 of the original size, Quire about 0.59 at quality 75. Palette images have landed since.</p></td></tr>
@@ -210,7 +210,7 @@ pdf.deletePages([5]);
           <h3><span class="dot b"></span>Then</h3>
           <ul>
             <li><b>Smarter scan compression</b>Suggested by these benchmarks, not on the roadmap: 1-bit and palette image strategies to close the size gap on scans.</li>
-            <li><b>Faster splitting</b>Suggested by these benchmarks: split takes 3.35× MuPDF’s time on real-world files, and the gap grows with page count.</li>
+            <li><b>Faster splitting</b>Suggested by these benchmarks: split takes about 1.4× MuPDF’s time on real-world files, down from 3.35× before 1.25.4. Most of what is left goes on copying structure elements and saving.</li>
             <li><b>More font subsetting</b>Support for CFF and Type 1 fonts, beyond TrueType.</li>
           </ul>
         </div>

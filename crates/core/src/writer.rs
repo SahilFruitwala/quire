@@ -46,6 +46,10 @@ pub struct SaveOptions {
     /// [`crate::vectors::DEFAULT_TOLERANCE`] on the page. Off by default.
     /// Cannot be combined with `incremental`.
     pub trim_vectors: bool,
+    /// Clean (#141, D142): sanitize and combine each page's content
+    /// streams, and drop resources nothing draws. Off by default. Cannot
+    /// be combined with `incremental`.
+    pub clean: bool,
     /// Incremental update (D29): keep the original bytes and append only
     /// changed and new objects with a new cross-reference section. Ignores
     /// `xref_stream` (the section matches the file's last one) and cannot
@@ -72,6 +76,7 @@ impl Default for SaveOptions {
             recompress_flate: true,
             images: None,
             trim_vectors: false,
+            clean: false,
             incremental: false,
             subset_fonts: false,
             encrypt: None,
@@ -123,10 +128,10 @@ impl Document {
                     "an incremental save cannot encrypt",
                 ));
             }
-            if opts.compress || opts.images.is_some() || opts.trim_vectors {
+            if opts.compress || opts.images.is_some() || opts.trim_vectors || opts.clean {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    "an incremental save cannot compress, recompress images or trim vectors",
+                    "an incremental save cannot compress, recompress images, trim vectors or clean",
                 ));
             }
             return self.save_incremental(sink);
@@ -169,14 +174,23 @@ impl Document {
             Some(_) => crate::images::placements(self),
             None => Default::default(),
         };
+        let cleaned = if opts.clean {
+            crate::clean::plan(
+                self,
+                opts.trim_vectors
+                    .then_some(crate::vectors::DEFAULT_TOLERANCE),
+            )
+        } else {
+            crate::clean::Plan::default()
+        };
         let trimmed = if opts.trim_vectors {
-            crate::vectors::plan(self, crate::vectors::DEFAULT_TOLERANCE)
+            crate::vectors::plan(self, crate::vectors::DEFAULT_TOLERANCE, &cleaned.pages)
         } else {
             HashMap::new()
         };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
-            let obj = match fonts.objects.get(&id) {
+            let obj = match fonts.objects.get(&id).or_else(|| cleaned.objects.get(&id)) {
                 Some(o) => o,
                 None => self.get(id)?,
             };
@@ -195,7 +209,11 @@ impl Document {
                             .and_then(|raw| crate::images::recompress(self, s, raw, *place, io)),
                         _ => None,
                     };
-                    let (dict, data) = match (lossy, trimmed.get(&id)) {
+                    let content = match cleaned.content.get(&id) {
+                        Some((c, force)) => Some((c, *force)),
+                        None => trimmed.get(&id).map(|c| (c, false)),
+                    };
+                    let (mut dict, data) = match (lossy, content) {
                         (Some((mut dict, data, whole)), _) => {
                             dict.insert(Name::from("Length"), int(data.len()));
                             // A palette or CCITT image must beat the
@@ -225,10 +243,20 @@ impl Document {
                         }
                         // Kept only when smaller encoded too: the input may
                         // be deflated harder than `level` (#108).
-                        (None, Some(content)) => {
+                        // Sanitized or combined content (D142) is always
+                        // written.
+                        (None, Some((content, true))) => trimmed_stream(s, content, level),
+                        (None, Some((content, false))) => {
                             let trimmed = trimmed_stream(s, content, level);
                             let plain = self.prepare_stream(s, level, opts.recompress_flate)?;
-                            if trimmed.1.len() < plain.1.len() {
+                            // Dictionaries included: the rewrite adds a
+                            // /Filter a small stream stored plain lacks.
+                            let size = |d: &Dict, n: usize| {
+                                let mut b = Vec::new();
+                                write_object(&mut b, &Object::Dict(d.clone()));
+                                b.len().saturating_add(n)
+                            };
+                            if size(&trimmed.0, trimmed.1.len()) < size(&plain.0, plain.1.len()) {
                                 trimmed
                             } else {
                                 plain
@@ -236,6 +264,9 @@ impl Document {
                         }
                         (None, None) => self.prepare_stream(s, level, opts.recompress_flate)?,
                     };
+                    if let Some(res) = cleaned.dicts.get(&id).and_then(|d| d.get(b"Resources")) {
+                        dict.insert(Name::from("Resources"), res.clone());
+                    }
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
