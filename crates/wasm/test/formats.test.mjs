@@ -25,7 +25,7 @@ test("a CBZ opens with a page per image and saves", () => {
   assert.ok(px.width > 0 && px.height > 0);
   using back = Pdf.open(pdf.save(), { strict: true });
   assert.equal(back.pageCount, 3);
-  throwsCode(() => Pdf.open(fixture("comic.cbz"), { strict: true }), "syntax");
+  throwsCode(() => Pdf.open(fixture("comic.cbz"), { strict: true }), "unreadable-image");
 });
 
 test("images open as documents, TIFF a page per image", () => {
@@ -44,7 +44,7 @@ test("format forces a reader", () => {
 });
 
 test("imagesToPdf takes the new formats", () => {
-  const out = imagesToPdf([fixture("rle8.bmp"), fixture("multi.tif"), fixture("lossy.webp")]);
-  using pdf = Pdf.open(out);
+  const { bytes } = imagesToPdf([fixture("rle8.bmp"), fixture("multi.tif"), fixture("lossy.webp")]);
+  using pdf = Pdf.open(bytes);
   assert.equal(pdf.pageCount, 5);
 });
