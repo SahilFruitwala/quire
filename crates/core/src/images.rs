@@ -1165,21 +1165,25 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
             let mut nd = g4_dict(d, w, h);
             nd.insert(Name::from("Width"), int(w));
             nd.insert(Name::from("Height"), int(h));
-            nd.insert(
-                Name::from("ColorSpace"),
-                Object::Name(Name::from("DeviceGray")),
-            );
             nd.insert(Name::from("BitsPerComponent"), int(1));
-            // Ink and paper keep their grays, so the page stays as bright.
-            if levels == [0, 255] {
-                nd.remove(b"Decode");
+            nd.remove(b"Decode");
+            // Ink and paper keep their grays, so the page stays as bright:
+            // a two-entry palette, not `/Decode [ink paper]`, which pdf.js
+            // reads as `[1 0]` on 1-bit gray and so draws the page inverted.
+            let cs = if levels == [0, 255] {
+                Object::Name(Name::from("DeviceGray"))
             } else {
-                let level = |v: u8| Object::Real((f64::from(v) / 255.0 * 1000.0).round() / 1000.0);
-                nd.insert(
-                    Name::from("Decode"),
-                    Object::Array(levels.map(level).to_vec()),
-                );
-            }
+                Object::Array(vec![
+                    Object::Name(Name::from("Indexed")),
+                    Object::Name(Name::from("DeviceGray")),
+                    Object::Integer(1),
+                    Object::String(crate::object::PdfString {
+                        bytes: levels.to_vec(),
+                        hex: true,
+                    }),
+                ])
+            };
+            nd.insert(Name::from("ColorSpace"), cs);
             Some((nd, data))
         }
         Outcome::Jpeg { w, h, gray, data } => {

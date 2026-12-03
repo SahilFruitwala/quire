@@ -720,17 +720,28 @@ fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
 /// 1-bit DeviceGray G4, with `/Decode` absent or mapping 0 to a dark ink
 /// gray and 1 to a light paper gray.
 fn is_g4_1bit(d: &Dict) -> bool {
-    let levels = match d.get(b"Decode") {
-        None => true,
+    // Plain black and white, or a two-gray palette (dark ink, light paper).
+    // Never `/Decode`: pdf.js reads any 1-bit gray `/Decode` as `[1 0]`.
+    let levels = match d.get(b"ColorSpace") {
+        Some(Object::Name(n)) => n.as_bytes() == b"DeviceGray",
         Some(Object::Array(a)) => match a.as_slice() {
-            [Object::Real(ink), Object::Real(paper)] => *ink < 0.3 && *paper > 0.6,
+            [
+                Object::Name(i),
+                Object::Name(g),
+                Object::Integer(1),
+                Object::String(s),
+            ] => {
+                i.as_bytes() == b"Indexed"
+                    && g.as_bytes() == b"DeviceGray"
+                    && matches!(s.bytes.as_slice(), [ink, paper] if *ink < 77 && *paper > 153)
+            }
             _ => false,
         },
-        Some(_) => false,
+        _ => false,
     };
     d.get(b"Filter").and_then(Object::as_name) == Some(b"CCITTFaxDecode")
-        && d.get(b"ColorSpace").and_then(Object::as_name) == Some(b"DeviceGray")
         && d.get(b"BitsPerComponent") == Some(&Object::Integer(1))
+        && d.get(b"Decode").is_none()
         && levels
 }
 
@@ -772,7 +783,10 @@ fn bilevel_turns_gray_and_rgb_scans_into_1_bit_g4() {
         let (len, doc) = save_lossy(input.clone(), bilevel(300));
         let (d, raw) = decode_stream(&doc);
         assert!(is_g4_1bit(&d), "{name}: {d:?}");
-        assert!(d.get(b"Decode").is_some(), "paper 235 is kept: {d:?}");
+        assert!(
+            matches!(d.get(b"ColorSpace"), Some(Object::Array(_))),
+            "paper 235 is kept as a palette: {d:?}"
+        );
         assert_eq!(
             d.get(b"Width"),
             Some(&Object::Integer(SCAN_W as i64)),
