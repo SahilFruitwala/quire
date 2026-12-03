@@ -2037,14 +2037,14 @@ Decided 2026-12-03. The last compress task in D132's order. `Document::save_to_t
 
 - **Search:** step 0 first, since many files fit losslessly and it costs little. Then the lossy steps are bisected, assuming each is no larger than the one before: at most four saves in all. The gentlest output that fits is returned, or the smallest one when none fits. `grayscale` converts images in every try (D134), and step 0 is skipped because lossless can't convert them. `xref`, font subsetting, vector trimming, the zlib level, `recompress_flate` and encryption apply to every try. `incremental` is refused.
 - **No re-parsing:** the document is opened once and each try is a save of it. That relies on D140, since each save now gets the whole decode budget. Decoded images aren't kept between tries: they would hold up to the decode budget in memory. The JS search runs in JS (one generator for the sync and async versions), over `save` and `saveAsync`, with the ladder from the core.
-- **Gate:** `tests/harness/run.mjs` saves every file to half its lossless size. The output must pass qpdf and pdf.js with the same pages and text, stay within D23's mean difference, be at most the target when it says it fits, and be no larger than lossless compress when nothing fits.
+- **Gate:** `tests/harness/run.mjs` saves every file to half its lossless size. The output must pass qpdf and pdf.js with the same pages and text, stay within D23's mean difference, be at most the target when it says it fits, and be no larger than lossless compress when nothing fits. Text is compared apart from whitespace when the step trims vectors, as in D133's gate. On GeoTopo, step 3 moved a gap across pdf.js's space threshold on page 99; the same step without trimming gives identical text.
 - **Tier C (997 files, `examples/target_sweep.rs`, each step saved once):** in total, lossless gives 1,256.5 MB and steps 1–5 give 961.8, 860.2, 789.1, 754.1 and 733.5 MB.
   - Lossy steps are monotone on 995 files. On 0000873 and 0000444, one step is up to 0.3 KB larger than the one before.
   - Replaying the search from these sizes over 3,765 targets (every step size of every file), it always returns the gentlest step that fits.
   - Target half the lossless size: 210 files fit (steps 1–5: 63, 60, 51, 18, 18), with 3.9 saves on average. Most tier-C files have few images to give up. 1 MB, for the 204 files larger than that lossless: 69 fit.
   - Time: about 2.4× one balanced save (608 s against 250 s of save time at half size, on 4 cores).
 - **MuPDF:** it has no target-size save, so there's nothing to compare. Each step's settings are compared with MuPDF in D136 and D137.
-- **WASM core:** +2.1 KB (2,196,436 bytes).
+- **WASM core:** +2.3 KB (2,194,161 → 2,196,436 bytes), within D130's 2.5 MiB.
 
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
