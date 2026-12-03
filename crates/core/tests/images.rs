@@ -154,6 +154,7 @@ fn flate_photo_is_downsampled_to_max_dpi_and_jpeg_encoded() {
         ImageOptions {
             quality: 75,
             max_dpi: Some(150),
+            grayscale: false,
         },
     );
     let (w, h, filter, n) = image_of(&doc);
@@ -196,6 +197,7 @@ fn jpeg_is_downsampled_and_kept_when_already_small_enough() {
         ImageOptions {
             quality: 90,
             max_dpi: Some(150),
+            grayscale: false,
         },
     );
     let (w, _, _, _) = image_of(&doc);
@@ -413,4 +415,228 @@ fn bilevel_images_become_ccitt_g4() {
             assert!(d.get(b"Decode").is_some());
         }
     }
+}
+
+// Grayscale conversion (D134).
+
+fn gray() -> ImageOptions {
+    ImageOptions {
+        grayscale: true,
+        ..ImageOptions::default()
+    }
+}
+
+/// Rec. 601 luma, as the conversion computes it.
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000) as u8
+}
+
+/// The image's dictionary and its samples as stored (JPEGs decoded to one
+/// gray channel).
+fn gray_samples(doc: &Document) -> (Dict, Vec<u8>) {
+    let (d, raw) = decode_stream(doc);
+    let px = match d.get(b"Filter").and_then(Object::as_name) {
+        Some(b"DCTDecode") => {
+            let opts = zune_core::options::DecoderOptions::default()
+                .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma);
+            zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(&raw), opts)
+                .decode()
+                .unwrap()
+        }
+        _ => {
+            let mut n = 1;
+            loop {
+                if let Ok(Object::Stream(s)) = doc.get(quire_pdf::ObjId::new(n, 0))
+                    && s.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
+                {
+                    break doc.decoded(s).unwrap();
+                }
+                n += 1;
+            }
+        }
+    };
+    (d, px)
+}
+
+fn is_device_gray(d: &Dict) -> bool {
+    d.get(b"ColorSpace").and_then(Object::as_name) == Some(b"DeviceGray")
+        && d.get(b"BitsPerComponent") == Some(&Object::Integer(8))
+        && d.get(b"Decode").is_none()
+}
+
+#[test]
+fn grayscale_turns_an_rgb_photo_into_a_gray_jpeg() {
+    let px = photo(600, 400, 3);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let (colour, _) = save_lossy(
+        pdf(dict, &flate(&px), 144.0, 96.0, false),
+        ImageOptions::default(),
+    );
+    let (after, doc) = save_lossy(pdf(dict, &flate(&px), 144.0, 96.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"DCTDecode"[..])
+    );
+    assert_eq!(got.len(), 300 * 200, "downsampled as before, one channel");
+    assert!(after < colour, "{after} vs {colour}");
+    // Each sample is the luma of the 2×2 source block it averages.
+    let src = |x: usize, y: usize| {
+        let i = (y * 600 + x) * 3;
+        f64::from(luma(px[i], px[i + 1], px[i + 2]))
+    };
+    let err: f64 = got
+        .iter()
+        .enumerate()
+        .map(|(p, v)| {
+            let (x, y) = ((p % 300) * 2, (p / 300) * 2);
+            let want = (src(x, y) + src(x + 1, y) + src(x, y + 1) + src(x + 1, y + 1)) / 4.0;
+            (f64::from(*v) - want).abs()
+        })
+        .sum::<f64>()
+        / got.len() as f64;
+    assert!(err < 4.0, "mean error {err}");
+}
+
+#[test]
+fn grayscale_converts_a_jpeg_even_without_a_saving() {
+    // Already at 150 dpi and quality 90: the colour pass keeps it (no 10%
+    // saving), but grayscale writes every converted image gray.
+    let px = photo(400, 300, 3);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&px, 400, 300, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 400 /Height 300 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+    let opts = ImageOptions {
+        quality: 90,
+        ..gray()
+    };
+    let (_, doc) = save_lossy(pdf(dict, &jpeg, 192.0, 144.0, false), opts);
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d));
+    assert_eq!(
+        (d.get(b"Width"), got.len()),
+        (Some(&Object::Integer(400)), 400 * 300)
+    );
+}
+
+#[test]
+fn grayscale_applies_cmyk_decode_and_drops_it() {
+    // Adobe-style inverted CMYK JPEG: stored 255 means no ink. Left half
+    // stores no ink (white), right half full black only (K).
+    let (w, h) = (64usize, 32usize);
+    let mut px: Vec<u8> = Vec::new();
+    for _y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(if x < w / 2 {
+                &[255, 255, 255, 255]
+            } else {
+                &[255, 255, 255, 0]
+            });
+        }
+    }
+    let mut jpeg = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut jpeg, 95);
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    // The encoder stores 255 - v for CMYK; pass the inverse to store `px`.
+    let inv: Vec<u8> = px.iter().map(|v| !v).collect();
+    enc.encode(&inv, w as u16, h as u16, jpeg_encoder::ColorType::Cmyk)
+        .unwrap();
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Decode [1 0 1 0 1 0 1 0] /Filter /DCTDecode"
+    );
+    let (_, doc) = save_lossy(pdf(&dict, &jpeg, 64.0, 32.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    let left = got[(h / 2) * w + 4];
+    let right = got[(h / 2) * w + w - 4];
+    assert!(left > 245, "no ink is white: {left}");
+    assert!(right < 70, "full K is near black: {right}");
+}
+
+#[test]
+fn grayscale_keeps_line_art_lossless_and_unresampled() {
+    // Flat colour blocks: line art, drawn at 300 dpi.
+    let (w, h) = (600usize, 400usize);
+    let colours = [
+        [200u8, 30, 30],
+        [20, 160, 40],
+        [255, 255, 255],
+        [10, 10, 200],
+    ];
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| colours[((i % w) / 150 + (i / w) / 200) % 4])
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let (_, doc) = save_lossy(pdf(dict, &flate(&px), 144.0, 96.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d));
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"FlateDecode"[..])
+    );
+    let want: Vec<u8> = px.chunks(3).map(|p| luma(p[0], p[1], p[2])).collect();
+    assert_eq!(got, want, "exact luma at full size");
+}
+
+#[test]
+fn grayscale_gives_indexed_images_a_gray_palette_or_a_gray_jpeg() {
+    let pal: String = (0..16)
+        .map(|i| format!("{:02X}{:02X}{:02X}", i * 16, 255 - i * 16, (i * 37) % 256))
+        .collect();
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace [/Indexed /DeviceRGB 15 <{pal}>] /BitsPerComponent 4 /Filter /FlateDecode"
+    );
+    // Flat indices: line art, so only the palette changes.
+    let flat = vec![0x12u8; 300 * 400];
+    let z = flate(&flat);
+    let (_, doc) = save_lossy(pdf(&dict, &z, 144.0, 96.0, false), gray());
+    let (d, raw) = decode_stream(&doc);
+    assert_eq!(raw, z, "indices kept byte for byte");
+    let Some(Object::Array(cs)) = d.get(b"ColorSpace") else {
+        panic!("{d:?}")
+    };
+    assert_eq!(cs[1].as_name(), Some(&b"DeviceGray"[..]));
+    assert_eq!(cs[2], Object::Integer(15));
+    let Object::String(lookup) = &cs[3] else {
+        panic!()
+    };
+    let want: Vec<u8> = (0..16u32)
+        .map(|i| luma((i * 16) as u8, (255 - i * 16) as u8, ((i * 37) % 256) as u8))
+        .collect();
+    assert_eq!(lookup.bytes, want);
+
+    // Photo-like indices: a gray JPEG, smaller than the palette version.
+    let idx = photo(600, 400, 1);
+    let packed: Vec<u8> = idx
+        .chunks(600)
+        .flat_map(|row| {
+            row.chunks(2)
+                .map(|p| (p[0] >> 4) << 4 | (p[1] >> 4))
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    let (_, doc) = save_lossy(pdf(&dict, &flate(&packed), 144.0, 96.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    assert_eq!(got.len(), 300 * 200);
+}
+
+#[test]
+fn grayscale_leaves_gray_and_colour_keyed_images_as_they_were() {
+    let px = photo(600, 400, 1);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+    let save = |o| decode_stream(&save_lossy(pdf(dict, &flate(&px), 144.0, 96.0, false), o).1);
+    assert_eq!(save(ImageOptions::default()), save(gray()));
+    // A colour-key /Mask names colours: out of scope, left in colour.
+    let rgb = photo(60, 40, 3);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 60 /Height 40 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask [0 10 0 10 0 10] /Filter /FlateDecode";
+    let (_, doc) = save_lossy(pdf(dict, &flate(&rgb), 14.4, 9.6, false), gray());
+    let (d, _) = decode_stream(&doc);
+    assert_eq!(
+        d.get(b"ColorSpace").and_then(Object::as_name),
+        Some(&b"DeviceRGB"[..])
+    );
 }

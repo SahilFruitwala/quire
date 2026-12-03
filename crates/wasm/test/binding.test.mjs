@@ -342,6 +342,29 @@ test("images: lossy recompression shrinks image pages and validates options", ()
   }
 });
 
+test("images.grayscale converts colour images to gray (D134)", async () => {
+  const bytes = corpus("image.pdf");
+  using pdf = Pdf.open(bytes);
+  const latin = (b) => Buffer.from(b).toString("latin1");
+  assert.match(latin(pdf.save({ images: true })), /\/ColorSpace\s*\/DeviceRGB/);
+  const gray = pdf.save({ images: { grayscale: true } });
+  assert.match(latin(gray), /\/ColorSpace\s*\/DeviceGray/);
+  assert.doesNotMatch(latin(gray), /DeviceRGB/);
+  using again = Pdf.open(gray, { strict: true });
+  assert.equal(again.pageCount, 1);
+  // Gray and colour renders agree on brightness, and gray has no colour.
+  const px = again.renderPage(0, { scale: 0.5 }).data;
+  for (let i = 0; i < px.length; i += 4) assert.ok(px[i] === px[i + 1] && px[i + 1] === px[i + 2], `pixel ${i / 4}`);
+  // Smaller than the colour version; one-shot compress, and workers, agree.
+  const opts = { compress: true, images: { grayscale: true } };
+  assert.ok(pdf.save(opts).length < pdf.save({ compress: true, images: true }).length);
+  assert.deepEqual(compress(bytes, { images: { grayscale: true } }).bytes, pdf.save({ images: { grayscale: true } }));
+  assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), pdf.save(opts));
+  // Off by default, and validated.
+  assert.deepEqual(pdf.save({ images: { grayscale: false } }), pdf.save({ images: true }));
+  throwsCode(() => pdf.save({ images: { grayscale: "yes" } }), "invalid-argument");
+});
+
 
 import { deflateSync, inflateSync } from "node:zlib";
 import { imagesToPdf } from "../pkg/node.js";

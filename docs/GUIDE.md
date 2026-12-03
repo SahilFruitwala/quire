@@ -204,6 +204,7 @@ pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as t
 // Lossy images: downsample above maxDpi, re-encode photos as JPEG when smaller
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
 pdf.save({ compress: true, images: true });   // same defaults
+pdf.save({ compress: true, images: { grayscale: true } });   // colour images to gray
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
@@ -217,7 +218,7 @@ The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 too
 
 `trimVectors` rounds numbers in page content streams (path coordinates, line widths, text positions and kerning) to the fewest decimals that keep what they position within 0.01 pt on the page, through the page's transforms. Relative text moves carry their rounding into the next one, so lines and columns don't drift. Dashed strokes, and strokes with a segment short enough to turn when rounded, are kept exact, and so are colours, `cm` and text spacing. Form XObjects and annotations aren't touched. It pays off on documents written with many decimals (charts, CAD exports, some LaTeX and web-to-PDF output): see D133 for measurements.
 
-Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
+Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. With `grayscale` (D134), RGB, CMYK and Indexed images become DeviceGray, and every converted image is written gray even when that isn't smaller. Photos become gray JPEGs. Line art becomes lossless gray. An Indexed image keeps its data and gets a gray palette. Gray follows Rec. 601 luma, and CMYK is converted the way Quire draws it. Text and vector colours are not changed yet, and neither are images the lossy pass leaves alone, such as those drawn only in annotations or patterns. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
 ### Forms
 

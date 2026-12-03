@@ -440,7 +440,7 @@ const ENCODE_STEPS: usize = 4096;
 /// DeviceCMYK (components 0–1) to sRGB with the polynomial pdf.js fitted
 /// (Apache-2.0, Mozilla; `src/core/colorspace.js`, `DeviceCmykCS`), so
 /// unmanaged CMYK looks as it does in pdf.js (D71).
-pub(super) fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+pub(crate) fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
     let r = 255.0
         + c * (-4.387_332_384_609_988 * c
             + 54.486_151_941_891_76 * m

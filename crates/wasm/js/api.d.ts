@@ -140,6 +140,14 @@ export interface ImageOptions {
   quality?: number;
   /** Downsample above this resolution on the page; `null` keeps pixel sizes. Default 150. */
   maxDpi?: number | null;
+  /**
+   * Convert colour images (RGB, CMYK, Indexed) to gray (D134): photos
+   * become gray JPEGs, line art becomes lossless gray, and palettes get
+   * gray entries with their data kept. Every converted image is written
+   * gray. Text and vector colours, and images this pass doesn't handle
+   * (see `SaveOptions.images`), keep their colour. Default false.
+   */
+  grayscale?: boolean;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */

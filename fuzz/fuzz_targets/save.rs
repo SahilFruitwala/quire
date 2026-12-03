@@ -1,5 +1,5 @@
 #![no_main]
-//! open → save (plain, compress, lossy images, encrypted) → reopen: never panics, and anything saved
+//! open → save (plain, compress, lossy images, grayscale, encrypted) → reopen: never panics, and anything saved
 //! must reopen without xref reconstruction.
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, EncryptMethod, Encryption, ImageOptions, Limits, OpenOptions, Permissions, SaveOptions};
@@ -16,12 +16,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // Compress (D22) with object streams; plain saves in both xref modes;
-    // lossy image recompression (D23), which decodes and re-encodes images.
+    // lossy image recompression (D23), which decodes and re-encodes images,
+    // and the same converting them to gray (D134).
     for (xref_stream, compress, images) in [
         (true, false, None),
         (false, false, None),
         (true, true, None),
         (true, true, Some(ImageOptions::default())),
+        (true, true, Some(ImageOptions { grayscale: true, ..ImageOptions::default() })),
     ] {
         let save = SaveOptions { xref_stream, compress, images, ..SaveOptions::default() };
         if let Ok(out) = doc.save(&save) {

@@ -17,7 +17,7 @@
 //! module if the bundle budget calls for it (D62, option 6).
 
 mod blend;
-mod colour;
+pub(crate) mod colour;
 mod draw;
 mod encode;
 mod fonts;
