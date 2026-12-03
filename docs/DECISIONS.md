@@ -2015,5 +2015,36 @@ Decided 2026-12-03. Amends D34 (how pruning runs, not what it keeps).
   - **`HashMap` for the index:** the sorted list and binary search do the same job without hashing code in the WASM, as for the object cache in `Document`.
 - **Check:** a Rust test splits a tagged document page by page twice (first merge without the index, later ones with it). Each page keeps only its own elements and a content-free one beside them, and an annotation's reference to another page's element becomes null. It passes on the old code too.
 
+## D140 — Decode budget per operation (#209)
+Decided 2026-12-03, at the owner's request. Amends D10 and D14 for `max_total_decoded` (JS `maxDecodedPerDocument`).
+- **Problem:** the budget (1 GiB by default) was counted over a document's whole life and never given back. A few lossy saves of one open image-heavy document used it up. Later saves then kept images unconverted, without an error, so the same options gave a larger file (tier-C 0000376.pdf: 13.8 MB, later 15.8 MB). D141's search saves one document up to four times, so it needs this fixed.
+- **Chosen:** each operation gets the whole budget. A save (with its image work), a batch of image jobs, a render and a text extraction each start one: `Document::operation()` resets the count when no operation is running, and nested ones share the outer one's budget. It still bounds what one operation can decode, which is the guard against decompression bombs. Decodes outside these operations (opening, object streams, other reads) still add up, and the next operation starts afresh.
+- **Rejected:** not counting the image pass's decodes during a save. It fixes only saves, and renders and extractions on a large document would still fail after enough work.
+- **Unchanged:** the limit's name, its default and its error code (`limit:decoded-per-document`). The error message now says "operation". Repeated saves of one document now give the same bytes (`repeated_saves_of_one_document_give_the_same_output`).
+- **Not rechecked:** D134's tier-C size figures, which #209 suspected were measured on one document per setting.
+
+## D141 — Saving to a target size (#109)
+Decided 2026-12-03. The last compress task in D132's order. `Document::save_to_target` (JS `pdf.saveToTarget(target, opts)`, `saveToTargetAsync`, and one-shot `compressToTarget` and `compressToTargetAsync`) saves with the gentlest compress settings whose output is at most `target` bytes. It returns the bytes, whether they fit, the step and the number of saves.
+- **Ladder (`TARGET_LADDER`, JS `targetLadder()`):** lossless compress (step 0), then five lossy steps. Steps 1 to 3 are filemite's light, balanced and strong presets. Steps 4 and 5 are its two steps beyond strong. Only filemite's numbers were taken; its MuPDF layer wasn't read.
+
+  | step | max dpi | SSIM target | JPEG quality | palette PSNR | bilevel | trim vectors |
+  |---|---|---|---|---|---|---|
+  | 1 | 200 | 0.975 | 60–92 | 45 dB | off | no |
+  | 2 | 150 | 0.955 | 45–85 | 40 dB | 300 dpi | yes |
+  | 3 | 100 | 0.93 | 35–75 | 36 dB | 200 dpi | yes |
+  | 4 | 72 | 0.91 | 30–65 | 34 dB | 200 dpi | yes |
+  | 5 | 50 | 0.88 | 25–55 | 32 dB | 150 dpi | yes |
+
+- **Search:** step 0 first, since many files fit losslessly and it costs little. Then the lossy steps are bisected, assuming each is no larger than the one before: at most four saves in all. The gentlest output that fits is returned, or the smallest one when none fits. `grayscale` converts images in every try (D134), and step 0 is skipped because lossless can't convert them. `xref`, font subsetting, vector trimming, the zlib level, `recompress_flate` and encryption apply to every try. `incremental` is refused.
+- **No re-parsing:** the document is opened once and each try is a save of it. That relies on D140, since each save now gets the whole decode budget. Decoded images aren't kept between tries: they would hold up to the decode budget in memory. The JS search runs in JS (one generator for the sync and async versions), over `save` and `saveAsync`, with the ladder from the core.
+- **Gate:** `tests/harness/run.mjs` saves every file to half its lossless size. The output must pass qpdf and pdf.js with the same pages and text, stay within D23's mean difference, be at most the target when it says it fits, and be no larger than lossless compress when nothing fits.
+- **Tier C (997 files, `examples/target_sweep.rs`, each step saved once):** in total, lossless gives 1,256.5 MB and steps 1–5 give 961.8, 860.2, 789.1, 754.1 and 733.5 MB.
+  - Lossy steps are monotone on 995 files. On 0000873 and 0000444, one step is up to 0.3 KB larger than the one before.
+  - Replaying the search from these sizes over 3,765 targets (every step size of every file), it always returns the gentlest step that fits.
+  - Target half the lossless size: 210 files fit (steps 1–5: 63, 60, 51, 18, 18), with 3.9 saves on average. Most tier-C files have few images to give up. 1 MB, for the 204 files larger than that lossless: 69 fit.
+  - Time: about 2.4× one balanced save (608 s against 250 s of save time at half size, on 4 cores).
+- **MuPDF:** it has no target-size save, so there's nothing to compare. Each step's settings are compared with MuPDF in D136 and D137.
+- **WASM core:** +2.1 KB (2,196,436 bytes).
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).
