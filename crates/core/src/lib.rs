@@ -46,6 +46,7 @@ pub mod organize;
 pub mod outline;
 mod packed;
 pub mod pagetree;
+mod palette;
 pub mod parser;
 pub mod redact;
 pub mod render;

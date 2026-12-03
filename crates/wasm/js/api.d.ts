@@ -171,6 +171,20 @@ export interface ImageOptions {
   minSsim?: number | null;
   /** The lowest quality `minSsim` may pick, 1–100. Default 30. */
   minQuality?: number;
+  /**
+   * Offer each colour or gray image a palette (D137): its colours cut to
+   * at most 256 and stored as an Indexed image with Flate data, when that
+   * keeps a PSNR (against the image it encodes, after any downsampling) of
+   * at least this many dB. It replaces the JPEG when it is no more than
+   * 10% larger, since it has no JPEG artefacts around edges and text, and
+   * only when smaller than the original as the save would write it. Line
+   * art that JPEG never touches gets an exact palette when it has 256
+   * colours or fewer and that is smaller. Not used with `grayscale`, or on
+   * images with a `/Decode`. Rounded to tenths. filemite's presets use 45
+   * (light), 40 (balanced) and 36 (strong). `null` (the default) makes no
+   * palettes.
+   */
+  minPalettePsnr?: number | null;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */

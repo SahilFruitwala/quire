@@ -160,6 +160,7 @@ fn flate_photo_is_downsampled_to_max_dpi_and_jpeg_encoded() {
             bilevel: None,
             min_ssim: None,
             min_quality: 30,
+            min_palette_psnr: None,
         },
     );
     let (w, h, filter, n) = image_of(&doc);
@@ -206,6 +207,7 @@ fn jpeg_is_downsampled_and_kept_when_already_small_enough() {
             bilevel: None,
             min_ssim: None,
             min_quality: 30,
+            min_palette_psnr: None,
         },
     );
     let (w, _, _, _) = image_of(&doc);
@@ -1114,5 +1116,266 @@ fn min_ssim_works_with_grayscale_jpegs_and_on_workers() {
                 .collect();
             assert_eq!(doc.save_with_images(&opts, &results).unwrap(), single);
         }
+    }
+}
+
+fn palette(psnr_tenths: u16) -> ImageOptions {
+    ImageOptions {
+        min_palette_psnr: Some(psnr_tenths),
+        ..ImageOptions::default()
+    }
+}
+
+/// The saved image as `/Indexed` samples: bits per index, the base space
+/// and each pixel's colour through the lookup table.
+fn indexed_pixels(doc: &Document) -> (i64, Object, Vec<u8>) {
+    for n in 1..100 {
+        if let Ok(Object::Stream(s)) = doc.get(quire_pdf::ObjId::new(n, 0))
+            && s.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
+        {
+            let int = |k: &[u8]| match s.dict.get(k) {
+                Some(Object::Integer(i)) => *i as usize,
+                _ => panic!("no {}", String::from_utf8_lossy(k)),
+            };
+            let (w, h, bpc) = (int(b"Width"), int(b"Height"), int(b"BitsPerComponent"));
+            let Some(Object::Array(cs)) = s.dict.get(b"ColorSpace") else {
+                panic!("not Indexed: {:?}", s.dict.get(b"ColorSpace"));
+            };
+            assert_eq!(cs[0].as_name(), Some(&b"Indexed"[..]));
+            let Object::String(lookup) = &cs[3] else {
+                panic!("lookup")
+            };
+            let Object::Integer(hival) = cs[2] else {
+                panic!("hival")
+            };
+            let comps = lookup.bytes.len() / (hival as usize + 1);
+            assert_eq!(lookup.bytes.len(), (hival as usize + 1) * comps);
+            assert!(s.dict.get(b"Decode").is_none() && s.dict.get(b"DecodeParms").is_none());
+            let data = doc.decoded(s).unwrap();
+            let stride = (w * bpc).div_ceil(8);
+            assert_eq!(data.len(), stride * h);
+            let mut px = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let bit = x * bpc;
+                    let i = (data[y * stride + bit / 8] >> (8 - bpc - bit % 8)) as usize
+                        & ((1 << bpc) - 1);
+                    assert!(i <= hival as usize);
+                    px.extend_from_slice(&lookup.bytes[i * comps..(i + 1) * comps]);
+                }
+            }
+            return (bpc as i64, cs[1].clone(), px);
+        }
+    }
+    panic!("no image");
+}
+
+/// A chart: white, coloured bars with dark outlines, thin grid lines and
+/// rows of dashes like small text. Few colours, many sharp edges.
+fn chart(w: usize, h: usize) -> Vec<u8> {
+    let bars = [[220, 60, 50], [50, 110, 200], [240, 180, 30], [60, 160, 90]];
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = x / 40 % 6;
+            let top = h / 8 + (bar * 53 + x / 240 * 31) % (h / 2);
+            let c = if x % 40 >= 30 || bar >= 4 {
+                if y % 24 < 2 && (x / 3) % 3 != 0 {
+                    [30, 30, 30] // text-like dashes
+                } else if y % 48 == 0 {
+                    [200, 200, 200] // grid
+                } else {
+                    [255, 255, 255]
+                }
+            } else if y == top || x % 40 == 0 || x % 40 == 29 {
+                [20, 20, 20]
+            } else if y > top {
+                bars[bar]
+            } else if y % 48 == 0 {
+                [200, 200, 200]
+            } else {
+                [255, 255, 255]
+            };
+            out.extend_from_slice(&c);
+        }
+    }
+    out
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x.abs_diff(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    10.0 * (255.0 * 255.0 / mse).log10()
+}
+
+fn jpeg_rgb(px: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, quality)
+        .encode(px, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg
+}
+
+fn decode_rgb(jpeg: &[u8]) -> Vec<u8> {
+    let opts = zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
+    zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(jpeg), opts)
+        .decode()
+        .unwrap()
+}
+
+const CHART_DICT: &str = "<< /Type /XObject /Subtype /Image /Width 720 /Height 480 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+
+#[test]
+fn palette_replaces_the_jpeg_of_a_chart() {
+    // A chart saved as a quality-95 JPEG, drawn at 150 dpi (no resampling):
+    // its ringing makes thousands of colours, which cut to 256 within
+    // 36 dB, and the palette is far smaller than a re-encoded JPEG.
+    let jpeg = jpeg_rgb(&chart(720, 480), 720, 480, 95);
+    let input = pdf(CHART_DICT, &jpeg, 345.6, 230.4, false);
+    let (jpeg_len, doc) = save_lossy(input.clone(), ImageOptions::default());
+    assert_eq!(image_of(&doc).2, b"DCTDecode");
+    let (len, doc) = save_lossy(input.clone(), palette(360));
+    assert!(len < jpeg_len, "{len} vs {jpeg_len}");
+    let (bpc, base, got) = indexed_pixels(&doc);
+    assert_eq!((bpc, base.as_name()), (8, Some(&b"DeviceRGB"[..])));
+    let p = psnr(&got, &decode_rgb(&jpeg));
+    assert!(p >= 36.0, "PSNR {p}");
+    // A target it can't reach keeps the JPEG, byte for byte.
+    let (len, _) = save_lossy(input, palette(800));
+    assert_eq!(len, jpeg_len);
+}
+
+#[test]
+fn palette_leaves_photos_and_is_off_by_default() {
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&photo(600, 400, 3)), 288.0, 192.0, false);
+    let save = |o: ImageOptions| {
+        Document::open(input.clone(), OpenOptions::default())
+            .unwrap()
+            .save(&SaveOptions {
+                images: Some(o),
+                ..SaveOptions::default()
+            })
+            .unwrap()
+    };
+    assert_eq!(save(palette(360)), save(ImageOptions::default()));
+    assert_eq!(ImageOptions::default().min_palette_psnr, None);
+    // Not with grayscale: the same bytes as grayscale alone.
+    let input = pdf(
+        CHART_DICT,
+        &jpeg_rgb(&chart(720, 480), 720, 480, 95),
+        345.6,
+        230.4,
+        false,
+    );
+    let save = |o: ImageOptions| {
+        Document::open(input.clone(), OpenOptions::default())
+            .unwrap()
+            .save(&SaveOptions {
+                images: Some(o),
+                ..SaveOptions::default()
+            })
+            .unwrap()
+    };
+    let both = ImageOptions {
+        grayscale: true,
+        ..palette(400)
+    };
+    assert_eq!(save(both), save(gray()));
+}
+
+#[test]
+fn palette_makes_line_art_indexed_exactly_and_only_when_smaller() {
+    // Five flat colours in bands: line art (D23), which lossy saves keep.
+    let (w, h) = (500, 300);
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            match (x / 50 + y / 60) % 5 {
+                0 => [255, 255, 255],
+                1 => [200, 30, 30],
+                2 => [30, 30, 200],
+                3 => [0, 0, 0],
+                _ => [250, 220, 0],
+            }
+        })
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    // 500 px over 1 in: drawn at 500 dpi, yet line art isn't resampled.
+    let input = pdf(dict, &flate(&px), 72.0, 43.2, false);
+    let (lossy_len, doc) = save_lossy(input.clone(), ImageOptions::default());
+    assert_eq!(image_of(&doc).3, w * h * 3, "kept");
+    let (len, doc) = save_lossy(input, palette(400));
+    assert!(len < lossy_len, "{len} vs {lossy_len}");
+    let (bpc, _, got) = indexed_pixels(&doc);
+    assert_eq!(bpc, 4);
+    assert_eq!(got, px);
+    assert_eq!(image_of(&doc).0, 500);
+    // Indexed line art is left as it is.
+    let ix: Vec<u8> = (0..w * h).map(|i| ((i % w) / 100) as u8).collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace [/Indexed /DeviceRGB 4 <ffffffc81e1e1e1ec8000000fadc00>] /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&ix), 72.0, 43.2, false);
+    let (a, _) = save_lossy(input.clone(), palette(400));
+    let (b, _) = save_lossy(input, ImageOptions::default());
+    assert_eq!(a, b);
+}
+
+#[test]
+fn palette_works_for_cmyk_and_on_workers() {
+    // CMYK line art becomes Indexed over DeviceCMYK, exactly; the chart
+    // JPEG over DeviceRGB. Workers give the same bytes.
+    let (w, h) = (500, 300);
+    let cmyk: Vec<u8> = (0..w * h)
+        .flat_map(|i| match ((i % w) / 50 + (i / w) / 60) % 3 {
+            0 => [0, 0, 0, 0],
+            1 => [0, 200, 180, 10],
+            _ => [255, 0, 40, 90],
+        })
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode";
+    let cases = [
+        (
+            pdf(dict, &flate(&cmyk), 72.0, 43.2, false),
+            &b"DeviceCMYK"[..],
+            2,
+        ),
+        (
+            pdf(
+                CHART_DICT,
+                &jpeg_rgb(&chart(720, 480), 720, 480, 95),
+                345.6,
+                230.4,
+                false,
+            ),
+            &b"DeviceRGB"[..],
+            8,
+        ),
+    ];
+    for (input, base, want_bpc) in cases {
+        let doc = Document::open(input, OpenOptions::default()).unwrap();
+        let io = palette(360);
+        let opts = SaveOptions {
+            images: Some(io.clone()),
+            ..SaveOptions::default()
+        };
+        let single = doc.save(&opts).unwrap();
+        let back = Document::open(single.clone(), OpenOptions::default()).unwrap();
+        let (bpc, b, got) = indexed_pixels(&back);
+        assert_eq!((bpc, b.as_name()), (want_bpc, Some(base)));
+        if base == b"DeviceCMYK" {
+            assert_eq!(got, cmyk);
+        }
+        let jobs = doc.image_jobs(&io);
+        assert_eq!(jobs.len(), 1);
+        let results = jobs
+            .iter()
+            .map(|j| (j.id, quire_pdf::run_image_job(&j.data)))
+            .collect();
+        assert_eq!(doc.save_with_images(&opts, &results).unwrap(), single);
     }
 }

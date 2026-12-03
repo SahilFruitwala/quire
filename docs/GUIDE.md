@@ -207,6 +207,7 @@ pdf.save({ compress: true, images: true });   // same defaults
 pdf.save({ compress: true, images: { grayscale: true } });   // colour images to gray
 pdf.save({ compress: true, images: { bilevel: true } });     // black-and-white scans to 1-bit, 300 dpi
 pdf.save({ compress: true, images: { minSsim: 0.955, minQuality: 45, quality: 85 } });   // quality per image by similarity
+pdf.save({ compress: true, images: { minPalettePsnr: 40 } });   // few-colour images as palettes
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
@@ -225,6 +226,8 @@ Image data is only replaced when the result is smaller. 1-bit images and masks a
 With `bilevel` (D135), gray and colour images that are really black and white, such as scanned text, forms and line drawings, become 1-bit CCITT G4 at up to 300 dpi (or the dpi you pass). That is usually several times smaller than a JPEG and keeps text sharp. Only images drawn at 200 dpi or more with at least 250,000 pixels are considered. An image is converted only when it has almost no colour, its grays sit near one ink and one paper level, no part of it is a gray area, gradient or photo, and the result saves at least 10%. The ink and paper grays are kept, so a scan on off-white paper stays off-white. Strokes lose their anti-aliasing. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
 With `minSsim` (D136), each JPEG gets its own quality instead of one for all: the lowest from `minQuality` (default 30) up to `quality` whose mean SSIM against the image it encodes reaches `minSsim`, found by bisection in about four encodes. Flat images and soft photos drop to low qualities without visible change, while detailed ones keep more. On tier C, 0.955 over 45–85 was 6% smaller than a fixed quality of 75 on the files it changed, and 11% smaller than a fixed 85. Each probe encodes and decodes the image, so the image work takes about twice as long; workers spread it. A good starting point is `{ minSsim: 0.955, minQuality: 45, quality: 85 }`, or 0.93 over 35–75 for smaller files.
+
+With `minPalettePsnr` (D137), each image is also offered a palette: its colours cut to at most 256 and stored as an Indexed image with Flate data, when its PSNR against the image it encodes stays at or above that many dB. Charts, diagrams, screenshots and logos come out sharper and often smaller than as JPEGs: a palette replaces the JPEG when it is no more than 10% larger. Colour line art, which the lossy pass otherwise keeps, gets an exact palette when it has 256 colours or fewer and that is smaller. A palette is never kept when it would be larger than the original as the save writes it. It isn't used with `grayscale`. On tier C, 40 dB with the balanced settings above made 155 of 997 files 1.4% smaller (up to 41%), and took about a quarter more time. filemite's presets use 45 (light), 40 (balanced) and 36 (strong) dB.
 
 ### Forms
 

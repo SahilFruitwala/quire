@@ -185,7 +185,8 @@ impl Document {
                     let lossy = match (&opts.images, placements.get(&id), images) {
                         (Some(_), Some(_), Some(done)) => done.get(&id).and_then(|out| {
                             let out = crate::images::Outcome::decode(out)?;
-                            crate::images::finish(self, s, out)
+                            let palette = out.is_palette();
+                            crate::images::finish(self, s, out).map(|(d, b)| (d, b, palette))
                         }),
                         (Some(io), Some(place), None) => self
                             .raw(s)
@@ -194,9 +195,30 @@ impl Document {
                         _ => None,
                     };
                     let (dict, data) = match (lossy, trimmed.get(&id)) {
-                        (Some((mut dict, jpeg)), _) => {
-                            dict.insert(Name::from("Length"), int(jpeg.len()));
-                            (dict, Cow::Owned(jpeg))
+                        (Some((mut dict, data, palette)), _) => {
+                            dict.insert(Name::from("Length"), int(data.len()));
+                            // A palette must beat the original as written
+                            // here, not only as read (D137).
+                            let plain = match palette {
+                                true => {
+                                    Some(self.prepare_stream(s, level, opts.recompress_flate)?)
+                                }
+                                false => None,
+                            };
+                            // Dictionary included: its lookup table is in it.
+                            let size = |d: &Dict, n: usize| {
+                                let mut b = Vec::new();
+                                write_object(&mut b, &Object::Dict(d.clone()));
+                                b.len().saturating_add(n)
+                            };
+                            match plain {
+                                Some(plain)
+                                    if size(&plain.0, plain.1.len()) <= size(&dict, data.len()) =>
+                                {
+                                    plain
+                                }
+                                _ => (dict, Cow::Owned(data)),
+                            }
                         }
                         // Kept only when smaller encoded too: the input may
                         // be deflated harder than `level` (#108).
