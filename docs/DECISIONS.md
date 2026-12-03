@@ -2075,3 +2075,55 @@ Decided 2026-12-03. The first task D132 resumes after the compress list. `SaveOp
 - **WASM:** the core grows from 2,196,431 to 2,249,148 bytes (+52.7 KB), within D130's 2.5 MiB. That is three times D133's cost and worth shrinking (D120, D127).
 - **Checks:** Rust unit tests for sanitizing (dropped operators, balancing, redundant operations, `BX`/`EX`, colour operands, unused `Tf`) and `tests/clean.rs` (shared resources keep their union, a dictionary also used as `/DR` kept whole, shared category dictionaries pruned in place, forms with and without resources, inherited resources pruned on the node, Type 3 fonts, patterns, soft masks, appearances and `DefaultRGB`, unreadable content keeps everything, streams combined and sanitized, shared streams kept while resources still prune, nothing to clean gives the same bytes, clean with trimming, incremental refused); a JS binding test. `scripts/ci-local.sh rust wasm` passes.
 - **Fuzzing (added 2026-12-03):** a `clean` fuzz target saves its input as page content with `clean`, requires the result to reopen strictly, balanced (no stray `Q`, `ET`, `EMC` or `EX`, no nested `BT`, nothing left open) and unchanged by a second clean; and saves its input as a file with `clean` (alone, with compress, with trimming), requiring a reopen without reconstruction, the same page count and balanced rewritten pages. Its first run found compress dropping pages (amended in D22), which the `save` target now also checks. The `save` target then found `/Columns 4000000000` on a PNG predictor allocating 4 GB before reading the data; the row buffer is now sized by the data. Local runs after the fixes: `clean` 61,000 runs in 300 s on 3 workers, `save` 14,800 runs in 300 s, no failures.
+
+## D143 — Object API in the JS binding (#142) — *proposed*
+Proposed 2026-12-03, not yet decided: this records the design for the owner to accept or change before any code is written. It is the next task after D142 and before #145 (C ABI) and #146 (Python), which can expose the same model. The Rust side already has it (`Document::get`, `resolve`, `raw`, `decoded`, `set`, `add`, `trailer`, `catalog`); #142 is about JS.
+- **Copies, not live handles.** Reading an object returns a plain JS value, a copy taken at that moment. Changing one means writing the whole object back with `setObject` (or adding one with `addObject`), as Rust's `set` and `add` do. #142 asked for "typed wrappers with lifetime rules matching the Rust API". Rust's rule is that a borrowed `&Object` lives only until the next edit, which JS can't enforce, so a live handle would have to be either a pointer that can dangle or a lookup that runs on every access. Copies need neither, and they match the rest of the binding: `annotations`, `links`, `fields` and `attachments` already return copies keyed by object number, and their update functions take that number. A copy stays valid after `free`, a save or another edit; it just goes out of date, as an annotation list does.
+- **Values.** One JS form per PDF type, chosen so a read followed by a write changes nothing in the file:
+
+  | PDF | JS |
+  |---|---|
+  | null, boolean | `null`, `boolean` |
+  | integer | `number`; `bigint` outside ±2⁵³ |
+  | real | `number` |
+  | name | `PdfName`, interned: `PdfName.of("Page") === PdfName.of("Page")` |
+  | string | `PdfString`: `bytes` (Uint8Array), `hex` (boolean), `text` (decoded from PDFDocEncoding or UTF-16BE, as the rest of the binding decodes) |
+  | array | `Array` |
+  | dictionary | plain object with a null prototype; keys are the name's bytes, with `#xx` escapes where they aren't printable UTF-8 |
+  | stream | `PdfStream`: `dict` only; the data is read separately (below) |
+  | indirect reference | `PdfRef`: `num`, `gen`, `equals()` |
+
+  An integral real reads as a `number` and is written back as an integer. That is the only change a round trip can make, and it is allowed: §7.3.3 accepts an integer wherever a real is expected. When writing, a plain JS string becomes a text string (PDFDocEncoding when it fits, otherwise UTF-16BE with a BOM). `NaN` and infinities are refused.
+- **Reading:**
+  - `object(ref)` returns the object one level deep: direct objects are included, references stay `PdfRef`.
+  - `resolve(value)` follows references until it reaches a direct object.
+  - `trailer` returns the trailer dictionary, and `catalogRef` the root's reference.
+  - `pageRef(page)` returns a page dictionary's reference. That is where "iterating pages' objects" starts, and the caller walks it with `object` and `resolve`.
+  - `objectRefs()` lists every object in the file and in the edits, as `PdfRef`s.
+  
+  Missing and free objects read as `null`, and a generation that doesn't match reads as `null` too, as in Rust (§7.3.10). Nothing is followed implicitly, so cycles can't hang a read.
+- **Stream data:** `streamData(ref, { decoded })` returns a copy, raw by default. Decoded data counts toward D10's limits like any other decode. Image codecs stay out of scope: `decoded` reverses only the generic filters (Flate, LZW, ASCII85, ASCIIHex, RunLength, with predictors), and it refuses DCT, JPX, JBIG2 and CCITT with `unsupported`. Images already have `renderPage` and the image save options.
+- **Writing:**
+  - `setObject(ref, value)` replaces or creates an object, and `addObject(value)` returns a new `PdfRef`.
+  - `setStream(ref, dict, data, opts)` and `addStream(dict, data, opts)` handle streams, because a stream must be an indirect object (§7.3.8). They store `data` as given, with the dictionary's `/Filter`. With `{ encode: true }` they deflate it and set `/Filter /FlateDecode` themselves. `/Length` is always set by Quire.
+  - `setTrailerEntry(key, value)` covers the trailer keys a caller may own (`/Root`, `/Info`, `/ID`). `/Size`, `/Prev`, `/XRefStm` and `/Encrypt` are refused, because the writer computes them.
+  - Nothing is validated beyond syntax: a caller can break a page tree, as with MuPDF's object API. Every high-level call sees the edit, because Rust's `set` already clears the page tree, font and image caches. Incremental saves write exactly the objects changed, since the edits are the overlay (D15). A save in progress (`saveAsync`, `merge`) refuses edits, as other edits are refused today.
+- **Across the boundary:** a compact tagged JSON, written and read in Rust, and turned into the classes above in `api.js`. String and stream bytes go as base64 inside it, or as a separate `Uint8Array` for stream data. This is the pattern `annotationsJson` and `linksJson` already use, so it adds no dependency (no serde).
+- **Size and speed:**
+  - **Budget:** at most 20 KB of WASM, measured. About 372 KB of D130's 2.5 MiB is left after D142.
+  - **Speed:** an `object` call costs a JSON encode and decode, which is fine for scripts that walk a document and slow for bulk work. If benchmarks show it matters, a batched `objects(refs)` can follow.
+- **Not in this task:**
+  - typed wrappers (`Page`, `Font` and so on) over the generic values;
+  - live handles and change notification;
+  - deleting objects (`setObject(ref, null)` writes null, and unreferenced objects already drop out on a full save, D15);
+  - image decoding through `streamData`;
+  - the same API in Rust beyond what exists. Rust gains only the conversion code, so #145 and #146 can reuse the tagged format.
+- **Checks planned:**
+  - JS binding tests: every value type round trips; names are interned; integers and bigints; non-UTF-8 name bytes; hex strings; streams raw, decoded and encoded on add; trailer keys refused; a pending save refuses edits; `free` leaves earlier copies usable.
+  - A corpus gate on tiers A and B (`tests/harness/objects.mjs`): read every object and write it back unchanged, save, then require qpdf-clean output, the same page count and text, and identical renders against a plain save.
+  - A fuzz target that does the same per file in Rust, through the conversion code.
+- **Open questions for the owner:**
+  1. Copies (above), or live handles despite the cost?
+  2. Should integral reals be written back as reals, which needs a separate `PdfReal` type, instead of the integer change §7.3.3 allows?
+  3. Should a plain JS string mean a text string (above), or should it be refused so that names and strings are always explicit?
+  4. Is 20 KB the right budget?
