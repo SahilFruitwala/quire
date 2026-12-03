@@ -805,16 +805,20 @@ const SCAN_MAX_TILE_OFF: f64 = 0.16;
 /// pixels (a square window).
 const SCAN_EDGE_REACH: usize = 2;
 
-/// The share of `comps`-channel pixels (3 or 4, CMYK after `decode`) whose
-/// chroma is above [`SCAN_CHROMA`]; 0 for gray.
-fn coloured_share(px: &[u8], comps: usize, decode: &[f32; 8]) -> f64 {
+/// Whether no more than [`SCAN_MAX_COLOURED`] of `comps`-channel pixels
+/// (3 or 4, CMYK after `decode`; gray always passes) have a chroma above
+/// [`SCAN_CHROMA`]. Stops counting once there are too many.
+fn neutral(px: &[u8], comps: usize, decode: &[f32; 8]) -> bool {
     let chroma = |[r, g, b]: [u8; 3]| r.max(g).max(b).abs_diff(r.min(g).min(b));
+    let n = px.len().checked_div(comps).unwrap_or(0);
+    let limit = (SCAN_MAX_COLOURED * n as f64) as usize;
     let coloured = match comps {
         3 => px
             .as_chunks::<3>()
             .0
             .iter()
             .filter(|&&p| chroma(p) > SCAN_CHROMA)
+            .take(limit.saturating_add(1))
             .count(),
         4 => {
             let rgb = |p: [u8; 4]| {
@@ -831,16 +835,12 @@ fn coloured_share(px: &[u8], comps: usize, decode: &[f32; 8]) -> f64 {
                 .0
                 .iter()
                 .filter(|&&p| chroma(rgb(p)) > SCAN_CHROMA)
+                .take(limit.saturating_add(1))
                 .count()
         }
         _ => 0,
     };
-    let n = px.len().checked_div(comps).unwrap_or(0);
-    if n == 0 {
-        0.0
-    } else {
-        coloured as f64 / n as f64
-    }
+    coloured <= limit
 }
 
 /// How black and white an image's gray samples are (D135).
@@ -853,14 +853,15 @@ struct ScanStats {
     paper: u8,
     /// Share of samples in the middle half between `ink` and `paper`.
     mid: f64,
-    /// The largest share of off-level samples in any [`SCAN_TILE`] tile.
+    /// The largest share of off-level samples in any [`SCAN_TILE`] tile;
+    /// 1 without counting when the other checks already fail.
     tile_off: f64,
 }
 
 impl ScanStats {
     fn of(gray: &[u8], w: usize, h: usize) -> Option<ScanStats> {
-        if w == 0 || gray.len() != w.checked_mul(h)? {
-            return None;
+        if w < SCAN_TILE || h < SCAN_TILE || gray.len() != w.checked_mul(h)? {
+            return None; // empty, or a strip too thin to judge
         }
         let mut hist = [0u64; 256];
         for &g in gray {
@@ -913,6 +914,23 @@ impl ScanStats {
             .filter(|&(i, _)| (i as f64) > lo && (i as f64) < hi)
             .map(|(_, &c)| c)
             .sum();
+        let mid = mids as f64 / total;
+        let (cut8, ink8, paper8) = (
+            u8::try_from(cut).ok()?,
+            u8::try_from(ink).ok()?,
+            u8::try_from(paper).ok()?,
+        );
+        let stats = |tile_off| ScanStats {
+            cut: cut8,
+            ink: ink8,
+            paper: paper8,
+            mid,
+            tile_off,
+        };
+        // The tile pass costs the most; skip it when it can't matter.
+        if ink8 > SCAN_MAX_INK || paper8 < SCAN_MIN_PAPER || mid > SCAN_MAX_MID {
+            return Some(stats(1.0));
+        }
         // Off-level grays, from a table.
         let mut off = [false; 256];
         for (i, o) in off.iter_mut().enumerate() {
@@ -932,9 +950,6 @@ impl ScanStats {
             }
         }
         let (tx, ty) = (w / SCAN_TILE, h / SCAN_TILE);
-        if tx == 0 || ty == 0 {
-            return None; // a strip too thin to judge
-        }
         let mut tiles = vec![0usize; tx.saturating_mul(ty)];
         let near_rows: Vec<&[u8]> = across.chunks_exact(w).collect();
         let used_w = tx.saturating_mul(SCAN_TILE);
@@ -963,13 +978,7 @@ impl ScanStats {
         }
         let area = (SCAN_TILE * SCAN_TILE) as f64;
         let tile_off = tiles.iter().map(|&c| c as f64 / area).fold(0.0, f64::max);
-        Some(ScanStats {
-            cut: u8::try_from(cut).ok()?,
-            ink: u8::try_from(ink).ok()?,
-            paper: u8::try_from(paper).ok()?,
-            mid: mids as f64 / total,
-            tile_off,
-        })
+        Some(stats(tile_off))
     }
 
     /// Whether these are a black-and-white image's.
@@ -985,13 +994,15 @@ impl ScanStats {
 /// `sc`, when the image is black and white and the result is small enough
 /// (D135).
 fn scan_g4(px: &[u8], p: &Pixels, sc: Scan) -> Option<Outcome> {
-    let coloured = coloured_share(px, p.comps, &p.decode);
+    if !neutral(px, p.comps, &p.decode) {
+        return None;
+    }
     let gray = match p.comps {
         1 => std::borrow::Cow::Borrowed(px),
         c => std::borrow::Cow::Owned(to_gray(px, c, &p.decode)),
     };
     let stats = ScanStats::of(&gray, p.w, p.h)?;
-    if coloured > SCAN_MAX_COLOURED || !stats.bilevel() {
+    if !stats.bilevel() {
         return None;
     }
     let cut = stats.cut;
@@ -2137,7 +2148,10 @@ mod tests {
             }
         }
         let st = ScanStats::of(&px, w, h).unwrap();
-        assert!(!st.bilevel() && st.tile_off > 0.5, "{st:?}");
+        assert!(
+            !st.bilevel() && st.tile_off > 0.5 && st.mid < SCAN_MAX_MID,
+            "{st:?}"
+        );
         // A light gray fill next to white paper is off-level too.
         let mut px = page(0);
         for y in 200..260 {
@@ -2159,17 +2173,24 @@ mod tests {
     }
 
     #[test]
-    fn coloured_share_counts_colourful_pixels() {
-        let mut px = vec![200u8; 300];
-        assert_eq!(coloured_share(&px, 3, &NO_DECODE), 0.0);
+    #[allow(clippy::indexing_slicing)]
+    fn neutral_allows_a_few_colourful_pixels() {
+        // 1,000 pixels: two may be colourful.
+        let mut px = vec![200u8; 3000];
+        assert!(neutral(&px, 3, &NO_DECODE));
         px[0] = 255; // (255, 200, 200): chroma 55
-        px[3] = 230; // (230, 200, 200): chroma 30, neutral enough
-        assert!((coloured_share(&px, 3, &NO_DECODE) - 0.01).abs() < 1e-9);
-        // CMYK through the renderer's conversion; pure cyan is colourful,
+        px[3] = 255;
+        px[6] = 230; // chroma 30: neutral enough
+        assert!(neutral(&px, 3, &NO_DECODE));
+        px[9] = 255;
+        assert!(!neutral(&px, 3, &NO_DECODE));
+        // CMYK through the renderer's conversion: pure cyan is colourful,
         // pure black isn't.
-        let cmyk = [255u8, 0, 0, 0, 0, 0, 0, 255];
-        assert!((coloured_share(&cmyk, 4, &NO_DECODE) - 0.5).abs() < 1e-9);
-        assert_eq!(coloured_share(&[9; 4], 1, &NO_DECODE), 0.0);
+        let mut cmyk = [0u8, 0, 0, 255].repeat(1000);
+        assert!(neutral(&cmyk, 4, &NO_DECODE));
+        cmyk[..12].copy_from_slice(&[255, 0, 0, 0].repeat(3));
+        assert!(!neutral(&cmyk, 4, &NO_DECODE));
+        assert!(neutral(&[9; 4], 1, &NO_DECODE));
     }
 
     #[test]
