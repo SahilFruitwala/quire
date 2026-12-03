@@ -123,7 +123,13 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>) -> Plan {
         c.seen.insert(page.id);
         let mut used = Used::default();
         match &ops {
-            Some(ops) => c.scan(ops, res_of(doc, page.dict.get(b"Resources")), &mut used, 0, &mut Vec::new()),
+            Some(ops) => c.scan(
+                ops,
+                res_of(doc, page.dict.get(b"Resources")),
+                &mut used,
+                0,
+                &mut Vec::new(),
+            ),
             None => used.unknown = true,
         }
         if let Some((loc, holder)) = loc {
@@ -431,7 +437,9 @@ impl<'a> Cleaner<'a> {
         if !is_font && !matches!(obj, Object::Stream(_)) {
             return;
         }
-        if d.get(b"Resources").is_some_and(|r| !matches!(r, Object::Null)) {
+        if d.get(b"Resources")
+            .is_some_and(|r| !matches!(r, Object::Null))
+        {
             self.push(id);
             return;
         }
@@ -604,7 +612,9 @@ impl<'a> Cleaner<'a> {
             for (cat, key) in KEYS.iter().enumerate() {
                 match res.get(key) {
                     Some(Object::Ref(f)) => {
-                        let e = cats.entry(*f).or_insert_with(|| (cat, Used::default(), HashSet::new()));
+                        let e = cats
+                            .entry(*f)
+                            .or_insert_with(|| (cat, Used::default(), HashSet::new()));
                         if e.0 != cat {
                             e.1.unknown = true;
                         }
@@ -612,7 +622,8 @@ impl<'a> Cleaner<'a> {
                             unknown: used.unknown,
                             ..Used::default()
                         };
-                        if let (Some(dst), Some(src)) = (u.names.get_mut(cat), used.names.get(cat)) {
+                        if let (Some(dst), Some(src)) = (u.names.get_mut(cat), used.names.get(cat))
+                        {
                             *dst = src.clone();
                         }
                         e.1.merge(&u);
@@ -683,7 +694,10 @@ fn set_resources(doc: &Document, plan: &mut Plan, o: ObjId, res: Dict) {
             d.insert(Name::from("Resources"), Object::Dict(res));
         }
         Ok(Object::Dict(d)) => {
-            let e = plan.objects.entry(o).or_insert_with(|| Object::Dict(d.clone()));
+            let e = plan
+                .objects
+                .entry(o)
+                .or_insert_with(|| Object::Dict(d.clone()));
             if let Object::Dict(d) = e {
                 d.insert(Name::from("Resources"), Object::Dict(res));
             }
@@ -774,7 +788,9 @@ fn kind_ok(k: u8, o: &Object) -> bool {
 /// four numbers (plus the name).
 fn colour_operands(op: &[u8], operands: &[Object]) -> Option<Vec<Object>> {
     let named = matches!(op, b"scn" | b"SCN")
-        && operands.last().is_some_and(|o| matches!(o, Object::Name(_)));
+        && operands
+            .last()
+            .is_some_and(|o| matches!(o, Object::Name(_)));
     let nums = match named {
         true => operands.get(..operands.len().saturating_sub(1))?,
         false => operands,
@@ -958,7 +974,10 @@ mod tests {
     fn drops_what_readers_skip() {
         let (s, fixed) = run("1 0 0 RG foo 5 Tf 1 2 3 4 re f 9 1 0 0 1 0 0 cm (x) 7 Tj 3");
         assert!(fixed);
-        assert!(!s.contains("foo") && !s.contains("Tf") && !s.ends_with(" 3"), "{s}");
+        assert!(
+            !s.contains("foo") && !s.contains("Tf") && !s.ends_with(" 3"),
+            "{s}"
+        );
         assert!(s.contains("1 0 0 1 0 0 cm") && !s.contains("9 1 0"), "{s}");
         assert!(!s.contains("Tj"), "{s}");
     }

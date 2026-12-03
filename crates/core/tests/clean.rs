@@ -14,7 +14,10 @@ use quire_pdf::{Document, ErrorKind, OpenOptions, SaveOptions};
 
 /// A stream object with `dict` entries and `data`.
 fn st(dict: &str, data: &str) -> String {
-    format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len())
+    format!(
+        "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+        data.len()
+    )
 }
 
 /// A document from objects numbered from 1; object 1 is the catalog.
@@ -66,7 +69,9 @@ fn cleaned(doc: &Document) -> Document {
 /// The names in category `cat` of `page`'s resources (inherited included).
 fn names(doc: &Document, page: usize, cat: &str) -> Vec<String> {
     let pages = doc.pages().unwrap();
-    let res = doc.resolve(pages[page].dict.get(b"Resources").unwrap()).unwrap();
+    let res = doc
+        .resolve(pages[page].dict.get(b"Resources").unwrap())
+        .unwrap();
     names_in(doc, res.as_dict().unwrap(), cat)
 }
 
@@ -88,7 +93,12 @@ fn names_in(doc: &Document, res: &Dict, cat: &str) -> Vec<String> {
 
 fn content(doc: &Document, page: usize) -> String {
     let pages = doc.pages().unwrap();
-    let id = pages[page].dict.get(b"Contents").unwrap().as_ref_id().unwrap();
+    let id = pages[page]
+        .dict
+        .get(b"Contents")
+        .unwrap()
+        .as_ref_id()
+        .unwrap();
     let Object::Stream(s) = doc.get(id).unwrap() else {
         panic!("contents not a stream");
     };
@@ -115,8 +125,10 @@ fn shared_resources_keep_what_any_page_draws() {
     let doc = build(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 5 0 R /Contents 6 0 R >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 5 0 R /Contents 7 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 5 0 R /Contents 6 0 R >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 5 0 R /Contents 7 0 R >>"
+            .into(),
         "<< /Font << /F1 8 0 R /F2 9 0 R /F3 10 0 R >> /ProcSet [/PDF /Text] >>".into(),
         st("", "BT /F1 12 Tf (a) Tj ET"),
         st("", "BT /F2 12 Tf (b) Tj ET"),
@@ -130,7 +142,9 @@ fn shared_resources_keep_what_any_page_draws() {
     assert!(holds(&out, "Helvetica") && !holds(&out, "Courier"));
     // Other keys stay.
     let pages = out.pages().unwrap();
-    let res = out.resolve(pages[0].dict.get(b"Resources").unwrap()).unwrap();
+    let res = out
+        .resolve(pages[0].dict.get(b"Resources").unwrap())
+        .unwrap();
     assert!(res.as_dict().unwrap().get(b"ProcSet").is_some());
 }
 
@@ -141,7 +155,8 @@ fn resources_referred_to_elsewhere_are_kept_whole() {
     let doc = build(&[
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR 4 0 R >> >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 4 0 R /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 4 0 R /Contents 5 0 R >>"
+            .into(),
         "<< /Font << /F1 6 0 R /F2 7 0 R >> >>".into(),
         st("", "BT /F1 12 Tf (a) Tj ET"),
         font("Helvetica"),
@@ -198,10 +213,14 @@ fn forms_with_their_own_resources_are_pruned_too() {
     let doc = build(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 4 0 R /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 4 0 R /Contents 5 0 R >>"
+            .into(),
         "<< /Font << /F1 7 0 R /F2 8 0 R /F3 9 0 R >> /XObject << /X0 6 0 R >> >>".into(),
         st("", "/X0 Do BT /F1 9 Tf (p) Tj ET"),
-        st("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources 4 0 R", "BT /F2 9 Tf (f) Tj ET"),
+        st(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources 4 0 R",
+            "BT /F2 9 Tf (f) Tj ET",
+        ),
         font("Helvetica"),
         font("Courier"),
         font("Symbol"),
@@ -296,7 +315,8 @@ fn streams_combined_and_sanitized() {
     let doc = build(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents [4 0 R 5 0 R 6 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents [4 0 R 5 0 R 6 0 R] >>"
+            .into(),
         st("", "q 1 0 0 RG 0 0"),
         st("", "9 9 re S Q Q"),
         st("", "q BT 7 Tf ET"),
