@@ -355,3 +355,28 @@ fn incremental_is_refused() {
         .unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidArgument);
 }
+
+#[test]
+fn streams_split_inside_an_operation_are_combined() {
+    // The first stream ends inside `rg`'s operands.
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents [4 0 R 5 0 R] >>".into(),
+        st("", "1 0"),
+        st("", "0 rg 0 0 50 50 re f"),
+    ];
+    let input = bytes(&objs);
+    let before = render(&open(input.clone()));
+    assert!(colourful_pixels(&before) > 1_000);
+    let doc = strict(open(input).save(&gray_opts()).unwrap());
+    assert_eq!(colourful_pixels(&render(&doc)), 0);
+    let page = &doc.pages().unwrap()[0];
+    let Some(Object::Ref(c)) = page.dict.get(b"Contents") else {
+        panic!("one stream")
+    };
+    let Object::Stream(s) = doc.get(*c).unwrap() else {
+        panic!()
+    };
+    assert_eq!(doc.decoded(s).unwrap(), b"0.299 g\n0 0 50 50 re\nf\n");
+}

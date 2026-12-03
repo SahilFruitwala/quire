@@ -95,6 +95,7 @@ pub(crate) fn plan(
         queue: Vec::new(),
         seen: HashSet::new(),
         refs: HashMap::new(),
+        combined: HashMap::new(),
         plan: Plan::default(),
     };
     r.pages(trimmed);
@@ -432,6 +433,8 @@ struct Recolor<'a> {
     seen: HashSet<(ObjId, usize)>,
     /// References to each object from the objects a save writes.
     refs: HashMap<ObjId, usize>,
+    /// Pages whose content streams were combined into their first one.
+    combined: HashMap<ObjId, ObjId>,
     plan: Plan,
 }
 
@@ -515,43 +518,84 @@ impl<'a> Recolor<'a> {
         let Ok(pages) = doc.pages() else {
             return;
         };
-        for page in pages.iter() {
+        let lists: Vec<Vec<ObjId>> = pages
+            .iter()
+            .map(|p| content_ids(doc, p).unwrap_or_default())
+            .collect();
+        let mut uses: HashMap<ObjId, usize> = HashMap::new();
+        for id in lists.iter().flatten() {
+            let n = uses.entry(*id).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        for (page, ids) in pages.iter().zip(&lists) {
             let res = page_res(doc, page.id);
             let rewrite = !self.cleaned.pages.contains(&page.id);
-            let mut st = State::page();
-            let mut outs: Vec<(ObjId, Option<Vec<u8>>)> = Vec::new();
-            let mut whole = true;
-            for id in content_ids(doc, page).unwrap_or_default() {
-                let data = match trimmed.get(&id) {
+            let mut data: Vec<(ObjId, Vec<u8>)> = Vec::with_capacity(ids.len());
+            for id in ids {
+                let d = match trimmed.get(id) {
                     Some(d) => Some(d.clone()),
-                    None => match doc.get(id) {
+                    None => match doc.get(*id) {
                         Ok(Object::Stream(s)) => decode(doc, s),
                         _ => None,
                     },
                 };
-                let Some(data) = data else {
-                    whole = false;
-                    continue;
-                };
-                let mut ops = content::parse(&data);
-                self.discover(&ops, res);
-                // Operands running into the next stream: the page's
-                // streams can't be rewritten one by one.
-                if ops.last().is_some_and(|op| op.operator().is_empty()) {
-                    whole = false;
-                }
-                if rewrite && whole {
-                    let changed = recolor_ops(doc, &mut ops, &mut st, res);
-                    outs.push((id, changed.then(|| content::write(&ops))));
+                match d {
+                    Some(d) => data.push((*id, d)),
+                    None => break,
                 }
             }
-            if rewrite && whole {
-                for (id, new) in outs {
-                    self.record(id, new);
+            if data.len() != ids.len() {
+                // Not all readable: left as written, what can be read
+                // still drawn from.
+                for (id, d) in &data {
+                    self.discover(&content::parse(d), res);
+                    self.out.insert(*id, Out::Conflict);
                 }
+                self.annotations(page);
+                continue;
+            }
+            let parsed: Vec<Vec<Op>> = data.iter().map(|(_, d)| content::parse(d)).collect();
+            // Operands running into the next stream: the streams can't be
+            // read one by one.
+            let split = parsed
+                .iter()
+                .take(parsed.len().saturating_sub(1))
+                .any(|ops| ops.last().is_some_and(|op| op.operator().is_empty()));
+            if !split {
+                let mut st = State::page();
+                for ((id, _), mut ops) in data.iter().zip(parsed) {
+                    self.discover(&ops, res);
+                    if rewrite {
+                        let changed = recolor_ops(doc, &mut ops, &mut st, res);
+                        self.record(*id, changed.then(|| content::write(&ops)));
+                    }
+                }
+                self.annotations(page);
+                continue;
+            }
+            // Read together, as readers do, and written as one stream when
+            // the page's streams are its own (as clean combines them).
+            let mut all = Vec::new();
+            for (_, d) in &data {
+                if !all.is_empty() {
+                    all.push(b'\n');
+                }
+                all.extend_from_slice(d);
+            }
+            let mut ops = content::parse(&all);
+            self.discover(&ops, res);
+            let own = ids.iter().all(|id| uses.get(id).copied() == Some(1));
+            let first = ids.first().copied();
+            if rewrite
+                && own
+                && let Some(first) = first
+                && recolor_ops(doc, &mut ops, &mut State::page(), res)
+            {
+                self.record(first, Some(content::write(&ops)));
+                self.combined.insert(page.id, first);
             } else if rewrite {
-                for (id, _) in outs {
-                    self.out.insert(id, Out::Conflict);
+                for id in ids {
+                    self.out.insert(*id, Out::Conflict);
                 }
             }
             self.annotations(page);
@@ -748,6 +792,10 @@ impl<'a> Recolor<'a> {
                     {
                         new.get_or_insert_with(|| d.clone())
                             .insert(Name::from("AcroForm"), Object::Dict(af));
+                    }
+                    if let Some(first) = self.combined.get(&id) {
+                        new.get_or_insert_with(|| d.clone())
+                            .insert(Name::from("Contents"), Object::Ref(*first));
                     }
                     if let Some(n) = new {
                         self.plan.objects.insert(id, Object::Dict(n));
