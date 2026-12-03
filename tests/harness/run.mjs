@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }, { bilevel: true }, an SSIM target or palettes) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }, { bilevel: true }, an SSIM target or palettes, and saveToTarget) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import pixelmatch from "pixelmatch";
 import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { Pdf, QuireError } from "../../crates/wasm/pkg/node.js";
+import { Pdf, QuireError, targetLadder } from "../../crates/wasm/pkg/node.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
@@ -203,8 +203,11 @@ function meanDiff(pa, pb, step, gray) {
 
 // `lossy`: false (exact), true (D23 mean difference) or "gray" (D134: the
 // mean difference in luma, since colour images turn gray).
-function comparePage(a, b, lossy = false) {
-  if (a.text !== b.text) return "text differs";
+// `looseText`: compare text apart from whitespace, for trimmed vectors
+// (D133: pdf.js puts a space where a gap crosses a threshold).
+const noSpace = (t) => t.replace(/[\s\u0001]/g, "");
+function comparePage(a, b, lossy = false, looseText = false) {
+  if (looseText ? noSpace(a.text) !== noSpace(b.text) : a.text !== b.text) return "text differs";
   if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
   if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
   if (lossy) {
@@ -222,7 +225,7 @@ function comparePage(a, b, lossy = false) {
 /** Check one merged output; `sources` lists [srcDoc, srcCache, page] per output page. */
 // D16 drops form widgets on purpose; when a merge reports it, rasters are
 // compared without annotations (0 = DISABLE) so only page content is checked.
-async function checkOutput(bytes, sources, annotationMode = 1, lossy = false) {
+async function checkOutput(bytes, sources, annotationMode = 1, lossy = false, looseText = false) {
   const q = qpdfCheck(bytes);
   if (q) return q;
   const { doc, error, warnings } = await pdfjsLoad(bytes);
@@ -232,7 +235,7 @@ async function checkOutput(bytes, sources, annotationMode = 1, lossy = false) {
     if (doc.numPages !== sources.length) return `pdf.js page count ${doc.numPages}, expected ${sources.length}`;
     for (let i = 0; i < sources.length; i++) {
       const [srcDoc, srcCache, p] = sources[i];
-      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode), lossy);
+      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode), lossy, looseText);
       if (diff) return `page ${i + 1} (source page ${p}): ${diff}`;
     }
     return null;
@@ -432,6 +435,23 @@ async function runFile(f) {
         if (problem) fail(`palette: ${problem}`);
       } catch (e) {
         fail(`palette: ${e.code ?? ""} ${e.message}`);
+      }
+      // D141: a save to half the lossless size is valid, keeps the pages
+      // and text (apart from whitespace when the step trims vectors, as in
+      // D133's gate), stays within D23's mean difference, fits when it
+      // says so, and when nothing fits is no larger than lossless compress.
+      try {
+        const lossless = r.images?.lossless ?? pdf.save({ compress: true }).length;
+        const target = Math.max(1, Math.floor(lossless / 2));
+        const t = pdf.saveToTarget(target);
+        r.target = { lossless, target, size: t.bytes.length, fit: t.fit, step: t.step, tries: t.tries };
+        if (t.fit && t.bytes.length > target) fail(`target: fit but ${t.bytes.length} bytes > ${target}`);
+        if (!t.fit && t.bytes.length > lossless) fail(`target: ${t.bytes.length} bytes > lossless ${lossless}`);
+        const trimmed = t.step > 0 && targetLadder()[t.step - 1].trimVectors;
+        const problem = await checkOutput(t.bytes, pages(n).map((p) => [srcDoc, cache, p]), 1, true, trimmed);
+        if (problem) fail(`target (step ${t.step}): ${problem}`);
+      } catch (e) {
+        fail(`target: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

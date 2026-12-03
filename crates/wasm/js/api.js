@@ -1,7 +1,7 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
 import {
   RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
-  registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots,
+  registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
 } from "./quire.js";
@@ -1530,6 +1530,31 @@ export class Pdf {
     }
   }
 
+  /**
+   * Save with the gentlest compress settings whose output fits `target`
+   * bytes (#109, D141): lossless compress, then lossy steps from gentle to
+   * strong (see `targetLadder()`), bisected, at most four saves of this
+   * document. Returns `{ bytes, fit, step, tries }`: the gentlest
+   * output that fits, or the smallest when none does (`fit` false); `step`
+   * 0 is lossless, `n` is `targetLadder()[n - 1]`. Options: `grayscale`
+   * (every try converts images to gray, and lossless is skipped), and
+   * `xref`, `subsetFonts`, `trimVectors`, `level`, `recompressFlate` and
+   * `encrypt` for every try.
+   */
+  saveToTarget(target, opts) {
+    this.#live();
+    const plan = targetPlan(target, opts, TARGET_KEYS);
+    return drive(fitSteps(target, plan.grayscale), (step) => this.save(plan.options(step)));
+  }
+
+  /** `saveToTarget` whose image work runs on a worker pool, as `saveAsync` (option `workers`). */
+  async saveToTargetAsync(target, opts) {
+    this.#live();
+    const { workers, ...rest } = opts ?? {};
+    const plan = targetPlan(target, rest, TARGET_KEYS);
+    return driveAsync(fitSteps(target, plan.grayscale), (step) => this.saveAsync({ ...plan.options(step), workers }));
+  }
+
   free() {
     if (this.#raw) { this.#raw.free(); this.#raw = undefined; }
   }
@@ -1607,6 +1632,112 @@ export async function compressAsync(data, opts) {
   const pdf = Pdf.open(data, openOpts);
   try {
     return { bytes: await pdf.saveAsync({ ...saveOpts, workers }), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
+  }
+}
+
+// Saving to a target size (#109, D141).
+const TARGET_KEYS = ["grayscale", "xref", "subsetFonts", "trimVectors", "level", "recompressFlate", "encrypt"];
+let ladder;
+
+/**
+ * The lossy steps `saveToTarget` tries after lossless compress, gentlest
+ * first: `{ images, trimVectors }` each, in `images` option units.
+ */
+export function targetLadder() {
+  guard();
+  ladder ??= JSON.parse(rawTargetLadder());
+  return structuredClone(ladder);
+}
+
+/** Validated target options, and the save options of each step. */
+function targetPlan(target, opts, keys) {
+  if (!Number.isSafeInteger(target) || target < 1) throw invalid("target must be a positive integer (bytes)");
+  if (opts !== undefined) checkKeys(opts, keys, "target option");
+  const { grayscale = false, xref, subsetFonts, trimVectors = false, level, recompressFlate, encrypt } = opts ?? {};
+  if (typeof grayscale !== "boolean") throw invalid("grayscale must be a boolean");
+  const steps = targetLadder();
+  const options = (step) => {
+    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, encrypt };
+    const s = steps[step - 1];
+    if (s) {
+      o.images = { ...s.images, grayscale };
+      o.trimVectors = trimVectors || s.trimVectors;
+    }
+    return o;
+  };
+  saveArg(options(0));
+  return { grayscale, options };
+}
+
+/**
+ * The search, as a generator: yields the step to try, receives its bytes,
+ * returns the result. Lossless (step 0) first unless `grayscale`, then the
+ * lossy steps bisected. Mirrors the core's `target::fit`.
+ */
+function* fitSteps(target, grayscale) {
+  let tries = 0, smallest, best;
+  const keep = (step, bytes) => { if (!smallest || bytes.length < smallest.bytes.length) smallest = { step, bytes }; };
+  if (!grayscale) {
+    const bytes = yield 0;
+    tries++;
+    if (bytes.length <= target) return { bytes, fit: true, step: 0, tries };
+    keep(0, bytes);
+  }
+  let lo = 1, hi = targetLadder().length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const bytes = yield mid;
+    tries++;
+    if (bytes.length <= target) { best = { step: mid, bytes }; hi = mid - 1; }
+    else { keep(mid, bytes); lo = mid + 1; }
+  }
+  const { step, bytes } = best ?? smallest;
+  return { bytes, fit: !!best, step, tries };
+}
+
+function drive(gen, save) {
+  let r = gen.next();
+  while (!r.done) r = gen.next(save(r.value));
+  return r.value;
+}
+
+async function driveAsync(gen, save) {
+  let r = gen.next();
+  while (!r.done) r = gen.next(await save(r.value));
+  return r.value;
+}
+
+/**
+ * One-shot `saveToTarget`: open, save to fit `target` bytes, free.
+ * Returns `{ bytes, fit, step, tries, warnings }`. Options are open
+ * options plus `saveToTarget`'s.
+ */
+export function compressToTarget(data, target, opts) {
+  guard();
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS], "compress option");
+  const { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt };
+  targetPlan(target, targetOpts, TARGET_KEYS);
+  const pdf = Pdf.open(data, openOpts);
+  try {
+    return { ...pdf.saveToTarget(target, targetOpts), warnings: pdf.warnings };
+  } finally {
+    pdf.free();
+  }
+}
+
+/** One-shot `saveToTargetAsync`: as `compressToTarget`, plus `workers`. */
+export async function compressToTargetAsync(data, target, opts) {
+  guard();
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS, "workers"], "compress option");
+  const { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt, workers, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, level, recompressFlate, encrypt };
+  targetPlan(target, targetOpts, TARGET_KEYS);
+  const pdf = Pdf.open(data, openOpts);
+  try {
+    return { ...(await pdf.saveToTargetAsync(target, { ...targetOpts, workers })), warnings: pdf.warnings };
   } finally {
     pdf.free();
   }

@@ -6,6 +6,9 @@ pub struct Limits {
     pub max_file_size: u64,
     pub max_objects: u64,
     pub max_stream_decoded: u64,
+    /// Bytes decoded across streams by one operation: a save (with its
+    /// image work), a render or a text extraction. Each starts with the
+    /// whole budget (D140).
     pub max_total_decoded: u64,
     /// Maximum nesting of arrays and dictionaries.
     pub max_nesting_depth: u32,

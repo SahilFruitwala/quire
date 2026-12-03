@@ -24,6 +24,7 @@ export interface Limits {
   maxFileSize: number;
   maxObjects: number;
   maxDecodedPerStream: number;
+  /** Bytes one operation (a save, render or text extraction) may decode; each starts afresh (D140). */
   maxDecodedPerDocument: number;
   maxNestingDepth: number;
   maxRefChainDepth: number;
@@ -569,6 +570,15 @@ export class Pdf implements Disposable {
    * thread. Edits to this Pdf throw until the promise settles.
    */
   saveAsync(opts?: SaveOptions & { workers?: number }): Promise<Uint8Array>;
+  /**
+   * Save with the gentlest compress settings whose output fits `target`
+   * bytes (#109, D141): lossless compress, then the steps of
+   * `targetLadder()` from gentle to strong, bisected; at most four saves.
+   * The gentlest output that fits, or the smallest when none does.
+   */
+  saveToTarget(target: number, opts?: TargetOptions): TargetResult;
+  /** `saveToTarget` with the image work on a worker pool; see `saveAsync`. */
+  saveToTargetAsync(target: number, opts?: TargetOptions & { workers?: number }): Promise<TargetResult>;
   free(): void;
   [Symbol.dispose](): void;
 }
@@ -601,6 +611,52 @@ export function compressAsync(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
+
+/** Options for a save to a target size (D141), used by every try. */
+export interface TargetOptions {
+  /** Convert colour images to gray in every try (D134); lossless compress is then skipped. Default false. */
+  grayscale?: boolean;
+  xref?: "stream" | "classic";
+  subsetFonts?: boolean;
+  /** Trim vector precision in every try; steps from balanced on trim anyway. */
+  trimVectors?: boolean;
+  level?: number;
+  recompressFlate?: boolean;
+  encrypt?: SaveOptions["encrypt"];
+}
+
+export interface TargetResult {
+  bytes: Uint8Array;
+  /** Whether `bytes` fits the target. */
+  fit: boolean;
+  /** 0: lossless compress; n: `targetLadder()[n - 1]`. */
+  step: number;
+  /** Saves made. */
+  tries: number;
+}
+
+/** One lossy step of a save to a target size. */
+export interface TargetStep {
+  images: Required<Pick<ImageOptions, "quality" | "maxDpi" | "minQuality" | "minSsim" | "minPalettePsnr" | "bilevel">>;
+  trimVectors: boolean;
+}
+
+/** The lossy steps `saveToTarget` tries after lossless compress, gentlest first (filemite's light, balanced, strong, then two stronger). */
+export function targetLadder(): TargetStep[];
+
+/** One-shot `Pdf.saveToTarget`: open, save to fit `target` bytes, free. */
+export function compressToTarget(
+  data: Uint8Array | ArrayBuffer,
+  target: number,
+  opts?: OpenOptions & TargetOptions,
+): TargetResult & { warnings: Warning[] };
+
+/** `compressToTarget` with the image work on a worker pool. */
+export function compressToTargetAsync(
+  data: Uint8Array | ArrayBuffer,
+  target: number,
+  opts?: OpenOptions & TargetOptions & { workers?: number },
+): Promise<TargetResult & { warnings: Warning[] }>;
 
 type Pt = [number, number];
 type Rect = [number, number, number, number];

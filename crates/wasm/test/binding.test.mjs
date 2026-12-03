@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import init, { Pdf, Drawing, QuireError, merge, compress, compressAsync, registerFont, registerFonts, clearFonts, fontSlots,
+import init, { Pdf, Drawing, QuireError, merge, compress, compressAsync, compressToTarget, compressToTargetAsync, targetLadder, registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps, registerCodecs, clearCodecs } from "../pkg/node.js";
 import { loadCodecs } from "../../codecs/pkg/node.js";
 
@@ -1532,4 +1532,43 @@ test("images.minPalettePsnr stores few-colour images as palettes (D137)", async 
   assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), pal);
   assert.deepEqual(pdf.save({ images: { minPalettePsnr: null } }), lossy);
   for (const minPalettePsnr of ["40", 0, -1, 101, NaN, true]) throwsCode(() => pdf.save({ images: { minPalettePsnr } }), "invalid-argument");
+});
+
+test("saveToTarget keeps the gentlest step that fits (D141)", async () => {
+  const { bytes } = imagesToPdf([photoPng(1200, 800)], { dpi: 300 });
+  using pdf = Pdf.open(bytes);
+  const ladder = targetLadder();
+  assert.equal(ladder.length, 5);
+  assert.deepEqual(ladder[1], { images: { quality: 85, maxDpi: 150, minQuality: 45, minSsim: 0.955, minPalettePsnr: 40, bilevel: 300 }, trimVectors: true });
+  const lossless = pdf.save({ compress: true });
+  // Fits lossless: one save, the same bytes.
+  let r = pdf.saveToTarget(lossless.length);
+  assert.deepEqual([r.step, r.fit, r.tries], [0, true, 1]);
+  assert.deepEqual(r.bytes, lossless);
+  // A third of it: a lossy step, the same bytes as that step saved directly.
+  const target = Math.floor(lossless.length / 3);
+  r = pdf.saveToTarget(target);
+  assert.ok(r.fit && r.step >= 1 && r.bytes.length <= target && r.tries <= 4, JSON.stringify({ ...r, bytes: r.bytes.length }));
+  const s = ladder[r.step - 1];
+  assert.deepEqual(r.bytes, pdf.save({ compress: true, images: { ...s.images, grayscale: false }, trimVectors: s.trimVectors }));
+  using again = Pdf.open(r.bytes, { strict: true });
+  assert.equal(again.pageCount, 1);
+  // Nothing fits: the smallest output.
+  r = pdf.saveToTarget(100);
+  assert.deepEqual([r.step, r.fit], [5, false]);
+  // Workers and the one-shot functions agree.
+  const sync = pdf.saveToTarget(target);
+  const viaWorkers = await pdf.saveToTargetAsync(target, { workers: 2 });
+  assert.deepEqual([viaWorkers.step, viaWorkers.bytes], [sync.step, sync.bytes]);
+  const one = compressToTarget(bytes, target);
+  assert.deepEqual([one.step, one.bytes], [sync.step, sync.bytes]);
+  assert.ok(Array.isArray(one.warnings));
+  const oneAsync = await compressToTargetAsync(bytes, target, { workers: 2 });
+  assert.deepEqual(oneAsync.bytes, sync.bytes);
+  // Grayscale skips lossless.
+  r = pdf.saveToTarget(lossless.length, { grayscale: true });
+  assert.deepEqual([r.step, r.fit], [1, true]);
+  for (const t of [0, -5, 1.5, "100", NaN, undefined]) throwsCode(() => pdf.saveToTarget(t), "invalid-argument");
+  throwsCode(() => pdf.saveToTarget(1000, { images: true }), "invalid-argument");
+  throwsCode(() => pdf.saveToTarget(1000, { grayscale: 1 }), "invalid-argument");
 });

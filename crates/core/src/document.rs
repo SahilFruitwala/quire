@@ -66,7 +66,11 @@ pub struct Document {
     /// Object streams already expanded into the cache.
     expanded: RefCell<BTreeSet<u32>>,
     depth: Cell<u32>,
+    /// Bytes decoded in the current operation, against
+    /// `Limits::max_total_decoded` (D140).
     decoded_total: Cell<u64>,
+    /// Nesting of [`Document::operation`] guards.
+    op_depth: Cell<u32>,
     overlay: BTreeMap<u32, Object>,
     next_num: u32,
     /// Page tree, built on first use; cleared by every mutation.
@@ -369,6 +373,7 @@ impl Document {
             expanded: RefCell::new(BTreeSet::new()),
             depth: Cell::new(0),
             decoded_total: Cell::new(0),
+            op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num,
             page_tree: OnceCell::new(),
@@ -441,6 +446,7 @@ impl Document {
             expanded: RefCell::new(BTreeSet::new()),
             depth: Cell::new(0),
             decoded_total: Cell::new(0),
+            op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num: 3,
             page_tree: OnceCell::new(),
@@ -684,6 +690,19 @@ impl Document {
         self.decode_bytes(raw, &stream.dict, offset)
     }
 
+    /// Start one operation (a save, image jobs, a render or a text
+    /// extraction): the outermost one gets the whole
+    /// `Limits::max_total_decoded` budget again, so a save's output never
+    /// depends on what was done to the document before it (D140, #209).
+    /// Nested operations share their outer one's budget.
+    pub(crate) fn operation(&self) -> Operation<'_> {
+        if self.op_depth.get() == 0 {
+            self.decoded_total.set(0);
+        }
+        self.op_depth.set(self.op_depth.get().saturating_add(1));
+        Operation(self)
+    }
+
     /// Decode `raw` by the filters `dict` lists, under the same limits as
     /// [`Document::decoded`]. Image code uses it for inline images and for
     /// the filters ahead of an image codec.
@@ -718,7 +737,7 @@ impl Document {
                 return Err(Error::limit(
                     LimitKind::TotalDecoded,
                     format!(
-                        "document decodes to more than {} bytes",
+                        "operation decodes more than {} bytes",
                         self.limits.max_total_decoded
                     ),
                 )
@@ -1090,5 +1109,15 @@ impl Document {
         }
         let t = Arc::new(self.walk_page_tree()?);
         Ok(Arc::clone(self.page_tree.get_or_init(|| t)))
+    }
+}
+
+/// Ends a [`Document::operation`] when dropped.
+pub(crate) struct Operation<'a>(&'a Document);
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        let d = &self.0.op_depth;
+        d.set(d.get().saturating_sub(1));
     }
 }

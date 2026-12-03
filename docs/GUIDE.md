@@ -209,12 +209,16 @@ pdf.save({ compress: true, images: { bilevel: true } });     // black-and-white 
 pdf.save({ compress: true, images: { minSsim: 0.955, minQuality: 45, quality: 85 } });   // quality per image by similarity
 pdf.save({ compress: true, images: { minPalettePsnr: 40 } });   // few-colour images as palettes
 
+// Fit a size: the gentlest settings whose output is at most 1 MB
+const { bytes, fit, step } = pdf.saveToTarget(1_000_000);
+
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
 
 // One-shot, from bytes
-import { compress, compressAsync } from "@sahilfruitwala/quire";
+import { compress, compressAsync, compressToTarget } from "@sahilfruitwala/quire";
 const { bytes, warnings } = compress(input, { images: true, subsetFonts: true, trimVectors: true });
+const small = compressToTarget(input, 500_000, { grayscale: true });
 ```
 
 The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 took 43% longer than level 6 for 0.02% smaller output, and level 1 took 36% less time for 0.6% larger output. `recompressFlate: false` leaves streams that are already Flate-compressed untouched, as MuPDF does. On tier C it took 58% less time than level 6, for 0.6% larger output (still 4.9% smaller than MuPDF's), and it is much faster on files with weakly compressed images.
@@ -228,6 +232,8 @@ With `bilevel` (D135), gray and colour images that are really black and white, s
 With `minSsim` (D136), each JPEG gets its own quality instead of one for all: the lowest from `minQuality` (default 30) up to `quality` whose mean SSIM against the image it encodes reaches `minSsim`, found by bisection in about four encodes. Flat images and soft photos drop to low qualities without visible change, while detailed ones keep more. On tier C, 0.955 over 45–85 was 6% smaller than a fixed quality of 75 on the files it changed, and 11% smaller than a fixed 85. Each probe encodes and decodes the image, so the image work takes about twice as long; workers spread it. A good starting point is `{ minSsim: 0.955, minQuality: 45, quality: 85 }`, or 0.93 over 35–75 for smaller files.
 
 With `minPalettePsnr` (D137), each image is also offered a palette: its colours cut to at most 256 and stored as an Indexed image with Flate data, when its PSNR against the image it encodes stays at or above that many dB. Charts, diagrams, screenshots and logos come out sharper and often smaller than as JPEGs: a palette replaces the JPEG when it is no more than 10% larger. Colour line art, which the lossy pass otherwise keeps, gets an exact palette when it has 256 colours or fewer and that is smaller. A palette is never kept when it would be larger than the original as the save writes it. It isn't used with `grayscale`. On tier C, 40 dB with the balanced settings above made 155 of 997 files 1.4% smaller (up to 41%), and took about a quarter more time. filemite's presets use 45 (light), 40 (balanced) and 36 (strong) dB.
+
+`saveToTarget(target)` (D141) saves with the gentlest settings whose output is at most `target` bytes. It tries lossless compress first, then five lossy steps, gentlest first: filemite's light, balanced and strong presets, then two steps at 72 and 50 dpi for files that must get very small (`targetLadder()` lists them). The lossy steps are bisected, so it makes at most four saves of the open document; on tier C that took about 2.4 times as long as one balanced save. It returns `{ bytes, fit, step, tries }`: the gentlest output that fits, or the smallest one when none does (`fit` is then false). `step` is 0 for lossless, else the position in `targetLadder()` counting from 1. With `grayscale: true` every try converts images to gray and lossless is skipped. `xref`, `subsetFonts`, `trimVectors`, `level`, `recompressFlate` and `encrypt` apply to every try. `saveToTargetAsync` and `compressToTargetAsync` run the image work on workers. On tier C, with a target of half each file's lossless size, 210 of 997 files fit: most web PDFs have few images to give up. Over 3,765 targets, the search always found the gentlest step that fits.
 
 ### Forms
 
@@ -626,7 +632,7 @@ Quire repairs damaged files where it can and reports what it fixed in `pdf.warni
 Pdf.open(bytes, { limits: { maxFileSize: 2 ** 30, maxDecodedPerDocument: 4 * 2 ** 30 } });
 ```
 
-The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`.
+The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`. Despite its name, `maxDecodedPerDocument` counts each operation (a save, render or text extraction) on its own, so repeated saves of one document give the same output.
 
 ## Performance
 
