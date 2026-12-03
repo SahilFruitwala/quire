@@ -133,7 +133,7 @@
   var D = {
     typical: {
       note: "Average per file over 1,000 real-world PDFs from a public web crawl, with the engine already running (merge: the first 50 files into one).",
-      ops: { extract: [5.06, 4.25], organize: [6.52, 5.24], split: [6.26, 21.01], merge: [225, 186] }, mem: null
+      ops: { extract: [5.06, 4.25], organize: [6.52, 5.24], split: [6.26, 8.76], merge: [225, 186] }, mem: null
     },
     large: {
       note: "A 272 MB, 85-page colour scan with the engine already running. MuPDF could not merge two copies: its WebAssembly memory ran out.",
