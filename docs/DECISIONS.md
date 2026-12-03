@@ -1782,8 +1782,8 @@ Decided 2026-12-02. Builds on D122 (text writing), D123 (wrapping the page's con
 
 ## D129 — CI runs on master only, after merge
 Decided 2026-12-02, at the owner's request. Amends D19's "per-PR gate" and its marker rule.
-- **No workflow runs on pull requests.** `ci.yml` runs on pushes to `master`/`main` (each merge) and by hand (`workflow_dispatch`). `skeleton/**` pushes no longer trigger it. The nightly tier-C run is unchanged.
-- **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs on master, or locally with `scripts/ci-local.sh fuzz`.
+- **No workflow runs on pull requests.** `ci.yml` runs on pushes to `master`/`main` (each merge) and by hand (`workflow_dispatch`). *Amended by D144:* `ci.yml` now runs by hand only. `skeleton/**` pushes no longer trigger it. The nightly tier-C run is unchanged.
+- **Before opening a PR,** run `scripts/ci-local.sh rust wasm` (fmt, clippy, tests, deny, the WASM build and size gate, binding tests and every corpus gate). The fuzz smoke runs locally with `scripts/ci-local.sh fuzz` (or by hand in CI, D144).
 - **Version markers:** `version.yml` no longer checks the PR body before merge. On merge it reads the marker as before, but a missing or conflicting one bumps the patch version with a workflow warning instead of failing, so a merge always releases.
 - **Trade-off:** a broken change is found after it lands on `master`, not before. Fix forward with a new PR.
 
@@ -2136,3 +2136,9 @@ Decided 2026-12-03, at the owner's request, after a proposal the owner accepted 
     - copies outliving `free`;
     - a pending `saveAsync`.
   - **Fuzzing:** a `wire` fuzz target decodes arbitrary bytes, and anything accepted must round trip. It also encodes and decodes every object of the input as a file. About 131,000 runs in 240 s on 4 workers, with no failures after the object 0 fix.
+
+## D144 — A merge runs only the version bump and the package build
+Decided 2026-12-03, at the owner's request. Amends D129.
+- **On a merge to `master`/`main`:** only `version.yml` runs. It bumps the version from the PR body's marker, tags, builds the WASM package (with `scripts/build-wasm.sh`'s 2.5 MiB size gate), publishes it to GitHub Packages and attaches it to a release. The package job no longer runs the smoke test or the binding tests.
+- **`ci.yml`:** runs by hand only (`workflow_dispatch`), with every job as before: Rust checks, the WASM build, binding tests, corpus gates and the fuzz smoke. The nightly tier-C run was already started by hand.
+- **Tests run before the PR:** `scripts/ci-local.sh rust wasm` (and `fuzz`), as D129 already asks. Nothing on GitHub checks a change any more, so a PR that skipped the local run can release broken code; fix forward with a new PR.

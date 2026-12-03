@@ -2,7 +2,8 @@
 # should carry exactly one of #major#, #minor#, #patch#. On merge, the version
 # files are bumped, committed and tagged vX.Y.Z. Nothing runs on the PR itself
 # (D129), so a missing or conflicting marker bumps the patch version with a
-# warning rather than failing the release.
+# warning rather than failing the release. A merge runs this workflow only:
+# the version bump and the package build, no tests (D144).
 #
 # Only PRs merged into master/main are versioned; a stacked PR merged into its
 # parent branch is not.
@@ -96,10 +97,9 @@ jobs:
           node-version: 24
           registry-url: https://npm.pkg.github.com
           scope: "@sahilfruitwala"
-      - name: Build WASM package (includes the 2 MB size gate)
+      # Build only (D144): tests run before the PR, with scripts/ci-local.sh.
+      - name: Build WASM package (includes the 2.5 MiB size gate)
         run: scripts/build-wasm.sh
-      - run: node scripts/smoke.mjs
-      - run: node --test crates/wasm/test/*.test.mjs
       - name: npm pack
         run: |
           mkdir -p dist
