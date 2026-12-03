@@ -219,6 +219,9 @@ fn page(t: &Tiff, ifd: &Ifd, max: u64) -> Result<Image> {
     };
     let w = u32::try_from(need(256, "width")?).map_err(|_| syntax("TIFF width"))?;
     let h = u32::try_from(need(257, "height")?).map_err(|_| syntax("TIFF height"))?;
+    if w == 0 || h == 0 {
+        return Err(syntax("TIFF has zero width or height"));
+    }
     let comp = t.int(ifd, 259).unwrap_or(1);
     let spp = usize::try_from(t.int(ifd, 277).unwrap_or(1)).unwrap_or(0);
     if !(1..=8).contains(&spp) {

@@ -232,6 +232,9 @@ fn refuses_and_limits() {
         read_all(b"II+\0\x08\0\0\0", 1 << 20).err().unwrap().kind,
         ErrorKind::Unsupported
     );
+    // Found by the formats fuzz target: a zero height reached `clamp`.
+    let d = std::fs::read(dir().join("fuzz-zero-height.tif")).unwrap();
+    assert_eq!(read_all(&d, 1 << 20).err().unwrap().kind, ErrorKind::Syntax);
     for f in ["rgb-lzw.tif", "pal.gif", "lossless.webp", "rle8.bmp"] {
         let d = std::fs::read(dir().join(f)).unwrap();
         for cut in [8, 20, 40, d.len() / 2] {
