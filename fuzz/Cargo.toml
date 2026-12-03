@@ -106,3 +106,9 @@ name = "wire"
 path = "fuzz_targets/wire.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false

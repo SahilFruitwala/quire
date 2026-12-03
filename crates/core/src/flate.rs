@@ -140,6 +140,11 @@ fn miniz_run(state: &mut InflateState, input: &[u8], cap: usize) -> (Vec<u8>, En
     }
 }
 
+/// Inflate raw deflate data (no zlib header), as ZIP stores it.
+pub fn inflate_raw_capped(input: &[u8], cap: usize) -> (Vec<u8>, End) {
+    miniz_format(input, DataFormat::Raw, cap)
+}
+
 /// Inflate zlib data, falling back to raw deflate when the zlib header is
 /// broken and nothing was produced (a known real-world deviation).
 pub fn inflate_capped(input: &[u8], cap: usize) -> (Vec<u8>, End) {

@@ -75,6 +75,13 @@ decoding, D113), built without default features (no dependencies)
   https://github.com/LaurenzV/hayro
   License: MIT OR Apache-2.0
 
+image-webp 0.2.5 (crates/core behind the `webp` feature, and the optional
+codecs module crates/codecs, @sahilfruitwala/quire-codecs; WebP decoding, D145), built without default
+features, with its dependencies byteorder-lite 0.1 (Unlicense OR MIT) and
+quick-error 2.0 (MIT OR Apache-2.0)
+  https://github.com/image-rs/image-webp
+  License: MIT OR Apache-2.0
+
 jpeg-encoder 0.7 (crates/core; JPEG encoding, D23)
   https://github.com/vstroebel/jpeg-encoder
   License: (MIT OR Apache-2.0) AND IJG
@@ -141,6 +148,8 @@ wasm-bindgen-cli 0.2.130   MIT OR Apache-2.0
 Binaryen wasm-opt 133      Apache-2.0
 libfuzzer-sys 0.4 (fuzz)   MIT OR Apache-2.0 OR NCSA
 fontTools 4.60 (scripts)   MIT
+Pillow, ImageMagick         scripts/gen-image-fixtures.py only (black-box
+                           encoders for test images; HPND, ImageMagick licence)
 
 Test data
 ---------

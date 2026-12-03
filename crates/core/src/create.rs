@@ -6,7 +6,11 @@
 //! no alpha); otherwise it is decoded, and alpha becomes an `/SMask`. The
 //! EXIF orientation (JPEG `APP1`, PNG `eXIf`) is applied by the drawing
 //! matrix, never by re-encoding.
+//!
+//! BMP, GIF, TIFF and WebP (#143, D145) are read by `crate::formats`; a
+//! multi-page TIFF gives one page per image.
 
+use crate::codecs::Codecs;
 use crate::document::{Document, OpenOptions};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::flate::{deflate_zlib, inflate_capped};
@@ -85,13 +89,16 @@ pub fn images_to_pdf(
         ));
     }
     let max = open.limits.max_stream_decoded;
+    let codecs = open.codecs.clone();
     let mut out = Document::empty(open);
     let mut leaves = Vec::with_capacity(images.len());
     for (i, data) in images.iter().enumerate() {
         let n = i.saturating_add(1);
-        let img = read(data, max)
+        let imgs = read_all(data, max, &codecs)
             .map_err(|e| Error::new(e.kind, format!("image {n}: {}", e.message())))?;
-        leaves.push(page(&mut out, img, opts)?);
+        for img in imgs {
+            leaves.push(page(&mut out, img, opts)?);
+        }
     }
     crate::merge::build_tree(&mut out, leaves)?;
     Ok(out)
@@ -111,29 +118,147 @@ pub(crate) fn read(data: &[u8], max: u64) -> Result<Image> {
     }
 }
 
-fn syntax(m: &str) -> Error {
+/// Every image in `data`: one for JPEG, PNG, BMP, GIF (its first frame)
+/// and WebP (likewise), one per page for TIFF.
+pub(crate) fn read_all(data: &[u8], max: u64, codecs: &Codecs) -> Result<Vec<Image>> {
+    use crate::formats::{bmp, gif, tiff, webp};
+    if data.starts_with(&[0xFF, 0xD8]) || data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok(vec![read(data, max)?])
+    } else if data.starts_with(b"BM") {
+        Ok(vec![bmp::read(data, max)?])
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Ok(vec![gif::read(data, max)?])
+    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        tiff::read(data, max)
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        Ok(vec![webp::read(data, max, codecs)?])
+    } else {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "not a JPEG, PNG, BMP, GIF, TIFF or WebP image",
+        ))
+    }
+}
+
+/// Whether `data` starts like an image [`read_all`] knows.
+pub(crate) fn is_image(data: &[u8]) -> bool {
+    data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (data.starts_with(b"BM") && data.len() >= 26)
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"II*\0")
+        || data.starts_with(b"MM\0*")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
+}
+
+pub(crate) fn syntax(m: &str) -> Error {
     Error::new(ErrorKind::Syntax, m.to_owned())
 }
 
-fn be16(d: &[u8], i: usize) -> Option<u16> {
+pub(crate) fn unsupported(m: &str) -> Error {
+    Error::new(ErrorKind::Unsupported, m.to_owned())
+}
+
+/// `w × h` pixels of `ch` bytes each, within the decoded-stream limit.
+pub(crate) fn check_size(w: u32, h: u32, ch: u64, max: u64) -> Result<(usize, usize, usize)> {
+    if w == 0 || h == 0 {
+        return Err(syntax("image has zero width or height"));
+    }
+    let n = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|v| v.checked_mul(ch.max(1)))
+        .filter(|v| *v <= max)
+        .ok_or_else(|| {
+            Error::limit(
+                LimitKind::StreamDecoded,
+                "image is larger than the decoded-stream limit",
+            )
+        })?;
+    let n = usize::try_from(n).map_err(|_| syntax("image too large"))?;
+    let wz = usize::try_from(w).map_err(|_| syntax("image too wide"))?;
+    let hz = usize::try_from(h).map_err(|_| syntax("image too tall"))?;
+    Ok((wz, hz, n))
+}
+
+/// An `/Indexed` colour space over `rgb` (3 bytes per entry, 1–256).
+pub(crate) fn indexed(rgb: &[u8]) -> Result<Object> {
+    let p = Some(rgb)
+        .filter(|p| !p.is_empty() && p.len() % 3 == 0 && p.len() <= 768)
+        .ok_or_else(|| syntax("palette missing or invalid"))?;
+    Ok(Object::Array(vec![
+        name("Indexed"),
+        name("DeviceRGB"),
+        int((p.len() / 3).saturating_sub(1)),
+        Object::String(PdfString {
+            bytes: p.to_vec(),
+            hex: true,
+        }),
+    ]))
+}
+
+/// An image from decoded 8-bit samples in colour space `cs`; `alpha`, one
+/// byte per pixel, becomes a soft mask unless it is all opaque.
+pub(crate) fn from_pixels(
+    w: u32,
+    h: u32,
+    cs: Object,
+    color: &[u8],
+    alpha: Option<&[u8]>,
+    dpi: (f64, f64),
+    orient: u8,
+) -> Image {
+    from_samples(w, h, 8, cs, color, alpha, dpi, orient)
+}
+
+/// As [`from_pixels`], with `bpc` bits per sample in packed rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn from_samples(
+    w: u32,
+    h: u32,
+    bpc: u8,
+    cs: Object,
+    color: &[u8],
+    alpha: Option<&[u8]>,
+    dpi: (f64, f64),
+    orient: u8,
+) -> Image {
+    let smask = alpha.filter(|a| a.iter().any(|v| *v != 255)).map(|a| {
+        (
+            image_dict(w, h, 8, name("DeviceGray"), "FlateDecode"),
+            deflate_zlib(a),
+        )
+    });
+    Image {
+        dict: image_dict(w, h, bpc, cs, "FlateDecode"),
+        data: deflate_zlib(color),
+        smask,
+        w,
+        h,
+        dpi,
+        orient,
+    }
+}
+
+pub(crate) fn be16(d: &[u8], i: usize) -> Option<u16> {
     let b = d.get(i..i.checked_add(2)?)?;
     Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
 }
 
-fn be32(d: &[u8], i: usize) -> Option<u32> {
+pub(crate) fn be32(d: &[u8], i: usize) -> Option<u32> {
     let b = d.get(i..i.checked_add(4)?)?;
     Some(u32::from_be_bytes(b.try_into().ok()?))
 }
 
-fn name(s: &str) -> Object {
+pub(crate) fn name(s: &str) -> Object {
     Object::Name(Name::from(s))
 }
 
-fn int(v: impl TryInto<i64>) -> Object {
+pub(crate) fn int(v: impl TryInto<i64>) -> Object {
     Object::Integer(v.try_into().unwrap_or(i64::MAX))
 }
 
-fn image_dict(w: u32, h: u32, bpc: u8, cs: Object, filter: &str) -> Dict {
+pub(crate) fn image_dict(w: u32, h: u32, bpc: u8, cs: Object, filter: &str) -> Dict {
     let mut d = Dict::new();
     d.insert(Name::from("Type"), name("XObject"));
     d.insert(Name::from("Subtype"), name("Image"));
@@ -147,7 +272,7 @@ fn image_dict(w: u32, h: u32, bpc: u8, cs: Object, filter: &str) -> Dict {
 
 // ---------- JPEG ----------
 
-fn jpeg(d: &[u8]) -> Result<Image> {
+pub(crate) fn jpeg(d: &[u8]) -> Result<Image> {
     let mut pos = 2usize;
     let mut sof: Option<(u8, u16, u16, u8)> = None;
     let mut dpi = (0.0, 0.0);
@@ -247,7 +372,7 @@ fn jpeg(d: &[u8]) -> Result<Image> {
 }
 
 /// Orientation tag (0x0112) of a TIFF/EXIF block; 1 when absent or invalid.
-fn exif_orientation(t: &[u8]) -> u8 {
+pub(crate) fn exif_orientation(t: &[u8]) -> u8 {
     let le = match t.get(..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
@@ -349,18 +474,7 @@ fn png(d: &[u8], max: u64) -> Result<Image> {
         return Err(syntax("bad PNG size or interlace method"));
     }
     let palette = |plte: Option<&[u8]>| -> Result<Object> {
-        let p = plte
-            .filter(|p| !p.is_empty() && p.len() % 3 == 0 && p.len() <= 768)
-            .ok_or_else(|| syntax("PNG palette missing or invalid"))?;
-        Ok(Object::Array(vec![
-            name("Indexed"),
-            name("DeviceRGB"),
-            int((p.len() / 3).saturating_sub(1)),
-            Object::String(PdfString {
-                bytes: p.to_vec(),
-                hex: true,
-            }),
-        ]))
+        indexed(plte.unwrap_or(&[])).map_err(|_| syntax("PNG palette missing or invalid"))
     };
     u64::from(w)
         .checked_mul(u64::from(h))
@@ -660,7 +774,7 @@ pub(crate) fn stream(dict: Dict, bytes: Vec<u8>) -> Object {
     })
 }
 
-fn page(out: &mut Document, img: Image, opts: &ImagesOptions) -> Result<(ObjId, Dict)> {
+pub(crate) fn page(out: &mut Document, img: Image, opts: &ImagesOptions) -> Result<(ObjId, Dict)> {
     let dpi = |v: f64| {
         if v.is_finite() && v > 1.0 {
             v

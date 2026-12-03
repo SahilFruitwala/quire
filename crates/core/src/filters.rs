@@ -211,7 +211,7 @@ fn run_length(data: &[u8], cap: usize, offset: usize) -> Result<Vec<u8>> {
 /// LZWDecode (§7.4.4): 9–12 bit codes, 256 clear, 257 end of data; code
 /// width grows one code early unless `/EarlyChange 0`. A truncated or
 /// corrupt stream keeps what was decoded.
-fn lzw(data: &[u8], early: bool, cap: usize, offset: usize) -> Result<Vec<u8>> {
+pub(crate) fn lzw(data: &[u8], early: bool, cap: usize, offset: usize) -> Result<Vec<u8>> {
     // Each entry is (prefix code, last byte); strings are rebuilt backwards.
     let mut table: Vec<(u16, u8)> = (0..=255u8).map(|b| (u16::MAX, b)).collect();
     table.push((u16::MAX, 0)); // 256 clear
@@ -289,8 +289,12 @@ fn lzw(data: &[u8], early: bool, cap: usize, offset: usize) -> Result<Vec<u8>> {
             return Err(limit_error(cap, offset));
         }
         prev = Some(emit_code);
+        // The decoder's table is one entry behind the encoder's, which
+        // widens once its next code needs the extra bit (one code sooner
+        // with early change). `>` here widened one code late, so any
+        // stream past 511 entries went wrong (#143, D145).
         let threshold = table.len().saturating_add(usize::from(early));
-        if threshold > (1usize << width) && width < 12 {
+        if threshold >= (1usize << width) && width < 12 {
             width = width.saturating_add(1);
         }
     }

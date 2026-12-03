@@ -26,6 +26,7 @@ pub mod flatten;
 pub mod font;
 mod fontprog;
 mod fontsubset;
+pub mod formats;
 mod glyphnames;
 mod idhash;
 mod images;

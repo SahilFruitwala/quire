@@ -40,6 +40,8 @@ thread_local! {
     /// Whether a JPEG 2000 decoder from the codecs module is registered
     /// (D113).
     static JPX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a WebP decoder from the codecs module is registered (D145).
+    static WEBP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // The codecs module's decoders, registered on the JS side
@@ -52,6 +54,9 @@ extern "C" {
     /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
     #[wasm_bindgen(js_name = jpxDecode)]
     fn js_jpx(data: &[u8], palette: bool, scale: u32) -> Option<Vec<u8>>;
+    /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
+    #[wasm_bindgen(js_name = webpDecode)]
+    fn js_webp(data: &[u8], max: f64) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -66,9 +71,21 @@ pub fn set_jpx_codec(on: bool) {
     JPX.with(|j| j.set(on));
 }
 
-/// The codecs to render with: the registered module's, if any.
+/// Whether opens use the registered codecs module's WebP decoder.
+#[wasm_bindgen(js_name = setWebpCodec)]
+pub fn set_webp_codec(on: bool) {
+    WEBP.with(|j| j.set(on));
+}
+
+/// The codecs to open and render with: the registered module's, if any.
 fn codecs() -> Codecs {
     let mut c = Codecs::none();
+    if WEBP.with(std::cell::Cell::get) {
+        // `max` as f64: exact up to 2^53, far past any limit.
+        #[allow(clippy::cast_precision_loss)]
+        let f = |data: &[u8], max: u64| JpxImage::from_bytes(&js_webp(data, max as f64)?);
+        c = c.with_webp(f);
+    }
     if JPX.with(std::cell::Cell::get) {
         c = c.with_jpx(|data, opts| {
             let scale = u32::try_from(opts.scale).unwrap_or(1);
@@ -166,6 +183,12 @@ pub fn font_slots_json() -> String {
     s
 }
 
+/// The format `Pdf.open` reads `bytes` as: `pdf`, `cbz`, `cbt` or `image`.
+#[wasm_bindgen(js_name = detectFormat)]
+pub fn detect_format(bytes: &[u8]) -> String {
+    quire_pdf::formats::detect(bytes).as_str().to_owned()
+}
+
 /// Returns true if `bytes` start with a PDF header.
 #[wasm_bindgen(js_name = looksLikePdf)]
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -186,7 +209,8 @@ pub struct RawPdf {
 impl RawPdf {
     /// Open `data`. `limits` holds the eight D14 limits in `Limits` field
     /// order; NaN means "default". `password` is the user or owner password
-    /// of an encrypted document.
+    /// of an encrypted document. `format` is `auto` (the default), `pdf`,
+    /// `cbz`, `cbt` or `image` (#143, D145).
     pub fn open(
         // Owned: wasm-bindgen copies the JS bytes into this Vec once, and
         // the document takes it without another copy.
@@ -194,15 +218,35 @@ impl RawPdf {
         strict: bool,
         limits: Option<Vec<f64>>,
         password: Option<String>,
+        format: Option<String>,
     ) -> Result<RawPdf, JsValue> {
+        use quire_pdf::formats::{self, Format};
         let limits = build_limits(limits.as_deref())?;
         let opts = OpenOptions {
             strict,
             limits,
             password,
             cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
+            codecs: codecs(),
         };
-        let doc = Document::open(data, opts).map_err(js_err)?;
+        let format = match format.as_deref() {
+            None | Some("auto") => formats::detect(&data),
+            Some("pdf") => Format::Pdf,
+            Some("cbz") => Format::Zip,
+            Some("cbt") => Format::Tar,
+            Some("image") => Format::Image,
+            Some(_) => {
+                return Err(js_err(quire_pdf::Error::new(
+                    quire_pdf::ErrorKind::InvalidArgument,
+                    "format must be auto, pdf, cbz, cbt or image",
+                )));
+            }
+        };
+        let doc = match format {
+            Format::Pdf => Document::open(data, opts),
+            f => formats::open_as(&data, f, opts),
+        }
+        .map_err(js_err)?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
@@ -248,6 +292,7 @@ impl RawPdf {
         let opts = OpenOptions {
             strict,
             limits: build_limits(limits.as_deref())?,
+            codecs: codecs(),
             ..OpenOptions::default()
         };
         let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)

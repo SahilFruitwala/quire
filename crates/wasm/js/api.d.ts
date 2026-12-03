@@ -43,6 +43,22 @@ export interface OpenOptions {
    * given `encrypt`.
    */
   password?: string;
+  /**
+   * What `data` is (#143, D145). `"auto"` (default) tells it from the bytes:
+   * a file with `%PDF-` in its first 1024 bytes is a PDF; otherwise a ZIP is
+   * a comic book archive (`"cbz"`), a TAR is `"cbt"`, and JPEG, PNG, BMP,
+   * GIF, TIFF and WebP files are `"image"`; anything else is read as a PDF.
+   *
+   * An archive or image opens as a PDF with one page per image, sized as
+   * `fromImages` sizes them: archive members in name order (case ignored,
+   * numbers compared as numbers), images only, hidden files and `__MACOSX`
+   * left out; a multi-page TIFF gives a page per image; a GIF or animated
+   * WebP gives its first frame. A member that isn't a readable image is
+   * skipped with warning `unreadable-image` (an error in strict mode).
+   * `password` is ignored. The document renders, extracts and saves like
+   * any other.
+   */
+  format?: "auto" | "pdf" | "cbz" | "cbt" | "image";
 }
 
 export interface SaveOptions {
@@ -343,8 +359,10 @@ export class Pdf implements Disposable {
   static impose(pdf: Pdf, opts?: { cols?: number; rows?: number; width?: number; height?: number; margin?: number; gap?: number; pages?: PageSelection }): Pdf;
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection; title?: string })[], opts?: MergeOptions): Pdf;
   /**
-   * One page per image (JPEG or PNG), in order. JPEGs are embedded as they
-   * are; EXIF orientation is honoured. See `ImagesToPdfOptions`.
+   * One page per image, in order: JPEG, PNG, BMP, GIF (first frame), TIFF
+   * (a page per image) or WebP (first frame). JPEGs, and single-strip JPEG
+   * and Group 4 TIFFs, are embedded as they are; EXIF and TIFF orientation
+   * is honoured. See `ImagesToPdfOptions`.
    */
   static fromImages(images: (Uint8Array | ArrayBuffer)[], opts?: ImagesToPdfOptions): Pdf;
   /**
@@ -974,6 +992,8 @@ export function webCryptoSigner(key: CryptoKey, subtle?: SubtleCrypto): SignOpti
 
 export function version(): string;
 export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;
+/** The format `Pdf.open` reads `bytes` as with `format: "auto"`. */
+export function detectFormat(bytes: Uint8Array | ArrayBuffer): "pdf" | "cbz" | "cbt" | "image";
 
 /** Where a substitute font is used (#116, D66). */
 export type FontSlot =
@@ -1023,11 +1043,18 @@ export interface Codecs {
    * `scale` (1, 2, 4 or 8; default 1): decode at about 1/scale size where the data allows.
    */
   jpx?(data: Uint8Array, palette: boolean, scale?: number): Uint8Array | undefined;
+  /**
+   * A WebP file to the image in `jpx`'s form (3 channels, alpha when the file has it,
+   * colour space 1), or undefined; `max` caps the pixels' bytes (D145).
+   */
+  webp?(data: Uint8Array, max: number): Uint8Array | undefined;
 }
 /**
- * Use the optional codecs module's decoders (D68, D112, D113): pages then
- * draw JBIG2 and JPEG 2000 images, which are otherwise left blank. Applies to every later
- * render in this WASM instance; each worker registers its own.
+ * Use the optional codecs module's decoders (D68, D112, D113, D145): pages then
+ * draw JBIG2 and JPEG 2000 images, which are otherwise left blank, and `Pdf.open`,
+ * `fromImages` and `imagesToPdf` read WebP files, which are otherwise refused with
+ * `unsupported`. Applies to every later render and open in this WASM instance; each
+ * worker registers its own.
  */
 export function registerCodecs(codecs: Codecs): void;
 /** Stop using registered codecs. */

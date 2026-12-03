@@ -379,7 +379,7 @@ fn fit_to_paper_turns_and_centres() {
 fn errors_name_the_image() {
     let ok = jpeg(4, 4);
     let e = images_to_pdf(
-        &[&ok, b"GIF89a....."],
+        &[&ok, b"\0\0\0\x18ftypheic...."],
         &ImagesOptions::default(),
         OpenOptions::default(),
     )

@@ -26,7 +26,7 @@ CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
 NODE_MAJOR=24
-FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire)
+FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire formats)
 
 tools=$root/.tools
 mkdir -p "$tools/bin"
@@ -139,7 +139,7 @@ job_wasm() {
   (cd tests/harness && npm ci --silent)
   python3 scripts/build-fonts.py --latin-only
   local gate
-  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors objects render; do
+  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors objects clean render; do
     step "wasm: gate $gate.mjs"
     (cd tests/harness && node "$gate.mjs")
   done
@@ -155,7 +155,8 @@ job_fuzz() {
   step "fuzz: build all targets"
   (cd fuzz && cargo fuzz build --target "$host")
   for t in "${FUZZ_TARGETS[@]}"; do
-    mkdir -p "fuzz/corpus/$t" && cp tests/corpus/generated/*.pdf crates/core/tests/data/text-*.tt? "fuzz/corpus/$t/"
+    mkdir -p "fuzz/corpus/$t" && cp tests/corpus/generated/*.pdf crates/core/tests/data/text-*.tt? \
+      crates/core/tests/data/images/*.{bmp,gif,tif,webp,cbz,cbt} "fuzz/corpus/$t/"
   done
   step "fuzz: ${#FUZZ_TARGETS[@]} targets, ${secs}s each, $jobs at a time (logs in fuzz/artifacts/logs)"
   mkdir -p fuzz/artifacts/logs
