@@ -1370,9 +1370,11 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
                     Object::Name(Name::from("Indexed")),
                     base,
                     int(hival.checked_sub(1)?),
+                    // Literal, not hex: about half the size in the
+                    // dictionary, which no Flate covers.
                     Object::String(crate::object::PdfString {
                         bytes: lookup,
-                        hex: true,
+                        hex: false,
                     }),
                 ]),
             );

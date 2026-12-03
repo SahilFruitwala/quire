@@ -205,8 +205,18 @@ impl Document {
                                 }
                                 false => None,
                             };
+                            // Dictionary included: its lookup table is in it.
+                            let size = |d: &Dict, n: usize| {
+                                let mut b = Vec::new();
+                                write_object(&mut b, &Object::Dict(d.clone()));
+                                b.len().saturating_add(n)
+                            };
                             match plain {
-                                Some(plain) if plain.1.len() <= data.len() => plain,
+                                Some(plain)
+                                    if size(&plain.0, plain.1.len()) <= size(&dict, data.len()) =>
+                                {
+                                    plain
+                                }
                                 _ => (dict, Cow::Owned(data)),
                             }
                         }
