@@ -166,6 +166,12 @@ pub fn font_slots_json() -> String {
     s
 }
 
+/// The format `Pdf.open` reads `bytes` as: `pdf`, `cbz`, `cbt` or `image`.
+#[wasm_bindgen(js_name = detectFormat)]
+pub fn detect_format(bytes: &[u8]) -> String {
+    quire_pdf::formats::detect(bytes).as_str().to_owned()
+}
+
 /// Returns true if `bytes` start with a PDF header.
 #[wasm_bindgen(js_name = looksLikePdf)]
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -186,7 +192,8 @@ pub struct RawPdf {
 impl RawPdf {
     /// Open `data`. `limits` holds the eight D14 limits in `Limits` field
     /// order; NaN means "default". `password` is the user or owner password
-    /// of an encrypted document.
+    /// of an encrypted document. `format` is `auto` (the default), `pdf`,
+    /// `cbz`, `cbt` or `image` (#143, D145).
     pub fn open(
         // Owned: wasm-bindgen copies the JS bytes into this Vec once, and
         // the document takes it without another copy.
@@ -194,7 +201,9 @@ impl RawPdf {
         strict: bool,
         limits: Option<Vec<f64>>,
         password: Option<String>,
+        format: Option<String>,
     ) -> Result<RawPdf, JsValue> {
+        use quire_pdf::formats::{self, Format};
         let limits = build_limits(limits.as_deref())?;
         let opts = OpenOptions {
             strict,
@@ -202,7 +211,24 @@ impl RawPdf {
             password,
             cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
         };
-        let doc = Document::open(data, opts).map_err(js_err)?;
+        let format = match format.as_deref() {
+            None | Some("auto") => formats::detect(&data),
+            Some("pdf") => Format::Pdf,
+            Some("cbz") => Format::Zip,
+            Some("cbt") => Format::Tar,
+            Some("image") => Format::Image,
+            Some(_) => {
+                return Err(js_err(quire_pdf::Error::new(
+                    quire_pdf::ErrorKind::InvalidArgument,
+                    "format must be auto, pdf, cbz, cbt or image",
+                )));
+            }
+        };
+        let doc = match format {
+            Format::Pdf => Document::open(data, opts),
+            f => formats::open_as(&data, f, opts),
+        }
+        .map_err(js_err)?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),

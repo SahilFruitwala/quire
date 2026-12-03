@@ -1,6 +1,6 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
 import {
-  RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, runImageJob as rawRunImageJob,
+  RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, detectFormat as rawDetect, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
@@ -57,7 +57,7 @@ const LIMIT_KEYS = [
   "maxFileSize", "maxObjects", "maxDecodedPerStream", "maxDecodedPerDocument",
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
-const OPEN_KEYS = ["strict", "limits", "password"];
+const OPEN_KEYS = ["strict", "limits", "password", "format"];
 const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "encrypt"];
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
@@ -105,7 +105,11 @@ function openArgs(opts) {
   }
   const password = opts?.password;
   if (password !== undefined && typeof password !== "string") throw invalid("password must be a string");
-  return [strict, limits, password];
+  const format = opts?.format ?? "auto";
+  if (!["auto", "pdf", "cbz", "cbt", "image"].includes(format)) {
+    throw invalid("format must be auto, pdf, cbz, cbt or image");
+  }
+  return [strict, limits, password, format];
 }
 
 /**
@@ -496,12 +500,15 @@ export class Pdf {
     return this.#raw;
   }
 
-  /** Open a PDF. The bytes are copied; the caller's buffer is untouched. */
+  /**
+   * Open a PDF, a comic book archive (CBZ, CBT) or an image. The bytes are
+   * copied; the caller's buffer is untouched.
+   */
   static open(data, opts) {
     guard();
     const bytes = toBytes(data);
-    const [strict, limits, password] = openArgs(opts);
-    return new Pdf(call(() => RawPdf.open(bytes, strict, limits, password)), TOKEN);
+    const [strict, limits, password, format] = openArgs(opts);
+    return new Pdf(call(() => RawPdf.open(bytes, strict, limits, password, format)), TOKEN);
   }
 
   /**
@@ -2013,6 +2020,7 @@ export function clearCodecs() {
   rawSetJpxCodec(false);
 }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
+export function detectFormat(bytes) { guard(); return rawDetect(toBytes(bytes)); }
 
 /**
  * A `signer` for `Pdf.sign` from a WebCrypto private key: RSASSA-PKCS1-v1_5

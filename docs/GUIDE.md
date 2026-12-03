@@ -177,9 +177,25 @@ const { bytes, warnings } = merge([
 
 After a split or extraction, add `compress: true, subsetFonts: true` to `save()` to drop what the removed pages used.
 
+### Comic books and images
+
+`Pdf.open` also opens comic book archives and images (#143, D145). It tells the format from the bytes: anything with `%PDF-` in its first 1024 bytes is a PDF, a ZIP is a CBZ, a TAR is a CBT, and JPEG, PNG, BMP, GIF, TIFF and WebP files are images. `detectFormat(bytes)` says which it will use, and `format` forces one.
+
+```js
+import { Pdf, detectFormat } from "@sahilfruitwala/quire";
+
+using comic = Pdf.open(await readFile("vol1.cbz"));    // a page per image
+using scan = Pdf.open(await readFile("fax.tif"));      // a page per TIFF image
+using forced = Pdf.open(bytes, { format: "cbz" });     // "auto" | "pdf" | "cbz" | "cbt" | "image"
+detectFormat(bytes);                                    // "pdf" | "cbz" | "cbt" | "image"
+await writeFile("vol1.pdf", comic.save());
+```
+
+Pages are sized as `fromImages` sizes them (the image at its resolution, 96 dpi when it states none). Archive members are taken in name order with case ignored and numbers compared as numbers (`p2` before `p10`); only image files count, and hidden files and `__MACOSX` are skipped. A member that isn't a readable image is skipped with warning `unreadable-image` (an error with `strict`). A GIF or animated WebP gives its first frame. The result is an ordinary document: render it, extract it, edit it and save it as PDF.
+
 ### Images to PDF
 
-JPEGs are embedded as-is (EXIF orientation honoured); PNG alpha becomes a soft mask.
+JPEGs are embedded as-is (EXIF orientation honoured); PNG alpha becomes a soft mask. BMP, GIF (first frame), TIFF (a page per image; single-strip JPEG and Group 4 TIFFs embedded as-is) and WebP (first frame) are decoded, with alpha as a soft mask.
 
 ```js
 const pdf = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")], {

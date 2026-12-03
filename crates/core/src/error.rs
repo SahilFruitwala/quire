@@ -153,6 +153,8 @@ pub enum WarningCode {
     RenamedAttachments,
     ClearedSignatures,
     Decrypted,
+    /// An archive member that isn't a readable image (#143, D145).
+    UnreadableImage,
 }
 
 impl WarningCode {
@@ -193,6 +195,7 @@ impl WarningCode {
             WarningCode::RenamedAttachments => "renamed-attachments",
             WarningCode::ClearedSignatures => "cleared-signatures",
             WarningCode::Decrypted => "decrypted",
+            WarningCode::UnreadableImage => "unreadable-image",
         }
     }
 
