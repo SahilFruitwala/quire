@@ -13,6 +13,7 @@
 //! every input is tagged.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::document::Document;
 use crate::error::Result;
@@ -100,12 +101,185 @@ pub(crate) fn num_tree(src: &Document, root: &Object) -> BTreeMap<i64, Object> {
     out
 }
 
+/// What [`plan`] needs from a source's structure tree regardless of which
+/// pages are kept, built on a document's second merge and cached on it
+/// (D139), so that splitting a tagged file page by page doesn't walk its
+/// whole tree once per page. A single merge doesn't build it: that would
+/// cost more than the one walk it saves.
+#[derive(Default)]
+pub(crate) struct Index {
+    /// Per structure element (by object id): every `/Pg` in its subtree.
+    /// Built here, then moved to `elems`.
+    pages: BTreeMap<ObjId, Vec<ObjId>>,
+    /// Elements that the pruner may keep as weak (content-free) when none
+    /// of their pages is kept: those with an empty `/K`, or whose `/K` is
+    /// one such element. Others are dropped then.
+    weak: BTreeSet<ObjId>,
+    /// `pages` and `weak` as one list sorted by id, for one binary search
+    /// per lookup (the pruner checks every kid of every kept element).
+    elems: Vec<(ObjId, bool, Box<[ObjId]>)>,
+    /// The `/ParentTree`, read in full.
+    parent_tree: BTreeMap<i64, Object>,
+    /// A cycle or a limit was met: page sets may be incomplete, so no
+    /// subtree is skipped.
+    partial: bool,
+}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Index({} elements)", self.elems.len())
+    }
+}
+
+impl Index {
+    /// Is `id` a structure element of the tree?
+    pub(crate) fn has(&self, id: ObjId) -> bool {
+        self.find(id).is_some()
+    }
+
+    /// Whether `id` is an element that may be kept as weak, and its pages.
+    fn find(&self, id: ObjId) -> Option<(bool, &[ObjId])> {
+        let i = self.elems.binary_search_by(|e| e.0.cmp(&id)).ok()?;
+        self.elems.get(i).map(|(_, w, p)| (*w, &**p))
+    }
+
+    /// The cached index, built on the second call for `src`.
+    fn get(src: &Document) -> Option<Arc<Index>> {
+        if let Some(ix) = src.struct_index.get() {
+            return Some(Arc::clone(ix));
+        }
+        if !src.struct_merged.replace(true) {
+            return None;
+        }
+        let ix = Arc::new(Index::build(src));
+        Some(Arc::clone(src.struct_index.get_or_init(|| ix)))
+    }
+
+    fn build(src: &Document) -> Index {
+        let mut ix = Index::default();
+        let Some(root) = src
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"StructTreeRoot"))
+            .and_then(|r| src.resolve(r).ok())
+            .and_then(Object::as_dict)
+        else {
+            return ix;
+        };
+        if let Some(t) = root.get(b"ParentTree") {
+            ix.parent_tree = num_tree(src, t);
+        }
+        if let Some(k) = root.get(b"K") {
+            let k = match k {
+                Object::Ref(r) if !matches!(src.get(*r), Ok(Object::Dict(_))) => {
+                    src.resolve(k).ok().cloned().unwrap_or(Object::Null)
+                }
+                _ => k.clone(),
+            };
+            let mut busy = BTreeSet::new();
+            let mut acc = BTreeSet::new();
+            ix.walk(src, &k, 0, &mut busy, &mut acc);
+        }
+        let pages = std::mem::take(&mut ix.pages);
+        ix.elems = pages
+            .into_iter()
+            .map(|(id, p)| (id, ix.weak.contains(&id), p.into_boxed_slice()))
+            .collect();
+        ix.weak = BTreeSet::new();
+        ix
+    }
+
+    /// Add every `/Pg` under `v` to `acc`, recording each element reached
+    /// by reference. Follows the same values as [`Pruner::value`].
+    fn walk(
+        &mut self,
+        src: &Document,
+        v: &Object,
+        depth: u32,
+        busy: &mut BTreeSet<ObjId>,
+        acc: &mut BTreeSet<ObjId>,
+    ) {
+        if depth > MAX_DEPTH {
+            self.partial = true;
+            return;
+        }
+        match v {
+            Object::Array(a) => {
+                for x in a {
+                    self.walk(src, x, depth.saturating_add(1), busy, acc);
+                }
+            }
+            Object::Ref(id) => {
+                let Some(d) = src.get(*id).ok().and_then(Object::as_dict) else {
+                    return;
+                };
+                if !is_elem(d) {
+                    acc.extend(d.get(b"Pg").and_then(Object::as_ref_id));
+                    return;
+                }
+                if let Some(p) = self.pages.get(id) {
+                    acc.extend(p.iter().copied());
+                    return;
+                }
+                if self.pages.len() >= MAX_ELEMS || !busy.insert(*id) {
+                    self.partial = true;
+                    return;
+                }
+                let mut own = BTreeSet::new();
+                let weak = self.elem(src, d, depth, busy, &mut own);
+                if weak {
+                    self.weak.insert(*id);
+                }
+                acc.extend(own.iter().copied());
+                self.pages.insert(*id, own.into_iter().collect());
+                busy.remove(id);
+            }
+            Object::Dict(d) if is_elem(d) => {
+                self.elem(src, d, depth, busy, acc);
+            }
+            Object::Dict(d) => acc.extend(d.get(b"Pg").and_then(Object::as_ref_id)),
+            _ => {}
+        }
+    }
+
+    /// Walk an element's `/K`; returns whether it may be kept as weak.
+    fn elem(
+        &mut self,
+        src: &Document,
+        d: &Dict,
+        depth: u32,
+        busy: &mut BTreeSet<ObjId>,
+        acc: &mut BTreeSet<ObjId>,
+    ) -> bool {
+        acc.extend(d.get(b"Pg").and_then(Object::as_ref_id));
+        let k = match d.get(b"K") {
+            Some(k @ Object::Ref(r)) if !matches!(src.get(*r), Ok(Object::Dict(_))) => {
+                src.resolve(k).ok().cloned().unwrap_or(Object::Null)
+            }
+            Some(k) => k.clone(),
+            None => Object::Null,
+        };
+        match &k {
+            Object::Null => return true,
+            Object::Array(a) if a.is_empty() => return true,
+            _ => {}
+        }
+        self.walk(src, &k, depth.saturating_add(1), busy, acc);
+        match &k {
+            Object::Ref(id) => self.weak.contains(id),
+            Object::Dict(c) if is_elem(c) => true,
+            _ => false,
+        }
+    }
+}
+
 struct Pruner<'a> {
     src: &'a Document,
     kept_pages: &'a BTreeSet<ObjId>,
     /// Element id → kept (and strong)?
     memo: BTreeMap<ObjId, Option<bool>>,
     overrides: BTreeMap<ObjId, Object>,
+    index: Option<&'a Index>,
 }
 
 impl Pruner<'_> {
@@ -141,11 +315,24 @@ impl Pruner<'_> {
                 })
             }
             Object::Ref(id) => {
+                // An element none of whose pages is kept (nor the page it
+                // inherits) is dropped, unless it can be kept as weak:
+                // skip its subtree (D139).
+                if let Some(ix) = self.index
+                    && !ix.partial
+                    && let Some((false, pages)) = ix.find(*id)
+                    && !pages.iter().any(|p| self.kept_pages.contains(p))
+                    && !self.page_kept(pg)
+                {
+                    // Not memoised: the copier drops elements it never
+                    // saw (`Copier::struct_index`), and the check is cheap.
+                    return None;
+                }
+                if let Some(k) = self.memo.get(id) {
+                    return k.map(|strong| (v.clone(), strong));
+                }
                 let d = self.src.get(*id).ok()?.as_dict()?.clone();
                 if is_elem(&d) {
-                    if let Some(k) = self.memo.get(id) {
-                        return k.map(|strong| (v.clone(), strong));
-                    }
                     if self.memo.len() >= MAX_ELEMS {
                         return None;
                     }
@@ -240,11 +427,13 @@ pub(super) fn plan(
     }
     let mut kept_pages: BTreeSet<ObjId> = BTreeSet::new();
     kept_pages.extend(first.keys().copied());
+    let index = Index::get(src);
     let mut p = Pruner {
         src,
         kept_pages: &kept_pages,
         memo: BTreeMap::new(),
         overrides: BTreeMap::new(),
+        index: index.as_deref(),
     };
     let kids = match root.get(b"K") {
         Some(k) => {
@@ -270,6 +459,10 @@ pub(super) fn plan(
         copier.struct_elems.insert(*id);
     }
     copier.overrides.extend(overrides);
+    // Elements in skipped subtrees were never visited; they are dropped.
+    if let Some(ix) = index.as_ref().filter(|ix| !ix.partial) {
+        copier.struct_index = Some(Arc::clone(ix));
+    }
 
     let out_root = match acc.root {
         Some(r) => r,
@@ -282,10 +475,17 @@ pub(super) fn plan(
     copier.map.insert(root_ref, out_root);
 
     // New parent-tree keys for kept pages and their annotations.
-    let tree = root
-        .get(b"ParentTree")
-        .map(|t| num_tree(src, t))
-        .unwrap_or_default();
+    let read;
+    let tree = match &index {
+        Some(ix) => &ix.parent_tree,
+        None => {
+            read = root
+                .get(b"ParentTree")
+                .map(|t| num_tree(src, t))
+                .unwrap_or_default();
+            &read
+        }
+    };
     let mut entries = Vec::new();
     let mut page_keys = BTreeMap::new();
     let next = |acc: &mut Acc| {

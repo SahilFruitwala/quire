@@ -71,6 +71,11 @@ pub struct Document {
     next_num: u32,
     /// Page tree, built on first use; cleared by every mutation.
     page_tree: OnceCell<Arc<PageTree>>,
+    /// Structure-tree index for merge (D139), built on the second merge; cleared
+    /// with the page tree on every mutation.
+    pub(crate) struct_index: OnceCell<Arc<crate::merge::structure::Index>>,
+    /// A merge has planned this document's structure tree before (D139).
+    pub(crate) struct_merged: Cell<bool>,
     /// Parsed `/ToUnicode` streams by object (#125); cleared with the page
     /// tree on every mutation.
     to_unicode: RefCell<BTreeMap<ObjId, Arc<crate::unicode::ToUnicode>>>,
@@ -367,6 +372,8 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num,
             page_tree: OnceCell::new(),
+            struct_index: OnceCell::new(),
+            struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps.clone(),
@@ -437,6 +444,8 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num: 3,
             page_tree: OnceCell::new(),
+            struct_index: OnceCell::new(),
+            struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps,
@@ -462,6 +471,7 @@ impl Document {
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
         self.page_tree = OnceCell::new();
+        self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
@@ -749,6 +759,7 @@ impl Document {
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
         self.page_tree = OnceCell::new();
+        self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
@@ -764,6 +775,7 @@ impl Document {
     /// existing number. Generation is 0.
     pub fn add(&mut self, obj: Object) -> Result<ObjId> {
         self.page_tree = OnceCell::new();
+        self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
@@ -794,6 +806,7 @@ impl Document {
 
     pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
         self.page_tree = OnceCell::new();
+        self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();

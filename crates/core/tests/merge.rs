@@ -1281,6 +1281,61 @@ fn struct_tree_pruned_to_selection() {
     assert_eq!(struct_parents(&back), [Some(0)]);
 }
 
+/// `tagged()` plus a content-free element (`Note`) and a reference from
+/// page 1's annotation to page 2's `Figure`.
+fn tagged_split() -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0 /Annots [11 0 R]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 2>>",
+        "<</Type /StructTreeRoot /K [6 0 R] /ParentTree 12 0 R /ParentTreeNextKey 3>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R 10 0 R 13 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0>>",
+        "<</Type /StructElem /S /Custom /P 6 0 R /Pg 4 0 R /K [0 <</Type /MCR /MCID 1>>]>>",
+        "<</Type /StructElem /S /Link /P 6 0 R /K <</Type /OBJR /Obj 11 0 R /Pg 3 0 R>>>>",
+        "<</Type /StructElem /S /Figure /P 6 0 R /K <</Type /MCR /Pg 4 0 R /MCID 2>>>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1 /Extra 10 0 R>>",
+        "<</Nums [0 [7 0 R] 1 9 0 R 2 [8 0 R 8 0 R 10 0 R]]>>",
+        "<</Type /StructElem /S /Note /P 6 0 R>>",
+    ])
+}
+
+/// Splitting page by page from one open document (the first merge walks
+/// the whole tree, later ones use its cached index, D139): each page keeps
+/// only its own elements (and content-free ones beside them), and elements
+/// of other pages become null.
+#[test]
+fn struct_tree_split_page_by_page() {
+    let a = open(tagged_split());
+    let mut got = Vec::new();
+    for i in [0, 1, 0, 1] {
+        let m = merge(&[MergeInput {
+            doc: &a,
+            pages: Some(&[i]),
+        }])
+        .unwrap();
+        let back = round_trip(&m);
+        got.push(elems(&back, &struct_root(&back)));
+        if i == 0 {
+            let p = &back.pages().unwrap()[0];
+            let Object::Array(annots) = back.get_key(&p.dict, b"Annots").unwrap() else {
+                panic!()
+            };
+            let annot = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
+            assert_eq!(back.get_key(annot, b"Extra").ok(), Some(&Object::Null));
+        }
+    }
+    for (n, page) in got.iter().enumerate() {
+        let want: &[&str] = if n % 2 == 0 {
+            &["Document", "P", "Link", "Note"]
+        } else {
+            &["Document", "Custom", "Figure", "Note"]
+        };
+        assert_eq!(page, want, "merge {n}");
+    }
+}
+
 #[test]
 fn struct_trees_of_several_inputs() {
     let a = open(tagged());
