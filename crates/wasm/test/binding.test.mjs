@@ -1487,3 +1487,49 @@ test("images.minSsim picks each JPEG's quality by similarity (D136)", async () =
   for (const minSsim of ["0.9", 0, -0.5, 1.5, NaN]) throwsCode(() => pdf.save({ images: { minSsim } }), "invalid-argument");
   for (const minQuality of [0, 101, 1.5, "30"]) throwsCode(() => pdf.save({ images: { minSsim: 0.9, minQuality } }), "invalid-argument");
 });
+
+function bandsPng(w, h) {
+  const colours = [[255, 255, 255], [200, 30, 30], [30, 30, 200], [0, 0, 0], [250, 220, 0]];
+  const raw = Buffer.alloc(h * (1 + 3 * w));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = colours[(Math.floor(x / 50) + Math.floor(y / 60)) % 5];
+      for (let k = 0; k < 3; k++) raw[y * (1 + 3 * w) + 1 + 3 * x + k] = c[k];
+    }
+  }
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return new Uint8Array(Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+test("images.minPalettePsnr stores few-colour images as palettes (D137)", async () => {
+  // Five-colour RGB line art, which the lossy pass otherwise keeps.
+  const { bytes } = imagesToPdf([bandsPng(500, 300)], { dpi: 150 });
+  using pdf = Pdf.open(bytes);
+  const latin = (b) => Buffer.from(b).toString("latin1");
+  const lossy = pdf.save({ images: true });
+  assert.doesNotMatch(latin(lossy), /\/Indexed/);
+  const opts = { images: { minPalettePsnr: 40 } };
+  const pal = pdf.save(opts);
+  assert.match(latin(pal), /\/Indexed\s*\/DeviceRGB\s*4/);
+  assert.match(latin(pal), /\/BitsPerComponent\s+4/);
+  assert.ok(pal.length < lossy.length, `${pal.length} vs ${lossy.length}`);
+  // Exact: it renders as before.
+  using again = Pdf.open(pal, { strict: true });
+  assert.deepEqual(again.renderPage(0).data, pdf.renderPage(0).data);
+  // One-shot compress and workers agree; null is off.
+  assert.deepEqual(compress(bytes, opts).bytes, pdf.save({ compress: true, ...opts }));
+  assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), pal);
+  assert.deepEqual(pdf.save({ images: { minPalettePsnr: null } }), lossy);
+  for (const minPalettePsnr of ["40", 0, -1, 101, NaN, true]) throwsCode(() => pdf.save({ images: { minPalettePsnr } }), "invalid-argument");
+});

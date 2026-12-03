@@ -1855,6 +1855,7 @@ impl RawPdf {
 
     /// The lossy image work of a save with these image options, as jobs
     /// to run anywhere with [`run_image_job`] (#54).
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = imageJobs)]
     pub fn image_jobs(
         &self,
@@ -1864,6 +1865,7 @@ impl RawPdf {
         bilevel: u32,
         min_ssim: u16,
         min_quality: u8,
+        min_palette_psnr: u16,
     ) -> RawImageJobs {
         let io = ImageOptions {
             quality: image_quality,
@@ -1872,6 +1874,7 @@ impl RawPdf {
             bilevel: (bilevel > 0).then_some(bilevel),
             min_ssim: (min_ssim > 0).then_some(min_ssim),
             min_quality,
+            min_palette_psnr: (min_palette_psnr > 0).then_some(min_palette_psnr),
         };
         let jobs = self.doc.image_jobs(&io);
         let results = vec![None; jobs.len()];
@@ -1897,6 +1900,7 @@ impl RawPdf {
         bilevel: u32,
         min_ssim: u16,
         min_quality: u8,
+        min_palette_psnr: u16,
         subset_fonts: bool,
         trim_vectors: bool,
         jobs: &RawImageJobs,
@@ -1916,6 +1920,7 @@ impl RawPdf {
                 bilevel: (bilevel > 0).then_some(bilevel),
                 min_ssim: (min_ssim > 0).then_some(min_ssim),
                 min_quality,
+                min_palette_psnr: (min_palette_psnr > 0).then_some(min_palette_psnr),
             }),
             subset_fonts,
             trim_vectors,
@@ -1944,8 +1949,9 @@ impl RawPdf {
     /// pixel size; `grayscale` converts colour images to gray (D134);
     /// `bilevel` (dpi, 0 off) stores black-and-white scans as 1-bit (D135);
     /// `min_ssim` (thousandths, 0 off) picks each JPEG's quality from
-    /// `min_quality` to `image_quality` by similarity (D136). Returns the
-    /// size.
+    /// `min_quality` to `image_quality` by similarity (D136);
+    /// `min_palette_psnr` (tenths of a dB, 0 off) offers images a palette
+    /// (D137). Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -1959,6 +1965,7 @@ impl RawPdf {
         bilevel: u32,
         min_ssim: u16,
         min_quality: u8,
+        min_palette_psnr: u16,
         incremental: bool,
         subset_fonts: bool,
         trim_vectors: bool,
@@ -1978,6 +1985,7 @@ impl RawPdf {
                 bilevel: (bilevel > 0).then_some(bilevel),
                 min_ssim: (min_ssim > 0).then_some(min_ssim),
                 min_quality,
+                min_palette_psnr: (min_palette_psnr > 0).then_some(min_palette_psnr),
             }),
             incremental,
             subset_fonts,

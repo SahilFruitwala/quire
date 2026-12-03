@@ -47,6 +47,13 @@ pub struct ImageOptions {
     /// The lowest quality the `min_ssim` search may pick, 1–100 (capped at
     /// `quality`). Unused without `min_ssim`.
     pub min_quality: u8,
+    /// Offer each colour image a palette (D137): its colours cut to at most
+    /// 256 and written as `/Indexed` with Flate data, when that keeps a
+    /// PSNR of at least this many tenths of a dB (400 means 40 dB), and is
+    /// smaller than the JPEG or at most [`PALETTE_SLACK`] larger. Line art
+    /// with 256 colours or fewer gets an exact palette when that is
+    /// smaller. `None` makes no palettes.
+    pub min_palette_psnr: Option<u16>,
 }
 
 impl Default for ImageOptions {
@@ -58,6 +65,7 @@ impl Default for ImageOptions {
             bilevel: None,
             min_ssim: None,
             min_quality: 30,
+            min_palette_psnr: None,
         }
     }
 }
@@ -85,6 +93,16 @@ const MAX_FORM_DEPTH: usize = 12;
 /// Images drawn at less than this resolution are never made 1-bit: too
 /// few pixels per stroke for text to survive thresholding (D135).
 const MIN_SCAN_DPI: f64 = 200.0;
+/// A palette is preferred to a JPEG up to this fraction larger: it has no
+/// JPEG artefacts around edges and text (D137).
+pub const PALETTE_SLACK: f64 = 0.10;
+/// Rows per band, and one band in how many, of the sample a tall image's
+/// palette is first tried on (D137).
+const PALETTE_BAND: usize = 16;
+const PALETTE_EVERY: usize = 8;
+/// A palette whose size, estimated from that sample, is over its limit by
+/// more than this factor isn't made in full.
+const PALETTE_SAMPLE_MARGIN: f64 = 1.25;
 
 type Matrix = [f64; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -456,6 +474,11 @@ pub(crate) struct Pixels {
     /// Try 1-bit first (D135): written as CCITT G4 when the image is black
     /// and white.
     scan: Option<Scan>,
+    /// Lowest PSNR of a palette in tenths of a dB, 0 for none (D137).
+    psnr: u16,
+    /// Colour line art (D23's guard) offered only an exact palette, never
+    /// JPEG or resampling (D137).
+    line_art: bool,
 }
 
 /// The 1-bit target of [`Pixels::scan`].
@@ -496,6 +519,15 @@ pub(crate) enum Outcome {
         w: usize,
         h: usize,
         levels: [u8; 2],
+        data: Vec<u8>,
+    },
+    /// `/Indexed` over the image's own (base) colour space, `bpc`-bit
+    /// indices zlib-compressed (D137).
+    Indexed {
+        w: usize,
+        h: usize,
+        bpc: usize,
+        lookup: Vec<u8>,
         data: Vec<u8>,
     },
 }
@@ -639,6 +671,12 @@ pub(crate) fn prepare(
         decode,
         table: None,
         scan,
+        // Not over a /Decode: an Indexed space's /Decode maps indices.
+        psnr: match opts.min_palette_psnr {
+            Some(v) if !gray && d.get(b"Decode").is_none() => v.max(1),
+            _ => 0,
+        },
+        line_art: false,
     };
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
@@ -668,9 +706,14 @@ pub(crate) fn prepare(
             // losslessly at its own size.
             let line_art = (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64;
             if line_art && !gray {
-                // Only 1-bit may replace it (D135).
-                px.scan?;
-                px.keep_below = 0.0;
+                if px.psnr > 0 && ix.is_none() {
+                    // An exact palette or 1-bit (D135, D137), at its size.
+                    (px.tw, px.th, px.line_art) = (w, h, true);
+                } else {
+                    // Only 1-bit may replace it (D135).
+                    px.scan?;
+                    px.keep_below = 0.0;
+                }
             }
             match ix {
                 Some(ix) if line_art && gray => Some(Job::Palette {
@@ -1118,6 +1161,12 @@ fn run_inner(job: &Job) -> Option<Outcome> {
     if p.lossless {
         return Some(flate(pixels));
     }
+    // Line art gets an exact palette or stays as it is (D137).
+    if p.line_art {
+        return Some(
+            palette_outcome(pixels, w, h, comps, 0.0, p.keep_below).unwrap_or(Outcome::Keep),
+        );
+    }
     let table = if resized { None } else { p.table };
     let jpeg = if gray {
         let at = |q| encode_gray_jpeg(pixels, w, h, q, table.map(|t| coarser(&t, q)).as_ref());
@@ -1159,6 +1208,18 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         if jpeg.len() as f64 >= lossless_len {
             return Some(lossless);
         }
+    } else if p.psnr > 0
+        && let Some(pal) = palette_outcome(
+            pixels,
+            w,
+            h,
+            comps,
+            255.0 * 255.0 / 10f64.powf(f64::from(p.psnr) / 100.0),
+            // At most PALETTE_SLACK larger than the JPEG (lengths are whole).
+            ((jpeg.len() as f64 * (1.0 + PALETTE_SLACK)).floor() + 1.0).min(p.keep_below),
+        )
+    {
+        return Some(pal);
     } else if jpeg.len() as f64 >= p.keep_below {
         return Some(Outcome::Keep);
     }
@@ -1167,6 +1228,48 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         h,
         gray,
         data: jpeg,
+    })
+}
+
+/// An image's palette as an outcome (D137), or `None` when its colours
+/// can't be cut to 256 within `max_mse` per sample.
+fn palette_outcome(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    max_mse: f64,
+    below: f64,
+) -> Option<Outcome> {
+    // A tall image is first tried on every 8th band of 16 rows: a palette
+    // that misses the target there, or whose size scaled up from there is
+    // well over `below`, isn't made for the whole image. That gives up on
+    // most losers (scans, photos) at an eighth of the cost.
+    if h >= PALETTE_BAND * PALETTE_EVERY * 2 {
+        let row = w.checked_mul(comps)?;
+        let sample: Vec<u8> = px
+            .chunks(row.checked_mul(PALETTE_BAND)?)
+            .step_by(PALETTE_EVERY)
+            .flatten()
+            .copied()
+            .collect();
+        let rows = sample.len().checked_div(row)?;
+        let r = crate::palette::reduce(&sample, w, rows, comps, max_mse)?;
+        let len = crate::flate::deflate_zlib(&r.indices)
+            .len()
+            .saturating_add(r.lookup.len());
+        if len as f64 * (h as f64 / rows as f64) > below * PALETTE_SAMPLE_MARGIN {
+            return None;
+        }
+    }
+    let r = crate::palette::reduce(px, w, h, comps, max_mse)?;
+    let data = crate::flate::deflate_zlib(&r.indices);
+    ((data.len().saturating_add(r.lookup.len()) as f64) < below).then_some(Outcome::Indexed {
+        w,
+        h,
+        bpc: r.bpc,
+        data,
+        lookup: r.lookup,
     })
 }
 
@@ -1236,6 +1339,45 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
             set_gray(&mut nd);
             Some((nd, data))
         }
+        Outcome::Indexed {
+            w,
+            h,
+            bpc,
+            lookup,
+            data,
+        } => {
+            // Over the source's own space, or its palette's base.
+            let cs = d.get(b"ColorSpace")?;
+            let base = match indexed(doc, Some(cs)) {
+                Some(ix) => ix.base,
+                None => cs.clone(),
+            };
+            let hival = lookup.len().checked_div(components(doc, Some(&base))?)?;
+            let mut nd = d.clone();
+            nd.remove(b"DecodeParms");
+            nd.remove(b"DP");
+            nd.remove(b"Decode");
+            nd.insert(
+                Name::from("Filter"),
+                Object::Name(Name::from("FlateDecode")),
+            );
+            nd.insert(Name::from("Width"), int(w));
+            nd.insert(Name::from("Height"), int(h));
+            nd.insert(Name::from("BitsPerComponent"), int(bpc));
+            nd.insert(
+                Name::from("ColorSpace"),
+                Object::Array(vec![
+                    Object::Name(Name::from("Indexed")),
+                    base,
+                    int(hival.checked_sub(1)?),
+                    Object::String(crate::object::PdfString {
+                        bytes: lookup,
+                        hex: true,
+                    }),
+                ]),
+            );
+            Some((nd, data))
+        }
         Outcome::Palette(lookup) => {
             let Some(Object::Array(cs)) = d.get(b"ColorSpace").and_then(|o| doc.resolve(o).ok())
             else {
@@ -1287,22 +1429,25 @@ fn set_gray(nd: &mut Dict) {
 }
 
 /// Recompress one image stream. Returns the new dictionary (without
-/// `/Length`) and the new data, or `None` to keep the stream as it is.
+/// `/Length`), the new data and whether it is a palette (see
+/// [`Outcome::is_palette`]), or `None` to keep the stream as it is.
 pub(crate) fn recompress(
     doc: &Document,
     s: &Stream,
     raw: &[u8],
     place: Placement,
     opts: &ImageOptions,
-) -> Option<(Dict, Vec<u8>)> {
+) -> Option<(Dict, Vec<u8>, bool)> {
     let job = prepare(doc, s, raw, place, opts)?;
-    finish(doc, s, run(&job))
+    let out = run(&job);
+    let palette = out.is_palette();
+    finish(doc, s, out).map(|(d, data)| (d, data, palette))
 }
 
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
 // little-endian u32 sizes, then the data. Malformed input decodes to None.
 
-const JOB_TAG: [u8; 3] = *b"QJ4";
+const JOB_TAG: [u8; 3] = *b"QJ5";
 
 fn put(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
@@ -1340,12 +1485,14 @@ impl Job {
             out.push(p.quality);
             out.push(p.min_quality);
             out.extend_from_slice(&p.ssim.to_le_bytes());
+            out.extend_from_slice(&p.psnr.to_le_bytes());
             out.extend_from_slice(&p.keep_below.to_le_bytes());
             out.push(
                 u8::from(p.gray)
                     | u8::from(p.lossless) << 1
                     | u8::from(p.table.is_some()) << 2
-                    | u8::from(p.scan.is_some()) << 3,
+                    | u8::from(p.scan.is_some()) << 3
+                    | u8::from(p.line_art) << 4,
             );
             for v in p.decode {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1415,9 +1562,10 @@ impl Job {
             let quality = r.byte()?;
             let min_quality = r.byte()?;
             let ssim = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+            let psnr = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let flags = r.byte()?;
-            if flags > 15 {
+            if flags > 31 {
                 return None;
             }
             let mut decode = NO_DECODE;
@@ -1458,6 +1606,8 @@ impl Job {
                 decode,
                 table,
                 scan,
+                psnr,
+                line_art: flags & 16 != 0,
             })
         };
         let job = match kind {
@@ -1488,6 +1638,13 @@ impl Job {
 }
 
 impl Outcome {
+    /// A palette (D137) replaces the image only when smaller than the
+    /// original as the save writes it: compress may deflate the original
+    /// harder than its input was, and harder than the palette's level 6.
+    pub(crate) fn is_palette(&self) -> bool {
+        matches!(self, Outcome::Indexed { .. })
+    }
+
     /// Serialize for the trip back from a worker ([`Outcome::decode`]).
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1519,6 +1676,20 @@ impl Outcome {
                 put(&mut out, *w);
                 put(&mut out, *h);
                 out.extend_from_slice(levels);
+                out.extend_from_slice(data);
+            }
+            Outcome::Indexed {
+                w,
+                h,
+                bpc,
+                lookup,
+                data,
+            } => {
+                out.push(6);
+                for n in [*w, *h, *bpc, lookup.len()] {
+                    put(&mut out, n);
+                }
+                out.extend_from_slice(lookup);
                 out.extend_from_slice(data);
             }
         }
@@ -1560,6 +1731,20 @@ impl Outcome {
                     w,
                     h,
                     levels,
+                    data: r.0.to_vec(),
+                }
+            }
+            6 => {
+                let (w, h, bpc) = (r.size()?, r.size()?, r.size()?);
+                if !matches!(bpc, 1 | 2 | 4 | 8) {
+                    return None;
+                }
+                let lookup = r.bytes()?;
+                Outcome::Indexed {
+                    w,
+                    h,
+                    bpc,
+                    lookup,
                     data: r.0.to_vec(),
                 }
             }
@@ -2153,6 +2338,8 @@ mod tests {
             decode: NO_DECODE,
             table: None,
             scan: None,
+            psnr: 0,
+            line_art: false,
         }
     }
 
@@ -2264,6 +2451,15 @@ mod tests {
                 keep_below: 100,
                 data: vec![0xF0],
             },
+            Job::Raw(
+                Pixels {
+                    psnr: 400,
+                    line_art: true,
+                    ..pixels()
+                },
+                None,
+                px.clone(),
+            ),
         ];
         for job in &jobs {
             let bytes = job.encode();
@@ -2298,10 +2494,29 @@ mod tests {
                 levels: [12, 240],
                 data: vec![2; 5],
             },
+            Outcome::Indexed {
+                w: 9,
+                h: 2,
+                bpc: 4,
+                lookup: vec![1, 2, 3, 4, 5, 6],
+                data: vec![3; 7],
+            },
         ] {
             assert_eq!(Outcome::decode(&out.encode()), Some(out));
         }
         assert_eq!(Outcome::decode(&[7]), None);
+        // An Indexed outcome with a bit depth images can't have.
+        let mut bad = Outcome::Indexed {
+            w: 1,
+            h: 1,
+            bpc: 3,
+            lookup: vec![0; 3],
+            data: vec![0],
+        }
+        .encode();
+        assert_eq!(Outcome::decode(&bad), None);
+        bad.truncate(10);
+        assert_eq!(Outcome::decode(&bad), None);
     }
 
     /// A 640×480 page of text-like strokes: ink 20 and paper 235, each
