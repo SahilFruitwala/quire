@@ -1788,6 +1788,7 @@ impl Document {
     /// and for repaired files whose save rebuilds the page tree (those are
     /// saved single-threaded).
     pub fn image_jobs(&self, opts: &ImageOptions) -> Vec<ImageJob> {
+        let _op = self.operation();
         if let Ok(tree) = self.page_tree()
             && (tree.recovered || tree.placeholders > 0)
         {

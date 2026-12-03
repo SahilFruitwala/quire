@@ -2,7 +2,7 @@ import "./dispose-polyfill.js";
 import rawInit from "./quire.js";
 import { markReady } from "./api.js";
 
-export { Pdf, Drawing, QuireError, merge, compress, compressAsync, imagesToPdf, version, looksLikePdf, webCryptoSigner,
+export { Pdf, Drawing, QuireError, merge, compress, compressAsync, compressToTarget, compressToTargetAsync, targetLadder, imagesToPdf, version, looksLikePdf, webCryptoSigner,
   registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps,
   registerCodecs, clearCodecs,

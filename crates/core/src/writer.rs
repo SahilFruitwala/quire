@@ -115,6 +115,7 @@ impl Document {
         sink: &mut dyn Sink,
         images: Option<&HashMap<ObjId, Vec<u8>>>,
     ) -> Result<u64> {
+        let _op = self.operation();
         if opts.incremental {
             if opts.encrypt.is_some() {
                 return Err(Error::new(

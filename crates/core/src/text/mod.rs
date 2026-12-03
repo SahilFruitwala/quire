@@ -245,6 +245,7 @@ impl TextPage {
 impl Document {
     /// The text of page `index` (0-based); see [`crate::text`].
     pub fn page_text(&self, index: usize, opts: &TextOptions) -> Result<TextPage> {
+        let _op = self.operation();
         // One page from the cached tree: `pages()` would clone them all.
         let page = self.page_tree()?.pages.get(index).cloned().ok_or_else(|| {
             crate::error::Error::new(

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D19 merge validation harness. Runs every tier-A and tier-B file through the
-// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }, { bilevel: true }, an SSIM target or palettes) and checks each output with qpdf,
+// JS binding (Pdf.open -> Pdf.merge -> save, plus save({ compress: true }) and save({ compress: true, images: true }), and with images: { grayscale: true }, { bilevel: true }, an SSIM target or palettes, and saveToTarget) and checks each output with qpdf,
 // pdf.js (strict, no xref recovery), page count, per-page text and a
 // same-renderer raster diff (pixelmatch). Exit 1 on any gating failure.
 //
@@ -432,6 +432,21 @@ async function runFile(f) {
         if (problem) fail(`palette: ${problem}`);
       } catch (e) {
         fail(`palette: ${e.code ?? ""} ${e.message}`);
+      }
+      // D141: a save to half the lossless size is valid, keeps the pages
+      // and text, stays within D23's mean difference, fits when it says
+      // so, and when nothing fits is no larger than lossless compress.
+      try {
+        const lossless = r.images?.lossless ?? pdf.save({ compress: true }).length;
+        const target = Math.max(1, Math.floor(lossless / 2));
+        const t = pdf.saveToTarget(target);
+        r.target = { lossless, target, size: t.bytes.length, fit: t.fit, step: t.step, tries: t.tries };
+        if (t.fit && t.bytes.length > target) fail(`target: fit but ${t.bytes.length} bytes > ${target}`);
+        if (!t.fit && t.bytes.length > lossless) fail(`target: ${t.bytes.length} bytes > lossless ${lossless}`);
+        const problem = await checkOutput(t.bytes, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        if (problem) fail(`target (step ${t.step}): ${problem}`);
+      } catch (e) {
+        fail(`target: ${e.code ?? ""} ${e.message}`);
       }
     } finally {
       await pdoc.loadingTask.destroy();

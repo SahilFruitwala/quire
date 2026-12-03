@@ -626,7 +626,7 @@ Quire repairs damaged files where it can and reports what it fixed in `pdf.warni
 Pdf.open(bytes, { limits: { maxFileSize: 2 ** 30, maxDecodedPerDocument: 4 * 2 ** 30 } });
 ```
 
-The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`.
+The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`. Despite its name, `maxDecodedPerDocument` counts each operation (a save, render or text extraction) on its own, so repeated saves of one document give the same output.
 
 ## Performance
 

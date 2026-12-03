@@ -126,6 +126,32 @@ pub fn clear_fonts() {
     FONTS.with(|f| *f.borrow_mut() = FontSet::new());
 }
 
+/// The lossy steps of a save to a target size (#109, D141), as JSON in
+/// the JS API's units: `images` options (SSIM 0-1, PSNR in dB, `bilevel`
+/// a dpi or false) and `trimVectors`.
+#[wasm_bindgen(js_name = targetLadderJson)]
+pub fn target_ladder_json() -> String {
+    let mut s = String::from("[");
+    for (i, st) in quire_pdf::TARGET_LADDER.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let im = &st.images;
+        s.push_str(&format!(
+            "{{\"images\":{{\"quality\":{},\"maxDpi\":{},\"minQuality\":{},\"minSsim\":{},\"minPalettePsnr\":{},\"bilevel\":{}}},\"trimVectors\":{}}}",
+            im.quality,
+            im.max_dpi.map_or("null".to_owned(), |v| v.to_string()),
+            im.min_quality,
+            im.min_ssim.map_or("null".to_owned(), |v| (f64::from(v) / 1000.0).to_string()),
+            im.min_palette_psnr.map_or("null".to_owned(), |v| (f64::from(v) / 10.0).to_string()),
+            im.bilevel.map_or("false".to_owned(), |v| v.to_string()),
+            st.trim_vectors,
+        ));
+    }
+    s.push(']');
+    s
+}
+
 /// The slots holding a registered font, as a JSON array of names.
 #[wasm_bindgen(js_name = fontSlotsJson)]
 pub fn font_slots_json() -> String {

@@ -1431,3 +1431,111 @@ fn ccitt_is_kept_only_when_the_whole_object_is_smaller() {
         );
     }
 }
+
+#[test]
+fn repeated_saves_of_one_document_give_the_same_output() {
+    // Each save gets the whole decode budget (D140, #209): with room for
+    // one decode of the image, the second save used to keep it as it was.
+    let px = photo(600, 400, 3);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let doc = Document::open(
+        pdf(dict, &flate(&px), 144.0, 96.0, false),
+        OpenOptions {
+            limits: quire_pdf::Limits {
+                max_total_decoded: (px.len() + px.len() / 2) as u64,
+                ..quire_pdf::Limits::default()
+            },
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let opts = SaveOptions {
+        compress: true,
+        images: Some(ImageOptions::default()),
+        ..SaveOptions::default()
+    };
+    let first = doc.save(&opts).unwrap();
+    doc.render_page(0, &RenderOptions::default()).unwrap();
+    let second = doc.save(&opts).unwrap();
+    assert!(
+        first == second,
+        "{} then {} bytes",
+        first.len(),
+        second.len()
+    );
+    assert!(first.len() < px.len() / 4, "{}", first.len());
+}
+
+#[test]
+fn save_to_target_keeps_the_gentlest_step_that_fits() {
+    use quire_pdf::{TargetOptions, TargetResult};
+    let px = photo(1200, 800, 3);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 1200 /Height 800 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let doc = Document::open(
+        pdf(dict, &flate(&px), 144.0, 96.0, false),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let lossless = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap()
+        .len() as u64;
+    let to = |target: u64, grayscale: bool| -> TargetResult {
+        let r = doc
+            .save_to_target(&TargetOptions {
+                target,
+                grayscale,
+                ..TargetOptions::default()
+            })
+            .unwrap();
+        let strict = OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            Document::open(r.bytes.clone(), strict)
+                .unwrap()
+                .pages()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(r.tries <= 4);
+        r
+    };
+    let r = to(lossless, false);
+    assert_eq!(
+        (r.step, r.fit, r.tries, r.bytes.len() as u64),
+        (0, true, 1, lossless)
+    );
+    // Half the lossless size: some lossy step fits, and the step before it
+    // (if lossy) does not.
+    let r = to(lossless / 2, false);
+    assert!(
+        r.fit && r.step >= 1 && r.bytes.len() as u64 <= lossless / 2,
+        "{r:?}"
+    );
+    // Too small for anything: the smallest output, not fitting.
+    let r = to(100, false);
+    assert!(!r.fit && r.step == 5, "{}", r.step);
+    // Grayscale: every try is gray, so the image ends up DeviceGray.
+    let r = to(lossless, true);
+    assert!(r.fit && r.step == 1, "{}", r.step);
+    let (d, _) = decode_stream(&Document::open(r.bytes, OpenOptions::default()).unwrap());
+    assert!(is_device_gray(&d));
+    // Incremental is refused.
+    assert!(
+        doc.save_to_target(&TargetOptions {
+            target: lossless,
+            save: SaveOptions {
+                incremental: true,
+                ..SaveOptions::default()
+            },
+            ..TargetOptions::default()
+        })
+        .is_err()
+    );
+}

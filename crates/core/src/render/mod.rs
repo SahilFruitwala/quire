@@ -334,6 +334,7 @@ impl Document {
         opts: &RenderOptions,
         cache: &mut RenderCache,
     ) -> Result<Pixmap> {
+        let _op = self.operation();
         let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
         if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
             cache.clear();
