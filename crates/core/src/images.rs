@@ -1123,7 +1123,9 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         let at = |q| encode_gray_jpeg(pixels, w, h, q, table.map(|t| coarser(&t, q)).as_ref());
         by_ssim(p, pixels, w, h, 1, &at)?
     } else {
-        by_ssim(p, pixels, w, h, comps, &|q| encode_jpeg(pixels, w, h, comps, q))?
+        by_ssim(p, pixels, w, h, comps, &|q| {
+            encode_jpeg(pixels, w, h, comps, q)
+        })?
     };
     if gray
         && resized
@@ -1830,7 +1832,10 @@ fn ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
     for (ba, bb) in a.chunks_exact(band).zip(b.chunks_exact(band)) {
         sums.fill([0.0; 5]);
         for (ra, rb) in ba.chunks_exact(w).zip(bb.chunks_exact(w)) {
-            for (s, (ca, cb)) in sums.iter_mut().zip(ra.chunks_exact(8).zip(rb.chunks_exact(8))) {
+            for (s, (ca, cb)) in sums
+                .iter_mut()
+                .zip(ra.as_chunks::<8>().0.iter().zip(rb.as_chunks::<8>().0))
+            {
                 for (&x, &y) in ca.iter().zip(cb) {
                     let (x, y) = (f64::from(x), f64::from(y));
                     let [sx, sy, sxx, syy, sxy] = s;
@@ -2154,7 +2159,9 @@ mod tests {
     #[test]
     fn ssim_is_one_for_equal_images_and_falls_with_noise() {
         let (w, h) = (64, 48);
-        let img: Vec<u8> = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 2) as u8).collect();
+        let img: Vec<u8> = (0..w * h)
+            .map(|i| ((i % w) * 3 + (i / w) * 2) as u8)
+            .collect();
         assert!((ssim(&img, &img, w, h) - 1.0).abs() < 1e-9);
         let noisy: Vec<u8> = img
             .iter()
@@ -2172,7 +2179,9 @@ mod tests {
     fn ssim_search_bisects_within_its_range() {
         let (w, h) = (96, 64);
         let px: Vec<u8> = (0..w * h * 3)
-            .map(|i| (128.0 + 60.0 * ((i / 3 % w) as f64 * 0.1).sin() + ((i * 7919) % 9) as f64) as u8)
+            .map(|i| {
+                (128.0 + 60.0 * ((i / 3 % w) as f64 * 0.1).sin() + ((i * 7919) % 9) as f64) as u8
+            })
             .collect();
         let p = Pixels {
             w,
@@ -2201,13 +2210,21 @@ mod tests {
             .copied()
             .find(|&q| encode_jpeg(&px, w, h, 3, q).as_ref() == Some(&out))
             .unwrap();
-        let got = ssim(&to_gray(&px, 3, &NO_DECODE), &decode_jpeg_luma(&out, w, h).unwrap(), w, h);
+        let got = ssim(
+            &to_gray(&px, 3, &NO_DECODE),
+            &decode_jpeg_luma(&out, w, h).unwrap(),
+            w,
+            h,
+        );
         assert!(got >= 0.95 && q < 90, "quality {q}, SSIM {got}");
         // Without a target, one encode at `quality`.
         calls.borrow_mut().clear();
         let fixed = Pixels { ssim: 0, ..p };
-        assert_eq!(by_ssim(&fixed, &px, w, h, 3, &encode), encode_jpeg(&px, w, h, 3, 90));
-        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(
+            by_ssim(&fixed, &px, w, h, 3, &encode),
+            encode_jpeg(&px, w, h, 3, 90)
+        );
+        assert_eq!(*calls.borrow(), [90]);
     }
 
     #[test]

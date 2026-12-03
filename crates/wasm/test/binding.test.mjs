@@ -1438,3 +1438,52 @@ test("images.bilevel stores black-and-white scans as 1-bit (D135)", async () => 
   assert.deepEqual(pdf.save({ images: { bilevel: false } }), plain);
   for (const bilevel of ["yes", 0, -1, 1.5]) throwsCode(() => pdf.save({ images: { bilevel } }), "invalid-argument");
 });
+
+function photoPng(w, h) {
+  const raw = Buffer.alloc(h * (1 + 3 * w));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      for (let c = 0; c < 3; c++) {
+        const v = 128 + 60 * Math.sin(x * 0.05) + 40 * Math.cos(y * 0.07 + c) + (((y * w + x) * 7919 + c) % 13) - 6;
+        raw[y * (1 + 3 * w) + 1 + 3 * x + c] = Math.max(0, Math.min(255, Math.round(v)));
+      }
+    }
+  }
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return new Uint8Array(Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+test("images.minSsim picks each JPEG's quality by similarity (D136)", async () => {
+  const { bytes } = imagesToPdf([photoPng(600, 400)], { dpi: 150 });
+  using pdf = Pdf.open(bytes);
+  const fixed = pdf.save({ images: { quality: 90 } });
+  const opts = { images: { quality: 90, minQuality: 30, minSsim: 0.955 } };
+  const picked = pdf.save(opts);
+  assert.ok(picked.length < fixed.length * 0.85, `${picked.length} vs ${fixed.length}`);
+  // It still looks the same: within D23's mean difference.
+  using again = Pdf.open(picked, { strict: true });
+  const a = pdf.renderPage(0, { format: "gray" }).data;
+  const b = again.renderPage(0, { format: "gray" }).data;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i]);
+  assert.ok(diff / a.length < 6, `mean difference ${diff / a.length}`);
+  // One-shot compress and workers agree; a target no copy reaches is
+  // `quality`, and null is off.
+  assert.deepEqual(compress(bytes, opts).bytes, pdf.save({ compress: true, ...opts }));
+  assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), picked);
+  assert.deepEqual(pdf.save({ images: { quality: 90, minSsim: 1 } }), fixed);
+  assert.deepEqual(pdf.save({ images: { quality: 90, minSsim: null } }), fixed);
+  for (const minSsim of ["0.9", 0, -0.5, 1.5, NaN]) throwsCode(() => pdf.save({ images: { minSsim } }), "invalid-argument");
+  for (const minQuality of [0, 101, 1.5, "30"]) throwsCode(() => pdf.save({ images: { minSsim: 0.9, minQuality } }), "invalid-argument");
+});

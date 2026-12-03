@@ -958,8 +958,13 @@ fn mean_ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
                 }
             }
             let (ma, mb) = (sa / 64.0, sb / 64.0);
-            let (va, vb, cov) = ((saa - sa * ma) / 63.0, (sbb - sb * mb) / 63.0, (sab - sa * mb) / 63.0);
-            total += (2.0 * ma * mb + c1) * (2.0 * cov + c2) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            let (va, vb, cov) = (
+                (saa - sa * ma) / 63.0,
+                (sbb - sb * mb) / 63.0,
+                (sab - sa * mb) / 63.0,
+            );
+            total += (2.0 * ma * mb + c1) * (2.0 * cov + c2)
+                / ((ma * ma + mb * mb + c1) * (va + vb + c2));
             n += 1.0;
         }
     }
@@ -969,13 +974,20 @@ fn mean_ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
 /// The luma of the saved image's JPEG, decoded to RGB.
 fn jpeg_luma(doc: &Document) -> Vec<u8> {
     let (d, enc) = raw_stream(doc);
-    assert_eq!(d.get(b"Filter").and_then(Object::as_name), Some(&b"DCTDecode"[..]));
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"DCTDecode"[..])
+    );
     let opts = zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
     let rgb = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(enc), opts)
         .decode()
         .unwrap();
-    rgb.chunks_exact(3).map(|p| luma(p[0], p[1], p[2])).collect()
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[r, g, b]| luma(r, g, b))
+        .collect()
 }
 
 /// The only image's dictionary and stored (still encoded) bytes.
@@ -1015,7 +1027,12 @@ fn min_ssim_picks_the_lowest_quality_that_stays_similar() {
         };
         let (fixed_len, _) = save_lossy(input.clone(), fixed);
         let (len, doc) = save_lossy(input, ssim_target(955, 30, 90));
-        let want: Vec<u8> = px.chunks_exact(3).map(|p| luma(p[0], p[1], p[2])).collect();
+        let want: Vec<u8> = px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| luma(r, g, b))
+            .collect();
         let got = mean_ssim(&want, &jpeg_luma(&doc), 600, 400);
         assert!(got >= 0.955, "mean SSIM {got}");
         len as f64 / fixed_len as f64
@@ -1064,7 +1081,8 @@ fn min_ssim_works_with_grayscale_jpegs_and_on_workers() {
     let dict = "<< /Type /XObject /Subtype /Image /Width 800 /Height 600 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
     // 800 px over 2 in = 400 dpi -> 150 dpi = 300 px; and at its own size.
     for (w_pt, max_dpi) in [(144.0, Some(150)), (144.0, None)] {
-        let doc = Document::open(pdf(dict, &jpeg, w_pt, 108.0, false), OpenOptions::default()).unwrap();
+        let doc =
+            Document::open(pdf(dict, &jpeg, w_pt, 108.0, false), OpenOptions::default()).unwrap();
         for grayscale in [false, true] {
             let io = ImageOptions {
                 grayscale,
