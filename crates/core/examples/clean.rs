@@ -5,7 +5,12 @@
 //! The harness (`tests/harness/clean.mjs`) compares the two in pdf.js.
 use quire_pdf::{Document, OpenOptions, SaveOptions};
 
-fn run(input: &str, base: &str, cleaned: &str, trim: bool) -> Result<(usize, usize, f64, f64), String> {
+fn run(
+    input: &str,
+    base: &str,
+    cleaned: &str,
+    trim: bool,
+) -> Result<(usize, usize, f64, f64), String> {
     let data = std::fs::read(input).map_err(|e| e.to_string())?;
     let doc = Document::open(data, OpenOptions::default()).map_err(|e| e.to_string())?;
     let mut opts = SaveOptions {
@@ -22,7 +27,12 @@ fn run(input: &str, base: &str, cleaned: &str, trim: bool) -> Result<(usize, usi
     let tb = t.elapsed();
     std::fs::write(base, &a).map_err(|e| e.to_string())?;
     std::fs::write(cleaned, &b).map_err(|e| e.to_string())?;
-    Ok((a.len(), b.len(), ta.as_secs_f64() * 1e3, tb.as_secs_f64() * 1e3))
+    Ok((
+        a.len(),
+        b.len(),
+        ta.as_secs_f64() * 1e3,
+        tb.as_secs_f64() * 1e3,
+    ))
 }
 
 fn main() {

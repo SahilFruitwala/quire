@@ -267,7 +267,7 @@ fn type3_patterns_masks_and_appearances_count() {
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [13 0 R] \
          /Resources << /Font << /T3 5 0 R /F9 12 0 R >> /XObject << /Im 7 0 R /Im2 15 0 R >> \
          /Pattern << /P0 8 0 R >> /ExtGState << /G0 9 0 R /G1 16 0 R >> /Shading << /Sh 11 0 R >> \
-         /ColorSpace << /CS0 [/Indexed /DeviceRGB 0 <000000>] /CS1 /DeviceRGB >> \
+         /ColorSpace << /CS0 [/Indexed /DeviceRGB 0 <000000>] /CS1 /DeviceRGB /DefaultRGB /DeviceRGB >> \
          /Properties << /MC0 << >> /MC1 << >> >> >> /Contents 4 0 R >>".into(),
         st("", "/Pattern cs /P0 scn 0 0 9 9 re f /G0 gs /CS0 cs BT /T3 1 Tf (a) Tj ET /OC /MC0 BDC EMC"),
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] >>".into(),
@@ -289,7 +289,7 @@ fn type3_patterns_masks_and_appearances_count() {
     assert_eq!(names(&out, 0, "Pattern"), ["P0"]);
     assert_eq!(names(&out, 0, "Shading"), ["Sh"]);
     assert_eq!(names(&out, 0, "ExtGState"), ["G0"]);
-    assert_eq!(names(&out, 0, "ColorSpace"), ["CS0"]);
+    assert_eq!(names(&out, 0, "ColorSpace"), ["CS0", "DefaultRGB"]);
     assert_eq!(names(&out, 0, "Properties"), ["MC0"]);
     // The appearance keeps its own font, which the page doesn't draw.
     assert!(holds(&out, "Courier"));

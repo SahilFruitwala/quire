@@ -8,7 +8,8 @@
 //! (`Q`, `ET`, `EMC`, `EX`, a `BT` inside a text object). Too many operands
 //! keep the last ones, as readers use them. What the content leaves open is
 //! closed at its end. Redundant operations go too: `q Q` and `BT ET` with
-//! nothing between, and paths ended with `n` that set no clip. A page whose
+//! nothing between, paths ended with `n` that set no clip, and `Tf` where
+//! no text is shown in the font it sets (followed through `q` and `Q`). A page whose
 //! streams another page also uses, or one of whose streams can't be decoded,
 //! is left as it is.
 //!
@@ -17,7 +18,9 @@
 //! inline image's colour space) are collected from pages, the form XObjects,
 //! tiling patterns, soft masks and Type 3 fonts they draw, and annotation
 //! appearances. Content without its own `/Resources` counts towards the
-//! resources it inherits. A resource dictionary, or a category dictionary
+//! resources it inherits. `DefaultGray`, `DefaultRGB` and `DefaultCMYK`
+//! colour spaces are always kept: they replace the device colour spaces
+//! without being named. A resource dictionary, or a category dictionary
 //! such as `/Font`, keeps only the names its users draw. One that is an
 //! indirect object is changed in place, and only when every reference to it
 //! in the file comes from a stream whose names were all read; otherwise it
@@ -339,7 +342,13 @@ impl<'a> Cleaner<'a> {
     }
 
     fn record(&mut self, loc: Loc, holder: ObjId, used: &Used) {
-        self.usage.entry(loc).or_default().merge(used);
+        let u = self.usage.entry(loc).or_default();
+        u.merge(used);
+        // Used without being named: they stand in for the device colour
+        // spaces everywhere in the content.
+        for n in [&b"DefaultGray"[..], b"DefaultRGB", b"DefaultCMYK"] {
+            u.add(COLORSPACE, n);
+        }
         if let Loc::Ref(r) = loc {
             self.holders.entry(r).or_default().insert(holder);
         }
@@ -945,19 +954,62 @@ pub(crate) fn sanitize(ops: Vec<Op>) -> (Vec<Op>, bool) {
     for _ in 0..compat {
         out.push(Op::new(b"EX", vec![]));
     }
-    // What was opened only to be closed at the end.
-    loop {
-        let n = out.len();
-        let pair = (
-            out.get(n.wrapping_sub(2)).map(Op::operator),
-            out.get(n.wrapping_sub(1)).map(Op::operator),
-        );
-        if !matches!(pair, (Some(b"q"), Some(b"Q")) | (Some(b"BT"), Some(b"ET"))) {
-            break;
+    drop_unused_fonts(&mut out);
+    // `q Q` and `BT ET` left empty by that, or opened only to be closed at
+    // the end.
+    let mut squeezed: Vec<Op> = Vec::with_capacity(out.len());
+    for op in out {
+        let pair = match op.operator() {
+            b"Q" => Some(&b"q"[..]),
+            b"ET" => Some(&b"BT"[..]),
+            _ => None,
+        };
+        if pair.is_some() && squeezed.last().map(Op::operator) == pair {
+            squeezed.pop();
+            continue;
         }
-        out.truncate(n.saturating_sub(2));
+        squeezed.push(op);
     }
-    (out, fixed)
+    (squeezed, fixed)
+}
+
+/// Drop each `Tf` whose font no text is shown in: the font is part of the
+/// graphics state, so it is followed through `q` and `Q` (not reset by
+/// `BT` or `ET`). Its size only matters to text shown in it.
+fn drop_unused_fonts(ops: &mut Vec<Op>) {
+    let mut current: Option<usize> = None;
+    let mut saved: Vec<Option<usize>> = Vec::new();
+    let mut used = vec![false; ops.len()];
+    let mut any = false;
+    for (i, op) in ops.iter().enumerate() {
+        match op.operator() {
+            b"Tf" => {
+                current = Some(i);
+                any = true;
+            }
+            b"q" => saved.push(current),
+            b"Q" => {
+                if let Some(c) = saved.pop() {
+                    current = c;
+                }
+            }
+            b"Tj" | b"TJ" | b"'" | b"\"" => {
+                if let Some(slot) = current.and_then(|c| used.get_mut(c)) {
+                    *slot = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut i = 0usize;
+    ops.retain(|op| {
+        let keep = op.operator() != b"Tf" || used.get(i).copied().unwrap_or(true);
+        i = i.saturating_add(1);
+        keep
+    });
 }
 
 #[cfg(test)]
@@ -984,7 +1036,7 @@ mod tests {
 
     #[test]
     fn balances_and_closes() {
-        let (s, fixed) = run("Q q 1 w BT /F1 9 Tf ET ET /P BMC");
+        let (s, fixed) = run("Q q 1 w BT /F1 9 Tf (a) Tj ET ET /P BMC");
         assert!(fixed);
         let ops: Vec<_> = s.split_whitespace().collect();
         assert_eq!(ops.first(), Some(&"q"));
@@ -998,6 +1050,15 @@ mod tests {
         assert!(!fixed);
         assert!(!s.contains("5 5 re") && s.contains("9 9 re W n"), "{s}");
         assert!(!s.contains("BT"), "{s}");
+    }
+
+    #[test]
+    fn fonts_no_text_uses_go() {
+        let (s, fixed) = run(
+            "BT /F2 10 Tf ET q BT /F1 9 Tf ET Q BT /F3 8 Tf ET q BT /F4 7 Tf ET Q BT (x) Tj ET",
+        );
+        assert!(!fixed);
+        assert_eq!(s, "BT /F3 8 Tf ET BT (x) Tj ET");
     }
 
     #[test]
