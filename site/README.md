@@ -30,5 +30,5 @@ The only external request is the Inter font from Google Fonts. Without it the pa
 ## Notes
 
 - The theme toggle (auto, light, dark) stores the choice in `localStorage` under `quire-theme`.
-- Every number comes from a benchmark of filemite's MuPDF code against Quire 1.0.0 (Node 26, macOS), plus the project's decision log. Size and start-up were updated for Quire 1.25.0, and a 1.0.0 → 1.25.0 benchmark (`tests/harness/bench.mjs`, Node 22, Linux) is listed in the caveats. The page lists the caveats.
+- Numbers come from a benchmark of Quire 1.25.0 against MuPDF 1.28.6 (official npm package, used as a black box) on Node 22, Linux: 1,000 real-world PDFs from the tier-C set and a synthetic 272 MB scan. The lossy and 1-bit scan rows are still from the earlier Quire 1.0.0 vs filemite run. The page lists the caveats.
 - Before launch, add a canonical URL and an `og:image` to `index.html` once you know the domain.
