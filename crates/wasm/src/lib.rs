@@ -1996,6 +1996,7 @@ impl RawPdf {
             subset_fonts,
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
+            grayscale_content: content & 4 != 0,
             ..SaveOptions::default()
         };
         let results: std::collections::HashMap<_, _> = jobs
@@ -2023,8 +2024,8 @@ impl RawPdf {
     /// `min_ssim` (thousandths, 0 off) picks each JPEG's quality from
     /// `min_quality` to `image_quality` by similarity (D136);
     /// `min_palette_psnr` (tenths of a dB, 0 off) offers images a palette
-    /// (D137); `content` flags trim vector precision (1, D133) and clean
-    /// (2, D142). Returns the size.
+    /// (D137); `content` flags trim vector precision (1, D133), clean
+    /// (2, D142) and gray content colours (4, D146). Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -2064,6 +2065,7 @@ impl RawPdf {
             subset_fonts,
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
+            grayscale_content: content & 4 != 0,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {

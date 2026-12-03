@@ -58,7 +58,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password", "format"];
-const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "encrypt"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "encrypt"];
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
@@ -183,10 +183,23 @@ function saveArg(opts) {
   // clean: sanitize and combine page content, drop unused resources (#141, D142).
   const clean = opts?.clean ?? false;
   if (typeof clean !== "boolean") throw invalid("clean must be a boolean");
-  // Passed on as flags: 1 trims vectors, 2 cleans.
-  const content = (trim ? 1 : 0) | (clean ? 2 : 0);
-  const images = opts?.images ?? false;
-  if (incremental && (compress || images !== false || trim || clean)) throw invalid("incremental cannot be combined with compress, images, trimVectors or clean");
+  // grayscaleContent: text, vector, shading and annotation colours to gray
+  // (#207, D146). grayscale: that and images.grayscale (D134) together.
+  const grayContent = opts?.grayscaleContent ?? false;
+  if (typeof grayContent !== "boolean") throw invalid("grayscaleContent must be a boolean");
+  const grayAll = opts?.grayscale ?? false;
+  if (typeof grayAll !== "boolean") throw invalid("grayscale must be a boolean");
+  // Passed on as flags: 1 trims vectors, 2 cleans, 4 turns content gray.
+  const content = (trim ? 1 : 0) | (clean ? 2 : 0) | (grayContent || grayAll ? 4 : 0);
+  let images = opts?.images ?? false;
+  if (grayAll) {
+    if (images !== false && images !== true && (typeof images !== "object" || images === null)) {
+      throw invalid("images must be a boolean or { quality?, maxDpi?, grayscale?, bilevel?, minSsim?, minQuality?, minPalettePsnr? }");
+    }
+    if (typeof images === "object" && images.grayscale === false) throw invalid("grayscale cannot be combined with images.grayscale false");
+    images = typeof images === "object" ? { ...images, grayscale: true } : { grayscale: true };
+  }
+  if (incremental && (compress || images !== false || trim || clean || content & 4)) throw invalid("incremental cannot be combined with compress, images, trimVectors, clean, grayscaleContent or grayscale");
   if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
   if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, content, false, 0, 0, 30, 0];
   if (images !== true && (typeof images !== "object" || images === null)) {
@@ -1674,9 +1687,9 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, encrypt, trimVectors, clean, bookmarks, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined
-    ? undefined : { xref, compress, images, encrypt, trimVectors, clean };
+  const { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, bookmarks, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined && grayscaleContent === undefined && grayscale === undefined
+    ? undefined : { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks"], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -1714,9 +1727,9 @@ export function merge(inputs, opts) {
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, clean, level, recompressFlate, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "level", "recompressFlate"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, level, recompressFlate, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1732,9 +1745,9 @@ export function compress(data, opts) {
  */
 export async function compressAsync(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate", "workers"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, clean, level, recompressFlate, workers, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "level", "recompressFlate", "workers"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, level, recompressFlate, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1766,7 +1779,8 @@ function targetPlan(target, opts, keys) {
   if (typeof grayscale !== "boolean") throw invalid("grayscale must be a boolean");
   const steps = targetLadder();
   const options = (step) => {
-    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, clean, encrypt };
+    // grayscale converts content colours too (D146).
+    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, clean, grayscaleContent: grayscale, encrypt };
     const s = steps[step - 1];
     if (s) {
       o.images = { ...s.images, grayscale };
@@ -1923,9 +1937,9 @@ async function runJobs(jobs, n) {
 /** One-shot images → PDF: build, save, free. Options: images options plus save options. */
 export function imagesToPdf(images, opts) {
   guard();
-  const { xref, compress, images: img, encrypt, trimVectors, clean, ...rest } = opts ?? {};
+  const { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale, ...rest } = opts ?? {};
   if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
-  const saveOpts = { xref, compress, images: img, encrypt, trimVectors, clean };
+  const saveOpts = { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale };
   saveArg(saveOpts);
   const pdf = Pdf.fromImages(images, rest);
   try {

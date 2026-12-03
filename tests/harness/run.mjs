@@ -398,6 +398,17 @@ async function runFile(f) {
       } catch (e) {
         fail(`grayscale: ${e.code ?? ""} ${e.message}`);
       }
+      // D146: grayscale (content and images) gives a valid file with the
+      // same pages and text, and pages as bright as before (gray.mjs checks
+      // content alone more tightly and measures the colour left).
+      try {
+        const out = pdf.save({ compress: true, grayscale: true });
+        r.grayAll = { gray: r.gray?.gray, all: out.length };
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray");
+        if (problem) fail(`grayscale all: ${problem}`);
+      } catch (e) {
+        fail(`grayscale all: ${e.code ?? ""} ${e.message}`);
+      }
       // D135: bilevel gives a valid file with the same pages and text,
       // pages within D23's mean difference, and never a larger file than
       // the lossy save without it.
