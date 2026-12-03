@@ -1998,5 +1998,22 @@ Decided 2026-12-03, at the owner's request. Amends D129 ("the nightly tier-C run
   - A G4 or bilevel image is kept only when its whole object, dictionary included, is smaller than the original as the save writes it, as D137 does for palettes. On small image masks `/DecodeParms` outweighed the bytes G4 saved: 0000347.pdf came out 345 bytes larger than lossless compress.
   - Lossy pages are compared on renders averaged over 3x3 pixels (mean at most 6), and the raw mean must stay at most 10. Full-page text scans downsampled to 150 dpi alias differently at the harness's 0.5 scale: 0000101.pdf measured 7.65 raw, 3.6 averaged and 4.0 raw at scale 2, with no shift (5 files). The raw limit still fails a 1-pixel shift, which measures 13.5 on that page.
 
+## D139 — Split of tagged files: structure index
+Decided 2026-12-03. Amends D34 (how pruning runs, not what it keeps).
+- **Problem:** splitting page by page (one `merge` per page, the documented way) walked a tagged source's whole structure tree and read its whole `/ParentTree` on every call. On tier C, split took 3.35 × MuPDF 1.28.6's time in total (20.7 s against 6.2 s on 984 files of up to 200 pages), and the ten worst files, all tagged, made up 62% of the gap: 0000174.pdf (136 pages, 18,831 elements, about 30 kept per page) took 2,823 ms against 38 ms.
+- **Index:** on a document's second merge, one walk records, for each structure element, every `/Pg` in its subtree and whether the pruner may keep it as weak (an empty `/K`, or a `/K` that is one such element), and reads the `/ParentTree`. It is cached on the document beside the page tree and cleared with it on every edit. The first merge doesn't build it: a single merge (extract, odd pages) would pay for the walk twice.
+- **Skipping:** with the index, the pruner returns "dropped" for an element without visiting it when none of its pages is kept, it can't be weak, and the page it inherits isn't kept. Every page check under it would fail, so D34's rules drop it anyway. Skipped elements are not memoised; the copier turns a reference to any indexed element the pruner didn't see into null, as it did for pruned ones.
+- **Fallback:** if the walk meets a cycle, the depth limit or the element limit, page sets may be incomplete, and nothing is skipped.
+- **Results** (WASM, Node 22, Linux; old and new builds interleaved in one process):
+  - Split on tier C: 19.7 s → 9.2 s (0.47 ×). Against MuPDF it goes from 3.35 × to about 1.4 × in total, median 1.12 × per file. 0000174.pdf: 2,823 → 228 ms; natively its merges take 3,133 → about 140 ms.
+  - Extract (through `deletePages` and through one `merge`): unchanged within noise (0.99 ×).
+  - What is left on the worst files is mostly copying the kept elements and saving. On 0000459.pdf it is a 233 KB malformed `/Info` (an unterminated string) that every page carries; MuPDF's repair drops it.
+- **Output is unchanged:** every one-page split, first-half merge and whole-document merge of tier B, the generated corpus and tier C (1,280 files) is byte-identical to before.
+- **WASM:** the core grows from 2,180,384 to 2,195,639 bytes (+15.3 KB), within D130's 2.5 MiB.
+- **Weighed and rejected:**
+  - **A dedicated split API** that walks the document once: a new API for what `merge` can do, and other per-page callers (extract each chapter) would not gain.
+  - **`HashMap` for the index:** the sorted list and binary search do the same job without hashing code in the WASM, as for the object cache in `Document`.
+- **Check:** a Rust test splits a tagged document page by page twice (first merge without the index, later ones with it). Each page keeps only its own elements and a content-free one beside them, and an annotation's reference to another page's element becomes null. It passes on the old code too.
+
 ## Open — Package license
 Deferred. Until decided: repo stays private, no outside contributions accepted (keeps 100% copyright ownership so any license remains possible).

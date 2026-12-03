@@ -720,6 +720,9 @@ pub(crate) struct Copier<'s> {
     struct_elems: BTreeSet<ObjId>,
     /// New `/StructParent` keys for annotations (D34).
     struct_parent: BTreeMap<ObjId, i64>,
+    /// The source's structure index (D139): its elements not in
+    /// `struct_elems` were skipped by the pruner, and are dropped.
+    struct_index: Option<std::sync::Arc<structure::Index>>,
 }
 
 impl<'s> Copier<'s> {
@@ -739,6 +742,7 @@ impl<'s> Copier<'s> {
             fields: BTreeSet::new(),
             struct_elems: BTreeSet::new(),
             struct_parent: BTreeMap::new(),
+            struct_index: None,
         }
     }
 
@@ -879,7 +883,13 @@ impl<'s> Copier<'s> {
         if let Some(p) = self.page_map.get(&id) {
             return Ok(Object::Ref(*p));
         }
-        if self.tree_nodes.contains(&id) || self.blocked.contains(&id) {
+        if self.tree_nodes.contains(&id)
+            || self.blocked.contains(&id)
+            || self
+                .struct_index
+                .as_ref()
+                .is_some_and(|ix| ix.has(id) && !self.struct_elems.contains(&id))
+        {
             return Ok(Object::Null);
         }
         if let Some(n) = self.map.get(&id) {
