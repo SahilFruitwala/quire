@@ -146,6 +146,10 @@ async function pageInfo(doc, i, cache, annotationMode = 1) {
   const pixels = context.getImageData(0, 0, w, h).data;
   const info = { text, w, h, pixels, view: page.view.join(","), rotate: page.rotate };
   page.cleanup();
+  // pdf.js keeps decoded images in per-document caches that page.cleanup()
+  // leaves alone; on long image-heavy files (C/0000849.pdf) they filled a
+  // 2 GB heap. Clearing them once the heap is large keeps renders the same.
+  if (process.memoryUsage().heapUsed > 512 * 1024 ** 2) await doc.cleanup();
   cache?.set(key, info);
   return info;
 }
@@ -310,7 +314,9 @@ async function runFile(f) {
           using m = Pdf.merge(inputs);
           if (m.pageCount !== sources.length) { fail(`${name}: page count ${m.pageCount}, expected ${sources.length}`); continue; }
           out = m.save();
-          if (m.warnings.some((w) => w.code === "dropped-acroform")) mode = 0;
+          // Merge also removes the "signed" appearance of signed fields on
+          // purpose (cleared-signatures, D33).
+          if (m.warnings.some((w) => w.code === "dropped-acroform" || w.code === "cleared-signatures")) mode = 0;
         } catch (e) {
           fail(`${name}: ${e.code ?? ""} ${e.message}`);
           continue;

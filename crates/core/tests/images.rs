@@ -1379,3 +1379,55 @@ fn palette_works_for_cmyk_and_on_workers() {
         assert_eq!(doc.save_with_images(&opts, &results).unwrap(), single);
     }
 }
+
+#[test]
+fn ccitt_is_kept_only_when_the_whole_object_is_smaller() {
+    // Small image masks, where G4 saves a few bytes of data but adds
+    // /DecodeParms: the original stays (tier-C 0000347.pdf grew by 345
+    // bytes over its masks before).
+    let (w, h) = (24usize, 18usize);
+    let stride = w.div_ceil(8);
+    for stripes in [false, true] {
+        let mut bits = vec![0xFFu8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ink = if stripes {
+                    (x + y) % 11 < 3
+                } else {
+                    x > w / 3 && x < w / 2
+                };
+                if ink {
+                    bits[y * stride + x / 8] &= !(0x80 >> (x % 8));
+                }
+            }
+        }
+        let dict = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ImageMask true /Filter /FlateDecode"
+        );
+        let doc = Document::open(
+            pdf(&dict, &flate(&bits), 72.0, 72.0, false),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        let save = |images| {
+            doc.save(&SaveOptions {
+                compress: true,
+                images,
+                ..SaveOptions::default()
+            })
+            .unwrap()
+        };
+        let (lossless, lossy) = (save(None), save(Some(ImageOptions::default())));
+        assert!(
+            lossy.len() <= lossless.len(),
+            "{} > {}",
+            lossy.len(),
+            lossless.len()
+        );
+        let (d, _) = decode_stream(&Document::open(lossy, OpenOptions::default()).unwrap());
+        assert_eq!(
+            d.get(b"Filter").and_then(Object::as_name),
+            Some(&b"FlateDecode"[..])
+        );
+    }
+}

@@ -185,8 +185,8 @@ impl Document {
                     let lossy = match (&opts.images, placements.get(&id), images) {
                         (Some(_), Some(_), Some(done)) => done.get(&id).and_then(|out| {
                             let out = crate::images::Outcome::decode(out)?;
-                            let palette = out.is_palette();
-                            crate::images::finish(self, s, out).map(|(d, b)| (d, b, palette))
+                            let whole = out.checked_whole();
+                            crate::images::finish(self, s, out).map(|(d, b)| (d, b, whole))
                         }),
                         (Some(io), Some(place), None) => self
                             .raw(s)
@@ -195,17 +195,19 @@ impl Document {
                         _ => None,
                     };
                     let (dict, data) = match (lossy, trimmed.get(&id)) {
-                        (Some((mut dict, data, palette)), _) => {
+                        (Some((mut dict, data, whole)), _) => {
                             dict.insert(Name::from("Length"), int(data.len()));
-                            // A palette must beat the original as written
-                            // here, not only as read (D137).
-                            let plain = match palette {
+                            // A palette or CCITT image must beat the
+                            // original as written here, dictionary and all,
+                            // not only its data as read (D137).
+                            let plain = match whole {
                                 true => {
                                     Some(self.prepare_stream(s, level, opts.recompress_flate)?)
                                 }
                                 false => None,
                             };
-                            // Dictionary included: its lookup table is in it.
+                            // Dictionary included: a lookup table or
+                            // /DecodeParms is in it.
                             let size = |d: &Dict, n: usize| {
                                 let mut b = Vec::new();
                                 write_object(&mut b, &Object::Dict(d.clone()));
