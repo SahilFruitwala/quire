@@ -11,7 +11,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 
 | Area | Capabilities |
 |---|---|
-| Formats | Opens PDF, comic book archives (CBZ, CBT) and images (JPEG, PNG, BMP, GIF, TIFF, WebP) as documents, one page per image, which render, extract and save as PDF |
+| Formats | Opens PDF, comic book archives (CBZ, CBT) and images (JPEG, PNG, BMP, GIF, TIFF, and WebP with the optional codecs module) as documents, one page per image, which render, extract and save as PDF |
 | Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages, insert blank pages, copy pages in from another document or within one, set page boxes, resize pages with their content, N-up |
 | Writing | Images → PDF (JPEG, PNG, BMP, GIF, TIFF, WebP), place images, write text (standard fonts, or embedded TrueType fonts subset to the glyphs used; Latin, Greek, Cyrillic, CJK), draw paths, images and text with clipping and transparency, on existing or new pages, create, fill and reset form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |

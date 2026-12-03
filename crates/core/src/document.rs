@@ -43,6 +43,9 @@ pub struct OpenOptions {
     /// CID → Unicode maps for Adobe character collections, for fonts that
     /// have no `/ToUnicode` (#125, D107). Empty by default.
     pub cid_maps: crate::unicode::CidMaps,
+    /// Decoders for image formats opened as documents (#143, D145): WebP.
+    /// Defaults to those built in ([`Codecs::builtin`](crate::Codecs)).
+    pub codecs: crate::codecs::Codecs,
 }
 
 /// An open PDF document.

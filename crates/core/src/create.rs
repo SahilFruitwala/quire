@@ -10,6 +10,7 @@
 //! BMP, GIF, TIFF and WebP (#143, D145) are read by `crate::formats`; a
 //! multi-page TIFF gives one page per image.
 
+use crate::codecs::Codecs;
 use crate::document::{Document, OpenOptions};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::flate::{deflate_zlib, inflate_capped};
@@ -88,11 +89,12 @@ pub fn images_to_pdf(
         ));
     }
     let max = open.limits.max_stream_decoded;
+    let codecs = open.codecs.clone();
     let mut out = Document::empty(open);
     let mut leaves = Vec::with_capacity(images.len());
     for (i, data) in images.iter().enumerate() {
         let n = i.saturating_add(1);
-        let imgs = read_all(data, max)
+        let imgs = read_all(data, max, &codecs)
             .map_err(|e| Error::new(e.kind, format!("image {n}: {}", e.message())))?;
         for img in imgs {
             leaves.push(page(&mut out, img, opts)?);
@@ -118,7 +120,7 @@ pub(crate) fn read(data: &[u8], max: u64) -> Result<Image> {
 
 /// Every image in `data`: one for JPEG, PNG, BMP, GIF (its first frame)
 /// and WebP (likewise), one per page for TIFF.
-pub(crate) fn read_all(data: &[u8], max: u64) -> Result<Vec<Image>> {
+pub(crate) fn read_all(data: &[u8], max: u64, codecs: &Codecs) -> Result<Vec<Image>> {
     use crate::formats::{bmp, gif, tiff, webp};
     if data.starts_with(&[0xFF, 0xD8]) || data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(vec![read(data, max)?])
@@ -129,7 +131,7 @@ pub(crate) fn read_all(data: &[u8], max: u64) -> Result<Vec<Image>> {
     } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         tiff::read(data, max)
     } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-        Ok(vec![webp::read(data, max)?])
+        Ok(vec![webp::read(data, max, codecs)?])
     } else {
         Err(Error::new(
             ErrorKind::Unsupported,

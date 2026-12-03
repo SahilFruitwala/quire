@@ -40,6 +40,8 @@ thread_local! {
     /// Whether a JPEG 2000 decoder from the codecs module is registered
     /// (D113).
     static JPX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a WebP decoder from the codecs module is registered (D145).
+    static WEBP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // The codecs module's decoders, registered on the JS side
@@ -52,6 +54,9 @@ extern "C" {
     /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
     #[wasm_bindgen(js_name = jpxDecode)]
     fn js_jpx(data: &[u8], palette: bool, scale: u32) -> Option<Vec<u8>>;
+    /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
+    #[wasm_bindgen(js_name = webpDecode)]
+    fn js_webp(data: &[u8], max: f64) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -66,9 +71,21 @@ pub fn set_jpx_codec(on: bool) {
     JPX.with(|j| j.set(on));
 }
 
-/// The codecs to render with: the registered module's, if any.
+/// Whether opens use the registered codecs module's WebP decoder.
+#[wasm_bindgen(js_name = setWebpCodec)]
+pub fn set_webp_codec(on: bool) {
+    WEBP.with(|j| j.set(on));
+}
+
+/// The codecs to open and render with: the registered module's, if any.
 fn codecs() -> Codecs {
     let mut c = Codecs::none();
+    if WEBP.with(std::cell::Cell::get) {
+        // `max` as f64: exact up to 2^53, far past any limit.
+        #[allow(clippy::cast_precision_loss)]
+        let f = |data: &[u8], max: u64| JpxImage::from_bytes(&js_webp(data, max as f64)?);
+        c = c.with_webp(f);
+    }
     if JPX.with(std::cell::Cell::get) {
         c = c.with_jpx(|data, opts| {
             let scale = u32::try_from(opts.scale).unwrap_or(1);
@@ -210,6 +227,7 @@ impl RawPdf {
             limits,
             password,
             cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
+            codecs: codecs(),
         };
         let format = match format.as_deref() {
             None | Some("auto") => formats::detect(&data),
@@ -274,6 +292,7 @@ impl RawPdf {
         let opts = OpenOptions {
             strict,
             limits: build_limits(limits.as_deref())?,
+            codecs: codecs(),
             ..OpenOptions::default()
         };
         let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)

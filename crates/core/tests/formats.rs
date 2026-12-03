@@ -150,3 +150,39 @@ fn archives_without_images_fail() {
     let e = open_as(b"not an image", Format::Image, OpenOptions::default()).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unsupported);
 }
+
+#[test]
+fn webp_needs_a_decoder() {
+    use quire_pdf::Codecs;
+    let without = OpenOptions {
+        codecs: Codecs::default().without_webp(),
+        ..OpenOptions::default()
+    };
+    let e = open(data("lossless.webp"), without.clone()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    // In an archive, a WebP page is an unreadable member like any other.
+    let doc = open(data("comic.cbz"), without).unwrap();
+    assert_eq!(doc.pages().unwrap().len(), 3);
+    // A decoder supplied by the caller is used, and what it returns is
+    // checked against the file's size.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&calls);
+    let codecs = Codecs::none().with_webp(move |_, _| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(quire_pdf::JpxImage {
+            width: 2,
+            height: 1,
+            channels: 3,
+            alpha: false,
+            space: quire_pdf::JpxSpace::Rgb,
+            data: vec![255, 0, 0, 0, 0, 255],
+        })
+    });
+    let opts = OpenOptions {
+        codecs,
+        ..OpenOptions::default()
+    };
+    let doc = open(data("lossless.webp"), opts).unwrap();
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

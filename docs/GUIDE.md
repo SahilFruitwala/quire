@@ -27,7 +27,7 @@ npm install @sahilfruitwala/quire
 npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
 # optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
 npm install @sahilfruitwala/quire-cmaps
-# optional image decoders: JBIG2 and JPEG 2000 (see "Render")
+# optional image decoders: JBIG2 and JPEG 2000 (see "Render"), WebP (see "Comic books and images")
 npm install @sahilfruitwala/quire-codecs
 ```
 
@@ -193,9 +193,11 @@ await writeFile("vol1.pdf", comic.save());
 
 Pages are sized as `fromImages` sizes them (the image at its resolution, 96 dpi when it states none). Archive members are taken in name order with case ignored and numbers compared as numbers (`p2` before `p10`); only image files count, and hidden files and `__MACOSX` are skipped. A member that isn't a readable image is skipped with warning `unreadable-image` (an error with `strict`). A GIF or animated WebP gives its first frame. The result is an ordinary document: render it, extract it, edit it and save it as PDF.
 
+WebP needs the optional codecs module, which also draws JBIG2 and JPEG 2000 images: `registerCodecs(await loadCodecs())` with `loadCodecs` from `@sahilfruitwala/quire-codecs`. Without it, WebP files throw `unsupported`, and WebP pages of an archive are skipped with `unreadable-image`.
+
 ### Images to PDF
 
-JPEGs are embedded as-is (EXIF orientation honoured); PNG alpha becomes a soft mask. BMP, GIF (first frame), TIFF (a page per image; single-strip JPEG and Group 4 TIFFs embedded as-is) and WebP (first frame) are decoded, with alpha as a soft mask.
+JPEGs are embedded as-is (EXIF orientation honoured); PNG alpha becomes a soft mask. BMP, GIF (first frame), TIFF (a page per image; single-strip JPEG and Group 4 TIFFs embedded as-is) and WebP (first frame, with the codecs module) are decoded, with alpha as a soft mask.
 
 ```js
 const pdf = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")], {
@@ -564,7 +566,7 @@ import { loadCodecs } from "@sahilfruitwala/quire-codecs";
 registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()` undoes it
 ```
 
-In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2` and `jpx` Cargo features, both on by default. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
+In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
 Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses Huffman coding, halftones or refinement regions isn't decoded yet (none of the 15 JBIG2 files in our 1,000-file web sample does).
 

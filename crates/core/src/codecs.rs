@@ -65,6 +65,12 @@ impl JpxOptions {
     };
 }
 
+/// A WebP decoder (#143, D145): the file and the most bytes its pixels may
+/// take to the image (RGB, with alpha if it has any; the first frame of an
+/// animation) as a [`JpxImage`] in `JpxSpace::Rgb`, `None` when it can't be
+/// decoded or is too large.
+pub type WebpDecoder = dyn Fn(&[u8], u64) -> Option<JpxImage> + Send + Sync;
+
 /// A JPEG 2000 decoder: the data (a JP2 file or a bare codestream) to the
 /// image, `None` when it can't be decoded.
 pub type JpxDecoder = dyn Fn(&[u8], &JpxOptions) -> Option<JpxImage> + Send + Sync;
@@ -127,13 +133,22 @@ impl JpxImage {
     }
 }
 
-/// The optional image decoders a render may use. The default is every
-/// decoder built into this crate: JBIG2 with the `jbig2` feature and JPEG
-/// 2000 with `jpx` (both on by default). Cheap to clone.
+/// Decode a WebP file with `codecs`' WebP decoder: for the codecs module,
+/// which hands the image to another WASM module (D145).
+pub fn decode_webp(codecs: &Codecs, data: &[u8], max: u64) -> Option<JpxImage> {
+    codecs.webp(data, max)
+}
+
+/// The optional image decoders a render (JBIG2, JPEG 2000) or an open
+/// (WebP, through [`OpenOptions::codecs`](crate::OpenOptions)) may use.
+/// The default is every decoder built into this crate: JBIG2 with the
+/// `jbig2` feature, JPEG 2000 with `jpx` and WebP with `webp` (all on by
+/// default). Cheap to clone.
 #[derive(Clone)]
 pub struct Codecs {
     jbig2: Option<Arc<Jbig2Decoder>>,
     jpx: Option<Arc<JpxDecoder>>,
+    webp: Option<Arc<WebpDecoder>>,
 }
 
 impl Codecs {
@@ -142,6 +157,7 @@ impl Codecs {
         Codecs {
             jbig2: None,
             jpx: None,
+            webp: None,
         }
     }
 
@@ -168,7 +184,16 @@ impl Codecs {
         };
         #[cfg(not(feature = "jpx"))]
         let jpx = None;
-        Codecs { jbig2, jpx }
+        #[cfg(feature = "webp")]
+        let webp: Option<Arc<WebpDecoder>> = {
+            static WEBP: std::sync::OnceLock<Arc<WebpDecoder>> = std::sync::OnceLock::new();
+            Some(Arc::clone(WEBP.get_or_init(|| {
+                Arc::new(|data: &[u8], max: u64| crate::formats::webp::decode(data, max))
+            })))
+        };
+        #[cfg(not(feature = "webp"))]
+        let webp = None;
+        Codecs { jbig2, jpx, webp }
     }
 
     /// Use `f` for JBIG2 data, in place of any other.
@@ -201,6 +226,30 @@ impl Codecs {
         self
     }
 
+    /// Use `f` for WebP files, in place of any other.
+    pub fn with_webp(
+        mut self,
+        f: impl Fn(&[u8], u64) -> Option<JpxImage> + Send + Sync + 'static,
+    ) -> Codecs {
+        self.webp = Some(Arc::new(f));
+        self
+    }
+
+    /// Refuse WebP files (`unsupported`).
+    pub fn without_webp(mut self) -> Codecs {
+        self.webp = None;
+        self
+    }
+
+    /// Whether a WebP decoder is set.
+    pub fn has_webp(&self) -> bool {
+        self.webp.is_some()
+    }
+
+    pub(crate) fn webp(&self, data: &[u8], max: u64) -> Option<JpxImage> {
+        self.webp.as_ref().and_then(|f| f(data, max))
+    }
+
     /// Whether a JPEG 2000 decoder is set.
     pub fn has_jpx(&self) -> bool {
         self.jpx.is_some()
@@ -231,6 +280,7 @@ impl fmt::Debug for Codecs {
         f.debug_struct("Codecs")
             .field("jbig2", &self.jbig2.is_some())
             .field("jpx", &self.jpx.is_some())
+            .field("webp", &self.webp.is_some())
             .finish()
     }
 }
@@ -248,7 +298,12 @@ impl PartialEq for Codecs {
             (None, None) => true,
             _ => false,
         };
-        jbig2 && jpx
+        let webp = match (&self.webp, &other.webp) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        jbig2 && jpx && webp
     }
 }
 

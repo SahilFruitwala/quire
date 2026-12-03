@@ -3,7 +3,7 @@ import {
   RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, detectFormat as rawDetect, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
-  setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec,
+  setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
@@ -2010,14 +2010,19 @@ export function registerCodecs(codecs) {
   setCodecs(codecs);
   rawSetJbig2Codec(true);
   rawSetJpxCodec(typeof codecs.jpx === "function");
+  rawSetWebpCodec(typeof codecs.webp === "function");
 }
 
-/** Stop using registered codecs: JBIG2 and JPEG 2000 images are left blank again. */
+/**
+ * Stop using registered codecs: JBIG2 and JPEG 2000 images are left blank
+ * again, and WebP files are refused.
+ */
 export function clearCodecs() {
   guard();
   setCodecs(null);
   rawSetJbig2Codec(false);
   rawSetJpxCodec(false);
+  rawSetWebpCodec(false);
 }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 export function detectFormat(bytes) { guard(); return rawDetect(toBytes(bytes)); }

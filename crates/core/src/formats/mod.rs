@@ -79,13 +79,14 @@ pub fn open_as(data: &[u8], format: Format, opts: OpenOptions) -> Result<Documen
         return Document::open(data.to_vec(), opts);
     }
     let max = opts.limits.max_stream_decoded;
+    let codecs = opts.codecs.clone();
     let total_max = opts.limits.max_total_decoded;
     let mut doc = Document::empty(opts);
     let iopts = ImagesOptions::default();
     let mut leaves = Vec::new();
     match format {
         Format::Image | Format::Pdf => {
-            for img in read_all(data, max)? {
+            for img in read_all(data, max, &codecs)? {
                 leaves.push(page(&mut doc, img, &iopts)?);
             }
         }
@@ -118,7 +119,7 @@ pub fn open_as(data: &[u8], format: Format, opts: OpenOptions) -> Result<Documen
                             "archive is larger than the total decode limit",
                         ));
                     }
-                    read_all(&d, max)
+                    read_all(&d, max, &codecs)
                 });
                 match imgs {
                     Ok(imgs) => {

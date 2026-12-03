@@ -2145,7 +2145,7 @@ Decided 2026-12-03, at the owner's request. Amends D129.
 - **Tests run before the PR:** `scripts/ci-local.sh rust wasm` (and `fuzz`), as D129 already asks. Nothing on GitHub checks a change any more, so a PR that skipped the local run can release broken code; fix forward with a new PR.
 
 ## D145 — CBZ, CBT and image files as documents (#143)
-Decided 2026-12-03, at the owner's request: WebP through `image-webp`, built first and recorded after. It completes the input side of #147, which lists PDF, CBZ and images as inputs.
+Decided 2026-12-03, at the owner's request: WebP through `image-webp`, built first and recorded after, then WebP moved to the optional codecs module once its size was measured. It completes the input side of #147, which lists PDF, CBZ and images as inputs.
 - **API:**
   - Rust: `quire_pdf::formats::{detect, open, open_as, Format}`. `Document::open` stays PDF only.
   - JS: `Pdf.open(data, { format })`, with format `"auto"` (default), `"pdf"`, `"cbz"`, `"cbt"` or `"image"`, and `detectFormat(bytes)`.
@@ -2167,16 +2167,17 @@ Decided 2026-12-03, at the owner's request: WebP through `image-webp`, built fir
     - Colour: bilevel and gray (`WhiteIsZero` inverted), RGB, palette, CMYK, and YCbCr through JPEG. An extra sample marked as alpha becomes a soft mask. 16-bit samples keep their high byte, as D27 does for PNG.
     - Passed through: a single-strip Group 4 image as `CCITTFaxDecode` (`BlackIs1` for `BlackIsZero`, since fax data codes white runs as 0 bits, as in libtiff) and a single-strip JPEG image as `DCTDecode`.
     - Not read: BigTIFF, old-style JPEG, floating-point samples, CIE Lab and uncompressed YCbCr.
-  - **WebP:** `image-webp` 0.2.5 (MIT or Apache-2.0, `forbid(unsafe_code)`, two small dependencies) decodes lossy, lossless and the first frame of an animation. Alpha becomes a soft mask, and the EXIF orientation is applied as for JPEG. Its memory limit is set to `max_stream_decoded`.
+  - **WebP:** `image-webp` 0.2.5 (MIT or Apache-2.0, `forbid(unsafe_code)`, two small dependencies) decodes lossy, lossless and the first frame of an animation. Alpha becomes a soft mask, and the EXIF orientation (read by Quire from the `EXIF` chunk) is applied as for JPEG. Its memory limit is set to `max_stream_decoded`.
+  - **Where WebP lives:** as JBIG2 and JPEG 2000 do (D68, D112, D113). The decoder is a `Codecs` slot (`with_webp`, `without_webp`), built in behind the `webp` feature (on by default), and `OpenOptions` gains `codecs` to carry it, since WebP is decoded when a document is opened, not when it's drawn. The WASM core leaves the feature out. `registerCodecs` with the codecs module's `webp` turns it on; without it, WebP files fail with `unsupported`, and WebP members of an archive are unreadable members.
 - **LZW fix (found here):** `LZWDecode` widened its codes one step late: `>` where the encoder's table, one entry ahead of the decoder's, calls for `>=`. Every stream past 511 table entries went wrong: an LZW PDF written by ImageMagick stopped after 290 of 2,553 bytes, and so did every LZW TIFF. The spec's example is too short to reach the switch, and the corpus gates passed before and after the fix (tier A/B: 203 pass, 0 fail). `tests/data/images/lzw.pdf` is the regression test.
-- **Size (WASM core):**
-  - 2,459,586 bytes, up from 2,269,797 after D143 (+185.3 KiB) and inside D130's 2.5 MiB with 161,854 bytes to spare.
-  - `image-webp` is 132,932 bytes of that, measured by building with the WebP reader stubbed out (2,326,654). The readers, archives and detection are the other 56,857.
-  - WebP could move to the optional codecs module as JBIG2 and JPEG 2000 did (D68, D112, D113), if the room is needed.
+- **Size:**
+  - **Built into the core first:** 2,459,586 bytes, +189,789 over D143's 2,269,797. `image-webp` was 132,932 of that, which left 161,854 bytes under D130's 2.5 MiB.
+  - **After the move:** the core is 2,329,388 bytes (+59,591 over D143; 292,052 to spare) for the readers, archives and detection. The codecs module grows from 257,376 to 399,779 bytes (+142,403) for WebP.
 - **Checks:**
   - **Fixtures:** `scripts/gen-image-fixtures.py` writes 31 images and two archives with Pillow and ImageMagick as black-box encoders, each image next to the pixels Pillow decodes from it.
   - **Unit tests:** every fixture matches Pillow, exactly for lossless files and within a tolerance for JPEG and lossy WebP (`formats::fixtures`). Also: the passed-through filters, an RLE4 bitmap built by hand, the limit, BigTIFF and truncated files refused without panics, LZW past 511 entries, natural order, member filtering and detection.
   - **Integration (`tests/formats.rs`):** detection, CBZ reading order and its `unreadable-image` warning, CBT with a long name, strict mode, image documents rendering and saving to files that reopen strictly, a PDF opening the same through `formats::open`, per-image and total limits, and empty archives.
-  - **JS (`formats.test.mjs`):** `detectFormat`, CBZ open, render and save, every format's page count, forced formats, and `imagesToPdf` with the new formats.
+  - **Decoders:** WebP refused without a decoder (and an archive member skipped), and a caller's decoder used and its output checked.
+  - **JS (`formats.test.mjs`):** WebP refused before `registerCodecs` and after `clearCodecs`, read in between; `detectFormat`, CBZ open, render and save, every format's page count, forced formats, and `imagesToPdf` with the new formats.
   - `scripts/ci-local.sh rust wasm` passes, with the clean gate (D142) now in it and in `ci.yml`.
 - **Fuzzing:** a `formats` target opens its input as ZIP, TAR and image. A document that opens must have pages, save, and reopen strictly with the same page count. Its first run found a TIFF of zero height reaching `clamp(1, 0)`, which now fails as `syntax` (`fuzz-zero-height.tif`). After the fix: about 694,000 runs in 600 s on 4 workers, no failures. The fuzz seeds now include the image fixtures.

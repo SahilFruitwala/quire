@@ -11,6 +11,7 @@
 )]
 
 use crate::ccitt::{self, FaxParams};
+use crate::codecs::Codecs;
 use crate::create::{Image, read_all};
 use crate::flate::inflate_capped;
 use crate::object::{Dict, Object};
@@ -131,7 +132,7 @@ fn fixtures_match_pillow() {
         );
         let data = std::fs::read(dir().join(file)).unwrap();
         let want = std::fs::read(dir().join(expect)).unwrap();
-        let imgs = match read_all(&data, 1 << 28) {
+        let imgs = match read_all(&data, 1 << 28, &Codecs::default()) {
             Ok(v) => v,
             Err(e) => {
                 failures.push(format!("{file}: {e}"));
@@ -183,7 +184,9 @@ fn fixtures_match_pillow() {
 fn passes_through() {
     for (file, filter) in [("bw-g4.tif", "CCITTFaxDecode"), ("jpeg.tif", "DCTDecode")] {
         let data = std::fs::read(dir().join(file)).unwrap();
-        let img = read_all(&data, 1 << 28).unwrap().remove(0);
+        let img = read_all(&data, 1 << 28, &Codecs::default())
+            .unwrap()
+            .remove(0);
         assert_eq!(
             name_of(&img.dict, "Filter"),
             Some(filter.as_bytes()),
@@ -214,7 +217,9 @@ fn rle4_and_bottom_up_skips() {
     bmp.extend_from_slice(&[0; 20]);
     bmp.extend_from_slice(&pal);
     bmp.extend_from_slice(&pixels);
-    let img = read_all(&bmp, 1 << 20).unwrap().remove(0);
+    let img = read_all(&bmp, 1 << 20, &Codecs::default())
+        .unwrap()
+        .remove(0);
     let idx = inflate_capped(&img.data, 100).0;
     assert_eq!(idx, [0, 0, 0, 0, 1, 2, 1, 2]);
 }
@@ -224,21 +229,30 @@ fn refuses_and_limits() {
     use crate::error::ErrorKind;
     let data = std::fs::read(dir().join("rgb24.bmp")).unwrap();
     assert!(matches!(
-        read_all(&data, 100).err().unwrap().kind,
+        read_all(&data, 100, &Codecs::default()).err().unwrap().kind,
         ErrorKind::Limit(_)
     ));
     // BigTIFF and truncated headers.
     assert_eq!(
-        read_all(b"II+\0\x08\0\0\0", 1 << 20).err().unwrap().kind,
+        read_all(b"II+\0\x08\0\0\0", 1 << 20, &Codecs::default())
+            .err()
+            .unwrap()
+            .kind,
         ErrorKind::Unsupported
     );
     // Found by the formats fuzz target: a zero height reached `clamp`.
     let d = std::fs::read(dir().join("fuzz-zero-height.tif")).unwrap();
-    assert_eq!(read_all(&d, 1 << 20).err().unwrap().kind, ErrorKind::Syntax);
+    assert_eq!(
+        read_all(&d, 1 << 20, &Codecs::default())
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Syntax
+    );
     for f in ["rgb-lzw.tif", "pal.gif", "lossless.webp", "rle8.bmp"] {
         let d = std::fs::read(dir().join(f)).unwrap();
         for cut in [8, 20, 40, d.len() / 2] {
-            let _ = read_all(&d[..cut], 1 << 20); // no panic
+            let _ = read_all(&d[..cut], 1 << 20, &Codecs::default()); // no panic
         }
     }
 }

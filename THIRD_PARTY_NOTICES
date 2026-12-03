@@ -75,7 +75,8 @@ decoding, D113), built without default features (no dependencies)
   https://github.com/LaurenzV/hayro
   License: MIT OR Apache-2.0
 
-image-webp 0.2.5 (crates/core; WebP decoding, D145), built without default
+image-webp 0.2.5 (crates/core behind the `webp` feature, and the optional
+codecs module crates/codecs, @sahilfruitwala/quire-codecs; WebP decoding, D145), built without default
 features, with its dependencies byteorder-lite 0.1 (Unlicense OR MIT) and
 quick-error 2.0 (MIT OR Apache-2.0)
   https://github.com/image-rs/image-webp

@@ -29,3 +29,6 @@ export function jbig2Decode(data, globals) { return call("jbig2", [data, globals
 
 /** @internal JPEG 2000 data to the encoded image (see `Codecs` in api.d.ts), or undefined. */
 export function jpxDecode(data, palette, scale) { return call("jpx", [data, palette, scale]); }
+
+/** @internal A WebP file and the most bytes its pixels may take to the encoded image (as jpx), or undefined. */
+export function webpDecode(data, max) { return call("webp", [data, max]); }

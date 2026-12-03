@@ -1043,11 +1043,18 @@ export interface Codecs {
    * `scale` (1, 2, 4 or 8; default 1): decode at about 1/scale size where the data allows.
    */
   jpx?(data: Uint8Array, palette: boolean, scale?: number): Uint8Array | undefined;
+  /**
+   * A WebP file to the image in `jpx`'s form (3 channels, alpha when the file has it,
+   * colour space 1), or undefined; `max` caps the pixels' bytes (D145).
+   */
+  webp?(data: Uint8Array, max: number): Uint8Array | undefined;
 }
 /**
- * Use the optional codecs module's decoders (D68, D112, D113): pages then
- * draw JBIG2 and JPEG 2000 images, which are otherwise left blank. Applies to every later
- * render in this WASM instance; each worker registers its own.
+ * Use the optional codecs module's decoders (D68, D112, D113, D145): pages then
+ * draw JBIG2 and JPEG 2000 images, which are otherwise left blank, and `Pdf.open`,
+ * `fromImages` and `imagesToPdf` read WebP files, which are otherwise refused with
+ * `unsupported`. Applies to every later render and open in this WASM instance; each
+ * worker registers its own.
  */
 export function registerCodecs(codecs: Codecs): void;
 /** Stop using registered codecs. */

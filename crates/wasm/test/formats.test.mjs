@@ -3,11 +3,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Pdf, QuireError, detectFormat, imagesToPdf } from "../pkg/node.js";
+import { Pdf, QuireError, detectFormat, imagesToPdf, registerCodecs, clearCodecs } from "../pkg/node.js";
+import { loadCodecs } from "../../codecs/pkg/node.js";
 
 const fixture = (name) => readFileSync(new URL(`../../core/tests/data/images/${name}`, import.meta.url));
 const throwsCode = (fn, code) =>
   assert.throws(fn, (e) => e instanceof QuireError && e.code === code, `expected QuireError ${code}`);
+
+// Runs first: the tests after it use the registered codecs module.
+test("WebP needs the codecs module", async () => {
+  throwsCode(() => Pdf.open(fixture("lossless.webp")), "unsupported");
+  throwsCode(() => imagesToPdf([fixture("lossy.webp")]), "unsupported");
+  registerCodecs(await loadCodecs());
+  { using pdf = Pdf.open(fixture("lossless.webp")); assert.equal(pdf.pageCount, 1); }
+  clearCodecs();
+  throwsCode(() => Pdf.open(fixture("lossless.webp")), "unsupported");
+  registerCodecs(await loadCodecs());
+});
 
 test("detectFormat", () => {
   assert.equal(detectFormat(fixture("comic.cbz")), "cbz");
