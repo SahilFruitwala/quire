@@ -443,7 +443,11 @@ impl<'a> Cleaner<'a> {
         if is_font && d.get(b"Subtype").and_then(Object::as_name) != Some(b"Type3") {
             return;
         }
-        if !is_font && !matches!(obj, Object::Stream(_)) {
+        // Only forms (soft masks included) and tiling patterns have content;
+        // an image's data isn't parsed.
+        let form = d.get(b"Subtype").and_then(Object::as_name) == Some(b"Form")
+            || d.get(b"PatternType").and_then(Object::as_integer) == Some(1);
+        if !is_font && !(form && matches!(obj, Object::Stream(_))) {
             return;
         }
         if d.get(b"Resources")
