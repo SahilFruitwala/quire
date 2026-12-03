@@ -48,9 +48,36 @@ pub(crate) fn reduce(px: &[u8], w: usize, h: usize, comps: usize, max_mse: f64) 
     }
     let pixels = w.checked_mul(h)?;
     let px = px.get(..pixels.checked_mul(comps)?)?;
+    // At most 256 colours: those exactly, found in one pass that stops at
+    // the 257th, without sorting or copying every pixel.
+    if let Some(colours) = few_colours(px, comps) {
+        let lookup = colours
+            .iter()
+            .flat_map(|&k| unpack(k).into_iter().take(comps))
+            .collect();
+        let mut last: Option<(u32, u32)> = None;
+        let mut ix = Vec::with_capacity(pixels);
+        for c in px.chunks_exact(comps) {
+            let k = pack(c);
+            let i = match last {
+                Some((lk, li)) if lk == k => li,
+                _ => u32::try_from(colours.binary_search(&k).ok()?).ok()?,
+            };
+            last = Some((k, i));
+            ix.push(i);
+        }
+        return Some(Reduced {
+            lookup,
+            bpc: bits_for(colours.len()),
+            indices: pack_rows(&ix, w, bits_for(colours.len()))?,
+        });
+    }
+    if max_mse <= 0.0 {
+        return None;
+    }
     let mut keys: Vec<u32> = px.chunks_exact(comps).map(pack).collect();
     // Photos are given up on a sample first, before sorting every pixel.
-    if max_mse > 0.0 && pixels > SAMPLE.saturating_mul(2) && !sample_fits(&keys, comps, max_mse) {
+    if pixels > SAMPLE.saturating_mul(2) && !sample_fits(&keys, comps, max_mse) {
         return None;
     }
     let mut keys_sorted = keys.clone();
@@ -58,31 +85,11 @@ pub(crate) fn reduce(px: &[u8], w: usize, h: usize, comps: usize, max_mse: f64) 
     let distinct = histogram(&keys_sorted);
     drop(keys_sorted);
     let samples = pixels.checked_mul(comps)? as f64;
-    let (lookup, of_colour) = if distinct.len() <= MAX_COLOURS {
-        let lookup = distinct
-            .iter()
-            .flat_map(|&(k, _)| unpack(k).into_iter().take(comps))
-            .collect();
-        let of = (0..distinct.len()).map(|i| i as u8).collect::<Vec<u8>>();
-        (lookup, of)
-    } else {
-        if max_mse <= 0.0 {
-            return None;
-        }
-        let items = items_of(&distinct);
-        let (lookup, of, error) = cut(items, comps)?;
-        if error as f64 > max_mse * samples {
-            return None;
-        }
-        (lookup, of)
-    };
-    let colours = lookup.len().checked_div(comps)?;
-    let bpc = match colours {
-        0..=2 => 1,
-        3..=4 => 2,
-        5..=16 => 4,
-        _ => 8,
-    };
+    let (lookup, of_colour, error) = cut(items_of(&distinct), comps)?;
+    if error as f64 > max_mse * samples {
+        return None;
+    }
+    let bpc = bits_for(lookup.len().checked_div(comps)?);
     // Each pixel's colour, by position in the sorted list, to its index.
     for k in &mut keys {
         let at = distinct.binary_search_by_key(k, |&(c, _)| c).ok()?;
@@ -93,6 +100,36 @@ pub(crate) fn reduce(px: &[u8], w: usize, h: usize, comps: usize, max_mse: f64) 
         bpc,
         indices: pack_rows(&keys, w, bpc)?,
     })
+}
+
+/// The pixels' distinct colours in key order, or `None` past 256.
+fn few_colours(px: &[u8], comps: usize) -> Option<Vec<u32>> {
+    let mut set: Vec<u32> = Vec::with_capacity(MAX_COLOURS);
+    let mut last = None;
+    for c in px.chunks_exact(comps) {
+        let k = pack(c);
+        if last == Some(k) {
+            continue;
+        }
+        last = Some(k);
+        if let Err(i) = set.binary_search(&k) {
+            if set.len() >= MAX_COLOURS {
+                return None;
+            }
+            set.insert(i, k);
+        }
+    }
+    Some(set)
+}
+
+/// The fewest bits per index for `colours` entries: 1, 2, 4 or 8.
+fn bits_for(colours: usize) -> usize {
+    match colours {
+        0..=2 => 1,
+        3..=4 => 2,
+        5..=16 => 4,
+        _ => 8,
+    }
 }
 
 /// A pixel's samples, first in the top byte, so keys sort by them in order.
@@ -165,8 +202,9 @@ fn items_of(distinct: &[(u32, u32)]) -> Vec<Item> {
 }
 
 /// Whether a palette cut from every `step`-th pixel (about [`SAMPLE`] of
-/// them) reaches `max_mse` on that sample. It fits the sample at least as
-/// well as the whole image's palette would, so a miss here is a miss.
+/// them) reaches `max_mse` on that sample. A palette cut for the sample
+/// fits it about as well as the whole image's would, so a miss is taken
+/// as a miss; it is a heuristic, as the cut is greedy.
 fn sample_fits(keys: &[u32], comps: usize, max_mse: f64) -> bool {
     let step = keys.len().div_ceil(SAMPLE).max(1);
     let mut sample: Vec<u32> = keys.iter().step_by(step).copied().collect();

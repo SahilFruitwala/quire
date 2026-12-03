@@ -671,9 +671,10 @@ pub(crate) fn prepare(
         decode,
         table: None,
         scan,
-        // Not over a /Decode: an Indexed space's /Decode maps indices.
+        // Not with grayscale (D134 has its own lossless choice), and not
+        // over a /Decode: an Indexed space's /Decode maps indices.
         psnr: match opts.min_palette_psnr {
-            Some(v) if !gray && d.get(b"Decode").is_none() => v.max(1),
+            Some(v) if !opts.grayscale && d.get(b"Decode").is_none() => v.max(1),
             _ => 0,
         },
         line_art: false,
