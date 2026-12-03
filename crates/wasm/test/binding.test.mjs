@@ -1376,3 +1376,65 @@ test("search finds text with quads, and pageText writes HTML (#127)", () => {
   assert.match(html, />Hello World café<\/span>/);
   throwsCode(() => pdf.pageText(0, { format: "pdf" }), "invalid-argument");
 });
+
+/** A w × h 8-bit gray PNG of text-like strokes: ink 25, paper 235, noise. */
+function scanPng(w, h) {
+  let seed = 0x9e3779b9;
+  const rnd = (n) => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n; };
+  const px = new Uint8Array(w * h).fill(235);
+  for (let line = 0; line < Math.floor(h / 36); line++) {
+    for (let x = 30; x + 20 < w; ) {
+      const gw = rnd(9) + 4;
+      for (let y = line * 36 + 8; y < line * 36 + 22; y++) {
+        for (let xx = x - 1; xx <= x + gw; xx++) px[y * w + xx] = xx < x || xx === x + gw ? 235 - 21 * (rnd(9) + 1) : 25;
+      }
+      x += gw + rnd(8) + 4;
+    }
+  }
+  const raw = Buffer.alloc(h * (1 + w));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) raw[y * (1 + w) + 1 + x] = Math.max(0, Math.min(255, px[y * w + x] + rnd(21) - 10));
+  }
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 0;
+  return new Uint8Array(Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+test("images.bilevel stores black-and-white scans as 1-bit (D135)", async () => {
+  const { bytes } = imagesToPdf([scanPng(900, 1200)], { dpi: 300 });
+  using pdf = Pdf.open(bytes);
+  const latin = (b) => Buffer.from(b).toString("latin1");
+  const plain = pdf.save({ images: true });
+  const opts = { images: { bilevel: true } };
+  const scan = pdf.save(opts);
+  assert.match(latin(scan), /\/CCITTFaxDecode/);
+  assert.match(latin(scan), /\/BitsPerComponent\s+1/);
+  assert.doesNotMatch(latin(plain), /\/CCITTFaxDecode/);
+  assert.ok(scan.length * 3 < plain.length, `${scan.length} vs ${plain.length}`);
+  // It renders as the scan did: same brightness, within D23's limit.
+  using again = Pdf.open(scan, { strict: true });
+  const a = pdf.renderPage(0, { format: "gray" }).data;
+  const b = again.renderPage(0, { format: "gray" }).data;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i]);
+  assert.ok(diff / a.length < 6, `mean difference ${diff / a.length}`);
+  // A dpi of 300 is what true means; one-shot compress and workers agree.
+  assert.deepEqual(pdf.save({ images: { bilevel: 300 } }), scan);
+  assert.deepEqual(compress(bytes, opts).bytes, pdf.save({ compress: true, ...opts }));
+  assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), scan);
+  // Drawn at 300 dpi, 1-bit at 150 dpi halves the pixels each way.
+  assert.match(latin(pdf.save({ images: { bilevel: 150 } })), /\/Width\s+450/);
+  // Off by default, and validated.
+  assert.deepEqual(pdf.save({ images: { bilevel: false } }), plain);
+  for (const bilevel of ["yes", 0, -1, 1.5]) throwsCode(() => pdf.save({ images: { bilevel } }), "invalid-argument");
+});

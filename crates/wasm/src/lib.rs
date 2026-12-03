@@ -1856,11 +1856,18 @@ impl RawPdf {
     /// The lossy image work of a save with these image options, as jobs
     /// to run anywhere with [`run_image_job`] (#54).
     #[wasm_bindgen(js_name = imageJobs)]
-    pub fn image_jobs(&self, image_quality: u8, max_dpi: u32, grayscale: bool) -> RawImageJobs {
+    pub fn image_jobs(
+        &self,
+        image_quality: u8,
+        max_dpi: u32,
+        grayscale: bool,
+        bilevel: u32,
+    ) -> RawImageJobs {
         let io = ImageOptions {
             quality: image_quality,
             max_dpi: (max_dpi > 0).then_some(max_dpi),
             grayscale,
+            bilevel: (bilevel > 0).then_some(bilevel),
         };
         let jobs = self.doc.image_jobs(&io);
         let results = vec![None; jobs.len()];
@@ -1883,6 +1890,7 @@ impl RawPdf {
         image_quality: u8,
         max_dpi: u32,
         grayscale: bool,
+        bilevel: u32,
         subset_fonts: bool,
         trim_vectors: bool,
         jobs: &RawImageJobs,
@@ -1899,6 +1907,7 @@ impl RawPdf {
                 quality: image_quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
                 grayscale,
+                bilevel: (bilevel > 0).then_some(bilevel),
             }),
             subset_fonts,
             trim_vectors,
@@ -1924,7 +1933,8 @@ impl RawPdf {
     /// size, then `sink.write(chunk)` in order. Each chunk is a view into
     /// WASM memory, valid only during the call. `image_quality` enables
     /// lossy image recompression (D23); `max_dpi` 0 keeps every image's
-    /// pixel size; `grayscale` converts colour images to gray (D134).
+    /// pixel size; `grayscale` converts colour images to gray (D134);
+    /// `bilevel` (dpi, 0 off) stores black-and-white scans as 1-bit (D135).
     /// Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
@@ -1936,6 +1946,7 @@ impl RawPdf {
         image_quality: Option<u8>,
         max_dpi: u32,
         grayscale: bool,
+        bilevel: u32,
         incremental: bool,
         subset_fonts: bool,
         trim_vectors: bool,
@@ -1952,6 +1963,7 @@ impl RawPdf {
                 quality,
                 max_dpi: (max_dpi > 0).then_some(max_dpi),
                 grayscale,
+                bilevel: (bilevel > 0).then_some(bilevel),
             }),
             incremental,
             subset_fonts,

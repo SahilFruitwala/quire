@@ -205,6 +205,7 @@ pdf.save({ compress: { recompressFlate: false } });   // keep Flate streams as t
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
 pdf.save({ compress: true, images: true });   // same defaults
 pdf.save({ compress: true, images: { grayscale: true } });   // colour images to gray
+pdf.save({ compress: true, images: { bilevel: true } });     // black-and-white scans to 1-bit, 300 dpi
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
@@ -218,7 +219,9 @@ The level trades time for size. On the tier-C corpus (997 web PDFs), level 9 too
 
 `trimVectors` rounds numbers in page content streams (path coordinates, line widths, text positions and kerning) to the fewest decimals that keep what they position within 0.01 pt on the page, through the page's transforms. Relative text moves carry their rounding into the next one, so lines and columns don't drift. Dashed strokes, and strokes with a segment short enough to turn when rounded, are kept exact, and so are colours, `cm` and text spacing. Form XObjects and annotations aren't touched. It pays off on documents written with many decimals (charts, CAD exports, some LaTeX and web-to-PDF output): see D133 for measurements.
 
-Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. With `grayscale` (D134), RGB, CMYK and Indexed images become DeviceGray, and every converted image is written gray even when that isn't smaller. Photos become gray JPEGs. Line art becomes lossless gray. An Indexed image keeps its data and gets a gray palette. Gray follows Rec. 601 luma, and CMYK is converted the way Quire draws it. Text and vector colours are not changed yet, and neither are images the lossy pass leaves alone, such as those drawn only in annotations or patterns. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
+Image data is only replaced when the result is smaller. 1-bit images and masks are re-encoded losslessly as CCITT G4 and never resampled. With `grayscale` (D134), RGB, CMYK and Indexed images become DeviceGray, and every converted image is written gray even when that isn't smaller. Photos become gray JPEGs. Line art becomes lossless gray. An Indexed image keeps its data and gets a gray palette. Gray follows Rec. 601 luma, and CMYK is converted the way Quire draws it. Text and vector colours are not changed yet, and neither are images the lossy pass leaves alone, such as those drawn only in annotations or patterns.
+
+With `bilevel` (D135), gray and colour images that are really black and white, such as scanned text, forms and line drawings, become 1-bit CCITT G4 at up to 300 dpi (or the dpi you pass). That is usually several times smaller than a JPEG and keeps text sharp. Only images drawn at 200 dpi or more with at least 250,000 pixels are considered. An image is converted only when it has almost no colour, its grays sit near one ink and one paper level, no part of it is a gray area, gradient or photo, and the result saves at least 10%. The ink and paper grays are kept, so a scan on off-white paper stays off-white. Strokes lose their anti-aliasing. For large image-heavy files, run the image work on a worker pool (see [Performance](#performance)).
 
 ### Forms
 

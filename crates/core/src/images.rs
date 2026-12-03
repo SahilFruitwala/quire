@@ -34,6 +34,11 @@ pub struct ImageOptions {
     /// Convert the RGB, CMYK and Indexed images this pass handles to
     /// DeviceGray (D134).
     pub grayscale: bool,
+    /// Store gray and colour images that are really black and white
+    /// (scanned text and line drawings) as 1-bit CCITT G4, at no more than
+    /// this resolution (pixels per inch on the page) (D135). `None` leaves
+    /// them to the rest of this pass.
+    pub bilevel: Option<u32>,
 }
 
 impl Default for ImageOptions {
@@ -42,6 +47,7 @@ impl Default for ImageOptions {
             quality: 75,
             max_dpi: Some(150),
             grayscale: false,
+            bilevel: None,
         }
     }
 }
@@ -66,6 +72,9 @@ const MIN_JPEG_SAVING: f64 = 0.10;
 const MIN_FLATE_RATIO: f64 = 0.15;
 /// Form XObject nesting followed when looking for images.
 const MAX_FORM_DEPTH: usize = 12;
+/// Images drawn at less than this resolution are never made 1-bit: too
+/// few pixels per stroke for text to survive thresholding (D135).
+const MIN_SCAN_DPI: f64 = 200.0;
 
 type Matrix = [f64; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -429,6 +438,18 @@ pub(crate) struct Pixels {
     /// A gray JPEG of a JPEG at its own size reuses the source's luminance
     /// table (natural order), so its coefficients barely change (D134).
     table: Option<[u16; 64]>,
+    /// Try 1-bit first (D135): written as CCITT G4 when the image is black
+    /// and white.
+    scan: Option<Scan>,
+}
+
+/// The 1-bit target of [`Pixels::scan`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Scan {
+    w: usize,
+    h: usize,
+    /// The G4 data is kept only when smaller than this many bytes.
+    keep_below: f64,
 }
 
 /// `/Decode` for four components that maps samples as they are.
@@ -454,6 +475,14 @@ pub(crate) enum Outcome {
     },
     /// A gray lookup table for the image's `/Indexed` space; its data stays.
     Palette(Vec<u8>),
+    /// A gray or colour image as 1-bit DeviceGray, CCITT G4 (D135), its
+    /// 0 and 1 samples drawn as the `levels` grays.
+    Scan {
+        w: usize,
+        h: usize,
+        levels: [u8; 2],
+        data: Vec<u8>,
+    },
 }
 
 /// Re-encode a bilevel image (1-bit gray or an image mask) as CCITT G4,
@@ -522,9 +551,18 @@ pub(crate) fn prepare(
         return None;
     }
     let gray = opts.grayscale && comps > 1;
-    // A gray conversion applies CMYK's /Decode itself and drops it.
+    // A gray conversion applies CMYK's /Decode itself and drops it; so
+    // does a 1-bit one (D135), which goes without it when it is malformed.
+    let mut bilevel = opts.bilevel.filter(|&v| v > 0);
     let decode = match d.get(b"Decode") {
-        Some(o) if gray => decode_pairs(doc, o)?,
+        Some(o) if gray || bilevel.is_some() => match decode_pairs(doc, o) {
+            Some(v) => v,
+            None if gray => return None,
+            None => {
+                bilevel = None;
+                NO_DECODE
+            }
+        },
         _ => NO_DECODE,
     };
     let bpc = bpc?;
@@ -560,6 +598,7 @@ pub(crate) fn prepare(
         }
     }
     let resized = (tw, th) != (w, h);
+    let scan = bilevel.and_then(|dpi| scan_target(w, h, place, dpi, raw.len()));
     let keep_below = if gray && is_jpeg {
         // Every converted image is written gray, so a document comes out
         // all gray (D134).
@@ -582,6 +621,7 @@ pub(crate) fn prepare(
         lossless: false,
         decode,
         table: None,
+        scan,
     };
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
@@ -611,10 +651,12 @@ pub(crate) fn prepare(
             // losslessly at its own size.
             let line_art = (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64;
             if line_art && !gray {
-                return None;
+                // Only 1-bit may replace it (D135).
+                px.scan?;
+                px.keep_below = 0.0;
             }
             match ix {
-                Some(ix) if line_art => Some(Job::Palette {
+                Some(ix) if line_art && gray => Some(Job::Palette {
                     comps,
                     lookup: ix.lookup,
                 }),
@@ -626,7 +668,7 @@ pub(crate) fn prepare(
                     let mut data = data;
                     data.truncate(samples);
                     if line_art {
-                        (px.tw, px.th, px.lossless) = (w, h, true);
+                        (px.tw, px.th, px.lossless) = (w, h, gray);
                     }
                     Some(Job::Raw(px, None, data))
                 }
@@ -634,6 +676,32 @@ pub(crate) fn prepare(
         }
         _ => None,
     }
+}
+
+/// The 1-bit size for an image of `w×h` pixels drawn at `place`, at most
+/// `dpi` (D135), or `None` when it is drawn at less than [`MIN_SCAN_DPI`]
+/// or has fewer than [`SCAN_MIN_PIXELS`].
+fn scan_target(w: usize, h: usize, place: Placement, dpi: u32, raw: usize) -> Option<Scan> {
+    if w.saturating_mul(h) < SCAN_MIN_PIXELS {
+        return None;
+    }
+    let (pw, ph) = (place.w / 72.0, place.h / 72.0);
+    let have = (w as f64 / pw).min(h as f64 / ph);
+    // Rounded: a page 1700 pixels across 8.5 inches is 200 dpi.
+    if !have.is_finite() || have.round() < MIN_SCAN_DPI {
+        return None;
+    }
+    let scale = f64::from(dpi) / have;
+    let (mut sw, mut sh) = (w, h);
+    if scale * RESAMPLE_ABOVE < 1.0 {
+        sw = ((w as f64 * scale).round() as usize).clamp(1, w);
+        sh = ((h as f64 * scale).round() as usize).clamp(1, h);
+    }
+    Some(Scan {
+        w: sw,
+        h: sh,
+        keep_below: raw as f64 * (1.0 - MIN_JPEG_SAVING),
+    })
 }
 
 /// A four-component `/Decode` array as pairs, or `None` when malformed.
@@ -710,6 +778,257 @@ fn to_gray(px: &[u8], comps: usize, decode: &[f32; 8]) -> Vec<u8> {
     }
 }
 
+/// Chroma (largest difference between RGB channels) above which a pixel
+/// counts as coloured (D135).
+const SCAN_CHROMA: u8 = 48;
+/// A black-and-white image has at most this share of coloured pixels.
+const SCAN_MAX_COLOURED: f64 = 0.002;
+/// …and at least this many pixels: small images save little, and logos
+/// with a gray part are the false positives that remain (D135).
+const SCAN_MIN_PIXELS: usize = 250_000;
+/// The most common gray among ink (below the cut) is at most this…
+const SCAN_MAX_INK: u8 = 64;
+/// …and among paper at least this, so making them black and white moves
+/// neither far.
+const SCAN_MIN_PAPER: u8 = 160;
+/// At most this share of pixels lies in the middle half between ink and
+/// paper.
+const SCAN_MAX_MID: f64 = 0.08;
+/// Off-level pixels (further than an eighth of the ink–paper distance from
+/// both, and not on an edge) are counted in tiles of this many pixels
+/// square…
+const SCAN_TILE: usize = 32;
+/// …and no tile may have more than this share of them: an area of gray, a
+/// gradient or a photo, which 1-bit would wipe out.
+const SCAN_MAX_TILE_OFF: f64 = 0.16;
+/// A pixel is on an edge when both ink and paper lie within this many
+/// pixels (a square window).
+const SCAN_EDGE_REACH: usize = 2;
+
+/// Whether no more than [`SCAN_MAX_COLOURED`] of `comps`-channel pixels
+/// (3 or 4, CMYK after `decode`; gray always passes) have a chroma above
+/// [`SCAN_CHROMA`]. Stops counting once there are too many.
+fn neutral(px: &[u8], comps: usize, decode: &[f32; 8]) -> bool {
+    let chroma = |[r, g, b]: [u8; 3]| r.max(g).max(b).abs_diff(r.min(g).min(b));
+    let n = px.len().checked_div(comps).unwrap_or(0);
+    let limit = (SCAN_MAX_COLOURED * n as f64) as usize;
+    let coloured = match comps {
+        3 => px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|&&p| chroma(p) > SCAN_CHROMA)
+            .take(limit.saturating_add(1))
+            .count(),
+        4 => {
+            let rgb = |p: [u8; 4]| {
+                let mut v = [0.0f64; 4];
+                for ((out, s), pair) in v.iter_mut().zip(p).zip(decode.as_chunks::<2>().0) {
+                    let [lo, hi] = pair.map(f64::from);
+                    *out = (lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0);
+                }
+                let [c, m, y, k] = v;
+                crate::render::colour::cmyk_to_srgb(c, m, y, k)
+                    .map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8)
+            };
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&p| chroma(rgb(p)) > SCAN_CHROMA)
+                .take(limit.saturating_add(1))
+                .count()
+        }
+        _ => 0,
+    };
+    coloured <= limit
+}
+
+/// How black and white an image's gray samples are (D135).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScanStats {
+    /// Otsu's threshold: samples below it are ink.
+    cut: u8,
+    /// The most common gray below the cut, and at or above it.
+    ink: u8,
+    paper: u8,
+    /// Share of samples in the middle half between `ink` and `paper`.
+    mid: f64,
+    /// The largest share of off-level samples in any [`SCAN_TILE`] tile;
+    /// 1 without counting when the other checks already fail.
+    tile_off: f64,
+}
+
+impl ScanStats {
+    fn of(gray: &[u8], w: usize, h: usize) -> Option<ScanStats> {
+        if w < SCAN_TILE || h < SCAN_TILE || gray.len() != w.checked_mul(h)? {
+            return None; // empty, or a strip too thin to judge
+        }
+        let mut hist = [0u64; 256];
+        for &g in gray {
+            if let Some(c) = hist.get_mut(usize::from(g)) {
+                *c = c.saturating_add(1);
+            }
+        }
+        let total = gray.len() as f64;
+        let sum: f64 = hist
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| i as f64 * c as f64)
+            .sum();
+        // Otsu: the cut maximising the between-class variance.
+        let (mut best, mut cut) = (0.0f64, None);
+        let (mut n0, mut s0) = (0.0f64, 0.0f64);
+        for (i, &c) in hist.iter().enumerate().take(255) {
+            n0 += c as f64;
+            s0 += i as f64 * c as f64;
+            let n1 = total - n0;
+            if n0 == 0.0 || n1 == 0.0 {
+                continue;
+            }
+            let d = s0 / n0 - (sum - s0) / n1;
+            let v = n0 * n1 * d * d;
+            if v > best {
+                best = v;
+                cut = Some(i.saturating_add(1));
+            }
+        }
+        let cut = cut?;
+        // The first most common gray on each side.
+        let mode = |r: std::ops::Range<usize>| {
+            let mut m = (r.start, 0u64);
+            for i in r {
+                let c = hist.get(i).copied().unwrap_or(0);
+                if c > m.1 {
+                    m = (i, c);
+                }
+            }
+            m.0
+        };
+        let (ink, paper) = (mode(0..cut), mode(cut..256));
+        let (inkf, paperf) = (ink as f64, paper as f64);
+        let span = paperf - inkf;
+        let (lo, hi) = (inkf + span / 4.0, paperf - span / 4.0);
+        let mids: u64 = hist
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| (i as f64) > lo && (i as f64) < hi)
+            .map(|(_, &c)| c)
+            .sum();
+        let mid = mids as f64 / total;
+        let (cut8, ink8, paper8) = (
+            u8::try_from(cut).ok()?,
+            u8::try_from(ink).ok()?,
+            u8::try_from(paper).ok()?,
+        );
+        let stats = |tile_off| ScanStats {
+            cut: cut8,
+            ink: ink8,
+            paper: paper8,
+            mid,
+            tile_off,
+        };
+        // The tile pass costs the most; skip it when it can't matter.
+        if ink8 > SCAN_MAX_INK || paper8 < SCAN_MIN_PAPER || mid > SCAN_MAX_MID {
+            return Some(stats(1.0));
+        }
+        // Off-level grays, from a table.
+        let mut off = [false; 256];
+        for (i, o) in off.iter_mut().enumerate() {
+            let g = i as f64;
+            *o = (g - inkf).abs().min((g - paperf).abs()) > span / 8.0;
+        }
+        // Each row's ink (bit 0) and paper (bit 1) within reach across.
+        let r = SCAN_EDGE_REACH;
+        let mut across = vec![0u8; gray.len()];
+        for (src, dst) in gray.chunks_exact(w).zip(across.chunks_exact_mut(w)) {
+            for (x, d) in dst.iter_mut().enumerate() {
+                let end = x.saturating_add(r).saturating_add(1).min(w);
+                let span = src.get(x.saturating_sub(r)..end);
+                for &g in span.into_iter().flatten() {
+                    *d |= if usize::from(g) < cut { 1 } else { 2 };
+                }
+            }
+        }
+        let (tx, ty) = (w / SCAN_TILE, h / SCAN_TILE);
+        let mut tiles = vec![0usize; tx.saturating_mul(ty)];
+        let near_rows: Vec<&[u8]> = across.chunks_exact(w).collect();
+        let used_w = tx.saturating_mul(SCAN_TILE);
+        for (y, row) in gray
+            .chunks_exact(w)
+            .take(ty.saturating_mul(SCAN_TILE))
+            .enumerate()
+        {
+            let end = y.saturating_add(r).saturating_add(1).min(h);
+            let near_rows = near_rows.get(y.saturating_sub(r)..end).unwrap_or_default();
+            let start = (y / SCAN_TILE).saturating_mul(tx);
+            let band = tiles.get_mut(start..).unwrap_or_default();
+            for (x, &g) in row.iter().enumerate().take(used_w) {
+                if !off.get(usize::from(g)).copied().unwrap_or(false) {
+                    continue;
+                }
+                let near = near_rows
+                    .iter()
+                    .fold(0u8, |a, n| a | n.get(x).copied().unwrap_or(0));
+                if near != 3
+                    && let Some(t) = band.get_mut(x / SCAN_TILE)
+                {
+                    *t = t.saturating_add(1);
+                }
+            }
+        }
+        let area = (SCAN_TILE * SCAN_TILE) as f64;
+        let tile_off = tiles.iter().map(|&c| c as f64 / area).fold(0.0, f64::max);
+        Some(stats(tile_off))
+    }
+
+    /// Whether these are a black-and-white image's.
+    fn bilevel(&self) -> bool {
+        self.ink <= SCAN_MAX_INK
+            && self.paper >= SCAN_MIN_PAPER
+            && self.mid <= SCAN_MAX_MID
+            && self.tile_off <= SCAN_MAX_TILE_OFF
+    }
+}
+
+/// 1-bit CCITT G4 of `px` (`p.comps` channels at `p.w×p.h`) at the size of
+/// `sc`, when the image is black and white and the result is small enough
+/// (D135).
+fn scan_g4(px: &[u8], p: &Pixels, sc: Scan) -> Option<Outcome> {
+    if !neutral(px, p.comps, &p.decode) {
+        return None;
+    }
+    let gray = match p.comps {
+        1 => std::borrow::Cow::Borrowed(px),
+        c => std::borrow::Cow::Owned(to_gray(px, c, &p.decode)),
+    };
+    let stats = ScanStats::of(&gray, p.w, p.h)?;
+    if !stats.bilevel() {
+        return None;
+    }
+    let cut = stats.cut;
+    let small = ((sc.w, sc.h) != (p.w, p.h)).then(|| downsample(&gray, p.w, p.h, 1, sc.w, sc.h));
+    let gray = small.as_deref().unwrap_or(&gray);
+    // Ink is 0, as CCITT's /BlackIs1 false and DeviceGray both read it.
+    let stride = sc.w.div_ceil(8);
+    let mut bits = vec![0u8; stride.checked_mul(sc.h)?];
+    for (src, dst) in gray.chunks_exact(sc.w).zip(bits.chunks_exact_mut(stride)) {
+        for (x, &g) in src.iter().enumerate() {
+            if g >= cut
+                && let Some(b) = dst.get_mut(x / 8)
+            {
+                *b |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    let g4 = crate::ccitt::encode_g4(&bits, sc.w, sc.h)?;
+    ((g4.len() as f64) < sc.keep_below).then_some(Outcome::Scan {
+        w: sc.w,
+        h: sc.h,
+        levels: [stats.ink, stats.paper],
+        data: g4,
+    })
+}
+
 /// Do one job. Pure: needs no document, so it can run on any thread or in
 /// any Web Worker with the same result.
 pub(crate) fn run(job: &Job) -> Outcome {
@@ -732,7 +1051,10 @@ fn run_inner(job: &Job) -> Option<Outcome> {
             let table = lookup.get(..usable)?;
             return Some(Outcome::Palette(to_gray(table, *comps, &NO_DECODE)));
         }
-        Job::Jpeg(p, raw) if p.gray && p.comps == 3 => (p, decode_jpeg_luma(raw, p.w, p.h)?),
+        // A 1-bit try needs the colour, to rule out colourful images.
+        Job::Jpeg(p, raw) if p.gray && p.comps == 3 && p.scan.is_none() => {
+            (p, decode_jpeg_luma(raw, p.w, p.h)?)
+        }
         Job::Jpeg(p, raw) => (p, decode_jpeg(raw, p.w, p.h, p.comps)?),
         Job::Raw(p, Some(lookup), data) => {
             let ix = Indexed {
@@ -744,6 +1066,22 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         }
         Job::Raw(p, None, data) => (p, data.clone()),
     };
+    if let Some(sc) = p.scan {
+        if let Some(out) = scan_g4(&pixels, p, sc) {
+            return Some(out);
+        }
+        if p.keep_below <= 0.0 {
+            return Some(Outcome::Keep);
+        }
+        if let Job::Jpeg(_, raw) = job
+            && p.gray
+            && p.comps == 3
+        {
+            // The gray conversion's own decode: a colour JPEG's Y channel.
+            let q = Pixels { scan: None, ..*p };
+            return run_inner(&Job::Jpeg(q, raw.clone()));
+        }
+    }
     // Gray before resampling: CMYK's conversion isn't linear.
     let (pixels, comps) = match p.gray {
         true if pixels.len() == p.w.checked_mul(p.h)? => (pixels, 1),
@@ -821,18 +1159,32 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
                 int_of(doc, d.get(b"Width"))?,
                 int_of(doc, d.get(b"Height"))?,
             );
-            let mut nd = d.clone();
-            nd.remove(b"DP");
-            nd.insert(
-                Name::from("Filter"),
-                Object::Name(Name::from("CCITTFaxDecode")),
-            );
-            let mut parms = Dict::new();
-            parms.insert(Name::from("K"), Object::Integer(-1));
-            parms.insert(Name::from("Columns"), int(w));
-            parms.insert(Name::from("Rows"), int(h));
-            nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
-            Some((nd, g4))
+            Some((g4_dict(d, w, h), g4))
+        }
+        Outcome::Scan { w, h, levels, data } => {
+            let mut nd = g4_dict(d, w, h);
+            nd.insert(Name::from("Width"), int(w));
+            nd.insert(Name::from("Height"), int(h));
+            nd.insert(Name::from("BitsPerComponent"), int(1));
+            nd.remove(b"Decode");
+            // Ink and paper keep their grays, so the page stays as bright:
+            // a two-entry palette, not `/Decode [ink paper]`, which pdf.js
+            // reads as `[1 0]` on 1-bit gray and so draws the page inverted.
+            let cs = if levels == [0, 255] {
+                Object::Name(Name::from("DeviceGray"))
+            } else {
+                Object::Array(vec![
+                    Object::Name(Name::from("Indexed")),
+                    Object::Name(Name::from("DeviceGray")),
+                    Object::Integer(1),
+                    Object::String(crate::object::PdfString {
+                        bytes: levels.to_vec(),
+                        hex: true,
+                    }),
+                ])
+            };
+            nd.insert(Name::from("ColorSpace"), cs);
+            Some((nd, data))
         }
         Outcome::Jpeg { w, h, gray, data } => {
             let mut nd = d.clone();
@@ -886,6 +1238,22 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
     }
 }
 
+/// `d` as CCITT G4 data of `w×h`, sample 0 black.
+fn g4_dict(d: &Dict, w: usize, h: usize) -> Dict {
+    let mut nd = d.clone();
+    nd.remove(b"DP");
+    nd.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("CCITTFaxDecode")),
+    );
+    let mut parms = Dict::new();
+    parms.insert(Name::from("K"), Object::Integer(-1));
+    parms.insert(Name::from("Columns"), int(w));
+    parms.insert(Name::from("Rows"), int(h));
+    nd.insert(Name::from("DecodeParms"), Object::Dict(parms));
+    nd
+}
+
 /// DeviceGray, 8 bits, no `/Decode` (a gray conversion applied it).
 fn set_gray(nd: &mut Dict) {
     nd.insert(
@@ -912,7 +1280,7 @@ pub(crate) fn recompress(
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
 // little-endian u32 sizes, then the data. Malformed input decodes to None.
 
-const JOB_TAG: [u8; 3] = *b"QJ2";
+const JOB_TAG: [u8; 3] = *b"QJ3";
 
 fn put(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
@@ -950,13 +1318,21 @@ impl Job {
             out.push(p.quality);
             out.extend_from_slice(&p.keep_below.to_le_bytes());
             out.push(
-                u8::from(p.gray) | u8::from(p.lossless) << 1 | u8::from(p.table.is_some()) << 2,
+                u8::from(p.gray)
+                    | u8::from(p.lossless) << 1
+                    | u8::from(p.table.is_some()) << 2
+                    | u8::from(p.scan.is_some()) << 3,
             );
             for v in p.decode {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             for v in p.table.iter().flatten() {
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(sc) = p.scan {
+                put(out, sc.w);
+                put(out, sc.h);
+                out.extend_from_slice(&sc.keep_below.to_le_bytes());
             }
         };
         let blob = |out: &mut Vec<u8>, b: &[u8]| {
@@ -1015,7 +1391,7 @@ impl Job {
             let quality = r.byte()?;
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let flags = r.byte()?;
-            if flags > 7 {
+            if flags > 15 {
                 return None;
             }
             let mut decode = NO_DECODE;
@@ -1028,6 +1404,15 @@ impl Job {
                     *v = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
                 }
                 Some(t)
+            } else {
+                None
+            };
+            let scan = if flags & 8 != 0 {
+                Some(Scan {
+                    w: r.size()?,
+                    h: r.size()?,
+                    keep_below: f64::from_le_bytes(r.take(8)?.try_into().ok()?),
+                })
             } else {
                 None
             };
@@ -1044,6 +1429,7 @@ impl Job {
                 lossless: flags & 2 != 0,
                 decode,
                 table,
+                scan,
             })
         };
         let job = match kind {
@@ -1100,6 +1486,13 @@ impl Outcome {
                 out.push(4);
                 out.extend_from_slice(data);
             }
+            Outcome::Scan { w, h, levels, data } => {
+                out.push(5);
+                put(&mut out, *w);
+                put(&mut out, *h);
+                out.extend_from_slice(levels);
+                out.extend_from_slice(data);
+            }
         }
         out
     }
@@ -1132,6 +1525,16 @@ impl Outcome {
                 }
             }
             4 => Outcome::Palette(r.0.to_vec()),
+            5 => {
+                let (w, h) = (r.size()?, r.size()?);
+                let levels = [r.byte()?, r.byte()?];
+                Outcome::Scan {
+                    w,
+                    h,
+                    levels,
+                    data: r.0.to_vec(),
+                }
+            }
             _ => return None,
         })
     }
@@ -1610,6 +2013,7 @@ mod tests {
             lossless: false,
             decode: NO_DECODE,
             table: None,
+            scan: None,
         }
     }
 
@@ -1633,6 +2037,17 @@ mod tests {
             },
             Job::Raw(pixels(), Some(vec![0, 255]), vec![0b1010_0000, 0b0101_0000]),
             Job::Jpeg(pixels(), vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            Job::Jpeg(
+                Pixels {
+                    scan: Some(Scan {
+                        w: 3,
+                        h: 1,
+                        keep_below: 77.5,
+                    }),
+                    ..pixels()
+                },
+                vec![0xFF, 0xD8, 0xFF, 0xD9],
+            ),
             Job::Bilevel {
                 w: 8,
                 h: 1,
@@ -1667,10 +2082,119 @@ mod tests {
                 data: vec![1; 4],
             },
             Outcome::Palette(vec![0, 128, 255]),
+            Outcome::Scan {
+                w: 7,
+                h: 8,
+                levels: [12, 240],
+                data: vec![2; 5],
+            },
         ] {
             assert_eq!(Outcome::decode(&out.encode()), Some(out));
         }
         assert_eq!(Outcome::decode(&[7]), None);
+    }
+
+    /// A 640×480 page of text-like strokes: ink 20 and paper 235, each
+    /// stroke edge one anti-aliased pixel, with `noise` added.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn page(noise: i32) -> Vec<u8> {
+        let (w, h) = (640usize, 480usize);
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut px = vec![235i32; w * h];
+        for line in 0..h / 30 {
+            let mut x = 8;
+            while x + 16 < w {
+                let (gw, y0) = (rnd(9) as usize + 4, line * 30 + 4);
+                for y in y0..y0 + 10 {
+                    for xx in x - 1..=x + gw {
+                        let edge = xx < x || xx == x + gw;
+                        if let Some(v) = px.get_mut(y * w + xx) {
+                            *v = if edge { 128 } else { 20 };
+                        }
+                    }
+                }
+                x += gw + rnd(7) as usize + 4;
+            }
+        }
+        px.iter()
+            .map(|&v| {
+                let n = if noise > 0 {
+                    rnd(2 * noise as u32 + 1) as i32 - noise
+                } else {
+                    0
+                };
+                (v + n).clamp(0, 255) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn scan_stats_accept_text_and_reject_gray_areas_and_photos() {
+        let (w, h) = (640, 480);
+        for noise in [0, 12] {
+            let st = ScanStats::of(&page(noise), w, h).unwrap();
+            assert!(st.bilevel(), "noise {noise}: {st:?}");
+            assert!(st.ink <= 40 && st.paper >= 220, "{st:?}");
+            assert!((40..200).contains(&st.cut), "{st:?}");
+        }
+        // A 40-pixel square of mid gray: one tile is off-level throughout.
+        let mut px = page(0);
+        for y in 100..140 {
+            for x in 300..340 {
+                px[y * w + x] = 140;
+            }
+        }
+        let st = ScanStats::of(&px, w, h).unwrap();
+        assert!(
+            !st.bilevel() && st.tile_off > 0.5 && st.mid < SCAN_MAX_MID,
+            "{st:?}"
+        );
+        // A light gray fill next to white paper is off-level too.
+        let mut px = page(0);
+        for y in 200..260 {
+            for x in 0..200 {
+                px[y * w + x] = 200;
+            }
+        }
+        assert!(!ScanStats::of(&px, w, h).unwrap().bilevel());
+        // A smooth gradient.
+        let ramp: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / w) as u8).collect();
+        assert!(!ScanStats::of(&ramp, w, h).unwrap().bilevel());
+        // Gray ink: too far from black to become it.
+        let light: Vec<u8> = page(0).iter().map(|&v| v.max(100)).collect();
+        assert!(!ScanStats::of(&light, w, h).unwrap().bilevel());
+        // One gray level, or a strip narrower than a tile: no verdict.
+        assert_eq!(ScanStats::of(&[200u8; 64 * 64], 64, 64), None);
+        assert_eq!(ScanStats::of(&page(0)[..20 * 480], 20, 480), None);
+        assert_eq!(ScanStats::of(&[0, 255], 3, 1), None);
+    }
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn neutral_allows_a_few_colourful_pixels() {
+        // 1,000 pixels: two may be colourful.
+        let mut px = vec![200u8; 3000];
+        assert!(neutral(&px, 3, &NO_DECODE));
+        px[0] = 255; // (255, 200, 200): chroma 55
+        px[3] = 255;
+        px[6] = 230; // chroma 30: neutral enough
+        assert!(neutral(&px, 3, &NO_DECODE));
+        px[9] = 255;
+        assert!(!neutral(&px, 3, &NO_DECODE));
+        // CMYK through the renderer's conversion: pure cyan is colourful,
+        // pure black isn't.
+        let mut cmyk = [0u8, 0, 0, 255].repeat(1000);
+        assert!(neutral(&cmyk, 4, &NO_DECODE));
+        cmyk[..12].copy_from_slice(&[255, 0, 0, 0].repeat(3));
+        assert!(!neutral(&cmyk, 4, &NO_DECODE));
+        assert!(neutral(&[9; 4], 1, &NO_DECODE));
     }
 
     #[test]

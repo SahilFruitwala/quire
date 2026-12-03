@@ -7,7 +7,9 @@
     clippy::arithmetic_side_effects
 )]
 
-use quire_pdf::{Dict, Document, ImageOptions, Object, OpenOptions, SaveOptions};
+use quire_pdf::{
+    Dict, Document, ImageOptions, Object, OpenOptions, PixelFormat, RenderOptions, SaveOptions,
+};
 
 /// One page drawing `image_dict`/`data` at `w_pt`×`h_pt` points, optionally
 /// through a form XObject that scales by 0.5.
@@ -155,6 +157,7 @@ fn flate_photo_is_downsampled_to_max_dpi_and_jpeg_encoded() {
             quality: 75,
             max_dpi: Some(150),
             grayscale: false,
+            bilevel: None,
         },
     );
     let (w, h, filter, n) = image_of(&doc);
@@ -198,6 +201,7 @@ fn jpeg_is_downsampled_and_kept_when_already_small_enough() {
             quality: 90,
             max_dpi: Some(150),
             grayscale: false,
+            bilevel: None,
         },
     );
     let (w, _, _, _) = image_of(&doc);
@@ -638,5 +642,285 @@ fn grayscale_leaves_gray_and_colour_keyed_images_as_they_were() {
     assert_eq!(
         d.get(b"ColorSpace").and_then(Object::as_name),
         Some(&b"DeviceRGB"[..])
+    );
+}
+
+// Black-and-white scans to 1-bit (D135).
+
+fn bilevel(dpi: u32) -> ImageOptions {
+    ImageOptions {
+        bilevel: Some(dpi),
+        ..ImageOptions::default()
+    }
+}
+
+/// A `w×h` scan of text-like strokes: ink 25 and paper 235, one
+/// anti-aliased pixel of random coverage at each stroke edge, `noise` added
+/// to every sample.
+/// `ink` colours the strokes (RGB) when `comps` is 3.
+fn scan(w: usize, h: usize, comps: usize, noise: u32, ink: [u8; 3]) -> Vec<u8> {
+    let mut seed = 0x9E37_79B9u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    // Coverage per pixel: 0 paper, 2 ink, 1 edge.
+    let mut cov = vec![0u8; w * h];
+    for line in 0..h / 36 {
+        let mut x = 30;
+        while x + 20 < w {
+            let (gw, y0) = (rnd(9) as usize + 4, line * 36 + 8);
+            for y in y0..y0 + 14 {
+                for xx in x - 1..=x + gw {
+                    cov[y * w + xx] = if xx < x || xx == x + gw { 1 } else { 2 };
+                }
+            }
+            x += gw + rnd(8) as usize + 4;
+        }
+    }
+    let mut out = Vec::with_capacity(w * h * comps);
+    for &c in &cov {
+        // An edge pixel's coverage varies, as on slanted anti-aliased edges.
+        let cover = i32::try_from(rnd(9)).unwrap() + 1;
+        let inks: &[u8] = if comps == 3 { &ink } else { &[25] };
+        for &inkv in inks {
+            let v = match c {
+                0 => 235i32,
+                2 => i32::from(inkv),
+                _ => 235 + (i32::from(inkv) - 235) * cover / 10,
+            };
+            let n = if noise > 0 {
+                rnd(2 * noise + 1) as i32 - noise as i32
+            } else {
+                0
+            };
+            out.push((v + n).clamp(0, 255) as u8);
+        }
+    }
+    out
+}
+
+fn render_gray(doc: &Document) -> Vec<u8> {
+    let mut o = RenderOptions::default();
+    o.format = PixelFormat::Gray;
+    doc.render_page(0, &o).unwrap().data
+}
+
+fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x.abs_diff(y)))
+        .sum::<f64>()
+        / a.len() as f64
+}
+
+/// 1-bit DeviceGray G4, with `/Decode` absent or mapping 0 to a dark ink
+/// gray and 1 to a light paper gray.
+fn is_g4_1bit(d: &Dict) -> bool {
+    // Plain black and white, or a two-gray palette (dark ink, light paper).
+    // Never `/Decode`: pdf.js reads any 1-bit gray `/Decode` as `[1 0]`.
+    let levels = match d.get(b"ColorSpace") {
+        Some(Object::Name(n)) => n.as_bytes() == b"DeviceGray",
+        Some(Object::Array(a)) => match a.as_slice() {
+            [
+                Object::Name(i),
+                Object::Name(g),
+                Object::Integer(1),
+                Object::String(s),
+            ] => {
+                i.as_bytes() == b"Indexed"
+                    && g.as_bytes() == b"DeviceGray"
+                    && matches!(s.bytes.as_slice(), [ink, paper] if *ink < 77 && *paper > 153)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    d.get(b"Filter").and_then(Object::as_name) == Some(b"CCITTFaxDecode")
+        && d.get(b"BitsPerComponent") == Some(&Object::Integer(1))
+        && d.get(b"Decode").is_none()
+        && levels
+}
+
+/// 900×1200 drawn at 216×288 pt: 300 dpi.
+const SCAN_W: usize = 900;
+const SCAN_H: usize = 1200;
+
+fn scan_pdf(cs: &str, data: &[u8], filter: &str, w_pt: f64) -> Vec<u8> {
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width {SCAN_W} /Height {SCAN_H} /ColorSpace {cs} /BitsPerComponent 8 /Filter {filter}"
+    );
+    pdf(&dict, data, w_pt, w_pt * 4.0 / 3.0, false)
+}
+
+#[test]
+fn bilevel_turns_gray_and_rgb_scans_into_1_bit_g4() {
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    let rgb = scan(SCAN_W, SCAN_H, 3, 10, [20, 25, 30]);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 85)
+        .encode(
+            &rgb,
+            SCAN_W as u16,
+            SCAN_H as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    for (name, input) in [
+        (
+            "gray flate",
+            scan_pdf("/DeviceGray", &flate(&gray), "/FlateDecode", 216.0),
+        ),
+        (
+            "rgb jpeg",
+            scan_pdf("/DeviceRGB", &jpeg, "/DCTDecode", 216.0),
+        ),
+    ] {
+        let before = render_gray(&Document::open(input.clone(), OpenOptions::default()).unwrap());
+        let (len, doc) = save_lossy(input.clone(), bilevel(300));
+        let (d, raw) = decode_stream(&doc);
+        assert!(is_g4_1bit(&d), "{name}: {d:?}");
+        assert!(
+            matches!(d.get(b"ColorSpace"), Some(Object::Array(_))),
+            "paper 235 is kept as a palette: {d:?}"
+        );
+        assert_eq!(
+            d.get(b"Width"),
+            Some(&Object::Integer(SCAN_W as i64)),
+            "{name}"
+        );
+        // Far smaller than the colour lossy pass, and it looks the same.
+        let (lossy, _) = save_lossy(input, ImageOptions::default());
+        assert!(
+            len * 3 < lossy,
+            "{name}: {len} vs {lossy}, G4 {}",
+            raw.len()
+        );
+        // Within D23's limit, and well within: ink and paper keep their grays.
+        let diff = mean_diff(&before, &render_gray(&doc));
+        assert!(diff < 2.0, "{name}: {diff}");
+    }
+}
+
+#[test]
+fn bilevel_resamples_to_its_resolution_and_handles_clean_line_art() {
+    // Drawn at 600 dpi: 1-bit at 300 dpi has half the pixels each way.
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    let (_, doc) = save_lossy(
+        scan_pdf("/DeviceGray", &flate(&gray), "/FlateDecode", 108.0),
+        bilevel(300),
+    );
+    let (d, _) = decode_stream(&doc);
+    assert!(is_g4_1bit(&d));
+    assert_eq!(d.get(b"Width"), Some(&Object::Integer(450)));
+    assert_eq!(d.get(b"Height"), Some(&Object::Integer(600)));
+    // Noise-free strokes compress well enough to count as line art, which
+    // the lossy pass keeps; 1-bit still replaces them.
+    let clean = flate(&scan(SCAN_W, SCAN_H, 1, 0, [0; 3]));
+    let input = scan_pdf("/DeviceGray", &clean, "/FlateDecode", 216.0);
+    let (_, doc) = save_lossy(input.clone(), ImageOptions::default());
+    assert_eq!(decode_stream(&doc).1, clean);
+    let (_, doc) = save_lossy(input, bilevel(300));
+    let (d, raw) = decode_stream(&doc);
+    assert!(is_g4_1bit(&d), "{} vs {}", raw.len(), clean.len());
+}
+
+#[test]
+fn bilevel_leaves_photos_colour_small_and_low_resolution_images_alone() {
+    let not_1bit = |input: Vec<u8>, what: &str| {
+        let (_, doc) = save_lossy(input.clone(), bilevel(300));
+        let (d, raw) = decode_stream(&doc);
+        assert!(!is_g4_1bit(&d), "{what}");
+        // The rest of the pass does what it does without bilevel.
+        let (_, plain) = save_lossy(input, ImageOptions::default());
+        assert_eq!((d, raw), decode_stream(&plain), "{what}");
+    };
+    let photo_px = photo(SCAN_W, SCAN_H, 1);
+    not_1bit(
+        scan_pdf("/DeviceGray", &flate(&photo_px), "/FlateDecode", 216.0),
+        "photo",
+    );
+    let red = scan(SCAN_W, SCAN_H, 3, 10, [200, 30, 30]);
+    not_1bit(
+        scan_pdf("/DeviceRGB", &flate(&red), "/FlateDecode", 216.0),
+        "red ink",
+    );
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    // 900 px over 6 in: 150 dpi.
+    not_1bit(
+        scan_pdf("/DeviceGray", &flate(&gray), "/FlateDecode", 432.0),
+        "150 dpi",
+    );
+    let mut boxed = gray.clone();
+    for y in 300..500 {
+        for x in 200..500 {
+            boxed[y * SCAN_W + x] = 150;
+        }
+    }
+    not_1bit(
+        scan_pdf("/DeviceGray", &flate(&boxed), "/FlateDecode", 216.0),
+        "gray box",
+    );
+    // Under 250,000 pixels.
+    let small = scan(400, 500, 1, 10, [0; 3]);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 400 /Height 500 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+    not_1bit(pdf(dict, &flate(&small), 96.0, 120.0, false), "small");
+}
+
+#[test]
+fn bilevel_with_grayscale_keeps_grayscale_output_for_other_images() {
+    // A colour JPEG photo: the 1-bit try decodes colour, then gives way to
+    // the gray conversion, which must match grayscale alone.
+    let px = photo(SCAN_W, SCAN_H, 3);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 85)
+        .encode(
+            &px,
+            SCAN_W as u16,
+            SCAN_H as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    let input = scan_pdf("/DeviceRGB", &jpeg, "/DCTDecode", 216.0);
+    let both = ImageOptions {
+        grayscale: true,
+        ..bilevel(300)
+    };
+    let (_, a) = save_lossy(input.clone(), both.clone());
+    let (_, b) = save_lossy(input, gray());
+    assert_eq!(decode_stream(&a), decode_stream(&b));
+    // A gray scan with both: 1-bit, which is gray too.
+    let g = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    let (_, doc) = save_lossy(
+        scan_pdf("/DeviceGray", &flate(&g), "/FlateDecode", 216.0),
+        both,
+    );
+    assert!(is_g4_1bit(&decode_stream(&doc).0));
+}
+
+#[test]
+fn bilevel_jobs_on_workers_give_the_same_bytes() {
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    let doc = Document::open(
+        scan_pdf("/DeviceGray", &flate(&gray), "/FlateDecode", 216.0),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let opts = SaveOptions {
+        images: Some(bilevel(300)),
+        ..SaveOptions::default()
+    };
+    let jobs = doc.image_jobs(&bilevel(300));
+    assert_eq!(jobs.len(), 1);
+    let results = jobs
+        .iter()
+        .map(|j| (j.id, quire_pdf::run_image_job(&j.data)))
+        .collect();
+    assert_eq!(
+        doc.save_with_images(&opts, &results).unwrap(),
+        doc.save(&opts).unwrap()
     );
 }

@@ -148,6 +148,17 @@ export interface ImageOptions {
    * (see `SaveOptions.images`), keep their colour. Default false.
    */
   grayscale?: boolean;
+  /**
+   * Store gray and colour images that are really black and white (scanned
+   * text and line drawings) as 1-bit CCITT G4 (D135), at no more than this
+   * resolution on the page; `true` means 300. Only images drawn at 200 dpi
+   * or more, with at least 250,000 pixels, are considered. An image is
+   * converted only when it is nearly colourless, its grays sit close to
+   * one ink and one paper level, and no part of it is a gray area,
+   * gradient or photo; then only when that saves at least 10%. Strokes
+   * lose their anti-aliasing. Default false.
+   */
+  bilevel?: boolean | number;
 }
 
 /** 1-based: a range string like `"1-3,7"` or an explicit list. */
