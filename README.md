@@ -101,7 +101,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148). This first slice opens documents, edits pages, merges, saves, renders and extracts text; the rest of the JS API is still to come.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG or JPEG, reads and writes metadata, the outline, links, page labels and attachments, and extracts text as plain text, HTML or structured JSON, with search. Forms, annotations, redaction and encryption are still to come.
 
 ```c
 #include "quire.h"
@@ -125,7 +125,7 @@ if (quire_save(doc, &opts, &out) == QUIRE_STATUS_OK) {
 quire_free(doc);
 ```
 
-Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based, failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
+Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based (in JSON results too), failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
 
 ## Python
 
@@ -140,6 +140,13 @@ with quire.open("in.pdf") as doc:
     open("out.pdf", "wb").write(doc.save(compress_level=6))
     png = doc.render_png(1, dpi=150)
     print(doc.text(1))
+
+    doc.metadata = {**doc.metadata, "title": "Report"}
+    doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
+    hits = doc.search("total")          # [{"page": 2, "quads": [...]}]
+
+# Pages 1-3 of one document, then all of another, with a bookmark each.
+merged = quire.merge([{"doc": first, "pages": "1-3"}, second], bookmarks=True)
 ```
 
 Errors raise `quire.QuireError` with the JS API's `code`. Calls release the GIL, so separate documents render in parallel threads; each document serialises its own calls. `scripts/python-test.sh` builds the library and runs the tests.

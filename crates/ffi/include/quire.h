@@ -41,6 +41,69 @@
 // 2 bytes per pixel, gray and alpha.
 #define QUIRE_PIXELS_GRAY_ALPHA 3
 
+// `QuireTarget::kind`: nowhere (an outline heading for its children).
+#define QUIRE_TARGET_NONE 0
+
+// A page of the document, shown as `view`.
+#define QUIRE_TARGET_PAGE 1
+
+// A URI.
+#define QUIRE_TARGET_URI 2
+
+// Something Quire reads but does not model (another action, or a
+// destination that names no page). Only in outline items read from the
+// document, which keep it through their `id`.
+#define QUIRE_TARGET_OTHER 3
+
+// `QuireTarget::view`, with the `view_nums` each uses (NaN for null,
+// which keeps the viewer's current value): the whole page in the window.
+#define QUIRE_VIEW_FIT 0
+
+// `left`, `top`, `zoom` (1 = 100%).
+#define QUIRE_VIEW_XYZ 1
+
+// The page width in the window; `top`.
+#define QUIRE_VIEW_FIT_H 2
+
+// The page height in the window; `left`.
+#define QUIRE_VIEW_FIT_V 3
+
+// A rectangle in the window: `left`, `bottom`, `right`, `top`, all
+// required.
+#define QUIRE_VIEW_FIT_R 4
+
+// The page's content bounding box in the window.
+#define QUIRE_VIEW_FIT_B 5
+
+// Its width; `top`.
+#define QUIRE_VIEW_FIT_BH 6
+
+// Its height; `left`.
+#define QUIRE_VIEW_FIT_BV 7
+
+// `QuireOpenOptions::format`: detect the format from the bytes.
+#define QUIRE_FORMAT_AUTO 0
+
+// Open as a PDF whatever the bytes look like.
+#define QUIRE_FORMAT_PDF 1
+
+// A ZIP archive of images (comic book, CBZ).
+#define QUIRE_FORMAT_CBZ 2
+
+// A TAR archive of images (comic book, CBT).
+#define QUIRE_FORMAT_CBT 3
+
+// A single image file (a TIFF may hold several pages).
+#define QUIRE_FORMAT_IMAGE 4
+
+// `QuireTextOptions::format`: plain text, each line followed by a
+// newline and a blank line after each block.
+#define QUIRE_TEXT_PLAIN 0
+
+// An HTML fragment with each block, line and styled span placed as on
+// the page (#127).
+#define QUIRE_TEXT_HTML 1
+
 // The result of a call. `QUIRE_STATUS_OK` (0) is success; the others name
 // the engine's error kinds (`ErrorKind`).
 typedef enum QuireStatus {
@@ -141,6 +204,144 @@ typedef struct QuirePixmap {
   // Bytes per pixel: 4, 3, 1 or 2 for the `QUIRE_PIXELS_*` formats.
   uint32_t channels;
 } QuirePixmap;
+
+// Options for `quire_add_attachment`: UTF-8 strings, each NULL for none.
+typedef struct QuireAttachOptions {
+  const char *description;
+  // MIME type, such as `text/csv`.
+  const char *mime;
+  // Modification date, ISO 8601.
+  const char *modified;
+  // `Source`, `Data`, `Alternative`, `Supplement` or `Unspecified`;
+  // when set, the file is also listed in the catalog's `/AF`, as PDF/A-3
+  // asks.
+  const char *relationship;
+} QuireAttachOptions;
+
+// Document metadata for `quire_set_metadata` (D54): each field is a
+// UTF-8 string, or NULL to remove it. Dates are ISO 8601
+// (`2024-05-01T12:00:00Z`).
+typedef struct QuireMetadata {
+  const char *title;
+  const char *author;
+  const char *subject;
+  const char *keywords;
+  const char *creator;
+  const char *producer;
+  const char *creation_date;
+  const char *mod_date;
+} QuireMetadata;
+
+// Where an outline item or a link leads.
+typedef struct QuireTarget {
+  // A `QUIRE_TARGET_*` value.
+  uint32_t kind;
+  // With `QUIRE_TARGET_PAGE`: the page, 1-based.
+  uint32_t page;
+  // With `QUIRE_TARGET_PAGE`: a `QUIRE_VIEW_*` value (0 is Fit).
+  uint32_t view;
+  // The view's numbers, in the order its `QUIRE_VIEW_*` comment gives;
+  // NaN is null.
+  double view_nums[4];
+  // With `QUIRE_TARGET_URI`: the URI (UTF-8).
+  const char *uri;
+} QuireTarget;
+
+// One outline item for `quire_set_outline`, which takes the tree
+// flattened in preorder (each item, then its children).
+typedef struct QuireOutlineItem {
+  // UTF-8.
+  const char *title;
+  // Depth: 0 for a top-level item, its parent's plus 1 for a child.
+  uint32_t level;
+  // The `id` this item was read with from `quire_outline_json`, so it
+  // keeps what Quire does not model; 0 for a new item.
+  uint32_t id;
+  // Children shown when the outline opens.
+  bool open;
+  bool bold;
+  bool italic;
+  // Whether `color` applies; otherwise the default (black).
+  bool has_color;
+  // Text colour, RGB 0–1.
+  double color[3];
+  struct QuireTarget target;
+} QuireOutlineItem;
+
+// One range for `quire_set_page_labels` (#131).
+typedef struct QuirePageLabelRange {
+  // The range's first page, 1-based.
+  uint32_t page;
+  // `'D'` (1, 2), `'R'` (I, II), `'r'` (i, ii), `'A'` (A … Z, AA) or
+  // `'a'`; 0 for the prefix alone.
+  char style;
+  // UTF-8, or NULL for none.
+  const char *prefix;
+  // The number of the range's first page; 0 means 1.
+  uint32_t start;
+} QuirePageLabelRange;
+
+// Options for `quire_open_with`. Fill with `quire_open_options_init`,
+// which sets the default limits, then change fields.
+typedef struct QuireOpenOptions {
+  // `sizeof(QuireOpenOptions)`, set by `quire_open_options_init`.
+  size_t struct_size;
+  // Fail on the first problem a lenient read would repair, with the
+  // warning's code as the error code (D17). Default false.
+  bool strict;
+  // A `QUIRE_FORMAT_*` value. Default `QUIRE_FORMAT_AUTO`.
+  uint32_t format;
+  // The user or owner password of an encrypted PDF (UTF-8), or NULL
+  // to try the empty password. Default NULL.
+  const char *password;
+  // The resource limits (D14). `quire_open_options_init` sets the
+  // engine's defaults; raise or lower them from there.
+  uint64_t max_file_size;
+  uint64_t max_objects;
+  uint64_t max_decoded_per_stream;
+  uint64_t max_decoded_per_document;
+  uint32_t max_nesting_depth;
+  uint32_t max_ref_chain_depth;
+  uint32_t max_xref_sections;
+  uint64_t max_warnings_per_code;
+} QuireOpenOptions;
+
+// One input of `quire_merge_with`.
+typedef struct QuireMergeInput {
+  // The document to take pages from.
+  const struct QuireDoc *doc;
+  // `page_count` 1-based page numbers, in the order wanted (repeats
+  // allowed), or NULL and 0.
+  const uint32_t *pages;
+  size_t page_count;
+  // Or a 1-based range string such as `"1, 3-5, 9-7"` (ranges may run backwards); NULL for none.
+  // With neither `pages` nor `spec`, every page is taken.
+  const char *spec;
+  // The title of this input's bookmark when merging with bookmarks
+  // (UTF-8), or NULL for the document's title or a default.
+  const char *title;
+} QuireMergeInput;
+
+// Options for `quire_page_text_with` and `quire_page_text_json`. Fill
+// with `quire_text_options_init`, then set fields.
+typedef struct QuireTextOptions {
+  // `sizeof(QuireTextOptions)`, set by `quire_text_options_init`.
+  size_t struct_size;
+  // Keep text drawn twice over itself (fake bold) once. Default true.
+  bool dedupe;
+  // Keep ligature characters (U+FB01 ...) instead of spelling them out.
+  // Default false.
+  bool ligatures;
+  // Order blocks by layout (columns) instead of the order the content
+  // draws them. Default true.
+  bool reading_order;
+  // Plain text only: join words broken across lines with a hyphen
+  // (D106). Default false.
+  bool dehyphenate;
+  // `quire_page_text_with` only: a `QUIRE_TEXT_*` value. Default
+  // `QUIRE_TEXT_PLAIN`.
+  uint32_t format;
+} QuireTextOptions;
 
 #ifdef __cplusplus
 extern "C" {
@@ -305,6 +506,18 @@ enum QuireStatus quire_render_page_png(const struct QuireDoc *doc,
                                        const struct QuireRenderOptions *opts,
                                        struct QuireBuffer *out);
 
+// Render page `page` as a JPEG file into `*out`, at `quality` 1–100 (85
+// is a good default). Options as for `quire_render_page`, but not
+// `transparent`: the gray formats give a grayscale JPEG, the others RGB.
+//
+// # Safety
+// As `quire_render_page`.
+enum QuireStatus quire_render_page_jpeg(const struct QuireDoc *doc,
+                                        uint32_t page,
+                                        const struct QuireRenderOptions *opts,
+                                        uint8_t quality,
+                                        struct QuireBuffer *out);
+
 // Page `page`'s text in reading order (#126), UTF-8, into `*out`. Not
 // NUL-terminated: use `out->len`.
 //
@@ -313,6 +526,276 @@ enum QuireStatus quire_render_page_png(const struct QuireDoc *doc,
 enum QuireStatus quire_page_text(const struct QuireDoc *doc,
                                  uint32_t page,
                                  struct QuireBuffer *out);
+
+// The attached files (#132) as a UTF-8 JSON array of `{"kind": ...,
+// "name": ..., "fileName": ..., ...}`. `kind` is `"embedded"` (the
+// document's embedded files, fetched by `name`), `"annotation"` (a file
+// attachment annotation, with `page`, 1-based, and `id`) or
+// `"associated"` (listed only in the catalog's `/AF`, with `id`). Also
+// `description`, `mime`, `size`, `created` and `modified` (ISO 8601) and
+// `relationship` when the file has them, and `embedded` (false for a
+// reference to an outside file).
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_attachments_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// An attachment's bytes into `*out`: the embedded file `name` (UTF-8),
+// or, with `name` NULL, the attachment `id` from `quire_attachments_json`
+// on page `page` (an annotation) or with `page` 0 (an associated file).
+//
+// # Safety
+// `doc` is a live handle; `name` is NULL or a NUL-terminated string;
+// `out` is valid for writes.
+enum QuireStatus quire_attachment_data(const struct QuireDoc *doc,
+                                       const char *name,
+                                       uint32_t page,
+                                       uint32_t id,
+                                       struct QuireBuffer *out);
+
+// Embed `len` bytes at `data` as the file `name` (UTF-8, not empty),
+// replacing an embedded file of that name (#132). `opts` may be NULL.
+//
+// # Safety
+// `doc` is a live handle; `name` is a NUL-terminated string; `data` is
+// valid for `len` bytes; `opts` is NULL or points to a
+// `QuireAttachOptions` whose fields are NULL or NUL-terminated strings.
+enum QuireStatus quire_add_attachment(struct QuireDoc *doc,
+                                      const char *name,
+                                      const uint8_t *data,
+                                      size_t len,
+                                      const struct QuireAttachOptions *opts);
+
+// Remove the embedded file `name` (and its `/AF` entry).
+//
+// # Safety
+// `doc` is a live handle; `name` is a NUL-terminated string.
+enum QuireStatus quire_remove_attachment(struct QuireDoc *doc, const char *name);
+
+// The metadata (D54) as a UTF-8 JSON object: `title`, `author`,
+// `subject`, `keywords`, `creator`, `producer`, `creationDate` and
+// `modDate` (ISO 8601), each left out when absent.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_metadata_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Replace the metadata (D54): each non-NULL field is set, each NULL one
+// removed.
+//
+// # Safety
+// `doc` is a live handle; `m` points to a `QuireMetadata` whose fields
+// are NULL or NUL-terminated strings.
+enum QuireStatus quire_set_metadata(struct QuireDoc *doc, const struct QuireMetadata *m);
+
+// The outline (bookmarks, D60) as a UTF-8 JSON array of items: `id`
+// (when read from the file), `title`, `open`, `bold`, `italic`, `color`
+// (`[r, g, b]`, when set), `children`, and the target: `page` (1-based)
+// and `view` (`{"type": "XYZ", "left": ..., "top": ..., "zoom": ...}`,
+// null for unset numbers), `uri`, `other: true`, or none of these.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_outline_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Replace the outline with `items[0..count]`, a tree flattened in
+// preorder; NULL and 0 remove it (D60). Insert, delete, move and retitle
+// by editing the tree `quire_outline_json` returns.
+//
+// # Safety
+// `doc` is a live handle; `items` is NULL or valid for `count` items
+// whose strings are NULL or NUL-terminated.
+enum QuireStatus quire_set_outline(struct QuireDoc *doc,
+                                   const struct QuireOutlineItem *items,
+                                   size_t count);
+
+// The links of page `page` (#130) as a UTF-8 JSON array, in annotation
+// order: `id` (for `quire_delete_link`, when the link is its own
+// object), `rect` (`[x0, y0, x1, y1]` in PDF points, default user space)
+// and the target fields of `quire_outline_json` items. Named
+// destinations are resolved to their page.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_links_json(const struct QuireDoc *doc,
+                                  uint32_t page,
+                                  struct QuireBuffer *out);
+
+// Add a borderless link on page `page` over `rect[0..4]` (`x0, y0, x1,
+// y1` in PDF points) to `target`, a page or a URI (#130). On success
+// `*id` is the new link's id.
+//
+// # Safety
+// `doc` is a live handle; `rect` is valid for 4 values; `target` points
+// to a `QuireTarget` whose `uri` is NULL or NUL-terminated; `id` is valid
+// for writes.
+enum QuireStatus quire_add_link(struct QuireDoc *doc,
+                                uint32_t page,
+                                const double *rect,
+                                const struct QuireTarget *target,
+                                uint32_t *id);
+
+// Delete link `id` (from `quire_links_json`) from page `page`.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_delete_link(struct QuireDoc *doc, uint32_t page, uint32_t id);
+
+// The named destination `name` (UTF-8) as UTF-8 JSON, `{"page": n,
+// "view": {...}}` with `page` 1-based, or `null` when the document has
+// no such name or it leads to no page.
+//
+// # Safety
+// `doc` is a live handle; `name` is a NUL-terminated string; `out` is
+// valid for writes.
+enum QuireStatus quire_destination_json(const struct QuireDoc *doc,
+                                        const char *name,
+                                        struct QuireBuffer *out);
+
+// The page label ranges (#131) as a UTF-8 JSON array, by first page:
+// `{"page": n, "style": "r", "prefix": "A-", "start": 1}` with `page`
+// 1-based and `style` and `prefix` left out when absent; `[]` when the
+// document has none.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_page_labels_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// The label of page `page` ("iv", "A-3", ...) as UTF-8, not
+// NUL-terminated. Without page labels it is the page number; pages before
+// the first range have an empty label.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_page_label(const struct QuireDoc *doc,
+                                  uint32_t page,
+                                  struct QuireBuffer *out);
+
+// Replace the page labels with `ranges[0..count]`; NULL and 0 remove
+// them. The first range starts at page 1 and the pages increase.
+//
+// # Safety
+// `doc` is a live handle; `ranges` is NULL or valid for `count` ranges
+// whose `prefix` is NULL or NUL-terminated.
+enum QuireStatus quire_set_page_labels(struct QuireDoc *doc,
+                                       const struct QuirePageLabelRange *ranges,
+                                       size_t count);
+
+// Fill `opts` with the defaults (the engine's limits included) and its
+// `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_open_options_init(struct QuireOpenOptions *opts);
+
+// `quire_open` with options: strict mode, limits and a format to open
+// the bytes as. `opts` may be NULL for the defaults, which is
+// `quire_open` with no password.
+//
+// # Safety
+// `data` is valid for `len` bytes; `opts` is NULL or a struct filled by
+// `quire_open_options_init` whose `password` is NULL or a NUL-terminated
+// string; `out` is valid for writes.
+enum QuireStatus quire_open_with(const uint8_t *data,
+                                 size_t len,
+                                 const struct QuireOpenOptions *opts,
+                                 struct QuireDoc **out);
+
+// Merge the selected pages of `inputs[0..count]`, in order, into a new
+// document (D16); with `bookmarks`, one outline item per input (D58),
+// titled by its `title`. The inputs are unchanged; one document may be
+// given more than once. On success `*out` is a new handle.
+//
+// # Safety
+// `inputs` is valid for `count` structs, each with a live `doc` and
+// `pages`, `spec` and `title` valid as their comments say; `out` is valid
+// for writes.
+enum QuireStatus quire_merge_with(const struct QuireMergeInput *inputs,
+                                  size_t count,
+                                  bool bookmarks,
+                                  struct QuireDoc **out);
+
+// Insert a blank page so it becomes page `at` (1-based; page count + 1
+// appends) (D119). With `width` and `height` both 0 it takes the
+// displayed size of the page it goes before (the last page when
+// appending); otherwise both are its size in points.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_insert_blank_page(struct QuireDoc *doc,
+                                         uint32_t at,
+                                         double width,
+                                         double height);
+
+// Copy pages of `src` so the first becomes page `at` of `doc` (1-based;
+// page count + 1 appends) (D119). The pages are a selection as in
+// `QuireMergeInput` (`count` numbers at `pages`, or `spec`, or every
+// page with neither). `src` may be `doc` itself: the copies then share
+// the originals' content. Content, fonts and images are copied once per
+// call; each copy gets its own annotations. Links to pages not copied,
+// and form widgets, are left out (see the warnings).
+//
+// # Safety
+// `doc` and `src` are live handles (possibly the same one); `pages` is
+// NULL or valid for `count` values; `spec` is NULL or a NUL-terminated
+// string.
+enum QuireStatus quire_insert_pages(struct QuireDoc *doc,
+                                    uint32_t at,
+                                    const struct QuireDoc *src,
+                                    const uint32_t *pages,
+                                    size_t count,
+                                    const char *spec);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_text_options_init(struct QuireTextOptions *opts);
+
+// Page `page`'s text (#126) with options, as plain text or HTML, UTF-8
+// and not NUL-terminated. `opts` may be NULL for the defaults, which is
+// `quire_page_text`.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_text_options_init`; `out` is valid for writes.
+enum QuireStatus quire_page_text_with(const struct QuireDoc *doc,
+                                      uint32_t page,
+                                      const struct QuireTextOptions *opts,
+                                      struct QuireBuffer *out);
+
+// Page `page`'s structured text (#126) as UTF-8 JSON: `{"width",
+// "height", "blocks": [{"bbox", "lines": [{"bbox", "dir", "vertical",
+// "text", "spans": [{"font", "bold", "italic", "mono", "serif", "size",
+// "color", "text"}]}]}]}`, boxes in displayed-page coordinates (points,
+// origin top-left, y down, after rotation). With `chars`, each span also
+// has `chars`: every character with its `quad` and `origin`. `opts` may
+// be NULL; its `format` and `dehyphenate` must be left at their defaults.
+//
+// # Safety
+// As `quire_page_text_with`.
+enum QuireStatus quire_page_text_json(const struct QuireDoc *doc,
+                                      uint32_t page,
+                                      const struct QuireTextOptions *opts,
+                                      bool chars,
+                                      struct QuireBuffer *out);
+
+// Search for `query` (UTF-8) (#127): case-insensitive unless
+// `case_sensitive`, whitespace and line breaks matching a space, and a
+// hyphen that ends a line optional. Searches every page, or only `page`
+// when it is not 0. The matches, in page and reading order, come back as
+// a UTF-8 JSON array of `{"page": n, "quads": [[x0, y0, x1, y1, x2, y2,
+// x3, y3], ...]}`, with `page` 1-based and one quad per line a match
+// touches, in the coordinates of `quire_page_text_json`.
+//
+// # Safety
+// `doc` is a live handle; `query` is a NUL-terminated string; `out` is
+// valid for writes.
+enum QuireStatus quire_search(const struct QuireDoc *doc,
+                              const char *query,
+                              uint32_t page,
+                              bool case_sensitive,
+                              struct QuireBuffer *out);
 
 #ifdef __cplusplus
 }  // extern "C"

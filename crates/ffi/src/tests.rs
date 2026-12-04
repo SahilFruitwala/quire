@@ -440,3 +440,5 @@ fn render_cache_survives_between_renders() {
     // SAFETY: live handle, freed once.
     unsafe { quire_free(doc) };
 }
+
+mod slice2;

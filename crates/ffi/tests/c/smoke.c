@@ -7,6 +7,7 @@
 
 #include "quire.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +60,15 @@ static QuireDoc *open_file(const char *dir, const char *name) {
   OK(quire_open(data, len, NULL, &doc));
   free(data); /* the engine copied the bytes */
   return doc;
+}
+
+/* The buffer holds `want` somewhere (buffers aren't NUL-terminated). */
+static int contains(const QuireBuffer *buf, const char *want) {
+  size_t n = strlen(want);
+  for (size_t i = 0; buf->data && i + n <= buf->len; i++) {
+    if (memcmp(buf->data + i, want, n) == 0) return 1;
+  }
+  return 0;
 }
 
 /* Page text without surrounding whitespace equals want. */
@@ -143,6 +153,108 @@ int main(int argc, char **argv) {
   OK(quire_warnings_json(merged, &json));
   CHECK(json.len >= 2 && json.data[0] == '[');
   quire_buffer_free(&json);
+
+  /* Slice 2 (D151). Open with options: strict mode refuses a repair. */
+  size_t blen;
+  unsigned char *bad = read_file(dir, "bad-startxref.pdf", &blen);
+  QuireOpenOptions oo;
+  quire_open_options_init(&oo);
+  CHECK(oo.struct_size == sizeof oo && oo.max_objects > 0);
+  oo.strict = true;
+  QuireDoc *strict = NULL;
+  CHECK(quire_open_with(bad, blen, &oo, &strict) == QUIRE_STATUS_SYNTAX);
+  CHECK(strict == NULL);
+  oo.strict = false;
+  OK(quire_open_with(bad, blen, &oo, &strict));
+  quire_free(strict);
+  free(bad);
+
+  /* Merge a selection; insert pages; copy pages within a document. */
+  uint32_t picked[] = {3, 1};
+  QuireMergeInput mi[2] = {
+      {doc, picked, 2, NULL, "Picked"},
+      {broken, NULL, 0, NULL, NULL},
+  };
+  QuireDoc *sel = NULL;
+  OK(quire_merge_with(mi, 2, true, &sel));
+  OK(quire_page_count(sel, &pages));
+  CHECK(pages == 2 + broken_pages);
+  OK(quire_insert_blank_page(sel, 1, 200, 300));
+  OK(quire_page_size(sel, 1, &w, &h));
+  CHECK(w == 200 && h == 300);
+  OK(quire_insert_pages(sel, 2, sel, NULL, 0, "2-1"));
+  OK(quire_page_count(sel, &pages));
+  CHECK(pages == 5 + broken_pages);
+
+  /* Outline, with a NAN for an unset view number. */
+  QuireOutlineItem items[2];
+  memset(items, 0, sizeof items);
+  items[0].title = "Top";
+  items[0].open = true;
+  items[0].target.kind = QUIRE_TARGET_NONE;
+  items[1].title = "Child";
+  items[1].level = 1;
+  items[1].target.kind = QUIRE_TARGET_PAGE;
+  items[1].target.page = 2;
+  items[1].target.view = QUIRE_VIEW_XYZ;
+  items[1].target.view_nums[0] = 0;
+  items[1].target.view_nums[1] = 792;
+  items[1].target.view_nums[2] = NAN;
+  OK(quire_set_outline(sel, items, 2));
+  OK(quire_outline_json(sel, &json));
+  CHECK(contains(&json, "\"title\":\"Child\",\"page\":2,\"view\":{\"type\":\"XYZ\",\"left\":0,\"top\":792,\"zoom\":null}"));
+  quire_buffer_free(&json);
+
+  /* Metadata, a link, labels, an attachment. */
+  QuireMetadata meta;
+  memset(&meta, 0, sizeof meta);
+  meta.title = "Smoke";
+  OK(quire_set_metadata(sel, &meta));
+  OK(quire_metadata_json(sel, &json));
+  CHECK(json.len == 17 && contains(&json, "{\"title\":\"Smoke\"}"));
+  quire_buffer_free(&json);
+  double rect[4] = {10, 10, 100, 40};
+  QuireTarget to;
+  memset(&to, 0, sizeof to);
+  to.kind = QUIRE_TARGET_URI;
+  to.uri = "https://example.com/";
+  uint32_t link = 0;
+  OK(quire_add_link(sel, 1, rect, &to, &link));
+  CHECK(link > 0);
+  OK(quire_links_json(sel, 1, &json));
+  CHECK(contains(&json, "\"uri\":\"https://example.com/\""));
+  quire_buffer_free(&json);
+  QuirePageLabelRange labels[] = {{1, 'r', NULL, 0}, {3, 'D', "P-", 1}};
+  OK(quire_set_page_labels(sel, labels, 2));
+  OK(quire_page_label(sel, 4, &json));
+  CHECK(json.len == 3 && memcmp(json.data, "P-2", 3) == 0);
+  quire_buffer_free(&json);
+  const unsigned char note[] = "hello";
+  QuireAttachOptions ao = {"A note", "text/plain", NULL, NULL};
+  OK(quire_add_attachment(sel, "note.txt", note, 5, &ao));
+  OK(quire_attachment_data(sel, "note.txt", 0, 0, &json));
+  CHECK(json.len == 5 && memcmp(json.data, "hello", 5) == 0);
+  quire_buffer_free(&json);
+
+  /* Text as HTML and JSON, search, JPEG. */
+  QuireTextOptions to2;
+  quire_text_options_init(&to2);
+  CHECK(to2.struct_size == sizeof to2 && to2.dedupe && to2.reading_order);
+  to2.format = QUIRE_TEXT_HTML;
+  OK(quire_page_text_with(doc, 2, &to2, &json));
+  CHECK(json.len > 0 && json.data[0] == '<' && contains(&json, "Page 2"));
+  quire_buffer_free(&json);
+  OK(quire_page_text_json(doc, 2, NULL, false, &json));
+  CHECK(contains(&json, "\"text\":\"Page 2\""));
+  quire_buffer_free(&json);
+  OK(quire_search(doc, "page", 0, false, &json));
+  CHECK(contains(&json, "{\"page\":3,\"quads\":[["));
+  quire_buffer_free(&json);
+  QuireBuffer jpeg = {NULL, 0};
+  OK(quire_render_page_jpeg(doc, 1, NULL, 80, &jpeg));
+  CHECK(jpeg.len > 4 && jpeg.data[0] == 0xFF && jpeg.data[1] == 0xD8);
+  quire_buffer_free(&jpeg);
+  quire_free(sel);
 
   /* Errors: a status, a code and a message; outputs cleared. */
   QuireDoc *none = doc;
