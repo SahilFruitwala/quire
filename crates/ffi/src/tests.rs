@@ -391,7 +391,7 @@ fn render_fit_ignores_scale() {
 }
 
 /// The render cache survives from one render to the next with no fonts
-/// registered (D74, D147). Each render reads the substitute fonts afresh,
+/// registered (D74, D148). Each render reads the substitute fonts afresh,
 /// and the cache is keyed on the set's identity, so a new empty set per
 /// render would empty it every time.
 #[test]

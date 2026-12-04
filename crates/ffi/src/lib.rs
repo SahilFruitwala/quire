@@ -1,4 +1,4 @@
-//! C ABI for the Quire PDF engine (#145, D147).
+//! C ABI for the Quire PDF engine (#145, D148).
 //!
 //! Conventions, for every function (the header `include/quire.h` repeats
 //! them):
@@ -307,7 +307,7 @@ fn page_index(page: u32) -> Result<usize> {
 }
 
 /// An option struct from the caller: the defaults, overwritten by the
-/// first `struct_size` bytes it gave (D147). `T` starts with
+/// first `struct_size` bytes it gave (D148). `T` starts with
 /// `struct_size: usize`.
 ///
 /// For this to hold across versions, option structs only grow at the end,
@@ -395,7 +395,7 @@ pub struct QuireDoc {
 }
 
 /// A document's render cache, which may move to another thread with its
-/// handle (D147).
+/// handle (D148).
 #[derive(Default)]
 struct RenderCell(RefCell<RenderCache>);
 

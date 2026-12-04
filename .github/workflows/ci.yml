@@ -39,7 +39,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cbindgen@0.29.2
-      - name: C ABI (D147)
+      - name: C ABI (D148)
         run: scripts/ffi-test.sh
 
   wasm:

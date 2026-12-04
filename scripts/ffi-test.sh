@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# C ABI checks (#145, D147):
+# C ABI checks (#145, D148):
 #
 #   scripts/ffi-test.sh           check include/quire.h is current, build
 #                                 the library, run the C smoke test

@@ -1,5 +1,5 @@
 /*
- * Quire: a C ABI for the Quire PDF engine (#145, D147).
+ * Quire: a C ABI for the Quire PDF engine (#145, D148).
  *
  * Conventions:
  * - QuireDoc is an opaque handle. quire_open, quire_create and quire_merge

@@ -1,6 +1,6 @@
 [package]
 name = "quire-ffi"
-description = "C ABI for the Quire PDF engine (#145, D147)"
+description = "C ABI for the Quire PDF engine (#145, D148)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

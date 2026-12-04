@@ -73,7 +73,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 |---|---|
 | `crates/core` | `quire-pdf`, the engine |
 | `crates/wasm` | `quire-pdf-wasm`, the npm binding (`@sahilfruitwala/quire`); `js/` holds the hand-written entries |
-| `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D147) |
+| `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D148) |
 | `fonts` | optional substitute-font packages for rendering (`@sahilfruitwala/quire-fonts`, `-cjk`; D66) |
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
 | `deny.toml` | license gate: permissive licences only |
@@ -100,7 +100,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D147). This first slice opens documents, edits pages, merges, saves, renders and extracts text; the rest of the JS API is still to come.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148). This first slice opens documents, edits pages, merges, saves, renders and extracts text; the rest of the JS API is still to come.
 
 ```c
 #include "quire.h"

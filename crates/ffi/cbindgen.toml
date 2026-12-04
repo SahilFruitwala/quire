@@ -1,4 +1,4 @@
-# Generates include/quire.h (D147). Regenerate with scripts/ffi-test.sh
+# Generates include/quire.h (D148). Regenerate with scripts/ffi-test.sh
 # --update, or: cbindgen --config cbindgen.toml --output include/quire.h
 language = "C"
 cpp_compat = true
@@ -13,7 +13,7 @@ sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
 no_includes = true
 header = """
 /*
- * Quire: a C ABI for the Quire PDF engine (#145, D147).
+ * Quire: a C ABI for the Quire PDF engine (#145, D148).
  *
  * Conventions:
  * - QuireDoc is an opaque handle. quire_open, quire_create and quire_merge

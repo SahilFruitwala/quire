@@ -1,4 +1,4 @@
-/* C smoke test for the Quire C ABI (#145, D147): the header compiles as
+/* C smoke test for the Quire C ABI (#145, D148): the header compiles as
  * C99 with every warning on, and the library links and works from C.
  *
  *   scripts/ffi-test.sh
