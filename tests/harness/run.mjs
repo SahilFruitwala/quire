@@ -9,7 +9,9 @@
 // --tier c runs the 1,000-file SafeDocs set (scripts/fetch-tier-c.mjs) instead
 // of tiers A+B. There is no reviewed exclusion list for it: an input that
 // already fails the checks is excluded automatically, and every other
-// problem is a failure (#59, nightly, not a PR gate).
+// problem is a failure (#59, by hand since D138, not a PR gate).
+// A lossy page over the limits in pdf.js is checked again with Quire's
+// renderer (D148), and the pages that pass only there are listed.
 // Needs: scripts/build-wasm.sh, scripts/fetch-corpus.mjs, `npm ci` here, qpdf.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
@@ -223,36 +225,92 @@ function comparePage(a, b, lossy = false, looseText = false) {
   if (looseText ? noSpace(a.text) !== noSpace(b.text) : a.text !== b.text) return "text differs";
   if (a.rotate !== b.rotate) return `rotation ${a.rotate} vs ${b.rotate}`;
   if (a.w !== b.w || a.h !== b.h) return `size ${a.w}x${a.h} vs ${b.w}x${b.h}`;
-  if (lossy) {
-    const gray = lossy === "gray";
-    const what = gray ? "luma" : "pixel";
-    const mean = meanDiff(blurred(a), blurred(b), 3, gray);
-    if (mean > LOSSY_MEAN_DIFF) return `mean ${what} difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}`;
-    const raw = meanDiff(a.pixels, b.pixels, 4, gray);
-    return raw > LOSSY_RAW_DIFF ? `raw mean ${what} difference ${raw.toFixed(2)} > ${LOSSY_RAW_DIFF}` : null;
-  }
+  if (lossy) return lossyDiff(a, b, lossy);
   const n = pixelmatch(a.pixels, b.pixels, null, a.w, a.h, { threshold: 0 });
   return n ? `${n} pixels differ` : null;
+}
+
+/** D23's mean difference of two same-size renders (`lossy` as in comparePage), or null. */
+function lossyDiff(a, b, lossy) {
+  const gray = lossy === "gray";
+  const what = gray ? "luma" : "pixel";
+  const mean = meanDiff(blurred(a), blurred(b), 3, gray);
+  if (mean > LOSSY_MEAN_DIFF) return `mean ${what} difference ${mean.toFixed(2)} > ${LOSSY_MEAN_DIFF}`;
+  return rawDiff(a, b, lossy);
+}
+
+/** D138's raw limit on two same-size renders, or null. */
+function rawDiff(a, b, lossy) {
+  const gray = lossy === "gray";
+  const raw = meanDiff(a.pixels, b.pixels, 4, gray);
+  return raw > LOSSY_RAW_DIFF ? `raw mean ${gray ? "luma" : "pixel"} difference ${raw.toFixed(2)} > ${LOSSY_RAW_DIFF}` : null;
+}
+
+// Gray follows how Quire draws a colour (D134), and pdf.js draws some
+// ICC-based colour differently: tier-C 0000355.pdf, with grayscale on,
+// measures 6.80, 14.87 and 6.18 on pages 18, 36 and 61 in pdf.js, where
+// pdf.js and Quire are 6.77, 15.49 and 6.29 apart on the original but at
+// most 0.43 apart on the gray output, and in Quire the pages differ by at
+// most 0.40. So, as in gray.mjs (D146), a page over the lossy limits in
+// pdf.js is drawn again by Quire on both sides and fails only when it is
+// over them there too. Text and page size stay pdf.js's.
+// A page over only the raw limit there is drawn at FINE times the scale,
+// and the raw limit applies to that: a scan downsampled to max_dpi aliases
+// at the harness's scale (D138), and less the finer it is drawn, while a
+// shift grows with the scale. 0000916.pdf, a 300 dpi text scan capped at
+// 200 dpi by saveToTarget's step 1, measures 11.1 to 13.9 raw in Quire at
+// 0.5 and 6.7 to 8.7 at 2, and is best at no shift; shifted by 1 pt it
+// measures 36.6 to 45.5 at 2, and by 2 pt 34.1 to 40.4.
+const FINE = 4;
+const rejudged = []; // "<file> <check> page <n>: <pdf.js problem>", for the report
+let current = ""; // the file being checked
+
+/** Page `i` (1-based) of `pdf` drawn by Quire, as RGBA; null if it can't be. */
+function quirePage(pdf, i, scale = SCALE) {
+  try {
+    const px = pdf.renderPage(i - 1, { scale });
+    return { w: px.width, h: px.height, pixels: px.data };
+  } catch {
+    return null;
+  }
 }
 
 /** Check one merged output; `sources` lists [srcDoc, srcCache, page] per output page. */
 // D16 drops form widgets on purpose; when a merge reports it, rasters are
 // compared without annotations (0 = DISABLE) so only page content is checked.
-async function checkOutput(bytes, sources, annotationMode = 1, lossy = false, looseText = false) {
+// `quireSrc`: for a lossy check, `{ pdf, check }`: the source as a Pdf, to
+// draw pages over the limits again with Quire (above), and the check's name.
+async function checkOutput(bytes, sources, annotationMode = 1, lossy = false, looseText = false, quireSrc = null) {
   const q = qpdfCheck(bytes);
   if (q) return q;
   const { doc, error, warnings } = await pdfjsLoad(bytes);
   if (error) return error;
+  let quireOut = null;
   try {
     if (warnings.some((w) => /Indexing all PDF objects/.test(w))) return "pdf.js recovered the xref";
     if (doc.numPages !== sources.length) return `pdf.js page count ${doc.numPages}, expected ${sources.length}`;
     for (let i = 0; i < sources.length; i++) {
       const [srcDoc, srcCache, p] = sources[i];
-      const diff = comparePage(await pageInfo(srcDoc, p, srcCache, annotationMode), await pageInfo(doc, i + 1, null, annotationMode), lossy, looseText);
+      const a = await pageInfo(srcDoc, p, srcCache, annotationMode), b = await pageInfo(doc, i + 1, null, annotationMode);
+      let diff = comparePage(a, b, lossy, looseText);
+      // Only a raster difference is judged again: text, rotation and size passed.
+      if (diff && lossy && quireSrc && a.w === b.w && a.h === b.h && lossyDiff(a, b, lossy) === diff) {
+        quireOut ??= Pdf.open(bytes, OPEN);
+        const x = quirePage(quireSrc.pdf, p), y = quirePage(quireOut, i + 1);
+        let again = !x || !y ? "Quire can't draw it" : x.w !== y.w || x.h !== y.h ? "size differs" : lossyDiff(x, y, lossy);
+        if (again && again === rawDiff(x, y, lossy)) {
+          const u = quirePage(quireSrc.pdf, p, FINE * SCALE), v = quirePage(quireOut, i + 1, FINE * SCALE);
+          const fine = !u || !v ? "Quire can't draw it" : u.w !== v.w || u.h !== v.h ? "size differs" : rawDiff(u, v, lossy);
+          again = fine ? `${again}, at scale ${FINE * SCALE}: ${fine}` : null;
+        }
+        if (again) diff = `${diff}; in Quire: ${again}`;
+        else { rejudged.push(`${current} ${quireSrc.check} page ${i + 1}: ${diff}`); diff = null; }
+      }
       if (diff) return `page ${i + 1} (source page ${p}): ${diff}`;
     }
     return null;
   } finally {
+    quireOut?.free();
     await doc.loadingTask.destroy();
   }
 }
@@ -395,7 +453,7 @@ async function runFile(f) {
         const out = pdf.save({ compress: true, images: true });
         if (out.length > lossless.length) fail(`images: ${out.length} bytes > lossless ${lossless.length}`);
         r.images = { lossless: lossless.length, lossy: out.length };
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true, false, { pdf, check: "images" });
         if (problem) fail(`images: ${problem}`);
       } catch (e) {
         fail(`images: ${e.code ?? ""} ${e.message}`);
@@ -406,7 +464,7 @@ async function runFile(f) {
       try {
         const out = pdf.save({ compress: true, images: { grayscale: true } });
         r.gray = { lossy: r.images?.lossy, gray: out.length };
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray");
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray", false, { pdf, check: "grayscale" });
         if (problem) fail(`grayscale: ${problem}`);
       } catch (e) {
         fail(`grayscale: ${e.code ?? ""} ${e.message}`);
@@ -417,7 +475,7 @@ async function runFile(f) {
       try {
         const out = pdf.save({ compress: true, grayscale: true });
         r.grayAll = { gray: r.gray?.gray, all: out.length };
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray");
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray", false, { pdf, check: "grayscale all" });
         if (problem) fail(`grayscale all: ${problem}`);
       } catch (e) {
         fail(`grayscale all: ${e.code ?? ""} ${e.message}`);
@@ -429,7 +487,7 @@ async function runFile(f) {
         const out = pdf.save({ compress: true, images: { bilevel: true } });
         r.bilevel = { lossy: r.images?.lossy, bilevel: out.length };
         if (r.images && out.length > r.images.lossy) fail(`bilevel: ${out.length} bytes > lossy ${r.images.lossy}`);
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true, false, { pdf, check: "bilevel" });
         if (problem) fail(`bilevel: ${problem}`);
       } catch (e) {
         fail(`bilevel: ${e.code ?? ""} ${e.message}`);
@@ -442,7 +500,7 @@ async function runFile(f) {
         const out = pdf.save({ compress: true, images: { quality: 85, minQuality: 45, minSsim: 0.955 } });
         r.ssim = { lossy: r.images?.lossy, ssim: out.length };
         if (out.length > lossless) fail(`ssim: ${out.length} bytes > lossless ${lossless}`);
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true, false, { pdf, check: "ssim" });
         if (problem) fail(`ssim: ${problem}`);
       } catch (e) {
         fail(`ssim: ${e.code ?? ""} ${e.message}`);
@@ -455,7 +513,7 @@ async function runFile(f) {
         const out = pdf.save({ compress: true, images: { quality: 85, minQuality: 45, minSsim: 0.955, minPalettePsnr: 40 } });
         r.palette = { ssim: r.ssim?.ssim, palette: out.length };
         if (out.length > lossless) fail(`palette: ${out.length} bytes > lossless ${lossless}`);
-        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true);
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, true, false, { pdf, check: "palette" });
         if (problem) fail(`palette: ${problem}`);
       } catch (e) {
         fail(`palette: ${e.code ?? ""} ${e.message}`);
@@ -472,7 +530,7 @@ async function runFile(f) {
         if (t.fit && t.bytes.length > target) fail(`target: fit but ${t.bytes.length} bytes > ${target}`);
         if (!t.fit && t.bytes.length > lossless) fail(`target: ${t.bytes.length} bytes > lossless ${lossless}`);
         const trimmed = t.step > 0 && targetLadder()[t.step - 1].trimVectors;
-        const problem = await checkOutput(t.bytes, pages(n).map((p) => [srcDoc, cache, p]), 1, true, trimmed);
+        const problem = await checkOutput(t.bytes, pages(n).map((p) => [srcDoc, cache, p]), 1, true, trimmed, { pdf, check: "target" });
         if (problem) fail(`target (step ${t.step}): ${problem}`);
       } catch (e) {
         fail(`target: ${e.code ?? ""} ${e.message}`);
@@ -497,6 +555,7 @@ const t0 = Date.now();
 for (const f of files) {
   if (args.only && !f.id.includes(args.only)) continue;
   let r;
+  current = f.id;
   try { r = await runFile(f); }
   catch (e) { r = { id: f.id, status: "fail", detail: [`harness: ${e?.stack ?? e}`] }; }
   results.push(r);
@@ -504,7 +563,8 @@ for (const f of files) {
 }
 rmSync(tmp, { recursive: true, force: true });
 const count = (s) => results.filter((r) => r.status === s).length;
-const summary = { files: results.length, pass: count("pass"), excluded: count("excluded"), excludedOutputClean: results.filter((r) => r.outputClean).length, fail: count("fail"), seconds: Math.round((Date.now() - t0) / 1000) };
-writeFileSync(args.report, JSON.stringify({ summary, results }, null, 1) + "\n");
-console.log(`\n${summary.files} files: ${summary.pass} pass, ${summary.excluded} excluded (${summary.excludedOutputClean} with a clean merged output), ${summary.fail} fail (${summary.seconds}s)`);
+const summary = { files: results.length, pass: count("pass"), excluded: count("excluded"), excludedOutputClean: results.filter((r) => r.outputClean).length, fail: count("fail"), rejudged: rejudged.length, seconds: Math.round((Date.now() - t0) / 1000) };
+writeFileSync(args.report, JSON.stringify({ summary, rejudged, results }, null, 1) + "\n");
+for (const line of rejudged) console.log(`in Quire only: ${line}`);
+console.log(`\n${summary.files} files: ${summary.pass} pass, ${summary.excluded} excluded (${summary.excludedOutputClean} with a clean merged output), ${summary.fail} fail; ${rejudged.length} lossy pages within the limits only as Quire draws them (${summary.seconds}s)`);
 process.exit(summary.fail ? 1 : 0);
