@@ -1,0 +1,27 @@
+# The Python package (#146, D149): ctypes over libquire (D148). Build the
+# library first and put it next to quire/__init__.py (scripts/python-test.sh
+# does), or point QUIRE_LIBRARY at it. Wheels with the library inside are a
+# later step (D149).
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quire"
+dynamic = ["version"]
+description = "The Quire PDF engine for Python"
+requires-python = ">=3.9"
+license = { text = "UNLICENSED" }
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools]
+packages = ["quire"]
+
+[tool.setuptools.package-data]
+quire = ["py.typed", "libquire.so", "libquire.dylib", "quire.dll"]
+
+[tool.setuptools.dynamic]
+version = { attr = "quire._version.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

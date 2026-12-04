@@ -74,6 +74,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 | `crates/core` | `quire-pdf`, the engine |
 | `crates/wasm` | `quire-pdf-wasm`, the npm binding (`@sahilfruitwala/quire`); `js/` holds the hand-written entries |
 | `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D148) |
+| `python` | the `quire` Python package over the C ABI (D149) |
 | `fonts` | optional substitute-font packages for rendering (`@sahilfruitwala/quire-fonts`, `-cjk`; D66) |
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
 | `deny.toml` | license gate: permissive licences only |
@@ -126,6 +127,23 @@ quire_free(doc);
 
 Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based, failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
 
+## Python
+
+`python/` is the `quire` package (D149): Python over `libquire` through `ctypes`, so it needs no build step of its own. Until wheels ship the library inside, build it and point `QUIRE_LIBRARY` at it (or copy it next to `quire/__init__.py`):
+
+```python
+import quire  # QUIRE_LIBRARY=target/release/libquire.so
+
+with quire.open("in.pdf") as doc:
+    doc.rotate([1], 90)
+    doc.delete_pages([3])
+    open("out.pdf", "wb").write(doc.save(compress_level=6))
+    png = doc.render_png(1, dpi=150)
+    print(doc.text(1))
+```
+
+Errors raise `quire.QuireError` with the JS API's `code`. Calls release the GIL, so separate documents render in parallel threads; each document serialises its own calls. `scripts/python-test.sh` builds the library and runs the tests.
+
 ## Development
 
 ```sh
@@ -134,6 +152,7 @@ cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
 ./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
+./scripts/python-test.sh        # Python package tests (needs pytest)
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
