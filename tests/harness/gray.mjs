@@ -15,9 +15,10 @@
 //   and are counted apart. Gray follows how Quire draws a colour (D134),
 //   and pdf.js draws some colours differently (Separation and DeviceN
 //   through Lab or ICC alternates, and some ICC-based RGB, found on tier C),
-//   so a page over the
-//   limits is checked again with Quire's renderer on both sides, and fails
-//   only when it is over them there too.
+//   so a page over the limits is checked again with Quire's renderer on
+//   both sides, and fails only when it is over them there too. CMYK
+//   colours are compensated so that 100% K is black (D146): a pixel's gray
+//   may match its luma either as drawn or compensated.
 // Also measured, not gated: colourful pixels (channels more than 16 apart)
 // before and after, over the pages checked.
 // With --all images are converted too (D134, JS `grayscale`), and the
@@ -113,6 +114,18 @@ async function page(doc, i) {
 }
 
 const luma = (p, i) => 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+// CMYK colours turn gray with black-point compensation (D146): luma `y`
+// (0-255) of 100% K as drawn, 46, becomes 0, scaled in linear light. A
+// pixel may match either way, as the page may mix CMYK and other colours.
+const dec = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+const enc = (v) => (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
+const BLACK = dec(0.1816);
+const COMPENSATED = Float64Array.from({ length: 2561 }, (_, i) => 255 * enc(Math.max(0, (dec(i / 2560) - BLACK) / (1 - BLACK))));
+const compensated = (y) => COMPENSATED[Math.round((y / 255) * 2560)];
+// Anti-aliased edges of 100% K blend in sRGB, so they follow a straight
+// stretch, 46 to 0 with white kept, instead.
+const stretched = (y) => Math.max(0, ((y - 255 * 0.1816) / (1 - 0.1816)));
+const grayDiff = (y, g) => Math.min(Math.abs(y - g), Math.abs(compensated(y) - g), Math.abs(stretched(y) - g));
 const colourful = (p) => {
   let n = 0;
   for (let i = 0; i < p.length; i += 4) {
@@ -128,7 +141,7 @@ function diff(a, b, w, h) {
   let n = 0, max = 0, sum = 0;
   const big = new Uint8Array(w * h);
   for (let i = 0; i < a.length; i += 4) {
-    const d = Math.abs(luma(a, i) - luma(b, i));
+    const d = grayDiff(luma(a, i), luma(b, i));
     sum += d;
     if (d > max) max = d;
     if (d > MAX_DELTA) n++;

@@ -5,7 +5,9 @@
 //! **Gray value.** D134's mapping, so images and vectors agree: Rec. 601
 //! luma (0.299 R + 0.587 G + 0.114 B) of RGB components as written (Cal
 //! RGB taken as sRGB); CMYK (device or Cal) through the renderer's
-//! DeviceCMYK conversion (D71); CalGray and ICC-based gray as they are.
+//! DeviceCMYK conversion (D71), with black-point compensation so that
+//! 100% K is black (`cmyk_gray`); CalGray and ICC-based gray as they are.
+//! A CMYK profile is compensated by its own 100% K.
 //! ICC-based colour, Lab, Indexed, Separation and DeviceN go through the
 //! renderer to sRGB (their profile, lookup table or tint transform), then
 //! luma: unlike images (D134), an ICC-based colour isn't taken as written,
@@ -54,7 +56,7 @@ use std::rc::Rc;
 use crate::content::{self, Op, number};
 use crate::document::Document;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
-use crate::render::colour::{ColourSpace, Special, cmyk_to_srgb};
+use crate::render::colour::{ColourSpace, Special, cmyk_gray, compensate};
 use crate::render::function::Function;
 
 /// Rec. 601 luma weights, as D134.
@@ -144,7 +146,12 @@ pub(crate) fn gray_of(cs: &ColourSpace, c: &[f64]) -> Option<f64> {
     match cs {
         ColourSpace::Gray => Some(at(0)),
         ColourSpace::Rgb => Some(luma([at(0), at(1), at(2)])),
-        ColourSpace::Cmyk => Some(luma(cmyk_to_srgb(at(0), at(1), at(2), at(3)))),
+        ColourSpace::Cmyk => Some(cmyk_gray(at(0), at(1), at(2), at(3))),
+        // A CMYK profile gets the same black point: its own 100% K.
+        ColourSpace::Icc { profile, .. } if profile.components() == 4 => {
+            let gray = |c: &[f64]| cs.to_device(c).map(|d| luma(d.to_srgb()));
+            Some(compensate(gray(c)?, gray(&[0.0, 0.0, 0.0, 1.0])?))
+        }
         ColourSpace::Indexed {
             base,
             hival,
@@ -1426,8 +1433,8 @@ mod tests {
     #[test]
     fn device_operators_become_gray() {
         assert_eq!(run("1 0 0 rg 0 0 1 RG"), "0.299 g 0.114 G");
-        // K = 1 is drawn as the renderer's CMYK black (D71), a dark gray.
-        assert_eq!(run("0 0 0 1 k 0 0 0 0 K"), "0.1816 g 1 G");
+        // K = 1 is black: the renderer's CMYK black, compensated.
+        assert_eq!(run("0 0 0 1 k 0 0 0 0 K"), "0 g 1 G");
         assert_eq!(run("0.5 g 0.25 G"), "0.5 g 0.25 G");
     }
 
@@ -1435,7 +1442,7 @@ mod tests {
     fn named_device_spaces_become_device_gray() {
         assert_eq!(
             run("/DeviceRGB cs 0 1 0 sc /DeviceCMYK CS 0 0 0 1 SC"),
-            "/DeviceGray cs 0.587 g /DeviceGray CS 0.1816 G 0.1816 G"
+            "/DeviceGray cs 0.587 g /DeviceGray CS 0 G"
         );
         // A pattern space is left alone, and its scn too.
         assert_eq!(run("/Pattern cs /P0 scn"), "/Pattern cs /P0 scn");
@@ -1460,7 +1467,7 @@ mod tests {
             String::from_utf8_lossy(&content::write(&o))
                 .trim()
                 .replace('\n', " "),
-            "1 g 0.5 SC 0.1816 g"
+            "1 g 0.5 SC 0 g"
         );
     }
 

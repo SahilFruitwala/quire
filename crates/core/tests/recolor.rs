@@ -150,8 +150,29 @@ fn colourful_pixels(rgba: &[u8]) -> usize {
         .count()
 }
 
+/// `y` (0–255) with black-point compensation for CMYK (D146): Quire's
+/// CMYK black, 100% K drawn as 46/255, becomes 0, scaled in linear light.
+fn compensated(y: f64) -> f64 {
+    let dec = |v: f64| {
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let enc = |v: f64| {
+        if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let k = dec(0.181_6);
+    255.0 * enc(((dec(y / 255.0) - k) / (1.0 - k)).max(0.0))
+}
+
 /// Mean and largest difference between the luma of `before` and the gray
-/// of `after`.
+/// of `after`: as drawn, or compensated as CMYK colours are (D146).
 fn luma_diff(before: &[u8], after: &[u8]) -> (f64, f64) {
     let mut sum = 0.0;
     let mut max: f64 = 0.0;
@@ -163,7 +184,8 @@ fn luma_diff(before: &[u8], after: &[u8]) -> (f64, f64) {
         .zip(after.as_chunks::<4>().0)
     {
         let y = 0.299 * f64::from(a[0]) + 0.587 * f64::from(a[1]) + 0.114 * f64::from(a[2]);
-        let d = (y - f64::from(b[1])).abs();
+        let g = f64::from(b[1]);
+        let d = (y - g).abs().min((compensated(y) - g).abs());
         sum += d;
         max = max.max(d);
         n += 1.0;
