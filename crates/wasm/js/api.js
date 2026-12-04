@@ -310,7 +310,7 @@ function renderArgs(page, opts, usage) {
   return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
 }
 
-/** Checked `annotations` and `rasterDpi` for the vector outputs (D151). */
+/** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
 function vectorArgs(annotations, rasterDpi) {
   if (typeof annotations !== "boolean") throw invalid("annotations must be true or false");
   if (typeof rasterDpi !== "number" || !Number.isFinite(rasterDpi) || rasterDpi <= 0 || rasterDpi > 2400) throw invalid("rasterDpi must be a number greater than 0 and at most 2400");
@@ -592,7 +592,7 @@ export class Pdf {
 
   /**
    * Pages of `pdf` drawn into a new document as plain drawing commands
-   * (#139, D151): `{ pages?, annotations = true, rasterDpi = 150 }`. Each
+   * (#139, D152): `{ pages?, annotations = true, rasterDpi = 150 }`. Each
    * page is upright at its displayed size; text becomes glyph shapes, images
    * are re-encoded losslessly, and shadings and soft masks become images at
    * `rasterDpi`. Fonts, annotations, forms, links and the outline aren't
@@ -1426,7 +1426,7 @@ export class Pdf {
   }
 
   /**
-   * Page `page` (0-based) as an SVG document string (#144, D151), as shown
+   * Page `page` (0-based) as an SVG document string (#144, D152), as shown
    * and sized in points: `{ annotations = true, rasterDpi = 150 }`. Paths
    * are vectors, text is glyph shapes (each glyph defined once), images are
    * embedded PNGs, and shadings and soft masks are images at `rasterDpi`.

@@ -1,4 +1,4 @@
-//! SVG output (#144, D151): a page as an SVG document.
+//! SVG output (#144, D152): a page as an SVG document.
 //!
 //! Paths become `<path>` elements in displayed-page points, y down, with
 //! colours converted to sRGB. Glyphs are written once each as outlines in
@@ -548,7 +548,7 @@ impl Backend for Svg {
 
 impl Document {
     /// Page `index` (0-based) as an SVG document, as shown: the CropBox,
-    /// after `/Rotate`, scaled by `/UserUnit`, in points (D151). Paths and
+    /// after `/Rotate`, scaled by `/UserUnit`, in points (D152). Paths and
     /// glyph outlines are vectors and images are embedded PNGs; shadings,
     /// tiling patterns drawn as tiles, and soft masks are rasters at
     /// [`VectorOptions::raster_dpi`]. Text is drawn as glyph shapes.

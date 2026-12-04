@@ -1662,7 +1662,7 @@ impl RawPdf {
     }
 
     /// The selected pages (1-based `spec` or `list`, all when neither)
-    /// drawn into a new document as plain drawing commands (#139, D151).
+    /// drawn into a new document as plain drawing commands (#139, D152).
     /// `raster_dpi` is the resolution of shadings and soft masks.
     #[wasm_bindgen(js_name = pagesToPdf)]
     pub fn pages_to_pdf(
@@ -1687,7 +1687,7 @@ impl RawPdf {
         })
     }
 
-    /// Page `page` (0-based) as an SVG document (#144, D151).
+    /// Page `page` (0-based) as an SVG document (#144, D152).
     #[wasm_bindgen(js_name = renderPageSvg)]
     pub fn render_page_svg(
         &self,

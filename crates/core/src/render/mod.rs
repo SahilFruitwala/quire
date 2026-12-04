@@ -244,13 +244,13 @@ pub(crate) trait Device {
     }
     /// Page default user space → the pixels images are decoded for:
     /// [`Device::pixel_matrix`] unless the device keeps images at their
-    /// full resolution (`None`), as SVG and PDF output do (D151).
+    /// full resolution (`None`), as SVG and PDF output do (D152).
     fn image_matrix(&self) -> Option<Matrix> {
         self.pixel_matrix()
     }
     /// Most tiling-pattern cells drawn one by one before the pattern is
     /// drawn into a tile and repeated; `None` for the interpreter's
-    /// default. The vector devices replay more, as vectors (D151).
+    /// default. The vector devices replay more, as vectors (D152).
     fn replayed_cells(&self) -> Option<f64> {
         None
     }
@@ -296,7 +296,7 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
 }
 
 /// Page `index`, page default user space → displayed points (y down), and
-/// the displayed size, for the vector devices (D151); `opts` checked.
+/// the displayed size, for the vector devices (D152); `opts` checked.
 pub(crate) fn vector_page(
     doc: &Document,
     index: usize,

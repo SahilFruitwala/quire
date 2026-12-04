@@ -83,6 +83,7 @@ setup_python() {
   if [ ! -x "$tools/venv/bin/python3" ]; then
     step "create Python venv"
     python3 -m venv "$tools/venv"
+    hash -r # bash cached the system python3; use the venv's from here on
   fi
   if ! python3 -c "import pyhanko, fontTools, pytest, sys; from importlib.metadata import version as v; sys.exit(v('pyhanko') != '$PYHANKO_VERSION' or v('fonttools') != '$FONTTOOLS_VERSION' or v('pytest') != '$PYTEST_VERSION')" 2>/dev/null; then
     step "install pyHanko $PYHANKO_VERSION, fontTools $FONTTOOLS_VERSION, pytest $PYTEST_VERSION"

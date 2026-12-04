@@ -90,7 +90,7 @@ fn filter(out: &mut Vec<u8>, kind: u8, row: &[u8], prev: &[u8], bpp: usize) {
 /// 8-bit samples, `bpp` bytes per pixel, with each row given the PNG
 /// filter (0–4) whose output has the smallest sum of absolute signed
 /// bytes and its filter byte in front: PNG's `IDAT` before compression,
-/// and PDF's `/Predictor 15` data (D151).
+/// and PDF's `/Predictor 15` data (D152).
 pub(crate) fn png_rows(
     data: &[u8],
     width: usize,
@@ -152,7 +152,7 @@ pub(crate) fn png(data: &[u8], width: u32, height: u32, colour_type: u8) -> Vec<
 /// Filtered image rows above this many bytes deflate at level 3, not 6.
 const LARGE_SAMPLES: usize = 1 << 20;
 
-/// zlib data of filtered image rows for SVG and PDF output (D151). Large
+/// zlib data of filtered image rows for SVG and PDF output (D152). Large
 /// images use level 3: on a 30 MB photograph it is 3× faster than level 6
 /// and 3% bigger.
 pub(crate) fn deflate_samples(raw: &[u8]) -> Vec<u8> {

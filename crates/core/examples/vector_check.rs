@@ -1,5 +1,5 @@
 //! `vector_check <files…>` — for page 1 of each file, compare Quire's
-//! render of the page with its render of `pages_to_pdf` output (D151):
+//! render of the page with its render of `pages_to_pdf` output (D152):
 //! the share of pixels at 2× whose colour differs by more than 64 in any
 //! channel, with sizes and the time of a 1× render, the SVG and the PDF.
 //! Prints one line per file. With `SVG_OUT=<dir>` it also

@@ -548,7 +548,7 @@ await writeFile("page1.jpg", jpg.data);                                    // { 
 
 PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
 
-**SVG, and pages redrawn as PDF** (D151). The same drawing can be written as vectors instead of pixels:
+**SVG, and pages redrawn as PDF** (D152). The same drawing can be written as vectors instead of pixels:
 
 ```js
 const svg = pdf.renderPageSvg(0);                    // an SVG document string, sized in points

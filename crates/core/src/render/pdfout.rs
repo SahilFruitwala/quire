@@ -1,4 +1,4 @@
-//! PDF output from the render device (#139, D151): pages drawn into a new
+//! PDF output from the render device (#139, D152): pages drawn into a new
 //! document as plain drawing commands.
 //!
 //! Each page is redrawn upright at its displayed size. Paths are written
@@ -763,7 +763,7 @@ impl Backend for PdfOut {
 
 impl Document {
     /// Pages `pages` (0-based, in that order, repeats allowed) drawn into a
-    /// new document as plain drawing commands (D151): each page upright at
+    /// new document as plain drawing commands (D152): each page upright at
     /// its displayed size (the CropBox, after `/Rotate`, scaled by
     /// `/UserUnit`), with no fonts, annotations, forms or other structure.
     /// Text becomes glyph shapes; shadings, tiling patterns drawn as tiles

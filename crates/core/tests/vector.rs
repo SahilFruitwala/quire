@@ -1,4 +1,4 @@
-//! Vector output: SVG (#144) and PDF from the render device (#139), D151.
+//! Vector output: SVG (#144) and PDF from the render device (#139), D152.
 //!
 //! Each scene is checked two ways: the page rendered from
 //! `pages_to_pdf`'s output (reopened strictly) must match the page rendered

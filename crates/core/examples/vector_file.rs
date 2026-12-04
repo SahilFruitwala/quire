@@ -1,6 +1,6 @@
 //! `vector_file <file.pdf> <out.svg|out.pdf> [pages]` — write page 1 (or
 //! the given 1-based pages, e.g. `1-3,5`) as SVG or as a new PDF of plain
-//! drawing commands (#144, #139; D151). SVG writes one file per page,
+//! drawing commands (#144, #139; D152). SVG writes one file per page,
 //! numbered after the first.
 #![allow(clippy::indexing_slicing)]
 use quire_pdf::render::VectorOptions;

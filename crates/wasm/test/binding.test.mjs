@@ -915,7 +915,7 @@ test("renderPageImage writes PNG and JPEG files (#123)", () => {
   assert.throws(() => pdf.renderPageImage(1), { code: "invalid-argument" });
 });
 
-test("renderPageSvg and Pdf.pagesToPdf write vector output (#144, #139, D151)", () => {
+test("renderPageSvg and Pdf.pagesToPdf write vector output (#144, #139, D152)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",
     "<</Type /Pages /Kids [3 0 R] /Count 1>>",

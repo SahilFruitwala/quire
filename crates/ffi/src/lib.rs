@@ -1,4 +1,4 @@
-//! C ABI for the Quire PDF engine (#145, D148).
+//! C ABI for the Quire PDF engine (#145, D148, D151, D152).
 //!
 //! Conventions, for every function (the header `include/quire.h` repeats
 //! them):
@@ -29,10 +29,21 @@ use std::ptr;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use quire_pdf::{
-    Document, Error, ErrorKind, FontSet, FontSlot, ImageOptions, LimitKind, MergeInput,
-    MergeOptions, ObjId, OpenOptions, PixelFormat, RenderCache, RenderOptions, SaveOptions,
-    TextOptions, Warning,
+    Document, Error, ErrorKind, FontSet, FontSlot, ImageOptions, LimitKind, ObjId, OpenOptions,
+    PixelFormat, RenderCache, RenderOptions, SaveOptions, TextOptions, Warning,
 };
+
+mod attach;
+mod nav;
+mod open;
+mod pages;
+mod text;
+
+pub use attach::*;
+pub use nav::*;
+pub use open::*;
+pub use pages::*;
+pub use text::*;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -667,22 +678,7 @@ pub unsafe extern "C" fn quire_merge(
             // SAFETY: each is a live handle per the contract.
             inputs.push(unsafe { doc_ref(h) }?);
         }
-        let merge: Vec<MergeInput<'_>> = inputs
-            .iter()
-            .map(|d| MergeInput {
-                doc: &d.doc,
-                pages: None,
-            })
-            .collect();
-        let mut opts = MergeOptions::default();
-        opts.bookmarks = bookmarks;
-        let merged = quire_pdf::merge_with(&merge, &opts)?;
-        let mut inherited = Vec::new();
-        for d in &inputs {
-            inherited.extend(d.inherited.iter().cloned());
-            inherited.extend(d.doc.warnings());
-        }
-        *out = QuireDoc::new(merged, inherited);
+        *out = pages::merge(&inputs, &vec![None; count], vec![None; count], bookmarks)?;
         Ok(())
     })
 }
@@ -989,7 +985,43 @@ pub unsafe extern "C" fn quire_render_page_png(
     })
 }
 
-// ---- Vector output (D151) ----
+/// Render page `page` as a JPEG file into `*out`, at `quality` 1–100 (85
+/// is a good default). Options as for `quire_render_page`, but not
+/// `transparent`: the gray formats give a grayscale JPEG, the others RGB.
+///
+/// # Safety
+/// As `quire_render_page`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_jpeg(
+    doc: *const QuireDoc,
+    page: u32,
+    opts: *const QuireRenderOptions,
+    quality: u8,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        if !(1..=100).contains(&quality) {
+            return Err(bad("quality is 1-100"));
+        }
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        if o.transparent {
+            return Err(bad("JPEG has no transparency; render a PNG"));
+        }
+        let p = d
+            .doc
+            .render_page_with(page_index(page)?, &o, &mut d.render.0.borrow_mut())?;
+        *out = QuireBuffer::from_vec(p.to_jpeg(quality)?);
+        Ok(())
+    })
+}
+
+// ---- Vector output (D152) ----
 
 /// Vector output options: annotations on or off, and the raster
 /// resolution (0 for the default, 150 dpi).
@@ -1003,7 +1035,7 @@ fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::Vect
     o
 }
 
-/// Page `page` as an SVG document (#144, D151), UTF-8 into `*out`, not
+/// Page `page` as an SVG document (#144, D152), UTF-8 into `*out`, not
 /// NUL-terminated. Paths are vectors, text glyph shapes, images embedded
 /// PNGs; shadings and soft masks are images at `raster_dpi` (0 for 150).
 ///
@@ -1032,7 +1064,7 @@ pub unsafe extern "C" fn quire_render_page_svg(
 }
 
 /// Pages `pages[0..count]` (1-based; NULL and 0 for every page) drawn into
-/// a new document as plain drawing commands (#139, D151), each upright at
+/// a new document as plain drawing commands (#139, D152), each upright at
 /// its displayed size. `annotations` and `raster_dpi` as for
 /// `quire_render_page_svg`. On success `*out` is a new handle.
 ///
@@ -1103,6 +1135,15 @@ fn obj_offset(s: &mut String, obj: Option<ObjId>, offset: Option<u64>) {
     }
     if let Some(o) = offset {
         let _ = write!(s, ",\"offset\":{o}");
+    }
+}
+
+/// A JSON number; `null` for NaN and infinities, which JSON can't hold.
+fn json_num(s: &mut String, v: f64) {
+    if v.is_finite() {
+        let _ = write!(s, "{v}");
+    } else {
+        s.push_str("null");
     }
 }
 

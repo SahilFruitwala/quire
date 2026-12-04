@@ -1,4 +1,4 @@
-//! Vector output devices (D151): SVG (#144) and PDF (#139). Both take the
+//! Vector output devices (D152): SVG (#144) and PDF (#139). Both take the
 //! interpreter's device calls and write them as drawing commands rather
 //! than pixels, so they share what is here: the clip stack with its
 //! bounds, the matrices from page space to the output, the parts that

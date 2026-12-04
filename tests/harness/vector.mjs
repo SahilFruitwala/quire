@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Vector output gate (D151): SVG (#144) and pages redrawn as PDF (#139).
+// Vector output gate (D152): SVG (#144) and pages redrawn as PDF (#139).
 // For every tier-A and tier-B file F (tier C with --tier c) that Quire
 // opens and saves:
 //   - Pdf.pagesToPdf(F, page 1) must save, and Quire must reopen the result

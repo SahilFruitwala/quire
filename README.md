@@ -81,7 +81,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D151). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";
@@ -101,7 +101,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148). This first slice opens documents, edits pages, merges, saves, renders (pixels, PNG, SVG, or pages redrawn as a new PDF) and extracts text; the rest of the JS API is still to come.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG or SVG or redraws pages as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, and extracts text as plain text, HTML or structured JSON, with search. Forms, annotations, redaction and encryption are still to come.
 
 ```c
 #include "quire.h"
@@ -125,7 +125,7 @@ if (quire_save(doc, &opts, &out) == QUIRE_STATUS_OK) {
 quire_free(doc);
 ```
 
-Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based, failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
+Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based (in JSON results too), failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
 
 ## Python
 
@@ -141,6 +141,13 @@ with quire.open("in.pdf") as doc:
     png = doc.render_png(1, dpi=150)
     svg = doc.render_svg(1)
     print(doc.text(1))
+
+    doc.metadata = {**doc.metadata, "title": "Report"}
+    doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
+    hits = doc.search("total")          # [{"page": 2, "quads": [...]}]
+
+# Pages 1-3 of one document, then all of another, with a bookmark each.
+merged = quire.merge([{"doc": first, "pages": "1-3"}, second], bookmarks=True)
 ```
 
 Errors raise `quire.QuireError` with the JS API's `code`. Calls release the GIL, so separate documents render in parallel threads; each document serialises its own calls. `scripts/python-test.sh` builds the library and runs the tests.
