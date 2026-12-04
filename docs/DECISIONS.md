@@ -2356,3 +2356,12 @@ Decided 2026-12-04. Follows D153, which left stencil masks (`fill_image_mask`, 1
 - **Render gate:** tiers A + B pass. Tier C (pages 1–3) fails on the same 17 pages with and without this change, by within 0.017 percentage points on each (for example 0000286 p3 4.436% → 4.419%), so those failures predate it.
 - **Result:** native, D153's 8 CCITT files: 23.92 → 22.62 billion instructions (−5.4%). WASM, 12 CCITT files, pages 1–3, 1.5× (median of 7, alternating builds): 4,609 → 4,296 ms (−6.8%).
 - **Size:** WASM 2,508,470 → 2,509,321 bytes (+851), 112,119 under D130's 2.5 MiB.
+
+## D155 — A colour cache for reduced images in other colour spaces (#174)
+Decided 2026-12-04. Follows D153 and D154.
+- **Found by** callgrind on the four tier-C files furthest behind MuPDF that have no CCITT images (0000302, 0000309, 0000319, 0000355; pages 1–3, 1.5×; each 0.4–0.9 s behind at v1.29.3): `to_rgb8` was 10.7% of instructions, 8% of it in `ColourSpace::to_device` and ICC conversion. A reduced image averages in its own samples and converts each output pixel once (D75), but outside DeviceGray and DeviceRGB, which `to_rgb8` converts inline, that went through the full colour-space path with no cache. Unreduced pixels already have one (`Conv::Space`).
+- **Change:** in the averaging path, colour spaces other than DeviceGray and DeviceRGB keep a 4,096-entry direct-mapped cache keyed by the exact bits of the averaged components (up to 4). Equal keys give equal colours, so output can't change.
+- **Pixels:** byte-identical PNGs against D154 on all 1,280 files of tiers A + B + C, pages 1–3, at 1.5× and 0.25×.
+- **Result:** native, the four files: 27.37 → 24.33 billion instructions (−11.1%). WASM, the same pages (median of 7, alternating builds): 3,715 → 3,542 ms (−4.7%).
+- **Size:** WASM 2,509,321 → 2,510,164 bytes (+843), 111,276 under D130's 2.5 MiB.
+- **What's left on these pages** is spread out: drawing image rows on the integer path 17.6%, shadings 7.8%, soft-mask luminosity 4.1%, compositing 3.3%.

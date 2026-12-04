@@ -1152,6 +1152,15 @@ pub(crate) fn load(
                 by_sum = vec![None; len as usize];
             }
         }
+        // Other colour spaces convert through `to_device` (ICC profiles,
+        // Indexed bases, tint transforms): a cache of averaged colours, as
+        // `Conv::Space` keeps for unreduced pixels (#174, D155).
+        let slow_cs = !matches!(cs, ColourSpace::Gray | ColourSpace::Rgb);
+        let mut space_cache: Vec<Option<([u64; 4], [u8; 3])>> = if slow_cs {
+            vec![None; CACHE_SIZE]
+        } else {
+            Vec::new()
+        };
         let mut rows = 0u64;
         for y in 0..gh {
             let start = iy(y).saturating_mul(row_bytes);
@@ -1237,7 +1246,29 @@ pub(crate) fn load(
                         *a = d0 + (*s as f64 / weight as f64) * (d1 - d0) / max;
                         *s = 0;
                     }
-                    let rgb = to_rgb8(&cs, &avg);
+                    let rgb = if slow_cs && n <= 4 {
+                        // Exact: the same components give the same colour.
+                        let mut key = [u64::MAX; 4];
+                        for (k, a) in key.iter_mut().zip(&avg) {
+                            *k = a.to_bits();
+                        }
+                        let h = key.iter().fold(0u64, |h, k| {
+                            (h ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        });
+                        let slot = (h >> 52) as usize;
+                        match space_cache.get(slot) {
+                            Some(Some((k, c))) if *k == key => *c,
+                            _ => {
+                                let c = to_rgb8(&cs, &avg);
+                                if let Some(e) = space_cache.get_mut(slot) {
+                                    *e = Some((key, c));
+                                }
+                                c
+                            }
+                        }
+                    } else {
+                        to_rgb8(&cs, &avg)
+                    };
                     if let Some((s, None)) = memo
                         && let Some(slot) = by_sum.get_mut(s)
                     {
