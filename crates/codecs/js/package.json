@@ -1,6 +1,6 @@
 {
   "name": "@sahilfruitwala/quire-codecs",
-  "version": "1.28.0",
+  "version": "1.29.0",
   "description": "Optional image decoders (JBIG2, JPEG 2000) for @sahilfruitwala/quire",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
   "publishConfig": { "registry": "https://npm.pkg.github.com" },
