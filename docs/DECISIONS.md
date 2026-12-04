@@ -2348,3 +2348,11 @@ Decided 2026-12-04. Follows D90 and D111.
 - **Result:** native, the 8 files: 27.24 → 23.92 billion instructions (−12.2%), about −10% in time. WASM, 12 CCITT files, pages 1–3, 1.5× (median of 7, alternating builds): 5,216 → 4,688 ms (−10.1%).
 - **Size:** WASM 2,507,215 → 2,508,470 bytes (+1,255), 112,970 under D130's 2.5 MiB.
 - **Next on these pages:** stencil masks (`fill_image_mask`, 11% of instructions) still take `draw_raster`'s f64 path, not the fixed-point one images use (D76). That change moves pixels slightly, so it needs the render gate.
+
+## D154 — Stencil masks take the fixed-point image path (#174)
+Decided 2026-12-04. Follows D153, which left stencil masks (`fill_image_mask`, 11% of instructions on CCITT pages) on `draw_raster`'s f64 path, and D76, which moved images to integer arithmetic.
+- **Change:** a stencil is first made a premultiplied RGBA image of its fill colour, one lookup per mask sample in a 256-entry table, then drawn through `image_row` as images are. The mask is already reduced to about its drawn size, so the extra pass and buffer (4 bytes a sample) are small next to drawing. Tiles keep the f64 path.
+- **Pixels:** against D153, 112 of about 7,500 page renders change (all 1,280 files of tiers A + B + C, pages 1–3, at 1.5× and 0.25×): at most 3 levels, and at most 0.013% of a page's pixels by more than 1 level. That is the integer path's rounding, as D76 accepted.
+- **Render gate:** tiers A + B pass. Tier C (pages 1–3) fails on the same 17 pages with and without this change, by within 0.017 percentage points on each (for example 0000286 p3 4.436% → 4.419%), so those failures predate it.
+- **Result:** native, D153's 8 CCITT files: 23.92 → 22.62 billion instructions (−5.4%). WASM, 12 CCITT files, pages 1–3, 1.5× (median of 7, alternating builds): 4,609 → 4,296 ms (−6.8%).
+- **Size:** WASM 2,508,470 → 2,509,321 bytes (+851), 112,119 under D130's 2.5 MiB.
