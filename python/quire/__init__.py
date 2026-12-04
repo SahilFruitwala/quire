@@ -42,6 +42,7 @@ __all__ = [
     "merge",
     "open",
     "register_font",
+    "target_ladder",
     "version",
 ]
 
@@ -126,6 +127,47 @@ def _date(v: Any, name: str) -> bytes | None:
     return _str(v, name)
 
 
+def _strs(values: Any, name: str) -> tuple[Any, int]:
+    """A C array of UTF-8 strings and its length; ``(None, 0)`` for None."""
+    if values is None:
+        return None, 0
+    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
+        raise _invalid(f"{name} must be a list of strings")
+    enc = [_str(v, name) for v in values]
+    if any(v is None for v in enc):
+        raise _invalid(f"{name} must be a list of strings")
+    return (ctypes.c_char_p * len(enc))(*enc), len(enc)
+
+
+def _nums(values: Sequence[Any], n: int | None, name: str) -> list[float]:
+    """``values`` as finite floats, ``n`` of them when given."""
+    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
+        raise _invalid(f"{name} must be a list of numbers")
+    if n is not None and len(values) != n:
+        raise _invalid(f"{name} must have {n} numbers")
+    out = []
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise _invalid(f"{name} must be finite numbers")
+        out.append(float(v))
+    return out
+
+
+def _doubles(values: list[float]) -> Any:
+    return (ctypes.c_double * len(values))(*values) if values else None
+
+
+def _pdf_date(v: Any, name: str) -> bytes | None:
+    """An annotation date as a PDF date string; datetimes in UTC (naive
+    ones as they are)."""
+    if isinstance(v, datetime.datetime):
+        if v.tzinfo is not None:
+            v = v.astimezone(datetime.timezone.utc)
+            return v.strftime("D:%Y%m%d%H%M%SZ").encode()
+        return v.strftime("D:%Y%m%d%H%M%S").encode()
+    return _str(v, name)
+
+
 def _check_keys(d: dict, allowed: Sequence[str], what: str) -> None:
     if not isinstance(d, dict):
         raise _invalid(f"{what} must be a dict")
@@ -168,6 +210,13 @@ def _page_target(page: Any, view: dict | None, what: str) -> _lib.Target:
 def version() -> str:
     """The engine version, such as ``1.28.0``."""
     return lib.quire_version().decode()
+
+
+def target_ladder() -> list[dict]:
+    """The lossy steps ``save_to_target`` tries, as the JS ``targetLadder()``."""
+    buf = _lib.Buffer()
+    _check(lib.quire_target_ladder_json(ctypes.byref(buf)))
+    return json.loads(_take(buf))
 
 
 def register_font(slot: str, data: bytes) -> None:
@@ -613,6 +662,312 @@ class Document:
         with self._lock:
             _check(lib.quire_remove_attachment(self._handle(), _str(name, "name")))
 
+    # ---- Forms (D156) ----
+
+    @property
+    def fields(self) -> list[dict]:
+        """The form fields: ``{"name", "kind", "value", "options",
+        "readOnly", "required"}`` and ``"maxLen"`` when set, as in JS."""
+        return self._json(lib.quire_fields_json)
+
+    def set_field(self, name: str, value: str | bool | Sequence[str]) -> None:
+        """Set a field and regenerate its appearance: text fields and combo
+        boxes take a string, check boxes a bool, radio groups the option
+        name (or ``False`` to clear), list boxes a string or a list."""
+        n = _str(name, "name")
+        with self._lock:
+            if isinstance(value, bool):
+                _check(lib.quire_set_field_checked(self._handle(), n, value))
+            elif isinstance(value, str):
+                _check(lib.quire_set_field_text(self._handle(), n, value.encode()))
+            else:
+                arr, count = _strs(value, "field value")
+                _check(lib.quire_set_field_choices(self._handle(), n, arr, count))
+
+    def fill(self, values: dict[str, str | bool | Sequence[str]]) -> None:
+        """``set_field`` for each entry."""
+        if not isinstance(values, dict):
+            raise _invalid("values must be a dict")
+        for k, v in values.items():
+            self.set_field(k, v)
+
+    def reset_fields(self, names: Sequence[str] | None = None) -> int:
+        """Reset the named fields (all when None) to their defaults; how
+        many were reset."""
+        arr, count = _strs(names, "names")
+        n = ctypes.c_uint32()
+        with self._lock:
+            _check(lib.quire_reset_fields(self._handle(), arr, count, ctypes.byref(n)))
+        return n.value
+
+    @property
+    def calculation_order(self) -> list[str]:
+        """Field names in the form's calculation order (``/CO``)."""
+        return self._json(lib.quire_calculation_order_json)
+
+    def flatten(
+        self, *, fields: Sequence[str] | None = None, annotations: bool | Sequence[str] = False
+    ) -> dict:
+        """Draw widgets into the page content and remove them with their
+        fields: all, or those named in ``fields`` (``[]`` for none).
+        ``annotations`` also flattens other annotations: ``True`` for all,
+        or a list of subtypes (``["Square", "Ink"]``). Returns ``{"drawn",
+        "removed", "annotations": {"drawn", "removed"}}``."""
+        farr, fcount = _strs(fields, "fields")
+        if fields is not None and fcount == 0:
+            farr = (ctypes.c_char_p * 1)()  # non-NULL: none
+        if isinstance(annotations, bool):
+            mode, sarr, scount = (_lib.FLATTEN_ALL if annotations else _lib.FLATTEN_NONE), None, 0
+        else:
+            sarr, scount = _strs(annotations, "annotations")
+            if scount == 0:
+                raise _invalid("annotations must be a bool or a non-empty list of subtypes")
+            mode = _lib.FLATTEN_SUBTYPES
+        return self._json(lib.quire_flatten, farr, fcount, mode, sarr, scount)
+
+    def add_field(self, page: int, spec: dict) -> None:
+        """Add a form field with generated appearances to page ``page``
+        (1-based), as the JS ``addField`` takes it: ``type``, ``name``,
+        ``rect`` (``[x0, y0, x1, y1]``, displayed-page coordinates) and
+        optional ``value``, ``checked``, ``options`` (strings; for
+        ``"radio"``, ``{"value", "rect"}`` dicts), ``selected``,
+        ``caption``, ``multiline``, ``password``, ``maxLength``, ``comb``,
+        ``editable``, ``multiSelect``, ``fontSize``, ``color``,
+        ``borderColor`` (None for no border), ``backgroundColor``,
+        ``borderWidth``, ``align``, ``readOnly``, ``required``,
+        ``tooltip``."""
+        keys = (
+            "type", "name", "rect", "value", "checked", "options", "selected", "caption", "multiline",
+            "password", "maxLength", "comb", "editable", "multiSelect", "fontSize", "color", "borderColor",
+            "backgroundColor", "borderWidth", "align", "readOnly", "required", "tooltip",
+        )
+        _check_keys(spec, keys, "field")
+        f = _lib.NewField()
+        kind = spec.get("type", "text")
+        if kind not in _lib.FIELD_KINDS:
+            raise _invalid(f"unknown field type: {kind!r}")
+        f.kind = _lib.FIELD_KINDS[kind]
+        f.name = _str(spec.get("name"), "name")
+        keep: list[Any] = []
+        if kind != "radio":
+            if "rect" not in spec:
+                raise _invalid("field rect is required")
+            f.rect[:] = _nums(spec["rect"], 4, "rect")
+        if spec.get("caption") is not None and spec.get("value") is not None:
+            raise _invalid("give value or caption, not both")
+        f.value = _str(spec.get("caption", spec.get("value")), "value")
+        opts = spec.get("options")
+        if opts is not None:
+            if kind == "radio":
+                if not isinstance(opts, list) or not all(isinstance(o, dict) for o in opts):
+                    raise _invalid("radio options are {value, rect} dicts")
+                names = [o.get("value") for o in opts]
+                rects = [n for o in opts for n in _nums(o.get("rect", ()), 4, "option rect")]
+                r = _doubles(rects)
+                keep.append(r)
+                f.option_rects = ctypes.cast(r, ctypes.POINTER(ctypes.c_double))
+            else:
+                names = opts
+            arr, n = _strs(names, "options")
+            keep.append(arr)
+            f.options = ctypes.cast(arr, ctypes.POINTER(ctypes.c_char_p))
+            f.option_count = n
+        sel = spec.get("selected")
+        if sel is not None:
+            arr, n = _strs(sel, "selected")
+            keep.append(arr)
+            f.selected = ctypes.cast(arr, ctypes.POINTER(ctypes.c_char_p)) if n else None
+            f.selected_count = n
+        for js, c in (
+            ("checked", "checked"), ("multiline", "multiline"), ("password", "password"), ("comb", "comb"),
+            ("editable", "editable"), ("multiSelect", "multi_select"), ("readOnly", "read_only"),
+            ("required", "required"),
+        ):
+            v = spec.get(js)
+            if v is not None and not isinstance(v, bool):
+                raise _invalid(f"{js} must be a bool")
+            setattr(f, c, bool(v))
+        if spec.get("maxLength") is not None:
+            f.max_length = _u32(spec["maxLength"], "maxLength")
+        if spec.get("fontSize") is not None:
+            f.font_size = _nums([spec["fontSize"]], 1, "fontSize")[0]
+        if spec.get("borderWidth") is not None:
+            f.border_width = _nums([spec["borderWidth"]], 1, "borderWidth")[0]
+        if spec.get("color") is not None:
+            f.color[:] = _nums(spec["color"], 3, "color")
+        if "borderColor" in spec:
+            if spec["borderColor"] is None:
+                f.border = _lib.BORDER_NONE
+            else:
+                f.border = _lib.BORDER_COLOR
+                f.border_color[:] = _nums(spec["borderColor"], 3, "borderColor")
+        if spec.get("backgroundColor") is not None:
+            f.has_background = True
+            f.background_color[:] = _nums(spec["backgroundColor"], 3, "backgroundColor")
+        align = spec.get("align", "left")
+        if align not in _lib.ALIGNS:
+            raise _invalid('align is "left", "center" or "right"')
+        f.align = _lib.ALIGNS[align]
+        f.tooltip = _str(spec.get("tooltip"), "tooltip")
+        with self._lock:
+            _check(lib.quire_add_field(self._handle(), _u32(page, "page"), ctypes.byref(f)))
+
+    # ---- Annotations and redaction (D156) ----
+
+    def annotations(self, page: int) -> list[dict]:
+        """Page ``page``'s annotations (1-based), as the JS ``annotations``
+        gives them. Types Quire draws carry their spec fields, so an entry
+        can be edited and passed to ``update_annotation``."""
+        return self._json(lib.quire_annotations_json, _u32(page, "page"))
+
+    _ANNOT_KEYS = (
+        "type", "at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize",
+        "color", "fill", "opacity", "width", "author", "contents", "date",
+    )
+
+    @staticmethod
+    def _annotation(spec: dict, keep: list[Any]) -> _lib.Annotation:
+        a = _lib.Annotation()
+        kind = spec.get("type")
+        if kind not in _lib.ANNOT_KINDS:
+            raise _invalid(f"unknown annotation type {kind!r}")
+        a.kind = _lib.ANNOT_KINDS[kind]
+
+        def points(pts: Any, name: str) -> list[float]:
+            if not isinstance(pts, (list, tuple)):
+                raise _invalid(f"{name} must be a list of [x, y]")
+            return [n for p in pts for n in _nums(p, 2, name)]
+
+        flat: list[float] = []
+        lens: list[int] = []
+        if kind == "note":
+            flat = _nums(spec.get("at", ()), 2, "at")
+        elif kind in ("highlight", "underline", "strikeout"):
+            if spec.get("quads") is not None and spec.get("rects") is not None:
+                raise _invalid(f"{kind} takes quads or rects, not both")
+            if spec.get("quads") is not None:
+                flat = [n for q in spec["quads"] for n in _nums(q, 8, "quad")]
+            elif spec.get("rects") is not None:
+                r = _doubles([n for q in spec["rects"] for n in _nums(q, 4, "rect")])
+                keep.append(r)
+                a.rects = ctypes.cast(r, ctypes.POINTER(ctypes.c_double))
+                a.rect_count = len(spec["rects"])
+            else:
+                raise _invalid(f"{kind} needs quads or rects")
+        elif kind == "ink":
+            for path in spec.get("paths") or []:
+                p = points(path, "paths")
+                flat += p
+                lens.append(len(p) // 2)
+        elif kind in ("square", "circle", "freetext"):
+            a.rect[:] = _nums(spec.get("rect", ()), 4, "rect")
+        elif kind == "line":
+            flat = _nums(spec.get("from", ()), 2, "from") + _nums(spec.get("to", ()), 2, "to")
+        else:
+            flat = points(spec.get("points", ()), "points")
+        if flat:
+            arr = _doubles(flat)
+            keep.append(arr)
+            a.points = ctypes.cast(arr, ctypes.POINTER(ctypes.c_double))
+            a.point_count = len(flat) // 2
+        if lens:
+            la = (ctypes.c_uint32 * len(lens))(*lens)
+            keep.append(la)
+            a.stroke_lens = ctypes.cast(la, ctypes.POINTER(ctypes.c_uint32))
+            a.stroke_count = len(lens)
+        if spec.get("color") is not None:
+            a.has_color = True
+            a.color[:] = _nums(spec["color"], 3, "color")
+        if spec.get("fill") is not None:
+            a.has_fill = True
+            a.fill[:] = _nums(spec["fill"], 3, "fill")
+        for k, c in (("opacity", "opacity"), ("width", "width"), ("fontSize", "font_size")):
+            if spec.get(k) is not None:
+                setattr(a, c, _nums([spec[k]], 1, k)[0])
+        a.text = _str(spec.get("text"), "text")
+        a.author = _str(spec.get("author"), "author")
+        a.contents = _str(spec.get("contents"), "contents")
+        a.date = _pdf_date(spec.get("date"), "date")
+        return a
+
+    def add_annotation(self, page: int, spec: dict, *, mode: str = "annotation") -> int:
+        """Add a markup annotation with a generated appearance to page
+        ``page`` (1-based), as the JS ``addAnnotation`` spec (default user
+        space, origin bottom-left). Returns its id; with ``mode="content"``
+        it is drawn into the page instead and 0 is returned."""
+        _check_keys(spec, self._ANNOT_KEYS, "annotation")
+        if mode not in ("annotation", "content"):
+            raise _invalid('mode is "annotation" or "content"')
+        keep: list[Any] = []
+        a = self._annotation(spec, keep)
+        ident = ctypes.c_uint32()
+        with self._lock:
+            _check(
+                lib.quire_add_annotation(
+                    self._handle(), _u32(page, "page"), ctypes.byref(a), mode == "content", ctypes.byref(ident)
+                )
+            )
+        return ident.value
+
+    def update_annotation(self, page: int, id: int, changes: dict) -> None:
+        """Change annotation ``id``, as the JS ``updateAnnotation``:
+        ``contents``, ``author`` and ``date`` work on any annotation (an
+        empty string removes contents or author); geometry, colours,
+        opacity, width and a free text's ``text`` and ``fontSize`` work on
+        the types Quire draws, and regenerate the appearance."""
+        _check_keys(changes, self._ANNOT_KEYS[1:], "annotation change")
+        ident = _u32(id, "id")
+        cur = next((a for a in self.annotations(page) if a["id"] == ident), None)
+        if cur is None:
+            raise _invalid("no annotation with that id on this page")
+        text_keys = {"contents", "author", "date"}
+        if set(changes) <= text_keys and cur.get("type") != "freetext":
+            with self._lock:
+                _check(
+                    lib.quire_set_annotation_text(
+                        self._handle(), _u32(page, "page"), ident,
+                        _str(changes.get("contents"), "contents"), _str(changes.get("author"), "author"),
+                        _pdf_date(changes.get("date"), "date"),
+                    )
+                )
+            return
+        if "type" not in cur:
+            raise _invalid(f"only contents, author and date can change on a {cur['subtype']} annotation")
+        spec = {k: v for k, v in cur.items() if k in self._ANNOT_KEYS}
+        spec.update(changes)
+        if "rects" in changes:
+            spec.pop("quads", None)
+        if cur["type"] == "freetext":
+            if "text" not in changes and "contents" in changes:
+                spec["text"] = changes["contents"]
+            if "contents" not in changes:
+                spec["contents"] = spec.get("text")
+        if spec.get("author") == "":
+            del spec["author"]
+        keep: list[Any] = []
+        a = self._annotation(spec, keep)
+        with self._lock:
+            _check(lib.quire_update_annotation(self._handle(), _u32(page, "page"), ident, ctypes.byref(a)))
+
+    def delete_annotation(self, page: int, id: int) -> None:
+        """Delete annotation ``id`` with its pop-up and replies."""
+        with self._lock:
+            _check(lib.quire_delete_annotation(self._handle(), _u32(page, "page"), _u32(id, "id")))
+
+    def redact(
+        self, page: int, rects: Sequence[Sequence[float]], *, fill: Sequence[float] | None = (0.0, 0.0, 0.0)
+    ) -> dict:
+        """Redact page ``page`` (1-based) under ``rects`` (``[x0, y0, x1,
+        y1]`` in displayed-page coordinates, y down): text, image pixels
+        and line art are removed, with annotations and widgets touching
+        them, then a box is drawn over each rect in ``fill`` (None for
+        none). Returns the report, as the JS ``redact``."""
+        if isinstance(rects, (str, bytes)) or not isinstance(rects, (list, tuple)):
+            raise _invalid("rects must be a list of [x0, y0, x1, y1]")
+        flat = [n for r in rects for n in _nums(r, 4, "rect")]
+        f = None if fill is None else _doubles(_nums(fill, 3, "fill"))
+        return self._json(lib.quire_redact, _u32(page, "page"), _doubles(flat), len(rects), f, fill is None)
+
     # ---- Editing ----
 
     def rotate(self, pages: Iterable[int], degrees: int) -> None:
@@ -657,8 +1012,35 @@ class Document:
 
     # ---- Saving ----
 
-    def save(
+    @staticmethod
+    def _encrypt_options(encrypt: dict, keep: list[Any]) -> _lib.EncryptOptions:
+        _check_keys(encrypt, ("userPassword", "ownerPassword", "method", "permissions"), "encrypt")
+        e = _lib.EncryptOptions()
+        lib.quire_encrypt_options_init(ctypes.byref(e))
+        method = encrypt.get("method", "aes-256")
+        if method not in _lib.ENCRYPT_METHODS:
+            raise _invalid('encrypt method is "aes-256" or "aes-128"')
+        e.method = _lib.ENCRYPT_METHODS[method]
+        e.user_password = _str(encrypt.get("userPassword"), "userPassword")
+        e.owner_password = _str(encrypt.get("ownerPassword"), "ownerPassword")
+        perms = encrypt.get("permissions") or {}
+        camel = {
+            "print": "print", "printHighQuality": "print_high_quality", "modify": "modify", "copy": "copy",
+            "annotate": "annotate", "fillForms": "fill_forms", "accessibility": "accessibility",
+            "assemble": "assemble",
+        }
+        _check_keys(perms, tuple(camel), "permission")
+        for k, c in camel.items():
+            v = perms.get(k, True)
+            if not isinstance(v, bool):
+                raise _invalid(f"permission {k} must be a bool")
+            setattr(e, c, v)
+        keep.append(e)
+        return e
+
+    def _save_options(
         self,
+        keep: list[Any],
         *,
         compress_level: int = 0,
         classic_xref: bool = False,
@@ -669,12 +1051,9 @@ class Document:
         clean: bool = False,
         subset_fonts: bool = False,
         incremental: bool = False,
-    ) -> bytes:
-        """The document as PDF bytes. ``compress_level`` 1–9 compresses
-        losslessly; ``image_quality`` 1–100 re-encodes photos, downsampled
-        above ``max_dpi`` (0 keeps resolution); ``subset_fonts`` needs
-        ``compress_level``; ``classic_xref`` writes a table without object
-        streams."""
+        trim_vectors: bool = False,
+        encrypt: dict | None = None,
+    ) -> _lib.SaveOptions:
         o = _lib.SaveOptions()
         lib.quire_save_options_init(ctypes.byref(o))
         o.compress_level = _u8(compress_level, "compress_level")
@@ -686,10 +1065,49 @@ class Document:
         o.clean = clean
         o.subset_fonts = subset_fonts
         o.incremental = incremental
+        o.trim_vectors = trim_vectors
+        if encrypt is not None:
+            o.encrypt = ctypes.pointer(self._encrypt_options(encrypt, keep))
+        return o
+
+    def save(self, **options: Any) -> bytes:
+        """The document as PDF bytes. ``compress_level`` 1–9 compresses
+        losslessly; ``image_quality`` 1–100 re-encodes photos, downsampled
+        above ``max_dpi`` (0 keeps resolution); ``subset_fonts`` needs
+        ``compress_level``; ``classic_xref`` writes a table without object
+        streams; ``trim_vectors`` rounds page-content numbers to 0.01 pt.
+        Also ``grayscale_images``, ``grayscale_content``, ``clean`` and
+        ``incremental``. ``encrypt`` takes the JS ``EncryptOptions`` as a
+        dict: ``userPassword``, ``ownerPassword``, ``method``
+        (``"aes-256"`` or ``"aes-128"``) and ``permissions`` (``print``,
+        ``printHighQuality``, ``modify``, ``copy``, ``annotate``,
+        ``fillForms``, ``accessibility``, ``assemble``; all True by
+        default)."""
+        keep: list[Any] = []
+        o = self._save_options(keep, **options)
         buf = _lib.Buffer()
         with self._lock:
             _check(lib.quire_save(self._handle(), ctypes.byref(o), ctypes.byref(buf)))
         return _take(buf)
+
+    def save_to_target(self, target: int, *, grayscale: bool = False, **options: Any) -> dict:
+        """Save with the gentlest compress settings whose output fits
+        ``target`` bytes: ``{"bytes", "fit", "step", "tries"}``, as the JS
+        ``saveToTarget``. ``options`` are ``save``'s, without the image
+        options, which each step sets."""
+        if isinstance(target, bool) or not isinstance(target, int) or not 0 < target < 1 << 64:
+            raise _invalid("target must be a size in bytes above 0")
+        keep: list[Any] = []
+        o = self._save_options(keep, **options)
+        buf = _lib.Buffer()
+        r = _lib.TargetResult()
+        with self._lock:
+            _check(
+                lib.quire_save_to_target(
+                    self._handle(), target, grayscale, ctypes.byref(o), ctypes.byref(buf), ctypes.byref(r)
+                )
+            )
+        return {"bytes": _take(buf), "fit": r.fit, "step": r.step, "tries": r.tries}
 
     # ---- Rendering ----
 
