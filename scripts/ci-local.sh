@@ -6,7 +6,7 @@
 #
 # Tools are pinned to the versions ci.yml uses and installed once into
 # .tools/ (gitignored): cargo-deny, wasm-bindgen-cli, cargo-fuzz (via
-# cargo install), binaryen, qpdf, a Python venv with pyHanko and fontTools,
+# cargo install), binaryen, qpdf, a Python venv with pyHanko, fontTools and pytest,
 # and Node 24 when PATH has an older one. On macOS, qpdf comes from PATH
 # (brew install qpdf).
 #
@@ -22,9 +22,11 @@ QPDF_VERSION=12.4.2
 BINARYEN_VERSION=133
 WASM_BINDGEN_VERSION=0.2.130
 CARGO_DENY_VERSION=0.20.2
+CBINDGEN_VERSION=0.29.2 # also in scripts/ffi-test.sh
 CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
+PYTEST_VERSION=9.1.1
 NODE_MAJOR=24
 FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire formats)
 
@@ -82,9 +84,9 @@ setup_python() {
     step "create Python venv"
     python3 -m venv "$tools/venv"
   fi
-  if ! python3 -c "import pyhanko, fontTools, sys; from importlib.metadata import version as v; sys.exit(v('pyhanko') != '$PYHANKO_VERSION' or v('fonttools') != '$FONTTOOLS_VERSION')" 2>/dev/null; then
-    step "install pyHanko $PYHANKO_VERSION, fontTools $FONTTOOLS_VERSION"
-    python3 -m pip install --quiet "pyhanko==$PYHANKO_VERSION" "fonttools==$FONTTOOLS_VERSION"
+  if ! python3 -c "import pyhanko, fontTools, pytest, sys; from importlib.metadata import version as v; sys.exit(v('pyhanko') != '$PYHANKO_VERSION' or v('fonttools') != '$FONTTOOLS_VERSION' or v('pytest') != '$PYTEST_VERSION')" 2>/dev/null; then
+    step "install pyHanko $PYHANKO_VERSION, fontTools $FONTTOOLS_VERSION, pytest $PYTEST_VERSION"
+    python3 -m pip install --quiet "pyhanko==$PYHANKO_VERSION" "fonttools==$FONTTOOLS_VERSION" "pytest==$PYTEST_VERSION"
   fi
 }
 
@@ -118,6 +120,12 @@ job_rust() {
   cargo_tool cargo-deny "$CARGO_DENY_VERSION" cargo-deny
   step "rust: deny"
   cargo deny check
+  cargo_tool cbindgen "$CBINDGEN_VERSION" cbindgen
+  step "rust: C ABI"
+  scripts/ffi-test.sh
+  setup_python
+  step "rust: Python package"
+  scripts/python-test.sh
 }
 
 job_wasm() {

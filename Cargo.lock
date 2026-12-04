@@ -165,6 +165,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quire-ffi"
+version = "1.28.0"
+dependencies = [
+ "quire-pdf",
+]
+
+[[package]]
 name = "quire-pdf"
 version = "1.28.0"
 dependencies = [

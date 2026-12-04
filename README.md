@@ -73,6 +73,8 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 |---|---|
 | `crates/core` | `quire-pdf`, the engine |
 | `crates/wasm` | `quire-pdf-wasm`, the npm binding (`@sahilfruitwala/quire`); `js/` holds the hand-written entries |
+| `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D148) |
+| `python` | the `quire` Python package over the C ABI (D149) |
 | `fonts` | optional substitute-font packages for rendering (`@sahilfruitwala/quire-fonts`, `-cjk`; D66) |
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
 | `deny.toml` | license gate: permissive licences only |
@@ -97,6 +99,51 @@ registerFont("mono", await readFile("/usr/share/fonts/…/cour.ttf"));
 
 Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. Several fonts in one slot are tried in the order registered.
 
+## C
+
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148). This first slice opens documents, edits pages, merges, saves, renders and extracts text; the rest of the JS API is still to come.
+
+```c
+#include "quire.h"
+
+QuireDoc *doc = NULL;
+if (quire_open(bytes, len, NULL, &doc) != QUIRE_STATUS_OK) {
+  fprintf(stderr, "%s: %s\n", quire_last_error_code(), quire_last_error_message());
+  return 1;
+}
+uint32_t first[] = {1};
+quire_rotate_pages(doc, first, 1, 90);
+
+QuireSaveOptions opts;
+quire_save_options_init(&opts);
+opts.compress_level = 6;
+QuireBuffer out = {NULL, 0};
+if (quire_save(doc, &opts, &out) == QUIRE_STATUS_OK) {
+  fwrite(out.data, 1, out.len, stdout);
+  quire_buffer_free(&out);
+}
+quire_free(doc);
+```
+
+Build with `cargo build --release -p quire-ffi`, then link `target/release/libquire.so` (or `libquire.a` plus `-lpthread -ldl -lm`). Pages are 1-based, failed calls set a per-thread error code and message, and every buffer the engine returns is freed with `quire_buffer_free`. `scripts/ffi-test.sh` checks that the header is current and runs `crates/ffi/tests/c/smoke.c` under the sanitizers.
+
+## Python
+
+`python/` is the `quire` package (D149): Python over `libquire` through `ctypes`, so it needs no build step of its own. Until wheels ship the library inside, build it and point `QUIRE_LIBRARY` at it (or copy it next to `quire/__init__.py`):
+
+```python
+import quire  # QUIRE_LIBRARY=target/release/libquire.so
+
+with quire.open("in.pdf") as doc:
+    doc.rotate([1], 90)
+    doc.delete_pages([3])
+    open("out.pdf", "wb").write(doc.save(compress_level=6))
+    png = doc.render_png(1, dpi=150)
+    print(doc.text(1))
+```
+
+Errors raise `quire.QuireError` with the JS API's `code`. Calls release the GIL, so separate documents render in parallel threads; each document serialises its own calls. `scripts/python-test.sh` builds the library and runs the tests.
+
 ## Development
 
 ```sh
@@ -104,6 +151,8 @@ cargo test                      # unit tests
 cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
+./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
+./scripts/python-test.sh        # Python package tests (needs pytest)
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
@@ -117,7 +166,7 @@ python3 scripts/gen-std14.py <afm-dir>   # regenerate standard-14 metrics (needs
 cargo run --release -p quire-pdf --example xref_dump -- f.pdf   # diff with qpdf --show-xref
 ```
 
-Tools: Rust 1.99.1 with `wasm32-unknown-unknown` (pinned in `rust-toolchain.toml`), nightly for fuzzing, `wasm-bindgen-cli` 0.2.130 (must match the crate pin), Binaryen `wasm-opt`, `cargo-deny`, `cargo-fuzz`.
+Tools: Rust 1.99.1 with `wasm32-unknown-unknown` (pinned in `rust-toolchain.toml`), nightly for fuzzing, `wasm-bindgen-cli` 0.2.130 (must match the crate pin), Binaryen `wasm-opt`, `cargo-deny`, `cargo-fuzz`, `cbindgen` 0.29.2 and a C compiler for the C ABI.
 
 ## Licence
 

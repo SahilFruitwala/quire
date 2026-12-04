@@ -16,7 +16,8 @@
 //   below 1 or a soft mask): CMYK's black-point compensation (D146) isn't
 //   linear, so it doesn't commute with alpha blending either. Gray follows how Quire draws a colour (D134),
 //   and pdf.js draws some colours differently (Separation and DeviceN
-//   through Lab or ICC alternates, and some ICC-based RGB, found on tier C),
+//   through Lab or ICC alternates, some ICC-based RGB, found on tier C, and
+//   JPEG 2000, which pdf.js decodes with its own decoder: D147),
 //   so a page over the limits is checked again with Quire's renderer on
 //   both sides, and fails only when it is over them there too. CMYK
 //   colours are compensated so that 100% K is black (D146): a pixel's gray
@@ -38,8 +39,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { Pdf } from "../../crates/wasm/pkg/node.js";
+import { Pdf, registerCodecs } from "../../crates/wasm/pkg/node.js";
+import { loadCodecs } from "../../crates/codecs/pkg/node.js";
 
+// Quire's renders draw JPEG 2000 and JBIG2 as the native gray save
+// decodes them (D147): without the codecs module those images are blank.
+registerCodecs(await loadCodecs());
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
 const corpus = join(root, "tests/corpus");

@@ -11,7 +11,7 @@
 // already fails the checks is excluded automatically, and every other
 // problem is a failure (#59, by hand since D138, not a PR gate).
 // A lossy page over the limits in pdf.js is checked again with Quire's
-// renderer (D148), and the pages that pass only there are listed.
+// renderer (D150), and the pages that pass only there are listed.
 // Needs: scripts/build-wasm.sh, scripts/fetch-corpus.mjs, `npm ci` here, qpdf.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
