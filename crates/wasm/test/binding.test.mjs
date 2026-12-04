@@ -423,6 +423,45 @@ function buildPdf(bodies) {
   return new TextEncoder().encode(out);
 }
 
+test("grayscaleContent turns vector colours gray; grayscale does images too (D146)", async () => {
+  const content = "1 0 0 rg 0 0 50 50 re f 0 0 1 RG 4 w 60 10 30 30 re S /DeviceCMYK cs 0 1 1 0 sc 0 60 40 40 re f";
+  const bytes = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+  ]);
+  using pdf = Pdf.open(bytes);
+  const colourful = (px) => {
+    let n = 0;
+    for (let i = 0; i < px.length; i += 4) if (Math.max(px[i], px[i + 1], px[i + 2]) - Math.min(px[i], px[i + 1], px[i + 2]) > 1) n++;
+    return n;
+  };
+  assert.ok(colourful(pdf.renderPage(0).data) > 1000);
+  const gray = pdf.save({ grayscaleContent: true });
+  using again = Pdf.open(gray, { strict: true });
+  assert.equal(colourful(again.renderPage(0).data), 0);
+  // One-shot compress agrees; with compress and clean too.
+  assert.deepEqual(compress(bytes, { grayscaleContent: true }).bytes, pdf.save({ compress: true, grayscaleContent: true }));
+  using cleaned = Pdf.open(pdf.save({ compress: true, clean: true, trimVectors: true, grayscaleContent: true }), { strict: true });
+  assert.equal(colourful(cleaned.renderPage(0).data), 0);
+  // grayscale is grayscaleContent plus images.grayscale.
+  const img = corpus("image.pdf");
+  using photo = Pdf.open(img);
+  assert.deepEqual(photo.save({ grayscale: true }), photo.save({ grayscaleContent: true, images: { grayscale: true } }));
+  assert.deepEqual(
+    photo.save({ grayscale: true, images: { quality: 50 } }),
+    photo.save({ grayscaleContent: true, images: { quality: 50, grayscale: true } }),
+  );
+  assert.deepEqual(await photo.saveAsync({ grayscale: true, workers: 2 }), photo.save({ grayscale: true }));
+  // Off by default, validated, and not incremental.
+  assert.deepEqual(pdf.save({ grayscaleContent: false }), pdf.save());
+  throwsCode(() => pdf.save({ grayscaleContent: 1 }), "invalid-argument");
+  throwsCode(() => pdf.save({ grayscale: "yes" }), "invalid-argument");
+  throwsCode(() => pdf.save({ grayscale: true, images: { grayscale: false } }), "invalid-argument");
+  throwsCode(() => pdf.save({ grayscaleContent: true, incremental: true }), "invalid-argument");
+});
+
 test("metadata: read, set, round trip (D54)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

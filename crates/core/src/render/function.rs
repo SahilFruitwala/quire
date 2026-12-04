@@ -185,6 +185,19 @@ impl Function {
         parse(doc, o, 0)
     }
 
+    /// The input domain, one `(low, high)` pair per input.
+    pub fn domain(&self) -> &[(f64, f64)] {
+        &self.domain
+    }
+
+    /// For a stitching function, its bounds; empty otherwise.
+    pub fn bounds(&self) -> &[f64] {
+        match &self.kind {
+            Kind::Stitching { bounds, .. } => bounds,
+            _ => &[],
+        }
+    }
+
     /// Run the function on `input`, writing its outputs to `out`.
     pub fn eval(&self, input: &[f64], out: &mut Vec<f64>) {
         out.clear();

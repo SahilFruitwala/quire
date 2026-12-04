@@ -101,7 +101,8 @@ enum Loc {
 }
 
 /// Plan a clean save. `trim` rounds the rewritten content as D133 does.
-pub(crate) fn plan(doc: &Document, trim: Option<f64>) -> Plan {
+/// `gray` converts the rewritten content's colours (D146).
+pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
     let mut plan = Plan::default();
     let Ok(pages) = doc.pages() else {
         return plan;
@@ -121,7 +122,7 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>) -> Plan {
         *n = n.saturating_add(1);
     }
     for (page, ids) in pages.iter().zip(&lists) {
-        let ops = page_ops(doc, page, ids.as_deref(), &uses, trim, &mut plan);
+        let ops = page_ops(doc, page, ids.as_deref(), &uses, trim, gray, &mut plan);
         let loc = page_loc(doc, page);
         c.seen.insert(page.id);
         let mut used = Used::default();
@@ -187,6 +188,7 @@ fn page_ops(
     ids: Option<&[ObjId]>,
     uses: &HashMap<ObjId, usize>,
     trim: Option<f64>,
+    gray: bool,
     plan: &mut Plan,
 ) -> Option<Vec<Op>> {
     let Some(ids) = ids else {
@@ -221,7 +223,18 @@ fn page_ops(
     if let Some(t) = trim {
         crate::vectors::trim_ops(doc, page, &mut ops, t);
     }
-    let bytes = content::write(&ops);
+    // Gray content (D146) is written but not scanned: it names no resource
+    // the original doesn't, and the streams may yet be written as they
+    // were.
+    let recolored = gray
+        .then(|| {
+            let mut w = ops.clone();
+            let res = res_of(doc, page.dict.get(b"Resources"));
+            crate::recolor::recolor_page(doc, &mut w, res).then_some(w)
+        })
+        .flatten();
+    let fixed = fixed || recolored.is_some();
+    let bytes = content::write(recolored.as_ref().unwrap_or(&ops));
     let combined = ids.len() > 1;
     if combined && !fixed {
         // Several streams become one only when that's smaller: Flate over

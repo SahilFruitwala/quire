@@ -789,8 +789,8 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     u8::try_from(y / 1000).unwrap_or(u8::MAX)
 }
 
-/// Gray of an 8-bit CMYK sample after `/Decode`, through the renderer's
-/// DeviceCMYK conversion, so it matches how Quire draws the colour.
+/// Gray of an 8-bit CMYK sample after `/Decode`: the renderer's DeviceCMYK
+/// conversion with 100% K as black (`cmyk_gray`, D146), as content gets.
 fn cmyk_gray(px: [u8; 4], decode: &[f32; 8]) -> u8 {
     let mut v = [0.0f64; 4];
     for ((out, s), pair) in v.iter_mut().zip(px).zip(decode.as_chunks::<2>().0) {
@@ -798,8 +798,7 @@ fn cmyk_gray(px: [u8; 4], decode: &[f32; 8]) -> u8 {
         *out = (lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0);
     }
     let [c, m, y, k] = v;
-    let [r, g, b] = crate::render::colour::cmyk_to_srgb(c, m, y, k);
-    let y = (0.299 * r + 0.587 * g + 0.114 * b) * 255.0;
+    let y = crate::render::colour::cmyk_gray(c, m, y, k) * 255.0;
     y.round().clamp(0.0, 255.0) as u8
 }
 

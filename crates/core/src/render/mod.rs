@@ -21,7 +21,7 @@ pub(crate) mod colour;
 mod draw;
 mod encode;
 mod fonts;
-mod function;
+pub(crate) mod function;
 pub(crate) mod icc;
 mod image;
 mod interp;

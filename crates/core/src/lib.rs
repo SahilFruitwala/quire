@@ -50,6 +50,7 @@ mod packed;
 pub mod pagetree;
 mod palette;
 pub mod parser;
+mod recolor;
 pub mod redact;
 pub mod render;
 mod saslprep;

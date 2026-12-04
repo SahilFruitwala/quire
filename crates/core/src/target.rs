@@ -55,8 +55,9 @@ pub const TARGET_LADDER: [TargetStep; 5] = [
 pub struct TargetOptions {
     /// The largest output wanted, in bytes.
     pub target: u64,
-    /// Convert colour images to gray in every try (D134). Lossless
-    /// compress is then skipped, as it can't convert images.
+    /// Convert colour images (D134) and content colours (D146) to gray in
+    /// every try. Lossless compress is then skipped, as it can't convert
+    /// images.
     pub grayscale: bool,
     /// Settings every try starts from: the xref form, zlib level,
     /// `recompress_flate`, font subsetting, vector trimming, clean and
@@ -88,6 +89,7 @@ pub fn target_step_options(base: &SaveOptions, step: usize, grayscale: bool) -> 
         images: None,
         ..base.clone()
     };
+    o.grayscale_content |= grayscale;
     if let Some(s) = step.checked_sub(1).and_then(|i| TARGET_LADDER.get(i)) {
         o.images = Some(ImageOptions {
             grayscale,
@@ -255,7 +257,7 @@ mod tests {
             (i.max_dpi, i.quality, i.min_ssim, i.bilevel),
             (Some(150), 85, Some(955), Some(300))
         );
-        assert!(i.grayscale && o.trim_vectors);
+        assert!(i.grayscale && o.trim_vectors && o.grayscale_content);
         assert_eq!(
             target_step_options(&base, 1, false).images.unwrap().bilevel,
             None

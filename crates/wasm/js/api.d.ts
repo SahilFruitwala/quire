@@ -107,6 +107,24 @@ export interface SaveOptions {
    */
   clean?: boolean;
   /**
+   * Grayscale content (#207, D146): the colours of text, vector art,
+   * shadings (including gradient meshes), coloured tiling patterns, Type 3
+   * glyphs, form XObjects and annotation appearances become DeviceGray, as
+   * do annotation `/C` and `/IC` colours and the colours in field `/DA`
+   * strings. Gray is Rec. 601 luma of RGB, and CMYK goes through the
+   * renderer's CMYK conversion, the same mapping as `images.grayscale`.
+   * Images are left to `images.grayscale`. Left as written: uncoloured
+   * tiling patterns' colours, inline images, and colorants that paint
+   * nothing. Cannot be combined with `incremental`. Default false.
+   */
+  grayscaleContent?: boolean;
+  /**
+   * `grayscaleContent` and `images.grayscale` together, so that the whole
+   * document reads as gray, as MuPDF's `recolor` does (images are then
+   * recompressed: `images` defaults to `true`). Default false.
+   */
+  grayscale?: boolean;
+  /**
    * Lossy image recompression (D23, D36). Images drawn at more than
    * `maxDpi` are downsampled, and photo-like images (gray, RGB, CMYK, or
    * Indexed over those) are re-encoded as JPEG at `quality`, each only
@@ -709,18 +727,18 @@ export interface MergeOptions {
 /** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; level?: number; recompressFlate?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
 
 /** Options for a save to a target size (D141), used by every try. */
 export interface TargetOptions {
-  /** Convert colour images to gray in every try (D134); lossless compress is then skipped. Default false. */
+  /** Convert colour images (D134) and content colours (D146) to gray in every try; lossless compress is then skipped. Default false. */
   grayscale?: boolean;
   xref?: "stream" | "classic";
   subsetFonts?: boolean;

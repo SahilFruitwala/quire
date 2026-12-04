@@ -50,6 +50,11 @@ pub struct SaveOptions {
     /// streams, and drop resources nothing draws. Off by default. Cannot
     /// be combined with `incremental`.
     pub clean: bool,
+    /// Grayscale content (#207, D146): turn the colours of text, vector
+    /// art, shadings and annotations to gray, with D134's mapping. Images
+    /// are [`crate::images::ImageOptions::grayscale`]'s. Off by default.
+    /// Cannot be combined with `incremental`.
+    pub grayscale_content: bool,
     /// Incremental update (D29): keep the original bytes and append only
     /// changed and new objects with a new cross-reference section. Ignores
     /// `xref_stream` (the section matches the file's last one) and cannot
@@ -77,6 +82,7 @@ impl Default for SaveOptions {
             images: None,
             trim_vectors: false,
             clean: false,
+            grayscale_content: false,
             incremental: false,
             subset_fonts: false,
             encrypt: None,
@@ -128,10 +134,15 @@ impl Document {
                     "an incremental save cannot encrypt",
                 ));
             }
-            if opts.compress || opts.images.is_some() || opts.trim_vectors || opts.clean {
+            if opts.compress
+                || opts.images.is_some()
+                || opts.trim_vectors
+                || opts.clean
+                || opts.grayscale_content
+            {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    "an incremental save cannot compress, recompress images, trim vectors or clean",
+                    "an incremental save cannot compress, recompress images, trim vectors, clean or convert content to gray",
                 ));
             }
             return self.save_incremental(sink);
@@ -179,6 +190,7 @@ impl Document {
                 self,
                 opts.trim_vectors
                     .then_some(crate::vectors::DEFAULT_TOLERANCE),
+                opts.grayscale_content,
             )
         } else {
             crate::clean::Plan::default()
@@ -188,9 +200,19 @@ impl Document {
         } else {
             HashMap::new()
         };
+        let recolored = if opts.grayscale_content {
+            crate::recolor::plan(self, &cleaned, &trimmed)
+        } else {
+            crate::recolor::Plan::default()
+        };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
-            let obj = match fonts.objects.get(&id).or_else(|| cleaned.objects.get(&id)) {
+            let obj = match fonts
+                .objects
+                .get(&id)
+                .or_else(|| recolored.objects.get(&id))
+                .or_else(|| cleaned.objects.get(&id))
+            {
                 Some(o) => o,
                 None => self.get(id)?,
             };
@@ -209,9 +231,14 @@ impl Document {
                             .and_then(|raw| crate::images::recompress(self, s, raw, *place, io)),
                         _ => None,
                     };
+                    // Gray content (D146) is written over D133's trimmed
+                    // streams, which it starts from.
                     let content = match cleaned.content.get(&id) {
                         Some((c, force)) => Some((c, *force)),
-                        None => trimmed.get(&id).map(|c| (c, false)),
+                        None => match recolored.content.get(&id) {
+                            Some(c) => Some((c, true)),
+                            None => trimmed.get(&id).map(|c| (c, false)),
+                        },
                     };
                     let (mut dict, data) = match (lossy, content) {
                         (Some((mut dict, data, whole)), _) => {
@@ -264,7 +291,11 @@ impl Document {
                         }
                         (None, None) => self.prepare_stream(s, level, opts.recompress_flate)?,
                     };
-                    if let Some(res) = cleaned.dicts.get(&id).and_then(|d| d.get(b"Resources")) {
+                    if let Some(res) = recolored
+                        .resources
+                        .get(&id)
+                        .or_else(|| cleaned.dicts.get(&id).and_then(|d| d.get(b"Resources")))
+                    {
                         dict.insert(Name::from("Resources"), res.clone());
                     }
                     collect_refs_dict(&dict, &mut refs);

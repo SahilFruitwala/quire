@@ -190,12 +190,25 @@ function blurred(info) {
 // Rec. 601 luma, the weights the grayscale conversion uses (D134).
 const luma = (p, i) => 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
 
+// CMYK colours turn gray with black-point compensation (D146): luma `y`
+// (0-255) of 100% K as drawn, 46, becomes 0, scaled in linear light. A
+// pixel may match either way, as the page may mix CMYK and other colours.
+const dec = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+const enc = (v) => (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
+const BLACK = dec(0.1816);
+const COMPENSATED = Float64Array.from({ length: 2561 }, (_, i) => 255 * enc(Math.max(0, (dec(i / 2560) - BLACK) / (1 - BLACK))));
+const compensated = (y) => COMPENSATED[Math.round((y / 255) * 2560)];
+// Anti-aliased edges of 100% K blend in sRGB, so they follow a straight
+// stretch, 46 to 0 with white kept, instead.
+const stretched = (y) => Math.max(0, ((y - 255 * 0.1816) / (1 - 0.1816)));
+const grayDiff = (y, g) => Math.min(Math.abs(y - g), Math.abs(compensated(y) - g), Math.abs(stretched(y) - g));
+
 /** Mean difference of RGB triples `step` apart (4 raw RGBA, 3 averaged), in luma when `gray`. */
 function meanDiff(pa, pb, step, gray) {
   let sum = 0;
   for (let i = 0; i < pa.length; i += step) {
     sum += gray
-      ? Math.abs(luma(pa, i) - luma(pb, i))
+      ? grayDiff(luma(pa, i), luma(pb, i))
       : (Math.abs(pa[i] - pb[i]) + Math.abs(pa[i + 1] - pb[i + 1]) + Math.abs(pa[i + 2] - pb[i + 2])) / 3;
   }
   return sum / (pa.length / step);
@@ -397,6 +410,17 @@ async function runFile(f) {
         if (problem) fail(`grayscale: ${problem}`);
       } catch (e) {
         fail(`grayscale: ${e.code ?? ""} ${e.message}`);
+      }
+      // D146: grayscale (content and images) gives a valid file with the
+      // same pages and text, and pages as bright as before (gray.mjs checks
+      // content alone more tightly and measures the colour left).
+      try {
+        const out = pdf.save({ compress: true, grayscale: true });
+        r.grayAll = { gray: r.gray?.gray, all: out.length };
+        const problem = await checkOutput(out, pages(n).map((p) => [srcDoc, cache, p]), 1, "gray");
+        if (problem) fail(`grayscale all: ${problem}`);
+      } catch (e) {
+        fail(`grayscale all: ${e.code ?? ""} ${e.message}`);
       }
       // D135: bilevel gives a valid file with the same pages and text,
       // pages within D23's mean difference, and never a larger file than

@@ -128,6 +128,9 @@ jobs:
       - name: Clean gate (D142)
         run: node clean.mjs
         working-directory: tests/harness
+      - name: Grayscale content gate (D146)
+        run: node gray.mjs
+        working-directory: tests/harness
       - name: Cache font sources
         uses: actions/cache@v4
         with:

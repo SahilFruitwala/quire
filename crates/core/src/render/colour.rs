@@ -437,6 +437,48 @@ fn encode(v: f64) -> f64 {
 /// Steps in `encode`'s table.
 const ENCODE_STEPS: usize = 4096;
 
+/// Rec. 601 luma (0.299 R + 0.587 G + 0.114 B) of sRGB components, 0–1.
+pub(crate) fn luma([r, g, b]: [f64; 3]) -> f64 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// Gray (0–1) for a DeviceCMYK colour (D146, also D134's images): the luma
+/// of the colour as Quire draws it, with black-point compensation so that
+/// 100% K is black (0). The renderer draws K alone as ink on paper, a dark
+/// gray (46/255); as gray that is a halftone where the original printed
+/// solid black.
+pub(crate) fn cmyk_gray(c: f64, m: f64, y: f64, k: f64) -> f64 {
+    let black = luma(cmyk_to_srgb(0.0, 0.0, 0.0, 1.0));
+    compensate(luma(cmyk_to_srgb(c, m, y, k)), black)
+}
+
+/// Black-point compensation of gray `v` (sRGB-encoded, 0–1) whose black
+/// point is `black`: scaled in linear light so that `black` becomes 0 and
+/// white stays 1, as colour management does it (and Adobe's BPC). Darker
+/// values become 0. Mid-tones move little: K 50% goes from 156 to 152 in
+/// 8-bit gray.
+pub(crate) fn compensate(v: f64, black: f64) -> f64 {
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let k = decode(black.clamp(0.0, 1.0));
+    if !(k > 0.0 && k < 0.5) {
+        return v;
+    }
+    encode((decode(v) - k) / (1.0 - k))
+}
+
+/// The sRGB transfer curve to linear light, 0–1.
+fn decode(v: f64) -> f64 {
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// DeviceCMYK (components 0–1) to sRGB with the polynomial pdf.js fitted
 /// (Apache-2.0, Mozilla; `src/core/colorspace.js`, `DeviceCmykCS`), so
 /// unmanaged CMYK looks as it does in pdf.js (D71).
@@ -491,6 +533,14 @@ mod tests {
             .to_srgb()
             .map(|v| (v * 255.0).round());
         assert_eq!(cyan, [0.0, 185.0, 242.0]); // as pdf.js computes
+        // Gray: K alone becomes 1 − k at the ends, close in between (D146).
+        assert_eq!(cmyk_gray(0.0, 0.0, 0.0, 1.0), 0.0);
+        assert!((cmyk_gray(0.0, 0.0, 0.0, 0.0) - 1.0).abs() < 1e-9);
+        assert_eq!(cmyk_gray(1.0, 1.0, 1.0, 1.0), 0.0);
+        let half = cmyk_gray(0.0, 0.0, 0.0, 0.5) * 255.0;
+        assert!((half - 152.0).abs() < 1.0, "{half}");
+        let cyan = cmyk_gray(1.0, 0.0, 0.0, 0.0) * 255.0;
+        assert!((cyan - 130.3).abs() < 1.0, "{cyan}");
         let white = lab_to_srgb(100.0, 0.0, 0.0, [0.9505, 1.0, 1.089]);
         assert!(white.iter().all(|v| (v - 1.0).abs() < 0.01), "{white:?}");
         let idx = ColourSpace::Indexed {
