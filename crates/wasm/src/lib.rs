@@ -1661,6 +1661,45 @@ impl RawPdf {
         })
     }
 
+    /// The selected pages (1-based `spec` or `list`, all when neither)
+    /// drawn into a new document as plain drawing commands (#139, D152).
+    /// `raster_dpi` is the resolution of shadings and soft masks.
+    #[wasm_bindgen(js_name = pagesToPdf)]
+    pub fn pages_to_pdf(
+        src: &RawPdf,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        annotations: bool,
+        raster_dpi: f64,
+    ) -> Result<RawPdf, JsValue> {
+        let pages = match selection(&src.doc, spec, list)? {
+            Some(p) => p,
+            None => (0..src.doc.page_tree().map_err(js_err)?.pages.len()).collect(),
+        };
+        let out = src
+            .doc
+            .pages_to_pdf(&pages, &vector_options(annotations, raster_dpi))
+            .map_err(js_err)?;
+        Ok(RawPdf {
+            doc: Rc::new(out),
+            inherited: Rc::from(Vec::new()),
+            render: RefCell::default(),
+        })
+    }
+
+    /// Page `page` (0-based) as an SVG document (#144, D152).
+    #[wasm_bindgen(js_name = renderPageSvg)]
+    pub fn render_page_svg(
+        &self,
+        page: u32,
+        annotations: bool,
+        raster_dpi: f64,
+    ) -> Result<String, JsValue> {
+        self.doc
+            .render_page_svg(page as usize, &vector_options(annotations, raster_dpi))
+            .map_err(js_err)
+    }
+
     /// Insert a blank page so it becomes page index `at` (0-based,
     /// `0..=count`) (D119). Without `width` and `height`, it takes the
     /// displayed size of the page it goes before (the last when appending).
@@ -2824,6 +2863,17 @@ fn header(width: u32, height: u32, channels: u32) -> Vec<u8> {
     head.extend_from_slice(&height.to_le_bytes());
     head.extend_from_slice(&channels.to_le_bytes());
     head
+}
+
+/// `VectorOptions` for `renderPageSvg` and `pagesToPdf`, with the
+/// registered substitute fonts and codecs.
+fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::VectorOptions {
+    let mut o = quire_pdf::render::VectorOptions::default();
+    o.annotations = annotations;
+    o.raster_dpi = raster_dpi;
+    o.fonts = FONTS.with(|f| f.borrow().clone());
+    o.codecs = codecs();
+    o
 }
 
 /// `RenderOptions` from `renderPage`'s arguments.

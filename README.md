@@ -17,7 +17,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
-| Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file (experimental) |
+| Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file; `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
 | Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text and returns its quads. CJK fonts without `/ToUnicode` need Adobe's CID maps from the optional `@sahilfruitwala/quire-cmaps` (`registerCidMaps`, D107) |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
@@ -81,7 +81,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";
@@ -101,7 +101,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG or JPEG, reads and writes metadata, the outline, links, page labels and attachments, and extracts text as plain text, HTML or structured JSON, with search. Forms, annotations, redaction and encryption are still to come.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG or SVG or redraws pages as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, and extracts text as plain text, HTML or structured JSON, with search. Forms, annotations, redaction and encryption are still to come.
 
 ```c
 #include "quire.h"
@@ -139,6 +139,7 @@ with quire.open("in.pdf") as doc:
     doc.delete_pages([3])
     open("out.pdf", "wb").write(doc.save(compress_level=6))
     png = doc.render_png(1, dpi=150)
+    svg = doc.render_svg(1)
     print(doc.text(1))
 
     doc.metadata = {**doc.metadata, "title": "Report"}

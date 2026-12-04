@@ -518,6 +518,33 @@ enum QuireStatus quire_render_page_jpeg(const struct QuireDoc *doc,
                                         uint8_t quality,
                                         struct QuireBuffer *out);
 
+// Page `page` as an SVG document (#144, D152), UTF-8 into `*out`, not
+// NUL-terminated. Paths are vectors, text glyph shapes, images embedded
+// PNGs; shadings and soft masks are images at `raster_dpi` (0 for 150).
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_render_page_svg(const struct QuireDoc *doc,
+                                       uint32_t page,
+                                       bool annotations,
+                                       double raster_dpi,
+                                       struct QuireBuffer *out);
+
+// Pages `pages[0..count]` (1-based; NULL and 0 for every page) drawn into
+// a new document as plain drawing commands (#139, D152), each upright at
+// its displayed size. `annotations` and `raster_dpi` as for
+// `quire_render_page_svg`. On success `*out` is a new handle.
+//
+// # Safety
+// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+// `out` is valid for writes.
+enum QuireStatus quire_pages_to_pdf(const struct QuireDoc *doc,
+                                    const uint32_t *pages,
+                                    size_t count,
+                                    bool annotations,
+                                    double raster_dpi,
+                                    struct QuireDoc **out);
+
 // Page `page`'s text in reading order (#126), UTF-8, into `*out`. Not
 // NUL-terminated: use `out->len`.
 //

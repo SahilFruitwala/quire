@@ -50,6 +50,14 @@ impl Mask {
         }
     }
 
+    /// The pixels the mask covers, `[x0 y0 x1 y1]`, its row-major values
+    /// over them, and its value everywhere else: for writing it out as
+    /// an image (SVG and PDF output, D152).
+    pub(crate) fn parts(&self) -> ([i32; 4], &[u8], u8) {
+        let r = self.rect;
+        ([r.x0, r.y0, r.x1, r.y1], &self.data, self.outside)
+    }
+
     /// The same mask with `outside` everywhere beyond its rectangle.
     pub(crate) fn with_outside(mut self, outside: u8) -> Mask {
         self.outside = outside;

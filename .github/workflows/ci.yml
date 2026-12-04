@@ -149,6 +149,9 @@ jobs:
         run: |
           pip install --quiet fonttools==4.60.1
           python3 scripts/build-fonts.py --latin-only
+      - name: Vector output gate (D152)
+        run: node vector.mjs
+        working-directory: tests/harness
       - name: Render gate (D62)
         run: node render.mjs
         working-directory: tests/harness

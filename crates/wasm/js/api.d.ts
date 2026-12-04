@@ -375,6 +375,14 @@ export class Pdf implements Disposable {
    * the annotations).
    */
   static impose(pdf: Pdf, opts?: { cols?: number; rows?: number; width?: number; height?: number; margin?: number; gap?: number; pages?: PageSelection }): Pdf;
+  /**
+   * Pages of `pdf` drawn into a new document as plain drawing commands
+   * (#139, D152): each page upright at its displayed size, text as glyph
+   * shapes, images re-encoded losslessly, shadings and soft masks as images
+   * at `rasterDpi` (default 150). Fonts, annotations, forms, links and the
+   * outline aren't carried.
+   */
+  static pagesToPdf(pdf: Pdf, opts?: VectorOptions & { pages?: PageSelection }): Pdf;
   static merge(inputs: (Pdf | { pdf: Pdf; pages?: PageSelection; title?: string })[], opts?: MergeOptions): Pdf;
   /**
    * One page per image, in order: JPEG, PNG, BMP, GIF (first frame), TIFF
@@ -623,6 +631,12 @@ export class Pdf implements Disposable {
    * PNG keeps `format`; JPEG is gray or RGB and can't be `transparent`.
    */
   renderPageImage(page: number, opts?: RenderImageOptions): RenderedImage;
+  /**
+   * Page `page` (0-based) as an SVG document (#144, D152), as shown and
+   * sized in points: paths as vectors, text as glyph shapes, images as
+   * embedded PNGs, shadings and soft masks as images at `rasterDpi`.
+   */
+  renderPageSvg(page: number, opts?: VectorOptions): string;
   /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
@@ -950,6 +964,14 @@ export interface ImagesToPdfOptions {
   dpi?: number;
   strict?: boolean;
   limits?: Partial<Limits>;
+}
+
+/** Options for `renderPageSvg` and `Pdf.pagesToPdf` (D152). */
+export interface VectorOptions {
+  /** Draw annotations' appearances; default true. */
+  annotations?: boolean;
+  /** Resolution of shadings, tiled patterns and soft masks; default 150. */
+  rasterDpi?: number;
 }
 
 /** One-shot images → PDF (`Pdf.fromImages`, save, free). */

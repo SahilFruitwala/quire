@@ -114,6 +114,22 @@ def test_render_pixels_and_png(classic):
         classic.render_png(1, colour="red")
 
 
+def test_svg_and_vector_pdf():
+    with quire.open(FIXTURES / "fonts-truetype-simple.pdf") as doc:
+        svg = doc.render_svg(1)
+        assert svg.startswith("<?xml") and "<use" in svg
+        assert "<path" in doc.render_svg(1, annotations=False, raster_dpi=72)
+        with doc.to_vector_pdf() as out:
+            assert out.page_count == doc.page_count
+            assert min(out.render(1, dpi=36, format="gray").samples) < 128
+        with doc.to_vector_pdf([1, 1], raster_dpi=300) as two:
+            assert two.page_count == 2
+        with pytest.raises(quire.QuireError):
+            doc.render_svg(9)
+        with pytest.raises(quire.QuireError):
+            doc.to_vector_pdf([9])
+
+
 def test_render_draws_embedded_text():
     # fonts-truetype-simple.pdf embeds its font: no substitute needed.
     with quire.open(FIXTURES / "fonts-truetype-simple.pdf") as doc:

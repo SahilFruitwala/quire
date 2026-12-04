@@ -548,6 +548,18 @@ await writeFile("page1.jpg", jpg.data);                                    // { 
 
 PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
 
+**SVG, and pages redrawn as PDF** (D152). The same drawing can be written as vectors instead of pixels:
+
+```js
+const svg = pdf.renderPageSvg(0);                    // an SVG document string, sized in points
+await writeFile("page1.svg", svg);
+using flat = Pdf.pagesToPdf(pdf, { pages: "1-3" });  // a new Pdf; `pdf` is unchanged
+await writeFile("flat.pdf", flat.save());
+// both take { annotations: false, rasterDpi: 300 }
+```
+
+Paths stay vectors, with their fills, strokes, dashes and clips, and colours stay in the device family they resolved to in the PDF output (gray, RGB or CMYK; SVG is sRGB). Text becomes glyph shapes: each glyph is written once and reused, but it can't be selected or searched (extract it with `pageText` instead). Images are embedded losslessly (PNG in SVG, Flate in PDF), each once however often it's drawn, so a page of JPEG photos grows. Transparency groups, blend modes and opacity carry over. Shadings, soft masks and tiling patterns of more than 4,096 cells become images at `rasterDpi` (default 150). The PDF has each page upright at its displayed size and keeps nothing else: no fonts, annotations (their appearances are drawn unless `annotations: false`), form fields, links, outline or metadata. In Rust: `Document::render_page_svg` and `Document::pages_to_pdf` with `render::VectorOptions`.
+
 **Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images, at the size they were drawn (up to 64 MB per document), and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 
 **Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:

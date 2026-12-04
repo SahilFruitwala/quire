@@ -259,6 +259,8 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_page_text_json": (Status, [Doc, c_uint32, POINTER(TextOptions), c_bool, POINTER(Buffer)]),
     "quire_search": (Status, [Doc, c_char_p, c_uint32, c_bool, POINTER(Buffer)]),
     "quire_render_page_jpeg": (Status, [Doc, c_uint32, POINTER(RenderOptions), c_uint8, POINTER(Buffer)]),
+    "quire_render_page_svg": (Status, [Doc, c_uint32, c_bool, c_double, POINTER(Buffer)]),
+    "quire_pages_to_pdf": (Status, [Doc, POINTER(c_uint32), c_size_t, c_bool, c_double, POINTER(Doc)]),
 }
 
 # ---- Loading ----
