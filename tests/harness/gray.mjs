@@ -11,8 +11,8 @@
 //   block may differ by more than SOLID throughout, and the page's mean
 //   difference must be at most MAX_MEAN. Blend modes other than Normal
 //   don't commute with gray (the luma of a blend isn't the blend of the
-//   lumas), so files using one get D134's limits instead (mean at most 6)
-//   and are counted apart. So do files with CMYK under transparency (alpha
+//   lumas), so a page of a file using one that is over the limits is
+//   judged by D134's instead (mean at most 6), and counted. So are files with CMYK under transparency (alpha
 //   below 1 or a soft mask): CMYK's black-point compensation (D146) isn't
 //   linear, so it doesn't commute with alpha blending either. Gray follows how Quire draws a colour (D134),
 //   and pdf.js draws some colours differently (Separation and DeviceN
@@ -178,7 +178,7 @@ function judge(x, y, i, limit, loose) {
 let rejudged = 0;
 const tmp = mkdtempSync(join(tmpdir(), "quire-gray-"));
 const glyphs = (t) => t.replace(/[\s\u0001]/g, "");
-let blended = 0;
+let blended = 0, loosePages = 0;
 let pass = 0, skip = 0, touched = 0, sizeA = 0, sizeB = 0, timeA = 0, timeB = 0, worstMean = 0;
 // Per file with more than 1% colourful pixels before: the share left.
 const left = [];
@@ -193,7 +193,6 @@ for (const path of files) {
   const r = spawnSync(bin, [path, base, gray, ...extra], { encoding: "utf8" });
   if (r.status !== 0) { skip++; continue; } // Quire can't open it: not this gate's concern.
   const [la, lb, ta, tb, blend] = r.stdout.trim().split(" ").map(Number);
-  const loose = args.all || blend === 1;
   sizeA += la; sizeB += lb; timeA += ta; timeB += tb;
   if (la === lb && readFileSync(base).equals(readFileSync(gray))) { pass++; continue; }
   touched++;
@@ -220,14 +219,23 @@ for (const path of files) {
       if (!same) problem = `page ${i}: text differs`;
       else if (x.w !== y.w || x.h !== y.h) problem = `page ${i}: size differs`;
       else {
-        const limit = blend === 1 ? Math.max(MAX_MEAN, BLEND_MEAN) : MAX_MEAN;
-        const { d, problem: p } = judge(x, y, i, limit, loose);
-        fileMean = Math.max(fileMean, d.mean);
-        if (p) {
-          const q = judge(quirePage(base, i), quirePage(gray, i), i, limit, loose);
-          if (q.problem) problem = `${p}; in Quire: ${q.problem}`;
+        // Strict limits first; D134's only for a page of a flagged file
+        // that is over them.
+        const check = (u, v) => {
+          const strict = judge(u, v, i, MAX_MEAN, args.all);
+          if (!strict.problem || blend !== 1) return { ...strict, loosened: false };
+          const loose = judge(u, v, i, BLEND_MEAN, true);
+          return { ...loose, loosened: !loose.problem };
+        };
+        const r = check(x, y);
+        fileMean = Math.max(fileMean, r.d.mean);
+        let ok = r;
+        if (r.problem) {
+          ok = check(quirePage(base, i), quirePage(gray, i));
+          if (ok.problem) problem = `${r.problem}; in Quire: ${ok.problem}`;
           else rejudged++;
         }
+        if (!problem && ok.loosened) loosePages++;
         before += colourful(x.pixels);
         after += colourful(y.pixels);
         total += x.w * x.h;
@@ -255,5 +263,5 @@ for (const f of failures) console.log(`FAIL ${f}`);
 left.sort((x, y) => x - y);
 const median = left.length ? left[Math.floor(left.length / 2)] : 0;
 const pct = (v) => `${(100 * v).toFixed(1)}%`;
-console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes or CMYK under transparency, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}, ${rejudged} pages within the limits only as Quire draws them; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
+console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes or CMYK under transparency; ${loosePages} pages within only D134's limits there), worst page mean luma difference ${worstMean.toFixed(2)}, ${rejudged} pages within the limits only as Quire draws them; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
 process.exit(failures.length ? 1 : 0);
