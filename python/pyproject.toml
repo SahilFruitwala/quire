@@ -1,7 +1,7 @@
 # The Python package (#146, D149): ctypes over libquire (D148). Build the
 # library first and put it next to quire/__init__.py (scripts/python-test.sh
-# does), or point QUIRE_LIBRARY at it. Wheels with the library inside are a
-# later step (D149).
+# does), or point QUIRE_LIBRARY at it. scripts/build-wheel.sh builds a wheel
+# with the library inside (D157); setup.py tags it py3-none-<platform>.
 [build-system]
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"

@@ -18,3 +18,7 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 /python/build/
+/python/quire/quire.dll
+/dist/
+/python/build/
+/python/quire.egg-info/

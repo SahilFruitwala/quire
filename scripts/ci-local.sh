@@ -127,6 +127,8 @@ job_rust() {
   setup_python
   step "rust: Python package"
   scripts/python-test.sh
+  step "rust: Python wheel"
+  scripts/build-wheel.sh
 }
 
 job_wasm() {

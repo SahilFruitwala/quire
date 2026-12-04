@@ -45,6 +45,8 @@ jobs:
         run: |
           pip install --quiet pytest==9.1.1
           scripts/python-test.sh
+      - name: Python wheel (D157)
+        run: scripts/build-wheel.sh
 
   wasm:
     name: wasm build, binding tests, corpus gate
