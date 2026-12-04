@@ -2335,6 +2335,36 @@ Decided 2026-12-04. Builds on D62 (render pipeline) and closes what D128 left: w
 - **Speed and size (native, 1×, medians):** a page renders in 0.39 ms, writes SVG in 0.04 ms and PDF in 0.055 ms. Image-heavy pages take 100–500 ms, balloon_a1b_jp2k.pdf about 1.7 s for either. Over the corpus the PDFs total 17.6 MB against 16.6 MB of sources and the SVGs 26.0 MB; median sizes are 0.45× (PDF) and 0.25× (SVG) of the source.
 - **WASM:** the core grows from 2,407,873 to 2,504,503 bytes (+96,630), 116,937 under D130's 2.5 MiB, for the two backends, the shared device and the bindings. The codecs module is unchanged.
 
+## D153 — Render benchmark at v1.29.3, and per-sum colours for reduced one-component images (#174)
+Decided 2026-12-04. Follows D90 and D111.
+- **Benchmark** (quire-bench `render-quire.mjs`, tiers A + B + C, first 3 pages, median of 3, MuPDF 1.28.6; quire-bench `results/render-quire-1.29.3.json`): Quire's time per file as a geomean of MuPDF's: previews (1.5×) 1.48× over all files, 1.35× on tier-C image pages, 1.26× on other tier-C pages; thumbnails (0.25×) 0.63×, 0.78× and 0.55×. The preview goal ("at or under MuPDF", #124) is not met; the thumbnail goal is.
+- **No regression since D90.** D90's build, D111's, v1.29.2 and v1.29.3 interleaved in one run (`results/render-quire-d90-to-1.29.3.json`): tier-C image pages 1.22× → 1.34× → 1.33× → 1.35×. The step at D111 is 20 files, every one with CCITT images, that D90 skipped (about 13 ms a file) and D110 draws (about 300 ms); the median file doesn't change (ratio 1.01). D152 is within noise (+1%).
+- **Where the preview gap is** (v1.29.3): files with CCITT images are 75 of 1,247 and 22% of the gap to MuPDF (14.1 s against 8.3 s, 1.71×); the other files 78% (1.25×), spread out, the largest single gaps 0.4–0.9 s.
+- **Found by** callgrind on 8 of those CCITT files (pages 1–3, 1.5×): `image::load` 58% of instructions, `draw_raster` 35%, the CCITT decoder 2.9%. Each output pixel of a reduced image was averaged in f64 and converted through `to_rgb8` (31.7 million calls), and `add_bits` counted each bit group with its own shift, mask and `count_ones`.
+- **Changes** (each gives the same values by construction):
+  - A reduced one-component image without a mask keeps a table of colours by block sum, for full blocks, when the sums take at most 65,536 values. A full block's average depends only on its sum, so each colour is worked out once, as before, on first use. Edge blocks keep the general path.
+  - `add_bits` with 1-, 2- or 4-bit groups counts all of a byte's groups at once (the usual pairwise bit-count steps) in a copy per group width.
+- **Pixels:** byte-identical PNGs against v1.29.3 on every page compared: all 1,280 files of tiers A + B + C, pages 1–3, at 1.5× and 0.25×. The `add_bits` unit test from D111 passes.
+- **Result:** native, the 8 files: 27.24 → 23.92 billion instructions (−12.2%), about −10% in time. WASM, 12 CCITT files, pages 1–3, 1.5× (median of 7, alternating builds): 5,216 → 4,688 ms (−10.1%).
+- **Size:** WASM 2,507,215 → 2,508,470 bytes (+1,255), 112,970 under D130's 2.5 MiB.
+- **Next on these pages:** stencil masks (`fill_image_mask`, 11% of instructions) still take `draw_raster`'s f64 path, not the fixed-point one images use (D76). That change moves pixels slightly, so it needs the render gate.
+
+## D154 — Stencil masks take the fixed-point image path (#174)
+Decided 2026-12-04. Follows D153, which left stencil masks (`fill_image_mask`, 11% of instructions on CCITT pages) on `draw_raster`'s f64 path, and D76, which moved images to integer arithmetic.
+- **Change:** a stencil is first made a premultiplied RGBA image of its fill colour, one lookup per mask sample in a 256-entry table, then drawn through `image_row` as images are. The mask is already reduced to about its drawn size, so the extra pass and buffer (4 bytes a sample) are small next to drawing. Tiles keep the f64 path.
+- **Pixels:** against D153, 112 of about 7,500 page renders change (all 1,280 files of tiers A + B + C, pages 1–3, at 1.5× and 0.25×): at most 3 levels, and at most 0.013% of a page's pixels by more than 1 level. That is the integer path's rounding, as D76 accepted.
+- **Render gate:** tiers A + B pass. Tier C (pages 1–3) fails on the same 17 pages with and without this change, by within 0.017 percentage points on each (for example 0000286 p3 4.436% → 4.419%), so those failures predate it.
+- **Result:** native, D153's 8 CCITT files: 23.92 → 22.62 billion instructions (−5.4%). WASM, 12 CCITT files, pages 1–3, 1.5× (median of 7, alternating builds): 4,609 → 4,296 ms (−6.8%).
+- **Size:** WASM 2,508,470 → 2,509,321 bytes (+851), 112,119 under D130's 2.5 MiB.
+
+## D155 — A colour cache for reduced images in other colour spaces (#174)
+Decided 2026-12-04. Follows D153 and D154.
+- **Found by** callgrind on the four tier-C files furthest behind MuPDF that have no CCITT images (0000302, 0000309, 0000319, 0000355; pages 1–3, 1.5×; each 0.4–0.9 s behind at v1.29.3): `to_rgb8` was 10.7% of instructions, 8% of it in `ColourSpace::to_device` and ICC conversion. A reduced image averages in its own samples and converts each output pixel once (D75), but outside DeviceGray and DeviceRGB, which `to_rgb8` converts inline, that went through the full colour-space path with no cache. Unreduced pixels already have one (`Conv::Space`).
+- **Change:** in the averaging path, colour spaces other than DeviceGray and DeviceRGB keep a 4,096-entry direct-mapped cache keyed by the exact bits of the averaged components (up to 4). Equal keys give equal colours, so output can't change.
+- **Pixels:** byte-identical PNGs against D154 on all 1,280 files of tiers A + B + C, pages 1–3, at 1.5× and 0.25×.
+- **Result:** native, the four files: 27.37 → 24.33 billion instructions (−11.1%). WASM, the same pages (median of 7, alternating builds): 3,715 → 3,542 ms (−4.7%).
+- **Size:** WASM 2,509,321 → 2,510,164 bytes (+843), 111,276 under D130's 2.5 MiB.
+- **What's left on these pages** is spread out: drawing image rows on the integer path 17.6%, shadings 7.8%, soft-mask luminosity 4.1%, compositing 3.3%.
 ## D156 — C ABI slice 3, with its Python wrapper (#145, #146)
 Decided 2026-12-04. Builds on D148, D149 and D151, and closes D151's next step: forms, annotations, redaction, encryption on save and target-size save.
 - **Forms (`src/forms.rs`):** `quire_fields_json`, `quire_set_field_text` / `_checked` / `_choices`, `quire_reset_fields` (NULL names for all; the count reset comes back), `quire_calculation_order_json`, `quire_flatten` (NULL fields for all, a non-NULL empty list for none; annotations not at all, all, or by subtype) and `quire_add_field` with a `QuireNewField` data struct and `QUIRE_FIELD_*`, `QUIRE_ALIGN_*` and `QUIRE_BORDER_*` constants. Reads are the JS JSON key for key.

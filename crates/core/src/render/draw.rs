@@ -705,9 +705,26 @@ impl DrawDevice {
         let w = self.width as usize;
         let clip = self.eff.as_ref();
         let canvas = &mut self.data;
-        // Images (not tiles or stencils) take the integer path (D76).
-        let fixed_point = (!wrap && !img.stencil).then(|| Texels {
-            data,
+        // A stencil (image mask) is first made a premultiplied RGBA image
+        // of its fill colour, one table lookup per mask sample, so it takes
+        // the integer path too (#174, D154): the mask is already reduced
+        // to about the drawn size, so this costs little next to drawing.
+        let stencil_rgba: Option<Vec<u8>> = (!wrap && img.stencil).then(|| {
+            let c = src.map(|v| f64::from(v.clamp(0.0, 1.0)) * 255.0);
+            let table: Vec<[u8; 4]> = (0..=255u8)
+                .map(|a| {
+                    let k = f64::from(a) / 255.0;
+                    let p = |v: f64| (v * k + 0.5) as u8;
+                    [p(c[0]), p(c[1]), p(c[2]), a]
+                })
+                .collect();
+            data.iter()
+                .flat_map(|&a| table.get(usize::from(a)).copied().unwrap_or([0; 4]))
+                .collect()
+        });
+        // Images and stencils (not tiles) take the integer path (D76).
+        let fixed_point = (!wrap).then(|| Texels {
+            data: stencil_rgba.as_deref().unwrap_or(data),
             w: iw,
             xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
             ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
