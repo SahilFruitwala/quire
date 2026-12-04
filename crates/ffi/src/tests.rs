@@ -11,6 +11,15 @@
 
 use super::*;
 
+/// Held by tests that change the process-wide substitute fonts or depend
+/// on them staying put: `quire_clear_fonts` replaces the set, which empties
+/// render caches.
+static FONTS_LOCK: Mutex<()> = Mutex::new(());
+
+fn fonts_lock() -> std::sync::MutexGuard<'static, ()> {
+    FONTS_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
         "{}/../../tests/corpus/generated/{name}",
@@ -283,6 +292,7 @@ fn render_pixels_and_png() {
 
 #[test]
 fn font_registration_is_checked() {
+    let _fonts = fonts_lock();
     let bad_slot = c"no-such-slot";
     // SAFETY: valid string and slice.
     let s = unsafe { quire_register_font(bad_slot.as_ptr(), [0u8; 4].as_ptr(), 4) };
@@ -376,6 +386,57 @@ fn render_fit_ignores_scale() {
     // SAFETY: as above; now `scale` applies and is rejected.
     let s = unsafe { quire_render_page_png(doc, 1, &raw const opts, &raw mut png) };
     assert_eq!(s, QuireStatus::InvalidArgument);
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
+}
+
+/// The render cache survives from one render to the next with no fonts
+/// registered (D74, D147). Each render reads the substitute fonts afresh,
+/// and the cache is keyed on the set's identity, so a new empty set per
+/// render would empty it every time.
+#[test]
+fn render_cache_survives_between_renders() {
+    let _fonts = fonts_lock();
+    let doc = open(&fixture("fonts-truetype-simple.pdf"), None);
+    let blank = page_count(doc) as usize;
+    // Before any render: an edit empties the cache by design.
+    // SAFETY: a live handle, not otherwise borrowed for this statement.
+    let d = unsafe { doc_mut(doc) }.unwrap();
+    d.doc.insert_blank_page(blank, None).unwrap();
+    let fonts_held = || {
+        // SAFETY: a live handle, read between calls.
+        let d = unsafe { doc_ref(doc) }.unwrap();
+        format!("{:?}", d.render.0.borrow())
+    };
+
+    let mut pm = QuirePixmap {
+        pixels: QuireBuffer::EMPTY,
+        width: 0,
+        height: 0,
+        stride: 0,
+        channels: 0,
+    };
+    // SAFETY: live handle and out pointer; default options.
+    let s = unsafe { quire_render_page(doc, 1, ptr::null(), &raw mut pm) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    drop(take(pm.pixels));
+    let after_text = fonts_held();
+    assert_ne!(
+        after_text, "RenderCache(0 fonts)",
+        "page 1 draws an embedded font"
+    );
+
+    // A set alive across the next render, as another handle's would be:
+    // without it the allocator could hand a fresh set the old address.
+    let _other = fonts();
+    pm.pixels = QuireBuffer::EMPTY;
+    // The blank page loads no fonts, so whatever the cache holds after it
+    // was kept from page 1.
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page(doc, blank as u32 + 1, ptr::null(), &raw mut pm) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    drop(take(pm.pixels));
+    assert_eq!(fonts_held(), after_text, "the cache was emptied");
     // SAFETY: live handle, freed once.
     unsafe { quire_free(doc) };
 }
