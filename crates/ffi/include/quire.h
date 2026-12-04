@@ -28,6 +28,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// AES-256 (PDF 2.0, any Unicode password). The default.
+#define QUIRE_ENCRYPT_AES_256 0
+
+// AES-128 (PDF 1.6, for older readers; Latin-1 passwords only).
+#define QUIRE_ENCRYPT_AES_128 1
+
 // `QuireRenderOptions::format`: 4 bytes per pixel, red, green, blue,
 // alpha (straight, not premultiplied).
 #define QUIRE_PIXELS_RGBA 0
@@ -40,6 +46,87 @@
 
 // 2 bytes per pixel, gray and alpha.
 #define QUIRE_PIXELS_GRAY_ALPHA 3
+
+// A sticky note at one point.
+#define QUIRE_ANNOT_NOTE 0
+
+// Highlighted text: quads or rects.
+#define QUIRE_ANNOT_HIGHLIGHT 1
+
+// Underlined text: quads or rects.
+#define QUIRE_ANNOT_UNDERLINE 2
+
+// Struck-out text: quads or rects.
+#define QUIRE_ANNOT_STRIKEOUT 3
+
+// Freehand strokes.
+#define QUIRE_ANNOT_INK 4
+
+// A rectangle.
+#define QUIRE_ANNOT_SQUARE 5
+
+// An ellipse in a rectangle.
+#define QUIRE_ANNOT_CIRCLE 6
+
+// A line between two points.
+#define QUIRE_ANNOT_LINE 7
+
+// A closed polygon.
+#define QUIRE_ANNOT_POLYGON 8
+
+// An open polyline.
+#define QUIRE_ANNOT_POLYLINE 9
+
+// Text in a box (Helvetica, wrapped).
+#define QUIRE_ANNOT_FREETEXT 10
+
+// No other annotations are flattened (the default).
+#define QUIRE_FLATTEN_NO_ANNOTATIONS 0
+
+// Every other annotation is flattened too (links and pop-ups never are).
+#define QUIRE_FLATTEN_ALL_ANNOTATIONS 1
+
+// The annotations whose subtypes are listed.
+#define QUIRE_FLATTEN_ANNOTATION_SUBTYPES 2
+
+// A text field.
+#define QUIRE_FIELD_TEXT 0
+
+// A check box.
+#define QUIRE_FIELD_CHECKBOX 1
+
+// A radio group: one button per option.
+#define QUIRE_FIELD_RADIO 2
+
+// A combo box (drop-down).
+#define QUIRE_FIELD_COMBO 3
+
+// A list box.
+#define QUIRE_FIELD_LIST 4
+
+// A push button.
+#define QUIRE_FIELD_BUTTON 5
+
+// An empty signature field.
+#define QUIRE_FIELD_SIGNATURE 6
+
+// Text aligned left (the default).
+#define QUIRE_ALIGN_LEFT 0
+
+// Text centred.
+#define QUIRE_ALIGN_CENTER 1
+
+// Text aligned right.
+#define QUIRE_ALIGN_RIGHT 2
+
+// The default border: grey.
+#define QUIRE_BORDER_DEFAULT 0
+
+// No border.
+#define QUIRE_BORDER_NONE 1
+
+// `border_color`.
+#define QUIRE_BORDER_COLOR 2
 
 // `QuireTarget::kind`: nowhere (an outline heading for its children).
 #define QUIRE_TARGET_NONE 0
@@ -135,6 +222,39 @@ typedef struct QuireBuffer {
   size_t len;
 } QuireBuffer;
 
+// Options for `QuireSaveOptions::encrypt`, as the JS `EncryptOptions`.
+// Fill with `quire_encrypt_options_init`, then set fields. Keys, salts and
+// IVs come from the operating system's random source on each save, so
+// two saves never give the same bytes.
+typedef struct QuireEncryptOptions {
+  // `sizeof(QuireEncryptOptions)`, set by `quire_encrypt_options_init`.
+  size_t struct_size;
+  // A `QUIRE_ENCRYPT_*` value. Default AES-256.
+  uint32_t method;
+  // Needed to open the document; NULL or "" opens it without a prompt,
+  // with the permissions applied. Default NULL.
+  const char *user_password;
+  // Gives full access; NULL uses the user password. Default NULL.
+  const char *owner_password;
+  // What a reader may do when the document is opened with the user
+  // password; all default to true. Readers enforce these, not the file.
+  bool print;
+  // Print at full quality; needs `print`.
+  bool print_high_quality;
+  // Changes other than the ones below.
+  bool modify;
+  // Copy or extract text and graphics.
+  bool copy;
+  // Add or change annotations, and fill forms.
+  bool annotate;
+  // Fill existing form fields, even with `annotate` off.
+  bool fill_forms;
+  // Extract text and graphics for accessibility tools.
+  bool accessibility;
+  // Insert, rotate or delete pages and build bookmarks.
+  bool assemble;
+} QuireEncryptOptions;
+
 // Options for `quire_save`. Fill with `quire_save_options_init`, then set
 // fields.
 typedef struct QuireSaveOptions {
@@ -166,7 +286,25 @@ typedef struct QuireSaveOptions {
   // Append changes to the original bytes instead of rewriting (D15).
   // Default false.
   bool incremental;
+  // Trim vector precision in page content to 0.01 pt (D133). Not with
+  // `incremental`. Default false. (Added in slice 3, D156.)
+  bool trim_vectors;
+  // Encrypt the output (D118): NULL for none (the default), else options
+  // filled by `quire_encrypt_options_init`. Not with `incremental`.
+  // (Added in slice 3, D156.)
+  const struct QuireEncryptOptions *encrypt;
 } QuireSaveOptions;
+
+// What `quire_save_to_target` did.
+typedef struct QuireTargetResult {
+  // Whether the output fits the target.
+  bool fit;
+  // The step the output came from: 0 is lossless compress, `n` is entry
+  // `n` (1-based) of `quire_target_ladder_json`.
+  uint32_t step;
+  // How many saves were made (at most four).
+  uint32_t tries;
+} QuireTargetResult;
 
 // Options for `quire_render_page` and `quire_render_page_png`. Fill with
 // `quire_render_options_init`, then set fields.
@@ -205,6 +343,56 @@ typedef struct QuirePixmap {
   uint32_t channels;
 } QuirePixmap;
 
+// A markup annotation for `quire_add_annotation` and
+// `quire_update_annotation`, as the JS `AnnotationSpec`. Coordinates are
+// PDF points in the page's default user space. Zeroed style fields are
+// the JS defaults: yellow, no fill, opaque, 1 pt wide, 12 pt text.
+//
+// Geometry by `kind`:
+// - note: `points` holds 1 point; line: 2 (from, to); polygon and
+//   polyline: the vertices.
+// - highlight, underline, strikeout: `points` holds quads, 4 points each
+//   (upper-left, upper-right, lower-left, lower-right), or `rects` holds
+//   axis-aligned rects, `x0 y0 x1 y1` each; not both.
+// - ink: `points` holds every stroke's points in turn, `stroke_lens` the
+//   point count of each stroke.
+// - square, circle, freetext: `rect`.
+typedef struct QuireAnnotation {
+  // A `QUIRE_ANNOT_*` value.
+  uint32_t kind;
+  // `point_count` points, 2 numbers each.
+  const double *points;
+  size_t point_count;
+  // `rect_count` rects, 4 numbers each.
+  const double *rects;
+  size_t rect_count;
+  // Ink strokes' point counts.
+  const uint32_t *stroke_lens;
+  size_t stroke_count;
+  double rect[4];
+  // Use `color` (stroke and text colour, RGB 0–1) instead of yellow.
+  bool has_color;
+  double color[3];
+  // Use `fill` (interior colour; a free text's background).
+  bool has_fill;
+  double fill[3];
+  // 0–1; 0 for the default, 1.
+  double opacity;
+  // Border width in points; 0 for the default, 1.
+  double width;
+  // A free text's text (required for free text, else NULL).
+  const char *text;
+  // A free text's size; 0 for the default, 12.
+  double font_size;
+  // NULL for none.
+  const char *author;
+  // Comment text shown in the viewer's pop-up; NULL for none.
+  const char *contents;
+  // Modification date as a PDF date string (`D:20261204120000Z`); NULL
+  // for none.
+  const char *date;
+} QuireAnnotation;
+
 // Options for `quire_add_attachment`: UTF-8 strings, each NULL for none.
 typedef struct QuireAttachOptions {
   const char *description;
@@ -217,6 +405,58 @@ typedef struct QuireAttachOptions {
   // asks.
   const char *relationship;
 } QuireAttachOptions;
+
+// A field for `quire_add_field`, as the JS `NewField`. Zeroed fields are
+// the JS defaults: a text field, auto-sized black text, a grey 1 pt
+// border, no background, aligned left. Rects are `x0 y0 x1 y1` in
+// displayed-page coordinates.
+typedef struct QuireNewField {
+  // A `QUIRE_FIELD_*` value.
+  uint32_t kind;
+  // Not empty, no `.`, and not an existing field's name.
+  const char *name;
+  // The widget rect (not used for a radio group).
+  double rect[4];
+  // Text, combo value, the selected radio option, or a push button's
+  // caption; NULL for none.
+  const char *value;
+  // Combo and list choices, or a radio group's option names.
+  const char *const *options;
+  size_t option_count;
+  // A radio group's button rects, 4 numbers per option.
+  const double *option_rects;
+  // A list box's selected options.
+  const char *const *selected;
+  size_t selected_count;
+  // A check box's state.
+  bool checked;
+  bool multiline;
+  bool password;
+  // 0 for no limit.
+  uint32_t max_length;
+  // Spread `max_length` characters over equal cells.
+  bool comb;
+  // A combo box that accepts typed values.
+  bool editable;
+  bool multi_select;
+  bool read_only;
+  bool required;
+  // Points; 0 fits the text.
+  double font_size;
+  // Text colour, RGB 0–1 (black when zeroed).
+  double color[3];
+  // A `QUIRE_BORDER_*` value.
+  uint32_t border;
+  double border_color[3];
+  // 0 for the default, 1 pt.
+  double border_width;
+  bool has_background;
+  double background_color[3];
+  // A `QUIRE_ALIGN_*` value.
+  uint32_t align;
+  // Shown on hover; NULL for none.
+  const char *tooltip;
+} QuireNewField;
 
 // Document metadata for `quire_set_metadata` (D54): each field is a
 // UTF-8 string, or NULL to remove it. Dates are ISO 8601
@@ -467,6 +707,12 @@ enum QuireStatus quire_merge(const struct QuireDoc *const *docs,
 //
 // # Safety
 // `opts` is NULL or valid for writes.
+void quire_encrypt_options_init(struct QuireEncryptOptions *opts);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
 void quire_save_options_init(struct QuireSaveOptions *opts);
 
 // Save the document as PDF bytes into `*out`. `opts` may be NULL for the
@@ -478,6 +724,36 @@ void quire_save_options_init(struct QuireSaveOptions *opts);
 enum QuireStatus quire_save(const struct QuireDoc *doc,
                             const struct QuireSaveOptions *opts,
                             struct QuireBuffer *out);
+
+// Save with the gentlest compress settings whose output fits `target`
+// bytes (#109, D141), into `*out`: lossless compress, then the steps of
+// `quire_target_ladder_json` from gentle to strong, bisected; the gentlest
+// output that fits, or the smallest when none does. `grayscale` converts
+// images and content colours to gray in every try. `base` (NULL for the
+// defaults) gives the settings every try starts from: the xref form,
+// zlib level, font subsetting, vector trimming, clean and encryption;
+// its image options are set by each step, and `incremental` is refused.
+// `*result` (which may be NULL) says which try was kept.
+//
+// # Safety
+// `doc` is a live handle; `base` is NULL or a struct filled by
+// `quire_save_options_init`; `out` is valid for writes; `result` is NULL
+// or valid for writes.
+enum QuireStatus quire_save_to_target(const struct QuireDoc *doc,
+                                      uint64_t target,
+                                      bool grayscale,
+                                      const struct QuireSaveOptions *base,
+                                      struct QuireBuffer *out,
+                                      struct QuireTargetResult *result);
+
+// The lossy steps `quire_save_to_target` tries (D141) as a UTF-8 JSON
+// array, as the JS `targetLadder()` gives them: `{"images": {"quality",
+// "maxDpi", "minQuality", "minSsim", "minPalettePsnr", "bilevel"},
+// "trimVectors"}`, SSIM 0–1, PSNR in dB, `bilevel` a dpi or false.
+//
+// # Safety
+// `out` is valid for writes.
+enum QuireStatus quire_target_ladder_json(struct QuireBuffer *out);
 
 // Fill `opts` with the defaults and its `struct_size`.
 //
@@ -554,6 +830,89 @@ enum QuireStatus quire_page_text(const struct QuireDoc *doc,
                                  uint32_t page,
                                  struct QuireBuffer *out);
 
+// Add a markup annotation with a generated appearance to page `page`
+// (1-based); its id goes to `*id` (which may be NULL). With `content`,
+// the same appearance is drawn into the page content instead and no
+// annotation is left (D61); `*id` is then 0.
+//
+// # Safety
+// `doc` is a live handle; `spec` points to a `QuireAnnotation` whose
+// pointers are NULL or valid as its fields describe; `id` is NULL or
+// valid for writes.
+enum QuireStatus quire_add_annotation(struct QuireDoc *doc,
+                                      uint32_t page,
+                                      const struct QuireAnnotation *spec,
+                                      bool content,
+                                      uint32_t *id);
+
+// Replace annotation `id`'s geometry and style on page `page` with
+// `spec`, regenerating its appearance. Only for the types Quire draws
+// (those `quire_annotations_json` gives a `"type"`), and the type can't
+// change. `spec` is complete: read the annotation with
+// `quire_annotations_json`, change what you need and pass all of it.
+//
+// # Safety
+// As `quire_add_annotation`.
+enum QuireStatus quire_update_annotation(struct QuireDoc *doc,
+                                         uint32_t page,
+                                         uint32_t id,
+                                         const struct QuireAnnotation *spec);
+
+// Set annotation `id`'s contents, author and modification date (a PDF
+// date string), on any annotation type: NULL keeps a field, an empty
+// string removes it.
+//
+// # Safety
+// `doc` is a live handle; the strings are NULL or NUL-terminated.
+enum QuireStatus quire_set_annotation_text(struct QuireDoc *doc,
+                                           uint32_t page,
+                                           uint32_t id,
+                                           const char *contents,
+                                           const char *author,
+                                           const char *date);
+
+// Delete annotation `id` from page `page` with its pop-up and replies.
+// Form widgets can't be deleted.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_delete_annotation(struct QuireDoc *doc, uint32_t page, uint32_t id);
+
+// Page `page`'s annotations (1-based) as a UTF-8 JSON array, as the JS
+// `annotations` gives them: `{"id", "subtype", "rect", "flags"}` and
+// `contents`, `author`, `modified`, `created`, `popup` and `replyTo` when
+// present. Types Quire draws also carry their spec fields (`type`, the
+// geometry as `at`, `quads`, `paths`, `rect` (which then replaces the
+// annotation's `/Rect`, as in the JS objects), `from` and `to` or
+// `points`, `color`, `fill`, `opacity`, `width`, and a free text's `text`
+// and `fontSize`), in default user space as `quire_add_annotation` takes
+// them.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_annotations_json(const struct QuireDoc *doc,
+                                        uint32_t page,
+                                        struct QuireBuffer *out);
+
+// Redact page `page` (1-based) under `rect_count` rects, `x0 y0 x1 y1`
+// each in displayed-page coordinates (PDF points, origin at the top left
+// of the page as shown, y down). Text, image pixels and line art under
+// them are removed, with annotations, links and widgets touching them;
+// then a box is drawn over each rect: black, or `fill` (RGB 0–1) when it
+// is not NULL, or none with `no_boxes`. The report goes to `*out` as
+// UTF-8 JSON, as the JS `redact` returns it.
+//
+// # Safety
+// `doc` is a live handle; `rects` is valid for `4 * rect_count` reads;
+// `fill` is NULL or valid for 3 reads; `out` is valid for writes.
+enum QuireStatus quire_redact(struct QuireDoc *doc,
+                              uint32_t page,
+                              const double *rects,
+                              size_t rect_count,
+                              const double *fill,
+                              bool no_boxes,
+                              struct QuireBuffer *out);
+
 // The attached files (#132) as a UTF-8 JSON array of `{"kind": ...,
 // "name": ..., "fileName": ..., ...}`. `kind` is `"embedded"` (the
 // document's embedded files, fetched by `name`), `"annotation"` (a file
@@ -598,6 +957,88 @@ enum QuireStatus quire_add_attachment(struct QuireDoc *doc,
 // # Safety
 // `doc` is a live handle; `name` is a NUL-terminated string.
 enum QuireStatus quire_remove_attachment(struct QuireDoc *doc, const char *name);
+
+// The form fields as a UTF-8 JSON array of `{"name", "kind", "value",
+// "options", "readOnly", "required"}` and `"maxLen"` when set, as the JS
+// `fields` gives them. `kind` is `"text"`, `"checkbox"`, `"radio"`,
+// `"button"`, `"combo"`, `"list"`, `"signature"` or `"unknown"`.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_fields_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Set a text field or combo box to `value`, select radio option
+// `value`, or select list option `value`, and regenerate its
+// appearance. Push buttons and signatures are `unsupported`.
+//
+// # Safety
+// `doc` is a live handle; `name` and `value` are NUL-terminated strings.
+enum QuireStatus quire_set_field_text(struct QuireDoc *doc, const char *name, const char *value);
+
+// Check or uncheck a check box; `false` clears a radio group.
+//
+// # Safety
+// `doc` is a live handle; `name` is a NUL-terminated string.
+enum QuireStatus quire_set_field_checked(struct QuireDoc *doc, const char *name, bool checked);
+
+// Select `count` options of a list box (several when it is
+// multi-select) or a combo box.
+//
+// # Safety
+// `doc` is a live handle; `name` is a NUL-terminated string; `choices` is
+// valid for `count` string pointers (NULL only with `count` 0).
+enum QuireStatus quire_set_field_choices(struct QuireDoc *doc,
+                                         const char *name,
+                                         const char *const *choices,
+                                         size_t count);
+
+// Reset the `count` fields in `names` to their defaults (`/DV`), or every
+// field when `names` is NULL; the number reset goes to `*reset` (which may
+// be NULL).
+//
+// # Safety
+// `doc` is a live handle; `names` is NULL or valid for `count` string
+// pointers; `reset` is NULL or valid for writes.
+enum QuireStatus quire_reset_fields(struct QuireDoc *doc,
+                                    const char *const *names,
+                                    size_t count,
+                                    uint32_t *reset);
+
+// The form's calculation order (`/CO`) as a UTF-8 JSON array of field
+// names. No JavaScript is run.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_calculation_order_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Draw form widgets' appearances into the page content and remove the
+// widgets and fields: the `field_count` fields in `fields`, or all of
+// them when `fields` is NULL (a non-NULL list with count 0 flattens
+// none). `annotations` is a `QUIRE_FLATTEN_*` value; with
+// `QUIRE_FLATTEN_ANNOTATION_SUBTYPES`, `subtypes` lists them (`"Square"`,
+// `"Ink"`). The report goes to `*out` as UTF-8 JSON, as the JS `flatten`
+// returns it: `{"drawn", "removed", "annotations": {"drawn",
+// "removed"}}`, the top-level counts being widgets.
+//
+// # Safety
+// `doc` is a live handle; `fields` and `subtypes` are NULL or valid for
+// their counts of string pointers; `out` is valid for writes.
+enum QuireStatus quire_flatten(struct QuireDoc *doc,
+                               const char *const *fields,
+                               size_t field_count,
+                               uint32_t annotations,
+                               const char *const *subtypes,
+                               size_t subtype_count,
+                               struct QuireBuffer *out);
+
+// Add a form field with generated appearances to page `page` (1-based).
+//
+// # Safety
+// `doc` is a live handle; `field` points to a `QuireNewField` whose
+// pointers are NULL or valid as its fields describe.
+enum QuireStatus quire_add_field(struct QuireDoc *doc,
+                                 uint32_t page,
+                                 const struct QuireNewField *field);
 
 // The metadata (D54) as a UTF-8 JSON object: `title`, `author`,
 // `subject`, `keywords`, `creator`, `producer`, `creationDate` and

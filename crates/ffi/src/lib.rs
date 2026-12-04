@@ -33,13 +33,17 @@ use quire_pdf::{
     PixelFormat, RenderCache, RenderOptions, SaveOptions, TextOptions, Warning,
 };
 
+mod annots;
 mod attach;
+mod forms;
 mod nav;
 mod open;
 mod pages;
 mod text;
 
+pub use annots::*;
 pub use attach::*;
+pub use forms::*;
 pub use nav::*;
 pub use open::*;
 pub use pages::*;
@@ -718,6 +722,120 @@ pub struct QuireSaveOptions {
     /// Append changes to the original bytes instead of rewriting (D15).
     /// Default false.
     pub incremental: bool,
+    /// Trim vector precision in page content to 0.01 pt (D133). Not with
+    /// `incremental`. Default false. (Added in slice 3, D156.)
+    pub trim_vectors: bool,
+    /// Encrypt the output (D118): NULL for none (the default), else options
+    /// filled by `quire_encrypt_options_init`. Not with `incremental`.
+    /// (Added in slice 3, D156.)
+    pub encrypt: *const QuireEncryptOptions,
+}
+
+/// AES-256 (PDF 2.0, any Unicode password). The default.
+pub const QUIRE_ENCRYPT_AES_256: u32 = 0;
+/// AES-128 (PDF 1.6, for older readers; Latin-1 passwords only).
+pub const QUIRE_ENCRYPT_AES_128: u32 = 1;
+
+/// Options for `QuireSaveOptions::encrypt`, as the JS `EncryptOptions`.
+/// Fill with `quire_encrypt_options_init`, then set fields. Keys, salts and
+/// IVs come from the operating system's random source on each save, so
+/// two saves never give the same bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireEncryptOptions {
+    /// `sizeof(QuireEncryptOptions)`, set by `quire_encrypt_options_init`.
+    pub struct_size: usize,
+    /// A `QUIRE_ENCRYPT_*` value. Default AES-256.
+    pub method: u32,
+    /// Needed to open the document; NULL or "" opens it without a prompt,
+    /// with the permissions applied. Default NULL.
+    pub user_password: *const c_char,
+    /// Gives full access; NULL uses the user password. Default NULL.
+    pub owner_password: *const c_char,
+    /// What a reader may do when the document is opened with the user
+    /// password; all default to true. Readers enforce these, not the file.
+    pub print: bool,
+    /// Print at full quality; needs `print`.
+    pub print_high_quality: bool,
+    /// Changes other than the ones below.
+    pub modify: bool,
+    /// Copy or extract text and graphics.
+    pub copy: bool,
+    /// Add or change annotations, and fill forms.
+    pub annotate: bool,
+    /// Fill existing form fields, even with `annotate` off.
+    pub fill_forms: bool,
+    /// Extract text and graphics for accessibility tools.
+    pub accessibility: bool,
+    /// Insert, rotate or delete pages and build bookmarks.
+    pub assemble: bool,
+}
+
+impl Default for QuireEncryptOptions {
+    fn default() -> Self {
+        QuireEncryptOptions {
+            struct_size: size_of::<QuireEncryptOptions>(),
+            method: QUIRE_ENCRYPT_AES_256,
+            user_password: ptr::null(),
+            owner_password: ptr::null(),
+            print: true,
+            print_high_quality: true,
+            modify: true,
+            copy: true,
+            annotate: true,
+            fill_forms: true,
+            accessibility: true,
+            assemble: true,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_encrypt_options_init(opts: *mut QuireEncryptOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireEncryptOptions::default();
+    }
+}
+
+impl QuireEncryptOptions {
+    /// # Safety
+    /// The password pointers are NULL or NUL-terminated strings.
+    unsafe fn engine(&self) -> Result<quire_pdf::Encryption> {
+        let method = match self.method {
+            QUIRE_ENCRYPT_AES_256 => quire_pdf::EncryptMethod::Aes256,
+            QUIRE_ENCRYPT_AES_128 => quire_pdf::EncryptMethod::Aes128,
+            _ => return Err(bad("method is a QUIRE_ENCRYPT_* value")),
+        };
+        // SAFETY: per this function's contract.
+        let user = unsafe { opt_str(self.user_password, "user_password") }?.unwrap_or_default();
+        // SAFETY: per this function's contract.
+        let owner = unsafe { opt_str(self.owner_password, "owner_password") }?;
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed)
+            .map_err(|e| Error::new(ErrorKind::Internal, format!("no random source: {e}")))?;
+        let permissions = quire_pdf::Permissions {
+            print: self.print,
+            print_high_quality: self.print_high_quality,
+            modify: self.modify,
+            copy: self.copy,
+            annotate: self.annotate,
+            fill_forms: self.fill_forms,
+            accessibility: self.accessibility,
+            assemble: self.assemble,
+        };
+        Ok(quire_pdf::Encryption {
+            method,
+            user_password: user,
+            owner_password: owner,
+            permissions,
+            seed,
+        })
+    }
 }
 
 impl Default for QuireSaveOptions {
@@ -733,6 +851,8 @@ impl Default for QuireSaveOptions {
             clean: false,
             subset_fonts: false,
             incremental: false,
+            trim_vectors: false,
+            encrypt: ptr::null(),
         }
     }
 }
@@ -750,7 +870,9 @@ pub unsafe extern "C" fn quire_save_options_init(opts: *mut QuireSaveOptions) {
 }
 
 impl QuireSaveOptions {
-    fn engine(&self) -> Result<SaveOptions> {
+    /// # Safety
+    /// `encrypt` is NULL or options from `quire_encrypt_options_init`.
+    unsafe fn engine(&self) -> Result<SaveOptions> {
         if self.compress_level > 9 {
             return Err(bad("compress_level is 0-9"));
         }
@@ -782,6 +904,14 @@ impl QuireSaveOptions {
             grayscale_content: self.grayscale_content,
             subset_fonts: self.subset_fonts,
             incremental: self.incremental,
+            trim_vectors: self.trim_vectors,
+            encrypt: match self.encrypt.is_null() {
+                true => None,
+                // SAFETY: per this function's contract.
+                false => Some(unsafe {
+                    read_options(self.encrypt, QuireEncryptOptions::default())?.engine()
+                }?),
+            },
             ..SaveOptions::default()
         })
     }
@@ -806,8 +936,124 @@ pub unsafe extern "C" fn quire_save(
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         // SAFETY: per this function's contract.
-        let opts = unsafe { read_options(opts, QuireSaveOptions::default()) }?.engine()?;
+        let opts = unsafe { read_options(opts, QuireSaveOptions::default())?.engine() }?;
         *out = QuireBuffer::from_vec(d.doc.save(&opts)?);
+        Ok(())
+    })
+}
+
+/// What `quire_save_to_target` did.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuireTargetResult {
+    /// Whether the output fits the target.
+    pub fit: bool,
+    /// The step the output came from: 0 is lossless compress, `n` is entry
+    /// `n` (1-based) of `quire_target_ladder_json`.
+    pub step: u32,
+    /// How many saves were made (at most four).
+    pub tries: u32,
+}
+
+/// Save with the gentlest compress settings whose output fits `target`
+/// bytes (#109, D141), into `*out`: lossless compress, then the steps of
+/// `quire_target_ladder_json` from gentle to strong, bisected; the gentlest
+/// output that fits, or the smallest when none does. `grayscale` converts
+/// images and content colours to gray in every try. `base` (NULL for the
+/// defaults) gives the settings every try starts from: the xref form,
+/// zlib level, font subsetting, vector trimming, clean and encryption;
+/// its image options are set by each step, and `incremental` is refused.
+/// `*result` (which may be NULL) says which try was kept.
+///
+/// # Safety
+/// `doc` is a live handle; `base` is NULL or a struct filled by
+/// `quire_save_options_init`; `out` is valid for writes; `result` is NULL
+/// or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_save_to_target(
+    doc: *const QuireDoc,
+    target: u64,
+    grayscale: bool,
+    base: *const QuireSaveOptions,
+    out: *mut QuireBuffer,
+    result: *mut QuireTargetResult,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        if let Some(r) = unsafe { result.as_mut() } {
+            *r = QuireTargetResult::default();
+        }
+        if target == 0 {
+            return Err(bad("target is a size in bytes above 0"));
+        }
+        // SAFETY: per this function's contract.
+        let b = unsafe { read_options(base, QuireSaveOptions::default()) }?;
+        if b.image_quality > 0 {
+            return Err(bad(
+                "base image options are set by each step: leave image_quality 0",
+            ));
+        }
+        // SAFETY: per this function's contract.
+        let save = unsafe { b.engine() }?;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        let opts = quire_pdf::TargetOptions {
+            target,
+            grayscale,
+            save,
+        };
+        let r = d.doc.save_to_target(&opts)?;
+        // SAFETY: per this function's contract.
+        if let Some(res) = unsafe { result.as_mut() } {
+            *res = QuireTargetResult {
+                fit: r.fit,
+                step: u32::try_from(r.step).unwrap_or(u32::MAX),
+                tries: u32::try_from(r.tries).unwrap_or(u32::MAX),
+            };
+        }
+        *out = QuireBuffer::from_vec(r.bytes);
+        Ok(())
+    })
+}
+
+/// The lossy steps `quire_save_to_target` tries (D141) as a UTF-8 JSON
+/// array, as the JS `targetLadder()` gives them: `{"images": {"quality",
+/// "maxDpi", "minQuality", "minSsim", "minPalettePsnr", "bilevel"},
+/// "trimVectors"}`, SSIM 0–1, PSNR in dB, `bilevel` a dpi or false.
+///
+/// # Safety
+/// `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_target_ladder_json(out: *mut QuireBuffer) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "null".to_owned());
+        let mut s = String::from("[");
+        for (i, st) in quire_pdf::TARGET_LADDER.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let im = &st.images;
+            let _ = write!(
+                s,
+                "{{\"images\":{{\"quality\":{},\"maxDpi\":{},\"minQuality\":{},\"minSsim\":{},\"minPalettePsnr\":{},\"bilevel\":{}}},\"trimVectors\":{}}}",
+                im.quality,
+                opt(im.max_dpi.map(|v| v.to_string())),
+                im.min_quality,
+                opt(im.min_ssim.map(|v| (f64::from(v) / 1000.0).to_string())),
+                opt(im
+                    .min_palette_psnr
+                    .map(|v| (f64::from(v) / 10.0).to_string())),
+                im.bilevel.map_or("false".to_owned(), |v| v.to_string()),
+                st.trim_vectors,
+            );
+        }
+        s.push(']');
+        *out = QuireBuffer::from_vec(s.into_bytes());
         Ok(())
     })
 }

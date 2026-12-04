@@ -269,6 +269,98 @@ int main(int argc, char **argv) {
   quire_buffer_free(&jpeg);
   quire_free(sel);
 
+  /* Slice 3 (D156): forms, annotations, redaction, encryption, target. */
+  QuireDoc *f3 = open_file(dir, "classic.pdf");
+  QuireNewField nf;
+  memset(&nf, 0, sizeof nf);
+  nf.name = "who";
+  nf.rect[0] = 50; nf.rect[1] = 50; nf.rect[2] = 250; nf.rect[3] = 70;
+  OK(quire_add_field(f3, 1, &nf));
+  memset(&nf, 0, sizeof nf);
+  nf.kind = QUIRE_FIELD_CHECKBOX;
+  nf.name = "ok";
+  nf.rect[0] = 50; nf.rect[1] = 80; nf.rect[2] = 64; nf.rect[3] = 94;
+  OK(quire_add_field(f3, 1, &nf));
+  OK(quire_set_field_text(f3, "who", "Grace"));
+  OK(quire_set_field_checked(f3, "ok", true));
+  OK(quire_fields_json(f3, &json));
+  CHECK(contains(&json, "\"name\":\"who\",\"kind\":\"text\",\"value\":[\"Grace\"]"));
+  quire_buffer_free(&json);
+  CHECK(quire_set_field_text(f3, "nobody", "x") == QUIRE_STATUS_INVALID_ARGUMENT);
+  uint32_t reset = 0;
+  const char *ok_only[] = {"ok"};
+  OK(quire_reset_fields(f3, ok_only, 1, &reset));
+  CHECK(reset == 1);
+
+  double quad_rect[4] = {72, 700, 200, 712};
+  QuireAnnotation an;
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_HIGHLIGHT;
+  an.rects = quad_rect;
+  an.rect_count = 1;
+  an.contents = "see here";
+  uint32_t annot = 0;
+  OK(quire_add_annotation(f3, 1, &an, false, &annot));
+  CHECK(annot > 0);
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_FREETEXT;
+  an.rect[0] = 300; an.rect[1] = 500; an.rect[2] = 450; an.rect[3] = 540;
+  an.text = "Note";
+  an.has_color = true;
+  an.color[2] = 1;
+  uint32_t ft = 0;
+  OK(quire_add_annotation(f3, 1, &an, false, &ft));
+  an.font_size = 18;
+  OK(quire_update_annotation(f3, 1, ft, &an));
+  OK(quire_set_annotation_text(f3, 1, annot, NULL, "Grace", "D:20261204120000Z"));
+  OK(quire_annotations_json(f3, 1, &json));
+  CHECK(contains(&json, "\"type\":\"highlight\""));
+  CHECK(contains(&json, "\"author\":\"Grace\""));
+  CHECK(contains(&json, "\"fontSize\":18,\"type\":\"freetext\",\"color\":[0,0,1]"));
+  quire_buffer_free(&json);
+  OK(quire_delete_annotation(f3, 1, annot));
+
+  QuireBuffer report = {NULL, 0};
+  OK(quire_flatten(f3, NULL, 0, QUIRE_FLATTEN_ALL_ANNOTATIONS, NULL, 0, &report));
+  CHECK(contains(&report, "{\"drawn\":2,\"removed\":0,\"annotations\":{\"drawn\":1,"));
+  quire_buffer_free(&report);
+  CHECK(text_is(f3, 2, "Page 2"));
+  double everything[4] = {0, 0, 10000, 10000};
+  double red[3] = {1, 0, 0};
+  OK(quire_redact(f3, 2, everything, 1, red, false, &report));
+  CHECK(contains(&report, "\"text\":{\"glyphs\":"));
+  quire_buffer_free(&report);
+  CHECK(text_is(f3, 2, ""));
+
+  QuireEncryptOptions eo;
+  quire_encrypt_options_init(&eo);
+  CHECK(eo.struct_size == sizeof eo && eo.print && eo.method == QUIRE_ENCRYPT_AES_256);
+  eo.user_password = "pässword";
+  eo.copy = false;
+  QuireSaveOptions eso;
+  quire_save_options_init(&eso);
+  eso.encrypt = &eo;
+  eso.trim_vectors = true;
+  QuireBuffer locked = {NULL, 0};
+  OK(quire_save(f3, &eso, &locked));
+  QuireDoc *opened = NULL;
+  CHECK(quire_open(locked.data, locked.len, NULL, &opened) == QUIRE_STATUS_PASSWORD);
+  OK(quire_open(locked.data, locked.len, "pässword", &opened));
+  CHECK(text_is(opened, 3, "Page 3"));
+  quire_free(opened);
+  quire_buffer_free(&locked);
+
+  QuireTargetResult tr;
+  OK(quire_save_to_target(f3, 1000000, false, NULL, &locked, &tr));
+  CHECK(tr.fit && tr.step == 0 && tr.tries == 1 && locked.len <= 1000000);
+  quire_buffer_free(&locked);
+  CHECK(quire_save_to_target(f3, 0, false, NULL, &locked, &tr) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(locked.data == NULL && !tr.fit);
+  OK(quire_target_ladder_json(&json));
+  CHECK(contains(&json, "\"trimVectors\":"));
+  quire_buffer_free(&json);
+  quire_free(f3);
+
   /* Errors: a status, a code and a message; outputs cleared. */
   QuireDoc *none = doc;
   const unsigned char junk[] = "not a pdf";

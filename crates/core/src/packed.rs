@@ -7,12 +7,27 @@
 
 /// Inflate `z` and split it into its sections. Bad data (only a broken
 /// generator could make it; the tests check the real tables) gives none.
+/// The inflated data is kept for the rest of the program, for tables that
+/// hold on to the sections.
 pub(crate) fn sections(z: &[u8]) -> Vec<&'static [u8]> {
     let (data, end) = crate::flate::inflate_capped(z, 1 << 24);
     if !matches!(end, crate::flate::End::Complete) {
         return Vec::new();
     }
-    let mut rest: &'static [u8] = Box::leak(data.into_boxed_slice());
+    split(Box::leak(data.into_boxed_slice()))
+}
+
+/// [`sections`] for tables that copy what they need out of the sections:
+/// they are passed to `f`, and the inflated data is freed after it.
+pub(crate) fn with_sections<R>(z: &[u8], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let (data, end) = crate::flate::inflate_capped(z, 1 << 24);
+    if !matches!(end, crate::flate::End::Complete) {
+        return f(&[]);
+    }
+    f(&split(&data))
+}
+
+fn split(mut rest: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     while let Some((len, tail)) = rest.split_first_chunk::<4>() {
         let Ok(len) = usize::try_from(u32::from_le_bytes(*len)) else {

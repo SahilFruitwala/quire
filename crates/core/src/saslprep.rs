@@ -25,25 +25,28 @@ struct Tables {
 
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
+    // Everything is copied out of the sections, so the inflated data needn't
+    // outlive this (with `packed::sections` it would leak, unreferenced).
     T.get_or_init(|| {
-        let s = packed::sections(include_bytes!("saslprep.bin"));
-        let u = |i: usize| packed::u32s(s.get(i).copied());
-        let d = |i: usize| delta_varints(s.get(i).copied().unwrap_or_default());
-        let pairs = |i: usize| d(i).as_chunks::<2>().0.to_vec();
-        let triples = |v: Vec<u32>| v.as_chunks::<3>().0.to_vec();
-        Tables {
-            b1: d(0),
-            c12: d(1),
-            prohibited: pairs(2),
-            unassigned: pairs(3),
-            rand_al: pairs(4),
-            l: pairs(5),
-            ccc: triples(u(6)),
-            keys: d(7),
-            offsets: d(8),
-            values: u(9),
-            compose: triples(u(10)),
-        }
+        packed::with_sections(include_bytes!("saslprep.bin"), |s| {
+            let u = |i: usize| packed::u32s(s.get(i).copied());
+            let d = |i: usize| delta_varints(s.get(i).copied().unwrap_or_default());
+            let pairs = |i: usize| d(i).as_chunks::<2>().0.to_vec();
+            let triples = |v: Vec<u32>| v.as_chunks::<3>().0.to_vec();
+            Tables {
+                b1: d(0),
+                c12: d(1),
+                prohibited: pairs(2),
+                unassigned: pairs(3),
+                rand_al: pairs(4),
+                l: pairs(5),
+                ccc: triples(u(6)),
+                keys: d(7),
+                offsets: d(8),
+                values: u(9),
+                compose: triples(u(10)),
+            }
+        })
     })
 }
 

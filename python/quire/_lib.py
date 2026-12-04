@@ -77,6 +77,27 @@ class Buffer(Structure):
     _fields_ = [("data", POINTER(c_uint8)), ("len", c_size_t)]
 
 
+class EncryptOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("method", c_uint32),
+        ("user_password", c_char_p),
+        ("owner_password", c_char_p),
+        ("print", c_bool),
+        ("print_high_quality", c_bool),
+        ("modify", c_bool),
+        ("copy", c_bool),
+        ("annotate", c_bool),
+        ("fill_forms", c_bool),
+        ("accessibility", c_bool),
+        ("assemble", c_bool),
+    ]
+
+
+PERMISSIONS = ("print", "print_high_quality", "modify", "copy", "annotate", "fill_forms", "accessibility", "assemble")
+ENCRYPT_METHODS = {"aes-256": 0, "aes-128": 1}
+
+
 class SaveOptions(Structure):
     _fields_ = [
         ("struct_size", c_size_t),
@@ -89,7 +110,13 @@ class SaveOptions(Structure):
         ("clean", c_bool),
         ("subset_fonts", c_bool),
         ("incremental", c_bool),
+        ("trim_vectors", c_bool),
+        ("encrypt", POINTER(EncryptOptions)),
     ]
+
+
+class TargetResult(Structure):
+    _fields_ = [("fit", c_bool), ("step", c_uint32), ("tries", c_uint32)]
 
 
 class RenderOptions(Structure):
@@ -207,6 +234,76 @@ class AttachOptions(Structure):
     _fields_ = [(name, c_char_p) for name in ("description", "mime", "modified", "relationship")]
 
 
+FIELD_KINDS = {"text": 0, "checkbox": 1, "radio": 2, "combo": 3, "list": 4, "button": 5, "signature": 6}
+ALIGNS = {"left": 0, "center": 1, "right": 2}
+BORDER_DEFAULT, BORDER_NONE, BORDER_COLOR = 0, 1, 2
+FLATTEN_NONE, FLATTEN_ALL, FLATTEN_SUBTYPES = 0, 1, 2
+
+
+class NewField(Structure):
+    _fields_ = [
+        ("kind", c_uint32),
+        ("name", c_char_p),
+        ("rect", c_double * 4),
+        ("value", c_char_p),
+        ("options", POINTER(c_char_p)),
+        ("option_count", c_size_t),
+        ("option_rects", POINTER(c_double)),
+        ("selected", POINTER(c_char_p)),
+        ("selected_count", c_size_t),
+        ("checked", c_bool),
+        ("multiline", c_bool),
+        ("password", c_bool),
+        ("max_length", c_uint32),
+        ("comb", c_bool),
+        ("editable", c_bool),
+        ("multi_select", c_bool),
+        ("read_only", c_bool),
+        ("required", c_bool),
+        ("font_size", c_double),
+        ("color", c_double * 3),
+        ("border", c_uint32),
+        ("border_color", c_double * 3),
+        ("border_width", c_double),
+        ("has_background", c_bool),
+        ("background_color", c_double * 3),
+        ("align", c_uint32),
+        ("tooltip", c_char_p),
+    ]
+
+
+ANNOT_KINDS = {
+    name: i
+    for i, name in enumerate(
+        ("note", "highlight", "underline", "strikeout", "ink", "square", "circle", "line", "polygon", "polyline", "freetext")
+    )
+}
+
+
+class Annotation(Structure):
+    _fields_ = [
+        ("kind", c_uint32),
+        ("points", POINTER(c_double)),
+        ("point_count", c_size_t),
+        ("rects", POINTER(c_double)),
+        ("rect_count", c_size_t),
+        ("stroke_lens", POINTER(c_uint32)),
+        ("stroke_count", c_size_t),
+        ("rect", c_double * 4),
+        ("has_color", c_bool),
+        ("color", c_double * 3),
+        ("has_fill", c_bool),
+        ("fill", c_double * 3),
+        ("opacity", c_double),
+        ("width", c_double),
+        ("text", c_char_p),
+        ("font_size", c_double),
+        ("author", c_char_p),
+        ("contents", c_char_p),
+        ("date", c_char_p),
+    ]
+
+
 Doc = c_void_p  # QuireDoc *, opaque
 
 # name: (result, argument types)
@@ -254,6 +351,30 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_attachment_data": (Status, [Doc, c_char_p, c_uint32, c_uint32, POINTER(Buffer)]),
     "quire_add_attachment": (Status, [Doc, c_char_p, c_void_p, c_size_t, POINTER(AttachOptions)]),
     "quire_remove_attachment": (Status, [Doc, c_char_p]),
+    # Slice 3 (D156)
+    "quire_fields_json": (Status, [Doc, POINTER(Buffer)]),
+    "quire_set_field_text": (Status, [Doc, c_char_p, c_char_p]),
+    "quire_set_field_checked": (Status, [Doc, c_char_p, c_bool]),
+    "quire_set_field_choices": (Status, [Doc, c_char_p, POINTER(c_char_p), c_size_t]),
+    "quire_reset_fields": (Status, [Doc, POINTER(c_char_p), c_size_t, POINTER(c_uint32)]),
+    "quire_calculation_order_json": (Status, [Doc, POINTER(Buffer)]),
+    "quire_flatten": (
+        Status,
+        [Doc, POINTER(c_char_p), c_size_t, c_uint32, POINTER(c_char_p), c_size_t, POINTER(Buffer)],
+    ),
+    "quire_add_field": (Status, [Doc, c_uint32, POINTER(NewField)]),
+    "quire_annotations_json": (Status, [Doc, c_uint32, POINTER(Buffer)]),
+    "quire_add_annotation": (Status, [Doc, c_uint32, POINTER(Annotation), c_bool, POINTER(c_uint32)]),
+    "quire_update_annotation": (Status, [Doc, c_uint32, c_uint32, POINTER(Annotation)]),
+    "quire_set_annotation_text": (Status, [Doc, c_uint32, c_uint32, c_char_p, c_char_p, c_char_p]),
+    "quire_delete_annotation": (Status, [Doc, c_uint32, c_uint32]),
+    "quire_redact": (Status, [Doc, c_uint32, POINTER(c_double), c_size_t, POINTER(c_double), c_bool, POINTER(Buffer)]),
+    "quire_encrypt_options_init": (None, [POINTER(EncryptOptions)]),
+    "quire_save_to_target": (
+        Status,
+        [Doc, c_uint64, c_bool, POINTER(SaveOptions), POINTER(Buffer), POINTER(TargetResult)],
+    ),
+    "quire_target_ladder_json": (Status, [POINTER(Buffer)]),
     "quire_text_options_init": (None, [POINTER(TextOptions)]),
     "quire_page_text_with": (Status, [Doc, c_uint32, POINTER(TextOptions), POINTER(Buffer)]),
     "quire_page_text_json": (Status, [Doc, c_uint32, POINTER(TextOptions), c_bool, POINTER(Buffer)]),
@@ -306,6 +427,7 @@ def _load() -> ctypes.CDLL:
         (RenderOptions, lib.quire_render_options_init),
         (OpenOptions, lib.quire_open_options_init),
         (TextOptions, lib.quire_text_options_init),
+        (EncryptOptions, lib.quire_encrypt_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))
