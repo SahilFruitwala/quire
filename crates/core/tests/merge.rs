@@ -7,7 +7,7 @@
 )]
 
 use quire_pdf::{
-    Dict, Document, MergeInput, MergeOptions, Metadata, Object, OpenOptions, SaveOptions,
+    Dict, Document, Limits, MergeInput, MergeOptions, Metadata, Object, OpenOptions, SaveOptions,
     WarningCode, merge, merge_with, parse_page_ranges,
 };
 
@@ -1489,4 +1489,46 @@ fn merge_without_bookmarks_is_unchanged() {
         plain_merge.save(&SaveOptions::default()).unwrap(),
         with_default.save(&SaveOptions::default()).unwrap()
     );
+}
+
+/// Fuzz regression (merge target): pages whose dictionaries decode to ~60 KB
+/// each, merged and copied until the non-stream objects total over 1 MiB.
+/// The saved file must reopen under a 1 MiB per-stream decode limit, so the
+/// writer may not pack them all into one object stream.
+#[test]
+fn object_streams_stay_under_tight_decode_limits() {
+    let path = format!(
+        "{}/tests/data/large-objects.pdf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let limits = Limits {
+        max_stream_decoded: 1 << 20,
+        max_total_decoded: 4 << 20,
+        ..Limits::default()
+    };
+    let opts = OpenOptions {
+        strict: false,
+        limits,
+        ..OpenOptions::default()
+    };
+    let doc = Document::open(std::fs::read(path).unwrap(), opts.clone()).unwrap();
+    let n = doc.pages().unwrap().len();
+    let reversed: Vec<usize> = (0..n).rev().collect();
+    let inputs = [
+        MergeInput {
+            doc: &doc,
+            pages: None,
+        },
+        MergeInput {
+            doc: &doc,
+            pages: Some(&reversed),
+        },
+    ];
+    let mut merged = merge(&inputs).unwrap();
+    merged.insert_pages_from(n, &doc, &reversed).unwrap();
+    merged.copy_pages(0, &reversed).unwrap();
+    let out = merged.save(&SaveOptions::default()).unwrap();
+    let back = Document::open(out, opts).unwrap();
+    assert!(!back.xref().reconstructed);
+    assert_eq!(back.pages().unwrap().len(), 4 * n);
 }

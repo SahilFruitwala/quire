@@ -877,6 +877,11 @@ impl Sink for Vec<u8> {
 
 /// Stream data at least this long is referenced, not copied, until emitted.
 const BORROW_MIN: usize = 4096;
+/// Decoded size at which an object stream is closed, and the largest object
+/// packed into one; larger objects are written directly (well under the
+/// readers' per-stream decode limits).
+const OBJSTM_MAX_BYTES: usize = 256 * 1024;
+const OBJSTM_MAX_OBJECT: usize = 64 * 1024;
 /// Hex digits of the `/ID` hash.
 const ID_HEX: usize = 32;
 
@@ -1105,27 +1110,52 @@ impl<'a> Writer<'a> {
         map: Option<&Renum>,
         best: Option<u8>,
     ) {
-        let mut pending: Vec<(u32, Cow<'a, Object>)> = Vec::new();
+        // Each object serialized once; an object too large to share a stream
+        // is written directly, and a stream is closed at `per` objects or
+        // OBJSTM_MAX_BYTES, so no object stream decodes past what a reader
+        // with tight limits accepts.
+        let mut chunks: Vec<Vec<(u32, Vec<u8>)>> = Vec::new();
+        let mut cur: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut cur_bytes = 0usize;
         for (i, p) in prepared.into_iter().enumerate() {
             let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
             match p {
-                Prepared::Plain(o) => pending.push((num, o)),
+                Prepared::Plain(o) => {
+                    let mut bytes = Vec::new();
+                    write_obj(&mut bytes, &o, map);
+                    bytes.push(b'\n');
+                    if bytes.len() > OBJSTM_MAX_OBJECT {
+                        self.write_indirect(num, Prepared::Plain(o), map);
+                        continue;
+                    }
+                    if !cur.is_empty()
+                        && (cur.len() >= per
+                            || cur_bytes.saturating_add(bytes.len()) > OBJSTM_MAX_BYTES)
+                    {
+                        chunks.push(std::mem::take(&mut cur));
+                        cur_bytes = 0;
+                    }
+                    cur_bytes = cur_bytes.saturating_add(bytes.len());
+                    cur.push((num, bytes));
+                }
                 s @ Prepared::Stream { .. } => self.write_indirect(num, s, map),
             }
         }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
         let mut next = count.saturating_add(1);
-        for chunk in pending.chunks(per) {
+        for chunk in &chunks {
             let stm = next;
             next = next.saturating_add(1);
             let mut header = Vec::new();
             let mut body = Vec::new();
-            for (index, (num, o)) in chunk.iter().enumerate() {
+            for (index, (num, bytes)) in chunk.iter().enumerate() {
                 write_int(&mut header, i64::from(*num));
                 header.push(b' ');
                 write_int(&mut header, i64::try_from(body.len()).unwrap_or(i64::MAX));
                 header.push(b' ');
-                write_obj(&mut body, o, map);
-                body.push(b'\n');
+                body.extend_from_slice(bytes);
                 self.entries.insert(*num, (2, u64::from(stm), index as u64));
             }
             let first = header.len();
