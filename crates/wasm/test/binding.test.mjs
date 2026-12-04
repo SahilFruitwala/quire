@@ -844,6 +844,38 @@ test("JPEG 2000 images draw with the codecs module registered (D113)", async () 
   }
 });
 
+test("images.grayscale converts JPEG 2000 with the codecs module registered (D147)", async () => {
+  const jp2 = readFileSync(new URL("../../core/tests/data/jpx-rgb.jp2", import.meta.url));
+  const hex = Array.from(jp2, (b) => b.toString(16).padStart(2, "0")).join("") + ">";
+  const bytes = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+    "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+    `<</Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace /DeviceRGB /Filter [/AHx /JPXDecode] /Length ${hex.length}>>\nstream\n${hex}\nendstream`,
+  ]);
+  const latin = (b) => Buffer.from(b).toString("latin1");
+  const opts = { images: { grayscale: true } };
+  { using pdf = Pdf.open(bytes); assert.match(latin(pdf.save(opts)), /JPXDecode/, "kept without the module"); }
+  registerCodecs(await loadCodecs());
+  try {
+    using pdf = Pdf.open(bytes);
+    const gray = pdf.save(opts);
+    assert.doesNotMatch(latin(gray), /JPXDecode|DeviceRGB/);
+    using again = Pdf.open(gray, { strict: true });
+    const p = again.renderPage(0);
+    const at = (x) => Array.from(p.data.subarray((25 * 100 + x) * 4, (25 * 100 + x) * 4 + 3));
+    // Red then blue, as their lumas.
+    for (const [x, y] of [[20, 76], [80, 29]]) {
+      const [r, g, b] = at(x);
+      assert.ok(r === g && g === b && Math.abs(r - y) < 6, `${x}: ${[r, g, b]}`);
+    }
+    assert.deepEqual(await pdf.saveAsync({ ...opts, workers: 2 }), gray);
+  } finally {
+    clearCodecs();
+  }
+});
+
 test("renderPage draws annotation appearances unless asked not to (#122)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",
