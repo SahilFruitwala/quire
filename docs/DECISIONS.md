@@ -2365,6 +2365,7 @@ Decided 2026-12-04. Follows D153 and D154.
 - **Result:** native, the four files: 27.37 → 24.33 billion instructions (−11.1%). WASM, the same pages (median of 7, alternating builds): 3,715 → 3,542 ms (−4.7%).
 - **Size:** WASM 2,509,321 → 2,510,164 bytes (+843), 111,276 under D130's 2.5 MiB.
 - **What's left on these pages** is spread out: drawing image rows on the integer path 17.6%, shadings 7.8%, soft-mask luminosity 4.1%, compositing 3.3%.
+
 ## D156 — C ABI slice 3, with its Python wrapper (#145, #146)
 Decided 2026-12-04. Builds on D148, D149 and D151, and closes D151's next step: forms, annotations, redaction, encryption on save and target-size save.
 - **Forms (`src/forms.rs`):** `quire_fields_json`, `quire_set_field_text` / `_checked` / `_choices`, `quire_reset_fields` (NULL names for all; the count reset comes back), `quire_calculation_order_json`, `quire_flatten` (NULL fields for all, a non-NULL empty list for none; annotations not at all, all, or by subtype) and `quire_add_field` with a `QuireNewField` data struct and `QUIRE_FIELD_*`, `QUIRE_ALIGN_*` and `QUIRE_BORDER_*` constants. Reads are the JS JSON key for key.
