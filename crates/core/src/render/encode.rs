@@ -87,6 +87,82 @@ fn filter(out: &mut Vec<u8>, kind: u8, row: &[u8], prev: &[u8], bpp: usize) {
     }
 }
 
+/// 8-bit samples, `bpp` bytes per pixel, with each row given the PNG
+/// filter (0–4) whose output has the smallest sum of absolute signed
+/// bytes and its filter byte in front: PNG's `IDAT` before compression,
+/// and PDF's `/Predictor 15` data (D151).
+pub(crate) fn png_rows(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+) -> Vec<u8> {
+    let row_len = width.saturating_mul(bpp);
+    let mut raw = Vec::with_capacity(row_len.saturating_add(1).saturating_mul(height));
+    let zeros = vec![0u8; row_len];
+    let mut prev: &[u8] = &zeros;
+    let mut best = Vec::with_capacity(row_len.saturating_add(1));
+    let mut trial = Vec::with_capacity(row_len.saturating_add(1));
+    for y in 0..height {
+        let start = y.saturating_mul(stride);
+        let row = data
+            .get(start..start.saturating_add(row_len))
+            .unwrap_or(&zeros);
+        best.clear();
+        filter(&mut best, 0, row, prev, bpp);
+        let mut best_score = score(&best);
+        for kind in 1..=4 {
+            trial.clear();
+            filter(&mut trial, kind, row, prev, bpp);
+            let s = score(&trial);
+            if s < best_score {
+                best_score = s;
+                std::mem::swap(&mut best, &mut trial);
+            }
+        }
+        raw.extend_from_slice(&best);
+        prev = row;
+    }
+    raw
+}
+
+/// A PNG file of 8-bit samples in PNG colour type `colour_type` (0 gray,
+/// 2 RGB, 4 gray and alpha, 6 RGBA), rows packed.
+pub(crate) fn png(data: &[u8], width: u32, height: u32, colour_type: u8) -> Vec<u8> {
+    let bpp = match colour_type {
+        0 => 1,
+        2 => 3,
+        4 => 2,
+        _ => 4,
+    };
+    let w = width as usize;
+    let raw = png_rows(data, w, height as usize, w.saturating_mul(bpp), bpp);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, colour_type, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &deflate_samples(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Filtered image rows above this many bytes deflate at level 3, not 6.
+const LARGE_SAMPLES: usize = 1 << 20;
+
+/// zlib data of filtered image rows for SVG and PDF output (D151). Large
+/// images use level 3: on a 30 MB photograph it is 3× faster than level 6
+/// and 3% bigger.
+pub(crate) fn deflate_samples(raw: &[u8]) -> Vec<u8> {
+    if raw.len() > LARGE_SAMPLES {
+        crate::flate::deflate_zlib_level(raw, 3)
+    } else {
+        crate::flate::deflate_zlib(raw)
+    }
+}
+
 /// Sum of the filtered bytes as signed values, the heuristic's score.
 fn score(filtered: &[u8]) -> u64 {
     filtered
@@ -107,35 +183,13 @@ impl Pixmap {
             PixelFormat::GrayAlpha => 4,
             PixelFormat::Rgba => 6,
         };
-        let row_len = (self.width as usize).saturating_mul(bpp);
-        let height = self.height as usize;
-        let mut raw = Vec::with_capacity(row_len.saturating_add(1).saturating_mul(height));
-        let zeros = vec![0u8; row_len];
-        let mut prev: &[u8] = &zeros;
-        let mut best = Vec::with_capacity(row_len.saturating_add(1));
-        let mut trial = Vec::with_capacity(row_len.saturating_add(1));
-        for y in 0..height {
-            let start = y.saturating_mul(self.stride);
-            let row = self
-                .data
-                .get(start..start.saturating_add(row_len))
-                .unwrap_or(&zeros);
-            best.clear();
-            filter(&mut best, 0, row, prev, bpp);
-            let mut best_score = score(&best);
-            for kind in 1..=4 {
-                trial.clear();
-                filter(&mut trial, kind, row, prev, bpp);
-                let s = score(&trial);
-                if s < best_score {
-                    best_score = s;
-                    std::mem::swap(&mut best, &mut trial);
-                }
-            }
-            raw.extend_from_slice(&best);
-            prev = row;
-        }
-
+        let raw = png_rows(
+            &self.data,
+            self.width as usize,
+            self.height as usize,
+            self.stride,
+            bpp,
+        );
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&self.width.to_be_bytes());

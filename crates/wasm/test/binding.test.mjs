@@ -915,6 +915,37 @@ test("renderPageImage writes PNG and JPEG files (#123)", () => {
   assert.throws(() => pdf.renderPageImage(1), { code: "invalid-argument" });
 });
 
+test("renderPageSvg and Pdf.pagesToPdf write vector output (#144, #139, D151)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Rotate 90 /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  const svg = pdf.renderPageSvg(0);
+  assert.equal(typeof svg, "string");
+  assert.ok(svg.startsWith("<?xml") && svg.includes('width="50pt" height="100pt"'), svg);
+  assert.ok(svg.includes('fill="#ff0000"'), svg);
+  assert.equal(pdf.renderPageSvg(0, { annotations: false, rasterDpi: 72 }).includes("<path"), true);
+  assert.throws(() => pdf.renderPageSvg(1), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageSvg(0, { rasterDpi: 0 }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageSvg(0, { dpi: 72 }), { code: "invalid-argument" });
+
+  using out = Pdf.pagesToPdf(pdf);
+  assert.equal(out.pageCount, 1);
+  // Upright at the displayed size, and drawn like the original.
+  const a = pdf.renderPage(0), b = out.renderPage(0);
+  assert.deepEqual([b.width, b.height], [50, 100]);
+  assert.deepEqual(Array.from(b.data), Array.from(a.data));
+  using two = Pdf.pagesToPdf(pdf, { pages: [1, 1], rasterDpi: 300 });
+  assert.equal(two.pageCount, 2);
+  using back = Pdf.open(two.save());
+  assert.equal(back.pageCount, 2);
+  assert.throws(() => Pdf.pagesToPdf(pdf, { pages: [2] }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.pagesToPdf(pdf, { annotations: 1 }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.pagesToPdf({}), { code: "invalid-argument" });
+});
+
 /** The DejaVu Sans subset embedded in the font corpus (a TrueType program). */
 function corpusTrueType() {
   const b = corpus("fonts-truetype-simple.pdf");

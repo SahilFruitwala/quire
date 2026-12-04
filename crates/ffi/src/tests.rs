@@ -291,6 +291,48 @@ fn render_pixels_and_png() {
 }
 
 #[test]
+fn svg_and_vector_pdf() {
+    let doc = open(&fixture("fonts-truetype-simple.pdf"), None);
+    let mut svg = QuireBuffer::EMPTY;
+    // SAFETY: live handle and out pointer.
+    let s = unsafe { quire_render_page_svg(doc, 1, true, 0.0, &raw mut svg) };
+    assert_eq!(s, QuireStatus::Ok);
+    let svg = String::from_utf8(take(svg)).unwrap();
+    assert!(svg.starts_with("<?xml") && svg.contains("<use"), "{svg}");
+    let mut svg = QuireBuffer::EMPTY;
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_svg(doc, 0, true, 0.0, &raw mut svg) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_svg(doc, 1, true, -1.0, &raw mut svg) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+
+    let mut out = ptr::null_mut();
+    // SAFETY: live handle; NULL pages with count 0 is every page.
+    let s = unsafe { quire_pages_to_pdf(doc, ptr::null(), 0, true, 0.0, &raw mut out) };
+    assert_eq!(s, QuireStatus::Ok);
+    assert_eq!(page_count(out), page_count(doc));
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(out) };
+    let pages = [1u32, 1];
+    let mut out = ptr::null_mut();
+    // SAFETY: valid page list.
+    let s = unsafe { quire_pages_to_pdf(doc, pages.as_ptr(), 2, false, 300.0, &raw mut out) };
+    assert_eq!(s, QuireStatus::Ok);
+    assert_eq!(page_count(out), 2);
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(out) };
+    let bad = [9u32];
+    let mut out = ptr::null_mut();
+    // SAFETY: valid page list.
+    let s = unsafe { quire_pages_to_pdf(doc, bad.as_ptr(), 1, true, 0.0, &raw mut out) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    assert!(out.is_null());
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
+}
+
+#[test]
 fn font_registration_is_checked() {
     let _fonts = fonts_lock();
     let bad_slot = c"no-such-slot";

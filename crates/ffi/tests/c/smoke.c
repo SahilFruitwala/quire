@@ -130,6 +130,19 @@ int main(int argc, char **argv) {
   CHECK(png.len > 8 && memcmp(png.data, "\x89PNG", 4) == 0);
   quire_buffer_free(&png);
 
+  /* Vector output: SVG, and the pages redrawn as a new PDF. */
+  QuireBuffer svg = {NULL, 0};
+  OK(quire_render_page_svg(again, 1, true, 0, &svg));
+  CHECK(svg.len > 5 && memcmp(svg.data, "<?xml", 5) == 0);
+  quire_buffer_free(&svg);
+  QuireDoc *redrawn = NULL;
+  OK(quire_pages_to_pdf(again, NULL, 0, true, 0, &redrawn));
+  uint32_t redrawn_pages = 0, again_pages = 0;
+  OK(quire_page_count(redrawn, &redrawn_pages));
+  OK(quire_page_count(again, &again_pages));
+  CHECK(redrawn_pages == again_pages);
+  quire_free(redrawn);
+
   /* Merge, warnings. */
   QuireDoc *broken = open_file(dir, "bad-startxref.pdf");
   const QuireDoc *inputs[] = {doc, again, broken};

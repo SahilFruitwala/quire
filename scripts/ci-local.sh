@@ -147,7 +147,7 @@ job_wasm() {
   (cd tests/harness && npm ci --silent)
   python3 scripts/build-fonts.py --latin-only
   local gate
-  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors objects clean gray render; do
+  for gate in run redact outline links labels attachments annotations encrypt pages layout write-text overlays vectors objects clean gray vector render; do
     step "wasm: gate $gate.mjs"
     (cd tests/harness && node "$gate.mjs")
   done

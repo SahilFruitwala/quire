@@ -310,6 +310,13 @@ function renderArgs(page, opts, usage) {
   return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
 }
 
+/** Checked `annotations` and `rasterDpi` for the vector outputs (D151). */
+function vectorArgs(annotations, rasterDpi) {
+  if (typeof annotations !== "boolean") throw invalid("annotations must be true or false");
+  if (typeof rasterDpi !== "number" || !Number.isFinite(rasterDpi) || rasterDpi <= 0 || rasterDpi > 2400) throw invalid("rasterDpi must be a number greater than 0 and at most 2400");
+  return [annotations, rasterDpi];
+}
+
 /** Checked arguments for the engine's pageText / textJson. */
 function textArgs(page, opts, usage) {
   if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
@@ -581,6 +588,25 @@ export class Pdf {
     const [spec, list] = pagesArgs(pages);
     const src = pdf.#live();
     return new Pdf(call(() => RawPdf.impose(src, spec, list, cols, rows, width, height, margin, gap)), TOKEN);
+  }
+
+  /**
+   * Pages of `pdf` drawn into a new document as plain drawing commands
+   * (#139, D151): `{ pages?, annotations = true, rasterDpi = 150 }`. Each
+   * page is upright at its displayed size; text becomes glyph shapes, images
+   * are re-encoded losslessly, and shadings and soft masks become images at
+   * `rasterDpi`. Fonts, annotations, forms, links and the outline aren't
+   * carried. Returns a new Pdf; `pdf` is unchanged.
+   */
+  static pagesToPdf(pdf, opts) {
+    guard();
+    if (!(pdf instanceof Pdf)) throw invalid("pagesToPdf needs a Pdf");
+    checkKeys(opts, ["pages", "annotations", "rasterDpi"], "pagesToPdf option");
+    const { pages, annotations = true, rasterDpi = 150 } = opts ?? {};
+    const [spec, list] = pagesArgs(pages);
+    const [ann, dpi] = vectorArgs(annotations, rasterDpi);
+    const src = pdf.#live();
+    return new Pdf(call(() => RawPdf.pagesToPdf(src, spec, list, ann, dpi)), TOKEN);
   }
 
   /**
@@ -1397,6 +1423,20 @@ export class Pdf {
     const out = call(() => r.renderPageImage(...a, type, quality));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };
+  }
+
+  /**
+   * Page `page` (0-based) as an SVG document string (#144, D151), as shown
+   * and sized in points: `{ annotations = true, rasterDpi = 150 }`. Paths
+   * are vectors, text is glyph shapes (each glyph defined once), images are
+   * embedded PNGs, and shadings and soft masks are images at `rasterDpi`.
+   */
+  renderPageSvg(page, opts = {}) {
+    const r = this.#live();
+    if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
+    checkKeys(opts, ["annotations", "rasterDpi"], "renderPageSvg option");
+    const [ann, dpi] = vectorArgs(opts.annotations ?? true, opts.rasterDpi ?? 150);
+    return call(() => r.renderPageSvg(page, ann, dpi));
   }
 
   /**

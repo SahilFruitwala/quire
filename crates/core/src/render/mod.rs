@@ -27,11 +27,15 @@ mod image;
 mod interp;
 mod oc;
 mod path;
+mod pdfout;
 mod raster;
 mod shading;
 mod stroke;
+mod svg;
+pub(crate) mod vector;
 
 pub use fonts::{FontSet, FontSlot};
+pub use vector::{DEFAULT_RASTER_DPI, VectorOptions};
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -238,6 +242,18 @@ pub(crate) trait Device {
     fn pixel_matrix(&self) -> Option<Matrix> {
         None
     }
+    /// Page default user space → the pixels images are decoded for:
+    /// [`Device::pixel_matrix`] unless the device keeps images at their
+    /// full resolution (`None`), as SVG and PDF output do (D151).
+    fn image_matrix(&self) -> Option<Matrix> {
+        self.pixel_matrix()
+    }
+    /// Most tiling-pattern cells drawn one by one before the pattern is
+    /// drawn into a tile and repeated; `None` for the interpreter's
+    /// default. The vector devices replay more, as vectors (D151).
+    fn replayed_cells(&self) -> Option<f64> {
+        None
+    }
     /// Bytes still free under the render limit, for decoded images.
     fn spare_bytes(&self) -> usize {
         usize::MAX
@@ -277,6 +293,31 @@ fn display_matrix(frame: &DisplayFrame) -> (Matrix, f64, f64) {
     let m = [x.0 - o.0, x.1 - o.1, y.0 - o.0, y.1 - o.1, o.0, o.1];
     let (w, h) = frame.size();
     (m, w, h)
+}
+
+/// Page `index`, page default user space → displayed points (y down), and
+/// the displayed size, for the vector devices (D151); `opts` checked.
+pub(crate) fn vector_page(
+    doc: &Document,
+    index: usize,
+    opts: &VectorOptions,
+) -> Result<(crate::pagetree::Page, Matrix, (f64, f64))> {
+    let bad = |m: &str| Error::new(ErrorKind::InvalidArgument, m.to_owned());
+    if !(opts.raster_dpi.is_finite() && opts.raster_dpi > 0.0 && opts.raster_dpi <= 2400.0) {
+        return Err(bad("raster dpi must be greater than 0 and at most 2400"));
+    }
+    let page = doc
+        .page_tree()?
+        .pages
+        .get(index)
+        .cloned()
+        .ok_or_else(|| bad("page index out of range"))?;
+    let frame = DisplayFrame::of(doc, &page);
+    let (to_display, dw, dh) = display_matrix(&frame);
+    if !(dw > 0.0 && dh > 0.0 && dw.is_finite() && dh.is_finite()) {
+        return Err(bad("page has no area"));
+    }
+    Ok((page, to_display, (dw, dh)))
 }
 
 /// What rendering keeps between pages and renders of one document (D74):

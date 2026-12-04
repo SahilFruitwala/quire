@@ -49,6 +49,28 @@ impl Blend {
         NAMES.iter().find(|(k, _)| *k == n).map(|(_, b)| *b)
     }
 
+    /// The mode's `/BM` name (§11.3.5).
+    pub fn name(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Multiply => "Multiply",
+            Blend::Screen => "Screen",
+            Blend::Overlay => "Overlay",
+            Blend::Darken => "Darken",
+            Blend::Lighten => "Lighten",
+            Blend::ColorDodge => "ColorDodge",
+            Blend::ColorBurn => "ColorBurn",
+            Blend::HardLight => "HardLight",
+            Blend::SoftLight => "SoftLight",
+            Blend::Difference => "Difference",
+            Blend::Exclusion => "Exclusion",
+            Blend::Hue => "Hue",
+            Blend::Saturation => "Saturation",
+            Blend::Color => "Color",
+            Blend::Luminosity => "Luminosity",
+        }
+    }
+
     /// `B(cb, cs)` on straight colours 0–1.
     pub fn apply(self, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         let sep = |f: fn(f32, f32) -> f32| [f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2])];

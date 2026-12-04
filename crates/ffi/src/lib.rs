@@ -989,6 +989,85 @@ pub unsafe extern "C" fn quire_render_page_png(
     })
 }
 
+// ---- Vector output (D151) ----
+
+/// Vector output options: annotations on or off, and the raster
+/// resolution (0 for the default, 150 dpi).
+fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::VectorOptions {
+    let mut o = quire_pdf::render::VectorOptions::default();
+    o.annotations = annotations;
+    if raster_dpi != 0.0 {
+        o.raster_dpi = raster_dpi;
+    }
+    o.fonts = fonts();
+    o
+}
+
+/// Page `page` as an SVG document (#144, D151), UTF-8 into `*out`, not
+/// NUL-terminated. Paths are vectors, text glyph shapes, images embedded
+/// PNGs; shadings and soft masks are images at `raster_dpi` (0 for 150).
+///
+/// # Safety
+/// `doc` is a live handle; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_svg(
+    doc: *const QuireDoc,
+    page: u32,
+    annotations: bool,
+    raster_dpi: f64,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        let svg = d
+            .doc
+            .render_page_svg(page_index(page)?, &vector_options(annotations, raster_dpi))?;
+        *out = QuireBuffer::from_vec(svg.into_bytes());
+        Ok(())
+    })
+}
+
+/// Pages `pages[0..count]` (1-based; NULL and 0 for every page) drawn into
+/// a new document as plain drawing commands (#139, D151), each upright at
+/// its displayed size. `annotations` and `raster_dpi` as for
+/// `quire_render_page_svg`. On success `*out` is a new handle.
+///
+/// # Safety
+/// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+/// `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_pages_to_pdf(
+    doc: *const QuireDoc,
+    pages: *const u32,
+    count: usize,
+    annotations: bool,
+    raster_dpi: f64,
+    out: *mut *mut QuireDoc,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = ptr::null_mut();
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        let pages = if pages.is_null() && count == 0 {
+            (0..d.doc.page_tree()?.pages.len()).collect()
+        } else {
+            // SAFETY: per this function's contract.
+            unsafe { page_list(pages, count) }?
+        };
+        let made = d
+            .doc
+            .pages_to_pdf(&pages, &vector_options(annotations, raster_dpi))?;
+        *out = QuireDoc::new(made, Vec::new());
+        Ok(())
+    })
+}
+
 // ---- Text ----
 
 /// Page `page`'s text in reading order (#126), UTF-8, into `*out`. Not

@@ -1175,7 +1175,9 @@ impl Interp<'_> {
             && (1.0..=MAX_TILE_SIDE).contains(&tw)
             && (1.0..=MAX_TILE_SIDE).contains(&th)
             && tw * th * 4.0 <= self.dev.spare_bytes() as f64;
-        if cells <= MAX_REPLAYED_CELLS || (!tile_ok && cells <= MAX_CELLS) {
+        if cells <= self.dev.replayed_cells().unwrap_or(MAX_REPLAYED_CELLS)
+            || (!tile_ok && cells <= MAX_CELLS)
+        {
             return replay(self, i0, i1, j0, j1);
         }
         if !tile_ok {
@@ -1560,7 +1562,7 @@ impl Interp<'_> {
 
     /// The device size, in pixels, of the unit square the CTM maps.
     fn fit(&self, gs: &GState) -> Option<(f64, f64)> {
-        let m = concat(&gs.ctm, &self.dev.pixel_matrix()?);
+        let m = concat(&gs.ctm, &self.dev.image_matrix()?);
         Some((m[0].hypot(m[1]), m[2].hypot(m[3])))
     }
 

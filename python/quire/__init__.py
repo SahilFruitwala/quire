@@ -285,6 +285,31 @@ class Document:
             _check(lib.quire_render_page_png(self._handle(), page, ctypes.byref(o), ctypes.byref(buf)))
         return _take(buf)
 
+    def render_svg(self, page: int, *, annotations: bool = True, raster_dpi: float = 150.0) -> str:
+        """Page ``page`` as an SVG document: paths as vectors, text as glyph
+        shapes, images as embedded PNGs, and shadings and soft masks as
+        images at ``raster_dpi``."""
+        buf = _lib.Buffer()
+        with self._lock:
+            _check(lib.quire_render_page_svg(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
+        return _take(buf).decode("utf-8")
+
+    def to_vector_pdf(
+        self, pages: Iterable[int] | None = None, *, annotations: bool = True, raster_dpi: float = 150.0
+    ) -> Document:
+        """``pages`` (every page by default) drawn into a new document as
+        plain drawing commands, each upright at its displayed size. Fonts,
+        annotations, forms and links aren't carried; text becomes glyph
+        shapes."""
+        if pages is None:
+            arr, n = None, 0
+        else:
+            arr, n = _pages(pages)
+        out = _lib.Doc()
+        with self._lock:
+            _check(lib.quire_pages_to_pdf(self._handle(), arr, n, annotations, raster_dpi, ctypes.byref(out)))
+        return Document(out.value)
+
     @staticmethod
     def _render_options(
         scale: float = 1.0,
