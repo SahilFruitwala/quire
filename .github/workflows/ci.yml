@@ -41,6 +41,10 @@ jobs:
           tool: cbindgen@0.29.2
       - name: C ABI (D148)
         run: scripts/ffi-test.sh
+      - name: Python package (D149)
+        run: |
+          pip install --quiet pytest==9.1.1
+          scripts/python-test.sh
 
   wasm:
     name: wasm build, binding tests, corpus gate

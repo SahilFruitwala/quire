@@ -8,7 +8,7 @@
 // Version files kept in lockstep: Cargo.toml [workspace.package], Cargo.lock
 // (workspace crates), crates/wasm/js/package.json and
 // crates/codecs/js/package.json (the codecs module's calls match its core's,
-// D112).
+// D112), and python/quire/_version.py (D149).
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -18,6 +18,7 @@ const CARGO = join(root, "Cargo.toml");
 const LOCK = join(root, "Cargo.lock");
 const PKGS = [join(root, "crates/wasm/js/package.json"), join(root, "crates/codecs/js/package.json")];
 const CRATES = ["quire-pdf", "quire-pdf-wasm", "quire-codecs-wasm", "quire-ffi"];
+const PY_VERSION_FILE = join(root, "python/quire/_version.py");
 
 export function levelFromBody(body) {
   // Markers quoted in code (`#minor#`, fenced blocks) are documentation, not a choice.
@@ -72,6 +73,11 @@ function bump(level) {
     if (!PKG_VERSION.test(pkg)) throw new Error(`no version in ${file}`);
     writeFileSync(file, pkg.replace(PKG_VERSION, `$1${to}$2`));
   }
+
+  const py = readFileSync(PY_VERSION_FILE, "utf8");
+  const PY_VERSION = /(__version__ = ")[^"]+(")/;
+  if (!PY_VERSION.test(py)) throw new Error(`no __version__ in ${PY_VERSION_FILE}`);
+  writeFileSync(PY_VERSION_FILE, py.replace(PY_VERSION, `$1${to}$2`));
   return to;
 }
 
