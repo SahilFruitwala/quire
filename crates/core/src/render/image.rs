@@ -1252,9 +1252,9 @@ pub(crate) fn load(
                         for (k, a) in key.iter_mut().zip(&avg) {
                             *k = a.to_bits();
                         }
-                        let h = key.iter().fold(0u64, |h, k| {
-                            (h ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        });
+                        let h = key
+                            .iter()
+                            .fold(0u64, |h, k| (h ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                         let slot = (h >> 52) as usize;
                         match space_cache.get(slot) {
                             Some(Some((k, c))) if *k == key => *c,
