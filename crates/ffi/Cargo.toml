@@ -17,6 +17,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # Native builds take every decoder (JBIG2, JPEG 2000, WebP): the WASM
 # split into a codecs module (D68) is about download size only.
 quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp"] }
+# The seed for encrypted saves (D118, D156): the OS random source.
+getrandom = "0.3"
 
 # D14 at the boundary: no panics on any input. Unsafe is confined to
 # pointer checks, documented per function.
