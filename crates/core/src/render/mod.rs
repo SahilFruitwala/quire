@@ -459,18 +459,37 @@ impl Document {
     }
 }
 
-/// RGBA → another format.
+/// RGBA → another format. Writes into a buffer of the final size, a fixed
+/// number of bytes per pixel, so the loops stay free of reallocation
+/// checks (per-pixel `extend_from_slice` cost about 2 ms a 1.5× page in
+/// WASM).
 fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((rgba.len() / 4).saturating_mul(channels));
-    for px in rgba.as_chunks::<4>().0 {
-        let [r, g, b, a] = [0, 1, 2, 3].map(|i| px.get(i).copied().unwrap_or(0));
-        let gray =
-            || (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8;
-        match fmt {
-            PixelFormat::Rgb => out.extend_from_slice(&[r, g, b]),
-            PixelFormat::Gray => out.push(gray()),
-            PixelFormat::GrayAlpha => out.extend_from_slice(&[gray(), a]),
-            PixelFormat::Rgba => out.extend_from_slice(&[r, g, b, a]),
+    let px = rgba.as_chunks::<4>().0;
+    let gray = |&[r, g, b, _]: &[u8; 4]| {
+        (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8
+    };
+    let mut out = vec![0u8; px.len().saturating_mul(channels)];
+    match fmt {
+        PixelFormat::Rgb => {
+            for (o, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(px) {
+                let [r, g, b, _] = *p;
+                *o = [r, g, b];
+            }
+        }
+        PixelFormat::Gray => {
+            for (o, p) in out.iter_mut().zip(px) {
+                *o = gray(p);
+            }
+        }
+        PixelFormat::GrayAlpha => {
+            for (o, p) in out.as_chunks_mut::<2>().0.iter_mut().zip(px) {
+                *o = [gray(p), p[3]];
+            }
+        }
+        PixelFormat::Rgba => {
+            for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(px) {
+                *o = *p;
+            }
         }
     }
     out
