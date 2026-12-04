@@ -2,8 +2,10 @@
 //! with lossless compression, and again with content colours turned gray
 //! (#207, D146). `--all` also converts images (D134), as JS `grayscale`
 //! does; `--clean` also cleans and trims (D142, D133). Prints both sizes,
-//! both save times in ms, and 1 when the document uses a blend mode other
-//! than Normal (gray doesn't commute with those), else 0. The harness (`tests/harness/gray.mjs`)
+//! both save times in ms, and 1 when gray doesn't commute with how the
+//! document composites, else 0: it uses a blend mode other than Normal,
+//! or CMYK (whose black-point compensation isn't linear) with constant
+//! alpha below 1 or a soft mask. The harness (`tests/harness/gray.mjs`)
 //! compares the two in pdf.js.
 use quire_pdf::{Document, ImageOptions, OpenOptions, SaveOptions};
 
@@ -42,7 +44,7 @@ fn run(
             ..SaveOptions::default()
         })
         .map_err(|e| e.to_string())?;
-    let blends = blend_modes(&plain);
+    let blends = blend_modes(&plain) || (cmyk(&doc, &plain) && transparent(&plain));
     std::fs::write(base, &a).map_err(|e| e.to_string())?;
     std::fs::write(gray, &b).map_err(|e| e.to_string())?;
     Ok((
@@ -95,6 +97,66 @@ fn blend_modes(pdf: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether the document uses CMYK: a `/DeviceCMYK` or four-component ICC
+/// space, or `k`/`K` in a content stream (any stream that isn't an image).
+fn cmyk(doc: &Document, plain: &[u8]) -> bool {
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    if has(plain, b"/DeviceCMYK") || has(plain, b"/N 4") {
+        return true;
+    }
+    doc.object_ids().into_iter().any(|id| {
+        let Ok(quire_pdf::object::Object::Stream(s)) = doc.get(id) else {
+            return false;
+        };
+        if s.dict.get(b"Subtype").and_then(|o| o.as_name()) == Some(b"Image".as_slice()) {
+            return false;
+        }
+        let Ok(data) = doc.decoded(s) else {
+            return false;
+        };
+        let delim = |b: u8| b.is_ascii_whitespace() || b"/[]<>()".contains(&b);
+        data.windows(3)
+            .any(|w| matches!(w, [a, b'k' | b'K', c] if delim(*a) && delim(*c)))
+    })
+}
+
+/// Whether `/ca` or `/CA` is below 1, or an `/SMask` is not `/None`.
+fn transparent(pdf: &[u8]) -> bool {
+    let after = |key: &[u8]| {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(i) = pdf
+            .get(at..)
+            .and_then(|r| r.windows(key.len()).position(|w| w == key))
+        {
+            let start = at.saturating_add(i).saturating_add(key.len());
+            at = start;
+            let rest = pdf.get(start..).unwrap_or_default();
+            let rest: Vec<u8> = rest
+                .iter()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .take(16)
+                .copied()
+                .collect();
+            out.push(rest);
+        }
+        out
+    };
+    let below_one = |v: &Vec<u8>| {
+        let n: String = v
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b'.' || **b == b'-')
+            .map(|b| char::from(*b))
+            .collect();
+        n.parse::<f64>().is_ok_and(|x| x < 1.0)
+    };
+    after(b"/ca")
+        .iter()
+        .chain(after(b"/CA").iter())
+        .any(below_one)
+        || after(b"/SMask").iter().any(|v| !v.starts_with(b"/None"))
 }
 
 fn main() {

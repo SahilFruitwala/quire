@@ -12,7 +12,9 @@
 //   difference must be at most MAX_MEAN. Blend modes other than Normal
 //   don't commute with gray (the luma of a blend isn't the blend of the
 //   lumas), so files using one get D134's limits instead (mean at most 6)
-//   and are counted apart. Gray follows how Quire draws a colour (D134),
+//   and are counted apart. So do files with CMYK under transparency (alpha
+//   below 1 or a soft mask): CMYK's black-point compensation (D146) isn't
+//   linear, so it doesn't commute with alpha blending either. Gray follows how Quire draws a colour (D134),
 //   and pdf.js draws some colours differently (Separation and DeviceN
 //   through Lab or ICC alternates, and some ICC-based RGB, found on tier C),
 //   so a page over the limits is checked again with Quire's renderer on
@@ -253,5 +255,5 @@ for (const f of failures) console.log(`FAIL ${f}`);
 left.sort((x, y) => x - y);
 const median = left.length ? left[Math.floor(left.length / 2)] : 0;
 const pct = (v) => `${(100 * v).toFixed(1)}%`;
-console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}, ${rejudged} pages within the limits only as Quire draws them; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
+console.log(`gray: ${pass} pass, ${failures.length} fail, ${skip} skipped; ${touched} files changed (${blended} with blend modes or CMYK under transparency, D134's limits), worst page mean luma difference ${worstMean.toFixed(2)}, ${rejudged} pages within the limits only as Quire draws them; ${colourFiles} files over 1% colourful, ${stillColour} with colour left (median share left ${pct(median)}); ${sizeA} -> ${sizeB} bytes (${(100 * (sizeB / sizeA - 1)).toFixed(2)}%); save time ${timeA.toFixed(0)} ms -> ${timeB.toFixed(0)} ms`);
 process.exit(failures.length ? 1 : 0);
