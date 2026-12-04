@@ -860,14 +860,34 @@ fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
         }
         true
     } else if 8usize.checked_rem(fx) == Some(0) {
-        let groups = 8usize.checked_div(fx).unwrap_or(1);
-        let mask = (1u16 << fx).saturating_sub(1) as u8;
-        for (i, block) in sums.chunks_mut(groups).enumerate().take(bytes) {
-            let b = byte(i);
-            for (g, s) in block.iter_mut().enumerate() {
-                let shift = 8usize.saturating_sub(fx.saturating_mul(g.saturating_add(1)));
-                *s = s.saturating_add(u64::from(((b >> shift) & mask).count_ones()));
+        // The set bits of each `FX`-bit group, counted for the whole byte at
+        // once (each count fits its group), then added group by group.
+        fn groups<const FX: usize>(sums: &mut [u64], bytes: usize, byte: impl Fn(usize) -> u8) {
+            let mask = ((1u16 << FX).saturating_sub(1)) as u8;
+            for (i, block) in sums
+                .chunks_mut(8usize.checked_div(FX).unwrap_or(1))
+                .enumerate()
+                .take(bytes)
+            {
+                let b = byte(i);
+                let c = match FX {
+                    1 => b,
+                    2 => b.wrapping_sub((b >> 1) & 0x55),
+                    _ => {
+                        let c2 = b.wrapping_sub((b >> 1) & 0x55);
+                        (c2 & 0x33).wrapping_add((c2 >> 2) & 0x33)
+                    }
+                };
+                for (g, s) in block.iter_mut().enumerate() {
+                    let shift = 8usize.saturating_sub(FX.saturating_mul(g.saturating_add(1)));
+                    *s = s.saturating_add(u64::from((c >> shift) & mask));
+                }
             }
+        }
+        match fx {
+            1 => groups::<1>(sums, bytes, byte),
+            2 => groups::<2>(sums, bytes, byte),
+            _ => groups::<4>(sums, bytes, byte),
         }
         true
     } else {
@@ -1120,6 +1140,18 @@ pub(crate) fn load(
         let mut alphas = vec![0u64; ow];
         let mut avg = vec![0.0f64; n];
         let max = max_value(bpc);
+        // One component, opaque: a full block's colour depends only on its
+        // sum, which takes at most `max · fx · fy + 1` values (few for 1-bit
+        // scans). Each is worked out once, the same way, on first use
+        // (#174). Edge blocks, with fewer pixels, take the general path.
+        let full = (fx as u64).saturating_mul(fy as u64);
+        let mut by_sum: Vec<Option<[u8; 3]>> = Vec::new();
+        if n == 1 && mask.is_none() {
+            let len = (max as u64).saturating_mul(full).saturating_add(1);
+            if len <= 1 << 16 {
+                by_sum = vec![None; len as usize];
+            }
+        }
         let mut rows = 0u64;
         for y in 0..gh {
             let start = iy(y).saturating_mul(row_bytes);
@@ -1186,6 +1218,19 @@ pub(crate) fn load(
                         out.extend_from_slice(&[0, 0, 0, 0]);
                         continue;
                     }
+                    let memo = if weight == full {
+                        sum.first()
+                            .and_then(|s| usize::try_from(*s).ok())
+                            .filter(|_| n == 1)
+                            .and_then(|s| by_sum.get(s).map(|c| (s, *c)))
+                    } else {
+                        None
+                    };
+                    if let Some((_, Some(rgb))) = memo {
+                        sum.fill(0);
+                        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        continue;
+                    }
                     // The average keeps its fraction: a 1-bit checkerboard
                     // is mid gray, not black or white.
                     for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum.iter_mut()).zip(&ranges) {
@@ -1193,6 +1238,11 @@ pub(crate) fn load(
                         *s = 0;
                     }
                     let rgb = to_rgb8(&cs, &avg);
+                    if let Some((s, None)) = memo
+                        && let Some(slot) = by_sum.get_mut(s)
+                    {
+                        *slot = Some(rgb);
+                    }
                     let c = cover.min(255) as u32;
                     let [r, g, b] = rgb
                         .map(|v| (u32::from(v).saturating_mul(c).saturating_add(127) / 255) as u8);
