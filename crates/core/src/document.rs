@@ -90,6 +90,9 @@ pub struct Document {
     glyph_text: RefCell<BTreeMap<ObjId, Arc<crate::unicode::GlyphText>>>,
     /// From [`OpenOptions::cid_maps`].
     cid_maps: crate::unicode::CidMaps,
+    /// From [`OpenOptions::codecs`]: also what a grayscale save decodes
+    /// JPEG 2000 images with (D147).
+    codecs: crate::codecs::Codecs,
     /// Parsed ICC profiles by stream (#119); `None` for unusable ones.
     icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
     /// Decoded images kept between renders (D73).
@@ -385,6 +388,7 @@ impl Document {
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps.clone(),
+            codecs: opts.codecs.clone(),
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
@@ -458,6 +462,7 @@ impl Document {
             to_unicode: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps,
+            codecs: opts.codecs,
             icc: RefCell::default(),
             images: RefCell::default(),
             placed_images: Vec::new(),
@@ -729,6 +734,12 @@ impl Document {
     /// the filters ahead of an image codec.
     pub(crate) fn decode_bytes(&self, raw: &[u8], dict: &Dict, offset: usize) -> Result<Vec<u8>> {
         self.decode_checked(raw, dict, offset, false)
+    }
+
+    /// [`Document::decode_bytes`], failing where lenient decoding would
+    /// recover, as [`Document::decoded_whole`] does.
+    pub(crate) fn decode_bytes_whole(&self, raw: &[u8], dict: &Dict) -> Result<Vec<u8>> {
+        self.decode_checked(raw, dict, 0, true)
     }
 
     /// [`Document::decoded`], failing where lenient decoding would recover
@@ -1111,6 +1122,10 @@ impl Document {
     }
 
     /// The caller's CID → Unicode maps (#125, D107).
+    pub(crate) fn codecs(&self) -> &crate::codecs::Codecs {
+        &self.codecs
+    }
+
     pub(crate) fn cid_maps(&self) -> &crate::unicode::CidMaps {
         &self.cid_maps
     }

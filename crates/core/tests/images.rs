@@ -7,6 +7,8 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use quire_pdf::{
     Dict, Document, ImageOptions, Object, OpenOptions, PixelFormat, RenderOptions, SaveOptions,
 };
@@ -79,7 +81,12 @@ fn photo(w: usize, h: usize, comps: usize) -> Vec<u8> {
 }
 
 fn save_lossy(bytes: Vec<u8>, opts: ImageOptions) -> (usize, Document) {
-    let doc = Document::open(bytes, OpenOptions::default()).unwrap();
+    save_opened(bytes, OpenOptions::default(), opts)
+}
+
+/// [`save_lossy`] of a document opened with `open`.
+fn save_opened(bytes: Vec<u8>, open: OpenOptions, opts: ImageOptions) -> (usize, Document) {
+    let doc = Document::open(bytes, open).unwrap();
     let out = doc
         .save(&SaveOptions {
             images: Some(opts),
@@ -649,6 +656,507 @@ fn grayscale_leaves_gray_and_colour_keyed_images_as_they_were() {
         d.get(b"ColorSpace").and_then(Object::as_name),
         Some(&b"DeviceRGB"[..])
     );
+}
+
+// JPEGs behind other filters or with /DecodeParms, and JPEG 2000 (D147).
+
+fn filter_of(d: &Dict) -> Vec<u8> {
+    match d.get(b"Filter") {
+        Some(Object::Name(n)) => n.as_bytes().to_vec(),
+        Some(Object::Array(a)) => a
+            .iter()
+            .filter_map(Object::as_name)
+            .collect::<Vec<_>>()
+            .join(&b' '),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn grayscale_converts_jpegs_behind_other_filters_or_with_decode_parms() {
+    let px = photo(400, 300, 3);
+    let jpeg = jpeg_rgb(&px, 400, 300, 90);
+    let want: Vec<u8> = decode_rgb(&jpeg)
+        .chunks(3)
+        .map(|p| luma(p[0], p[1], p[2]))
+        .collect();
+    let mut hex: Vec<u8> = jpeg
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect();
+    hex.push(b'>');
+    let base = "<< /Type /XObject /Subtype /Image /Width 400 /Height 300 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    for (extra, data) in [
+        (
+            "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /Quality 75 >>]",
+            flate(&jpeg),
+        ),
+        ("/Filter [/ASCIIHexDecode /DCTDecode]", hex),
+        (
+            "/Filter /DCTDecode /DecodeParms << /Quality 80 >>",
+            jpeg.clone(),
+        ),
+        ("/Filter [/DCTDecode] /DecodeParms [<< >>]", jpeg.clone()),
+        // As the JPEG's markers have it (YCbCr).
+        (
+            "/Filter /DCTDecode /DecodeParms << /ColorTransform 1 >>",
+            jpeg.clone(),
+        ),
+    ] {
+        let file = pdf(&format!("{base} {extra}"), &data, 192.0, 144.0, false);
+        let (_, doc) = save_lossy(file.clone(), gray());
+        let (d, got) = gray_samples(&doc);
+        assert!(is_device_gray(&d), "{extra}: {d:?}");
+        assert_eq!(filter_of(&d), b"DCTDecode", "{extra}");
+        assert!(d.get(b"DecodeParms").is_none(), "{extra}");
+        let err = mean_diff(&got, &want);
+        assert!(err < 4.0, "{extra}: mean error {err}");
+        // The colour pass leaves them as written.
+        let (_, doc) = save_lossy(file, ImageOptions::default());
+        assert_eq!(decode_stream(&doc).1, data, "{extra}");
+    }
+    // Left in colour: a /ColorTransform the markers contradict, which
+    // readers disagree on, DCT that isn't the last filter, and damage.
+    let whole = flate(&jpeg);
+    let cut = whole[..whole.len() / 2].to_vec();
+    for (extra, data) in [
+        (
+            "/Filter /DCTDecode /DecodeParms << /ColorTransform 0 >>",
+            jpeg.clone(),
+        ),
+        ("/Filter [/DCTDecode /FlateDecode]", flate(&jpeg)),
+        // Damaged data in front of the JPEG.
+        ("/Filter [/FlateDecode /DCTDecode]", cut.clone()),
+    ] {
+        let file = pdf(&format!("{base} {extra}"), &data, 192.0, 144.0, false);
+        let (d, raw) = decode_stream(&save_lossy(file, gray()).1);
+        assert_eq!(
+            d.get(b"ColorSpace").and_then(Object::as_name),
+            Some(&b"DeviceRGB"[..]),
+            "{extra}"
+        );
+        assert_eq!(raw, data, "{extra}");
+    }
+}
+
+#[test]
+fn grayscale_converts_ycck_decoded_rgb_indexed_and_unfiltered_images() {
+    // Adobe YCCK (Photoshop's CMYK JPEG): white, 100% K and cyan bands,
+    // gray as the renderer draws them.
+    let cmyk: Vec<u8> = (0..96 * 32)
+        .flat_map(|i| match (i % 96) / 32 {
+            0 => [0, 0, 0, 0],
+            1 => [0, 0, 0, 255],
+            _ => [255, 0, 0, 0],
+        })
+        .collect();
+    // Stored inverted, as Adobe writes CMYK, and subsampled 4:2:0.
+    let inverted: Vec<u8> = cmyk.iter().map(|v| 255 - v).collect();
+    let mut ycck = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut ycck, 95);
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    enc.encode(&inverted, 96, 32, jpeg_encoder::ColorType::CmykAsYcck)
+        .unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 96 /Height 32 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode";
+    let (_, doc) = save_lossy(pdf(dict, &ycck, 96.0, 32.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    let at = |x: usize| i32::from(got[16 * 96 + x]);
+    assert!(at(16) > 245 && at(48) < 10, "{} {}", at(16), at(48));
+    assert!((at(80) - 130).abs() < 10, "{}", at(80));
+
+    // RGB with an inverting /Decode: the gray of the inverted colours.
+    let px = photo(60, 40, 3);
+    let dict = "<< /Type /XObject /Subtype /Image /Width 60 /Height 40 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Decode [1 0 1 0 1 0] /Filter /FlateDecode";
+    let (_, doc) = save_lossy(pdf(dict, &flate(&px), 60.0, 40.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    let want: Vec<u8> = px
+        .chunks(3)
+        .map(|p| luma(255 - p[0], 255 - p[1], 255 - p[2]))
+        .collect();
+    assert!(mean_diff(&got, &want) < 4.0);
+
+    // Indexed with /Decode [0 255], which maps indices as they are.
+    let idx: Vec<u8> = (0..32 * 8).map(|i| (i % 2) as u8).collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 32 /Height 8 /ColorSpace [/Indexed /DeviceRGB 1 <ff000000ff00>] /BitsPerComponent 8 /Decode [0 255] /Filter /FlateDecode";
+    let (_, doc) = save_lossy(pdf(dict, &flate(&idx), 32.0, 8.0, false), gray());
+    let (d, _) = decode_stream(&doc);
+    let cs = format!("{:?}", d.get(b"ColorSpace"));
+    assert!(
+        cs.contains("DeviceGray") && !cs.contains("DeviceRGB"),
+        "{cs}"
+    );
+    // Not another /Decode: left in colour.
+    let other = dict.replace("/Decode [0 255]", "/Decode [255 0]");
+    let (d, _) = decode_stream(&save_lossy(pdf(&other, &flate(&idx), 32.0, 8.0, false), gray()).1);
+    assert!(format!("{:?}", d.get(b"ColorSpace")).contains("DeviceRGB"));
+
+    // Unfiltered samples and an ASCIIHex + Flate chain.
+    let px = photo(60, 40, 3);
+    let want: Vec<u8> = px.chunks(3).map(|p| luma(p[0], p[1], p[2])).collect();
+    let mut hex: Vec<u8> = flate(&px)
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect();
+    hex.push(b'>');
+    let base = "<< /Type /XObject /Subtype /Image /Width 60 /Height 40 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    for (extra, data) in [
+        ("", px.clone()),
+        ("/Filter [/ASCIIHexDecode /FlateDecode]", hex),
+    ] {
+        let file = pdf(&format!("{base} {extra}"), &data, 60.0, 40.0, false);
+        let (_, doc) = save_lossy(file.clone(), gray());
+        let (d, got) = gray_samples(&doc);
+        assert!(is_device_gray(&d), "{extra}: {d:?}");
+        assert!(mean_diff(&got, &want) < 4.0, "{extra}");
+        // The colour pass leaves them alone.
+        let (_, doc) = save_lossy(file, ImageOptions::default());
+        assert_eq!(decode_stream(&doc).1, data, "{extra}");
+    }
+}
+
+/// A page drawing a 64 × 48 RGB image at 300 dpi whose soft mask has
+/// `/Matte` (colours premultiplied towards it); with `shared`, a second
+/// image no page draws uses the same mask.
+fn matte_pdf(shared: bool) -> Vec<u8> {
+    let (w, h) = (64usize, 48usize);
+    let matte = [255.0f64, 230.0, 200.0];
+    let alpha: Vec<u8> = (0..w * h)
+        .map(|i| ((i % w) * 255 / (w - 1)) as u8)
+        .collect();
+    let colour = photo(w, h, 3);
+    let pre: Vec<u8> = colour
+        .chunks(3)
+        .zip(&alpha)
+        .flat_map(|(c, &a)| {
+            let a = f64::from(a) / 255.0;
+            (0..3)
+                .map(|k| (matte[k] + a * (f64::from(c[k]) - matte[k])).round() as u8)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let stream = |dict: String, data: &[u8]| {
+        let mut o = format!("{dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        o.extend_from_slice(data);
+        o.extend_from_slice(b"\nendstream");
+        o
+    };
+    let content = b"q 15.36 0 0 11.52 36 36 cm /Im0 Do Q";
+    let img = format!(
+        "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Filter /FlateDecode"
+    );
+    let mut objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>".to_vec(),
+        stream("<<".into(), content),
+        stream(img.clone(), &flate(&pre)),
+        stream(
+            format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [1 0.902 0.7843] /Filter /FlateDecode"),
+            &flate(&alpha),
+        ),
+    ];
+    if shared {
+        objs.push(stream(img, &flate(&pre)));
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// The first image's dictionary and its soft mask's `/Matte`.
+fn image_and_matte(doc: &Document) -> (Dict, Option<Object>) {
+    let (d, _) = decode_stream(doc);
+    let Some(Object::Ref(m)) = d.get(b"SMask") else {
+        panic!("no mask: {d:?}");
+    };
+    let Ok(Object::Stream(m)) = doc.get(*m) else {
+        panic!("mask")
+    };
+    (d.clone(), m.dict.get(b"Matte").cloned())
+}
+
+#[test]
+fn grayscale_converts_images_whose_mask_has_a_matte() {
+    let gray_page = |doc: &Document| {
+        let mut o = RenderOptions::default();
+        o.format = PixelFormat::Gray;
+        o.scale = 4.0;
+        doc.render_page(0, &o).unwrap().data
+    };
+    let file = matte_pdf(false);
+    let before = gray_page(&Document::open(file.clone(), OpenOptions::default()).unwrap());
+    let (_, doc) = save_lossy(file.clone(), gray());
+    let (d, matte) = image_and_matte(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    // At its own size, though drawn at 300 dpi: the mask must match.
+    assert_eq!(d.get(b"Width"), Some(&Object::Integer(64)));
+    let Some(Object::Array(m)) = matte else {
+        panic!("{matte:?}")
+    };
+    let y = match m.as_slice() {
+        [Object::Real(v)] => *v,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (y - (0.299 + 0.587 * 0.902 + 0.114 * 0.7843)).abs() < 1e-3,
+        "{y}"
+    );
+    let after = gray_page(&doc);
+    let diff = mean_diff(&before, &after);
+    assert!(diff < 1.0, "{diff}");
+
+    // Workers give the same bytes.
+    let src = Document::open(file.clone(), OpenOptions::default()).unwrap();
+    let opts = SaveOptions {
+        images: Some(gray()),
+        ..SaveOptions::default()
+    };
+    let results = src
+        .image_jobs(&gray())
+        .iter()
+        .map(|j| (j.id, quire_pdf::run_image_job(&j.data)))
+        .collect();
+    assert_eq!(
+        src.save_with_images(&opts, &results).unwrap(),
+        src.save(&opts).unwrap()
+    );
+
+    // The colour pass leaves it, and so does gray when another image
+    // uses the mask: it can't have two mattes.
+    for (file, opts) in [(file, ImageOptions::default()), (matte_pdf(true), gray())] {
+        let (_, doc) = save_lossy(file, opts);
+        let (d, matte) = image_and_matte(&doc);
+        assert_eq!(
+            d.get(b"ColorSpace").and_then(Object::as_name),
+            Some(&b"DeviceRGB"[..])
+        );
+        assert!(matches!(matte, Some(Object::Array(m)) if m.len() == 3));
+    }
+}
+
+/// Opens with a JPEG 2000 decoder that gives `img` for data starting `J2K`.
+fn jpx_stub(img: quire_pdf::JpxImage, calls: std::sync::Arc<AtomicUsize>) -> OpenOptions {
+    OpenOptions {
+        codecs: quire_pdf::Codecs::none().with_jpx(move |data, opts| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (data.starts_with(b"J2K") && opts.palette && opts.scale == 1).then(|| img.clone())
+        }),
+        ..OpenOptions::default()
+    }
+}
+
+fn jpx_image(
+    w: usize,
+    h: usize,
+    channels: usize,
+    alpha: bool,
+    data: Vec<u8>,
+) -> quire_pdf::JpxImage {
+    quire_pdf::JpxImage {
+        width: w,
+        height: h,
+        channels,
+        alpha,
+        space: quire_pdf::JpxSpace::Unknown,
+        data,
+    }
+}
+
+const JPX_DICT: &str =
+    "<< /Type /XObject /Subtype /Image /Width 400 /Height 300 /Filter /JPXDecode";
+
+#[test]
+fn grayscale_converts_jpeg_2000_with_the_documents_decoder() {
+    let px = photo(400, 300, 3);
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let open = || jpx_stub(jpx_image(400, 300, 3, false, px.clone()), calls.clone());
+    // As large as a JPEG 2000 photo would be, so the gray JPEG fits in it.
+    let mut j2k = b"J2K".to_vec();
+    j2k.resize(200_000, 0);
+    // Drawn at 300 dpi: halved, as other sources are.
+    for dict in [
+        format!("{JPX_DICT} /ColorSpace /DeviceRGB /BitsPerComponent 8"),
+        // No colour space: the data's.
+        format!("{JPX_DICT} /Decode [1 0 1 0 1 0]"),
+    ] {
+        let file = pdf(&dict, &j2k, 96.0, 72.0, false);
+        let (_, doc) = save_opened(file.clone(), open(), gray());
+        let (d, got) = gray_samples(&doc);
+        assert!(is_device_gray(&d), "{d:?}");
+        assert!(d.get(b"SMaskInData").is_none());
+        assert_eq!(d.get(b"Width"), Some(&Object::Integer(200)));
+        assert_eq!(got.len(), 200 * 150);
+        let src = |x: usize, y: usize| {
+            let i = (y * 400 + x) * 3;
+            f64::from(luma(px[i], px[i + 1], px[i + 2]))
+        };
+        let err: f64 = got
+            .iter()
+            .enumerate()
+            .map(|(p, v)| {
+                let (x, y) = ((p % 200) * 2, (p / 200) * 2);
+                let want = (src(x, y) + src(x + 1, y) + src(x, y + 1) + src(x + 1, y + 1)) / 4.0;
+                (f64::from(*v) - want).abs()
+            })
+            .sum::<f64>()
+            / got.len() as f64;
+        assert!(err < 4.0, "mean error {err}");
+
+        // Workers give the same bytes.
+        let doc = Document::open(file.clone(), open()).unwrap();
+        let opts = SaveOptions {
+            images: Some(gray()),
+            ..SaveOptions::default()
+        };
+        let results = doc
+            .image_jobs(&gray())
+            .iter()
+            .map(|j| (j.id, quire_pdf::run_image_job(&j.data)))
+            .collect();
+        assert_eq!(
+            doc.save_with_images(&opts, &results).unwrap(),
+            doc.save(&opts).unwrap()
+        );
+        // Left as JPEG 2000 by the colour pass, and without a decoder.
+        let (d, _) = decode_stream(&save_opened(file.clone(), open(), ImageOptions::default()).1);
+        assert_eq!(filter_of(&d), b"JPXDecode");
+        let none = OpenOptions {
+            codecs: quire_pdf::Codecs::none(),
+            ..OpenOptions::default()
+        };
+        let (d, _) = decode_stream(&save_opened(file, none, gray()).1);
+        assert_eq!(filter_of(&d), b"JPXDecode");
+    }
+    // A gray JPEG no larger than the JPEG 2000 data where it can be: at a
+    // lower quality.
+    let budget = |len: usize| {
+        let mut data = b"J2K".to_vec();
+        data.resize(len, 0);
+        let file = pdf(
+            &format!("{JPX_DICT} /ColorSpace /DeviceRGB"),
+            &data,
+            96.0,
+            72.0,
+            false,
+        );
+        decode_stream(&save_opened(file, open(), gray()).1).1.len()
+    };
+    let (full, fits) = (budget(200_000), budget(1_500));
+    assert!(fits <= 1_500 && fits < full, "{fits} {full}");
+    // Not even at min_quality: the smallest there is.
+    assert!(budget(100) < fits);
+    // A DeviceGray image isn't decoded at all.
+    calls.store(0, Ordering::Relaxed);
+    let file = pdf(
+        &format!("{JPX_DICT} /ColorSpace /DeviceGray"),
+        b"J2K",
+        96.0,
+        72.0,
+        false,
+    );
+    let (d, _) = decode_stream(&save_opened(file, open(), gray()).1);
+    assert_eq!(filter_of(&d), b"JPXDecode");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn grayscale_jpeg_2000_alpha_cmyk_and_gray_data() {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    // RGBA: the alpha is dropped, unless /SMaskInData makes it the mask.
+    let rgba: Vec<u8> = (0..64 * 32)
+        .flat_map(|i| [200, 40, (i % 256) as u8, 128])
+        .collect();
+    let open = || jpx_stub(jpx_image(64, 32, 3, true, rgba.clone()), calls.clone());
+    let dict = "<< /Type /XObject /Subtype /Image /Width 64 /Height 32 /Filter /JPXDecode";
+    let (d, got) =
+        gray_samples(&save_opened(pdf(dict, b"J2K", 64.0, 32.0, false), open(), gray()).1);
+    assert!(is_device_gray(&d), "{d:?}");
+    let want: Vec<u8> = rgba.chunks(4).map(|p| luma(p[0], p[1], p[2])).collect();
+    assert!(mean_diff(&got, &want) < 2.0);
+    let masked = format!("{dict} /SMaskInData 1");
+    let (d, _) =
+        decode_stream(&save_opened(pdf(&masked, b"J2K", 64.0, 32.0, false), open(), gray()).1);
+    assert_eq!(filter_of(&d), b"JPXDecode");
+    // CMYK data under an RGB dictionary: drawn as the data's CMYK, so
+    // converted as CMYK (white, 100% K, cyan).
+    let cmyk: Vec<u8> = (0..48 * 16)
+        .flat_map(|i| match (i % 48) / 16 {
+            0 => [0, 0, 0, 0],
+            1 => [0, 0, 0, 255],
+            _ => [255, 0, 0, 0],
+        })
+        .collect();
+    let open = || jpx_stub(jpx_image(48, 16, 4, false, cmyk.clone()), calls.clone());
+    let dict = "<< /Type /XObject /Subtype /Image /Width 48 /Height 16 /ColorSpace /DeviceRGB /Filter /JPXDecode";
+    let (d, got) =
+        gray_samples(&save_opened(pdf(dict, b"J2K", 48.0, 16.0, false), open(), gray()).1);
+    assert!(is_device_gray(&d), "{d:?}");
+    let at = |x: usize| i32::from(got[8 * 48 + x]);
+    assert!(at(8) > 250 && at(24) < 6, "{} {}", at(8), at(24));
+    assert!((at(40) - 130).abs() < 8, "{}", at(40));
+    // One channel of data under an RGB dictionary is gray already.
+    let open = || {
+        jpx_stub(
+            jpx_image(48, 16, 1, false, vec![90; 48 * 16]),
+            calls.clone(),
+        )
+    };
+    let (d, _) =
+        decode_stream(&save_opened(pdf(dict, b"J2K", 48.0, 16.0, false), open(), gray()).1);
+    assert_eq!(filter_of(&d), b"JPXDecode");
+}
+
+#[cfg(feature = "jpx")]
+#[test]
+fn grayscale_converts_jpeg_2000_files() {
+    // Fixtures shared with the renderer's tests: 16 × 8, red then blue,
+    // and a bare codestream of indices 0 then 1.
+    let read =
+        |n: &str| std::fs::read(format!("{}/tests/data/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode";
+    let (_, doc) = save_lossy(pdf(dict, &read("jpx-rgb.jp2"), 16.0, 8.0, false), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d), "{d:?}");
+    let (l, r) = (got[4 * 16 + 2], got[4 * 16 + 13]);
+    assert!(
+        l.abs_diff(luma(255, 0, 0)) < 6 && r.abs_diff(luma(0, 0, 255)) < 6,
+        "{l} {r}"
+    );
+    // Indexed: a gray palette over the same JPEG 2000 data, or a gray JPEG.
+    let dict = "<< /Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace [/Indexed /DeviceRGB 1 <00ff00ff00ff>] /BitsPerComponent 8 /Filter /JPXDecode";
+    let (_, doc) = save_lossy(pdf(dict, &read("jpx-index.j2k"), 16.0, 8.0, false), gray());
+    let (d, _) = decode_stream(&doc);
+    let cs = format!("{:?}", d.get(b"ColorSpace"));
+    assert!(
+        cs.contains("DeviceGray") && !cs.contains("DeviceRGB"),
+        "{cs}"
+    );
+    // Index 0 (green) left of index 1 (magenta), drawn as their grays.
+    let page = render_gray(&doc);
+    assert_eq!(page.len(), 612 * 792);
+    let px = |x: usize| page[(792 - 40) * 612 + x];
+    assert!(px(38).abs_diff(luma(0, 255, 0)) < 6, "{}", px(38));
+    assert!(px(49).abs_diff(luma(255, 0, 255)) < 6, "{}", px(49));
 }
 
 // Black-and-white scans to 1-bit (D135).

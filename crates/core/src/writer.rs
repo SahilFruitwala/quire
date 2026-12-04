@@ -205,6 +205,10 @@ impl Document {
         } else {
             crate::recolor::Plan::default()
         };
+        let mattes = match &opts.images {
+            Some(io) => crate::images::matte_plan(self, &placements, io, images),
+            None => crate::images::MattePlan::default(),
+        };
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
@@ -212,6 +216,7 @@ impl Document {
                 .get(&id)
                 .or_else(|| recolored.objects.get(&id))
                 .or_else(|| cleaned.objects.get(&id))
+                .or_else(|| mattes.smasks.get(&id))
             {
                 Some(o) => o,
                 None => self.get(id)?,
@@ -220,6 +225,10 @@ impl Document {
             let p = match obj {
                 Object::Stream(s) => {
                     let lossy = match (&opts.images, placements.get(&id), images) {
+                        // Settled with its mask's /Matte (D147).
+                        (Some(_), Some(_), _) if mattes.results.contains_key(&id) => {
+                            mattes.results.get(&id).cloned().flatten()
+                        }
                         (Some(_), Some(_), Some(done)) => done.get(&id).and_then(|out| {
                             let out = crate::images::Outcome::decode(out)?;
                             let whole = out.checked_whole();

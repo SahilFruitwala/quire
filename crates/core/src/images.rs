@@ -16,7 +16,7 @@
 //! DeviceGray (D134): photos as gray JPEGs, line art and palettes
 //! losslessly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::document::Document;
 use crate::error::Diagnostics;
@@ -479,6 +479,9 @@ pub(crate) struct Pixels {
     /// Colour line art (D23's guard) offered only an exact palette, never
     /// JPEG or resampling (D137).
     line_art: bool,
+    /// With `gray`, a JPEG larger than `keep_below` bytes is encoded again
+    /// at lower qualities, down to `min_quality`, until it fits (D147).
+    budget: bool,
 }
 
 /// The 1-bit target of [`Pixels::scan`].
@@ -580,11 +583,19 @@ pub(crate) fn prepare(
     if truthy(b"ImageMask") || (bpc == Some(1) && components(doc, cs) == Some(1)) {
         return bilevel_job(doc, s, raw);
     }
-    if let Some(sm) = d.get(b"SMask")
-        && let Ok(Object::Stream(sm)) = doc.resolve(sm)
-        && sm.dict.get(b"Matte").is_some()
+    // /Matte needs the mask and image at the same size, and colours
+    // premultiplied by it. A gray conversion of RGB keeps both: luma is
+    // linear, so it commutes with the premultiplication, and the mask's
+    // /Matte is converted with it ([`matte_plan`], D147).
+    let matte = smask_matte(doc, d).is_some();
+    if matte && !opts.grayscale {
+        return None;
+    }
+    // JPEG 2000 is decoded here, where the document's decoder is (D147).
+    if opts.grayscale
+        && let Some(data) = behind_general_filters(doc, d, raw, |f| f == b"JPXDecode")
     {
-        return None; // /Matte needs the mask and image at the same size
+        return jpx_job(doc, s, &data, place, opts);
     }
     let ix = indexed(doc, cs);
     let comps = match &ix {
@@ -593,16 +604,32 @@ pub(crate) fn prepare(
     };
     // A /Decode array maps samples linearly, so it survives averaging and
     // re-encoding of direct CMYK samples (Adobe inverted CMYK JPEGs carry
-    // one). Elsewhere it is kept out of scope.
-    if d.get(b"Decode").is_some() && (comps != 4 || ix.is_some()) {
+    // one). A gray conversion also applies RGB's, which maps samples
+    // linearly too, and ignores an Indexed one that maps indices as they
+    // are (D147). Elsewhere it is kept out of scope.
+    let gray = opts.grayscale && comps > 1;
+    if matte && !(gray && comps == 3 && ix.is_none() && d.get(b"Decode").is_none()) {
         return None;
     }
-    let gray = opts.grayscale && comps > 1;
+    let identity = gray
+        && ix.is_some()
+        && d.get(b"Decode")
+            .is_some_and(|o| index_identity(doc, o, bpc.unwrap_or(0)));
+    if d.get(b"Decode").is_some()
+        && !identity
+        && (ix.is_some() || !(comps == 4 || (gray && comps == 3)))
+    {
+        return None;
+    }
     // A gray conversion applies CMYK's /Decode itself and drops it; so
     // does a 1-bit one (D135), which goes without it when it is malformed.
     let mut bilevel = opts.bilevel.filter(|&v| v > 0);
+    if gray && comps == 3 && d.get(b"Decode").is_some() {
+        bilevel = None; // the 1-bit test reads RGB as it is stored
+    }
     let decode = match d.get(b"Decode") {
-        Some(o) if gray || bilevel.is_some() => match decode_pairs(doc, o) {
+        Some(_) if identity => NO_DECODE,
+        Some(o) if gray || bilevel.is_some() => match decode_pairs(doc, o, comps) {
             Some(v) => v,
             None if gray => return None,
             None => {
@@ -630,22 +657,33 @@ pub(crate) fn prepare(
     if samples > cap {
         return None;
     }
-    let filter = single_filter(d)?;
+    // A gray conversion also takes JPEGs behind other filters or with
+    // `/DecodeParms` (D147).
+    let wrapped = match &ix {
+        None if gray => wrapped_jpeg(doc, d, raw, comps),
+        _ => None,
+    };
+    // ...and samples stored unfiltered or behind other general filters,
+    // read as Flate's are.
+    let filter: &[u8] = match wrapped {
+        Some(_) => b"DCTDecode",
+        None => match single_filter(d) {
+            Some(f) if gray && general_filter(f) => b"FlateDecode",
+            Some(f) => f,
+            None if gray && general_filters(doc, d) => b"FlateDecode",
+            None => return None,
+        },
+    };
     let is_jpeg = matches!(filter, b"DCTDecode" | b"DCT");
 
-    // Target size from the largest drawn size.
-    let (mut tw, mut th) = (w, h);
-    if let Some(dpi) = opts.max_dpi.filter(|&v| v > 0) {
-        let need_w = place.w / 72.0 * f64::from(dpi);
-        let need_h = place.h / 72.0 * f64::from(dpi);
-        let scale = (need_w / w as f64).max(need_h / h as f64);
-        if scale.is_finite() && scale * RESAMPLE_ABOVE < 1.0 {
-            tw = ((w as f64 * scale).round() as usize).clamp(1, w);
-            th = ((h as f64 * scale).round() as usize).clamp(1, h);
-        }
-    }
+    let (tw, th) = match matte {
+        true => (w, h),
+        false => target_size(w, h, place, opts),
+    };
     let resized = (tw, th) != (w, h);
-    let scan = bilevel.and_then(|dpi| scan_target(w, h, place, dpi, raw.len()));
+    let scan = bilevel
+        .filter(|_| !matte)
+        .and_then(|dpi| scan_target(w, h, place, dpi, raw.len()));
     let keep_below = if gray && is_jpeg {
         // Every converted image is written gray, so a document comes out
         // all gray (D134).
@@ -678,12 +716,16 @@ pub(crate) fn prepare(
             _ => 0,
         },
         line_art: false,
+        budget: false,
     };
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
-            if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() {
-                return None; // ColorTransform overrides
-            }
+            let jpeg = match wrapped {
+                Some(jpeg) => jpeg,
+                // ColorTransform overrides (see `wrapped_jpeg`)
+                None if d.get(b"DecodeParms").is_some() || d.get(b"DP").is_some() => return None,
+                None => raw.to_vec(),
+            };
             // A gray copy is always written, so it shouldn't spend more
             // bits than the source did. At the source's size, each entry
             // of its table is the coarser of the source's and the standard
@@ -692,9 +734,9 @@ pub(crate) fn prepare(
             // kept only when smaller than that same-size one, as the
             // colour pass keeps a resize only when it pays.
             if gray {
-                px.table = luma_table(raw);
+                px.table = luma_table(&jpeg);
             }
-            Some(Job::Jpeg(px, raw.to_vec()))
+            Some(Job::Jpeg(px, jpeg))
         }
         b"FlateDecode" | b"Fl" => {
             let data = doc.decoded(s).ok()?;
@@ -739,6 +781,372 @@ pub(crate) fn prepare(
     }
 }
 
+/// The `/Matte` of an image's soft mask, when it has one.
+fn smask_matte(doc: &Document, d: &Dict) -> Option<Vec<f64>> {
+    let Ok(Object::Stream(sm)) = doc.resolve(d.get(b"SMask")?) else {
+        return None;
+    };
+    matte_of(doc, sm)
+}
+
+/// A soft mask's `/Matte` values (empty when it isn't an array of
+/// numbers).
+fn matte_of(doc: &Document, sm: &Stream) -> Option<Vec<f64>> {
+    match doc.resolve(sm.dict.get(b"Matte")?).ok()? {
+        Object::Array(a) => Some(a.iter().map(num).collect::<Option<_>>().unwrap_or_default()),
+        _ => Some(Vec::new()),
+    }
+}
+
+/// A recompressed image as the writer takes it: dictionary, data, and
+/// whether whole objects are compared (see [`recompress`]).
+pub(crate) type Recompressed = (Dict, Vec<u8>, bool);
+
+/// Images whose soft mask has a `/Matte`, settled before the save writes
+/// anything (D147): their gray outcomes, and their masks with the
+/// `/Matte` turned gray too.
+#[derive(Default)]
+pub(crate) struct MattePlan {
+    /// The outcome of each such image (`None` keeps it as it is).
+    pub(crate) results: HashMap<ObjId, Option<Recompressed>>,
+    /// Masks to write in place of the document's.
+    pub(crate) smasks: HashMap<ObjId, Object>,
+}
+
+/// With `grayscale`, the placed RGB images whose soft mask has a
+/// `/Matte` (D147). A mask's `/Matte` becomes the luma of the colour it
+/// names when every image that uses it turns gray; otherwise those images
+/// stay in colour, since one mask can't have both. `done` holds outcomes
+/// from workers ([`Document::image_jobs`]); without it they are computed
+/// here.
+pub(crate) fn matte_plan(
+    doc: &Document,
+    places: &HashMap<ObjId, Placement>,
+    opts: &ImageOptions,
+    done: Option<&HashMap<ObjId, Vec<u8>>>,
+) -> MattePlan {
+    let mut plan = MattePlan::default();
+    if !opts.grayscale {
+        return plan;
+    }
+    // Mask → its images, each with whether it turned gray.
+    let mut users: BTreeMap<ObjId, Vec<(ObjId, bool)>> = BTreeMap::new();
+    for (&id, place) in places {
+        let Ok(Object::Stream(s)) = doc.get(id) else {
+            continue;
+        };
+        let Some(Object::Ref(mask)) = s.dict.get(b"SMask") else {
+            continue;
+        };
+        if smask_matte(doc, &s.dict).is_none() {
+            continue;
+        }
+        let out = match done {
+            Some(done) => done.get(&id).and_then(|out| {
+                let out = Outcome::decode(out)?;
+                let whole = out.checked_whole();
+                finish(doc, s, out).map(|(d, b)| (d, b, whole))
+            }),
+            None => doc
+                .raw(s)
+                .ok()
+                .and_then(|raw| recompress(doc, s, raw, *place, opts)),
+        };
+        users.entry(*mask).or_default().push((id, out.is_some()));
+        plan.results.insert(id, out);
+    }
+    if users.is_empty() {
+        return plan;
+    }
+    // Images the save doesn't convert may use the same masks: drawn by an
+    // annotation, say, or not at all.
+    for id in doc.object_ids() {
+        if let Ok(Object::Stream(s)) = doc.get(id)
+            && let Some(Object::Ref(mask)) = s.dict.get(b"SMask")
+            && let Some(list) = users.get_mut(mask)
+            && !list.iter().any(|(u, _)| *u == id)
+        {
+            list.push((id, false));
+        }
+    }
+    for (mask, list) in users {
+        let gray = list.iter().all(|(_, g)| *g);
+        let new = match (gray, doc.get(mask)) {
+            (true, Ok(Object::Stream(sm))) => matte_of(doc, sm).and_then(|m| {
+                let [r, g, b]: [f64; 3] = m.as_slice().try_into().ok()?;
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                let mut sm = sm.clone();
+                sm.dict.insert(
+                    Name::from("Matte"),
+                    Object::Array(vec![Object::Real((y * 1e4).round() / 1e4)]),
+                );
+                Some(Object::Stream(sm))
+            }),
+            _ => None,
+        };
+        match new {
+            Some(o) => {
+                plan.smasks.insert(mask, o);
+            }
+            None => {
+                for (id, _) in list {
+                    if let Some(r) = plan.results.get_mut(&id) {
+                        *r = None;
+                    }
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// The size to encode a `w×h` image drawn at `place` at: smaller only
+/// when it is sharper than `max_dpi` by more than [`RESAMPLE_ABOVE`].
+fn target_size(w: usize, h: usize, place: Placement, opts: &ImageOptions) -> (usize, usize) {
+    if let Some(dpi) = opts.max_dpi.filter(|&v| v > 0) {
+        let need_w = place.w / 72.0 * f64::from(dpi);
+        let need_h = place.h / 72.0 * f64::from(dpi);
+        let scale = (need_w / w as f64).max(need_h / h as f64);
+        if scale.is_finite() && scale * RESAMPLE_ABOVE < 1.0 {
+            return (
+                ((w as f64 * scale).round() as usize).clamp(1, w),
+                ((h as f64 * scale).round() as usize).clamp(1, h),
+            );
+        }
+    }
+    (w, h)
+}
+
+/// The JPEG data of a `comps`-component DCT image that the plain path
+/// leaves alone (D147): behind general filters (`[/FlateDecode
+/// /DCTDecode]`, ASCII85 and the like), or with `/DecodeParms`. A
+/// `/ColorTransform` there overrides the JPEG's own markers in some
+/// readers and not in others (the decoder here follows the markers), so
+/// it is taken only where the two agree. `None` for the plain case (one
+/// DCT filter, no parameters) and for anything else.
+fn wrapped_jpeg(doc: &Document, d: &Dict, raw: &[u8], comps: usize) -> Option<Vec<u8>> {
+    let (front, parms) = filter_chain(doc, d)?;
+    if front.is_empty() && parms.is_empty() {
+        return None;
+    }
+    let transform = match parms.get(front.len()).map(|o| doc.resolve(o)) {
+        None | Some(Ok(Object::Null)) => None,
+        Some(Ok(Object::Dict(p))) => match p.get(b"ColorTransform") {
+            None => None,
+            Some(o) => Some(doc.resolve(o).ok()?.as_integer()?),
+        },
+        Some(_) => return None,
+    };
+    let jpeg = behind_general_filters(doc, d, raw, |f| matches!(f, b"DCTDecode" | b"DCT"))?;
+    match transform {
+        Some(t) if comps > 1 && Some(t != 0) != jpeg_transformed(&jpeg) => None,
+        _ => Some(jpeg),
+    }
+}
+
+/// An image's filters ahead of the last one, and its `/DecodeParms` as a
+/// list; `None` unless those filters are all general ([`general_filter`]).
+fn filter_chain(doc: &Document, d: &Dict) -> Option<(Vec<Name>, Vec<Object>)> {
+    let mut names: Vec<Name> = match doc.resolve(d.get(b"Filter")?).ok()? {
+        Object::Name(n) => vec![n.clone()],
+        Object::Array(a) => a
+            .iter()
+            .map(|o| o.as_name().map(Name::new))
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    names.pop()?;
+    if !names.iter().all(|f| general_filter(f.as_bytes())) {
+        return None;
+    }
+    let parms: Vec<Object> = match d.get(b"DecodeParms").or_else(|| d.get(b"DP")) {
+        None => Vec::new(),
+        Some(o) => match doc.resolve(o).ok()? {
+            Object::Array(a) => a.clone(),
+            o => vec![o.clone()],
+        },
+    };
+    Some((names, parms))
+}
+
+/// The data for an image's last filter, when `last` accepts it and the
+/// filters ahead of it are general: undone here, failing on damage.
+fn behind_general_filters(
+    doc: &Document,
+    d: &Dict,
+    raw: &[u8],
+    last: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let name = match doc.resolve(d.get(b"Filter")?).ok()? {
+        Object::Name(n) => n.as_bytes().to_vec(),
+        Object::Array(a) => a.last()?.as_name()?.to_vec(),
+        _ => return None,
+    };
+    if !last(&name) {
+        return None;
+    }
+    let (front, parms) = filter_chain(doc, d)?;
+    if front.is_empty() {
+        return Some(raw.to_vec());
+    }
+    let mut pd = Dict::new();
+    let k = front.len().min(parms.len());
+    pd.insert(
+        Name::from("Filter"),
+        Object::Array(front.into_iter().map(Object::Name).collect()),
+    );
+    pd.insert(
+        Name::from("DecodeParms"),
+        Object::Array(parms.get(..k)?.to_vec()),
+    );
+    doc.decode_bytes_whole(raw, &pd).ok()
+}
+
+/// A filter that only packs bytes, which [`Document::decoded`] undoes.
+fn general_filter(f: &[u8]) -> bool {
+    matches!(
+        f,
+        b"FlateDecode"
+            | b"Fl"
+            | b"ASCII85Decode"
+            | b"A85"
+            | b"ASCIIHexDecode"
+            | b"AHx"
+            | b"LZWDecode"
+            | b"LZW"
+            | b"RunLengthDecode"
+            | b"RL"
+    )
+}
+
+/// No `/Filter`, or only general filters.
+fn general_filters(doc: &Document, d: &Dict) -> bool {
+    match d.get(b"Filter").map(|o| doc.resolve(o)) {
+        None | Some(Ok(Object::Null)) => true,
+        Some(Ok(Object::Name(n))) => general_filter(n.as_bytes()),
+        Some(Ok(Object::Array(a))) => a.iter().all(|f| f.as_name().is_some_and(general_filter)),
+        Some(_) => false,
+    }
+}
+
+/// Whether the JPEG's colour components are stored transformed (YCbCr or
+/// YCCK) as its markers say, the way the decoder here reads them.
+fn jpeg_transformed(raw: &[u8]) -> Option<bool> {
+    use zune_core::colorspace::ColorSpace;
+    let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(raw));
+    dec.decode_headers().ok()?;
+    match dec.input_colorspace()? {
+        ColorSpace::YCbCr | ColorSpace::YCCK => Some(true),
+        ColorSpace::RGB | ColorSpace::CMYK => Some(false),
+        _ => None,
+    }
+}
+
+/// With `grayscale`, a colour JPEG 2000 image decoded with the document's
+/// codecs (D147) as gray work on its samples: written as the smaller of a
+/// gray JPEG and lossless gray Flate, as a Flate source is (D134). An
+/// `/Indexed` space keeps its indices: the smaller of a gray JPEG and the
+/// JPEG 2000 data under a gray palette. Left in colour: alpha in the data
+/// that is the image's soft mask (`/SMaskInData`), and spaces D134 leaves
+/// (Lab, Separation, DeviceN).
+fn jpx_job(
+    doc: &Document,
+    s: &Stream,
+    raw: &[u8],
+    place: Placement,
+    opts: &ImageOptions,
+) -> Option<Job> {
+    use crate::codecs::JpxOptions;
+    let d = &s.dict;
+    let codecs = doc.codecs();
+    if !codecs.has_jpx() || matches!(d.get(b"ImageMask"), Some(Object::Bool(true))) {
+        return None;
+    }
+    let given = d.get(b"ColorSpace");
+    let ix = indexed(doc, given);
+    let given_n = match (&ix, given) {
+        (Some(_), _) => Some(1),
+        (None, Some(cs)) => Some(components(doc, Some(cs))?),
+        (None, None) => None,
+    };
+    if ix.is_none() && given_n == Some(1) {
+        return None; // gray already, without decoding
+    }
+    let img = codecs.jpx(
+        raw,
+        &JpxOptions {
+            palette: ix.is_none(),
+            scale: 1,
+        },
+    )?;
+    let (w, h, n) = (img.width, img.height, img.channels);
+    let per = n.checked_add(usize::from(img.alpha))?;
+    let samples = w.checked_mul(h)?.checked_mul(n)?;
+    let cap = usize::try_from(doc.limits().max_stream_decoded).unwrap_or(usize::MAX);
+    if w == 0 || h == 0 || samples > cap || img.data.len() != w.checked_mul(h)?.checked_mul(per)? {
+        return None;
+    }
+    let smask_in_data = d
+        .get(b"SMaskInData")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(Object::as_integer)
+        .unwrap_or(0);
+    if img.alpha && smask_in_data != 0 && d.get(b"SMask").is_none() {
+        return None;
+    }
+    let data = if img.alpha {
+        img.data
+            .chunks_exact(per)
+            .flat_map(|p| p.get(..n).unwrap_or_default())
+            .copied()
+            .collect()
+    } else {
+        img.data
+    };
+    // By the data's channels: where the dictionary's space doesn't fit
+    // them, the renderer draws the data's own space. ICC-based spaces are
+    // taken as their alternate, as D134 takes them.
+    let comps = match &ix {
+        Some(ix) if n == 1 => ix.comps,
+        Some(_) => return None,
+        None => n,
+    };
+    if !matches!(comps, 3 | 4) {
+        return None;
+    }
+    let (tw, th) = target_size(w, h, place, opts);
+    let px = Pixels {
+        w,
+        h,
+        comps,
+        bpc: 8,
+        tw,
+        th,
+        quality: opts.quality.clamp(1, 100),
+        min_quality: opts.min_quality.clamp(1, opts.quality.clamp(1, 100)),
+        ssim: opts.min_ssim.map_or(0, |v| v.clamp(1, 1000)),
+        // The JPEG 2000 data's size: a palette keeps that data, and a gray
+        // JPEG shouldn't spend more bits than the source did. Low-bitrate
+        // JPEG 2000 photos become 3× larger as gray JPEGs at quality 75 on
+        // tier C, so a JPEG over this tries lower qualities (`budget`).
+        keep_below: raw.len() as f64,
+        gray: true,
+        lossless: false,
+        // `/Decode` doesn't apply to JPEG 2000 colour images (ISO 32000-1
+        // §8.9.5.2).
+        decode: NO_DECODE,
+        table: None,
+        scan: opts
+            .bilevel
+            .filter(|&v| v > 0)
+            .and_then(|dpi| scan_target(w, h, place, dpi, raw.len())),
+        psnr: 0,
+        line_art: false,
+        budget: true,
+    };
+    Some(Job::Raw(px, ix.map(|ix| ix.lookup), data))
+}
+
 /// The 1-bit size for an image of `w×h` pixels drawn at `place`, at most
 /// `dpi` (D135), or `None` when it is drawn at less than [`MIN_SCAN_DPI`]
 /// or has fewer than [`SCAN_MIN_PIXELS`].
@@ -766,16 +1174,35 @@ fn scan_target(w: usize, h: usize, place: Placement, dpi: u32, raw: usize) -> Op
 }
 
 /// A four-component `/Decode` array as pairs, or `None` when malformed.
-fn decode_pairs(doc: &Document, o: &Object) -> Option<[f32; 8]> {
+fn decode_pairs(doc: &Document, o: &Object, comps: usize) -> Option<[f32; 8]> {
     let Object::Array(a) = doc.resolve(o).ok()? else {
         return None;
     };
     let v: Vec<f32> = a.iter().filter_map(num).map(|v| v as f32).collect();
-    (v.len() == 8 && a.len() == 8).then(|| {
+    let n = comps.checked_mul(2)?;
+    (n <= 8 && v.len() == n && a.len() == n).then(|| {
         let mut out = NO_DECODE;
-        out.copy_from_slice(&v);
+        for (o, v) in out.iter_mut().zip(v) {
+            *o = v;
+        }
         out
     })
+}
+
+/// Whether an Indexed image's `/Decode` is `[0 2^bpc−1]`, the default,
+/// which maps each index to itself (ISO 32000-1 §8.9.5.2).
+fn index_identity(doc: &Document, o: &Object, bpc: usize) -> bool {
+    let Ok(Object::Array(a)) = doc.resolve(o) else {
+        return false;
+    };
+    let top = match bpc {
+        1 => 1.0,
+        2 => 3.0,
+        4 => 15.0,
+        8 => 255.0,
+        _ => return false,
+    };
+    matches!(a.as_slice(), [lo, hi] if num(lo) == Some(0.0) && num(hi) == Some(top))
 }
 
 /// Rec. 601 luma of 8-bit RGB, the weights a JPEG's Y channel uses.
@@ -805,12 +1232,26 @@ fn cmyk_gray(px: [u8; 4], decode: &[f32; 8]) -> u8 {
 /// One gray sample per pixel of `comps`-component samples (3 or 4).
 fn to_gray(px: &[u8], comps: usize, decode: &[f32; 8]) -> Vec<u8> {
     match comps {
-        3 => px
+        3 if decode == &NO_DECODE => px
             .as_chunks::<3>()
             .0
             .iter()
             .map(|&[r, g, b]| luma(r, g, b))
             .collect(),
+        // `/Decode` first; luma is linear, so the gray of the mapped
+        // samples (D147).
+        3 => {
+            let pairs = decode.as_chunks::<2>().0;
+            let map = |s: u8, i: usize| {
+                let [lo, hi] = pairs.get(i).copied().unwrap_or([0.0, 1.0]).map(f64::from);
+                ((lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            px.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[r, g, b]| luma(map(r, 0), map(g, 1), map(b, 2)))
+                .collect()
+        }
         4 => {
             // Flat colours repeat: a small direct-mapped cache saves most
             // of the conversions. Every slot starts as pixel 0 with its
@@ -1112,9 +1553,14 @@ fn run_inner(job: &Job) -> Option<Outcome> {
             return Some(Outcome::Palette(to_gray(table, *comps, &NO_DECODE)));
         }
         // A 1-bit try needs the colour, to rule out colourful images.
-        Job::Jpeg(p, raw) if p.gray && p.comps == 3 && p.scan.is_none() => {
+        Job::Jpeg(p, raw)
+            if p.gray && p.comps == 3 && p.scan.is_none() && p.decode == NO_DECODE =>
+        {
             (p, decode_jpeg_luma(raw, p.w, p.h)?)
         }
+        // A gray copy decodes as the renderer draws (D147): Adobe YCCK,
+        // subsampled CMYK, and RGB with an Adobe marker.
+        Job::Jpeg(p, raw) if p.gray => (p, decode_jpeg_drawn(raw, p.w, p.h, p.comps)?),
         Job::Jpeg(p, raw) => (p, decode_jpeg(raw, p.w, p.h, p.comps)?),
         Job::Raw(p, Some(lookup), data) => {
             let ix = Indexed {
@@ -1191,6 +1637,12 @@ fn run_inner(job: &Job) -> Option<Outcome> {
             data: same,
         });
     }
+    let jpeg = match p.budget {
+        true if gray && jpeg.len() as f64 > p.keep_below => {
+            within_budget(p, pixels, w, h, jpeg, table.as_ref())?
+        }
+        _ => jpeg,
+    };
     if gray && !matches!(job, Job::Jpeg(..)) {
         // A Flate or Indexed source: the smaller of the gray JPEG and the
         // lossless gray (a gray palette keeps the data's size).
@@ -1229,6 +1681,46 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         gray,
         data: jpeg,
     })
+}
+
+/// A gray JPEG of `px` no larger than `p.keep_below` bytes: the highest
+/// quality from `p.min_quality` below `p.quality` that fits, by bisection,
+/// or the one at `p.min_quality` when none does (D147). `at_quality` is the
+/// encoding at `p.quality`, which didn't fit.
+fn within_budget(
+    p: &Pixels,
+    px: &[u8],
+    w: usize,
+    h: usize,
+    at_quality: Vec<u8>,
+    table: Option<&[u16; 64]>,
+) -> Option<Vec<u8>> {
+    let at = |q| encode_gray_jpeg(px, w, h, q, table.map(|t| coarser(t, q)).as_ref());
+    let (mut lo, mut hi) = (p.min_quality.min(p.quality), p.quality);
+    let mut best: Option<Vec<u8>> = None;
+    // Invariant: `hi` doesn't fit; `lo` may.
+    while hi.saturating_sub(lo) > 1 {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let data = at(mid)?;
+        if data.len() as f64 <= p.keep_below {
+            lo = mid;
+            best = Some(data);
+        } else {
+            hi = mid;
+        }
+    }
+    match best {
+        Some(data) => Some(data),
+        None if lo < p.quality => {
+            let data = at(lo)?;
+            Some(if data.len() < at_quality.len() {
+                data
+            } else {
+                at_quality
+            })
+        }
+        None => Some(at_quality),
+    }
 }
 
 /// An image's palette as an outcome (D137), or `None` when its colours
@@ -1408,6 +1900,7 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
 fn g4_dict(d: &Dict, w: usize, h: usize) -> Dict {
     let mut nd = d.clone();
     nd.remove(b"DP");
+    nd.remove(b"SMaskInData");
     nd.insert(
         Name::from("Filter"),
         Object::Name(Name::from("CCITTFaxDecode")),
@@ -1428,6 +1921,7 @@ fn set_gray(nd: &mut Dict) {
     );
     nd.insert(Name::from("BitsPerComponent"), int(8));
     nd.remove(b"Decode");
+    nd.remove(b"SMaskInData");
 }
 
 /// Recompress one image stream. Returns the new dictionary (without
@@ -1450,7 +1944,7 @@ pub(crate) fn recompress(
 // Wire format for jobs and outcomes crossing into a worker: a tag byte,
 // little-endian u32 sizes, then the data. Malformed input decodes to None.
 
-const JOB_TAG: [u8; 3] = *b"QJ5";
+const JOB_TAG: [u8; 3] = *b"QJ6";
 
 fn put(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
@@ -1495,7 +1989,8 @@ impl Job {
                     | u8::from(p.lossless) << 1
                     | u8::from(p.table.is_some()) << 2
                     | u8::from(p.scan.is_some()) << 3
-                    | u8::from(p.line_art) << 4,
+                    | u8::from(p.line_art) << 4
+                    | u8::from(p.budget) << 5,
             );
             for v in p.decode {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1568,7 +2063,7 @@ impl Job {
             let psnr = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
             let keep_below = f64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let flags = r.byte()?;
-            if flags > 31 {
+            if flags > 63 {
                 return None;
             }
             let mut decode = NO_DECODE;
@@ -1611,6 +2106,7 @@ impl Job {
                 scan,
                 psnr,
                 line_art: flags & 16 != 0,
+                budget: flags & 32 != 0,
             })
         };
         let job = match kind {
@@ -2144,6 +2640,12 @@ pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Optio
     (px.len() == w.checked_mul(h)?.checked_mul(comps)?).then_some(px)
 }
 
+/// A `w×h` JPEG of `comps` components decoded as the renderer draws it.
+fn decode_jpeg_drawn(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
+    let (jw, jh, n, px) = crate::render::decode_jpeg(raw)?;
+    ((jw, jh, n) == (w, h, comps)).then_some(px)
+}
+
 /// A colour JPEG's gray: the Y channel of YCbCr data (Rec. 601 luma,
 /// which is what [`luma`] computes); RGB-stored data is decoded and
 /// converted.
@@ -2157,7 +2659,7 @@ fn decode_jpeg_luma(raw: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), probe);
     dec.decode_headers().ok()?;
     if dec.input_colorspace()? != ColorSpace::YCbCr {
-        let rgb = decode_jpeg(raw, w, h, 3)?;
+        let rgb = decode_jpeg_drawn(raw, w, h, 3)?;
         return Some(to_gray(&rgb, 3, &NO_DECODE));
     }
     let info = dec.info()?;
@@ -2351,6 +2853,7 @@ mod tests {
             scan: None,
             psnr: 0,
             line_art: false,
+            budget: false,
         }
     }
 
@@ -2466,6 +2969,16 @@ mod tests {
                 Pixels {
                     psnr: 400,
                     line_art: true,
+                    ..pixels()
+                },
+                None,
+                px.clone(),
+            ),
+            Job::Raw(
+                Pixels {
+                    gray: true,
+                    budget: true,
+                    keep_below: 1234.0,
                     ..pixels()
                 },
                 None,

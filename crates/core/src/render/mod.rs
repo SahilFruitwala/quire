@@ -434,3 +434,11 @@ fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
     }
     out
 }
+
+/// A JPEG decoded as images are drawn (gray, RGB or CMYK, Adobe YCCK
+/// turned to CMYK): width, height, components and samples. For the gray
+/// image conversion (D147), so its gray matches the page.
+pub(crate) fn decode_jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+    let (w, h, n, px, _) = image::jpeg(raw, 1)?;
+    Some((w, h, n, px))
+}
