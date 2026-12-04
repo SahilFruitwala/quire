@@ -63,7 +63,11 @@ else
   echo "(no sanitizer support in $CC; running without)"
 fi
 "$CC" "${cflags[@]}" -g "${san[@]}" "$ffi/tests/c/smoke.c" "$lib/libquire.a" "${sys_libs[@]}" -o "$out/smoke-static"
-ASAN_OPTIONS=detect_leaks=1 "$out/smoke-static" "$fixtures"
+# LeakSanitizer exists on Linux only; Apple's ASan aborts if asked for it.
+case "$(uname -s)" in
+  Linux) export ASAN_OPTIONS=detect_leaks=1 ;;
+esac
+"$out/smoke-static" "$fixtures"
 
 step "smoke test, shared"
 "$CC" "${cflags[@]}" "$ffi/tests/c/smoke.c" -L"$lib" -lquire -o "$out/smoke-shared"

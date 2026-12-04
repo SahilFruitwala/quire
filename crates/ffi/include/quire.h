@@ -77,10 +77,12 @@ typedef struct QuireBuffer {
 typedef struct QuireSaveOptions {
   // `sizeof(QuireSaveOptions)`, set by `quire_save_options_init`.
   size_t struct_size;
-  // 0 leaves streams as they are; 1–9 compresses streams (Flate level)
-  // and packs objects into object streams (D23). Default 0.
+  // 0 leaves streams as they are; 1–9 is lossless compression (D22) at
+  // that zlib level: Flate streams recompressed, unfiltered streams
+  // Flate-encoded, duplicate objects merged. Default 0.
   uint8_t compress_level;
-  // A classic xref table instead of an xref stream. Default false.
+  // A classic xref table with no object streams, instead of an xref
+  // stream with object streams. Default false.
   bool classic_xref;
   // 0 leaves images as they are; 1–100 re-encodes photos lossily at
   // that JPEG quality (D23, D134). Default 0.
@@ -95,7 +97,8 @@ typedef struct QuireSaveOptions {
   // Drop unused resources and sanitize page content (D142). Default
   // false.
   bool clean;
-  // Subset embedded fonts to the glyphs used. Default false.
+  // With `compress_level`: subset embedded TrueType fonts to the glyphs
+  // drawn (D41). Default false.
   bool subset_fonts;
   // Append changes to the original bytes instead of rewriting (D15).
   // Default false.
@@ -107,7 +110,8 @@ typedef struct QuireSaveOptions {
 typedef struct QuireRenderOptions {
   // `sizeof(QuireRenderOptions)`, set by `quire_render_options_init`.
   size_t struct_size;
-  // Pixels per point (1 = 72 dpi). Default 1.
+  // Pixels per point (1 = 72 dpi), when `dpi`, `width` and `height` are
+  // unset. Default 1.
   double scale;
   // Dots per inch; overrides `scale` when above 0. Default 0.
   double dpi;

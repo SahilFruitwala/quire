@@ -51,8 +51,13 @@ fn page_count(doc: *const QuireDoc) -> u32 {
 
 /// The buffer's bytes, then free it.
 fn take(mut buf: QuireBuffer) -> Vec<u8> {
-    // SAFETY: a buffer filled by the engine.
-    let v = unsafe { std::slice::from_raw_parts(buf.data, buf.len) }.to_vec();
+    let v = if buf.data.is_null() {
+        assert_eq!(buf.len, 0);
+        Vec::new()
+    } else {
+        // SAFETY: a non-empty buffer filled by the engine.
+        unsafe { std::slice::from_raw_parts(buf.data, buf.len) }.to_vec()
+    };
     // SAFETY: as above; freed once.
     unsafe { quire_buffer_free(&raw mut buf) };
     assert!(buf.data.is_null() && buf.len == 0);
@@ -201,6 +206,18 @@ fn save_options_are_checked() {
     // SAFETY: live handle, options and out pointer.
     let s = unsafe { quire_save(doc, &raw const opts, &raw mut buf) };
     assert_eq!(s, QuireStatus::InvalidArgument);
+    // Subsetting happens only with compression; alone it would do nothing.
+    opts = QuireSaveOptions::default();
+    opts.subset_fonts = true;
+    // SAFETY: as above.
+    let s = unsafe { quire_save(doc, &raw const opts, &raw mut buf) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    opts.compress_level = 6;
+    // SAFETY: as above.
+    let s = unsafe { quire_save(doc, &raw const opts, &raw mut buf) };
+    assert_eq!(s, QuireStatus::Ok);
+    drop(take(buf));
+    buf = QuireBuffer::EMPTY;
     opts = QuireSaveOptions::default();
     opts.struct_size = 0;
     // SAFETY: as above.
@@ -322,4 +339,43 @@ fn create_and_free_null() {
         quire_free(ptr::null_mut());
         quire_buffer_free(ptr::null_mut());
     }
+}
+
+#[test]
+fn empty_results_are_null_buffers() {
+    let b = QuireBuffer::from_vec(Vec::new());
+    assert!(b.data.is_null() && b.len == 0);
+}
+
+#[test]
+fn page_size_clears_the_output_it_has() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let mut w = 5.0;
+    // SAFETY: live handle; NULL height is rejected.
+    let s = unsafe { quire_page_size(doc, 1, &raw mut w, ptr::null_mut()) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    assert_eq!(w, 0.0);
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
+}
+
+/// `width` overrides `scale`, so an unused `scale` of 0 is fine.
+#[test]
+fn render_fit_ignores_scale() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let mut opts = QuireRenderOptions::default();
+    opts.scale = 0.0;
+    opts.width = 102;
+    let mut png = QuireBuffer::EMPTY;
+    // SAFETY: live handle, options and out pointer.
+    let s = unsafe { quire_render_page_png(doc, 1, &raw const opts, &raw mut png) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    drop(take(png));
+    png = QuireBuffer::EMPTY;
+    opts.width = 0;
+    // SAFETY: as above; now `scale` applies and is rejected.
+    let s = unsafe { quire_render_page_png(doc, 1, &raw const opts, &raw mut png) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
 }

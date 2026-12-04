@@ -26,7 +26,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use quire_pdf::{
     Document, Error, ErrorKind, FontSet, FontSlot, ImageOptions, LimitKind, MergeInput,
@@ -81,7 +81,8 @@ fn set_error(e: &Error) {
         code: c_string(&error_code(e)),
         message: c_string(e.message()),
     };
-    LAST_ERROR.with(|l| *l.borrow_mut() = Some(last));
+    // `try_with`: during thread teardown there is nowhere to record it.
+    let _ = LAST_ERROR.try_with(|l| *l.borrow_mut() = Some(last));
 }
 
 fn status_of(e: &Error) -> QuireStatus {
@@ -149,11 +150,13 @@ fn guard(f: impl FnOnce() -> Result<()>) -> QuireStatus {
 /// has failed. Valid until the next failure on this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn quire_last_error_message() -> *const c_char {
-    LAST_ERROR.with(|l| {
-        l.borrow()
-            .as_ref()
-            .map_or(ptr::null(), |e| e.message.as_ptr())
-    })
+    LAST_ERROR
+        .try_with(|l| {
+            l.borrow()
+                .as_ref()
+                .map_or(ptr::null(), |e| e.message.as_ptr())
+        })
+        .unwrap_or(ptr::null())
 }
 
 /// The code of the last failed call on this thread (`syntax`, `password`,
@@ -162,7 +165,9 @@ pub extern "C" fn quire_last_error_message() -> *const c_char {
 /// failure on this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn quire_last_error_code() -> *const c_char {
-    LAST_ERROR.with(|l| l.borrow().as_ref().map_or(ptr::null(), |e| e.code.as_ptr()))
+    LAST_ERROR
+        .try_with(|l| l.borrow().as_ref().map_or(ptr::null(), |e| e.code.as_ptr()))
+        .unwrap_or(ptr::null())
 }
 
 /// The engine version, such as `1.28.0`. A static string.
@@ -187,7 +192,12 @@ impl QuireBuffer {
         len: 0,
     };
 
+    /// An empty result is `{NULL, 0}`, not a dangling pointer, which C may
+    /// not pass even to `memcpy` with length 0.
     fn from_vec(v: Vec<u8>) -> QuireBuffer {
+        if v.is_empty() {
+            return QuireBuffer::EMPTY;
+        }
         let b = v.into_boxed_slice();
         let len = b.len();
         QuireBuffer {
@@ -331,14 +341,13 @@ unsafe fn read_options<T: Copy>(p: *const T, defaults: T) -> Result<T> {
 
 /// Substitute fonts for text whose font isn't embedded (#116), shared by
 /// every render in the process.
-static FONTS: Mutex<Option<FontSet>> = Mutex::new(None);
+/// Always one set, cloned for each render: a render cache is keyed on the
+/// set's identity (D74), so a fresh empty set per render would empty every
+/// handle's cache.
+static FONTS: LazyLock<Mutex<FontSet>> = LazyLock::new(|| Mutex::new(FontSet::new()));
 
 fn fonts() -> FontSet {
-    FONTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .unwrap_or_default()
+    FONTS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Register a substitute font (`.ttf`, `.otf`, `.pfb` or `.pfa` bytes) for
@@ -361,15 +370,17 @@ pub unsafe extern "C" fn quire_register_font(
         let data = unsafe { bytes(data, len) }?;
         let slot = FontSlot::from_name(&name)
             .ok_or_else(|| bad(&format!("unknown font slot '{name}'")))?;
-        let mut f = FONTS.lock().unwrap_or_else(PoisonError::into_inner);
-        f.get_or_insert_with(FontSet::new).add(slot, data)
+        FONTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(slot, data)
     })
 }
 
 /// Remove every registered substitute font.
 #[unsafe(no_mangle)]
 pub extern "C" fn quire_clear_fonts() {
-    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = FontSet::new();
 }
 
 // ---- Documents ----
@@ -508,12 +519,17 @@ pub unsafe extern "C" fn quire_page_size(
     height: *mut f64,
 ) -> QuireStatus {
     guard(|| {
+        // Clear each output given before failing on a NULL one.
         // SAFETY: per this function's contract.
-        let width = unsafe { out_ptr(width, "width") }?;
+        let mut width = unsafe { width.as_mut() };
         // SAFETY: per this function's contract.
-        let height = unsafe { out_ptr(height, "height") }?;
-        *width = 0.0;
-        *height = 0.0;
+        let mut height = unsafe { height.as_mut() };
+        for out in [&mut width, &mut height].into_iter().flatten() {
+            **out = 0.0;
+        }
+        let (Some(width), Some(height)) = (width, height) else {
+            return Err(bad("width or height is NULL"));
+        };
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         let info = d.doc.page_info(page_index(page)?)?;
@@ -680,10 +696,12 @@ pub unsafe extern "C" fn quire_merge(
 pub struct QuireSaveOptions {
     /// `sizeof(QuireSaveOptions)`, set by `quire_save_options_init`.
     pub struct_size: usize,
-    /// 0 leaves streams as they are; 1–9 compresses streams (Flate level)
-    /// and packs objects into object streams (D23). Default 0.
+    /// 0 leaves streams as they are; 1–9 is lossless compression (D22) at
+    /// that zlib level: Flate streams recompressed, unfiltered streams
+    /// Flate-encoded, duplicate objects merged. Default 0.
     pub compress_level: u8,
-    /// A classic xref table instead of an xref stream. Default false.
+    /// A classic xref table with no object streams, instead of an xref
+    /// stream with object streams. Default false.
     pub classic_xref: bool,
     /// 0 leaves images as they are; 1–100 re-encodes photos lossily at
     /// that JPEG quality (D23, D134). Default 0.
@@ -698,7 +716,8 @@ pub struct QuireSaveOptions {
     /// Drop unused resources and sanitize page content (D142). Default
     /// false.
     pub clean: bool,
-    /// Subset embedded fonts to the glyphs used. Default false.
+    /// With `compress_level`: subset embedded TrueType fonts to the glyphs
+    /// drawn (D41). Default false.
     pub subset_fonts: bool,
     /// Append changes to the original bytes instead of rewriting (D15).
     /// Default false.
@@ -744,6 +763,9 @@ impl QuireSaveOptions {
         }
         if self.grayscale_images && self.image_quality == 0 {
             return Err(bad("grayscale_images needs image_quality"));
+        }
+        if self.subset_fonts && self.compress_level == 0 {
+            return Err(bad("subset_fonts needs compress_level"));
         }
         let images = (self.image_quality > 0).then(|| ImageOptions {
             quality: self.image_quality,
@@ -813,7 +835,8 @@ pub const QUIRE_PIXELS_GRAY_ALPHA: u32 = 3;
 pub struct QuireRenderOptions {
     /// `sizeof(QuireRenderOptions)`, set by `quire_render_options_init`.
     pub struct_size: usize,
-    /// Pixels per point (1 = 72 dpi). Default 1.
+    /// Pixels per point (1 = 72 dpi), when `dpi`, `width` and `height` are
+    /// unset. Default 1.
     pub scale: f64,
     /// Dots per inch; overrides `scale` when above 0. Default 0.
     pub dpi: f64,
@@ -862,10 +885,8 @@ pub unsafe extern "C" fn quire_render_options_init(opts: *mut QuireRenderOptions
 
 impl QuireRenderOptions {
     fn engine(&self) -> Result<RenderOptions> {
+        // `scale`, when it applies, is checked by the engine.
         let mut o = RenderOptions::default();
-        if !(self.scale.is_finite() && self.scale > 0.0) {
-            return Err(bad("scale is a positive number"));
-        }
         o.scale = self.scale;
         o.dpi = (self.dpi > 0.0).then_some(self.dpi);
         o.width = (self.width > 0).then_some(self.width);

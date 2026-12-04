@@ -68,7 +68,8 @@ static int text_is(const QuireDoc *doc, uint32_t page, const char *want) {
   size_t a = 0, b = buf.len;
   while (a < b && (buf.data[a] == ' ' || buf.data[a] == '\n')) a++;
   while (b > a && (buf.data[b - 1] == ' ' || buf.data[b - 1] == '\n')) b--;
-  int same = strlen(want) == b - a && memcmp(buf.data + a, want, b - a) == 0;
+  /* An empty result is {NULL, 0}: no memcmp on it. */
+  int same = strlen(want) == b - a && (a == b || memcmp(buf.data + a, want, b - a) == 0);
   quire_buffer_free(&buf);
   return same;
 }
