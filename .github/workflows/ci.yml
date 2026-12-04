@@ -36,6 +36,11 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen@0.29.2
+      - name: C ABI (D147)
+        run: scripts/ffi-test.sh
 
   wasm:
     name: wasm build, binding tests, corpus gate

@@ -22,6 +22,7 @@ QPDF_VERSION=12.4.2
 BINARYEN_VERSION=133
 WASM_BINDGEN_VERSION=0.2.130
 CARGO_DENY_VERSION=0.20.2
+CBINDGEN_VERSION=0.29.2 # also in scripts/ffi-test.sh
 CARGO_FUZZ_VERSION=0.13.2
 PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
@@ -118,6 +119,9 @@ job_rust() {
   cargo_tool cargo-deny "$CARGO_DENY_VERSION" cargo-deny
   step "rust: deny"
   cargo deny check
+  cargo_tool cbindgen "$CBINDGEN_VERSION" cbindgen
+  step "rust: C ABI"
+  scripts/ffi-test.sh
 }
 
 job_wasm() {
