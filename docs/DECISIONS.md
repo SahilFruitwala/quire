@@ -2408,3 +2408,23 @@ Decided 2026-12-05. Takes out most of the fixed per-page cost of a render that i
 
   Totals at 1.5×: master 72.6 s, D159 66.8 s, view 65.1 s, MuPDF 60.1 s. Previews are now under MuPDF overall through `renderPageView` and just over it through the copying `renderPage`. Tier-C image pages remain behind (1.05×) and are the next target.
 - **Size:** WASM 2,508,542 → 2,509,008 bytes (+466).
+
+## D160 — Unreduced images convert from their bytes (#124)
+Decided 2026-12-05. Follows D159; aimed at tier-C image pages, the one group still behind MuPDF after it (1.053× through `renderPageView`).
+- **Found by** callgrind on 24 of the 150 tier-C image files furthest behind MuPDF (ranks 11–150; the top ten were D153–D155's), pages 1–3 at 1.5×. Decoding was small (JPEG about 4%, Flate 2%). `image::load` building the raster was about 24% and `Conv::rgb` 11%, called once per source pixel (115 million calls). Images drawn at 1–2 source pixels per device pixel (scans at preview size) aren't reduced, so every pixel was unpacked to `u16`, converted through `Conv::rgb` and pushed. Masked images, half of these files' images, went through the general accumulator path with a division per pixel. Drawing (`draw_raster`'s integer row loop, D76) was another 27%.
+- **Change:** unreduced 8-bit images whose conversion reads bytes (the gray table, DeviceRGB's per-channel tables, the colour cache for CMYK, ICC and the like), opaque or under a soft or explicit mask the image's size, convert straight from their samples into a pre-sized raster, and are premultiplied there when masked (matte as before). Unreduced 1-bit stencils expand eight pixels to a byte through a two-entry table. Short rows read as 0, as `unpack` does.
+- **Tried and dropped:** blending each image column vertically once per device row in `image_row`. The bilinear sum regroups exactly, so the output is the same, but at 1–2 source pixels per device pixel rebuilding the columns cost more than it saved.
+- **Pixels:** byte-identical to D159 on all 1,280 files of tiers A + B + C, pages 1–3, RGB at 1.5× and four formats at 0.25× (12,955 renders, `renderPage` and `renderPageView`).
+- **Result:** native, 8 of the files: 32.23 → 26.82 billion instructions (−16.8%), `Conv::rgb` 3.66 → 0.39 billion. WASM (quire-bench `results/render-quire-d160.json`, D159 view, D160, D160 view and MuPDF interleaved, median of 3, 1,239 files; geomean ratio to MuPDF):
+
+  | group | 1.5× D159 view | 1.5× D160 | 1.5× D160 view | 0.25× D159 view | 0.25× D160 view |
+  |---|---|---|---|---|---|
+  | all | 0.966 | 0.997 | 0.893 | 0.590 | 0.574 |
+  | tier A+B | 0.859 | 1.062 | 0.811 | 0.345 | 0.328 |
+  | tier C | 0.994 | 0.981 | 0.914 | 0.673 | 0.658 |
+  | tier C image | 1.075 | 1.027 | 0.975 | 0.747 | 0.732 |
+  | tier C no image | 0.831 | 0.885 | 0.786 | 0.528 | 0.516 |
+
+  Tier-C image totals at 1.5×: D159 view 61.4 s, D160 view 56.2 s, MuPDF 53.9 s. The median file is now faster than MuPDF, but the total is still 4% over, from the slowest files (CCITT and heavy soft masks, D153–D155).
+- **Size:** WASM 2,509,008 → 2,513,074 bytes (+4,066), about 108 KB under D130's budget.
+- **What's left on image pages:** `draw_raster`'s per-pixel bilinear sample and composite is about a third of instructions. Next options: fewer bounds checks in `Texels::bilinear`, or WASM SIMD (a build-wide change, the owner's call). Smaller: masks of another size than their image (general path), soft-mask decoding (`plane`), and Flate's Adler-32 check (about 1%).
