@@ -2386,3 +2386,25 @@ Decided 2026-12-04, at the owner's go-ahead, stacked on D156. Closes D149's "not
 - **Gate:** `ci.yml` and `scripts/ci-local.sh` build and test a wheel after the Python tests.
 - **Measured here (x86-64 Linux, glibc 2.35 container):** `quire-1.29.3-py3-none-manylinux_2_35_x86_64.whl`, 2,177,145 bytes (the stripped library is 4,688,072); 32 tests pass from the installed wheel. Built in the manylinux_2_28 image the tag will be 2_28 or lower; the release matrix itself first runs on the next merge to master, so the macOS, Windows and aarch64 jobs are untried.
 - **Not done:** musllinux, Windows arm64 and macOS universal2 wheels; an sdist (it would need Rust at install time); publishing to an index.
+
+## D159 — Render plumbing: a reused buffer, in-place conversion, pixels without a copy (#124)
+Decided 2026-12-05. Takes out most of the fixed per-page cost of a render that isn't drawing.
+- **Before:** a 1.5× RGB render allocated an RGBA canvas, allocated an RGB buffer and converted into it pixel by pixel, prepended the 12-byte header with `splice` (which reallocated and moved the whole buffer), then wasm-bindgen copied it into a JS array. On a near-empty letter page that came to 3.6 ms in WASM.
+- **Core:** `Document::render_page_into(index, opts, cache, &mut Vec<u8>)` draws into the caller's buffer, reusing its allocation, and converts to the requested format in place (each format is narrower than RGBA, so output trails input). RGB is packed four pixels (16 → 12 bytes) a step, in blocks whose output lies wholly before their input, so the loop runs without bounds checks. It returns a `PixmapLayout`. `render_page_with` now wraps it, so the C ABI and Python get the in-place conversion with no API change.
+- **WASM:** each `Pdf` keeps one pixel buffer, and every render draws into it. The raw `renderPage` returns where the pixels are and their shape instead of a header-prefixed copy. `renderPage` (JS) copies them once into an array the caller owns. `renderPageImage` uses the same buffer.
+- **API (owner's call, taken here):** `renderPageView(page, opts)` returns `renderPage`'s result with `data` as a view into engine memory, no copy. It stays valid until the next render of that `Pdf` or `free()`. After that, reading `data` throws `QuireError` code `"stale"`. `data` is a getter that rebuilds the view from the instance's current `memory.buffer`, so it survives memory growth from other calls. A view was chosen over `renderPageInto(buffer)` because it is the only option without a copy (as with MuPDF's `toPixmap`), and copying into a caller's buffer is `target.set(v.data)` on top of it. The entry points pass the instance's exports to `markReady` for the memory (a Rust `memory()` export broke wasm-opt's parse).
+- **Not done:** drawing natively in RGB. The canvas, groups, soft masks and image paths all assume 4-byte pixels. The in-place RGB pass costs about 0.5 ms on a 1.5× letter page and allocates nothing. WASM SIMD would be the cheaper next step if it matters.
+- **Fixed cost** (near-empty letter page, 1.5×, Node 24, median of 7 × 60): RGB `renderPage` 3.60 → 1.78 ms, `renderPageView` 0.75 ms; RGBA 1.61 → 1.20 ms, view 0.25 ms.
+- **Pixels:** byte-identical to master on all 1,280 files of tiers A + B + C, pages 1–3, RGB at 1.5× and RGBA, gray, gray + alpha and transparent RGBA at 0.25×: 12,955 renders, through both `renderPage` and `renderPageView`.
+- **Benchmark** (quire-bench `render-quire.mjs`, `results/render-quire-d159.json`; master, D159 `renderPage`, D159 `renderPageView` and MuPDF 1.28.6 interleaved, median of 3, 1,239 files every engine renders; geomean ratio to MuPDF):
+
+  | group | 1.5× master | 1.5× D159 | 1.5× D159 view | 0.25× master | 0.25× D159 | 0.25× D159 view |
+  |---|---|---|---|---|---|---|
+  | all | 1.377 | 1.038 | 0.938 | 0.614 | 0.581 | 0.573 |
+  | tier A+B | 2.124 | 1.087 | 0.829 | 0.417 | 0.350 | 0.337 |
+  | tier C | 1.239 | 1.026 | 0.966 | 0.675 | 0.658 | 0.653 |
+  | tier C image | 1.260 | 1.096 | 1.053 | 0.745 | 0.731 | 0.728 |
+  | tier C no image | 1.191 | 0.883 | 0.794 | 0.538 | 0.517 | 0.508 |
+
+  Totals at 1.5×: master 72.6 s, D159 66.8 s, view 65.1 s, MuPDF 60.1 s. Previews are now under MuPDF overall through `renderPageView` and just over it through the copying `renderPage`. Tier-C image pages remain behind (1.05×) and are the next target.
+- **Size:** WASM 2,508,542 → 2,509,008 bytes (+466).
