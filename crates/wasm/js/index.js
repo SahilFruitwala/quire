@@ -11,6 +11,6 @@ export { Pdf, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfStream, merge,
 let pending;
 /** Initialise the WASM module once; later calls are cheap. */
 export default function init(input) {
-  pending ??= rawInit(input === undefined ? undefined : { module_or_path: input }).then(() => { markReady(); });
+  pending ??= rawInit(input === undefined ? undefined : { module_or_path: input }).then((exports) => { markReady(exports); });
   return pending;
 }

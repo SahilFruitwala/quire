@@ -144,6 +144,32 @@ pub struct Pixmap {
     pub data: Vec<u8>,
 }
 
+impl Pixmap {
+    /// A pixmap of `data` laid out as `layout` says, such as a buffer
+    /// [`Document::render_page_into`] filled.
+    pub fn from_layout(layout: PixmapLayout, data: Vec<u8>) -> Pixmap {
+        Pixmap {
+            width: layout.width,
+            height: layout.height,
+            stride: layout.stride,
+            format: layout.format,
+            data,
+        }
+    }
+}
+
+/// A rendered page's size and pixel layout, without the pixels: what
+/// [`Document::render_page_into`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PixmapLayout {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row.
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
 /// How a path is painted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Paint {
@@ -375,6 +401,23 @@ impl Document {
         opts: &RenderOptions,
         cache: &mut RenderCache,
     ) -> Result<Pixmap> {
+        let mut data = Vec::new();
+        let l = self.render_page_into(index, opts, cache, &mut data)?;
+        Ok(Pixmap::from_layout(l, data))
+    }
+
+    /// [`Document::render_page_with`], writing the pixels into `buf`
+    /// (D159): its contents are replaced and its allocation is reused, so
+    /// rendering page after page into the same `buf` allocates once. The
+    /// page is drawn in `buf` and converted to `opts.format` there, without
+    /// a second buffer. On error `buf` is left empty.
+    pub fn render_page_into(
+        &self,
+        index: usize,
+        opts: &RenderOptions,
+        cache: &mut RenderCache,
+        buf: &mut Vec<u8>,
+    ) -> Result<PixmapLayout> {
         let _op = self.operation();
         let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
         if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
@@ -425,7 +468,8 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
-        let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
+        let mut dev =
+            draw::DrawDevice::with_buffer(pw, ph, base, bg, opts.max_bytes, std::mem::take(buf))?;
         dev.glyphs = std::mem::take(&mut cache.glyphs);
         let run = interp::run_page(
             self,
@@ -438,42 +482,120 @@ impl Document {
         );
         cache.glyphs = std::mem::take(&mut dev.glyphs);
         run?;
-        let mut rgba = std::mem::take(&mut dev.data);
+        *buf = std::mem::take(&mut dev.data);
         // Over an opaque background every pixel stays opaque, so there is
         // nothing to unpremultiply.
         if bg[3] < 1.0 {
-            draw::unpremultiply(&mut rgba);
+            draw::unpremultiply(buf);
         }
-        let channels = opts.format.channels();
-        let data = match opts.format {
-            PixelFormat::Rgba => rgba,
-            fmt => convert(&rgba, fmt, channels),
-        };
-        Ok(Pixmap {
+        convert_in_place(buf, opts.format);
+        Ok(PixmapLayout {
             width: pw,
             height: ph,
-            stride: (pw as usize).saturating_mul(channels),
+            stride: (pw as usize).saturating_mul(opts.format.channels()),
             format: opts.format,
-            data,
         })
     }
 }
 
-/// RGBA → another format.
-fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((rgba.len() / 4).saturating_mul(channels));
-    for px in rgba.as_chunks::<4>().0 {
-        let [r, g, b, a] = [0, 1, 2, 3].map(|i| px.get(i).copied().unwrap_or(0));
-        let gray =
-            || (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8;
-        match fmt {
-            PixelFormat::Rgb => out.extend_from_slice(&[r, g, b]),
-            PixelFormat::Gray => out.push(gray()),
-            PixelFormat::GrayAlpha => out.extend_from_slice(&[gray(), a]),
-            PixelFormat::Rgba => out.extend_from_slice(&[r, g, b, a]),
+/// RGBA → `fmt`, in place: every other format is narrower, so each pixel
+/// is written at or before where it was read, and `buf` is then truncated.
+// Indices stay below `buf.len()`, a `Vec` length.
+#[allow(clippy::arithmetic_side_effects)]
+fn convert_in_place(buf: &mut Vec<u8>, fmt: PixelFormat) {
+    let n = buf.len() / 4;
+    match fmt {
+        PixelFormat::Rgba => return,
+        PixelFormat::Rgb => rgba_to_rgb(buf),
+        PixelFormat::Gray | PixelFormat::GrayAlpha => {
+            let alpha = fmt == PixelFormat::GrayAlpha;
+            let mut w = 0;
+            for i in 0..n {
+                let Some(&[r, g, b, a]) = buf.get(i * 4..i * 4 + 4).and_then(|p| p.as_array())
+                else {
+                    break;
+                };
+                let gray =
+                    (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5)
+                        as u8;
+                if let Some(d) = buf.get_mut(w) {
+                    *d = gray;
+                }
+                if alpha && let Some(d) = buf.get_mut(w + 1) {
+                    *d = a;
+                }
+                w += if alpha { 2 } else { 1 };
+            }
         }
     }
-    out
+    buf.truncate(n.saturating_mul(fmt.channels()));
+}
+
+/// RGBA → RGB in place, four pixels (16 bytes in, 12 out) a step.
+///
+/// The output trails the input, so the buffer is done in blocks whose
+/// output lies wholly before their input: after `g` groups of four pixels
+/// the next `g / 3` groups qualify (from `g` = 3; the first three are done
+/// one at a time). Splitting there gives the loop two
+/// disjoint slices it can walk without bounds checks.
+#[allow(clippy::arithmetic_side_effects)]
+fn rgba_to_rgb(buf: &mut [u8]) {
+    let n = buf.len() / 4;
+    let groups = n / 4;
+    let mut g = 0;
+    while g < groups {
+        if g < 3 {
+            // The first groups' output overlaps their own input: read
+            // each before writing it.
+            let mut px = [0u8; 16];
+            if let Some(s) = buf.get(g * 16..g * 16 + 16) {
+                px.copy_from_slice(s);
+            }
+            if let Some(d) = buf
+                .get_mut(g * 12..g * 12 + 12)
+                .and_then(|d| d.as_mut_array())
+            {
+                pack4(&px, d);
+            }
+            g += 1;
+            continue;
+        }
+        let k = (g / 3).min(groups - g);
+        let (head, tail) = buf.split_at_mut(g * 16);
+        let (dst, src) = (head.get_mut(g * 12..(g + k) * 12), tail.get(..k * 16));
+        if let (Some(dst), Some(src)) = (dst, src) {
+            for (d, s) in dst
+                .as_chunks_mut::<12>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<16>().0)
+            {
+                pack4(s, d);
+            }
+        }
+        g += k;
+    }
+    for i in groups * 4..n {
+        buf.copy_within(i * 4..i * 4 + 3, i * 3);
+    }
+}
+
+/// Four RGBA pixels as four RGB ones.
+#[inline(always)]
+fn pack4(s: &[u8; 16], d: &mut [u8; 12]) {
+    let mut p = [0u32; 4];
+    for (p, c) in p.iter_mut().zip(s.as_chunks::<4>().0) {
+        *p = u32::from_le_bytes(*c);
+    }
+    let [p0, p1, p2, p3] = p;
+    let out = [
+        (p0 & 0x00ff_ffff) | (p1 << 24),
+        ((p1 >> 8) & 0xffff) | (p2 << 16),
+        ((p2 >> 16) & 0xff) | (p3 << 8),
+    ];
+    for (d, w) in d.as_chunks_mut::<4>().0.iter_mut().zip(out) {
+        *d = w.to_le_bytes();
+    }
 }
 
 /// A JPEG decoded as images are drawn (gray, RGB or CMYK, Adobe YCCK
@@ -482,4 +604,53 @@ fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
 pub(crate) fn decode_jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let (w, h, n, px, _) = image::jpeg(raw, 1)?;
     Some((w, h, n, px))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The allocating RGBA → format conversion `convert_in_place` replaced.
+    fn convert(rgba: &[u8], fmt: PixelFormat) -> Vec<u8> {
+        let mut out = Vec::new();
+        for px in rgba.as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            let gray =
+                (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8;
+            match fmt {
+                PixelFormat::Rgb => out.extend_from_slice(&[r, g, b]),
+                PixelFormat::Gray => out.push(gray),
+                PixelFormat::GrayAlpha => out.extend_from_slice(&[gray, a]),
+                PixelFormat::Rgba => out.extend_from_slice(&[r, g, b, a]),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn in_place_conversion_matches_copying() {
+        let mut seed = 0x2545_f491_u32;
+        for n in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 1000, 1003, 65_537,
+        ] {
+            let rgba: Vec<u8> = (0..n * 4)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect();
+            for fmt in [
+                PixelFormat::Rgba,
+                PixelFormat::Rgb,
+                PixelFormat::Gray,
+                PixelFormat::GrayAlpha,
+            ] {
+                let mut got = rgba.clone();
+                convert_in_place(&mut got, fmt);
+                assert_eq!(got, convert(&rgba, fmt), "{n} pixels, {fmt:?}");
+            }
+        }
+    }
 }

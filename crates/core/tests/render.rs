@@ -8,7 +8,8 @@
 )]
 
 use quire_pdf::{
-    Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderOptions,
+    Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderCache,
+    RenderOptions,
 };
 
 fn build(bodies: &[String]) -> Vec<u8> {
@@ -1721,4 +1722,39 @@ fn generated_buttons_and_no_rotate() {
     assert_eq!(px(&upright, 90, 22), [255, 0, 0, 255]);
     assert_eq!(px(&upright, 82, 40), [0, 0, 0, 255]);
     assert_eq!(px(&upright, 77, 50), [255, 255, 255, 255]);
+}
+
+#[test]
+fn render_into_reuses_the_buffer() {
+    // A colour gradient of boxes so every format conversion has work to do.
+    let d = doc(
+        "",
+        "1 0 0 rg 0 0 30 50 re f 0 0.5 1 rg 30 0 30 50 re f 0.2 0.9 0.1 rg 60 10 33 21 re f",
+        &[],
+    );
+    let mut cache = RenderCache::new();
+    let mut buf = Vec::new();
+    let mut ptr = None;
+    for (format, transparent) in [
+        (PixelFormat::Rgba, false),
+        (PixelFormat::Rgb, false),
+        (PixelFormat::Gray, false),
+        (PixelFormat::GrayAlpha, true),
+        (PixelFormat::Rgba, true),
+        (PixelFormat::Rgb, false),
+    ] {
+        let mut o = RenderOptions::default();
+        o.scale = 1.37;
+        o.format = format;
+        o.transparent = transparent;
+        let l = d.render_page_into(0, &o, &mut cache, &mut buf).unwrap();
+        let want = d.render_page(0, &o).unwrap();
+        assert_eq!(
+            (l.width, l.height, l.stride, l.format),
+            (want.width, want.height, want.stride, want.format)
+        );
+        assert_eq!(buf, want.data, "{format:?}");
+        // The canvas is allocated by the first render and reused after.
+        assert_eq!(*ptr.get_or_insert(buf.as_ptr()), buf.as_ptr());
+    }
 }

@@ -11,8 +11,13 @@ import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue 
 export { PdfName, PdfString, PdfRef, PdfStream };
 
 let ready = false;
-/** @internal Called by the entry points once the WASM module is initialised. */
-export function markReady() { ready = true; }
+/** The instance's `WebAssembly.Memory`, for reading pixels in place (D159). */
+let wasmMemory;
+/**
+ * @internal Called by the entry points once the WASM module is initialised,
+ * with the instance's exports.
+ */
+export function markReady(exports) { ready = true; wasmMemory = exports.memory; }
 
 export class QuireError extends Error {
   constructor(code, message, objId, offset) {
@@ -292,6 +297,12 @@ function imagesArgs(images, opts) {
   return [data, new Uint32Array(parts.map((p) => p.length)), pw, ph, margin, dpi, strict, limits];
 }
 
+/** `len` bytes at `at` in engine memory, as a view (no copy). */
+function engineBytes(at, len) {
+  // `buffer` is fetched each time: growing the memory replaces it.
+  return new Uint8Array(wasmMemory.buffer, at, len);
+}
+
 /** Checked arguments for the engine's renderPage / renderPageImage. */
 function renderArgs(page, opts, usage) {
   if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
@@ -509,6 +520,8 @@ export class Drawing {
 
 export class Pdf {
   #raw;
+  /** Renders so far: a `renderPageView` result is valid while unchanged. */
+  #renders = 0;
   constructor(raw, token) {
     if (token !== TOKEN) throw new TypeError("use Pdf.open or Pdf.merge");
     this.#raw = raw;
@@ -1396,12 +1409,38 @@ export class Pdf {
    * substitutes from `registerFonts`, and output will change.
    */
   renderPage(page, opts = {}) {
+    const p = this.#render(page, opts, "renderPage");
+    // One copy, out of engine memory into an array the caller owns.
+    return { width: p.width, height: p.height, stride: p.stride, format: p.format, data: engineBytes(p.at, p.len).slice() };
+  }
+
+  /**
+   * `renderPage` without copying the pixels (D159): `data` is a view of
+   * them in engine memory. It stays valid until the next `renderPage`,
+   * `renderPageView` or `renderPageImage` of this Pdf, or `free()`; after
+   * that reading `data` throws. Read `data` when you use it rather than
+   * keeping the array across other Quire calls (they can grow engine
+   * memory, which empties arrays taken before). To keep the pixels, copy
+   * them: `data.slice()`, or `target.set(data)` into a buffer you reuse
+   * (an `ImageData`'s, for example). Takes `renderPage`'s options.
+   */
+  renderPageView(page, opts = {}) {
+    const p = this.#render(page, opts, "renderPageView");
+    const n = this.#renders;
+    const view = () => {
+      if (!this.#raw || this.#renders !== n) throw new QuireError("stale", "these pixels were replaced by a later render of this Pdf, or it was freed");
+      return engineBytes(p.at, p.len);
+    };
+    return { width: p.width, height: p.height, stride: p.stride, format: p.format, get data() { return view(); } };
+  }
+
+  /** Renders into this Pdf's pixel buffer in engine memory (D159). */
+  #render(page, opts, name) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPage takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
-    const out = call(() => r.renderPage(...a));
-    const head = new DataView(out.buffer, out.byteOffset, 12);
-    const w = head.getUint32(0, true), h = head.getUint32(4, true), ch = head.getUint32(8, true);
-    return { width: w, height: h, stride: w * ch, format: a[5], data: out.subarray(12) };
+    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }`);
+    this.#renders++;
+    const [at, len, w, h, ch] = call(() => r.renderPage(...a));
+    return { at, len, width: w, height: h, stride: w * ch, format: a[5] };
   }
 
   /**
@@ -1420,6 +1459,8 @@ export class Pdf {
     const quality = opts.quality ?? 85;
     if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
     if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+    // It draws in the same pixel buffer, so earlier views end here too.
+    this.#renders++;
     const out = call(() => r.renderPageImage(...a, type, quality));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };

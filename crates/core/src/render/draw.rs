@@ -373,13 +373,27 @@ impl DrawDevice {
         background: [f64; 4],
         max_bytes: usize,
     ) -> Result<DrawDevice> {
+        DrawDevice::with_buffer(width, height, base, background, max_bytes, Vec::new())
+    }
+
+    /// [`DrawDevice::new`], drawing into `data`: its contents are replaced
+    /// and its allocation reused when large enough, so a caller rendering
+    /// page after page allocates the canvas once.
+    pub fn with_buffer(
+        width: u32,
+        height: u32,
+        base: Matrix,
+        background: [f64; 4],
+        max_bytes: usize,
+        mut data: Vec<u8>,
+    ) -> Result<DrawDevice> {
         let px = (width as usize).saturating_mul(height as usize);
         let bytes = px.saturating_mul(4);
         if bytes > max_bytes || px == usize::MAX {
             return Err(too_big("the page image", max_bytes));
         }
         let px4 = DrawDevice::backdrop(background);
-        let mut data = Vec::new();
+        data.clear();
         data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
         if px4.iter().all(|b| *b == px4[0]) {

@@ -2,7 +2,7 @@
 
 export type ErrorCode =
   | "syntax" | "xref" | "unsupported" | "encrypted" | "password" | "invalid-argument" | "internal"
-  | "freed" | "not-initialized"
+  | "freed" | "not-initialized" | "stale"
   | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections"}`
   | (string & {}); // strict mode: an escalated warning keeps its warning code
 
@@ -626,6 +626,16 @@ export class Pdf implements Disposable {
    * will change.
    */
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
+  /**
+   * `renderPage` without copying the pixels out of engine memory (D159):
+   * `data` is a view, valid until the next `renderPage`, `renderPageView`
+   * or `renderPageImage` of this Pdf, or `free()`; reading it after that
+   * throws a `QuireError` with code "stale". Read `data` where you use it
+   * instead of keeping the array across other Quire calls (they can grow
+   * engine memory, which empties arrays taken earlier). Copy to keep:
+   * `data.slice()`, or `imageData.data.set(data)` into a buffer you reuse.
+   */
+  renderPageView(page: number, opts?: RenderOptions): RenderedPage;
   /**
    * Render page `page` (0-based) as a PNG (default) or JPEG file (#123).
    * PNG keeps `format`; JPEG is gray or RGB and can't be `transparent`.
