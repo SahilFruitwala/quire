@@ -909,6 +909,80 @@ fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]
     }
 }
 
+/// Undo premultiplication of `rgb` against the matte `m` at alpha `a`
+/// (§11.6.5.3).
+fn unmatte(rgb: &mut [u8; 3], m: [u8; 3], a: u8) {
+    let af = f32::from(a) / 255.0;
+    for (c, m) in rgb.iter_mut().zip(m) {
+        let (cf, mf) = (f32::from(*c), f32::from(m));
+        *c = (mf + (cf - mf) / af).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Whether [`each8`] converts 8-bit pixels of `n` components with `conv`.
+fn takes_bytes(conv: &Conv, n: usize) -> bool {
+    match conv {
+        Conv::Table(t) => n == 1 && t.len() == 256,
+        Conv::Channels(t) => n == 3 && t.iter().all(|c| c.len() == 256),
+        Conv::Space { cache, .. } => !cache.is_empty() && (2..=4).contains(&n),
+    }
+}
+
+/// The colour of each pixel of a row of 8-bit samples, `n` to a pixel,
+/// passed to `f` with its index: what [`Conv::rgb`] gives for the same
+/// samples, read from the bytes. Only where [`takes_bytes`] says so.
+/// `last` remembers the last cached colour across rows.
+// The tables are `[_; 256]` indexed by a byte: in bounds.
+#[allow(clippy::indexing_slicing)]
+#[inline]
+fn each8(
+    conv: &mut Conv,
+    cs: &ColourSpace,
+    row: &[u8],
+    n: usize,
+    last: &mut (u64, [u8; 3]),
+    mut f: impl FnMut(usize, [u8; 3]),
+) {
+    match conv {
+        Conv::Table(t) => {
+            let Some(t) = t.as_slice().as_array::<256>() else {
+                return;
+            };
+            for (x, v) in row.iter().enumerate() {
+                f(x, t[usize::from(*v)]);
+            }
+        }
+        Conv::Channels([tr, tg, tb]) => {
+            let (Some(tr), Some(tg), Some(tb)) = (
+                tr.as_slice().as_array::<256>(),
+                tg.as_slice().as_array::<256>(),
+                tb.as_slice().as_array::<256>(),
+            ) else {
+                return;
+            };
+            for (x, [r, g, b]) in row.as_chunks::<3>().0.iter().enumerate() {
+                f(
+                    x,
+                    [
+                        tr[usize::from(*r)],
+                        tg[usize::from(*g)],
+                        tb[usize::from(*b)],
+                    ],
+                );
+            }
+        }
+        Conv::Space { .. } => {
+            for (x, p) in row.chunks_exact(n.max(1)).enumerate() {
+                let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+                if key != last.0 {
+                    *last = (key, conv.rgb8(cs, p, key));
+                }
+                f(x, last.1);
+            }
+        }
+    }
+}
+
 /// Box-filter factors for a `w × h` image drawn over `fw × fh` device
 /// pixels: powers of two, halving (sizes rounded up) while more than 2
 /// image pixels fall on a device pixel, so the bilinear step that follows
@@ -1291,6 +1365,118 @@ pub(crate) fn load(
             extent,
         });
     }
+    // An unreduced 1-bit stencil: each bit is painted (255) or not (0) by
+    // its decoded value, as the general path below decides it, eight
+    // pixels to a byte (#124, D160).
+    if stencil && bpc == 1 && fx == 1 && fy == 1 && (gw, gh) == (w, h) {
+        let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
+        let paint = [0.0, 1.0].map(|v: f64| if s0 + v * (s1 - s0) < 0.5 { 255u8 } else { 0 });
+        let mut out = Vec::new();
+        let len = w.saturating_mul(h);
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, paint[0]);
+        for (y, dst) in out.chunks_exact_mut(w).enumerate() {
+            let start = y.saturating_mul(row_bytes);
+            let row = smp
+                .data
+                .get(start..start.saturating_add(row_bytes))
+                .unwrap_or_else(|| smp.data.get(start..).unwrap_or_default());
+            // Missing bytes stay 0 samples (the fill above).
+            for (d, byte) in dst.chunks_mut(8).zip(row) {
+                for (j, d) in d.iter_mut().enumerate() {
+                    let bit = byte.checked_shl(u32::try_from(j).unwrap_or(7)).unwrap_or(0) & 0x80;
+                    *d = if bit != 0 { paint[1] } else { paint[0] };
+                }
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
+
+    // Unreduced 8-bit images whose conversion reads bytes (gray and RGB
+    // tables, the colour cache): each pixel straight from its samples
+    // into a pre-sized raster, opaque or under a mask the image's size.
+    // The same bytes as the paths below, without unpacking to `u16` or
+    // the accumulators (#124, D160).
+    let mask = soft.as_ref().or(hard.as_ref());
+    if fx == 1
+        && fy == 1
+        && (gw, gh) == (w, h)
+        && !stencil
+        && bpc == 8
+        && key.is_none()
+        && mask.is_none_or(|p| (p.w, p.h) == (w, h))
+        && takes_bytes(&conv, n)
+    {
+        let mut out = Vec::new();
+        let len = w.saturating_mul(h).saturating_mul(4);
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 255);
+        let row_len = w.saturating_mul(n);
+        let mut padded = Vec::new();
+        let mut last = (u64::MAX, [0u8; 3]);
+        for (y, dst) in out.chunks_exact_mut(w.saturating_mul(4)).enumerate() {
+            let start = y.saturating_mul(row_bytes);
+            let mut row = smp
+                .data
+                .get(start..start.saturating_add(row_len))
+                .unwrap_or_default();
+            if row.len() < row_len {
+                // Missing data is 0, as `unpack` reads it.
+                padded.clear();
+                padded.extend_from_slice(smp.data.get(start..).unwrap_or_default());
+                padded.resize(row_len, 0);
+                row = &padded;
+            }
+            let dst = dst.as_chunks_mut::<4>().0;
+            match mask {
+                None => each8(&mut conv, &cs, row, n, &mut last, |x, [r, g, b]| {
+                    if let Some(d) = dst.get_mut(x) {
+                        *d = [r, g, b, 255];
+                    }
+                }),
+                Some(p) => {
+                    let alpha =
+                        p.a.get(y.saturating_mul(w)..y.saturating_add(1).saturating_mul(w))
+                            .unwrap_or_default();
+                    each8(&mut conv, &cs, row, n, &mut last, |x, mut rgb| {
+                        let (Some(d), a) = (dst.get_mut(x), alpha.get(x).copied().unwrap_or(255))
+                        else {
+                            return;
+                        };
+                        if a == 0 {
+                            *d = [0; 4];
+                            return;
+                        }
+                        if let Some(m) = matte
+                            && a < 255
+                        {
+                            unmatte(&mut rgb, m, a);
+                        }
+                        let a32 = u32::from(a);
+                        let pre = |v: u8| {
+                            (u32::from(v).saturating_mul(a32).saturating_add(127) / 255) as u8
+                        };
+                        *d = [pre(rgb[0]), pre(rgb[1]), pre(rgb[2]), a];
+                    });
+                }
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;
@@ -1390,12 +1576,7 @@ pub(crate) fn load(
             if let Some(m) = matte
                 && a < 255
             {
-                // Undo premultiplication against the matte (§11.6.5.3).
-                let af = f32::from(a) / 255.0;
-                for (c, m) in rgb.iter_mut().zip(m) {
-                    let (cf, mf) = (f32::from(*c), f32::from(m));
-                    *c = (mf + (cf - mf) / af).round().clamp(0.0, 255.0) as u8;
-                }
+                unmatte(&mut rgb, m, a);
             }
             let a32 = u32::from(a);
             let at = ox.saturating_mul(4);
