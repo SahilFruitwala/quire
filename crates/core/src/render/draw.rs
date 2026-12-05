@@ -117,43 +117,91 @@ impl Clip {
 }
 
 /// A clip's coverage along one row (D75). A plain rectangle's share of the
-/// row is worked out once, and whole pixels inside it need no lookup; the
-/// values are exactly [`Clip::at`]'s.
+/// row is worked out once, and whole pixels inside it need no lookup; a
+/// mask's row is found once (D158). The values are exactly [`Clip::at`]'s.
 enum RowClip<'a> {
     None,
     Rect {
         sy: f64,
         inside: (i32, i32),
         r: [f64; 4],
+        base: Option<MaskRow<'a>>,
     },
-    Other(&'a Clip),
+    Mask(MaskRow<'a>),
+}
+
+/// One row of a [`Mask`].
+#[derive(Clone, Copy)]
+struct MaskRow<'a> {
+    /// The mask's values from the row's start (empty if it has none).
+    row: &'a [u8],
+    x0: i32,
+    /// Where the row ends: `x0` when the row is outside the mask.
+    x1: i32,
+    outside: u8,
+}
+
+impl<'a> MaskRow<'a> {
+    fn new(m: &'a Mask, y: i32) -> MaskRow<'a> {
+        let r = m.rect;
+        let dy = usize::try_from(i64::from(y).saturating_sub(i64::from(r.y0))).unwrap_or(0);
+        let in_rows = y >= r.y0 && y < r.y1;
+        MaskRow {
+            row: m
+                .data
+                .get(dy.saturating_mul(r.width())..)
+                .unwrap_or_default(),
+            x0: r.x0,
+            x1: if in_rows { r.x1 } else { r.x0 },
+            outside: m.outside,
+        }
+    }
+
+    /// [`Mask::at`] on this row.
+    fn at(&self, x: i32) -> u8 {
+        if x < self.x0 || x >= self.x1 {
+            return self.outside;
+        }
+        let dx = usize::try_from(i64::from(x).saturating_sub(i64::from(self.x0))).unwrap_or(0);
+        self.row.get(dx).copied().unwrap_or(0)
+    }
 }
 
 impl<'a> RowClip<'a> {
     fn new(clip: Option<&'a Clip>, y: i32) -> RowClip<'a> {
         match clip {
             None => RowClip::None,
-            Some(Clip::Rect { r, base: None, .. }) => RowClip::Rect {
+            Some(Clip::Rect { r, base, .. }) => RowClip::Rect {
                 sy: span(y, r[1], r[3]),
                 inside: (r[0].ceil() as i32, r[2].floor() as i32),
                 r: *r,
+                base: base.as_deref().map(|m| MaskRow::new(m, y)),
             },
-            Some(c) => RowClip::Other(c),
+            Some(Clip::Mask(m)) => RowClip::Mask(MaskRow::new(m, y)),
         }
     }
 
-    fn at(&self, x: i32, y: i32) -> f32 {
+    fn at(&self, x: i32) -> f32 {
         match self {
             RowClip::None => 1.0,
-            RowClip::Rect { sy, inside, r } => {
+            RowClip::Rect {
+                sy,
+                inside,
+                r,
+                base,
+            } => {
                 let sx = if x >= inside.0 && x < inside.1 {
                     1.0
                 } else {
                     span(x, r[0], r[2])
                 };
-                (sx * sy) as f32
+                let c = (sx * sy) as f32;
+                match base {
+                    Some(m) if c > 0.0 => c * f32::from(m.at(x)) / 255.0,
+                    _ => c,
+                }
             }
-            RowClip::Other(c) => c.at(x, y),
+            RowClip::Mask(m) => f32::from(m.at(x)) / 255.0,
         }
     }
 }
@@ -729,6 +777,8 @@ impl DrawDevice {
             xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
             ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
         });
+        // Scratch for `image_row`, kept across rows.
+        let mut cols = Vec::new();
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
             let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
                 return;
@@ -752,15 +802,16 @@ impl DrawDevice {
                     dx: fix(ax),
                     dy: fix(ay),
                 };
+                if clip.is_none() && alpha >= 1.0 {
+                    image_row(tex, row, cov, step, smooth, |_, c| weight(c), &mut cols);
+                    return;
+                }
                 let cover = |i: usize, c: u8| -> u32 {
-                    if clip.is_none() && alpha >= 1.0 {
-                        return weight(c);
-                    }
                     let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                    let a = f32::from(c) / 255.0 * alpha * row_clip.at(x, y);
+                    let a = f32::from(c) / 255.0 * alpha * row_clip.at(x);
                     (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
                 };
-                image_row(tex, row, cov, step, smooth, cover);
+                image_row(tex, row, cov, step, smooth, cover, &mut cols);
                 return;
             }
             for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
@@ -770,7 +821,7 @@ impl DrawDevice {
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 let mut a = f32::from(*c) / 255.0 * alpha;
                 if clip.is_some() {
-                    a *= row_clip.at(x, y);
+                    a *= row_clip.at(x);
                     if a <= 0.0 {
                         continue;
                     }
@@ -1155,8 +1206,6 @@ impl Texels<'_> {
     /// moved half a pixel back to pixel centres), with 8 fractional bits.
     fn bilinear(&self, x: i64, y: i64) -> [u32; 4] {
         let (xi, yi) = (x >> 32, y >> 32);
-        // Weights 0–255 from the top byte of the fraction.
-        let (tx, ty) = (((x >> 24) & 0xff) as u32, ((y >> 24) & 0xff) as u32);
         let inside = xi >= 0 && xi < self.xmax && yi >= 0 && yi < self.ymax;
         let [a, b, c, d] = if inside {
             // Both rows directly, without clamping each pixel.
@@ -1179,54 +1228,255 @@ impl Texels<'_> {
                 self.px(x1, y1),
             ]
         };
-        let mut o = [0u32; 4];
-        for ((((o, a), b), c), d) in o.iter_mut().zip(a).zip(b).zip(c).zip(d) {
-            // top, bot ≤ 255 · 256; v ≤ 255 · 65536.
-            let top = a * (256 - tx) + b * tx;
-            let bot = c * (256 - tx) + d * tx;
-            let v = top * (256 - ty) + bot * ty;
-            *o = (v + 128) >> 8;
-        }
-        o
+        lerp4(a, b, c, d, x, y)
     }
+
+    /// [`Self::bilinear`] where all four pixels are inside the image:
+    /// both rows read directly, two pixels at a time.
+    #[inline(always)]
+    fn bilinear_inside(&self, x: i64, y: i64) -> [u32; 4] {
+        let (xi, yi) = ((x >> 32) as usize, (y >> 32) as usize);
+        let at = (yi * self.w + xi) * 4;
+        let below = at + self.w * 4;
+        let two = |at: usize| self.data.get(at..).and_then(<[u8]>::first_chunk::<8>);
+        let (Some(t), Some(u)) = (two(at), two(below)) else {
+            return [0; 4];
+        };
+        let px = |p: &[u8; 8], k: usize| {
+            let [r, g, b, a, ..] = p
+                .get(k..)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .copied()
+                .unwrap_or([0; 4]);
+            [r, g, b, a].map(u32::from)
+        };
+        lerp4(px(t, 0), px(t, 4), px(u, 0), px(u, 4), x, y)
+    }
+
+    /// Columns `c0..=c1` of the two image rows around `y` (32.32), each
+    /// blended at `y`'s fraction, into `out`. Every pixel read must be
+    /// inside the image (see [`Self::inside_run`]).
+    // Each value ≤ 255 · 256.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn columns(&self, y: i64, c0: i64, c1: i64, out: &mut Vec<[u32; 4]>) {
+        out.clear();
+        let ty = ((y >> 24) & 0xff) as u32;
+        let (Ok(yi), Ok(c0), Ok(c1)) = (
+            usize::try_from(y >> 32),
+            usize::try_from(c0),
+            usize::try_from(c1),
+        ) else {
+            return;
+        };
+        let at = (yi * self.w + c0) * 4;
+        let len = (c1 + 1).saturating_sub(c0) * 4;
+        let (Some(top), Some(bot)) = (
+            self.data.get(at..at + len),
+            self.data.get(at + self.w * 4..at + self.w * 4 + len),
+        ) else {
+            return;
+        };
+        out.extend(
+            top.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bot.as_chunks::<4>().0)
+                .map(|(t, b)| {
+                    let mut o = [0u32; 4];
+                    for ((o, &t), &b) in o.iter_mut().zip(t).zip(b) {
+                        *o = u32::from(t) * (256 - ty) + u32::from(b) * ty;
+                    }
+                    o
+                }),
+        );
+    }
+
+    /// [`Self::nearest`] where the pixel is inside the image.
+    #[inline(always)]
+    fn nearest_inside(&self, x: i64, y: i64) -> [u32; 4] {
+        let (xi, yi) = ((x >> 32) as usize, (y >> 32) as usize);
+        let at = (yi * self.w + xi) * 4;
+        match self.data.get(at..).and_then(<[u8]>::first_chunk::<4>) {
+            Some(&[r, g, b, a]) => [r, g, b, a].map(|v| u32::from(v) << 8),
+            None => [0; 4],
+        }
+    }
+
+    /// The pixels `lo..hi` of a row of `n`, sampled from `step`, whose
+    /// pixel `(x >> 32, y >> 32)` and the `next` pixels after it along
+    /// each axis are all inside the image. Samples move linearly along a
+    /// row, so these are one run; a row whose coordinates could wrap
+    /// around (far outside any real image) has none.
+    fn inside_run(&self, step: Step, n: usize, next: i64) -> (usize, usize) {
+        let (xlim, ylim) = (
+            self.xmax.saturating_sub(next),
+            self.ymax.saturating_sub(next),
+        );
+        let Ok(n64) = i64::try_from(n) else {
+            return (0, 0);
+        };
+        let end = |v: i64, d: i64| d.checked_mul(n64).and_then(|t| v.checked_add(t));
+        // Every row read must be in the data.
+        let rows = usize::try_from(self.ymax.saturating_add(1)).unwrap_or(0);
+        if end(step.x, step.dx).is_none()
+            || end(step.y, step.dy).is_none()
+            || rows.saturating_mul(self.w).saturating_mul(4) > self.data.len()
+        {
+            return (0, 0);
+        }
+        let ok = |i: usize| {
+            let (x, y) = step.at(i);
+            let (x, y) = (x >> 32, y >> 32);
+            x >= 0 && x <= xlim && y >= 0 && y <= ylim
+        };
+        let lo = (0..n).find(|&i| ok(i)).unwrap_or(n);
+        let hi = (lo..n).rev().find(|&i| ok(i)).map_or(lo, |i| i + 1);
+        (lo, hi)
+    }
+}
+
+/// Between two columns of [`Texels::columns`] at the fraction of `x`
+/// (32.32), with 8 fractional bits: [`lerp4`] blending the other way round.
+// a, b ≤ 255 · 256; v ≤ 255 · 65536.
+#[allow(clippy::arithmetic_side_effects)]
+#[inline(always)]
+fn lerp2(a: [u32; 4], b: [u32; 4], x: i64) -> [u32; 4] {
+    let tx = ((x >> 24) & 0xff) as u32;
+    let mut o = [0u32; 4];
+    for ((o, a), b) in o.iter_mut().zip(a).zip(b) {
+        *o = (a * (256 - tx) + b * tx + 128) >> 8;
+    }
+    o
+}
+
+/// Bilinear between pixels `a` `b` (top) and `c` `d` (below) at the
+/// fractions of `(x, y)` (32.32), with 8 fractional bits.
+// top, bot ≤ 255 · 256; v ≤ 255 · 65536.
+#[allow(clippy::arithmetic_side_effects)]
+#[inline(always)]
+fn lerp4(a: [u32; 4], b: [u32; 4], c: [u32; 4], d: [u32; 4], x: i64, y: i64) -> [u32; 4] {
+    // Weights 0–255 from the top byte of the fraction.
+    let (tx, ty) = (((x >> 24) & 0xff) as u32, ((y >> 24) & 0xff) as u32);
+    let mut o = [0u32; 4];
+    for ((((o, a), b), c), d) in o.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        let top = a * (256 - tx) + b * tx;
+        let bot = c * (256 - tx) + d * tx;
+        let v = top * (256 - ty) + bot * ty;
+        *o = (v + 128) >> 8;
+    }
+    o
+}
+
+impl Step {
+    /// The sample for pixel `i` of the row: `i` steps on, wrapping as
+    /// stepping one at a time would.
+    #[allow(clippy::cast_possible_wrap)]
+    fn at(self, i: usize) -> (i64, i64) {
+        let i = i as i64;
+        (
+            self.x.wrapping_add(self.dx.wrapping_mul(i)),
+            self.y.wrapping_add(self.dy.wrapping_mul(i)),
+        )
+    }
+}
+
+/// `x / 255` for any `x`, as a multiply and shift (exact for all `u32`).
+#[allow(clippy::arithmetic_side_effects)]
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    ((u64::from(x) * 0x8080_8081) >> 39) as u32
 }
 
 /// Draw one row of an image (D76): pixel `i` covers `cov[i]`, weighed by
 /// `cover` (0–256, with alpha and clip), and samples the image at `step`
 /// advanced `i` times. Integer throughout; within one level of the
-/// floating-point path.
-// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
-// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
-#[allow(clippy::arithmetic_side_effects)]
+/// floating-point path. The row is drawn in three runs (D158): pixels whose
+/// samples need clamping to the image's edges, those that don't, and the
+/// rest, each with the sampling and the coverage chosen once.
 fn image_row(
     tex: &Texels<'_>,
     row: &mut [u8],
     cov: &[u8],
-    mut step: Step,
+    step: Step,
     smooth: bool,
     cover: impl Fn(usize, u8) -> u32,
+    cols: &mut Vec<[u32; 4]>,
+) {
+    let px = row.as_chunks_mut::<4>().0;
+    let n = px.len().min(cov.len());
+    let (px, cov) = (
+        px.get_mut(..n).unwrap_or_default(),
+        cov.get(..n).unwrap_or_default(),
+    );
+    let (lo, hi) = tex.inside_run(step, n, i64::from(smooth));
+    let (px, inner) = px.split_at_mut(lo);
+    let (inner, after) = inner.split_at_mut(hi.saturating_sub(lo));
+    let (cov, cin) = cov.split_at(lo);
+    let (cin, cafter) = cin.split_at(hi.saturating_sub(lo));
+    if smooth {
+        image_run(px, cov, 0, step, &cover, |x, y| tex.bilinear(x, y));
+        // Along an unrotated row every sample is between the same two image
+        // rows, at the same fraction: blend those rows once per column, and
+        // each pixel between two columns. Bilinear is the same either way
+        // round, exactly, as nothing is rounded until the end. Not where
+        // the image is reduced by more than two, which would blend columns
+        // no pixel uses.
+        if step.dy == 0 && hi > lo && step.dx.unsigned_abs() <= 2 << 32 {
+            let (xa, y) = step.at(lo);
+            let xb = step.at(hi.saturating_sub(1)).0;
+            let (c0, c1) = ((xa.min(xb) >> 32), (xa.max(xb) >> 32).saturating_add(1));
+            tex.columns(y, c0, c1, cols);
+            image_run(inner, cin, lo, step, &cover, |x, _| {
+                let at = usize::try_from((x >> 32).saturating_sub(c0)).unwrap_or(usize::MAX);
+                match cols.get(at..).and_then(<[[u32; 4]]>::first_chunk::<2>) {
+                    Some(&[a, b]) => lerp2(a, b, x),
+                    None => [0; 4],
+                }
+            });
+        } else {
+            image_run(inner, cin, lo, step, &cover, |x, y| {
+                tex.bilinear_inside(x, y)
+            });
+        }
+        image_run(after, cafter, hi, step, &cover, |x, y| tex.bilinear(x, y));
+    } else {
+        image_run(px, cov, 0, step, &cover, |x, y| tex.nearest(x, y));
+        image_run(inner, cin, lo, step, &cover, |x, y| {
+            tex.nearest_inside(x, y)
+        });
+        image_run(after, cafter, hi, step, &cover, |x, y| tex.nearest(x, y));
+    }
+}
+
+/// Draw pixels `first..` of a row from `sample` (see [`image_row`]).
+// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
+// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+#[inline(always)]
+fn image_run(
+    px: &mut [[u8; 4]],
+    cov: &[u8],
+    first: usize,
+    step: Step,
+    cover: &impl Fn(usize, u8) -> u32,
+    sample: impl Fn(i64, i64) -> [u32; 4],
 ) {
     const OPAQUE: u32 = 255 << 8;
-    for (i, (d, &c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
-        let (x, y) = (step.x, step.y);
-        step.x = step.x.wrapping_add(step.dx);
-        step.y = step.y.wrapping_add(step.dy);
+    let (mut x, mut y) = step.at(first);
+    for (i, (d, &c)) in px.iter_mut().zip(cov).enumerate() {
+        let (sx, sy) = (x, y);
+        x = x.wrapping_add(step.dx);
+        y = y.wrapping_add(step.dy);
         if c == 0 {
             continue;
         }
-        let ka = cover(i, c);
+        let ka = cover(first + i, c);
         if ka == 0 {
             continue;
         }
-        let s = if smooth {
-            tex.bilinear(x, y)
-        } else {
-            tex.nearest(x, y)
-        };
+        let s = sample(sx, sy);
         if ka == 256 && s[3] == OPAQUE {
-            for (d, s) in d.iter_mut().zip(s) {
-                *d = ((s + 128) >> 8) as u8;
-            }
+            *d = s.map(|s| ((s + 128) >> 8) as u8);
             continue;
         }
         // Source and what's left of the destination, in 65536ths of a level.
@@ -1236,7 +1486,7 @@ fn image_row(
         }
         let inv = (255 << 16) - src[3].min(255 << 16);
         for (d, src) in d.iter_mut().zip(src) {
-            let v = (src + u32::from(*d) * inv / 255 + 32768) >> 16;
+            let v = (src + div255(u32::from(*d) * inv) + 32768) >> 16;
             *d = v.min(255) as u8;
         }
     }
@@ -1384,7 +1634,7 @@ fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>)
             let x = area.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
             let mut a = *alpha;
             if clip.is_some() {
-                a *= row_clip.at(x, y);
+                a *= row_clip.at(x);
                 if a <= 0.0 {
                     continue;
                 }
@@ -2001,7 +2251,15 @@ mod tests {
                 dx: fix(dx),
                 dy: fix(dy),
             };
-            image_row(&tex, &mut got, &cov, step, smooth, |_, c| weight(c));
+            image_row(
+                &tex,
+                &mut got,
+                &cov,
+                step,
+                smooth,
+                |_, c| weight(c),
+                &mut Vec::new(),
+            );
             for i in 0..n {
                 let mut want: [u8; 4] = base[i * 4..i * 4 + 4].try_into().unwrap();
                 let (px, py) = (x + dx * i as f64, y + dy * i as f64);
@@ -2059,7 +2317,15 @@ mod tests {
                 dx: fix(ax),
                 dy: 0,
             };
-            image_row(&tex, &mut got, &vec![255; n], step, false, |_, c| weight(c));
+            image_row(
+                &tex,
+                &mut got,
+                &vec![255; n],
+                step,
+                false,
+                |_, c| weight(c),
+                &mut Vec::new(),
+            );
             for i in 0..n {
                 let x = ax * (i as f64 + 0.5) + cx;
                 let want = data[((x - TIE_EPS).floor() as usize).min(w - 1) * 4];
@@ -2087,7 +2353,15 @@ mod tests {
             dx: fix(1.0),
             dy: 0,
         };
-        image_row(&tex, &mut row, &[255; 4], step, false, |_, c| weight(c));
+        image_row(
+            &tex,
+            &mut row,
+            &[255; 4],
+            step,
+            false,
+            |_, c| weight(c),
+            &mut Vec::new(),
+        );
         assert_eq!(row, data[32..48]);
     }
 }

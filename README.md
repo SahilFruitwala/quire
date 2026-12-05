@@ -5,6 +5,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 - **Small:** the WASM binary stays under a hard 2.5 MiB gate (`scripts/build-wasm.sh` fails above it).
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
+- **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
 - **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
 
 ## What it does

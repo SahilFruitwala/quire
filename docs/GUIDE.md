@@ -35,6 +35,8 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 ## Setup: Node and browsers
 
+The core module uses WebAssembly SIMD (D158), which every current browser has (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4. Where it is missing, the module fails to load.
+
 **Node** loads the WASM synchronously, so there is nothing to initialise:
 
 ```js
