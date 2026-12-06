@@ -2411,4 +2411,14 @@ Decided 2026-12-06, at the owner's go-ahead. Follows D158, whose WASM profile le
 - **Pixels:** byte-identical against v1.30.0 on all 2,573 pages compared (1,228 files of tiers A + B + C, pages 1–3) at 1.5× and 0.25×. New tests: `add_masked` against `add_masked_any` (1–5 components, block widths 1–5, repeated pixels, short rows and masks), and a 128 × 64 image under a 512 × 256 soft mask, drawn reduced, matching the same image expanded to the mask's size.
 - **Result:** native, D158's 8 pages: `image::load` 11.67 → 6.88 billion instructions (−41%), the whole render 21.26 → 16.76 billion (−21%). WASM against D158 (median of 9, builds interleaved, each build twice to show the noise): the first 40 tier-C files with images, page 1, about −8% at 1.5× (the copies of D158 differed by 3.6%), with no change at 0.25× (+0.6%); D155's 12 pages −12% at 1.5× and −26% at 0.25×. Single pages that looked slower in the 40-file runs (0000018, 0000053) are within ±1% when timed alone.
 - **Size:** WASM core 2,522,371 → 2,528,178 bytes (+5,807), 93,262 under D130's 2.5 MiB.
+- **Full corpus, D158 + D159 together** (quire-bench `render-quire.mjs`, tiers A + B + C, pages 1–3, median of 3, v1.30.0 and D159 interleaved with MuPDF 1.28.6, Node 22; quire-bench `results/render-quire-d159.json`; 1,239 files every engine renders). Quire's time per file as a geomean of MuPDF's:
+
+  | | Files | Previews (1.5×) v1.30.0 → D159 | Thumbnails (0.25×) v1.30.0 → D159 |
+  |---|---|---|---|
+  | All | 1,239 | 1.41× → 1.32× | 0.63× → 0.60× |
+  | Tiers A + B | 243 | 2.07× → 2.00× | 0.42× → 0.41× |
+  | Tier C, image pages | 693 | 1.31× → 1.18× | 0.78× → 0.73× |
+  | Tier C, no images | 303 | 1.24× → 1.22× | 0.55× → 0.53× |
+
+  Previews total 76.0 → 68.0 s (MuPDF 61.2 s). The gain is on image pages; pages without images barely move. Tiers A + B look worst but are small files, 0.2 s behind in total: per-file fixed cost, not drawing. The rest of the gap is spread out: at 1.5× Quire is slower on 945 of 1,247 files, losing 17.8 s on them, of which the 20 worst are 4.1 s and none more than 0.4 s (all tier-C image files, led by 0000302, 0000509, 0000943 and 0000319, several of them D155's). The preview goal (#124) is still not met.
 - **What's left** on D155's pages, in a WASM profile (1.5×): `load_image` 35.5% (decoding 10.6% of it), transparency groups (`end_group`) 13.7%, drawing images 13.2%, shadings 12%.
