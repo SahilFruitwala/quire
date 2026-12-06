@@ -58,6 +58,41 @@ pub(super) struct Plan {
     class_map: Option<Object>,
 }
 
+/// A source's parent tree: its index's, or read for one merge.
+enum Tree {
+    Shared(Arc<Index>),
+    Own(BTreeMap<i64, Object>),
+}
+
+impl Tree {
+    fn get(&self, k: i64) -> Option<&Object> {
+        match self {
+            Tree::Shared(ix) => ix.parent_tree.get(&k),
+            Tree::Own(m) => m.get(&k),
+        }
+    }
+}
+
+/// New parent-tree keys for the XObjects an input's pages use (their own
+/// `/StructParent` or `/StructParents`), given as the copier meets them.
+pub(crate) struct XKeys {
+    tree: Tree,
+    next: i64,
+    /// (new key, source parent-tree value) to copy.
+    entries: Vec<(i64, Object)>,
+}
+
+impl XKeys {
+    /// The new key for source key `k`; `None` when the tree has no entry.
+    pub(crate) fn add(&mut self, k: i64) -> Option<i64> {
+        let v = self.tree.get(k)?.clone();
+        let nk = self.next;
+        self.next = self.next.saturating_add(1);
+        self.entries.push((nk, v));
+        Some(nk)
+    }
+}
+
 fn is_elem(d: &Dict) -> bool {
     d.get(b"S").is_some()
         && !matches!(
@@ -113,7 +148,7 @@ pub(crate) struct Index {
     pages: BTreeMap<ObjId, Vec<ObjId>>,
     /// Elements that the pruner may keep as weak (content-free) when none
     /// of their pages is kept: those with an empty `/K`, or whose `/K` is
-    /// one such element. Others are dropped then.
+    /// one such element or an array of them. Others are dropped then.
     weak: BTreeSet<ObjId>,
     /// `pages` and `weak` as one list sorted by id, for one binary search
     /// per lookup (the pruner checks every kid of every kept element).
@@ -265,10 +300,14 @@ impl Index {
             _ => {}
         }
         self.walk(src, &k, depth.saturating_add(1), busy, acc);
-        match &k {
+        let weak = |x: &Object| match x {
             Object::Ref(id) => self.weak.contains(id),
-            Object::Dict(c) if is_elem(c) => true,
+            Object::Dict(c) => is_elem(c),
             _ => false,
+        };
+        match &k {
+            Object::Array(a) => a.iter().all(weak),
+            k => weak(k),
         }
     }
 }
@@ -280,6 +319,9 @@ struct Pruner<'a> {
     memo: BTreeMap<ObjId, Option<bool>>,
     overrides: BTreeMap<ObjId, Object>,
     index: Option<&'a Index>,
+    /// Annotations on kept pages that merge drops (links to pages not in
+    /// the output, widgets without their form): their `/OBJR`s go too.
+    dropped_annots: &'a BTreeSet<ObjId>,
 }
 
 impl Pruner<'_> {
@@ -289,6 +331,16 @@ impl Pruner<'_> {
 
     fn own_pg(d: &Dict, pg: Option<ObjId>) -> Option<ObjId> {
         d.get(b"Pg").and_then(Object::as_ref_id).or(pg)
+    }
+
+    /// Whether a marked-content or object reference is kept: its page is,
+    /// and for an `/OBJR`, its object isn't an annotation merge drops.
+    fn keeps_ref(&self, d: &Dict, pg: Option<ObjId>) -> bool {
+        self.page_kept(Self::own_pg(d, pg))
+            && !d
+                .get(b"Obj")
+                .and_then(Object::as_ref_id)
+                .is_some_and(|o| self.dropped_annots.contains(&o))
     }
 
     /// Pruned value of a `/K` entry (source terms) and whether it holds
@@ -307,10 +359,13 @@ impl Pruner<'_> {
                     .filter_map(|x| self.value(x, pg, depth.saturating_add(1)))
                     .collect();
                 let strong = kept.iter().any(|(_, s)| *s);
-                strong.then(|| {
+                // Kids all without content (a row of empty cells) keep
+                // the array as weak; a kid dropped with its page drops it.
+                let weak = !kept.is_empty() && kept.len() == a.len();
+                (strong || weak).then(|| {
                     (
                         Object::Array(kept.into_iter().map(|(o, _)| o).collect()),
-                        true,
+                        strong,
                     )
                 })
             }
@@ -343,16 +398,13 @@ impl Pruner<'_> {
                     self.overrides.insert(*id, Object::Dict(pruned));
                     Some((v.clone(), strong))
                 } else {
-                    self.page_kept(Self::own_pg(&d, pg))
-                        .then(|| (v.clone(), true))
+                    self.keeps_ref(&d, pg).then(|| (v.clone(), true))
                 }
             }
             Object::Dict(d) if is_elem(d) => {
                 self.elem(d, pg, depth).map(|(d, s)| (Object::Dict(d), s))
             }
-            Object::Dict(d) => self
-                .page_kept(Self::own_pg(d, pg))
-                .then(|| (v.clone(), true)),
+            Object::Dict(d) => self.keeps_ref(d, pg).then(|| (v.clone(), true)),
             _ => None,
         }
     }
@@ -427,6 +479,19 @@ pub(super) fn plan(
     }
     let mut kept_pages: BTreeSet<ObjId> = BTreeSet::new();
     kept_pages.extend(first.keys().copied());
+    let mut dropped_annots: BTreeSet<ObjId> = BTreeSet::new();
+    for page in selected {
+        if let Ok(Object::Array(annots)) = src.get_key(&page.dict, b"Annots") {
+            for a in annots {
+                if let Object::Ref(aid) = a
+                    && let Ok(Object::Dict(ad)) = src.get(*aid)
+                    && copier.drops_annot(ad).is_some()
+                {
+                    dropped_annots.insert(*aid);
+                }
+            }
+        }
+    }
     let index = Index::get(src);
     let mut p = Pruner {
         src,
@@ -434,6 +499,7 @@ pub(super) fn plan(
         memo: BTreeMap::new(),
         overrides: BTreeMap::new(),
         index: index.as_deref(),
+        dropped_annots: &dropped_annots,
     };
     let kids = match root.get(b"K") {
         Some(k) => {
@@ -475,16 +541,13 @@ pub(super) fn plan(
     copier.map.insert(root_ref, out_root);
 
     // New parent-tree keys for kept pages and their annotations.
-    let read;
-    let tree = match &index {
-        Some(ix) => &ix.parent_tree,
-        None => {
-            read = root
-                .get(b"ParentTree")
+    let tree = match index {
+        Some(ix) => Tree::Shared(ix),
+        None => Tree::Own(
+            root.get(b"ParentTree")
                 .map(|t| num_tree(src, t))
-                .unwrap_or_default();
-            &read
-        }
+                .unwrap_or_default(),
+        ),
     };
     let mut entries = Vec::new();
     let mut page_keys = BTreeMap::new();
@@ -502,7 +565,7 @@ pub(super) fn plan(
             continue;
         }
         if let Some(Object::Integer(k)) = page.dict.get(b"StructParents")
-            && let Some(v) = tree.get(k)
+            && let Some(v) = tree.get(*k)
         {
             let nk = next(acc);
             page_keys.insert(*new_id, nk);
@@ -515,8 +578,9 @@ pub(super) fn plan(
             if let Object::Ref(aid) = a
                 && let Ok(Object::Dict(ad)) = src.get(*aid)
                 && let Some(Object::Integer(k)) = ad.get(b"StructParent")
-                && let Some(v) = tree.get(k)
+                && let Some(v) = tree.get(*k)
                 && !copier.struct_parent.contains_key(aid)
+                && !dropped_annots.contains(aid)
             {
                 let nk = next(acc);
                 copier.struct_parent.insert(*aid, nk);
@@ -524,6 +588,12 @@ pub(super) fn plan(
             }
         }
     }
+    // XObjects get theirs as they are copied.
+    copier.xkeys = Some(XKeys {
+        tree,
+        next: acc.next_key,
+        entries: Vec::new(),
+    });
     Ok(Some(Plan {
         kids,
         entries,
@@ -563,6 +633,21 @@ pub(super) fn collect(
         None => None,
     };
     copier.drain(out)?;
+    // Entries of the XObjects copied so far (with the pages, or reached
+    // only from the tree).
+    while let Some(xk) = copier.xkeys.as_mut() {
+        let pending = std::mem::take(&mut xk.entries);
+        if pending.is_empty() {
+            acc.next_key = xk.next;
+            copier.xkeys = None;
+            break;
+        }
+        for (k, v) in &pending {
+            let c = copier.copy(v, out)?;
+            acc.parent_tree.push((*k, c));
+        }
+        copier.drain(out)?;
+    }
     let new: Vec<ObjId> = copier
         .map
         .keys()
@@ -603,19 +688,24 @@ pub(super) fn finish(acc: Acc, out: &mut Document) -> Result<Vec<(Name, Object)>
         Object::Name(Name::from("StructTreeRoot")),
     );
     d.insert(Name::from("K"), Object::Array(acc.kids));
-    let mut nums = Vec::with_capacity(acc.parent_tree.len().saturating_mul(2));
-    for (k, v) in acc.parent_tree {
-        nums.push(Object::Integer(k));
-        nums.push(v);
+    // No parent tree when it would be empty: inputs without one (against
+    // the spec, but common) are then read by walking the tree, which an
+    // empty one would stop (pdf.js does).
+    if !acc.parent_tree.is_empty() {
+        let mut nums = Vec::with_capacity(acc.parent_tree.len().saturating_mul(2));
+        for (k, v) in acc.parent_tree {
+            nums.push(Object::Integer(k));
+            nums.push(v);
+        }
+        let mut pt = Dict::new();
+        pt.insert(Name::from("Nums"), Object::Array(nums));
+        let pt = out.add(Object::Dict(pt))?;
+        d.insert(Name::from("ParentTree"), Object::Ref(pt));
+        d.insert(
+            Name::from("ParentTreeNextKey"),
+            Object::Integer(acc.next_key),
+        );
     }
-    let mut pt = Dict::new();
-    pt.insert(Name::from("Nums"), Object::Array(nums));
-    let pt = out.add(Object::Dict(pt))?;
-    d.insert(Name::from("ParentTree"), Object::Ref(pt));
-    d.insert(
-        Name::from("ParentTreeNextKey"),
-        Object::Integer(acc.next_key),
-    );
     if let Some(m) = acc.role_map {
         d.insert(Name::from("RoleMap"), Object::Dict(m));
     }
