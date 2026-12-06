@@ -1527,6 +1527,49 @@ fn mask_finer_than_its_image() {
 }
 
 #[test]
+fn reduced_mask_finer_than_its_image() {
+    // A 128 × 64 RGB image under a 512 × 256 soft mask, drawn at 100 × 50,
+    // so reduced 4×: each image pixel spans 4 × 4 mask pixels, and must
+    // draw exactly as the same image expanded to the mask's size (D159).
+    let (w, h, k) = (128usize, 64usize, 4usize);
+    let colour = |x: usize, y: usize| [(x * 2) as u8, (y * 4) as u8, ((x ^ y) * 3) as u8];
+    let alpha: Vec<u8> = (0..w * k * h * k)
+        .map(|i| {
+            let (x, y) = (i % (w * k), i / (w * k));
+            if (x / 3 + y / 5) % 4 == 0 {
+                0
+            } else {
+                ((x * 7 + y * 13) % 256) as u8
+            }
+        })
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            w * k,
+            h * k
+        ),
+        &hex(&alpha),
+    );
+    let small: Vec<u8> = (0..w * h).flat_map(|i| colour(i % w, i / w)).collect();
+    let large: Vec<u8> = (0..w * k * h * k)
+        .flat_map(|i| colour(i % (w * k) / k, i / (w * k) / k))
+        .collect();
+    let draw = |iw: usize, ih: usize, data: &[u8]| {
+        let d = image_doc(
+            &format!(
+                "/Width {iw} /Height {ih} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"
+            ),
+            "",
+            data,
+            std::slice::from_ref(&smask),
+        );
+        render(&d).data
+    };
+    assert_eq!(draw(w, h, &small), draw(w * k, h * k, &large));
+}
+
+#[test]
 fn annotation_appearances() {
     // Objects from 5: a square annotation (no `/Subtype` on its form), a
     // widget in state /On whose form is rotated by its `/Matrix`, a widget
