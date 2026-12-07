@@ -1463,6 +1463,63 @@ fn soft_mask_beyond_its_bbox() {
     assert_eq!(px(&p, 95, 5), [255, 255, 255, 255]); // outside the clip
 }
 
+/// A soft mask is drawn only where something is painted through it, and
+/// grown as later painting reaches further (render-speed plan 2.4): every
+/// kind of painting, anywhere, still gets the whole mask. The mask here is
+/// mid gray, so each page must match the same page at constant alpha 0.5,
+/// pixel for pixel.
+#[test]
+fn soft_masks_drawn_where_painted() {
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceGray>>",
+        "0.5 g 0 0 100 50 re f",
+    );
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [60 0 80 50] /Group <</S /Transparency /I true>>",
+        "1 0 0 rg 60 0 20 50 re f",
+    );
+    let shading = "<</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                   /Function <</FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1>>>>";
+    let d = |gs: &str, content: &str| {
+        doc(
+            &format!(
+                "/Resources <</ExtGState <</GS0 <<{gs}>>>> /XObject <</F 6 0 R>> /Shading <</Sh 7 0 R>>>>"
+            ),
+            content,
+            &[mask.clone(), form.clone(), shading.to_string()],
+        )
+    };
+    let same = |content: &str| {
+        let masked = render(&d("/SMask <</S /Luminosity /G 5 0 R>>", content));
+        let halved = render(&d("/ca 0.5 /CA 0.5", content));
+        let worst = masked
+            .data
+            .iter()
+            .zip(&halved.data)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(2), "{content}: off by {worst:?}");
+        // Something was painted.
+        assert!(halved.data.iter().any(|v| *v < 250), "{content}");
+    };
+    // Fills far apart: the second needs more than the first drew.
+    same("/GS0 gs 1 0 0 rg 2 2 6 6 re f 90 40 6 6 re f 40 20 4 4 re f");
+    // A wide stroke reaches beyond its points; a miter further.
+    same("/GS0 gs 1 0 0 RG 12 w 50 10 m 50 40 l S");
+    same("/GS0 gs 1 0 0 RG 6 w 10 M 20 10 m 50 30 l 80 10 l S");
+    // The mask set under a narrow clip, then used again under a wider one.
+    same(
+        "q 0 0 20 50 re W n /GS0 gs 1 0 0 rg 0 0 100 50 re f Q \
+         q /GS0 gs 0 0 1 rg 30 0 70 50 re f Q",
+    );
+    // A transparency group, composited through the mask.
+    same("/GS0 gs 1 0 0 rg 2 2 4 4 re f /F Do");
+    // An image, a shading over the clip, and a non-rectangular clip.
+    same("/GS0 gs q 20 0 0 20 5 5 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \u{ff}\0\0 EI Q");
+    same("/GS0 gs q 1 0 0 rg 2 2 4 4 re f Q /Sh sh");
+    same("/GS0 gs 1 0 0 rg 2 2 4 4 re f 60 10 m 95 10 l 77 45 l h W n 0 0 100 50 re f");
+}
+
 /// Groups one after another reuse a layer buffer: a later, smaller group
 /// shows none of the earlier one's pixels, inside or outside its bounds.
 #[test]
