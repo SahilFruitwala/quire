@@ -1782,15 +1782,18 @@ impl RawPdf {
             transparent,
             annotations,
         )?;
+        // The pixels are drawn and converted with room for the header in
+        // front, so it is written in place: no reallocation or move of
+        // the pixels to insert it.
         let p = self
             .doc
-            .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
+            .render_page_prefixed(page as usize, &o, &mut self.render.borrow_mut(), 12)
             .map_err(js_err)?;
         let channels = u32::try_from(p.format.channels()).unwrap_or(4);
-        // Prepend in place (one memmove) rather than copying into a new
-        // buffer.
         let mut out = p.data;
-        out.splice(0..0, header(p.width, p.height, channels));
+        if let Some(head) = out.get_mut(..12) {
+            head.copy_from_slice(&header(p.width, p.height, channels));
+        }
         Ok(out)
     }
 
