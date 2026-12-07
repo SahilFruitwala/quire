@@ -375,6 +375,20 @@ impl Document {
         opts: &RenderOptions,
         cache: &mut RenderCache,
     ) -> Result<Pixmap> {
+        self.render_page_prefixed(index, opts, cache, 0)
+    }
+
+    /// [`Document::render_page_with`], with `prefix` zero bytes in front
+    /// of the pixels in [`Pixmap::data`] for the caller to fill (the WASM
+    /// binding's 12-byte header). The pixels are laid out in that buffer
+    /// as they're drawn, so no copy of them is made to get there.
+    pub fn render_page_prefixed(
+        &self,
+        index: usize,
+        opts: &RenderOptions,
+        cache: &mut RenderCache,
+        prefix: usize,
+    ) -> Result<Pixmap> {
         let _op = self.operation();
         let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
         if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
@@ -425,7 +439,7 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
-        let mut dev = draw::DrawDevice::new(pw, ph, base, bg, opts.max_bytes)?;
+        let mut dev = draw::DrawDevice::with_headroom(pw, ph, base, bg, opts.max_bytes, prefix)?;
         dev.glyphs = std::mem::take(&mut cache.glyphs);
         let run = interp::run_page(
             self,
@@ -445,10 +459,7 @@ impl Document {
             draw::unpremultiply(&mut rgba);
         }
         let channels = opts.format.channels();
-        let data = match opts.format {
-            PixelFormat::Rgba => rgba,
-            fmt => convert(&rgba, fmt, channels),
-        };
+        let data = convert(rgba, opts.format, prefix);
         Ok(Pixmap {
             width: pw,
             height: ph,
@@ -459,21 +470,88 @@ impl Document {
     }
 }
 
-/// RGBA → another format.
-fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((rgba.len() / 4).saturating_mul(channels));
-    for px in rgba.as_chunks::<4>().0 {
-        let [r, g, b, a] = [0, 1, 2, 3].map(|i| px.get(i).copied().unwrap_or(0));
-        let gray =
-            || (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5) as u8;
-        match fmt {
-            PixelFormat::Rgb => out.extend_from_slice(&[r, g, b]),
-            PixelFormat::Gray => out.push(gray()),
-            PixelFormat::GrayAlpha => out.extend_from_slice(&[gray(), a]),
-            PixelFormat::Rgba => out.extend_from_slice(&[r, g, b, a]),
+/// RGBA → `fmt`, in place, after `prefix` zero bytes. Each pixel is
+/// written no later in the buffer than it was read, so one pass compacts
+/// it: past the first few pixels, which are set aside first, the bytes
+/// written so far end before the next block read, and blocks double in
+/// size, so each is a plain loop over two separate slices.
+// Offsets are within the canvas buffer, so they can't overflow.
+#[allow(clippy::arithmetic_side_effects)]
+fn convert(mut data: Vec<u8>, fmt: PixelFormat, prefix: usize) -> Vec<u8> {
+    let c = fmt.channels();
+    if c >= 4 {
+        if prefix > 0 {
+            // One move up; the canvas was allocated with room for it.
+            data.splice(0..0, std::iter::repeat_n(0, prefix));
+        }
+        return data;
+    }
+    let n = data.len() / 4;
+    if prefix + n * c > n * 4 {
+        // A canvas of a few pixels: the output is the longer.
+        let mut out = vec![0; prefix + n * c];
+        pixels(out.get_mut(prefix..).unwrap_or_default(), &data, fmt);
+        return out;
+    }
+    // Pixel i goes to prefix + c·i. Block [i0, i0 + b) can be written
+    // while reading from 4·i0 on when prefix + c·(i0 + b) ≤ 4·i0, which
+    // holds for b ≥ 1 from i0 = first on.
+    let room = 4 - c;
+    let first = prefix.saturating_add(c).div_ceil(room).min(n);
+    let saved: Vec<u8> = data.get(..first * 4).unwrap_or_default().to_vec();
+    let mut i0 = first;
+    while i0 < n {
+        let b = ((room * i0).saturating_sub(prefix) / c).clamp(1, n - i0);
+        let (lo, hi) = data.split_at_mut(4 * i0);
+        let (Some(dst), Some(src)) = (lo.get_mut(prefix + c * i0..), hi.get(..4 * b)) else {
+            break;
+        };
+        pixels(dst, src, fmt);
+        i0 += b;
+    }
+    let mut head = vec![0; first * c];
+    pixels(&mut head, &saved, fmt);
+    if let Some(d) = data.get_mut(prefix..prefix + head.len()) {
+        d.copy_from_slice(&head);
+    }
+    if let Some(d) = data.get_mut(..prefix) {
+        d.fill(0);
+    }
+    data.truncate(prefix + n * c);
+    data
+}
+
+/// RGBA pixels `src` → `fmt` into the start of `dst`.
+fn pixels(dst: &mut [u8], src: &[u8], fmt: PixelFormat) {
+    #[inline(always)]
+    fn gray(p: &[u8; 4]) -> u8 {
+        let [r, g, b, _] = p.map(f32::from);
+        (0.299 * r + 0.587 * g + 0.114 * b + 0.5) as u8
+    }
+    let src = src.as_chunks::<4>().0;
+    match fmt {
+        PixelFormat::Rgb => {
+            for (d, &[r, g, b, _]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+                *d = [r, g, b];
+            }
+        }
+        PixelFormat::Gray => {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = gray(s);
+            }
+        }
+        PixelFormat::GrayAlpha => {
+            for (d, s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                let [.., a] = *s;
+                *d = [gray(s), a];
+            }
+        }
+        PixelFormat::Rgba => {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *d = *s;
+            }
         }
     }
-    out
 }
 
 /// A JPEG decoded as images are drawn (gray, RGB or CMYK, Adobe YCCK
@@ -482,4 +560,42 @@ fn convert(rgba: &[u8], fmt: PixelFormat, channels: usize) -> Vec<u8> {
 pub(crate) fn decode_jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let (w, h, n, px, _) = image::jpeg(raw, 1)?;
     Some((w, h, n, px))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PixelFormat, convert};
+
+    #[test]
+    fn convert_in_place_matches_per_pixel() {
+        let gray = |p: &[u8]| {
+            (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]) + 0.5)
+                as u8
+        };
+        for fmt in [
+            PixelFormat::Rgb,
+            PixelFormat::Gray,
+            PixelFormat::GrayAlpha,
+            PixelFormat::Rgba,
+        ] {
+            for prefix in [0, 1, 12, 100] {
+                for n in [0, 1, 2, 3, 5, 14, 15, 16, 17, 40, 257, 1000] {
+                    let rgba: Vec<u8> = (0..n * 4).map(|i| (i * 37 + 11) as u8).collect();
+                    let mut want = vec![0; prefix];
+                    for p in rgba.as_chunks::<4>().0 {
+                        match fmt {
+                            PixelFormat::Rgb => want.extend_from_slice(&p[..3]),
+                            PixelFormat::Gray => want.push(gray(p)),
+                            PixelFormat::GrayAlpha => want.extend_from_slice(&[gray(p), p[3]]),
+                            PixelFormat::Rgba => want.extend_from_slice(p),
+                        }
+                    }
+                    let mut buf = Vec::with_capacity(rgba.len() + prefix);
+                    buf.extend_from_slice(&rgba);
+                    let got = convert(buf, fmt, prefix);
+                    assert_eq!(got, want, "{fmt:?} prefix {prefix} n {n}");
+                }
+            }
+        }
+    }
 }

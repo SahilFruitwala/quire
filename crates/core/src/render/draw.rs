@@ -373,6 +373,20 @@ impl DrawDevice {
         background: [f64; 4],
         max_bytes: usize,
     ) -> Result<DrawDevice> {
+        DrawDevice::with_headroom(width, height, base, background, max_bytes, 0)
+    }
+
+    /// [`DrawDevice::new`], with room for `headroom` more bytes in the
+    /// canvas's allocation, so the caller can put a header in front of
+    /// the pixels without reallocating them.
+    pub fn with_headroom(
+        width: u32,
+        height: u32,
+        base: Matrix,
+        background: [f64; 4],
+        max_bytes: usize,
+        headroom: usize,
+    ) -> Result<DrawDevice> {
         let px = (width as usize).saturating_mul(height as usize);
         let bytes = px.saturating_mul(4);
         if bytes > max_bytes || px == usize::MAX {
@@ -380,7 +394,7 @@ impl DrawDevice {
         }
         let px4 = DrawDevice::backdrop(background);
         let mut data = Vec::new();
-        data.try_reserve_exact(bytes)
+        data.try_reserve_exact(bytes.saturating_add(headroom))
             .map_err(|_| too_big("the page image", max_bytes))?;
         if px4.iter().all(|b| *b == px4[0]) {
             // White or clear: one memset.
