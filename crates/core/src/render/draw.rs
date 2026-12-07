@@ -458,19 +458,19 @@ impl DrawDevice {
         background: [f64; 4],
         max_bytes: usize,
     ) -> Result<DrawDevice> {
-        DrawDevice::with_headroom(width, height, base, background, max_bytes, 0)
+        DrawDevice::with_buffer(width, height, base, background, max_bytes, Vec::new())
     }
 
-    /// [`DrawDevice::new`], with room for `headroom` more bytes in the
-    /// canvas's allocation, so the caller can put a header in front of
-    /// the pixels without reallocating them.
-    pub fn with_headroom(
+    /// [`DrawDevice::new`], drawing into `data`: its contents are replaced
+    /// and its allocation reused when large enough, so a caller rendering
+    /// page after page allocates the canvas once.
+    pub fn with_buffer(
         width: u32,
         height: u32,
         base: Matrix,
         background: [f64; 4],
         max_bytes: usize,
-        headroom: usize,
+        mut data: Vec<u8>,
     ) -> Result<DrawDevice> {
         let px = (width as usize).saturating_mul(height as usize);
         let bytes = px.saturating_mul(4);
@@ -478,8 +478,8 @@ impl DrawDevice {
             return Err(too_big("the page image", max_bytes));
         }
         let px4 = DrawDevice::backdrop(background);
-        let mut data = Vec::new();
-        data.try_reserve_exact(bytes.saturating_add(headroom))
+        data.clear();
+        data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
         if px4.iter().all(|b| *b == px4[0]) {
             // White or clear: one memset.

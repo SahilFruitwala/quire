@@ -12,6 +12,7 @@ node_modules/
 /tests/corpus/tier-c/
 /tests/corpus/.tier-c.zip
 /tests/corpus/.pdfjs-cache/
+/tests/corpus/.render-same/
 /python/quire/libquire.*
 /python/quire/quire.dll
 __pycache__/

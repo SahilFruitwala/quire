@@ -776,6 +776,37 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
 });
 
+test("renderPageView reads pixels in engine memory until the next render (D159)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  for (const format of ["rgba", "rgb", "gray", "graya"]) {
+    const copy = pdf.renderPage(0, { scale: 1.3, format, transparent: format === "graya" });
+    const v = pdf.renderPageView(0, { scale: 1.3, format, transparent: format === "graya" });
+    assert.deepEqual([v.width, v.height, v.stride, v.format], [copy.width, copy.height, copy.stride, copy.format]);
+    assert.deepEqual(v.data, copy.data, format);
+    // Still readable after other calls, even ones that grow engine memory.
+    const big = pdf.save();
+    assert.ok(big.length > 0);
+    assert.deepEqual(v.data, copy.data, `${format} after save`);
+    // The copy is the caller's: a later render doesn't touch it.
+    const before = copy.data.slice();
+    pdf.renderPage(0, { scale: 0.7, format: "rgb", background: [0, 0, 1] });
+    assert.deepEqual(copy.data, before);
+    assert.throws(() => v.data, { code: "stale" });
+  }
+  const v = pdf.renderPageView(0);
+  pdf.renderPageImage(0);
+  assert.throws(() => v.data, { code: "stale" });
+  const w = pdf.renderPageView(0);
+  assert.equal(w.data[(40 * 100 + 10) * 4], 255);
+  pdf.free();
+  assert.throws(() => w.data, { code: "stale" });
+});
+
 test("JBIG2 images draw with the codecs module registered (D68, D112)", async () => {
   // An 8 × 2 page, an MMR generic region black at x 0–3, end of page,
   // as ASCIIHex ahead of JBIG2Decode.

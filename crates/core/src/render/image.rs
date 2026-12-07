@@ -1410,6 +1410,40 @@ pub(crate) fn load(
             extent,
         });
     }
+    // An unreduced 1-bit stencil: each bit is painted (255) or not (0) by
+    // its decoded value, as the general path below decides it, eight
+    // pixels to a byte (#124, D160).
+    if stencil && bpc == 1 && fx == 1 && fy == 1 && (gw, gh) == (w, h) {
+        let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
+        let paint = [0.0, 1.0].map(|v: f64| if s0 + v * (s1 - s0) < 0.5 { 255u8 } else { 0 });
+        let mut out = Vec::new();
+        let len = w.saturating_mul(h);
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, paint[0]);
+        for (y, dst) in out.chunks_exact_mut(w).enumerate() {
+            let start = y.saturating_mul(row_bytes);
+            let row = smp
+                .data
+                .get(start..start.saturating_add(row_bytes))
+                .unwrap_or_else(|| smp.data.get(start..).unwrap_or_default());
+            // Missing bytes stay 0 samples (the fill above).
+            for (d, byte) in dst.chunks_mut(8).zip(row) {
+                for (j, d) in d.iter_mut().enumerate() {
+                    let bit = byte.checked_shl(u32::try_from(j).unwrap_or(7)).unwrap_or(0) & 0x80;
+                    *d = if bit != 0 { paint[1] } else { paint[0] };
+                }
+            }
+        }
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
+
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
         .ok()?;

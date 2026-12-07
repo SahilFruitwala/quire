@@ -2423,7 +2423,49 @@ Decided 2026-12-06, at the owner's go-ahead. Follows D158, whose WASM profile le
   Previews total 76.0 → 68.0 s (MuPDF 61.2 s). The gain is on image pages; pages without images barely move. Tiers A + B look worst but are small files, 0.2 s behind in total: per-file fixed cost, not drawing. The rest of the gap is spread out: at 1.5× Quire is slower on 945 of 1,247 files, losing 17.8 s on them, of which the 20 worst are 4.1 s and none more than 0.4 s (all tier-C image files, led by 0000302, 0000509, 0000943 and 0000319, several of them D155's). The preview goal (#124) is still not met.
 - **What's left** on D155's pages, in a WASM profile (1.5×): `load_image` 35.5% (decoding 10.6% of it), transparency groups (`end_group`) 13.7%, drawing images 13.2%, shadings 12%.
 
-## D161 — Render-speed plan Phase 1: exact changes (#174, #235)
+## D160 — Render plumbing: a reused buffer, in-place conversion, pixels without a copy (#124)
+Decided 2026-12-05 (as D159 on `claude/quirky-dijkstra-290904`; renumbered when merged after D158 and D159). Takes out most of the fixed per-page cost of a render that isn't drawing.
+- **Before:** a 1.5× RGB render allocated an RGBA canvas, allocated an RGB buffer and converted into it pixel by pixel, prepended the 12-byte header with `splice` (which reallocated and moved the whole buffer), then wasm-bindgen copied it into a JS array. On a near-empty letter page that came to 3.6 ms in WASM.
+- **Core:** `Document::render_page_into(index, opts, cache, &mut Vec<u8>)` draws into the caller's buffer, reusing its allocation, and converts to the requested format in place (each format is narrower than RGBA, so output trails input). RGB is packed four pixels (16 → 12 bytes) a step, in blocks whose output lies wholly before their input, so the loop runs without bounds checks. It returns a `PixmapLayout`. `render_page_with` now wraps it, so the C ABI and Python get the in-place conversion with no API change.
+- **WASM:** each `Pdf` keeps one pixel buffer, and every render draws into it. The raw `renderPage` returns where the pixels are and their shape instead of a header-prefixed copy. `renderPage` (JS) copies them once into an array the caller owns. `renderPageImage` uses the same buffer.
+- **API (owner's call, taken here):** `renderPageView(page, opts)` returns `renderPage`'s result with `data` as a view into engine memory, no copy. It stays valid until the next render of that `Pdf` or `free()`. After that, reading `data` throws `QuireError` code `"stale"`. `data` is a getter that rebuilds the view from the instance's current `memory.buffer`, so it survives memory growth from other calls. A view was chosen over `renderPageInto(buffer)` because it is the only option without a copy (as with MuPDF's `toPixmap`), and copying into a caller's buffer is `target.set(v.data)` on top of it. The entry points pass the instance's exports to `markReady` for the memory (a Rust `memory()` export broke wasm-opt's parse).
+- **Not done:** drawing natively in RGB. The canvas, groups, soft masks and image paths all assume 4-byte pixels. The in-place RGB pass costs about 0.5 ms on a 1.5× letter page and allocates nothing. WASM SIMD would be the cheaper next step if it matters.
+- **Fixed cost** (near-empty letter page, 1.5×, Node 24, median of 7 × 60): RGB `renderPage` 3.60 → 1.78 ms, `renderPageView` 0.75 ms; RGBA 1.61 → 1.20 ms, view 0.25 ms.
+- **Pixels:** byte-identical to master on all 1,280 files of tiers A + B + C, pages 1–3, RGB at 1.5× and RGBA, gray, gray + alpha and transparent RGBA at 0.25×: 12,955 renders, through both `renderPage` and `renderPageView`.
+- **Benchmark** (quire-bench `render-quire.mjs`, `results/render-quire-d159.json`; master, D160 `renderPage`, D160 `renderPageView` and MuPDF 1.28.6 interleaved, median of 3, 1,239 files every engine renders; geomean ratio to MuPDF):
+
+  | group | 1.5× master | 1.5× D160 | 1.5× D160 view | 0.25× master | 0.25× D160 | 0.25× D160 view |
+  |---|---|---|---|---|---|---|
+  | all | 1.377 | 1.038 | 0.938 | 0.614 | 0.581 | 0.573 |
+  | tier A+B | 2.124 | 1.087 | 0.829 | 0.417 | 0.350 | 0.337 |
+  | tier C | 1.239 | 1.026 | 0.966 | 0.675 | 0.658 | 0.653 |
+  | tier C image | 1.260 | 1.096 | 1.053 | 0.745 | 0.731 | 0.728 |
+  | tier C no image | 1.191 | 0.883 | 0.794 | 0.538 | 0.517 | 0.508 |
+
+  Totals at 1.5×: master 72.6 s, D160 66.8 s, view 65.1 s, MuPDF 60.1 s. Previews are now under MuPDF overall through `renderPageView` and just over it through the copying `renderPage`. Tier-C image pages remain behind (1.05×) and are the next target.
+- **Size:** WASM 2,508,542 → 2,509,008 bytes (+466).
+
+## D161 — Unreduced images convert from their bytes (#124)
+Decided 2026-12-05 (as D160 on `claude/quirky-dijkstra-290904`; renumbered when merged). Follows D160; aimed at tier-C image pages, the one group still behind MuPDF after it (1.053× through `renderPageView`).
+- **Found by** callgrind on 24 of the 150 tier-C image files furthest behind MuPDF (ranks 11–150; the top ten were D153–D155's), pages 1–3 at 1.5×. Decoding was small (JPEG about 4%, Flate 2%). `image::load` building the raster was about 24% and `Conv::rgb` 11%, called once per source pixel (115 million calls). Images drawn at 1–2 source pixels per device pixel (scans at preview size) aren't reduced, so every pixel was unpacked to `u16`, converted through `Conv::rgb` and pushed. Masked images, half of these files' images, went through the general accumulator path with a division per pixel. Drawing (`draw_raster`'s integer row loop, D76) was another 27%.
+- **Change:** unreduced 8-bit images whose conversion reads bytes (the gray table, DeviceRGB's per-channel tables, the colour cache for CMYK, ICC and the like), opaque or under a soft or explicit mask the image's size, convert straight from their samples into a pre-sized raster, and are premultiplied there when masked (matte as before). Unreduced 1-bit stencils expand eight pixels to a byte through a two-entry table. Short rows read as 0, as `unpack` does.
+- **Tried and dropped:** blending each image column vertically once per device row in `image_row`. The bilinear sum regroups exactly, so the output is the same, but at 1–2 source pixels per device pixel rebuilding the columns cost more than it saved.
+- **Pixels:** byte-identical to D160 on all 1,280 files of tiers A + B + C, pages 1–3, RGB at 1.5× and four formats at 0.25× (12,955 renders, `renderPage` and `renderPageView`).
+- **Result:** native, 8 of the files: 32.23 → 26.82 billion instructions (−16.8%), `Conv::rgb` 3.66 → 0.39 billion. WASM (quire-bench `results/render-quire-d160.json`, D160 view, D161, D161 view and MuPDF interleaved, median of 3, 1,239 files; geomean ratio to MuPDF):
+
+  | group | 1.5× D160 view | 1.5× D161 | 1.5× D161 view | 0.25× D160 view | 0.25× D161 view |
+  |---|---|---|---|---|---|
+  | all | 0.966 | 0.997 | 0.893 | 0.590 | 0.574 |
+  | tier A+B | 0.859 | 1.062 | 0.811 | 0.345 | 0.328 |
+  | tier C | 0.994 | 0.981 | 0.914 | 0.673 | 0.658 |
+  | tier C image | 1.075 | 1.027 | 0.975 | 0.747 | 0.732 |
+  | tier C no image | 0.831 | 0.885 | 0.786 | 0.528 | 0.516 |
+
+  Tier-C image totals at 1.5×: D160 view 61.4 s, D161 view 56.2 s, MuPDF 53.9 s. The median file is now faster than MuPDF, but the total is still 4% over, from the slowest files (CCITT and heavy soft masks, D153–D155).
+- **Size:** WASM 2,509,008 → 2,513,074 bytes (+4,066), about 108 KB under D130's budget.
+- **What's left on image pages:** `draw_raster`'s per-pixel bilinear sample and composite is about a third of instructions. Next options: fewer bounds checks in `Texels::bilinear`, or WASM SIMD (a build-wide change, the owner's call). Smaller: masks of another size than their image (general path), soft-mask decoding (`plane`), and Flate's Adler-32 check (about 1%).
+
+## D162 — Render-speed plan Phase 1: exact changes (#174, #235)
 Decided 2026-12-07. Phase 1 of `docs/research/render-speed-plan.md` (PR #235), on v1.30.0. Numbered D161 because unmerged branches already use D158–D160; two of them (D158 on `jolly-lamport-gh73br`, D159/D160 on `quirky-dijkstra-290904`) overlap items 1.1 and 1.7 and will need reconciling with this.
 - **Gate:** every item renders byte-identical to v1.30.0. Checked with the new `render_hash` example on all 1,280 files of tiers A + B + C, pages 1–3 (RGBA at 1.5× and 0.25×; RGB, gray and gray + alpha at 1.5×), and on 11 generated pages exercising groups, blend modes and shadings.
 - **1.1 Output conversion in place.** RGBA → RGB, gray and gray + alpha compacts the canvas in place instead of pushing pixels one at a time into a second buffer: a few leading pixels are set aside, then blocks of doubling size convert between disjoint slices. `Document::render_page_prefixed` leaves room for a header in front of the pixels (`DrawDevice::with_headroom`).
