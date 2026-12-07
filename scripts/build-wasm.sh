@@ -9,11 +9,15 @@ if ! wasm-bindgen --version 2>/dev/null | grep -q "$BINDGEN_VERSION"; then
   exit 1
 fi
 
-cargo build -p quire-pdf-wasm --profile wasm-release --target wasm32-unknown-unknown
+# The core is built with WebAssembly SIMD (D158): every current browser has
+# it (Chrome and Firefox since 2021, Safari since 16.4), and the package
+# needs it to load. The codecs module gains nothing from it, so stays without.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+  cargo build -p quire-pdf-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/wasm/pkg
 wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
   target/wasm32-unknown-unknown/wasm-release/quire_pdf_wasm.wasm
-wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/pkg/
 
