@@ -437,7 +437,11 @@ impl DrawDevice {
             // White or clear: one memset.
             data.resize(bytes, px4[0]);
         } else {
-            data.extend_from_slice(&px4.repeat(px));
+            // One row built, then repeated: no page-sized temporary.
+            let row = px4.repeat(width as usize);
+            for _ in 0..height {
+                data.extend_from_slice(&row);
+            }
         }
         Ok(DrawDevice {
             width,

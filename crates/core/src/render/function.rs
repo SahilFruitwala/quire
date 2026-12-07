@@ -201,15 +201,23 @@ impl Function {
     /// Run the function on `input`, writing its outputs to `out`.
     pub fn eval(&self, input: &[f64], out: &mut Vec<f64>) {
         out.clear();
-        let x: Vec<f64> = self
-            .domain
-            .iter()
-            .enumerate()
-            .map(|(i, (lo, hi))| {
-                let v = finite(input.get(i).copied().unwrap_or(*lo));
-                v.clamp(lo.min(*hi), hi.max(*lo))
-            })
-            .collect();
+        let clamp = |(i, (lo, hi)): (usize, &(f64, f64))| {
+            let v = finite(input.get(i).copied().unwrap_or(*lo));
+            v.clamp(lo.min(*hi), hi.max(*lo))
+        };
+        // The clamped inputs, on the stack for the usual few (a Vec per
+        // call was an allocation per shaded pixel, plan 1.9).
+        let mut small = [0.0f64; 8];
+        let heap: Vec<f64>;
+        let x: &[f64] = if self.domain.len() <= small.len() {
+            for (o, d) in small.iter_mut().zip(self.domain.iter().enumerate()) {
+                *o = clamp(d);
+            }
+            small.get(..self.domain.len()).unwrap_or_default()
+        } else {
+            heap = self.domain.iter().enumerate().map(clamp).collect();
+            &heap
+        };
         match &self.kind {
             Kind::Sampled {
                 size,
@@ -218,7 +226,7 @@ impl Function {
                 samples,
                 outputs,
             } => sampled(
-                &x,
+                x,
                 &self.domain,
                 size,
                 encode,
@@ -253,11 +261,11 @@ impl Function {
                     f.eval(&[interpolate(t, lo, hi, e0, e1)], out);
                 }
             }
-            Kind::Calculator(prog) => calculate(prog, &x, out),
+            Kind::Calculator(prog) => calculate(prog, x, out),
             Kind::Array(fs) => {
                 let mut one = Vec::new();
                 for f in fs {
-                    f.eval(&x, &mut one);
+                    f.eval(x, &mut one);
                     out.push(one.first().copied().unwrap_or(0.0));
                 }
             }
