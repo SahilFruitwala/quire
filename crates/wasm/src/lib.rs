@@ -11,8 +11,8 @@ use std::rc::Rc;
 use quire_pdf::{
     AnnotFlatten, AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue,
     FlattenOptions, ImageJob, ImageOptions, ImagesOptions, LimitKind, Limits, MergeInput,
-    MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, PreparedSignature,
-    SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
+    MergeOptions, ObjId, OpenOptions, OutlineItem, OutlineTarget, PageSize, Pixmap,
+    PreparedSignature, SaveOptions, SignOptions, Sink, TextOptions, View, Warning,
 };
 use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
@@ -203,6 +203,9 @@ pub struct RawPdf {
     inherited: Rc<[Warning]>,
     /// Fonts and glyphs kept between renders of this document (D74).
     render: RefCell<RenderCache>,
+    /// The last `renderPage`'s pixels (D159): JS reads them in place, and
+    /// the next render draws into the same allocation.
+    pixels: RefCell<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -251,6 +254,7 @@ impl RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         })
     }
 
@@ -301,6 +305,7 @@ impl RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         })
     }
 
@@ -311,6 +316,7 @@ impl RawPdf {
             doc: Rc::new(quire_pdf::Document::empty(OpenOptions::default())),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         }
     }
 
@@ -1658,6 +1664,7 @@ impl RawPdf {
             doc: Rc::new(out),
             inherited: Rc::from(inherited),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         })
     }
 
@@ -1684,6 +1691,7 @@ impl RawPdf {
             doc: Rc::new(out),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         })
     }
 
@@ -1756,8 +1764,11 @@ impl RawPdf {
     /// Render page `page` (0-based, D62). `scale` applies unless `dpi`,
     /// `width` or `height` is given; `format` is `rgba`, `rgb`, `gray` or
     /// `graya`; `background` is `[r, g, b]` (0–1) or empty for white.
-    /// Returns a 12-byte header (width, height, channels as little-endian
-    /// u32) followed by the pixels.
+    /// The pixels stay in this document's buffer in WASM memory (D159),
+    /// until its next render or until it is freed. Returns where they are
+    /// and their shape: byte offset in the instance's memory, length,
+    /// width, height
+    /// and channels.
     #[wasm_bindgen(js_name = renderPage)]
     #[allow(clippy::too_many_arguments)]
     pub fn render_page(
@@ -1771,7 +1782,7 @@ impl RawPdf {
         background: Vec<f64>,
         transparent: bool,
         annotations: bool,
-    ) -> Result<Vec<u8>, JsValue> {
+    ) -> Result<Vec<u32>, JsValue> {
         let o = render_options(
             scale,
             dpi,
@@ -1782,16 +1793,17 @@ impl RawPdf {
             transparent,
             annotations,
         )?;
-        let p = self
+        let mut px = self.pixels.borrow_mut();
+        let l = self
             .doc
-            .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
+            .render_page_into(page as usize, &o, &mut self.render.borrow_mut(), &mut px)
             .map_err(js_err)?;
-        let channels = u32::try_from(p.format.channels()).unwrap_or(4);
-        // Prepend in place (one memmove) rather than copying into a new
-        // buffer.
-        let mut out = p.data;
-        out.splice(0..0, header(p.width, p.height, channels));
-        Ok(out)
+        let channels = u32::try_from(l.format.channels()).unwrap_or(4);
+        // wasm32: pointers and lengths are u32.
+        let at = px.as_ptr() as usize;
+        let at = u32::try_from(at).unwrap_or(0);
+        let len = u32::try_from(px.len()).unwrap_or(0);
+        Ok(vec![at, len, l.width, l.height, channels])
     }
 
     /// Render page `page` as an image file (#123): `kind` is `png` or
@@ -1830,17 +1842,23 @@ impl RawPdf {
             transparent,
             annotations,
         )?;
-        let p = self
+        // Drawn in the document's pixel buffer, which is handed back after
+        // encoding, so the canvas is allocated once across renders.
+        let mut px = self.pixels.borrow_mut();
+        let l = self
             .doc
-            .render_page_with(page as usize, &o, &mut self.render.borrow_mut())
+            .render_page_into(page as usize, &o, &mut self.render.borrow_mut(), &mut px)
             .map_err(js_err)?;
-        let channels = u32::try_from(p.format.channels()).unwrap_or(4);
+        let p = Pixmap::from_layout(l, std::mem::take(&mut *px));
         let file = if jpeg {
-            p.to_jpeg(quality).map_err(js_err)?
+            p.to_jpeg(quality)
         } else {
-            p.to_png()
+            Ok(p.to_png())
         };
-        let mut out = header(p.width, p.height, channels);
+        *px = p.data;
+        let file = file.map_err(js_err)?;
+        let channels = u32::try_from(l.format.channels()).unwrap_or(4);
+        let mut out = header(l.width, l.height, channels, file.len());
         out.extend_from_slice(&file);
         Ok(out)
     }
@@ -2583,6 +2601,7 @@ impl RawMerge {
             doc: Rc::new(out),
             inherited: Rc::from(inherited),
             render: RefCell::default(),
+            pixels: RefCell::default(),
         })
     }
 }
@@ -2856,9 +2875,10 @@ fn view_of(kind: u8, nums: &[f64]) -> Result<View, JsValue> {
 }
 
 /// Width, height and channels as little-endian u32s: the 12-byte header
-/// in front of `renderPage` and `renderPageImage` output.
-fn header(width: u32, height: u32, channels: u32) -> Vec<u8> {
-    let mut head = Vec::with_capacity(12);
+/// in front of `renderPageImage` output.
+/// `room` more bytes are reserved for what follows it.
+fn header(width: u32, height: u32, channels: u32, room: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(room.saturating_add(12));
     head.extend_from_slice(&width.to_le_bytes());
     head.extend_from_slice(&height.to_le_bytes());
     head.extend_from_slice(&channels.to_le_bytes());

@@ -35,6 +35,8 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 ## Setup: Node and browsers
 
+The core module uses WebAssembly SIMD (D158), which every current browser has (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4. Where it is missing, the module fails to load.
+
 **Node** loads the WASM synchronously, so there is nothing to initialise:
 
 ```js
@@ -537,6 +539,17 @@ Result: `{ width, height, stride, format, data }`. Draw it on a canvas:
 const img = new ImageData(new Uint8ClampedArray(page.data.buffer, page.data.byteOffset, page.data.length), page.width, page.height);
 ctx.putImageData(img, 0, 0);
 ```
+
+**Without copying** (D159). `renderPage` copies the pixels out of engine memory into an array you own. For a viewer drawing page after page, `renderPageView` skips that copy: `data` is a view of the pixels in engine memory, valid until the next render of the same `Pdf` (`renderPage`, `renderPageView` or `renderPageImage`) or `free()`. Reading `data` after that throws a `QuireError` with code `"stale"`. Read `data` where you use it rather than keeping the array across other Quire calls, which can grow engine memory and empty arrays taken earlier.
+
+```js
+const v = pdf.renderPageView(0, { scale: 1.5 });
+const img = new ImageData(v.width, v.height);  // allocate once, reuse for every page
+img.data.set(v.data);                           // the one copy, straight into the canvas buffer
+ctx.putImageData(img, 0, 0);
+```
+
+Each `Pdf` keeps one pixel buffer and draws every page into it, so rendering page after page doesn't allocate a new canvas each time (in Rust: `Document::render_page_into`).
 
 Or get an image file directly:
 

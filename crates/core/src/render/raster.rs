@@ -134,8 +134,8 @@ fn push_edge(edges: &mut Vec<Edge>, a: P, b: P, w: f64) {
     if let Some(c) = cuts.get_mut(n) {
         *c = 1.0;
     }
-    let ts = cuts.get(..=n).unwrap_or(&[]);
-    let mut ts: Vec<f64> = ts.to_vec();
+    // Sorted in place: an allocation per edge was a cost of every fill.
+    let ts = cuts.get_mut(..=n).unwrap_or(&mut []);
     ts.sort_by(f64::total_cmp);
     let at = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     for pair in ts.windows(2) {

@@ -5,6 +5,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 - **Small:** the WASM binary stays under a hard 2.5 MiB gate (`scripts/build-wasm.sh` fails above it).
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
+- **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
 - **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
 
 ## What it does
@@ -81,7 +82,7 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `pdf.renderPageView(page, opts)` returns the same pixels without copying them out of engine memory, valid until the next render of that `Pdf` (D159). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahilfruitwala/quire";

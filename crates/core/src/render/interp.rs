@@ -1746,7 +1746,19 @@ impl Interp<'_> {
                 Some(Object::Bool(true))
             )
         }) || gs.blend != Blend::Normal;
-        let layered = group.is_some() && self.dev.begin_group(isolated);
+        // A non-isolated group at alpha 1 in Normal blending and without a
+        // soft mask composites by copying its layer back: drawn straight
+        // onto the canvas, it gives the same pixels without the layer.
+        // Inside it, strokes start at alpha 1 as in a layer.
+        let plain = group.is_some()
+            && !isolated
+            && gs.fill_alpha == 1.0
+            && gs.soft.is_none()
+            && self.dev.flattens_plain_groups();
+        if plain {
+            inner.stroke_alpha = 1.0;
+        }
+        let layered = group.is_some() && !plain && self.dev.begin_group(isolated);
         if layered {
             inner.fill_alpha = 1.0;
             inner.stroke_alpha = 1.0;

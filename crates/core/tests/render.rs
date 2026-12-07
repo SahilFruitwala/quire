@@ -8,7 +8,8 @@
 )]
 
 use quire_pdf::{
-    Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderOptions,
+    Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderCache,
+    RenderOptions,
 };
 
 fn build(bodies: &[String]) -> Vec<u8> {
@@ -1527,6 +1528,49 @@ fn mask_finer_than_its_image() {
 }
 
 #[test]
+fn reduced_mask_finer_than_its_image() {
+    // A 128 × 64 RGB image under a 512 × 256 soft mask, drawn at 100 × 50,
+    // so reduced 4×: each image pixel spans 4 × 4 mask pixels, and must
+    // draw exactly as the same image expanded to the mask's size (D159).
+    let (w, h, k) = (128usize, 64usize, 4usize);
+    let colour = |x: usize, y: usize| [(x * 2) as u8, (y * 4) as u8, ((x ^ y) * 3) as u8];
+    let alpha: Vec<u8> = (0..w * k * h * k)
+        .map(|i| {
+            let (x, y) = (i % (w * k), i / (w * k));
+            if (x / 3 + y / 5) % 4 == 0 {
+                0
+            } else {
+                ((x * 7 + y * 13) % 256) as u8
+            }
+        })
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            w * k,
+            h * k
+        ),
+        &hex(&alpha),
+    );
+    let small: Vec<u8> = (0..w * h).flat_map(|i| colour(i % w, i / w)).collect();
+    let large: Vec<u8> = (0..w * k * h * k)
+        .flat_map(|i| colour(i % (w * k) / k, i / (w * k) / k))
+        .collect();
+    let draw = |iw: usize, ih: usize, data: &[u8]| {
+        let d = image_doc(
+            &format!(
+                "/Width {iw} /Height {ih} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R"
+            ),
+            "",
+            data,
+            std::slice::from_ref(&smask),
+        );
+        render(&d).data
+    };
+    assert_eq!(draw(w, h, &small), draw(w * k, h * k, &large));
+}
+
+#[test]
 fn annotation_appearances() {
     // Objects from 5: a square annotation (no `/Subtype` on its form), a
     // widget in state /On whose form is rotated by its `/Matrix`, a widget
@@ -1721,4 +1765,39 @@ fn generated_buttons_and_no_rotate() {
     assert_eq!(px(&upright, 90, 22), [255, 0, 0, 255]);
     assert_eq!(px(&upright, 82, 40), [0, 0, 0, 255]);
     assert_eq!(px(&upright, 77, 50), [255, 255, 255, 255]);
+}
+
+#[test]
+fn render_into_reuses_the_buffer() {
+    // A colour gradient of boxes so every format conversion has work to do.
+    let d = doc(
+        "",
+        "1 0 0 rg 0 0 30 50 re f 0 0.5 1 rg 30 0 30 50 re f 0.2 0.9 0.1 rg 60 10 33 21 re f",
+        &[],
+    );
+    let mut cache = RenderCache::new();
+    let mut buf = Vec::new();
+    let mut ptr = None;
+    for (format, transparent) in [
+        (PixelFormat::Rgba, false),
+        (PixelFormat::Rgb, false),
+        (PixelFormat::Gray, false),
+        (PixelFormat::GrayAlpha, true),
+        (PixelFormat::Rgba, true),
+        (PixelFormat::Rgb, false),
+    ] {
+        let mut o = RenderOptions::default();
+        o.scale = 1.37;
+        o.format = format;
+        o.transparent = transparent;
+        let l = d.render_page_into(0, &o, &mut cache, &mut buf).unwrap();
+        let want = d.render_page(0, &o).unwrap();
+        assert_eq!(
+            (l.width, l.height, l.stride, l.format),
+            (want.width, want.height, want.stride, want.format)
+        );
+        assert_eq!(buf, want.data, "{format:?}");
+        // The canvas is allocated by the first render and reused after.
+        assert_eq!(*ptr.get_or_insert(buf.as_ptr()), buf.as_ptr());
+    }
 }
