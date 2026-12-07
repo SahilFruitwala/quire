@@ -1571,6 +1571,89 @@ fn reduced_mask_finer_than_its_image() {
 }
 
 #[test]
+fn cmyk_image_under_a_finer_mask() {
+    // A 128 × 64 CMYK image under a 512 × 256 soft mask, drawn at 100 × 50
+    // (reduced 4×), converts each image pixel once and averages in RGB: it
+    // must draw as the same image in RGB, the pixels converted the way an
+    // unmasked CMYK image's are (D165).
+    let (w, h, k) = (128usize, 64usize, 4usize);
+    let cmyk: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [
+                (x * 2) as u8,
+                (y * 4) as u8,
+                ((x ^ y) * 3) as u8,
+                ((x + y) % 64) as u8,
+            ]
+        })
+        .collect();
+    let alpha: Vec<u8> = (0..w * k * h * k)
+        .map(|i| {
+            let (x, y) = (i % (w * k), i / (w * k));
+            if (x / 3 + y / 5) % 4 == 0 {
+                0
+            } else {
+                ((x * 7 + y * 13) % 256) as u8
+            }
+        })
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            w * k,
+            h * k
+        ),
+        &hex(&alpha),
+    );
+    // The image's own colours, unmasked and unreduced: one page pixel per
+    // image pixel.
+    let page = Document::open(
+        {
+            let objs = [
+                "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+                "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+                "<</Type /Page /Parent 2 0 R /MediaBox [0 0 128 64] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>".to_string(),
+                stream("", "q 128 0 0 64 0 0 cm /Im Do Q"),
+                stream(
+                    &format!("/Type /XObject /Subtype /Image /Filter /AHx /Width {w} /Height {h} /ColorSpace /DeviceCMYK /BitsPerComponent 8"),
+                    &hex(&cmyk),
+                ),
+            ];
+            build(&objs)
+        },
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let unmasked = page.render_page(0, &RenderOptions::default()).unwrap();
+    assert_eq!((unmasked.width, unmasked.height), (128, 64));
+    let rgb: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let q = px(&unmasked, (i % w) as u32, (i / w) as u32);
+            [q[0], q[1], q[2]]
+        })
+        .collect();
+    let draw = |cs: &str, data: &[u8]| {
+        let d = image_doc(
+            &format!("/Width {w} /Height {h} /ColorSpace {cs} /BitsPerComponent 8 /SMask 6 0 R"),
+            "",
+            data,
+            std::slice::from_ref(&smask),
+        );
+        render(&d).data
+    };
+    let (a, b) = (draw("/DeviceCMYK", &cmyk), draw("/DeviceRGB", &rgb));
+    let n = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+    let m = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max();
+    // Bytes can still differ by one level where a block's alpha-weighted
+    // average rounds the other way; never more.
+    assert!(
+        m.unwrap_or(0) <= 1 && n < a.len() / 100,
+        "{n} differ, max {m:?}"
+    );
+}
+
+#[test]
 fn annotation_appearances() {
     // Objects from 5: a square annotation (no `/Subtype` on its form), a
     // widget in state /On whose form is rotated by its `/Matrix`, a widget
