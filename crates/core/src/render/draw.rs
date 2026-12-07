@@ -1016,6 +1016,10 @@ impl Device for DrawDevice {
         true
     }
 
+    fn flattens_plain_groups(&self) -> bool {
+        true
+    }
+
     fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
         let Some(layer) = self.layers.pop() else {
             return;

@@ -272,6 +272,14 @@ pub(crate) trait Device {
         let _ = isolated;
         false
     }
+    /// Whether a non-isolated group in Normal blending, at alpha 1 and
+    /// without a soft mask, may be drawn straight onto what's below
+    /// instead of into a layer: compositing such a layer copies it back
+    /// unchanged, so the pixels are the same. The vector devices keep
+    /// every group.
+    fn flattens_plain_groups(&self) -> bool {
+        false
+    }
     /// Composite the innermost group onto what's below with `blend`, at
     /// opacity `alpha` times `mask` where given.
     fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
