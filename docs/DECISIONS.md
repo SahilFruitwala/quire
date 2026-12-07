@@ -2502,3 +2502,11 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D165 — Converting before averaging under a finer mask: tried, no gain (#174, render-speed plan 2.2)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md`, item 2.2. Not adopted.
+- **Idea:** an image in CMYK, ICC or a tint space under a mask finer than itself is reduced by averaging its samples per grid block, then converting each averaged colour, which the conversion cache rarely hits. Convert each source pixel once (cache hits), then average in RGB weighted by alpha.
+- **Tried:** the conversion done before the reduction for these images, with a test that the result matches the same image in RGB within one level.
+- **Result:** native, `--release`, tier C (997 files every build renders), pages 1–3 at 1.5×, old and new interleaved on the 13 files the first full pass showed furthest apart, 3 runs each: no file moved beyond run-to-run noise (±10%). Four were slightly slower (0000387 920 → 1,000 ms, 0000943 830 → 900, 0000967 240 → 270, 0000450 112 → 123). The full pass's 4.6% total gain (37.4 → 35.6 s) was run order, not the change. A synthetic 644 × 222 CMYK image under a 4× mask: 4 → 5.7 ms at scale 2, equal at 3–7.
+- **Why:** where a block holds one image pixel (mask at a whole multiple of the image) the averaged colour repeats and the old cache already hits; the plan's 20–50 ms per image was inferred, not measured, and doesn't reproduce.
+- **Left as is:** `image.rs` unchanged. A later look should profile a real slow page first (0000943, 0000387) to find where its time goes.
