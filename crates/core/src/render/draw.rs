@@ -71,6 +71,41 @@ struct Layer {
     below: Vec<u8>,
     rect: IRect,
     isolated: bool,
+    /// Every pixel drawn into the layer so far: outside it, an isolated
+    /// layer is still clear and a non-isolated one still the backdrop,
+    /// and compositing either leaves the canvas as it is.
+    dirty: Dirty,
+}
+
+/// A bounding box grown by the pixels drawn.
+#[derive(Debug, Clone, Copy, Default)]
+struct Dirty(Option<IRect>);
+
+impl Dirty {
+    fn add(&mut self, r: IRect) {
+        if r.is_empty() {
+            return;
+        }
+        self.0 = Some(match self.0 {
+            None => r,
+            Some(d) => IRect::new(
+                d.x0.min(r.x0),
+                d.y0.min(r.y0),
+                d.x1.max(r.x1),
+                d.y1.max(r.y1),
+            ),
+        });
+    }
+
+    /// Pixels `x0..x0 + len` of row `y`.
+    fn row(&mut self, y: i32, x0: i32, len: usize) {
+        let x1 = x0.saturating_add(i32::try_from(len).unwrap_or(i32::MAX));
+        self.add(IRect::new(x0, y, x1, y.saturating_add(1)));
+    }
+
+    fn rect(self) -> IRect {
+        self.0.unwrap_or_default()
+    }
 }
 
 /// The current clip.
@@ -397,6 +432,8 @@ pub struct DrawDevice {
     /// (its bytes stay counted): only a group's rectangle is ever cleared
     /// or read, so it needn't be zeroed whole.
     spare: Option<Vec<u8>>,
+    /// Where [`DrawDevice::spare`] may not be clear.
+    spare_dirty: IRect,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -421,20 +458,38 @@ impl DrawDevice {
         background: [f64; 4],
         max_bytes: usize,
     ) -> Result<DrawDevice> {
+        DrawDevice::with_buffer(width, height, base, background, max_bytes, Vec::new())
+    }
+
+    /// [`DrawDevice::new`], drawing into `data`: its contents are replaced
+    /// and its allocation reused when large enough, so a caller rendering
+    /// page after page allocates the canvas once.
+    pub fn with_buffer(
+        width: u32,
+        height: u32,
+        base: Matrix,
+        background: [f64; 4],
+        max_bytes: usize,
+        mut data: Vec<u8>,
+    ) -> Result<DrawDevice> {
         let px = (width as usize).saturating_mul(height as usize);
         let bytes = px.saturating_mul(4);
         if bytes > max_bytes || px == usize::MAX {
             return Err(too_big("the page image", max_bytes));
         }
         let px4 = DrawDevice::backdrop(background);
-        let mut data = Vec::new();
+        data.clear();
         data.try_reserve_exact(bytes)
             .map_err(|_| too_big("the page image", max_bytes))?;
         if px4.iter().all(|b| *b == px4[0]) {
             // White or clear: one memset.
             data.resize(bytes, px4[0]);
         } else {
-            data.extend_from_slice(&px4.repeat(px));
+            // One row built, then repeated: no page-sized temporary.
+            let row = px4.repeat(width as usize);
+            for _ in 0..height {
+                data.extend_from_slice(&row);
+            }
         }
         Ok(DrawDevice {
             width,
@@ -446,6 +501,7 @@ impl DrawDevice {
             eff: None,
             layers: Vec::new(),
             spare: None,
+            spare_dirty: IRect::default(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -471,6 +527,13 @@ impl DrawDevice {
             i32::try_from(self.width).unwrap_or(i32::MAX),
             i32::try_from(self.height).unwrap_or(i32::MAX),
         )
+    }
+
+    /// Note pixels drawn in `r` in the innermost group's layer, if any.
+    fn touch(&mut self, r: Dirty) {
+        if let (Some(l), Some(r)) = (self.layers.last_mut(), r.0) {
+            l.dirty.add(r);
+        }
     }
 
     /// The innermost clip, without the soft mask.
@@ -588,9 +651,12 @@ impl DrawDevice {
         // mask per fill would cost more than the fill.
         let clip = self.eff.as_ref();
         let data = &mut self.data;
+        let mut dirty = Dirty::default();
         fill(polys, rule, area, &mut |y, x0, cov| {
+            dirty.row(y, x0, cov.len());
             ink.row(data, w, clip, y, x0, cov);
         });
+        self.touch(dirty);
     }
 
     /// Paint a cached glyph's coverage rows, offset by `(dx, dy)` whole
@@ -602,6 +668,7 @@ impl DrawDevice {
         }
         let w = self.width as usize;
         let clip = self.eff.as_ref();
+        let mut dirty = Dirty::default();
         for (ry, rx, cov) in rows {
             let y = ry.saturating_add(dy);
             if y < area.y0 || y >= area.y1 {
@@ -620,8 +687,10 @@ impl DrawDevice {
                 continue;
             };
             let part = cov.get(au..bu).unwrap_or_default();
+            dirty.row(y, x0.saturating_add(a), part.len());
             ink.row(&mut self.data, w, clip, y, x0.saturating_add(a), part);
         }
+        self.touch(dirty);
     }
 
     /// Draw `img` over the unit square `ctm` maps (#117). A stencil mask
@@ -777,9 +846,11 @@ impl DrawDevice {
             xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
             ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
         });
+        let mut dirty = Dirty::default();
         // Scratch for `image_row`, kept across rows.
         let mut cols = Vec::new();
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
+            dirty.row(y, x0, cov.len());
             let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
                 return;
             };
@@ -839,6 +910,7 @@ impl DrawDevice {
                 }
             }
         });
+        self.touch(dirty);
     }
 
     fn device_polys(&self, path: &Path, ctm: &Matrix) -> Vec<Vec<P>> {
@@ -957,6 +1029,10 @@ impl Device for DrawDevice {
     }
 
     fn fill_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
+        // A shading can reach anywhere in the clip.
+        let mut dirty = Dirty::default();
+        dirty.add(self.area().intersect(&self.full()));
+        self.touch(dirty);
         self.draw_shading(sh, ctm, alpha);
         Ok(())
     }
@@ -1016,10 +1092,11 @@ impl Device for DrawDevice {
         if rect.is_empty() {
             return false;
         }
+        let spare_dirty = std::mem::take(&mut self.spare_dirty);
         let layer = match self.spare.take() {
             Some(mut buf) if buf.len() == len => {
-                // Drawing can't leave the rectangle: clear just that.
-                for row in rect_rows(&mut buf, rect, self.width) {
+                // Clear what the last group left; the rest is clear.
+                for row in rect_rows(&mut buf, spare_dirty, self.width) {
                     row.fill(0);
                 }
                 Some(buf)
@@ -1049,7 +1126,12 @@ impl Device for DrawDevice {
             below,
             rect,
             isolated,
+            dirty: Dirty::default(),
         });
+        true
+    }
+
+    fn flattens_plain_groups(&self) -> bool {
         true
     }
 
@@ -1063,12 +1145,23 @@ impl Device for DrawDevice {
         } else {
             1.0
         };
-        if alpha > 0.0 {
-            self.composite_layer(&group, layer.rect, layer.isolated, blend, alpha, mask);
+        // Outside what was drawn the layer composites to the canvas as it
+        // is: skip it.
+        let drawn = layer.rect.intersect(&layer.dirty.rect());
+        if alpha > 0.0 && !drawn.is_empty() {
+            self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask);
+            let mut d = Dirty::default();
+            d.add(drawn);
+            self.touch(d);
         }
         // Keep the buffer for the next group, or give its bytes back.
         if self.spare.is_none() {
             self.spare = Some(group);
+            let mut left = layer.dirty;
+            if !layer.isolated {
+                left.add(layer.rect);
+            }
+            self.spare_dirty = left.rect();
         } else {
             self.max_bytes = self.max_bytes.saturating_add(group.len());
         }
@@ -1548,6 +1641,60 @@ fn radial_s(c: &[f64; 6], ext: (bool, bool), x: f64, y: f64) -> Option<f64> {
     }
 }
 
+/// A shortcut's answer for one pixel: the table entry (or none drawn),
+/// or unsure, when the exact path must decide.
+#[derive(Debug, Clone, Copy)]
+enum Quick {
+    Sure(Option<usize>),
+    Unsure,
+}
+
+/// An axial shading's `s` as one affine function of the device pixel
+/// centre, `s = a·x + b·y + c`, for the pixels of `area`: two products
+/// instead of mapping to shading space and dividing (render-speed plan
+/// 1.5). It rounds differently from [`axial_s`], by at most `err`, a
+/// bound with a wide margin from the magnitudes of the terms both sum.
+#[derive(Debug, Clone, Copy)]
+struct AxialAffine {
+    a: f64,
+    b: f64,
+    c: f64,
+    err: f64,
+}
+
+impl AxialAffine {
+    fn new(coords: &[f64; 4], inv: &Matrix, area: IRect) -> Option<AxialAffine> {
+        let [x0, y0, x1, y1] = *coords;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let d = dx * dx + dy * dy;
+        if d == 0.0 || !d.is_finite() {
+            return None;
+        }
+        let a = (inv[0] * dx + inv[1] * dy) / d;
+        let b = (inv[2] * dx + inv[3] * dy) / d;
+        let c = ((inv[4] - x0) * dx + (inv[5] - y0) * dy) / d;
+        // The largest term either sum adds, over the area's corners (each
+        // is an absolute affine value, largest at a corner).
+        let mut mag: f64 = 0.0;
+        for px in [f64::from(area.x0), f64::from(area.x1)] {
+            for py in [f64::from(area.y0), f64::from(area.y1)] {
+                let pu = (inv[0] * px).abs() + (inv[2] * py).abs() + inv[4].abs() + x0.abs();
+                let pv = (inv[1] * px).abs() + (inv[3] * py).abs() + inv[5].abs() + y0.abs();
+                let exact = (pu * dx.abs() + pv * dy.abs()) / d;
+                let affine = (a * px).abs() + (b * py).abs() + c.abs();
+                mag = mag.max(exact + affine);
+            }
+        }
+        // Each side is a few roundings of terms up to `mag`: 1e-12 is
+        // thousands of times their error.
+        let err = mag * 1e-12 + 1e-300;
+        [a, b, c, err]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(AxialAffine { a, b, c, err })
+    }
+}
+
 /// What an axial or radial shading is drawn with a row at a time (D79):
 /// the canvas, the clip, and the colour table both as colours and as
 /// opaque pixels.
@@ -1605,7 +1752,14 @@ impl Lut<'_> {
 /// centre (in shading space), or leave it. The same arithmetic as the
 /// per-pixel path, so the output is the same; each row's pixels and clip
 /// are worked out once, and opaque pixels come straight from the table.
-fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>) {
+///
+/// `quick` may answer first, from the pixel centre in device space: it
+/// gives the entry only when it is sure to be the one `index` gives.
+fn shade_rows(
+    r: &mut ShadeRows<'_>,
+    index: &impl Fn(f64, f64) -> Option<usize>,
+    quick: &impl Fn(f64, f64) -> Quick,
+) {
     let ShadeRows {
         area,
         inv,
@@ -1618,6 +1772,7 @@ fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>)
     let (Ok(x0), Ok(x1)) = (usize::try_from(area.x0), usize::try_from(area.x1)) else {
         return;
     };
+    let mut last: Option<(usize, LutEntry)> = None;
     for y in area.y0..area.y1 {
         let Ok(yu) = usize::try_from(y) else {
             continue;
@@ -1640,12 +1795,26 @@ fn shade_rows(r: &mut ShadeRows<'_>, index: &impl Fn(f64, f64) -> Option<usize>)
                 }
             }
             let px = f64::from(x) + 0.5;
-            let u = inv[0] * px + inv[2] * py + inv[4];
-            let v = inv[1] * px + inv[3] * py + inv[5];
-            let Some(k) = index(u, v) else {
+            let k = match quick(px, py) {
+                Quick::Sure(k) => k,
+                Quick::Unsure => {
+                    let u = inv[0] * px + inv[2] * py + inv[4];
+                    let v = inv[1] * px + inv[3] * py + inv[5];
+                    index(u, v)
+                }
+            };
+            let Some(k) = k else {
                 continue;
             };
-            let (rgb, opaque) = lut.get(k);
+            // Neighbouring pixels mostly share an entry.
+            let (rgb, opaque) = match last {
+                Some((lk, e)) if lk == k => e,
+                _ => {
+                    let e = lut.get(k);
+                    last = Some((k, e));
+                    e
+                }
+            };
             if a >= 1.0 {
                 if let Some([r, g, b]) = opaque {
                     *d = [r, g, b, 255];
@@ -1781,21 +1950,59 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
-                let index = |u: f64, v: f64| {
-                    let s = axial_s(coords, u, v);
+                let entry = |s: f64| {
                     if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
                         return None;
                     }
                     Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
                 };
-                shade_rows(&mut rows, &index);
+                let exact = |u: f64, v: f64| entry(axial_s(coords, u, v));
+                // Below 0 and above 1 the entry is constant. Between, the
+                // table position `t` reaches is worked out with a product
+                // for the division, and trusted only when it is further
+                // from a step than the roundings of `s` and of the product
+                // could move it.
+                let (before, after) = (entry(-1.0), entry(2.0));
+                let dt = t.1 - t.0;
+                let span = t1 - t0;
+                let steps = (LUT_SIZE - 1) as f64;
+                let scale = if span == 0.0 { 0.0 } else { steps / span };
+                let affine = AxialAffine::new(coords, &inv, area).filter(|_| scale.is_finite());
+                let slack = affine.map_or(0.0, |f| {
+                    (f.err * dt.abs() + 1e-12 * (t.0.abs() + dt.abs() + t0.abs())) * scale.abs()
+                        + 1e-9
+                });
+                let quick = |px: f64, py: f64| {
+                    let Some(f) = affine else {
+                        return Quick::Unsure;
+                    };
+                    let s = f.a * px + f.b * py + f.c;
+                    if s + f.err < 0.0 {
+                        return Quick::Sure(before);
+                    }
+                    if s - f.err > 1.0 {
+                        return Quick::Sure(after);
+                    }
+                    if s - f.err < 0.0 || s + f.err > 1.0 {
+                        return Quick::Unsure;
+                    }
+                    let pos = (t.0 + s * dt - t0) * scale + 0.5;
+                    // Truncation is the floor here: below 0 is unsure.
+                    let k = pos.min(steps) as usize;
+                    let frac = pos - k as f64;
+                    if !(pos >= 0.0 && frac > slack && frac < 1.0 - slack) {
+                        return Quick::Unsure;
+                    }
+                    Quick::Sure(Some(k))
+                };
+                shade_rows(&mut rows, &exact, &quick);
             }
             Kind::Radial { coords, t, extend } => {
                 let index = |u: f64, v: f64| {
                     let s = radial_s(coords, *extend, u, v)?;
                     Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
                 };
-                shade_rows(&mut rows, &index);
+                shade_rows(&mut rows, &index, &|_, _| Quick::Unsure);
             }
             Kind::Triangles(tris) => {
                 let mut buf = Vec::new();
