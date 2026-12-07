@@ -180,6 +180,9 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
             }
         }
         if let Some(splan) = splan {
+            // The tree's `/OBJR`s name the first copy of each annotation.
+            let first = std::mem::take(&mut copier.first_copies);
+            copier.map.extend(first);
             let before = tagged.clashes;
             structure::collect(&mut copier, &mut out, splan, &mut tagged)?;
             let clashes = tagged.clashes.saturating_sub(before);
@@ -654,6 +657,12 @@ pub(crate) fn build_tree_at(
     Ok(())
 }
 
+/// Why merge drops an annotation (see [`Copier::drops_annot`]).
+pub(crate) enum Dropped {
+    Widget,
+    Link,
+}
+
 pub(crate) fn is_annotation(o: Result<&Object>) -> bool {
     matches!(o, Ok(Object::Dict(d)) if d.get(b"Rect").is_some() && d.get(b"Subtype").is_some())
 }
@@ -721,6 +730,12 @@ pub(crate) struct Copier<'s> {
     struct_elems: BTreeSet<ObjId>,
     /// New `/StructParent` keys for annotations (D34).
     struct_parent: BTreeMap<ObjId, i64>,
+    /// Source annotation → its first copy, for those of a page selected
+    /// twice: the copy the structure tree refers to (D160).
+    pub(crate) first_copies: BTreeMap<ObjId, ObjId>,
+    /// New keys for XObjects' `/StructParent(s)`; `None` for an untagged
+    /// source (and outside merge), whose keys are dropped.
+    pub(crate) xkeys: Option<structure::XKeys>,
     /// The source's structure index (D139): its elements not in
     /// `struct_elems` were skipped by the pruner, and are dropped.
     struct_index: Option<std::sync::Arc<structure::Index>>,
@@ -743,6 +758,8 @@ impl<'s> Copier<'s> {
             fields: BTreeSet::new(),
             struct_elems: BTreeSet::new(),
             struct_parent: BTreeMap::new(),
+            first_copies: BTreeMap::new(),
+            xkeys: None,
             struct_index: None,
         }
     }
@@ -795,18 +812,20 @@ impl<'s> Copier<'s> {
             let Some(dict) = self.src.resolve(a)?.as_dict() else {
                 continue;
             };
-            match dict.get(b"Subtype").and_then(Object::as_name) {
-                Some(b"Widget") if self.keep_widgets => {}
-                Some(b"Widget") => {
+            match self.drops_annot(dict) {
+                Some(Dropped::Widget) => {
                     self.dropped_widgets = self.dropped_widgets.saturating_add(1);
                     continue;
                 }
-                Some(b"Link") => match self.target(dict) {
-                    (nav::Target::Other, _) => {}
-                    (nav::Target::Lost, _) => {
-                        self.dropped_links = self.dropped_links.saturating_add(1);
-                        continue;
-                    }
+                Some(Dropped::Link) => {
+                    self.dropped_links = self.dropped_links.saturating_add(1);
+                    continue;
+                }
+                None => {}
+            }
+            if dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Link") {
+                match self.target(dict) {
+                    (nav::Target::Other | nav::Target::Lost, _) => {}
                     (nav::Target::Page(arr), action) => {
                         let rewritten = Object::Dict(Self::with_explicit(dict, arr, action));
                         match a {
@@ -820,12 +839,24 @@ impl<'s> Copier<'s> {
                             }
                         }
                     }
-                },
-                _ => {}
+                }
             }
             kept.push(a.clone());
         }
         Ok(kept)
+    }
+
+    /// Whether [`Self::filter_annots`] drops annotation `dict`, and why:
+    /// a form widget of a source without a form, or an internal link
+    /// whose target is not in the output.
+    pub(crate) fn drops_annot(&self, dict: &Dict) -> Option<Dropped> {
+        match dict.get(b"Subtype").and_then(Object::as_name) {
+            Some(b"Widget") if !self.keep_widgets => Some(Dropped::Widget),
+            Some(b"Link") if matches!(self.target(dict).0, nav::Target::Lost) => {
+                Some(Dropped::Link)
+            }
+            _ => None,
+        }
     }
 
     /// Copy a value, allocating output objects for references it reaches.
@@ -905,6 +936,18 @@ impl<'s> Copier<'s> {
         Ok(Object::Ref(new))
     }
 
+    /// An XObject's `/StructParent(s)` gets a new key with its entry, or
+    /// goes: the source's would name some other entry of the output's.
+    fn rekey_xobject(&mut self, d: &mut Dict) {
+        for key in ["StructParent", "StructParents"] {
+            if let Some(Object::Integer(k)) = d.remove(key.as_bytes())
+                && let Some(nk) = self.xkeys.as_mut().and_then(|x| x.add(k))
+            {
+                d.insert(Name::from(key), Object::Integer(nk));
+            }
+        }
+    }
+
     /// Forget the copies of annotations other than widgets, so the next
     /// page that reaches them gets its own; returns the forgotten copies.
     /// (Rebuilt with `extend`: `BTreeMap::retain` costs WASM size, D119.)
@@ -912,10 +955,12 @@ impl<'s> Copier<'s> {
         let mut forgotten = Vec::new();
         let old = std::mem::take(&mut self.map);
         let src = self.src;
+        let first = &mut self.first_copies;
         self.map.extend(old.into_iter().filter(|(o, n)| {
             let keep = !is_markup(src.get(*o));
             if !keep {
                 forgotten.push(*n);
+                first.entry(*o).or_insert(*n);
             }
             keep
         }));
@@ -930,8 +975,30 @@ impl<'s> Copier<'s> {
                 Some(o) => o.clone(),
                 None => self.src.get(old)?.clone(),
             };
-            if let (Some(k), Object::Dict(d)) = (self.struct_parent.get(&old), &mut obj) {
-                d.insert(Name::from("StructParent"), Object::Integer(*k));
+            if let Object::Dict(d) = &mut obj
+                && d.get(b"StructParent").is_some()
+                && d.get(b"Rect").is_some()
+                && d.get(b"Subtype").is_some()
+            {
+                // An annotation keeps a `/StructParent` only with a new key:
+                // the source's would name some other entry of the output's
+                // parent tree. Only the first copy of one is in the tree.
+                match self.struct_parent.get(&old) {
+                    Some(k) if self.first_copies.get(&old).is_none_or(|f| *f == new) => {
+                        d.insert(Name::from("StructParent"), Object::Integer(*k));
+                    }
+                    _ => {
+                        d.remove(b"StructParent");
+                    }
+                }
+            }
+            if let Object::Stream(st) = &mut obj
+                && matches!(
+                    st.dict.get(b"Subtype").and_then(Object::as_name),
+                    Some(b"Form" | b"Image")
+                )
+            {
+                self.rekey_xobject(&mut st.dict);
             }
             let copied = self.copy(&obj, out)?;
             out.set(new, copied);

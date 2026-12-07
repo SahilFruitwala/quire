@@ -1281,6 +1281,238 @@ fn struct_tree_pruned_to_selection() {
     assert_eq!(struct_parents(&back), [Some(0)]);
 }
 
+#[test]
+fn struct_tree_drops_tags_of_dropped_links() {
+    // `tagged()` with its link pointing inside the file, at page 2. With
+    // page 1 alone the link is dropped (its target isn't in the output),
+    // so its `Link` element, whose only content is the link, goes too,
+    // and so does its parent-tree entry (D160).
+    let src = String::from_utf8_lossy(&tagged()).replace(
+        "/A <</S /URI /URI (https://example.com)>>",
+        "/Dest [4 0 R /Fit]",
+    );
+    let a = open(src.into_bytes());
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0]),
+    }])
+    .unwrap();
+    assert!(codes(&m).contains(&WarningCode::DroppedLinks));
+    let back = round_trip(&m);
+    let root = struct_root(&back);
+    assert_eq!(elems(&back, &root), ["Document", "P"]);
+    assert_eq!(parent_tree_keys(&back, &root), [0]);
+    // With both pages the link is kept, and its element with it.
+    let m = merge(&[whole(&a)]).unwrap();
+    let back = round_trip(&m);
+    let root = struct_root(&back);
+    assert_eq!(
+        elems(&back, &root),
+        ["Document", "P", "Custom", "Link", "Figure"]
+    );
+}
+
+#[test]
+fn struct_tree_keeps_rows_of_empty_cells() {
+    // A table row whose only cell is empty: the row has no
+    // content, like an empty element, and is kept beside its siblings, by
+    // the first merge and by later ones, which use the cached index (D139).
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 1>>",
+        "<</Type /StructTreeRoot /K [6 0 R] /ParentTree 11 0 R /ParentTreeNextKey 2>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0>>",
+        "<</Type /StructElem /S /TR /P 6 0 R /K [10 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 4 0 R /K 0>>",
+        "<</Type /StructElem /S /TD /P 8 0 R /K []>>",
+        "<</Nums [0 [7 0 R] 1 [9 0 R]]>>",
+    ]));
+    for _ in 0..2 {
+        let m = merge(&[MergeInput {
+            doc: &a,
+            pages: Some(&[0]),
+        }])
+        .unwrap();
+        let back = round_trip(&m);
+        assert_eq!(
+            elems(&back, &struct_root(&back)),
+            ["Document", "P", "TR", "TD"]
+        );
+    }
+}
+
+#[test]
+fn struct_tree_without_parent_tree_gets_none() {
+    // Against the spec, but common: a tree with no `/ParentTree`. Readers
+    // then find a page's elements by walking the tree, which an empty
+    // parent tree in the output would stop.
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /StructTreeRoot /K 6 0 R>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0>>",
+    ]));
+    let back = round_trip(&merge(&[whole(&a)]).unwrap());
+    let root = struct_root(&back);
+    assert_eq!(elems(&back, &root), ["Document", "P"]);
+    assert!(root.get(b"ParentTree").is_none());
+    assert!(root.get(b"ParentTreeNextKey").is_none());
+}
+
+#[test]
+fn struct_tree_page_twice_links_first_copy() {
+    // A page selected twice: each copy has its own link annotation, and
+    // only the first copy is tagged, so the `Link` element's `/OBJR` names
+    // the first copy's annotation, and only that one has a `/StructParent`.
+    let a = open(tagged());
+    let m = merge(&[MergeInput {
+        doc: &a,
+        pages: Some(&[0, 0]),
+    }])
+    .unwrap();
+    let back = round_trip(&m);
+    let pages = back.pages().unwrap();
+    let annot = |i: usize| {
+        let Ok(Object::Array(a)) = back.get_key(&pages[i].dict, b"Annots") else {
+            panic!()
+        };
+        a[0].as_ref_id().unwrap()
+    };
+    let (first, second) = (annot(0), annot(1));
+    assert_ne!(first, second);
+    let root = struct_root(&back);
+    let Object::Array(k) = root.get(b"K").unwrap() else {
+        panic!()
+    };
+    let doc_elem = back.resolve(&k[0]).unwrap().as_dict().unwrap();
+    let Ok(Object::Array(kids)) = back.get_key(doc_elem, b"K") else {
+        panic!()
+    };
+    let link = kids
+        .iter()
+        .filter_map(|x| back.resolve(x).ok()?.as_dict())
+        .find(|d| d.get(b"S").and_then(Object::as_name) == Some(b"Link"))
+        .unwrap();
+    let objr = back.get_key(link, b"K").unwrap().as_dict().unwrap();
+    assert_eq!(objr.get(b"Obj").and_then(Object::as_ref_id), Some(first));
+    let sp = |id| {
+        back.get(id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"StructParent")
+            .cloned()
+    };
+    assert_eq!(sp(first), Some(Object::Integer(1)));
+    assert_eq!(sp(second), None);
+}
+
+#[test]
+fn struct_parent_without_entry_is_dropped() {
+    // An annotation whose `/StructParent` has no parent-tree entry (a
+    // broken source, or an untagged one) loses it: kept, it would name
+    // whatever entry the output gives that key. Here the untagged second
+    // input's link says 0, the first input's page key.
+    let a = open(tagged());
+    let b = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /Annots [4 0 R]>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 0 /A <</S /URI /URI (https://example.com)>>>>",
+    ]));
+    let back = round_trip(&merge(&[whole(&a), whole(&b)]).unwrap());
+    let pages = back.pages().unwrap();
+    let Ok(Object::Array(annots)) = back.get_key(&pages[2].dict, b"Annots") else {
+        panic!()
+    };
+    let annot = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
+    assert_eq!(annot.get(b"StructParent"), None);
+    // The tagged input's link keeps its new key.
+    let Ok(Object::Array(annots)) = back.get_key(&pages[0].dict, b"Annots") else {
+        panic!()
+    };
+    let annot = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
+    assert_eq!(annot.get(b"StructParent"), Some(&Object::Integer(1)));
+}
+
+/// `tagged()` with a form XObject on page 2 whose own `/StructParent`
+/// (key 3) names the `Figure`; untagged without the catalog's tree.
+fn tagged_xobject(tagged: bool) -> Document {
+    let cat = if tagged {
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R>>"
+    } else {
+        "<</Type /Catalog /Pages 2 0 R>>"
+    };
+    open(build(&[
+        cat,
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 2 /Resources <</XObject <</X1 11 0 R>>>>>>",
+        "<</Type /StructTreeRoot /K [6 0 R] /ParentTree 12 0 R /ParentTreeNextKey 4>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 10 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0>>",
+        "<</Type /StructElem /S /Custom /P 6 0 R /Pg 4 0 R /K [0 1]>>",
+        "null",
+        "<</Type /StructElem /S /Figure /P 6 0 R /K <</Type /MCR /Pg 4 0 R /MCID 2>>>>",
+        "<</Type /XObject /Subtype /Form /BBox [0 0 10 10] /StructParent 3 /Length 0>>\nstream\n\nendstream",
+        "<</Nums [0 [7 0 R] 2 [8 0 R 8 0 R 10 0 R] 3 10 0 R]>>",
+    ]))
+}
+
+fn xobject_struct_parent(doc: &Document) -> Option<Object> {
+    let page = &doc.pages().unwrap()[0];
+    let res = doc
+        .get_key(&page.dict, b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let xo = doc.get_key(res, b"XObject").unwrap().as_dict().unwrap();
+    let Ok(Object::Stream(s)) = doc.get_key(xo, b"X1") else {
+        panic!()
+    };
+    s.dict.get(b"StructParent").cloned()
+}
+
+#[test]
+fn struct_parent_of_xobject_rekeyed() {
+    // The XObject gets a new key after its page's, with its entry.
+    let page2 = |a: &Document| {
+        round_trip(
+            &merge(&[MergeInput {
+                doc: a,
+                pages: Some(&[1]),
+            }])
+            .unwrap(),
+        )
+    };
+    let back = page2(&tagged_xobject(true));
+    let root = struct_root(&back);
+    assert_eq!(parent_tree_keys(&back, &root), [0, 1]);
+    assert_eq!(xobject_struct_parent(&back), Some(Object::Integer(1)));
+    let pt = back
+        .get_key(&root, b"ParentTree")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let Ok(Object::Array(n)) = back.get_key(pt, b"Nums") else {
+        panic!()
+    };
+    let fig = back.resolve(&n[3]).unwrap().as_dict().unwrap();
+    assert_eq!(
+        fig.get(b"S").and_then(Object::as_name),
+        Some(&b"Figure"[..])
+    );
+    // Untagged, the key has no entry to name: it goes.
+    let back = page2(&tagged_xobject(false));
+    assert_eq!(xobject_struct_parent(&back), None);
+}
+
 /// `tagged()` plus a content-free element (`Note`) and a reference from
 /// page 1's annotation to page 2's `Figure`.
 fn tagged_split() -> Vec<u8> {
