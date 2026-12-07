@@ -2502,3 +2502,22 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D168 — Opaque fills drawn in runs (#174, render-speed plan 2.7)
+Decided 2026-12-07. Numbered after D167 (#240), which is still open, as are D164–D166 (#238, #239).
+- **Where the time goes:** a WASM CPU profile at 1.5×, pages 1–3. On the 117 tier-C files without images, `Ink::row` is 27% of self time and `raster::fill` 21%. On 80 transparency files they are 12% and 7%, and on the third-party files 10% and 7%. The plan's other targets are nowhere near that: `blend::composite`, `blend::lerp` and `composite_layer` have no samples of their own (they are inlined), `Mask::at` and `refresh_clip` round to 0, and `Clip::at` is 1–3%.
+- **What `Ink::row` spends it on:** counters on the slowest page, tier-C 0000387 (691 ms for one page). Its three pages emit 122 million pixels, about 37 layers of page-sized overdraw. 92 million of them are opaque ink at full coverage, which already ended up as a plain copy of the colour, but each went through the coverage scale, the clip test and the `a >= 1` branch first. Only 7 million blend.
+- **Change:** where opaque ink at full coverage is exactly its colour, a run of full coverage is now filled with the colour in one go. That is the whole row without a clip, or the whole pixels inside a plain rectangular clip that covers the row fully. Everything else takes the per-pixel path as before. Clips other than a plain rectangle now read the clip a row at a time (`RowClip`, D75/D158), whose values are exactly `Clip::at`'s.
+- **Identical output:** native `render_hash`, pages 1–3, 7,363 renders, no differences with master: tier C and the third-party files at 1.5× and 0.25× in RGBA, and tier C at 1.5× in RGB.
+- **Result (WASM, cold, median of 7, builds interleaved; master run twice differs by ≤ 0.1%):**
+
+  | Set | Master | This change | Change |
+  |---|---|---|---|
+  | 117 tier-C files without images | 1,993 ms | 1,844 ms | −7.5% |
+  | 80 tier-C files with transparency | 2,212 ms | 2,126 ms | −3.9% |
+  | Third-party files | 458 ms | 450 ms | −1.7% |
+  | 0000387 alone | 672 ms | 555 ms | −17.4% |
+
+  Natively 0000387 is −13%. Two files with few opaque runs, 0000638 and 0000020, came out +4% and +3%, in the range of native noise for whole-process timing.
+- **Size:** WASM core +830 bytes.
+- **Not done:** the plan's integer compositing. Blending in integers rather than `f32` would change pixels, and those functions don't show in the profile, so it isn't worth giving up identical output here. The blending pixels (7 of 122 million on 0000387) could take `f32x4` lanes with the same operations in the same order, which keeps output identical. `raster::fill` is the other large cost, and plan item 2.11 covers it.
