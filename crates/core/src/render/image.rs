@@ -645,6 +645,13 @@ enum Conv {
     },
 }
 
+/// [`Conv::Table`] and [`Conv::Channels`] for 8-bit samples, indexed by
+/// byte without bounds checks.
+enum Bytes8 {
+    Table([[u8; 3]; 256]),
+    Channels([[u8; 256]; 3]),
+}
+
 /// Entries in a `Conv::Space` colour cache (a power of two).
 const CACHE_SIZE: usize = 4096;
 
@@ -1307,8 +1314,46 @@ pub(crate) fn load(
     {
         let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
         let mut last = (u64::MAX, [0u8; 3]);
+        // 8-bit gray, indexed or RGB: whole rows straight from the bytes
+        // through 256-entry tables, into the output sized up front
+        // (render-speed plan 1.7). The same tables, so the same pixels.
+        let bytes8 = (bpc == 8).then(|| match &conv {
+            Conv::Table(t) if n == 1 => Some(Bytes8::Table(std::array::from_fn(|i| {
+                t.get(i).copied().unwrap_or([0; 3])
+            }))),
+            Conv::Channels(t) if n == 3 => Some(Bytes8::Channels(std::array::from_fn(|c| {
+                std::array::from_fn(|i| t.get(c).and_then(|t| t.get(i)).copied().unwrap_or(0))
+            }))),
+            _ => None,
+        });
         for y in 0..h {
             let start = y.saturating_mul(row_bytes);
+            if let Some(Some(tab)) = &bytes8
+                && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
+            {
+                let at = out.len();
+                out.resize(at.saturating_add(w.saturating_mul(4)), 255);
+                let dst = out.get_mut(at..).unwrap_or_default().as_chunks_mut::<4>().0;
+                match tab {
+                    Bytes8::Table(t) => {
+                        for (d, v) in dst.iter_mut().zip(row) {
+                            let [r, g, b] = t.get(usize::from(*v)).copied().unwrap_or_default();
+                            *d = [r, g, b, 255];
+                        }
+                    }
+                    Bytes8::Channels([tr, tg, tb]) => {
+                        for (d, [r, g, b]) in dst.iter_mut().zip(row.as_chunks::<3>().0) {
+                            *d = [
+                                tr.get(usize::from(*r)).copied().unwrap_or(0),
+                                tg.get(usize::from(*g)).copied().unwrap_or(0),
+                                tb.get(usize::from(*b)).copied().unwrap_or(0),
+                                255,
+                            ];
+                        }
+                    }
+                }
+                continue;
+            }
             // 8-bit CMYK, Lab, ICC and the like: from the bytes, keyed as
             // the colour cache keys them (one call per pixel was most of a
             // CMYK photo's time).
