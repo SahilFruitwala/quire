@@ -2501,4 +2501,4 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, as D34 says:** the second copy of a page selected twice is untagged; `/IDTree` isn't rebuilt (10 files); `/MarkInfo` isn't set when an input is untagged.
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
-- **Size:** WASM core 2,528,178 → 2,532,900 bytes (+4,722), 88,540 under D130's 2.5 MiB.
+- **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
