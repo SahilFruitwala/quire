@@ -58,9 +58,10 @@ use crate::decoder::ColorConvert16Ptr;
 
 mod avx;
 mod neon64;
+mod wasm;
 mod scalar;
 
-#[allow(unused_variables)]
+#[allow(unused_variables, unreachable_code)]
 pub fn choose_ycbcr_to_rgb_convert_func(
     type_need: ColorSpace, options: &DecoderOptions
 ) -> Option<ColorConvert16Ptr> {
@@ -90,6 +91,15 @@ pub fn choose_ycbcr_to_rgb_convert_func(
                 _ => () // fall through to scalar, which has more types
             };
         }
+    }
+    // Quire: WebAssembly SIMD, decided at compile time.
+    #[cfg(all(feature = "wasm_simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        match type_need {
+            ColorSpace::RGB => return Some(wasm::ycbcr_to_rgb_wasm),
+            ColorSpace::RGBA => return Some(wasm::ycbcr_to_rgba_wasm),
+            _ => ()
+        };
     }
     // when there is no x86 or we haven't returned by here, resort to scalar
     return match type_need {

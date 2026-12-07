@@ -2502,3 +2502,16 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D167 — JPEG IDCT and colour conversion in WebAssembly SIMD (#174, render-speed plan 2.6)
+Decided 2026-12-07. Follows D158, which built the core with WebAssembly SIMD, and D90, which vendored zune-jpeg. Numbered after D164 (#238) and D165–D166 (#239), which are still open.
+- **Where the time goes:** a WASM CPU profile (names kept, `wasm-opt -g`) of 40 tier-C files heavy with JPEGs, pages 1–3. zune-jpeg is 23% of self time at 1.5× and 33% at 0.25×, but most of that is Huffman decoding (12% and 26%), which SIMD can't help. The full 8×8 IDCT is 2.6%, colour conversion 3.7% and upsampling 0.4% at 1.5×. Reduced decoding (D90's `idct_scaled`, 2.1%) has its own float IDCT and is left alone.
+- **Change:** zune-jpeg already has NEON code for both, which Quire never built (`default-features = false`). A new feature, `wasm_simd`, adds `idct/wasm.rs` and `color_convert/wasm.rs`, translations of the NEON files to `core::arch::wasm32`. They're chosen at compile time on wasm32 with `simd128`; every other target stays scalar. `crates/core` turns the feature on. See `vendor/zune-jpeg/QUIRE.md`.
+- **Identical output:** the integer arithmetic wraps like the scalar code's `wrapping_*`, and the final narrowing saturates before the clamp, so the result equals the scalar clamp. Checked three ways:
+  - Renders: the 530 tier-C files with DCTDecode, pages 1–3 at 1.5× and 0.25×, 2,414 renders, all byte-identical with master.
+  - IDCT: 140 million random blocks through `idct_wasm` and `idct_int` in WASM (full-range, realistic, sparse, DC-only, and strides with too short an output), no mismatches.
+  - Colour conversion is private to the crate, so only the corpus checks it.
+- **One difference on broken files:** for a block whose AC terms are all zero, the scalar code (`idct_int_1x1`) indexes the output directly and panics, which traps in WASM, when the output is too short. The SIMD code skips the store, as the scalar full IDCT already does.
+- **Result:** the 40 files, cold renders, median of 7, builds interleaved: −2.0% at 1.5× (1,900 → 1,862 ms) and −1.7% at 0.25× (848 → 833 ms). Master run twice differs by 0.0% and 0.2%.
+- **Size:** WASM core 2,538,956 → 2,542,694 bytes (+3,738), 78,746 under D130's 2.5 MiB.
+- **Not done:** the 4×4 IDCT (1.1–1.75%) has only an AVX2 version upstream. Huffman decoding is the bigger part of JPEG time, but it's serial bit-reading, not SIMD work.
