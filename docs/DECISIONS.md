@@ -2502,3 +2502,11 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D171 — The rasteriser's accumulator in f32: tried, not adopted (#174, render-speed plan 2.11)
+Decided 2026-12-07. Numbered after D164–D170 (#238–#242), which are still open.
+- **The plan:** accumulate coverage in `f32` rather than `f64`, halving the memory `raster::fill` walks, as a step towards SIMD prefix sums. `raster::fill` is 21% of WASM self time on tier-C pages without images (D168's profile).
+- **Tried:** the cell array, `add` and the running sum along a row in `f32`; edge geometry stayed `f64`.
+- **Speed:** none. Natively, six fill-heavy tier-C files moved −0.3% in total (median of 5). In WASM, cold renders at 1.5×, median of 7, builds interleaved: −0.2% on the 117 tier-C files without images, +0.1% on the third-party files, 0.0% on 80 transparency files and on 0000387 alone. Master run twice differs by up to 0.1%. The fill isn't limited by the width of its accumulator.
+- **Output:** not identical. At 1.5×, 1,333 of 2,530 pages (tier C and third-party, pages 1–3) change, in 7.5e-5 of all pixels. Every change is 1 level, or 2 in 0.1% of cases, on partly covered edge pixels: glyph edges and thin rules. Alpha never changes.
+- **Not adopted:** a change to output for no gain. SIMD prefix sums would build on this, so they're dropped with it. What `raster::fill` spends its time on needs a profile below the function level first.
