@@ -759,6 +759,7 @@ impl Conv {
         self.rgb(cs, px.get(..p.len()).unwrap_or_default())
     }
 
+    #[inline]
     fn rgb(&mut self, cs: &ColourSpace, px: &[u16]) -> [u8; 3] {
         match self {
             Conv::Table(t) => px
@@ -1398,13 +1399,17 @@ pub(crate) fn load(
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
     let mut rows = 0u32;
+    // Per grid column, where its sample starts in the row and the output
+    // column it adds into: worked out once, not divided for every pixel
+    // (render-speed plan 1.8).
+    let cols: Vec<(usize, usize)> = (0..gw)
+        .map(|x| (ix(x).saturating_mul(n), x.checked_div(fx).unwrap_or(0)))
+        .collect();
     for y in 0..gh {
         let start = iy(y).saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for x in 0..gw {
-            let at = ix(x).saturating_mul(n);
+        for (x, &(at, ox)) in cols.iter().enumerate() {
             let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
-            let ox = x.checked_div(fx).unwrap_or(0);
             if stencil {
                 // Painted where the decoded sample is 0 (§8.9.6.2).
                 let v = f64::from(px.first().copied().unwrap_or(0));
