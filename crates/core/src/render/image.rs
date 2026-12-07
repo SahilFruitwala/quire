@@ -618,7 +618,9 @@ fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<P
             (0..=255u8)
                 .map(|b| {
                     std::array::from_fn(|j| {
-                        let bit = usize::from((b >> (7 - j)) & 1);
+                        let bit = usize::from(
+                            b.checked_shl(u32::try_from(j).unwrap_or(7)).unwrap_or(0) & 0x80 != 0,
+                        );
                         table.get(bit).copied().unwrap_or(0)
                     })
                 })
