@@ -71,6 +71,41 @@ struct Layer {
     below: Vec<u8>,
     rect: IRect,
     isolated: bool,
+    /// Every pixel drawn into the layer so far: outside it, an isolated
+    /// layer is still clear and a non-isolated one still the backdrop,
+    /// and compositing either leaves the canvas as it is.
+    dirty: Dirty,
+}
+
+/// A bounding box grown by the pixels drawn.
+#[derive(Debug, Clone, Copy, Default)]
+struct Dirty(Option<IRect>);
+
+impl Dirty {
+    fn add(&mut self, r: IRect) {
+        if r.is_empty() {
+            return;
+        }
+        self.0 = Some(match self.0 {
+            None => r,
+            Some(d) => IRect::new(
+                d.x0.min(r.x0),
+                d.y0.min(r.y0),
+                d.x1.max(r.x1),
+                d.y1.max(r.y1),
+            ),
+        });
+    }
+
+    /// Pixels `x0..x0 + len` of row `y`.
+    fn row(&mut self, y: i32, x0: i32, len: usize) {
+        let x1 = x0.saturating_add(i32::try_from(len).unwrap_or(i32::MAX));
+        self.add(IRect::new(x0, y, x1, y.saturating_add(1)));
+    }
+
+    fn rect(self) -> IRect {
+        self.0.unwrap_or_default()
+    }
 }
 
 /// The current clip.
@@ -349,6 +384,8 @@ pub struct DrawDevice {
     /// (its bytes stay counted): only a group's rectangle is ever cleared
     /// or read, so it needn't be zeroed whole.
     spare: Option<Vec<u8>>,
+    /// Where [`DrawDevice::spare`] may not be clear.
+    spare_dirty: IRect,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -412,6 +449,7 @@ impl DrawDevice {
             eff: None,
             layers: Vec::new(),
             spare: None,
+            spare_dirty: IRect::default(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -437,6 +475,13 @@ impl DrawDevice {
             i32::try_from(self.width).unwrap_or(i32::MAX),
             i32::try_from(self.height).unwrap_or(i32::MAX),
         )
+    }
+
+    /// Note pixels drawn in `r` in the innermost group's layer, if any.
+    fn touch(&mut self, r: Dirty) {
+        if let (Some(l), Some(r)) = (self.layers.last_mut(), r.0) {
+            l.dirty.add(r);
+        }
     }
 
     /// The innermost clip, without the soft mask.
@@ -554,9 +599,12 @@ impl DrawDevice {
         // mask per fill would cost more than the fill.
         let clip = self.eff.as_ref();
         let data = &mut self.data;
+        let mut dirty = Dirty::default();
         fill(polys, rule, area, &mut |y, x0, cov| {
+            dirty.row(y, x0, cov.len());
             ink.row(data, w, clip, y, x0, cov);
         });
+        self.touch(dirty);
     }
 
     /// Paint a cached glyph's coverage rows, offset by `(dx, dy)` whole
@@ -568,6 +616,7 @@ impl DrawDevice {
         }
         let w = self.width as usize;
         let clip = self.eff.as_ref();
+        let mut dirty = Dirty::default();
         for (ry, rx, cov) in rows {
             let y = ry.saturating_add(dy);
             if y < area.y0 || y >= area.y1 {
@@ -586,8 +635,10 @@ impl DrawDevice {
                 continue;
             };
             let part = cov.get(au..bu).unwrap_or_default();
+            dirty.row(y, x0.saturating_add(a), part.len());
             ink.row(&mut self.data, w, clip, y, x0.saturating_add(a), part);
         }
+        self.touch(dirty);
     }
 
     /// Draw `img` over the unit square `ctm` maps (#117). A stencil mask
@@ -743,7 +794,9 @@ impl DrawDevice {
             xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
             ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
         });
+        let mut dirty = Dirty::default();
         fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
+            dirty.row(y, x0, cov.len());
             let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
                 return;
             };
@@ -802,6 +855,7 @@ impl DrawDevice {
                 }
             }
         });
+        self.touch(dirty);
     }
 
     fn device_polys(&self, path: &Path, ctm: &Matrix) -> Vec<Vec<P>> {
@@ -920,6 +974,10 @@ impl Device for DrawDevice {
     }
 
     fn fill_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
+        // A shading can reach anywhere in the clip.
+        let mut dirty = Dirty::default();
+        dirty.add(self.area().intersect(&self.full()));
+        self.touch(dirty);
         self.draw_shading(sh, ctm, alpha);
         Ok(())
     }
@@ -979,10 +1037,11 @@ impl Device for DrawDevice {
         if rect.is_empty() {
             return false;
         }
+        let spare_dirty = std::mem::take(&mut self.spare_dirty);
         let layer = match self.spare.take() {
             Some(mut buf) if buf.len() == len => {
-                // Drawing can't leave the rectangle: clear just that.
-                for row in rect_rows(&mut buf, rect, self.width) {
+                // Clear what the last group left; the rest is clear.
+                for row in rect_rows(&mut buf, spare_dirty, self.width) {
                     row.fill(0);
                 }
                 Some(buf)
@@ -1012,6 +1071,7 @@ impl Device for DrawDevice {
             below,
             rect,
             isolated,
+            dirty: Dirty::default(),
         });
         true
     }
@@ -1030,12 +1090,23 @@ impl Device for DrawDevice {
         } else {
             1.0
         };
-        if alpha > 0.0 {
-            self.composite_layer(&group, layer.rect, layer.isolated, blend, alpha, mask);
+        // Outside what was drawn the layer composites to the canvas as it
+        // is: skip it.
+        let drawn = layer.rect.intersect(&layer.dirty.rect());
+        if alpha > 0.0 && !drawn.is_empty() {
+            self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask);
+            let mut d = Dirty::default();
+            d.add(drawn);
+            self.touch(d);
         }
         // Keep the buffer for the next group, or give its bytes back.
         if self.spare.is_none() {
             self.spare = Some(group);
+            let mut left = layer.dirty;
+            if !layer.isolated {
+                left.add(layer.rect);
+            }
+            self.spare_dirty = left.rect();
         } else {
             self.max_bytes = self.max_bytes.saturating_add(group.len());
         }
