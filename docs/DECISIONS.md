@@ -2502,3 +2502,31 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D173 — Render on workers that stay up: `RenderPool` (#174, plan 3.1)
+Decided 2026-12-07. Item 3.1 of `docs/research/render-speed-plan.md` (PR #235), at the owner's go-ahead after a WASM spike. Amends D43 only in sharing its worker.
+- **Why:** the plan measured 2.4× natively on 4 threads, each opening its own document. Shared-memory threads stay out, for D43's reasons and because `Document` isn't `Sync`.
+- **Spike first (WASM in Node, production build of master c45985b, 8 cores of which 4 are performance cores, median of 7, one process per run):** persistent workers, each with its own copy of the document open, against one thread, rendering the first 16 pages of each file.
+  - 30 multi-page tier-C files, 422 pages, 1.5×: one thread 3,652 ms; 2 workers 1.75×, 4 workers 2.73×, 6 and 8 workers 2.89×.
+  - The same at 0.25×: 2 workers 1.65×, 4 workers 2.42×.
+  - 26 multi-page third-party files, 416 light pages (0.6 ms each), 1.5×: 4 workers 1.23×. Copying, opening and closing the document per worker outweighs pages this cheap, so the gain shows on documents that stay open.
+  - Starting 4 workers took 14 ms; opening a document in all four, under 1 ms per document.
+  - The first page came back no later than on one thread. Pixels were identical for every worker count.
+- **API (JS):**
+  - `RenderPool.open(data, { workers, fonts, cidMaps, codecs, ...openOptions })` starts the workers and opens a copy of `data` in each; it rejects as `Pdf.open` throws. One document per pool.
+  - `workers` defaults to one less than the cores, 1–4: more added about 6% on 4 performance cores, and each worker holds the whole document and its caches. `0` renders on this thread, and so does a pool where no worker starts. Unlike `saveAsync`, `1` is one worker: for a viewer, one worker already frees the UI thread.
+  - `renderPage(page, opts)` resolves to one page; `render(pages, opts)` is an async generator yielding `{ page, ...result }` in the order pages finish, or `{ page, error }` for a page that fails while the rest go on. Both take `renderPage`'s options plus `type` (`"pixels"`, or `"png"`/`"jpeg"` as `renderPageImage`), `quality` and `signal`.
+  - Pages wait in one queue that any free worker takes from, oldest first. Aborting `signal` drops pages still waiting; one being rendered finishes. Leaving a `render` loop early drops its waiting pages too.
+  - Pixels are copied once in the worker and transferred, so the result is the caller's.
+  - `close()` (or `await using`) ends the workers; waiting pages, pages being rendered and later calls reject with `"freed"`.
+- **Workers don't share this thread's registrations** (D66, D107, D68): fonts, CID maps and codecs are options of `open`, sent to each worker once. Codecs are functions, which can't be sent, so `codecs` is the codecs module's URL or package name, which each worker imports. On this thread they are registered on it, as `registerFonts` and the others would.
+- **A worker that stops** (it exits, or a Web Worker reports an error) fails its page with `"internal"` and is restarted once; after that the pool goes on without it, and on this thread when none is left. A render that throws inside a worker is an ordinary failed page, as `call` makes it on this thread.
+- **Worker:** `worker.js` serves both jobs: bytes are a D43 image job, as before; an object `{ op }` is a pool request. The JS side of the pool is `poolWorkerMessage` in api.js. `saveAsync` still starts and ends its workers per call.
+- **Speed of `RenderPool` itself** (same machine and method, production build of this branch, 16 pages per file at 1.5×, a new pool per document, so each document pays start-up):
+  - Start-up is about 15 ms for 1 to 4 workers (each worker starting and instantiating the WASM module, side by side). It is paid once per pool.
+  - 30 tier-C files: `Pdf` on one thread 3,601 ms; pool on 2 workers 1.46×, 4 workers 2.06×. The spike's 2.73× is the same work without start-up per document. The first page came 10 ms later per document, the start-up.
+  - 26 third-party files of light pages: workers are 0.46× of one thread here (560 against 262 ms), almost all start-up. For documents this cheap, use `Pdf` or `workers: 0`.
+  - `workers: 0` against `Pdf`: 1.00× on tier C, 0.95× on the light set. It renders one page per task (`setImmediate`, else a `MessageChannel` message): a 0 ms timer per page made the light set 2.9 times as slow, and 8 ms slices held back the first page.
+  - Pixels were identical in every mode and round, on both sets.
+- **Not done:** affinity of pages to workers (each worker's image and glyph caches are its own; worth it with 3.4), several documents per pool (it would spare the 15 ms start-up per document; compiling the module once and sending it to the workers would cut it too), and rendering an edited `Pdf` without a `save()`.
+- **Checked:** `pool.test.mjs`: every page of four documents in three option sets, and PNG and JPEG, equal `Pdf.renderPage` and `renderPageImage`, on 3 workers and on this thread; failed pages; option checks; open errors (password); abort before and while waiting; leaving a loop early; `close` with pages waiting and running; fonts and codecs given to workers. Rust is unchanged, so the corpus render hashes are too.
