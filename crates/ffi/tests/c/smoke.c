@@ -134,6 +134,21 @@ int main(int argc, char **argv) {
   OK(quire_render_page(again, 1, &ro, &pm));
   CHECK(pm.width == 306 && pm.height == 396 && pm.channels == 1);
   CHECK(pm.pixels.len == pm.stride * pm.height);
+  /* A region: those pixels of the whole page, and no others. */
+  QuireRenderOptions rr = ro;
+  rr.region[0] = 100;
+  rr.region[1] = 50;
+  rr.region[2] = 120;
+  rr.region[3] = 200;
+  QuirePixmap part;
+  OK(quire_render_page(again, 1, &rr, &part));
+  CHECK(part.width == 120 && part.height == 200 && part.stride == 120);
+  for (size_t y = 0; y < 200; y++) {
+    CHECK(memcmp(part.pixels.data + y * part.stride, pm.pixels.data + (y + 50) * pm.stride + 100, 120) == 0);
+  }
+  quire_buffer_free(&part.pixels);
+  rr.region[0] = 300; /* 300 + 120 is past the page's 306 pixels */
+  CHECK(quire_render_page(again, 1, &rr, &part) == QUIRE_STATUS_INVALID_ARGUMENT);
   quire_buffer_free(&pm.pixels);
   QuireBuffer png = {NULL, 0};
   OK(quire_render_page_png(again, 1, NULL, &png));

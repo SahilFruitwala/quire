@@ -329,6 +329,11 @@ typedef struct QuireRenderOptions {
   bool transparent;
   // Draw annotations' appearances (D91). Default true.
   bool annotations;
+  // Draw only this rectangle of the page, `[x, y, width, height]` in
+  // pixels of the whole page at the chosen size, from its top left;
+  // width 0 = the whole page. The pixels are exactly the whole page's
+  // there (plan 3.2). Default whole page.
+  uint32_t region[4];
 } QuireRenderOptions;
 
 // A rendered page. Release its pixels with `quire_buffer_free(&p.pixels)`.

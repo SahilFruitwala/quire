@@ -1763,7 +1763,9 @@ impl RawPdf {
     /// width and height.
     /// Render page `page` (0-based, D62). `scale` applies unless `dpi`,
     /// `width` or `height` is given; `format` is `rgba`, `rgb`, `gray` or
-    /// `graya`; `background` is `[r, g, b]` (0–1) or empty for white.
+    /// `graya`; `background` is `[r, g, b]` (0–1) or empty for white;
+    /// `region` is `[x, y, width, height]` of the page at that size to
+    /// draw alone, or empty for all of it (plan 3.2).
     /// The pixels stay in this document's buffer in WASM memory (D159),
     /// until its next render or until it is freed. Returns where they are
     /// and their shape: byte offset in the instance's memory, length,
@@ -1782,6 +1784,7 @@ impl RawPdf {
         background: Vec<f64>,
         transparent: bool,
         annotations: bool,
+        region: Vec<u32>,
     ) -> Result<Vec<u32>, JsValue> {
         let o = render_options(
             scale,
@@ -1792,6 +1795,7 @@ impl RawPdf {
             &background,
             transparent,
             annotations,
+            &region,
         )?;
         let mut px = self.pixels.borrow_mut();
         let l = self
@@ -1823,6 +1827,7 @@ impl RawPdf {
         background: Vec<f64>,
         transparent: bool,
         annotations: bool,
+        region: Vec<u32>,
         kind: String,
         quality: u8,
     ) -> Result<Vec<u8>, JsValue> {
@@ -1841,6 +1846,7 @@ impl RawPdf {
             &background,
             transparent,
             annotations,
+            &region,
         )?;
         // Drawn in the document's pixel buffer, which is handed back after
         // encoding, so the canvas is allocated once across renders.
@@ -2907,6 +2913,7 @@ fn render_options(
     background: &[f64],
     transparent: bool,
     annotations: bool,
+    region: &[u32],
 ) -> Result<RenderOptions, JsValue> {
     let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
     let mut o = RenderOptions::default();
@@ -2928,6 +2935,11 @@ fn render_options(
     }
     o.transparent = transparent;
     o.annotations = annotations;
+    o.region = match region {
+        [] => None,
+        [x, y, w, h] => Some([*x, *y, *w, *h]),
+        _ => return Err(bad("region is [x, y, width, height]")),
+    };
     o.fonts = FONTS.with(|f| f.borrow().clone());
     o.codecs = codecs();
     Ok(o)

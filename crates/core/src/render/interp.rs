@@ -28,6 +28,7 @@ use super::image::{self, Data};
 use super::oc::OptionalContent;
 use super::path::Path;
 use super::raster::FillRule;
+use super::raster::IRect;
 use super::shading::Shading;
 use super::stroke::{Cap, Join, StrokeStyle};
 use super::{Blend, Device, Mask, Paint, Raster};
@@ -1465,7 +1466,36 @@ impl Interp<'_> {
             base[4] - f64::from(x0),
             base[5] - f64::from(y0),
         ];
-        let mut sub = DrawDevice::new(mw, mh, shifted, background, self.dev.spare_bytes()).ok()?;
+        // Where the canvas holds only a window of the page (plan 3.2), so
+        // does the mask: the same pixels of the same sub-canvas.
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let page = IRect::new(0, 0, i(mw), i(mh));
+        let win = match self.dev.window() {
+            Some([wx0, wy0, wx1, wy1]) => IRect::new(
+                wx0.saturating_sub(i(x0)),
+                wy0.saturating_sub(i(y0)),
+                wx1.saturating_sub(i(x0)),
+                wy1.saturating_sub(i(y0)),
+            )
+            .intersect(&page),
+            None => page,
+        };
+        if win.is_empty() {
+            return Some(
+                Mask::new(0, 0, 0, 0, Vec::new())
+                    .with_reach(x0, y0, mw, mh)
+                    .with_outside(outside),
+            );
+        }
+        let mut sub = DrawDevice::with_window(
+            page,
+            win,
+            shifted,
+            background,
+            self.dev.spare_bytes(),
+            Vec::new(),
+        )
+        .ok()?;
         {
             let mut it = Interp {
                 doc,
@@ -1486,7 +1516,18 @@ impl Interp<'_> {
         let mut data = Vec::new();
         data.try_reserve_exact(sub.data.len() / 4).ok()?;
         data.extend(sub.data.as_chunks::<4>().0.iter().map(|px| level(*px)));
-        Some(Mask::new(x0, y0, mw, mh, data).with_outside(outside))
+        let u = |v: i32| u32::try_from(v).unwrap_or(0);
+        Some(
+            Mask::new(
+                x0.saturating_add(u(win.x0)),
+                y0.saturating_add(u(win.y0)),
+                sub.width,
+                sub.height,
+                data,
+            )
+            .with_reach(x0, y0, mw, mh)
+            .with_outside(outside),
+        )
     }
 
     /// Draw an XObject: a form or an image.

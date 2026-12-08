@@ -112,6 +112,10 @@ pub struct RenderOptions {
     /// decoder aren't drawn, unless an earlier render of the same document
     /// decoded them: decoded images are kept on the document (D73).
     pub codecs: crate::codecs::Codecs,
+    /// Render only this part of the page: `[x, y, width, height]` in pixels
+    /// of the whole page at the chosen size, from its top left (plan 3.2).
+    /// The result is that rectangle, `width` × `height`.
+    pub region: Option<[u32; 4]>,
 }
 
 impl Default for RenderOptions {
@@ -128,6 +132,7 @@ impl Default for RenderOptions {
             fonts: FontSet::default(),
             annotations: true,
             codecs: crate::codecs::Codecs::default(),
+            region: None,
         }
     }
 }
@@ -287,6 +292,11 @@ pub(crate) trait Device {
     /// The canvas size in pixels, for drawing soft masks at its
     /// resolution (#121); `None` when the device has no canvas.
     fn canvas_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The part of the canvas the device holds, `[x0 y0 x1 y1]` in canvas
+    /// pixels (plan 3.2); `None` when it holds all of it.
+    fn window(&self) -> Option<[i32; 4]> {
         None
     }
     /// Start a transparency group (#121): drawing goes into a layer until
@@ -469,6 +479,22 @@ impl Document {
             to_display[4] * scale,
             to_display[5] * scale,
         ];
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let whole = raster::IRect::new(0, 0, i(pw), i(ph));
+        // The page is drawn as a whole, into a canvas holding only the
+        // region: its pixels are exactly the whole page's there (plan 3.2).
+        let win = match opts.region {
+            None => whole,
+            Some([x, y, w, h]) => {
+                let fits = |at: u32, len: u32, side: u32| {
+                    len > 0 && at.checked_add(len).is_some_and(|end| end <= side)
+                };
+                if !(fits(x, w, pw) && fits(y, h, ph)) {
+                    return Err(bad("region must be a non-empty part of the page"));
+                }
+                raster::IRect::new(i(x), i(y), i(x.saturating_add(w)), i(y.saturating_add(h)))
+            }
+        };
         let [r, g, b] = opts.background;
         let has_alpha = matches!(opts.format, PixelFormat::Rgba | PixelFormat::GrayAlpha);
         let bg = if opts.transparent && has_alpha {
@@ -476,8 +502,15 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
-        let mut dev =
-            draw::DrawDevice::with_buffer(pw, ph, base, bg, opts.max_bytes, std::mem::take(buf))?;
+        let mut dev = draw::DrawDevice::with_window(
+            whole,
+            win,
+            base,
+            bg,
+            opts.max_bytes,
+            std::mem::take(buf),
+        )?;
+        let (pw, ph) = (dev.width, dev.height);
         dev.glyphs = std::mem::take(&mut cache.glyphs);
         let run = interp::run_page(
             self,
