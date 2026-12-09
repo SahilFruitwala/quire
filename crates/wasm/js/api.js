@@ -2025,7 +2025,7 @@ async function runJobs(jobs, n) {
   }
 }
 
-const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations"];
+const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region"];
 const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
 
 /** A QuireError from its fields, as a worker sends them. */
