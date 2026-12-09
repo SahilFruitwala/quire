@@ -1167,6 +1167,10 @@ impl Device for DrawDevice {
         }
     }
 
+    fn lazy_soft_masks(&self) -> bool {
+        true
+    }
+
     fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
         let same = match (&self.soft, &mask) {
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),

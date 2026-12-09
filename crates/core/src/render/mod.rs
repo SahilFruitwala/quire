@@ -316,6 +316,13 @@ pub(crate) trait Device {
     fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
         let _ = mask;
     }
+    /// Whether soft masks may be drawn only over what is painted through
+    /// them, and grown as painting needs (render-speed plan 2.4). The
+    /// vector devices write each mask out whole, so draw it over the clip
+    /// when it is set.
+    fn lazy_soft_masks(&self) -> bool {
+        false
+    }
 }
 
 /// Page default user space → displayed page points (y down), and the

@@ -2502,3 +2502,26 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D164 — Soft masks drawn only where painted (#174, render-speed plan 2.4)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md` (PR #235), item 2.4.
+- **Before:** a soft mask was drawn when an ExtGState set it, over the clip ∩ its group's `/BBox` (D89). Real files and generators often give the group a page-sized BBox, so a page with many small objects, each under a mask of its own, drew and took the luminosity of the whole page once per object: 200 masked squares took 4.2 s in WASM against MuPDF's 12 ms.
+- **Change:** an ExtGState now records the mask (`Soft`: the mask dictionary, the CTM and the clip's area when it was set) without drawing it. Before each paint the interpreter makes sure it covers the device pixels the paint can reach: paths by their points (control points bound curves), widened for strokes by half the width times the miter limit (√2 for other joins) plus a pixel, 2 pixels for anti-aliasing; text by the whole string's glyphs, once per show operator; images by the unit square; shadings and tiles by the clip; a transparency group by its form's BBox before it is composited (its clip is popped by then). The first paint draws the mask over just its own pixels. A paint beyond them draws it again over what the old code drew (the clip ∩ BBox when set, widened by every later set of the same cached mask) together with what is needed now. So a mask is drawn at most twice, unless a later, wider clip needs more. The (id, CTM) cache stays, so one mask over many fills is drawn twice, not per fill. Painting outside the drawn rectangle never happens, so the mask's `outside` value is only read beyond the BBox, where it is right.
+- **Where:** `Interp::ensure_soft` / `grow_soft` call `draw_soft_mask` with an area to draw. The interpreter, not the graphics state, tracks the mask in force: pattern cells and Type 3 glyphs run with their own state while the device keeps masking. Only the raster device draws lazily (`Device::lazy_soft_masks`). SVG and PDF output write each mask out whole, so they still draw it over the clip when it is set.
+- **Pixels:** byte-identical to master on the corpus, all 1,280 files, pages 1–3, RGB at 1.5× and four formats at 0.25× (`scripts/render-same.mjs`: 12,955 renders, `renderPage` and `renderPageView`). The mask is drawn on a canvas with another origin, so float rounding at a mask's edges can move a level: quire-bench's new visual diff (`render-diff.mjs`) finds one changed page out of 2,599 on the corpus and its soft-mask pages, the generated `smask_alpha` page (50 pixels off by 1, PSNR 93 dB). A new test checks a mid-gray mask against constant alpha 0.5 pixel for pixel under fills far apart, strokes, a narrow then wider clip, a group, an image, a shading and a non-rectangular clip; with growing disabled it fails by 127 levels.
+- **Result** (WASM, 1.5× RGB, page 1, best of 3; quire-bench `scripts/gen-smask.py`, every mask group page-sized):
+
+  | page | MuPDF | master | D164 |
+  |---|---|---|---|
+  | 200 squares, a mask each | 11.5 ms | 4,240 ms | 37 ms |
+  | same, white `/BC` | 12.7 | 4,345 | 38 |
+  | same, alpha masks | 6.5 | 293 | 24 |
+  | 60 images, a mask each | 21.5 | 1,417 | 27 |
+  | 40 text lines, a mask each | 11.6 | 904 | 20 |
+  | 40 group forms, a mask each | 6.1 | 860 | 28 |
+  | one mask, 400 fills | 8.2 | 25.6 | 25.7 |
+  | one mask, 100 fills in nested clips | 20.7 | 52 | 51 |
+
+  The corpus has few such pages: total 1.5× time over the 1,239 files every engine renders 84.6 → 83.5 s (tier C 82.9 → 81.9 s; `--jobs 4`, quire-bench `results/render-quire-d164.json`). Quire / MuPDF total 0.960× → 0.947×.
+- **Not changed:** `refresh_clip` (the plan's other 2.4 note) still multiplies a non-rectangular clip by the mask on each clip change. On the nested-clip page Quire is at MuPDF's time or under, so it was left alone.
+- **Size:** WASM 2,538,843 → 2,546,814 bytes (+7,971), 74,626 under D130's 2.5 MiB.

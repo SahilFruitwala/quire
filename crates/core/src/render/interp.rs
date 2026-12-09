@@ -16,6 +16,7 @@
 //! Lenient (D10, D14): bad operands skip the operator; a content stream
 //! that can't be decoded ends the page there, as viewers do.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use super::fonts::{FontSet, RenderFont};
 use super::function::Function;
 use super::image::{self, Data};
 use super::oc::OptionalContent;
-use super::path::Path;
+use super::path::{Path, Seg, max_scale};
 use super::raster::FillRule;
 use super::shading::Shading;
 use super::stroke::{Cap, Join, StrokeStyle};
@@ -79,8 +80,102 @@ struct GState {
     stroke_pattern: Option<Name>,
     /// Blend mode (`/BM`, #121).
     blend: Blend,
-    /// Soft mask (`/SMask` in an ExtGState, #121), at device resolution.
-    soft: Option<Rc<Mask>>,
+    /// Soft mask (`/SMask` in an ExtGState, #121).
+    soft: Option<Rc<Soft>>,
+}
+
+/// A soft mask set by an ExtGState (#121), drawn at device resolution
+/// only where something is painted through it, and grown when later
+/// painting reaches further (render-speed plan 2.4). Drawing a mask over
+/// its whole `/BBox`, often the page, cost hundreds of ms on pages with
+/// many small masked objects.
+#[derive(Debug)]
+struct Soft {
+    /// The mask dictionary (or a reference to it).
+    sm: Object,
+    /// The CTM it was set under.
+    ctm: Matrix,
+    depth: usize,
+    drawn: RefCell<Drawn>,
+    /// The clip's device area each time it was set: what drawing it
+    /// whole when set would have covered.
+    reach: std::cell::Cell<Option<[f64; 4]>>,
+}
+
+#[derive(Debug)]
+enum Drawn {
+    /// The mask over the pixels drawn so far (none at first: then it is
+    /// only its value outside them), and how many times it was drawn.
+    Mask(Rc<Mask>, u32),
+    /// Drawing it failed: nothing is masked, as when a mask can't be drawn.
+    Failed,
+}
+
+impl Soft {
+    /// What the device masks with now.
+    fn mask(&self) -> Option<Rc<Mask>> {
+        match &*self.drawn.borrow() {
+            Drawn::Mask(m, _) => Some(Rc::clone(m)),
+            Drawn::Failed => None,
+        }
+    }
+}
+
+/// Device-pixel bounds of `path`'s points under `m`, widened by `pad`
+/// pixels: `None` when it has none, unbounded when they aren't finite.
+/// Curves stay inside their control points.
+fn path_bounds(path: &Path, m: &Matrix, pad: f64) -> Option<[f64; 4]> {
+    let mut r = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut add = |(x, y): (f64, f64)| {
+        let (u, v) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        r = [r[0].min(u), r[1].min(v), r[2].max(u), r[3].max(v)];
+    };
+    for seg in &path.segs {
+        match *seg {
+            Seg::Move(p) | Seg::Line(p) => add(p),
+            Seg::Cubic(a, b, c) => {
+                add(a);
+                add(b);
+                add(c);
+            }
+            Seg::Close => {}
+        }
+    }
+    if r[0] > r[2] || r[1] > r[3] {
+        return None;
+    }
+    let r = [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad];
+    if r.iter().all(|v| v.is_finite()) {
+        Some(r)
+    } else {
+        let i = f64::INFINITY;
+        Some([-i, -i, i, i])
+    }
+}
+
+/// The smallest area `[x0 y0 x1 y1]` holding both.
+fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// The overlap of two areas `[x0 y0 x1 y1]`.
+fn meet(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
 }
 
 /// The device-pixel bounds `[x0 y0 x1 y1]` of form `g`'s BBox, drawn
@@ -108,7 +203,7 @@ fn group_area(doc: &Document, g: &Object, ctm: &Matrix, base: &Matrix) -> Option
 }
 
 /// Whether two soft masks are the same one.
-fn same_mask(a: Option<&Rc<Mask>>, b: Option<&Rc<Mask>>) -> bool {
+fn same_mask(a: Option<&Rc<Soft>>, b: Option<&Rc<Soft>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Rc::ptr_eq(a, b),
         (None, None) => true,
@@ -118,7 +213,7 @@ fn same_mask(a: Option<&Rc<Mask>>, b: Option<&Rc<Mask>>) -> bool {
 
 /// Soft masks drawn, by mask dictionary and CTM (#121): documents set the
 /// same one again and again, and use few. A list keeps the WASM small.
-type MaskCache = Vec<((ObjId, [u64; 6]), Option<Rc<Mask>>)>;
+type MaskCache = Vec<((ObjId, [u64; 6]), Option<Rc<Soft>>)>;
 /// Soft masks kept at once; the list empties when full.
 const MAX_CACHED_MASKS: usize = 32;
 
@@ -200,6 +295,7 @@ pub(crate) fn run_page(
         sub_fonts,
         codecs,
         masks: Vec::new(),
+        soft: None,
         oc: OptionalContent::of(doc).map(Rc::new),
         hidden: 0,
         marked: Vec::new(),
@@ -318,8 +414,10 @@ struct Interp<'a> {
     sub_fonts: &'a FontSet,
     /// Optional image decoders (D112).
     codecs: &'a crate::codecs::Codecs,
-    /// Soft masks drawn so far (#121).
+    /// Soft masks set so far (#121).
     masks: MaskCache,
+    /// The soft mask the device masks with now.
+    soft: Option<Rc<Soft>>,
     /// The document's optional content (D95); `None` shows everything.
     oc: Option<Rc<OptionalContent>>,
     /// Hidden marked-content sections (`BDC /OC`) open around the current
@@ -371,7 +469,7 @@ impl Interp<'_> {
         }
         // And a soft mask set without `Q`.
         if !same_mask(gs.soft.as_ref(), entry_soft.as_ref()) {
-            self.dev.set_soft_mask(entry_soft);
+            self.set_soft(entry_soft);
         }
         self.hidden = entry_hidden;
         self.marked.truncate(entry_marked);
@@ -470,7 +568,7 @@ impl Interp<'_> {
                             self.dev.pop_clip();
                         }
                         if !same_mask(gs.soft.as_ref(), prev.soft.as_ref()) {
-                            self.dev.set_soft_mask(prev.soft.clone());
+                            self.set_soft(prev.soft.clone());
                         }
                         *gs = prev;
                     }
@@ -574,6 +672,12 @@ impl Interp<'_> {
                     let stroke = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
                     // Hidden content still clips (D95).
                     if !path.is_empty() && self.hidden == 0 {
+                        if self.soft.is_some() {
+                            let w = if stroke { Some(&gs.style) } else { None };
+                            if let Some(need) = self.paint_bounds(path, &gs.ctm, w) {
+                                self.ensure_soft(Some(need));
+                            }
+                        }
                         if let Some(rule) = fill {
                             match gs.paint(false) {
                                 Some(p) => self.dev.fill_path(path, rule, &gs.ctm, &p)?,
@@ -884,21 +988,64 @@ impl Interp<'_> {
             text: true,
             ..gs.style.clone()
         };
+        // Glyph space → user space, for a glyph at text matrix `tm`.
+        let glyph_matrix = |origin: (f64, f64), tm: &Matrix| {
+            let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], tm);
+            let pre = if geom.vertical {
+                [1.0, 0.0, 0.0, 1.0, -origin.0, -origin.1]
+            } else {
+                crate::content::IDENTITY
+            };
+            concat(&concat(&pre, &geom.matrix), &trm)
+        };
+        // The text matrix after a glyph.
+        let advance = |word_space: bool, width: f64, vertical_advance: f64, tm: &Matrix| {
+            let ws = if word_space { gs.word_spacing } else { 0.0 };
+            let (tx, ty) = if geom.vertical {
+                let (_, w1) = geom.to_text(0.0, vertical_advance);
+                (0.0, w1 * size + gs.char_spacing + ws)
+            } else {
+                let (w0, _) = geom.to_text(width, 0.0);
+                ((w0 * size + gs.char_spacing + ws) * th, 0.0)
+            };
+            concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], tm)
+        };
+        // A soft mask is drawn once over the whole string rather than
+        // grown glyph by glyph.
+        if draw && (fill || stroke) && font.type3.is_none() && self.soft.is_some() {
+            let style = if stroke { Some(&text_style) } else { None };
+            let mut tm = text.tm;
+            let mut need: Option<[f64; 4]> = None;
+            for g in geom.glyphs(bytes) {
+                if let Some(outline) = font.outline(g.code, g.len, g.width)
+                    && let Some(b) = self.paint_bounds(
+                        &outline,
+                        &concat(&glyph_matrix(g.origin, &tm), &gs.ctm),
+                        style,
+                    )
+                {
+                    need = Some(need.map_or(b, |n| join(n, b)));
+                }
+                tm = advance(g.word_space, g.width, g.vertical_advance, &tm);
+            }
+            if need.is_some() {
+                self.ensure_soft(need);
+            }
+        }
         for g in geom.glyphs(bytes) {
             if draw {
-                let trm = concat(&[size * th, 0.0, 0.0, size, 0.0, gs.rise], &text.tm);
-                let pre = if geom.vertical {
-                    [1.0, 0.0, 0.0, 1.0, -g.origin.0, -g.origin.1]
-                } else {
-                    crate::content::IDENTITY
-                };
-                // Glyph space → user space.
-                let gm = concat(&concat(&pre, &geom.matrix), &trm);
+                let gm = glyph_matrix(g.origin, &text.tm);
                 if let Some(t3) = &font.type3 {
                     if fill || stroke {
                         self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
                     }
                 } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
+                    if self.soft.is_some() && ((fill && gs.paint(false).is_some()) || stroke) {
+                        let w = if stroke { Some(&text_style) } else { None };
+                        if let Some(need) = self.paint_bounds(&outline, &concat(&gm, &gs.ctm), w) {
+                            self.ensure_soft(Some(need));
+                        }
+                    }
                     if fill && let Some(p) = gs.paint(false) {
                         self.dev.fill_glyph(&outline, &gm, &gs.ctm, &p)?;
                     }
@@ -914,15 +1061,7 @@ impl Interp<'_> {
                     }
                 }
             }
-            let ws = if g.word_space { gs.word_spacing } else { 0.0 };
-            let (tx, ty) = if geom.vertical {
-                let (_, w1) = geom.to_text(0.0, g.vertical_advance);
-                (0.0, w1 * size + gs.char_spacing + ws)
-            } else {
-                let (w0, _) = geom.to_text(g.width, 0.0);
-                ((w0 * size + gs.char_spacing + ws) * th, 0.0)
-            };
-            text.tm = concat(&[1.0, 0.0, 0.0, 1.0, tx, ty], &text.tm);
+            text.tm = advance(g.word_space, g.width, g.vertical_advance, &text.tm);
         }
         if pat_fill && !pat_path.is_empty() {
             self.pattern(
@@ -948,10 +1087,12 @@ impl Interp<'_> {
             let mut p = Path::default();
             p.rect(x0, y0, x1 - x0, y1 - y0);
             self.dev.clip_path(&p, FillRule::NonZero, ctm)?;
+            self.ensure_soft(None);
             let r = self.dev.fill_shading(sh, ctm, alpha);
             self.dev.pop_clip();
             return r;
         }
+        self.ensure_soft(None);
         self.dev.fill_shading(sh, ctm, alpha)
     }
 
@@ -1196,6 +1337,7 @@ impl Interp<'_> {
                 sub_fonts: self.sub_fonts,
                 codecs: self.codecs,
                 masks: Vec::new(),
+                soft: None,
                 oc: self.oc.clone(),
                 hidden: 0,
                 marked: Vec::new(),
@@ -1240,6 +1382,7 @@ impl Interp<'_> {
             extent: (f64::from(twu), f64::from(thu)),
         };
         let cell = concat(&[xs, 0.0, 0.0, ys, 0.0, 0.0], pm);
+        self.ensure_soft(None);
         self.dev.fill_tiles(&raster, &cell, alpha)
     }
 
@@ -1348,25 +1491,42 @@ impl Interp<'_> {
                 Ok(_) => self.soft_mask(sm, &gs.ctm, depth),
             };
             if !same_mask(gs.soft.as_ref(), soft.as_ref()) {
-                self.dev.set_soft_mask(soft.clone());
+                self.set_soft(soft.clone());
             }
             gs.soft = soft;
         }
     }
 
-    /// A soft mask dictionary (§11.6.5.2) drawn at device resolution, with
-    /// `ctm` the CTM it was set under; kept for reuse.
-    fn soft_mask(&mut self, sm: &Object, ctm: &Matrix, depth: usize) -> Option<Rc<Mask>> {
+    /// A soft mask dictionary (§11.6.5.2), with `ctm` the CTM it was set
+    /// under; kept for reuse. On a device that draws masks lazily it is
+    /// not drawn yet ([`Interp::ensure_soft`]); on others it is drawn over
+    /// the clip now.
+    fn soft_mask(&mut self, sm: &Object, ctm: &Matrix, depth: usize) -> Option<Rc<Soft>> {
         let d = dict_of(self.doc, Some(sm))?;
         let g = d.get(b"G")?;
         let key = sm
             .as_ref_id()
             .or_else(|| g.as_ref_id())
             .map(|id| (id, ctm.map(f64::to_bits)));
+        let clip = self.dev.device_area();
         if let Some((_, m)) = key.and_then(|k| self.masks.iter().find(|(c, _)| *c == k)) {
+            if let (Some(s), Some(c)) = (m, clip) {
+                s.reach.set(Some(s.reach.get().map_or(c, |r| join(r, c))));
+            }
             return m.clone();
         }
-        let m = self.draw_soft_mask(d, g, ctm, depth).map(Rc::new);
+        // Nothing drawn yet: only its value outside what is drawn.
+        let lazy = self.dev.lazy_soft_masks();
+        let want = if lazy { Some([0.0; 4]) } else { None };
+        let m = self.draw_soft_mask(d, g, ctm, depth, want).map(|m| {
+            Rc::new(Soft {
+                sm: sm.clone(),
+                ctm: *ctm,
+                depth,
+                drawn: RefCell::new(Drawn::Mask(Rc::new(m), u32::from(!lazy))),
+                reach: std::cell::Cell::new(clip),
+            })
+        });
         if let Some(k) = key {
             if self.masks.len() >= MAX_CACHED_MASKS {
                 self.masks.clear();
@@ -1376,11 +1536,120 @@ impl Interp<'_> {
         m
     }
 
+    /// The device pixels painting `path` under `ctm` can reach: filled,
+    /// or stroked in `style`; `None` when it paints nothing, or the
+    /// device has no pixels.
+    fn paint_bounds(
+        &self,
+        path: &Path,
+        ctm: &Matrix,
+        style: Option<&StrokeStyle>,
+    ) -> Option<[f64; 4]> {
+        let m = concat(ctm, &self.dev.pixel_matrix()?);
+        // Anti-aliased edges, and a stroke's half width: a miter reaches
+        // `miter_limit` half widths out, a square cap √2. Thin strokes
+        // widen to a pixel.
+        let pad = 2.0
+            + style.map_or(0.0, |s| {
+                let reach = if s.join == Join::Miter {
+                    s.miter_limit.max(std::f64::consts::SQRT_2)
+                } else {
+                    std::f64::consts::SQRT_2
+                };
+                1.0 + s.width.abs() / 2.0 * reach * max_scale(&m)
+            });
+        path_bounds(path, &m, pad)
+    }
+
+    /// Make `soft` the mask the device masks with.
+    fn set_soft(&mut self, soft: Option<Rc<Soft>>) {
+        self.dev.set_soft_mask(soft.as_ref().and_then(|s| s.mask()));
+        self.soft = soft;
+    }
+
+    /// Before painting over device pixels `need` (`None`: the whole clip),
+    /// draw the soft mask in force over them if it isn't yet.
+    fn ensure_soft(&mut self, need: Option<[f64; 4]>) {
+        if let Some(s) = self.soft.clone()
+            && self.grow_soft(&s, need)
+        {
+            self.dev.set_soft_mask(s.mask());
+        }
+    }
+
+    /// [`Interp::ensure_soft`] for `soft`, whether or not it is in force;
+    /// `true` when it was drawn again. The first time it is drawn over
+    /// `need` alone. A mask that more paints reach is then drawn over all
+    /// the clip reached when it was set, as it was before it was drawn
+    /// lazily, and over what was drawn and `need`: drawn twice at most,
+    /// unless a later, wider clip needs more.
+    fn grow_soft(&mut self, soft: &Rc<Soft>, need: Option<[f64; 4]>) -> bool {
+        if !self.dev.lazy_soft_masks() {
+            return false;
+        }
+        let (Some(clip), Some(base)) = (self.dev.device_area(), self.dev.pixel_matrix()) else {
+            return false;
+        };
+        let (have, draws) = match &*soft.drawn.borrow() {
+            Drawn::Mask(m, n) => (m.parts().0, *n),
+            Drawn::Failed => return false,
+        };
+        let doc = self.doc;
+        let Some(d) = dict_of(doc, Some(&soft.sm)) else {
+            return false;
+        };
+        let Some(g) = d.get(b"G") else {
+            return false;
+        };
+        let mut want = need.map_or(clip, |n| meet(n, clip));
+        // Beyond the BBox the mask is its outside value, drawn or not.
+        if let Some([x0, y0, x1, y1]) = group_area(doc, g, &soft.ctm, &base) {
+            want = meet(want, [x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]);
+        }
+        let [x0, y0, x1, y1] = [
+            want[0].floor(),
+            want[1].floor(),
+            want[2].ceil(),
+            want[3].ceil(),
+        ];
+        let f = |v: i32| f64::from(v);
+        if !(x0 < x1 && y0 < y1)
+            || (draws > 0
+                && f(have[0]) <= x0
+                && f(have[1]) <= y0
+                && f(have[2]) >= x1
+                && f(have[3]) >= y1)
+        {
+            return false;
+        }
+        let target = if draws == 0 {
+            [x0, y0, x1, y1]
+        } else {
+            let have = [f(have[0]), f(have[1]), f(have[2]), f(have[3])];
+            let u = join([x0, y0, x1, y1], have);
+            soft.reach.get().map_or(u, |r| join(u, r))
+        };
+        let m = self.draw_soft_mask(d, g, &soft.ctm, soft.depth, Some(target));
+        *soft.drawn.borrow_mut() = match m {
+            Some(m) => Drawn::Mask(Rc::new(m), draws.saturating_add(1)),
+            None => Drawn::Failed,
+        };
+        true
+    }
+
     /// Draw soft mask `d`'s group `g` into a canvas of its own: over the
     /// backdrop colour `/BC` for a luminosity mask, over nothing for an
     /// alpha mask; then take each pixel's luminosity or alpha, through the
-    /// transfer function `/TR`.
-    fn draw_soft_mask(&mut self, d: &Dict, g: &Object, ctm: &Matrix, depth: usize) -> Option<Mask> {
+    /// transfer function `/TR`. Only the pixels in `want` are drawn (all
+    /// of them when `None`), within the clip and the group's BBox.
+    fn draw_soft_mask(
+        &mut self,
+        d: &Dict,
+        g: &Object,
+        ctm: &Matrix,
+        depth: usize,
+        want: Option<[f64; 4]>,
+    ) -> Option<Mask> {
         let doc = self.doc;
         let get = |k: &[u8]| d.get(k).and_then(|o| doc.resolve(o).ok());
         let luminosity = get(b"S").and_then(Object::as_name) != Some(b"Alpha".as_slice());
@@ -1435,11 +1704,14 @@ impl Interp<'_> {
         // the backdrop's level: draw only the BBox (D89).
         let outside = level(DrawDevice::backdrop(background));
         // The clip can only narrow while the mask is in force, so the mask
-        // is needed only inside it: draw just that area.
-        let [ax0, ay0, ax1, ay1] =
-            self.dev
-                .device_area()
-                .unwrap_or([0.0, 0.0, f64::from(w), f64::from(h)]);
+        // is needed only inside it: draw just that area. Asked for `want`,
+        // draw that, though the clip now may be narrower: it is kept for
+        // later painting.
+        let canvas = [0.0, 0.0, f64::from(w), f64::from(h)];
+        let [ax0, ay0, ax1, ay1] = match want {
+            Some(w) => meet(w, canvas),
+            None => self.dev.device_area().unwrap_or(canvas),
+        };
         let [ax0, ay0, ax1, ay1] = match group_area(doc, g, ctm, &base) {
             // A pixel of margin: the BBox clip's edges are anti-aliased.
             Some([bx0, by0, bx1, by1]) => [
@@ -1475,6 +1747,7 @@ impl Interp<'_> {
                 sub_fonts: self.sub_fonts,
                 codecs: self.codecs,
                 masks: Vec::new(),
+                soft: None,
                 oc: self.oc.clone(),
                 hidden: 0,
                 marked: Vec::new(),
@@ -1592,6 +1865,13 @@ impl Interp<'_> {
     }
 
     fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {
+        if self.soft.is_some() {
+            let mut unit = Path::default();
+            unit.rect(0.0, 0.0, 1.0, 1.0);
+            if let Some(need) = self.paint_bounds(&unit, &gs.ctm, None) {
+                self.ensure_soft(Some(need));
+            }
+        }
         if r.stencil {
             match gs.paint(false) {
                 Some(p) => self.dev.fill_image_mask(r, &gs.ctm, &p),
@@ -1759,13 +2039,19 @@ impl Interp<'_> {
             inner.stroke_alpha = 1.0;
         }
         let layered = group.is_some() && !plain && self.dev.begin_group(isolated);
+        // The layer is composited over what the form's BBox reaches.
+        let reach = self
+            .dev
+            .pixel_matrix()
+            .and_then(|base| group_area(doc, xo, &gs.ctm, &base))
+            .map(|[x0, y0, x1, y1]| [x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]);
         if layered {
             inner.fill_alpha = 1.0;
             inner.stroke_alpha = 1.0;
             inner.blend = Blend::Normal;
             inner.soft = None;
             if gs.soft.is_some() {
-                self.dev.set_soft_mask(None);
+                self.set_soft(None);
             }
         }
         if let Some(id) = id {
@@ -1776,10 +2062,13 @@ impl Interp<'_> {
             self.active.remove(&id);
         }
         if layered {
-            self.dev
-                .end_group(gs.blend, gs.fill_alpha, gs.soft.as_ref());
+            if let Some(s) = &gs.soft {
+                self.grow_soft(s, reach);
+            }
+            let mask = gs.soft.as_ref().and_then(|s| s.mask());
+            self.dev.end_group(gs.blend, gs.fill_alpha, mask.as_ref());
             if gs.soft.is_some() {
-                self.dev.set_soft_mask(gs.soft.clone());
+                self.set_soft(gs.soft.clone());
             }
         }
         r
