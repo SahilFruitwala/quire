@@ -2589,3 +2589,11 @@ Decided 2026-12-07. Amends D158, which left the codecs module without WebAssembl
   - **WASM:** 108 renders identical. 71 of them differ from a render without the codecs module, so JPX really is decoded there.
 - **Result (WASM, the 23 files, cold, median of 7, builds interleaved):** −15.5% at 1.5× (3,461 → 2,924 ms) and −2.9% at 0.25× (769 → 747 ms). Master run twice differs by 0.4% and 0.1%.
 - **Size:** codecs module 399,963 → 421,279 bytes (+21,316); the core is unchanged. Older browsers without SIMD already can't load the core (D158), so the codecs module needing it loses no one.
+
+## D171 — The rasteriser's accumulator in f32: tried, not adopted (#174, render-speed plan 2.11)
+Decided 2026-12-07. Numbered after D164–D170 (#238–#242), which are still open.
+- **The plan:** accumulate coverage in `f32` rather than `f64`, halving the memory `raster::fill` walks, as a step towards SIMD prefix sums. `raster::fill` is 21% of WASM self time on tier-C pages without images (D168's profile).
+- **Tried:** the cell array, `add` and the running sum along a row in `f32`; edge geometry stayed `f64`.
+- **Speed:** none. Natively, six fill-heavy tier-C files moved −0.3% in total (median of 5). In WASM, cold renders at 1.5×, median of 7, builds interleaved: −0.2% on the 117 tier-C files without images, +0.1% on the third-party files, 0.0% on 80 transparency files and on 0000387 alone. Master run twice differs by up to 0.1%. The fill isn't limited by the width of its accumulator.
+- **Output:** not identical. At 1.5×, 1,333 of 2,530 pages (tier C and third-party, pages 1–3) change, in 7.5e-5 of all pixels. Every change is 1 level, or 2 in 0.1% of cases, on partly covered edge pixels: glyph edges and thin rules. Alpha never changes.
+- **Not adopted:** a change to output for no gain. SIMD prefix sums would build on this, so they're dropped with it. What `raster::fill` spends its time on needs a profile below the function level first.
