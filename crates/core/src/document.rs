@@ -97,6 +97,8 @@ pub struct Document {
     icc: RefCell<BTreeMap<ObjId, Option<Arc<crate::render::icc::Profile>>>>,
     /// Decoded images kept between renders (D73).
     pub(crate) images: RefCell<crate::render::ImageCache>,
+    /// Parsed content streams kept between renders (plan 3.4b).
+    pub(crate) contents: RefCell<crate::render::ContentCache>,
     /// Image objects added by [`Document::place_image`], so placing the
     /// same picture again reuses its object (#172).
     pub(crate) placed_images: Vec<ObjId>,
@@ -391,6 +393,7 @@ impl Document {
             codecs: opts.codecs.clone(),
             icc: RefCell::default(),
             images: RefCell::default(),
+            contents: RefCell::default(),
             placed_images: Vec::new(),
             fonts: Vec::new(),
             crypt: None,
@@ -465,6 +468,7 @@ impl Document {
             codecs: opts.codecs,
             icc: RefCell::default(),
             images: RefCell::default(),
+            contents: RefCell::default(),
             placed_images: Vec::new(),
             fonts: Vec::new(),
             crypt: None,
@@ -490,6 +494,7 @@ impl Document {
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
+        *self.contents.get_mut() = crate::render::ContentCache::default();
         self.stamp = next_stamp();
         &mut self.xref.trailer
     }
@@ -847,6 +852,7 @@ impl Document {
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
+        *self.contents.get_mut() = crate::render::ContentCache::default();
         self.stamp = next_stamp();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
@@ -863,6 +869,7 @@ impl Document {
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
+        *self.contents.get_mut() = crate::render::ContentCache::default();
         self.stamp = next_stamp();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
@@ -894,6 +901,7 @@ impl Document {
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
+        *self.contents.get_mut() = crate::render::ContentCache::default();
         self.stamp = next_stamp();
         self.overlay = snap.0;
         self.next_num = snap.1;

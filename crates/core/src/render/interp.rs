@@ -286,7 +286,7 @@ pub(crate) fn run_page(
     annotations: bool,
     codecs: &crate::codecs::Codecs,
 ) -> Result<()> {
-    let ops = parse(&page_content(doc, page));
+    let ops = page_ops(doc, page);
     let res = dict_of(doc, page.dict.get(b"Resources"));
     let mut it = Interp {
         doc,
@@ -307,6 +307,33 @@ pub(crate) fn run_page(
     }
     *fonts = std::mem::take(&mut it.fonts);
     r
+}
+
+/// The page's content, parsed, from the document's cache when it's there
+/// (plan 3.4b).
+fn page_ops(doc: &Document, page: &Page) -> Arc<Vec<Op>> {
+    let contents = page.dict.get(b"Contents");
+    if let Some(ops) = doc.contents.borrow().page(page.id, contents) {
+        return ops;
+    }
+    let ops = Arc::new(parse(&page_content(doc, page)));
+    doc.contents
+        .borrow_mut()
+        .insert_page(page.id, contents, &ops);
+    ops
+}
+
+/// Stream `s`, object `id` when it's indirect, parsed, from the document's
+/// cache when it's there (plan 3.4b). `None` when it can't be decoded.
+fn stream_ops(doc: &Document, id: Option<ObjId>, s: &Stream) -> Option<Arc<Vec<Op>>> {
+    if let Some(ops) = id.and_then(|id| doc.contents.borrow().stream(id)) {
+        return Some(ops);
+    }
+    let ops = Arc::new(parse(&doc.decoded(s).ok()?));
+    if let Some(id) = id {
+        doc.contents.borrow_mut().insert_stream(id, &ops);
+    }
+    Some(ops)
 }
 
 /// The page's content streams, decoded and joined, up to the first one
@@ -1414,10 +1441,9 @@ impl Interp<'_> {
         let Ok(Object::Stream(s)) = doc.resolve(&proc_obj) else {
             return Ok(());
         };
-        let Ok(bytes) = doc.decoded(s) else {
+        let Some(ops) = stream_ops(doc, id, s) else {
             return Ok(());
         };
-        let ops = parse(&bytes);
         let mut inner = gs.clone();
         inner.ctm = concat(gm, &gs.ctm);
         inner.base = inner.ctm;
@@ -2033,10 +2059,9 @@ impl Interp<'_> {
         if subtype.is_some_and(|t| t != b"Form") {
             return Ok(());
         }
-        let Ok(bytes) = doc.decoded(s) else {
+        let Some(ops) = stream_ops(doc, id, s) else {
             return Ok(());
         };
-        let ops = parse(&bytes);
         let matrix = matrix_of(s.dict.get(b"Matrix").and_then(|o| doc.resolve(o).ok()));
         let mut inner = gs.clone();
         inner.ctm = concat(&matrix, &gs.ctm);
