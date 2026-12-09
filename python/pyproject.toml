@@ -3,7 +3,7 @@
 # does), or point QUIRE_LIBRARY at it. scripts/build-wheel.sh builds a wheel
 # with the library inside (D157); setup.py tags it py3-none-<platform>.
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,7 +11,7 @@ name = "quire"
 dynamic = ["version"]
 description = "The Quire PDF engine for Python"
 requires-python = ">=3.9"
-license = { text = "UNLICENSED" }
+license = "LicenseRef-Proprietary"
 classifiers = ["Private :: Do Not Upload"]
 
 [tool.setuptools]
