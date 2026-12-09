@@ -2573,3 +2573,19 @@ Decided 2026-12-07. Numbered after D167 (#240), which is still open, as are D164
   Natively 0000387 is −13%. Two files with few opaque runs, 0000638 and 0000020, came out +4% and +3%, in the range of native noise for whole-process timing.
 - **Size:** WASM core +830 bytes.
 - **Not done:** the plan's integer compositing. Blending in integers rather than `f32` would change pixels, and those functions don't show in the profile, so it isn't worth giving up identical output here. The blending pixels (7 of 122 million on 0000387) could take `f32x4` lanes with the same operations in the same order, which keeps output identical. `raster::fill` is the other large cost, and plan item 2.11 covers it.
+
+## D169 — Function-based shadings on a sampled grid: not adopted (#174, render-speed plan 2.8)
+Decided 2026-12-07. Numbered after D164–D168 (#238–#241), which are still open.
+- **The plan:** sample a type 1 shading's function on a grid and interpolate, instead of evaluating it at every pixel. On a generated test page this took 949 ms, against 167 ms for MuPDF.
+- **Measured first:** a counter in `fill_shading`'s function-based branch, every page at 0.25×. Over tier C (1,000 files), the third-party files (258) and the generated corpus, it never fired. The counter does fire on `axial_radial_and_function_shadings`, the render test that has one. A byte search finds no `/ShadingType 1` either, though that misses dictionaries in object streams.
+- **Not adopted:** interpolating would change the pixels of every page that uses such a shading, while speeding up none in the corpus. Every other render-speed change so far keeps output identical. Worth revisiting if a real document shows up slow here.
+
+## D170 — The JPEG 2000 decoder's SIMD paths (#118, #174, render-speed plan 2.10)
+Decided 2026-12-07. Amends D158, which left the codecs module without WebAssembly SIMD.
+- **Change:** hayro-jpeg2000's `simd` feature is on (`crates/core/Cargo.toml`). It adds one crate, `fearless_simd` (MIT OR Apache-2.0, no dependencies of its own). `scripts/build-wasm.sh` builds the codecs module with `-C target-feature=+simd128` and `wasm-opt --enable-simd`, as D158 does for the core. Natively the crate picks NEON or AVX at run time.
+- **Why it was off:** D158 tried simd128 on the codecs module without the feature, relying on the compiler alone. It grew 34 KB and decoded no faster, so it was left out. hayro's hand-written SIMD paths (`f32x8` in the wavelet transform, colour conversion and sample output) are what make the difference.
+- **Identical output:** without `relaxed-simd`, which the build doesn't enable, fearless_simd's `mul_add` on wasm is a multiply then an add, as hayro's scalar fallback is there. On aarch64 both are fused. Checked on the 23 files with JPXDecode (19 in tier C, 4 third-party), pages 1–3 at 1.5× and 0.25×:
+  - **Native:** 108 renders identical with master, and all of tier C at 1.5× (2,235 renders) too.
+  - **WASM:** 108 renders identical. 71 of them differ from a render without the codecs module, so JPX really is decoded there.
+- **Result (WASM, the 23 files, cold, median of 7, builds interleaved):** −15.5% at 1.5× (3,461 → 2,924 ms) and −2.9% at 0.25× (769 → 747 ms). Master run twice differs by 0.4% and 0.1%.
+- **Size:** codecs module 399,963 → 421,279 bytes (+21,316); the core is unchanged. Older browsers without SIMD already can't load the core (D158), so the codecs module needing it loses no one.

@@ -11,7 +11,8 @@ fi
 
 # The core is built with WebAssembly SIMD (D158): every current browser has
 # it (Chrome and Firefox since 2021, Safari since 16.4), and the package
-# needs it to load. The codecs module gains nothing from it, so stays without.
+# needs it to load. The codecs module has it too since D170, for the
+# JPEG 2000 decoder's SIMD paths.
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
   cargo build -p quire-pdf-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/wasm/pkg
@@ -26,11 +27,12 @@ echo "quire_bg.wasm: $size bytes"
 if [ "$size" -gt 2621440 ]; then echo "WASM exceeds 2.5 MiB budget (D6, D130)" >&2; exit 1; fi
 
 # The optional codecs module (D68, D112) into crates/codecs/pkg.
-cargo build -p quire-codecs-wasm --profile wasm-release --target wasm32-unknown-unknown
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+  cargo build -p quire-codecs-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/codecs/pkg
 wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_codecs \
   target/wasm32-unknown-unknown/wasm-release/quire_codecs_wasm.wasm
-wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/codecs/pkg/quire_codecs_bg.wasm -o crates/codecs/pkg/quire_codecs_bg.wasm
 cp crates/codecs/js/*.js crates/codecs/js/*.d.ts crates/codecs/js/package.json crates/codecs/pkg/
 echo "quire_codecs_bg.wasm: $(wc -c < crates/codecs/pkg/quire_codecs_bg.wasm | tr -d ' ') bytes"
