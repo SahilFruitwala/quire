@@ -1123,11 +1123,15 @@ class Document:
         background: tuple[float, float, float] = (1.0, 1.0, 1.0),
         transparent: bool = False,
         annotations: bool = True,
+        region: tuple[int, int, int, int] | None = None,
     ) -> Pixmap:
         """Render page ``page`` to pixels. ``dpi`` overrides ``scale``
         (pixels per point); ``width`` and/or ``height`` fit the page into
-        that many pixels and override both."""
-        o = self._render_options(scale, dpi, width, height, format, background, transparent, annotations)
+        that many pixels and override both. ``region`` ``(x, y, width,
+        height)``, in pixels of the whole page at that size from its top
+        left, draws only that part: exactly the whole page's pixels there
+        (D174)."""
+        o = self._render_options(scale, dpi, width, height, format, background, transparent, annotations, region)
         pm = _lib.Pixmap()
         with self._lock:
             _check(lib.quire_render_page(self._handle(), page, ctypes.byref(o), ctypes.byref(pm)))
@@ -1189,6 +1193,7 @@ class Document:
         background: tuple[float, float, float] = (1.0, 1.0, 1.0),
         transparent: bool = False,
         annotations: bool = True,
+        region: tuple[int, int, int, int] | None = None,
     ) -> _lib.RenderOptions:
         o = _lib.RenderOptions()
         lib.quire_render_options_init(ctypes.byref(o))
@@ -1203,10 +1208,14 @@ class Document:
         o.background[:] = (r, g, b)
         o.transparent = transparent
         o.annotations = annotations
+        if region is not None:
+            if len(region) != 4 or region[2] == 0 or region[3] == 0:
+                raise _invalid("region is (x, y, width, height), width and height above 0")
+            o.region[:] = tuple(_u32(v, "region") for v in region)
         return o
 
 
-_RENDER_KEYS = ("scale", "dpi", "width", "height", "format", "background", "transparent", "annotations")
+_RENDER_KEYS = ("scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region")
 
 
 def _render_kwargs(options: dict) -> dict:

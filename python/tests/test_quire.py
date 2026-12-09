@@ -130,6 +130,20 @@ def test_svg_and_vector_pdf():
             doc.to_vector_pdf([9])
 
 
+def test_render_region_is_that_part_of_the_page(classic):
+    whole = classic.render(1, dpi=36, format="rgb")
+    x, y, w, h = 10, 20, 30, 15
+    part = classic.render(1, dpi=36, format="rgb", region=(x, y, w, h))
+    assert (part.width, part.height) == (w, h)
+    for row in range(h):
+        a = (y + row) * whole.stride + x * 3
+        assert part.samples[row * part.stride : row * part.stride + w * 3] == whole.samples[a : a + w * 3]
+    assert classic.render_png(1, dpi=36, region=(0, 0, 8, 8))[:8] == b"\x89PNG\r\n\x1a\n"
+    for bad in [(0, 0, 0, 5), (0, 0, 5), (whole.width, 0, 1, 1)]:
+        with pytest.raises(quire.QuireError):
+            classic.render(1, dpi=36, region=bad)
+
+
 def test_render_draws_embedded_text():
     # fonts-truetype-simple.pdf embeds its font: no substitute needed.
     with quire.open(FIXTURES / "fonts-truetype-simple.pdf") as doc:
