@@ -1854,26 +1854,20 @@ impl Interp<'_> {
             .and_then(Object::as_name);
         match subtype {
             Some(b"Image") => {
-                let fit = self.fit(gs);
-                let key = xo.as_ref_id().map(|id| {
-                    let (w, h) = fit.unwrap_or((0.0, 0.0));
-                    (
-                        id,
-                        w.round().clamp(0.0, 1e15) as u64,
-                        h.round().clamp(0.0, 1e15) as u64,
-                    )
-                });
-                // Kept on the document, so later renders at this size reuse
-                // it (D73).
-                let cached = key.and_then(|k| self.doc.images.borrow().get(&k));
+                // Kept on the document, so later renders reuse it at any
+                // size it would be decoded the same at (D73, plan 2.9).
+                let (fit, budget) = (self.fit(gs), self.dev.spare_bytes());
+                let id = xo.as_ref_id();
+                let cached = id.and_then(|id| self.doc.images.borrow().get(id, fit, budget));
                 let raster = match cached {
                     Some(r) => Some(r),
                     None => {
+                        let mut used = None;
                         let r = self
-                            .load_image(&s.dict, Data::Stream(s), parent, gs)
+                            .load_image(&s.dict, Data::Stream(s), parent, gs, &mut used)
                             .map(Arc::new);
-                        if let (Some(k), Some(r)) = (key, &r) {
-                            self.doc.images.borrow_mut().insert(k, r);
+                        if let (Some(id), Some(r), Some(u)) = (id, &r, used) {
+                            self.doc.images.borrow_mut().insert(id, u, r);
                         }
                         r
                     }
@@ -1894,7 +1888,7 @@ impl Interp<'_> {
     }
 
     fn inline_image(&mut self, ii: &InlineImage, res: Option<&Dict>, gs: &GState) -> Result<()> {
-        match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs) {
+        match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs, &mut None) {
             Some(r) => self.draw_image(&r, gs),
             None => Ok(()),
         }
@@ -1913,6 +1907,7 @@ impl Interp<'_> {
         data: Data<'_>,
         res: Option<&Dict>,
         gs: &GState,
+        used: &mut Option<image::Reduced>,
     ) -> Option<Raster> {
         let fit = self.fit(gs);
         // A stencil mask in a pattern colour isn't drawn yet (#120); skip
@@ -1928,6 +1923,7 @@ impl Interp<'_> {
             fit,
             self.dev.spare_bytes(),
             self.codecs,
+            used,
         )
     }
 

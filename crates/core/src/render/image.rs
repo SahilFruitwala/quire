@@ -1106,9 +1106,42 @@ fn premultiply(mut rgb: [u8; 3], a: u8, matte: Option<[u8; 3]>) -> [u8; 4] {
     [p(r), p(g), p(b), a]
 }
 
+/// The reductions an image was decoded with: its raster depends on the
+/// size it's drawn at and on the budget only through these two (plan 2.9),
+/// so it serves any other size and budget that give the same ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reduced {
+    /// The image's own size, and the JPEG scale it was decoded at (D90),
+    /// for images that have one (not stencils).
+    w: usize,
+    h: usize,
+    scale: Option<usize>,
+    /// The grid reduced, its channels and the factors.
+    gw: usize,
+    gh: usize,
+    chans: usize,
+    f: (usize, usize),
+}
+
+impl Reduced {
+    /// Whether decoding at `fit` within `budget` gives the same raster.
+    pub(crate) fn fits(&self, fit: Option<(f64, f64)>, budget: usize) -> bool {
+        self.scale
+            .is_none_or(|s| jpeg_scale(self.w, self.h, fit, budget) == s)
+            && reduction(self.gw, self.gh, fit, self.chans, budget) == Some(self.f)
+    }
+}
+
+/// The scale a JPEG that would be reduced anyway is decoded at (D90).
+fn jpeg_scale(w: usize, h: usize, fit: Option<(f64, f64)>, budget: usize) -> usize {
+    reduction(w, h, fit, 4, budget).map_or(1, |(fx, fy)| fx.min(fy).min(8))
+}
+
 /// Decode an image for drawing. `fit` is the size it's drawn at in device
 /// pixels (width, height), when known; `budget` bounds the raster's bytes.
-/// `None` when it can't or shouldn't be drawn.
+/// `None` when it can't or shouldn't be drawn. `used` gets the reductions
+/// the raster was made with.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load(
     doc: &Document,
     dict: &Dict,
@@ -1117,6 +1150,7 @@ pub(crate) fn load(
     fit: Option<(f64, f64)>,
     budget: usize,
     codecs: &Codecs,
+    used: &mut Option<Reduced>,
 ) -> Option<Raster> {
     let src = Src {
         doc,
@@ -1133,8 +1167,9 @@ pub(crate) fn load(
     let scale = if stencil {
         1
     } else {
-        reduction(w, h, fit, 4, budget).map_or(1, |(fx, fy)| fx.min(fy).min(8))
+        jpeg_scale(w, h, fit, budget)
     };
+    let (w0, h0) = (w, h);
     let given = if stencil {
         None
     } else {
@@ -1262,6 +1297,15 @@ pub(crate) fn load(
         }
     };
     let (fx, fy) = reduction(gw, gh, fit, chans, budget)?;
+    *used = Some(Reduced {
+        w: w0,
+        h: h0,
+        scale: (!stencil).then_some(scale),
+        gw,
+        gh,
+        chans,
+        f: (fx, fy),
+    });
     // The image pixel of each grid column, worked out once.
     let xmap: Vec<usize> = (0..gw).map(ix).collect();
     let (ow, oh) = (gw.div_ceil(fx), gh.div_ceil(fy));

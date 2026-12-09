@@ -183,11 +183,14 @@ pub(crate) struct Paint {
     pub alpha: f64,
 }
 
-/// Decoded image XObjects kept on the document between renders, by
-/// object and drawn size in pixels (D73), up to [`ImageCache::MAX_BYTES`].
+/// Decoded image XObjects kept on the document between renders (D73), by
+/// object and the reductions they were decoded with (plan 2.9), up to
+/// [`ImageCache::MAX_BYTES`]. A raster serves every size and budget that
+/// decode the image the same way, so a zoom reuses it until the image's
+/// reduction changes.
 #[derive(Default)]
 pub(crate) struct ImageCache {
-    map: std::collections::HashMap<(crate::object::ObjId, u64, u64), Arc<image::Raster>>,
+    map: std::collections::HashMap<crate::object::ObjId, Vec<(image::Reduced, Arc<image::Raster>)>>,
     bytes: usize,
 }
 
@@ -196,7 +199,7 @@ impl std::fmt::Debug for ImageCache {
         write!(
             f,
             "ImageCache({} images, {} bytes)",
-            self.map.len(),
+            self.map.values().map(Vec::len).sum::<usize>(),
             self.bytes
         )
     }
@@ -206,12 +209,23 @@ impl ImageCache {
     /// Most bytes of decoded images kept per document.
     pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-    fn get(&self, key: &(crate::object::ObjId, u64, u64)) -> Option<Arc<image::Raster>> {
-        self.map.get(key).cloned()
+    /// Image `id` as decoding it at `fit` within `budget` would give it.
+    fn get(
+        &self,
+        id: crate::object::ObjId,
+        fit: Option<(f64, f64)>,
+        budget: usize,
+    ) -> Option<Arc<image::Raster>> {
+        self.map
+            .get(&id)?
+            .iter()
+            .find(|(u, _)| u.fits(fit, budget))
+            .map(|(_, r)| Arc::clone(r))
     }
 
-    /// Keep `r`, emptying the cache first if it would grow past its limit.
-    fn insert(&mut self, key: (crate::object::ObjId, u64, u64), r: &Arc<image::Raster>) {
+    /// Keep `r`, decoded with `used`, emptying the cache first if it would
+    /// grow past its limit.
+    fn insert(&mut self, id: crate::object::ObjId, used: image::Reduced, r: &Arc<image::Raster>) {
         if r.bytes() > Self::MAX_BYTES {
             return;
         }
@@ -220,7 +234,13 @@ impl ImageCache {
             self.bytes = 0;
         }
         self.bytes = self.bytes.saturating_add(r.bytes());
-        self.map.insert(key, Arc::clone(r));
+        let list = self.map.entry(id).or_default();
+        if let Some(old) = list.iter_mut().find(|(u, _)| *u == used) {
+            self.bytes = self.bytes.saturating_sub(old.1.bytes());
+            old.1 = Arc::clone(r);
+        } else {
+            list.push((used, Arc::clone(r)));
+        }
     }
 }
 

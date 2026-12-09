@@ -555,6 +555,8 @@ ctx.putImageData(img, 0, 0);
 const tile = pdf.renderPage(0, { scale: 4, region: [800, 1200, 1024, 768] });  // 1024 × 768
 ```
 
+In Rust it's `RenderOptions::region`, in C `QuireRenderOptions.region` and in Python `render(..., region=(x, y, width, height))` (D176).
+
 Each `Pdf` keeps one pixel buffer and draws every page into it, so rendering page after page doesn't allocate a new canvas each time (in Rust: `Document::render_page_into`).
 
 Or get an image file directly:
