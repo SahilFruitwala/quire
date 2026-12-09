@@ -262,6 +262,27 @@ fn accumulate(
 /// Zero runs at least this long split a row into separate `emit` calls.
 const GAP: usize = 32;
 
+/// Fill `cov` from the running sum of `row`'s cells; whether any is
+/// nonzero. One loop per rule, so the rule isn't matched per cell.
+fn dense_row(rule: FillRule, row: &[f64], cov: &mut [u8]) -> bool {
+    #[inline(always)]
+    fn walk(row: &[f64], cov: &mut [u8], level: impl Fn(f64) -> u8) -> bool {
+        let mut sum = 0.0f64;
+        let mut any = false;
+        for (c, a) in cov.iter_mut().zip(row) {
+            sum += *a;
+            let v = level(sum);
+            any |= v != 0;
+            *c = v;
+        }
+        any
+    }
+    match rule {
+        FillRule::NonZero => walk(row, cov, |s| coverage(FillRule::NonZero, s)),
+        FillRule::EvenOdd => walk(row, cov, |s| coverage(FillRule::EvenOdd, s)),
+    }
+}
+
 /// Coverage 0–255 for a running winding sum under `rule`.
 #[inline]
 fn coverage(rule: FillRule, sum: f64) -> u8 {
@@ -280,10 +301,69 @@ fn coverage(rule: FillRule, sum: f64) -> u8 {
     (v * 255.0 + 0.5) as u8
 }
 
+/// `fill`'s working buffers, kept between calls on a thread (D172): pages
+/// with many small paths spent their time allocating and freeing them.
+#[derive(Default)]
+struct Scratch {
+    edges: Vec<Edge>,
+    active: Vec<Edge>,
+    acc: Vec<f64>,
+    cov: Vec<u8>,
+    spans: Vec<Vec<u64>>,
+}
+
+impl Scratch {
+    /// Let go of buffers a huge fill grew, so the thread doesn't hold them.
+    fn trim(&mut self) {
+        const MAX_EDGES: usize = 1 << 16;
+        const MAX_CELLS: usize = 1 << 18;
+        if self.edges.capacity() > MAX_EDGES {
+            self.edges = Vec::new();
+        }
+        if self.active.capacity() > MAX_EDGES {
+            self.active = Vec::new();
+        }
+        if self.acc.capacity() > MAX_CELLS {
+            self.acc = Vec::new();
+        }
+        if self.cov.capacity() > MAX_CELLS {
+            self.cov = Vec::new();
+        }
+        if self.spans.iter().any(|s| s.capacity() > MAX_EDGES) {
+            self.spans = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
 /// Scan-convert closed polygons (device pixels, y down) inside `area`.
 /// `emit(y, x0, coverage)` is called for each row with any coverage;
 /// `coverage[i]` is the pixel at `x0 + i`, 0–255.
 pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(i32, i32, &[u8])) {
+    // A fill from inside `emit` (none today) gets buffers of its own.
+    let reused = SCRATCH.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else {
+            return false;
+        };
+        fill_with(&mut s, polys, rule, area, emit);
+        s.trim();
+        true
+    });
+    if !reused {
+        fill_with(&mut Scratch::default(), polys, rule, area, emit);
+    }
+}
+
+fn fill_with(
+    s: &mut Scratch,
+    polys: &[Vec<P>],
+    rule: FillRule,
+    area: IRect,
+    emit: &mut dyn FnMut(i32, i32, &[u8]),
+) {
     let b = bounds(polys, area);
     if b.is_empty() {
         return;
@@ -291,7 +371,14 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
     let (w, h) = (b.width(), b.height());
     let (ox, oy) = (f64::from(b.x0), f64::from(b.y0));
     let wf = w as f64;
-    let mut edges: Vec<Edge> = Vec::new();
+    let Scratch {
+        edges,
+        active,
+        acc,
+        cov,
+        spans,
+    } = s;
+    edges.clear();
     for poly in polys {
         let n = poly.len();
         if n < 2 {
@@ -304,7 +391,7 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                 i.saturating_add(1)
             };
             if let Some(q) = poly.get(next) {
-                push_edge(&mut edges, (a.0 - ox, a.1 - oy), (q.0 - ox, q.1 - oy), wf);
+                push_edge(edges, (a.0 - ox, a.1 - oy), (q.0 - ox, q.1 - oy), wf);
             }
         }
     }
@@ -314,15 +401,21 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
     edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
 
     let stride = w.saturating_add(2);
-    let mut acc = vec![0.0f64; stride.saturating_mul(BAND)];
-    let mut cov = vec![0u8; w];
+    // Every buffer starts as a fresh one would: zeroed, or empty.
+    acc.clear();
+    acc.resize(stride.saturating_mul(BAND), 0.0);
+    cov.clear();
+    cov.resize(w, 0);
     // Narrow fills (glyphs, small shapes) take the dense walk: noting
     // spans costs more than visiting their few cells.
     let sparse = w >= SPARSE_WIDTH;
-    let mut spans: Vec<Vec<u64>> = vec![Vec::new(); BAND];
+    spans.resize_with(BAND, Vec::new);
+    for sp in spans.iter_mut() {
+        sp.clear();
+    }
     let no_spans: &mut [Vec<u64>] = &mut [];
     let level = |sum: f64| -> u8 { coverage(rule, sum) };
-    let mut active: Vec<Edge> = Vec::new();
+    active.clear();
     let mut next = 0usize;
     let mut top = 0usize;
     while top < h {
@@ -342,13 +435,13 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             top = top.saturating_add(rows);
             continue;
         }
-        for e in &active {
+        for e in active.iter() {
             let sp = if sparse {
                 spans.as_mut_slice()
             } else {
                 &mut *no_spans
             };
-            accumulate(&mut acc, sp, stride, t, rows, e);
+            accumulate(acc, sp, stride, t, rows, e);
         }
         for (r, sp) in spans.iter_mut().enumerate().take(rows) {
             let start = r.saturating_mul(stride);
@@ -361,22 +454,16 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             // cell (the others are 0), without visiting them: a page-sized
             // frame of two subpaths touches a few columns per row.
             let mut sum = 0.0f64;
-            let mut any = false;
             if !sparse || sp.len() > MAX_SPANS {
                 // Many edges in this row: visit every cell, as before.
-                for (c, a) in cov.iter_mut().zip(row.iter()) {
-                    sum += *a;
-                    let v = level(sum);
-                    any |= v != 0;
-                    *c = v;
-                }
+                let any = dense_row(rule, row, cov);
                 row.fill(0.0);
                 sp.clear();
                 if any {
                     let y = b
                         .y0
                         .saturating_add(i32::try_from(top.saturating_add(r)).unwrap_or(i32::MAX));
-                    emit(y, b.x0, &cov);
+                    emit(y, b.x0, cov);
                 }
                 continue;
             }
@@ -433,7 +520,7 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
                 if lo > pos {
                     let v = level(sum);
                     if v == 0 && lo.saturating_sub(pos) >= GAP {
-                        flush(emit, &cov, seg, pos, seg_any);
+                        flush(emit, cov, seg, pos, seg_any);
                         (seg, seg_any) = (lo, false);
                     } else if let Some(run) = cov.get_mut(pos..lo.min(w)) {
                         seg_any |= v != 0 && !run.is_empty();
@@ -456,15 +543,15 @@ pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(
             if pos < w {
                 let v = level(sum);
                 if v == 0 {
-                    flush(emit, &cov, seg, pos, seg_any);
+                    flush(emit, cov, seg, pos, seg_any);
                 } else {
                     if let Some(run) = cov.get_mut(pos..) {
                         run.fill(v);
                     }
-                    flush(emit, &cov, seg, w, true);
+                    flush(emit, cov, seg, w, true);
                 }
             } else {
-                flush(emit, &cov, seg, w, seg_any);
+                flush(emit, cov, seg, w, seg_any);
             }
             sp.clear();
         }
@@ -493,6 +580,54 @@ mod tests {
 
     fn square(x: f64, y: f64, s: f64) -> Vec<P> {
         vec![(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
+    }
+
+    /// Buffers kept from an earlier fill (wider, other rule, other
+    /// shape) give exactly what fresh ones give (D172).
+    #[test]
+    fn reused_scratch_matches_fresh() {
+        let mut inner = square(10.0, 10.0, 44.0);
+        inner.reverse();
+        let frame = vec![square(2.3, 2.7, 60.1), inner];
+        let star: Vec<Vec<P>> = vec![vec![
+            (5.5, 0.2),
+            (9.1, 12.4),
+            (0.3, 4.6),
+            (12.7, 4.9),
+            (2.2, 12.1),
+        ]];
+        let wide = vec![square(-3.0, 1.5, 300.0)];
+        let fresh = |polys: &[Vec<P>], rule| {
+            let mut out = Vec::new();
+            fill_with(
+                &mut Scratch::default(),
+                polys,
+                rule,
+                IRect::new(0, 0, 200, 70),
+                &mut |y, x0, cov| {
+                    out.push((y, x0, cov.to_vec()));
+                },
+            );
+            out
+        };
+        let reused = |polys: &[Vec<P>], rule| {
+            let mut out = Vec::new();
+            fill(polys, rule, IRect::new(0, 0, 200, 70), &mut |y, x0, cov| {
+                out.push((y, x0, cov.to_vec()));
+            });
+            out
+        };
+        for (polys, rule) in [
+            (&wide, FillRule::NonZero),
+            (&star, FillRule::EvenOdd),
+            (&frame, FillRule::NonZero),
+            (&star, FillRule::NonZero),
+            (&frame, FillRule::EvenOdd),
+            (&wide, FillRule::EvenOdd),
+            (&star, FillRule::EvenOdd),
+        ] {
+            assert_eq!(reused(polys, rule), fresh(polys, rule));
+        }
     }
 
     /// A frame (outer and inner outline) leaves its hole empty and its

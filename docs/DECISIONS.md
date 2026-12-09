@@ -2597,3 +2597,36 @@ Decided 2026-12-07. Numbered after D164–D170 (#238–#242), which are still op
 - **Speed:** none. Natively, six fill-heavy tier-C files moved −0.3% in total (median of 5). In WASM, cold renders at 1.5×, median of 7, builds interleaved: −0.2% on the 117 tier-C files without images, +0.1% on the third-party files, 0.0% on 80 transparency files and on 0000387 alone. Master run twice differs by up to 0.1%. The fill isn't limited by the width of its accumulator.
 - **Output:** not identical. At 1.5×, 1,333 of 2,530 pages (tier C and third-party, pages 1–3) change, in 7.5e-5 of all pixels. Every change is 1 level, or 2 in 0.1% of cases, on partly covered edge pixels: glyph edges and thin rules. Alpha never changes.
 - **Not adopted:** a change to output for no gain. SIMD prefix sums would build on this, so they're dropped with it. What `raster::fill` spends its time on needs a profile below the function level first.
+
+## D172 — The rasteriser keeps its buffers between fills (#174)
+Decided 2026-12-07. Follows D171's note that `raster::fill` needed a profile below the function level. Numbered after D164–D171 (#238–#243), which are still open.
+- **Profile:** a WASM build with `accumulate`, `push_edge` and `coverage` kept apart (`#[inline(never)]`, and `wasm-opt --one-caller-inline-max-function-size 0`), at 1.5×. On the 117 tier-C files without images the fill itself, not counting the rows it hands to the painter, is 28% of self time:
+
+  | Part | Share |
+  |---|---|
+  | `accumulate` | 10.2% |
+  | `fill`'s own loop: bands, row walks, zeroing | 8.1% |
+  | Edge sort | 3.4% |
+  | `push_edge` | 2.7% |
+  | Allocator | 1.7–2.7% |
+  | `bounds` | 1.1% |
+
+  Counters show the shape: 0000387 makes 34,749 fills, 92% of them under 128 pixels wide with about 31 edges each, almost all from `paint` (path fills and strokes; glyphs are cached). So every fill paid for fresh buffers (edges, active edges, the accumulator, the coverage row, the span lists) and their zeroing, and the dense walk matched the fill rule on every cell.
+- **Change:**
+  - The buffers live in a thread-local `Scratch` and are reused. Each use clears or zeroes them first, exactly as fresh ones would start. After a huge fill (over 65,536 edges, or 262,144 cells) they are let go, so a thread doesn't hold them. A fill from inside `emit`, which nothing does today, gets buffers of its own.
+  - The dense row walk is written once per fill rule (`dense_row`).
+  - `accumulate` and the edge sort are unchanged: reordering their float sums or the order of equal edges changes output bits.
+- **Identical output:** native `render_hash` (a thread per core, so each thread's buffers are exercised), 7,363 renders, no differences with master: tier C and the third-party files at 1.5× and 0.25× in RGBA, tier C at 1.5× in RGB. Test `reused_scratch_matches_fresh` fills a sequence of shapes, widths and rules and checks each against fresh buffers.
+- **Result:**
+  - **WASM** (cold, median of 7, builds interleaved; master run twice differs by ≤ 0.1%):
+
+    | Set | Change |
+    |---|---|
+    | 117 tier-C files without images, 1.5× | −3.2% |
+    | Same files, 0.25× | −5.9% |
+    | 80 transparency files, 1.5× | −1.2% |
+    | Third-party files, 1.5× | −1.0% |
+    | 0000387, 1.5× | −0.8% |
+
+  - **Native,** six fill-heavy files: −0.7% to −8.6%.
+- **Size:** WASM core +1,552 bytes.
