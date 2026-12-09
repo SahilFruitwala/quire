@@ -36,15 +36,24 @@ Quire's `docs/DECISIONS.md`).
   `scaled.rs`.
 - `src/lib.rs`: `mod scaled;`, and the crate-level `#![macro_use]` removed
   (a no-op that warns on every build as a path dependency).
+- `wasm_simd` feature (new, Quire enables it): `src/idct/wasm.rs` and
+  `src/color_convert/wasm.rs` translate `idct/neon.rs` and
+  `color_convert/neon64.rs` to `core::arch::wasm32`. `choose_idct_func` and
+  `choose_ycbcr_to_rgb_convert_func` pick them at compile time on wasm32
+  with `simd128`; every other target is unchanged and still scalar. The
+  arithmetic wraps and saturates exactly as the scalar code, so the samples
+  are byte-identical. `lib.rs` lets the feature lift `forbid(unsafe_code)`
+  (the loads and stores are unsafe), as `x86` and `neon` do.
 - Removed from the published crate: `Cargo.lock`, `Cargo.toml.orig`,
   `.cargo_vcs_info.json`.
 
-Nothing else is changed. A full-size decode goes through the same code as
-upstream.
+Nothing else is changed. Outside wasm32, a full-size decode goes through
+the same code as upstream.
 
 ## Updating
 
 Copy the new release over `src/`, then reapply the changes above. They are
 small and kept apart: `scaled.rs`, the two fields, the XMP segment sort,
-and one branch in `inner_decode_mcu_width`. Quire's `render::image` tests
+one branch in `inner_decode_mcu_width`, and the two `wasm.rs` files with
+their `wasm_simd` hooks. Quire's `render::image` tests
 (`scaled_jpeg_decoding`) check the result against full decodes.

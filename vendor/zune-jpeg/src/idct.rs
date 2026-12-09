@@ -43,11 +43,13 @@ use crate::idct::scalar::{idct_int, idct_int_1x1};
 pub mod avx2;
 #[cfg(feature = "neon")]
 pub mod neon;
+#[cfg(feature = "wasm_simd")]
+pub mod wasm;
 
 pub mod scalar;
 
 /// Choose an appropriate IDCT function
-#[allow(unused_variables)]
+#[allow(unused_variables, unreachable_code)]
 pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[cfg(feature = "x86")]
@@ -70,6 +72,12 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
                 unsafe { neon::idct_neon(a,b,c) }
             };
         }
+    }
+    // Quire: WebAssembly SIMD, decided at compile time (no runtime check).
+    #[cfg(all(feature = "wasm_simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        debug!("Using wasm simd128 integer IDCT");
+        return wasm::idct_wasm;
     }
     debug!("Using scalar integer IDCT");
     // use generic one
