@@ -130,6 +130,7 @@ class RenderOptions(Structure):
         ("background", c_double * 3),
         ("transparent", c_bool),
         ("annotations", c_bool),
+        ("region", c_uint32 * 4),
     ]
 
 

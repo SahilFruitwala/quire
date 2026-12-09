@@ -2688,3 +2688,6 @@ Decided 2026-12-09. The plan (#235) and D164–D174 (#238–#246) were each chec
 
   Totals at 1.5×: 36.5 → 34.7 s (`renderPage`), MuPDF 43.9 s. Thumbnails (0.25×, All): 0.519× → 0.508× geomean, 16.8 → 16.3 s, MuPDF 23.6 s.
 - **Size:** WASM core 2,538,956 → 2,559,272 bytes (+20,316), 62,168 under D130's 2.5 MiB; codecs 399,963 → 421,279 (D167's and D170's SIMD paths).
+
+## D176 — Python bindings get `region` (fixes D174)
+Decided 2026-12-09. D174 appended `region` to the C `QuireRenderOptions` (D148), but the Python package's ctypes copy of the struct wasn't extended, so `import quire` refused libquire 1.32.0 ("RenderOptions is 88 bytes, these bindings' 72"). The local CI runs for D174 and D175 skipped `scripts/python-test.sh`; building the v1.32.0 wheels found it. `RenderOptions` now has `region`, and `render`, `render_png` and `render_jpeg` take `region=(x, y, width, height)`, checked like the JS option. Test: `test_render_region_is_that_part_of_the_page`. Any field added to a C options struct must be added to `python/quire/_lib.py` in the same change.
