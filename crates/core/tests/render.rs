@@ -1211,6 +1211,59 @@ fn image_cache_follows_edits() {
     assert_eq!(px(&render(&d), 50, 25), [0, 0, 255, 255]);
 }
 
+/// A decoded image serves every size it would be decoded the same at
+/// (plan 2.9): renders through a zoom, on one document, match renders on
+/// fresh ones, with an image reduced at most sizes and one whose soft mask
+/// is finer than it (so its grid is the mask's).
+#[test]
+fn image_cache_serves_sizes_that_decode_alike() {
+    let (w, h) = (400usize, 200usize);
+    let rgb: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [
+                (x * 255 / w) as u8,
+                (y * 255 / h) as u8,
+                ((x ^ y) & 0xFF) as u8,
+            ]
+        })
+        .collect();
+    let mask: Vec<u8> = (0..4 * w * h)
+        .map(|i| ((i % (2 * w)) * 7 % 256) as u8)
+        .collect();
+    let smask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /AHx",
+            2 * w,
+            2 * h
+        ),
+        &hex(&mask),
+    );
+    let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8");
+    let make = |masked: bool| {
+        if masked {
+            image_doc(
+                &format!("{dict} /SMask 6 0 R"),
+                "",
+                &rgb,
+                std::slice::from_ref(&smask),
+            )
+        } else {
+            image_doc(&dict, "", &rgb, &[])
+        }
+    };
+    for masked in [false, true] {
+        let d = make(masked);
+        for scale in [1.0, 0.9, 1.3, 2.0, 0.6, 1.0, 4.0, 3.1] {
+            let mut o = RenderOptions::default();
+            o.scale = scale;
+            let warm = d.render_page(0, &o).unwrap();
+            let cold = make(masked).render_page(0, &o).unwrap();
+            assert!(warm.data == cold.data, "scale {scale}, masked {masked}");
+        }
+    }
+}
+
 /// Documents stay `Send` (D13): caches hold `Arc`s, not `Rc`s.
 #[test]
 fn document_is_send() {
