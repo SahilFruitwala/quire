@@ -1968,26 +1968,28 @@ async function startWorker() {
     return null;
   }
   const on = (ev, fn) => (NODE ? w.on(ev, fn) : w.addEventListener(ev, (e) => fn(ev === "message" ? e.data : e)));
-  let waiting = null;
+  let waiting = null, dead = false;
+  const fail = (e) => { dead = true; const p = waiting; waiting = null; p?.reject(e); };
   const ready = new Promise((resolve) => {
     on("message", (m) => {
       if (m === "ready") return resolve(true);
       const p = waiting; waiting = null; p?.resolve(m);
     });
-    on("error", (e) => {
-      resolve(false);
-      const p = waiting; waiting = null; p?.reject(e);
-    });
+    on("error", (e) => { resolve(false); fail(e); });
+    // A Node worker that exits (out of memory, say) sends no error.
+    if (NODE) on("exit", () => { resolve(false); fail(new Error("the worker exited")); });
   });
   if (!(await ready)) { w.terminate(); return null; }
   return {
-    run(job) {
+    /** One message at a time; resolves to the worker's reply. */
+    run(msg, transfer = []) {
+      if (dead) return Promise.reject(new Error("the worker has stopped"));
       return new Promise((resolve, reject) => {
         waiting = { resolve, reject };
-        w.postMessage(job, [job.buffer]);
+        w.postMessage(msg, transfer);
       });
     },
-    terminate() { w.terminate(); },
+    terminate() { dead = true; w.terminate(); },
   };
 }
 
@@ -2006,13 +2008,366 @@ async function runJobs(jobs, n) {
       while (next < count) {
         const i = next++;
         let out;
-        try { out = await w.run(jobs.job(i)); } catch { out = rawRunImageJob(jobs.job(i)); }
+        try { const job = jobs.job(i); out = await w.run(job, [job.buffer]); } catch { out = rawRunImageJob(jobs.job(i)); }
         jobs.setResult(i, out);
       }
     }));
   } finally {
     for (const w of pool) w.terminate();
   }
+}
+
+const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations"];
+const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
+
+/** A QuireError from its fields, as a worker sends them. */
+const errorFrom = (e) => new QuireError(e.code, e.message, e.objId, e.offset);
+
+/** Checked `RenderPool` render options: what a worker is sent. */
+function poolRenderArgs(page, opts) {
+  if (opts === null || typeof opts !== "object") throw invalid("render options must be an object");
+  checkKeys(opts, POOL_RENDER_KEYS, "render option");
+  renderArgs(page, opts, "");
+  const type = opts.type ?? "pixels";
+  if (type !== "pixels" && type !== "png" && type !== "jpeg") throw invalid('type must be "pixels", "png" or "jpeg"');
+  const quality = opts.quality ?? 85;
+  if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
+  if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+  const signal = opts.signal;
+  if (signal !== undefined && !(typeof signal === "object" && signal !== null && typeof signal.aborted === "boolean")) throw invalid("signal must be an AbortSignal");
+  const render = {};
+  for (const k of RENDER_KEYS) if (opts[k] !== undefined) render[k] = opts[k];
+  if (type !== "pixels") Object.assign(render, { type, quality });
+  return { page, render, type, signal };
+}
+
+/** One page rendered with `pdf`, as a worker replies: the result and what to transfer. */
+function renderWith(pdf, job) {
+  if (job.type === "pixels") {
+    const v = pdf.renderPageView(job.page, job.render);
+    const data = v.data.slice();
+    return [{ width: v.width, height: v.height, stride: v.stride, format: v.format, data }, [data.buffer]];
+  }
+  const r = pdf.renderPageImage(job.page, job.render);
+  return [r, [r.data.buffer]];
+}
+
+/** @internal The work behind worker.js's render messages. */
+export async function poolWorkerMessage(state, m) {
+  try {
+    switch (m.op) {
+      case "setup":
+        for (const [slot, bytes] of m.fonts) registerFont(slot, bytes);
+        for (const map of m.cidMaps) registerCidMap(map);
+        if (m.codecs !== null) registerCodecs(await (await import(m.codecs)).loadCodecs());
+        return [{ ok: true }, []];
+      case "open":
+        state.pdf?.free();
+        state.pdf = null;
+        state.pdf = Pdf.open(m.data, m.options);
+        return [{ ok: { pageCount: state.pdf.pageCount } }, []];
+      case "render": {
+        const [ok, transfer] = renderWith(state.pdf, m);
+        return [{ ok }, transfer];
+      }
+      default:
+        throw new QuireError("internal", `unknown worker message '${m.op}'`);
+    }
+  } catch (e) {
+    const q = e instanceof QuireError ? e : new QuireError("internal", String(e?.message ?? e));
+    return [{ error: { code: q.code, message: q.message, objId: q.objId, offset: q.offset } }, []];
+  }
+}
+
+/**
+ * Run `fn` as a new task. Not `setTimeout(fn, 0)`: timers wait 1 ms or
+ * more, and browsers stretch nested ones to 4 ms.
+ */
+function nextTask(fn) {
+  if (typeof setImmediate === "function") return void setImmediate(fn);
+  const c = new MessageChannel();
+  c.port1.onmessage = () => { c.port1.close(); fn(); };
+  c.port2.postMessage(0);
+}
+
+function defaultRenderWorkers() {
+  const cores = globalThis.navigator?.hardwareConcurrency ?? 4;
+  return Math.max(1, Math.min(4, cores - 1));
+}
+
+/** Checked `fonts`, `cidMaps` and `codecs` of `RenderPool.open`, as sent to each worker. */
+function poolSetup(opts) {
+  const fonts = [];
+  if (opts.fonts !== undefined) {
+    if (opts.fonts === null || typeof opts.fonts !== "object") throw invalid("fonts takes { slot: Uint8Array | Uint8Array[] }");
+    for (const [slot, v] of Object.entries(opts.fonts)) {
+      if (!FONT_SLOTS.includes(slot)) throw invalid(`unknown font slot '${slot}'; one of ${FONT_SLOTS.join(", ")}`);
+      for (const data of Array.isArray(v) ? v : [v]) fonts.push([slot, toBytes(data)]);
+    }
+  }
+  if (opts.cidMaps !== undefined && !Array.isArray(opts.cidMaps)) throw invalid("cidMaps takes an array of Uint8Array");
+  const cidMaps = (opts.cidMaps ?? []).map(toBytes);
+  let codecs = null;
+  if (opts.codecs !== undefined) {
+    if (typeof opts.codecs !== "string" && !(typeof URL !== "undefined" && opts.codecs instanceof URL)) throw invalid("codecs must be the codecs module's URL or package name");
+    codecs = String(opts.codecs);
+  }
+  return { op: "setup", fonts, cidMaps, codecs };
+}
+
+/**
+ * Render pages of one document on Web Workers (worker_threads in Node) that
+ * stay up (render-speed plan 3.1, D173). Each worker opens its own copy of
+ * the document, so pages render side by side. Create with
+ * `RenderPool.open`; `close()` (or `await using`) ends the workers.
+ */
+export class RenderPool {
+  /** The document as given, for workers that start later. */
+  #bytes;
+  #options;
+  #setup;
+  /** Live workers: `{ worker, restarted }`. */
+  #slots = [];
+  #idle = [];
+  /** A Pdf on this thread, when no worker runs. */
+  #local = null;
+  #localBusy = false;
+  #queue = [];
+  /** Jobs a worker is rendering. */
+  #running = new Set();
+  #closed = false;
+  #pageCount;
+
+  constructor(token) {
+    if (token !== TOKEN) throw new TypeError("use RenderPool.open");
+  }
+
+  /**
+   * Start the workers and open `data` in each. Takes `Pdf.open`'s options
+   * plus `workers` (default: one less than the cores, 1–4; 0 renders on
+   * this thread), and `fonts`, `cidMaps` and `codecs` for the workers (see
+   * `registerFonts`, `registerCidMaps`, `registerCodecs`; `codecs` is the
+   * codecs module's URL or package name, which each worker imports). Where
+   * no worker starts, pages render on this thread, and those three are
+   * registered on it. Rejects as `Pdf.open` throws when the document does
+   * not open.
+   */
+  static async open(data, opts = {}) {
+    guard();
+    if (opts === null || typeof opts !== "object") throw invalid("RenderPool.open options must be an object");
+    checkKeys(opts, [...OPEN_KEYS, "workers", "fonts", "cidMaps", "codecs"], "render pool option");
+    const { workers, fonts, cidMaps, codecs, ...options } = opts;
+    openArgs(options);
+    const n = workers === undefined ? defaultRenderWorkers() : workers;
+    if (!Number.isInteger(n) || n < 0 || n > 64) throw invalid("workers must be an integer 0-64");
+    const pool = new RenderPool(TOKEN);
+    // A copy, so the caller can reuse their buffer. Not `slice()`: a Node
+    // Buffer's is a view.
+    pool.#bytes = new Uint8Array(toBytes(data));
+    pool.#options = options;
+    pool.#setup = poolSetup({ fonts, cidMaps, codecs });
+    const started = await Promise.all(Array.from({ length: n }, () => pool.#startOne()));
+    const failed = started.find((s) => s?.error);
+    if (failed) {
+      for (const s of started) s?.worker?.terminate();
+      throw failed.error;
+    }
+    for (const s of started) {
+      if (s === null) continue;
+      pool.#pageCount = s.pageCount;
+      const slot = { worker: s.worker, restarted: false };
+      pool.#slots.push(slot);
+      pool.#idle.push(slot);
+    }
+    if (pool.#slots.length === 0) await pool.#goLocal();
+    return pool;
+  }
+
+  /** A started worker with the document open, `{ error }` if the document doesn't open, or null. */
+  async #startOne() {
+    const worker = await startWorker();
+    if (worker === null) return null;
+    try {
+      const set = await worker.run(this.#setup);
+      if (set.error) throw errorFrom(set.error);
+      const data = new Uint8Array(this.#bytes);
+      const opened = await worker.run({ op: "open", data, options: this.#options }, [data.buffer]);
+      if (opened.error) { worker.terminate(); return { error: errorFrom(opened.error) }; }
+      return { worker, pageCount: opened.ok.pageCount };
+    } catch (e) {
+      worker.terminate();
+      // A setup that fails (a bad font, say) fails the same on this thread.
+      if (e instanceof QuireError) return { error: e };
+      return null;
+    }
+  }
+
+  /** Render on this thread from now on. */
+  async #goLocal() {
+    if (this.#local !== null) return;
+    const { fonts, cidMaps, codecs } = this.#setup;
+    for (const [slot, bytes] of fonts) registerFont(slot, bytes);
+    for (const map of cidMaps) registerCidMap(map);
+    if (codecs !== null) registerCodecs(await (await import(codecs)).loadCodecs());
+    this.#local = Pdf.open(this.#bytes, this.#options);
+    this.#pageCount = this.#local.pageCount;
+  }
+
+  /** The number of pages. */
+  get pageCount() { return this.#pageCount; }
+
+  /** Workers running; 0 when pages render on this thread. */
+  get workers() { return this.#slots.length; }
+
+  #submit(job) {
+    return new Promise((resolve, reject) => {
+      if (this.#closed) throw new QuireError("freed", "this RenderPool is closed");
+      if (job.signal?.aborted) throw job.signal.reason;
+      const entry = { ...job, resolve, reject };
+      // Aborting drops the page at once if it is still waiting.
+      job.signal?.addEventListener("abort", () => {
+        const i = this.#queue.indexOf(entry);
+        if (i >= 0) { this.#queue.splice(i, 1); reject(job.signal.reason); }
+      }, { once: true });
+      this.#queue.push(entry);
+      this.#pump();
+    });
+  }
+
+  #pump() {
+    if (this.#local !== null) {
+      if (this.#localBusy || this.#queue.length === 0) return;
+      this.#localBusy = true;
+      // One page per task, so the thread can do other work between pages.
+      nextTask(() => {
+        this.#localBusy = false;
+        const job = this.#next();
+        if (job) {
+          try { job.resolve(renderWith(this.#local, job)[0]); } catch (e) { job.reject(e); }
+        }
+        this.#pump();
+      });
+      return;
+    }
+    while (this.#idle.length > 0) {
+      const job = this.#next();
+      if (!job) return;
+      this.#dispatch(this.#idle.pop(), job);
+    }
+  }
+
+  /** The next job not yet cancelled, or undefined. */
+  #next() {
+    for (;;) {
+      const job = this.#queue.shift();
+      if (!job || !job.signal?.aborted) return job;
+      job.reject(job.signal.reason);
+    }
+  }
+
+  async #dispatch(slot, job) {
+    let reply;
+    this.#running.add(job);
+    try {
+      reply = await slot.worker.run({ op: "render", page: job.page, render: job.render, type: job.type });
+    } catch (e) {
+      this.#running.delete(job);
+      if (this.#closed) return job.reject(new QuireError("freed", "this RenderPool is closed"));
+      job.reject(new QuireError("internal", `the render worker stopped: ${e?.message ?? e}`));
+      return this.#replace(slot);
+    }
+    this.#running.delete(job);
+    if (reply.error) job.reject(errorFrom(reply.error)); else job.resolve(reply.ok);
+    if (this.#closed) return;
+    this.#idle.push(slot);
+    this.#pump();
+  }
+
+  /** A worker stopped: start another once per slot, else carry on without it. */
+  async #replace(slot) {
+    slot.worker.terminate();
+    const again = slot.restarted ? null : await this.#startOne();
+    if (this.#closed) { again?.worker?.terminate(); return; }
+    if (again?.worker) {
+      slot.worker = again.worker;
+      slot.restarted = true;
+      this.#idle.push(slot);
+    } else {
+      this.#slots.splice(this.#slots.indexOf(slot), 1);
+      if (this.#slots.length === 0) {
+        try {
+          await this.#goLocal();
+        } catch (e) {
+          for (const job of this.#queue.splice(0)) job.reject(e);
+          return;
+        }
+      }
+    }
+    this.#pump();
+  }
+
+  /**
+   * Render page `page` (0-based). Takes `renderPage`'s options plus `type`:
+   * "pixels" (default, resolves as `renderPage`), "png" or "jpeg" (resolve
+   * as `renderPageImage`), `quality` for JPEG, and `signal`, an
+   * `AbortSignal` that drops the page while it waits for a worker.
+   */
+  renderPage(page, opts = {}) {
+    try {
+      return this.#submit(poolRenderArgs(page, opts));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /**
+   * Render `pages` (0-based), yielding `{ page, ...result }` for each in
+   * the order they finish, or `{ page, error }` for a page that fails.
+   * Takes `renderPage`'s options. Aborting `signal`, or leaving the loop
+   * early, drops the pages not yet started; aborting throws its reason.
+   */
+  async *render(pages, opts = {}) {
+    if (pages === null || typeof pages?.[Symbol.iterator] !== "function") throw invalid("pages must be an iterable of page numbers");
+    const list = [...pages];
+    const jobs = list.map((page) => poolRenderArgs(page, opts));
+    const signal = jobs[0]?.signal;
+    const mine = new AbortController();
+    const done = [];
+    let wake = null;
+    const settle = (r) => { done.push(r); wake?.(); wake = null; };
+    const onAbort = () => { mine.abort(signal.reason); wake?.(); wake = null; };
+    signal?.addEventListener("abort", onAbort);
+    try {
+      for (const job of jobs) {
+        this.#submit({ ...job, signal: mine.signal }).then((r) => settle({ page: job.page, ...r }), (error) => settle({ page: job.page, error }));
+      }
+      for (let n = 0; n < list.length; n++) {
+        while (done.length === 0 && !signal?.aborted) await new Promise((r) => { wake = r; });
+        if (signal?.aborted) throw signal.reason;
+        yield done.shift();
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      // Pages still queued are dropped; their rejections are already handled.
+      if (!mine.signal.aborted) mine.abort();
+    }
+  }
+
+  /** End the workers. Pages still waiting reject; later calls reject. */
+  async close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const slot of this.#slots) slot.worker.terminate();
+    this.#slots = [];
+    this.#idle = [];
+    // A terminated Web Worker never replies, so pages it was rendering reject here.
+    for (const job of [...this.#queue.splice(0), ...this.#running]) job.reject(new QuireError("freed", "this RenderPool is closed"));
+    this.#running.clear();
+    this.#local?.free();
+    this.#local = null;
+  }
+
+  [Symbol.asyncDispose]() { return this.close(); }
 }
 
 /** One-shot images → PDF: build, save, free. Options: images options plus save options. */
