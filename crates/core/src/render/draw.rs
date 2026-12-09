@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::blend::{Blend, composite, lerp};
 use super::path::{P, Path, max_scale, mean_scale};
-use super::raster::{FillRule, IRect, bounds, fill};
+use super::raster::{FillRule, IRect, bounds, fill, fill_window};
 use super::shading::{Kind, LUT_SIZE, Vertex};
 use super::stroke::{StrokeStyle, stroke};
 use super::{Device, Paint, Raster, Shading};
@@ -31,6 +31,10 @@ pub(crate) struct Mask {
     /// The value everywhere outside `rect`: 0 for a clip, and for a soft
     /// mask what its backdrop gives (D89).
     outside: u8,
+    /// The area the mask spans on the whole page, which bounds drawing
+    /// through it. `rect` is the part of it inside the canvas's window
+    /// (plan 3.2), where its values are kept; usually the two are equal.
+    reach: IRect,
 }
 
 impl Mask {
@@ -47,7 +51,15 @@ impl Mask {
             rect,
             data,
             outside: 0,
+            reach: rect,
         }
+    }
+
+    /// The same mask spanning `width × height` pixels from `(x0, y0)` on
+    /// the whole page, of which it keeps only `rect`.
+    pub(crate) fn with_reach(mut self, x0: u32, y0: u32, width: u32, height: u32) -> Mask {
+        self.reach = Mask::new(x0, y0, width, height, Vec::new()).rect;
+        self
     }
 
     /// The pixels the mask covers, `[x0 y0 x1 y1]`, its row-major values
@@ -132,7 +144,7 @@ impl Clip {
     fn rect(&self) -> IRect {
         match self {
             Clip::Rect { pix, .. } => *pix,
-            Clip::Mask(m) => m.rect,
+            Clip::Mask(m) => m.reach,
         }
     }
 
@@ -317,9 +329,19 @@ impl Ink {
     }
 
     /// Blend one row of coverage, `cov[i]` at pixel `(x0 + i, y)`, onto a
-    /// canvas `w` pixels wide, through `clip`.
-    fn row(&self, data: &mut [u8], w: usize, clip: Option<&Clip>, y: i32, x0: i32, cov: &[u8]) {
-        let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
+    /// canvas `w` pixels wide whose top left is pixel `org`, through `clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        data: &mut [u8],
+        w: usize,
+        org: (i32, i32),
+        clip: Option<&Clip>,
+        y: i32,
+        x0: i32,
+        cov: &[u8],
+    ) {
+        let Some((xu, yu)) = local(org, x0, y) else {
             return;
         };
         // The row's pixels, taken once (D72): per-pixel index arithmetic
@@ -345,23 +367,63 @@ impl Ink {
             _ => None,
         };
         let scale = self.alpha / 255.0;
-        for (i, (px, c)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
-            if *c == 0 {
+        // Other clips (a mask, or a rectangle within one): their row once.
+        let row_clip = match (clip, rect) {
+            (Some(c), None) => Some(RowClip::new(Some(c), y)),
+            _ => None,
+        };
+        // Where an opaque ink at full coverage is just its colour: the whole
+        // row without a clip, the whole pixels inside a plain rectangle
+        // that covers the row fully. There `a` below is exactly 1, so runs
+        // of full coverage are filled with `solid` without the per-pixel
+        // work (most pixels of large opaque fills).
+        let solid_span = if self.alpha < 1.0 {
+            (0, 0)
+        } else {
+            match (clip, rect) {
+                (None, _) => (0, cov.len()),
+                (Some(_), Some((sy, i0, i1, _))) if sy >= 1.0 => (i0, i1),
+                _ => (0, 0),
+            }
+        };
+        let px_all = dst.as_chunks_mut::<4>().0;
+        let n = px_all.len().min(cov.len());
+        let mut i = 0usize;
+        while i < n {
+            let (Some(px), Some(&c)) = (px_all.get_mut(i), cov.get(i)) else {
+                break;
+            };
+            if c == 255 && i >= solid_span.0 && i < solid_span.1 {
+                let end = solid_span.1.min(n);
+                let run = cov
+                    .get(i..end)
+                    .and_then(|r| r.iter().position(|&v| v != 255))
+                    .unwrap_or(end.saturating_sub(i));
+                let j = i.saturating_add(run);
+                if let Some(px) = px_all.get_mut(i..j) {
+                    px.fill(self.solid);
+                }
+                i = j;
                 continue;
             }
-            let mut a = f32::from(*c) * scale;
+            let at = i;
+            i = i.saturating_add(1);
+            if c == 0 {
+                continue;
+            }
+            let mut a = f32::from(c) * scale;
             if let Some((sy, i0, i1, r)) = rect {
-                if i < i0 || i >= i1 {
-                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                if at < i0 || at >= i1 {
+                    let x = x0.saturating_add(i32::try_from(at).unwrap_or(i32::MAX));
                     a *= span(x, r[0], r[2]) as f32;
                 }
                 a *= sy;
                 if a <= 0.0 {
                     continue;
                 }
-            } else if let Some(m) = &clip {
-                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                a *= m.at(x, y);
+            } else if let Some(m) = &row_clip {
+                let x = x0.saturating_add(i32::try_from(at).unwrap_or(i32::MAX));
+                a *= m.at(x);
                 if a <= 0.0 {
                     continue;
                 }
@@ -414,8 +476,15 @@ const GLYPH_CACHE_BYTES: usize = 8 << 20;
 
 /// Renders into a canvas of `width × height` premultiplied RGBA pixels.
 pub struct DrawDevice {
+    /// The canvas: the window's size.
     pub width: u32,
     pub height: u32,
+    /// The whole page, `(0, 0)` to its size: what drawing is bounded by,
+    /// so that a window draws what the whole page would (plan 3.2).
+    page: IRect,
+    /// The part of the page the canvas holds; pixel `(x, y)` of the page is
+    /// canvas pixel `(x − win.x0, y − win.y0)`. The whole page by default.
+    win: IRect,
     /// Premultiplied RGBA, row-major, no padding.
     pub data: Vec<u8>,
     /// Page default user space → pixels (y down).
@@ -470,8 +539,29 @@ impl DrawDevice {
         base: Matrix,
         background: [f64; 4],
         max_bytes: usize,
+        data: Vec<u8>,
+    ) -> Result<DrawDevice> {
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let page = IRect::new(0, 0, i(width), i(height));
+        DrawDevice::with_window(page, page, base, background, max_bytes, data)
+    }
+
+    /// [`DrawDevice::with_buffer`] for the part `win` of a page `page`
+    /// (from `(0, 0)`): the canvas holds only `win`, and its pixels are
+    /// exactly those of the whole page's canvas there (plan 3.2).
+    pub fn with_window(
+        page: IRect,
+        win: IRect,
+        base: Matrix,
+        background: [f64; 4],
+        max_bytes: usize,
         mut data: Vec<u8>,
     ) -> Result<DrawDevice> {
+        let win = win.intersect(&page);
+        let (width, height) = (
+            u32::try_from(win.width()).unwrap_or(u32::MAX),
+            u32::try_from(win.height()).unwrap_or(u32::MAX),
+        );
         let px = (width as usize).saturating_mul(height as usize);
         let bytes = px.saturating_mul(4);
         if bytes > max_bytes || px == usize::MAX {
@@ -494,6 +584,8 @@ impl DrawDevice {
         Ok(DrawDevice {
             width,
             height,
+            page,
+            win,
             data,
             base,
             clips: Vec::new(),
@@ -520,12 +612,24 @@ impl DrawDevice {
         ]
     }
 
+    /// The whole page.
     fn full(&self) -> IRect {
+        self.page
+    }
+
+    /// The page pixel at the canvas's top left.
+    fn org(&self) -> (i32, i32) {
+        (self.win.x0, self.win.y0)
+    }
+
+    /// `r` in canvas pixels.
+    fn to_canvas(&self, r: IRect) -> IRect {
+        let (x, y) = self.org();
         IRect::new(
-            0,
-            0,
-            i32::try_from(self.width).unwrap_or(i32::MAX),
-            i32::try_from(self.height).unwrap_or(i32::MAX),
+            r.x0.saturating_sub(x),
+            r.y0.saturating_sub(y),
+            r.x1.saturating_sub(x),
+            r.y1.saturating_sub(y),
         )
     }
 
@@ -561,11 +665,9 @@ impl DrawDevice {
     ) {
         let r = rect;
         let w = self.width as usize;
+        let org = self.org();
         for y in r.y0..r.y1 {
-            let Ok(yu) = usize::try_from(y) else {
-                continue;
-            };
-            let (Ok(x0), Ok(x1)) = (usize::try_from(r.x0), usize::try_from(r.x1)) else {
+            let (Some((x0, yu)), Some((x1, _))) = (local(org, r.x0, y), local(org, r.x1, y)) else {
                 continue;
             };
             let span = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4)
@@ -610,11 +712,13 @@ impl DrawDevice {
             (Some(s), Some(c)) => {
                 // Anything else: their product, over the clip's area (and
                 // only the mask's, when it is 0 beyond it).
-                let rect = if s.outside == 0 {
-                    c.rect().intersect(&s.rect)
+                let reach = if s.outside == 0 {
+                    c.rect().intersect(&s.reach)
                 } else {
                     c.rect()
                 };
+                // Values are needed only in the window.
+                let rect = reach.intersect(&self.win);
                 let mut data = Vec::new();
                 if data
                     .try_reserve_exact(rect.width().saturating_mul(rect.height()))
@@ -632,6 +736,7 @@ impl DrawDevice {
                     rect,
                     data,
                     outside: 0,
+                    reach,
                 })))
             }
         };
@@ -647,14 +752,15 @@ impl DrawDevice {
             return;
         }
         let w = self.width as usize;
+        let org = self.org();
         // Borrow the clip and the canvas separately: cloning a page-sized
         // mask per fill would cost more than the fill.
         let clip = self.eff.as_ref();
         let data = &mut self.data;
         let mut dirty = Dirty::default();
-        fill(polys, rule, area, &mut |y, x0, cov| {
+        fill_window(polys, rule, area, self.win, &mut |y, x0, cov, _| {
             dirty.row(y, x0, cov.len());
-            ink.row(data, w, clip, y, x0, cov);
+            ink.row(data, w, org, clip, y, x0, cov);
         });
         self.touch(dirty);
     }
@@ -662,11 +768,12 @@ impl DrawDevice {
     /// Paint a cached glyph's coverage rows, offset by `(dx, dy)` whole
     /// pixels, inside the clip (D72).
     fn paint_rows(&mut self, rows: &[(i32, i32, Vec<u8>)], dx: i32, dy: i32, ink: &Ink) {
-        let area = self.area();
+        let area = self.area().intersect(&self.win);
         if area.is_empty() {
             return;
         }
         let w = self.width as usize;
+        let org = self.org();
         let clip = self.eff.as_ref();
         let mut dirty = Dirty::default();
         for (ry, rx, cov) in rows {
@@ -688,7 +795,7 @@ impl DrawDevice {
             };
             let part = cov.get(au..bu).unwrap_or_default();
             dirty.row(y, x0.saturating_add(a), part.len());
-            ink.row(&mut self.data, w, clip, y, x0.saturating_add(a), part);
+            ink.row(&mut self.data, w, org, clip, y, x0.saturating_add(a), part);
         }
         self.touch(dirty);
     }
@@ -849,67 +956,82 @@ impl DrawDevice {
         let mut dirty = Dirty::default();
         // Scratch for `image_row`, kept across rows.
         let mut cols = Vec::new();
-        fill(&polys, FillRule::NonZero, area, &mut |y, x0, cov| {
-            dirty.row(y, x0, cov.len());
-            let (Ok(yu), Ok(xu)) = (usize::try_from(y), usize::try_from(x0)) else {
-                return;
-            };
-            let py = f64::from(y) + 0.5;
-            let row_clip = RowClip::new(clip, y);
-            // The row's pixels, taken once (D75).
-            let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
-            let end = start
-                .saturating_add(cov.len().saturating_mul(4))
-                .min(canvas.len());
-            let Some(row) = canvas.get_mut(start..end) else {
-                return;
-            };
-            if let Some(tex) = &fixed_point {
-                let px = f64::from(x0) + 0.5;
-                let half = if smooth { 0.5 } else { 0.0 };
-                let step = Step {
-                    x: fix(ax * px + bx * py + cx - half).saturating_add(TIE_BIAS),
-                    y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
-                    dx: fix(ax),
-                    dy: fix(ay),
+        let (org, win) = ((self.win.x0, self.win.y0), self.win);
+        fill_window(
+            &polys,
+            FillRule::NonZero,
+            area,
+            win,
+            &mut |y, x0, cov, piece| {
+                dirty.row(y, x0, cov.len());
+                let Some((xu, yu)) = local(org, x0, y) else {
+                    return;
                 };
-                if clip.is_none() && alpha >= 1.0 {
-                    image_row(tex, row, cov, step, smooth, |_, c| weight(c), &mut cols);
+                let py = f64::from(y) + 0.5;
+                let row_clip = RowClip::new(clip, y);
+                // The row's pixels, taken once (D75).
+                let start = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
+                let end = start
+                    .saturating_add(cov.len().saturating_mul(4))
+                    .min(canvas.len());
+                let Some(row) = canvas.get_mut(start..end) else {
+                    return;
+                };
+                if let Some(tex) = &fixed_point {
+                    // The row steps from where the whole page's piece starts,
+                    // so a window samples as the whole page does (plan 3.2).
+                    let px = f64::from(piece) + 0.5;
+                    let half = if smooth { 0.5 } else { 0.0 };
+                    let step = Step {
+                        x: fix(ax * px + bx * py + cx - half).saturating_add(TIE_BIAS),
+                        y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
+                        dx: fix(ax),
+                        dy: fix(ay),
+                    };
+                    let (sx, sy) = step.at(usize::try_from(x0.saturating_sub(piece)).unwrap_or(0));
+                    let step = Step {
+                        x: sx,
+                        y: sy,
+                        ..step
+                    };
+                    if clip.is_none() && alpha >= 1.0 {
+                        image_row(tex, row, cov, step, smooth, |_, c| weight(c), &mut cols);
+                        return;
+                    }
+                    let cover = |i: usize, c: u8| -> u32 {
+                        let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                        let a = f32::from(c) / 255.0 * alpha * row_clip.at(x);
+                        (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
+                    };
+                    image_row(tex, row, cov, step, smooth, cover, &mut cols);
                     return;
                 }
-                let cover = |i: usize, c: u8| -> u32 {
-                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                    let a = f32::from(c) / 255.0 * alpha * row_clip.at(x);
-                    (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
-                };
-                image_row(tex, row, cov, step, smooth, cover, &mut cols);
-                return;
-            }
-            for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
-                if *c == 0 {
-                    continue;
-                }
-                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                let mut a = f32::from(*c) / 255.0 * alpha;
-                if clip.is_some() {
-                    a *= row_clip.at(x);
-                    if a <= 0.0 {
+                for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
+                    if *c == 0 {
                         continue;
                     }
+                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    let mut a = f32::from(*c) / 255.0 * alpha;
+                    if clip.is_some() {
+                        a *= row_clip.at(x);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let px = f64::from(x) + 0.5;
+                    let s = sample(ax * px + bx * py + cx, ay * px + by * py + cy);
+                    let sa = s[3] * a;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let inv = 1.0 - sa;
+                    for (d, s) in d.iter_mut().zip(s) {
+                        let v = s * a * 255.0 + f32::from(*d) * inv;
+                        *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+                    }
                 }
-                let px = f64::from(x) + 0.5;
-                let s = sample(ax * px + bx * py + cx, ay * px + by * py + cy);
-                let sa = s[3] * a;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let inv = 1.0 - sa;
-                for (d, s) in d.iter_mut().zip(s) {
-                    let v = s * a * 255.0 + f32::from(*d) * inv;
-                    *d = (v + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            }
-        });
+            },
+        );
         self.touch(dirty);
     }
 
@@ -1031,7 +1153,7 @@ impl Device for DrawDevice {
     fn fill_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
         // A shading can reach anywhere in the clip.
         let mut dirty = Dirty::default();
-        dirty.add(self.area().intersect(&self.full()));
+        dirty.add(self.area().intersect(&self.full()).intersect(&self.win));
         self.touch(dirty);
         self.draw_shading(sh, ctm, alpha);
         Ok(())
@@ -1083,11 +1205,20 @@ impl Device for DrawDevice {
     }
 
     fn canvas_size(&self) -> Option<(u32, u32)> {
-        Some((self.width, self.height))
+        let p = self.full();
+        Some((
+            u32::try_from(p.width()).unwrap_or(u32::MAX),
+            u32::try_from(p.height()).unwrap_or(u32::MAX),
+        ))
+    }
+
+    fn window(&self) -> Option<[i32; 4]> {
+        let w = self.win;
+        Some([w.x0, w.y0, w.x1, w.y1])
     }
 
     fn begin_group(&mut self, isolated: bool) -> bool {
-        let rect = self.area().intersect(&self.full());
+        let rect = self.area().intersect(&self.full()).intersect(&self.win);
         let len = self.data.len();
         if rect.is_empty() {
             return false;
@@ -1096,7 +1227,7 @@ impl Device for DrawDevice {
         let layer = match self.spare.take() {
             Some(mut buf) if buf.len() == len => {
                 // Clear what the last group left; the rest is clear.
-                for row in rect_rows(&mut buf, spare_dirty, self.width) {
+                for row in rect_rows(&mut buf, self.to_canvas(spare_dirty), self.width) {
                     row.fill(0);
                 }
                 Some(buf)
@@ -1117,7 +1248,7 @@ impl Device for DrawDevice {
         };
         if !isolated {
             // The backdrop, where the group can draw.
-            for (from, to) in rows(&self.data, &mut layer, rect, self.width) {
+            for (from, to) in rows(&self.data, &mut layer, self.to_canvas(rect), self.width) {
                 to.copy_from_slice(from);
             }
         }
@@ -1167,6 +1298,10 @@ impl Device for DrawDevice {
         }
     }
 
+    fn lazy_soft_masks(&self) -> bool {
+        true
+    }
+
     fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
         let same = match (&self.soft, &mask) {
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -1180,8 +1315,22 @@ impl Device for DrawDevice {
     }
 }
 
-/// The rows of `rect` in a canvas `width` pixels wide.
+/// Page pixel `(x, y)` as `(column, row)` of a canvas whose top left is
+/// page pixel `org`; `None` above or left of it.
+fn local(org: (i32, i32), x: i32, y: i32) -> Option<(usize, usize)> {
+    let c = usize::try_from(i64::from(x).saturating_sub(i64::from(org.0))).ok()?;
+    let r = usize::try_from(i64::from(y).saturating_sub(i64::from(org.1))).ok()?;
+    Some((c, r))
+}
+
+/// The rows of `rect` in a canvas `width` pixels wide (cut to it).
 fn rect_rows(buf: &mut [u8], rect: IRect, width: u32) -> impl Iterator<Item = &mut [u8]> {
+    let rect = rect.intersect(&IRect::new(
+        0,
+        0,
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::MAX,
+    ));
     let stride = (width as usize).saturating_mul(4);
     let (x0, x1) = (
         usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
@@ -1197,14 +1346,20 @@ fn rect_rows(buf: &mut [u8], rect: IRect, width: u32) -> impl Iterator<Item = &m
         .filter_map(move |r| r.get_mut(x0..x1))
 }
 
-/// The rows of `rect` in two canvases `width` pixels wide, as matching
-/// byte slices.
+/// The rows of `rect` in two canvases `width` pixels wide (cut to them),
+/// as matching byte slices.
 fn rows<'a>(
     from: &'a [u8],
     to: &'a mut [u8],
     rect: IRect,
     width: u32,
 ) -> impl Iterator<Item = (&'a [u8], &'a mut [u8])> {
+    let rect = rect.intersect(&IRect::new(
+        0,
+        0,
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::MAX,
+    ));
     let stride = (width as usize).saturating_mul(4);
     let (x0, x1) = (
         usize::try_from(rect.x0).unwrap_or(0).saturating_mul(4),
@@ -1700,6 +1855,8 @@ impl AxialAffine {
 /// opaque pixels.
 struct ShadeRows<'a> {
     area: IRect,
+    /// The page pixel at the canvas's top left.
+    org: (i32, i32),
     /// Device pixels → shading space.
     inv: Matrix,
     alpha: f32,
@@ -1762,6 +1919,7 @@ fn shade_rows(
 ) {
     let ShadeRows {
         area,
+        org,
         inv,
         alpha,
         clip,
@@ -1769,12 +1927,10 @@ fn shade_rows(
         lut,
         data,
     } = r;
-    let (Ok(x0), Ok(x1)) = (usize::try_from(area.x0), usize::try_from(area.x1)) else {
-        return;
-    };
     let mut last: Option<(usize, LutEntry)> = None;
     for y in area.y0..area.y1 {
-        let Ok(yu) = usize::try_from(y) else {
+        let (Some((x0, yu)), Some((x1, _))) = (local(*org, area.x0, y), local(*org, area.x1, y))
+        else {
             continue;
         };
         let row_clip = RowClip::new(*clip, y);
@@ -1837,7 +1993,9 @@ impl DrawDevice {
         } else {
             1.0
         };
-        let area = self.area();
+        // Each pixel is worked out on its own, so the window's pixels are
+        // the only ones needed.
+        let area = self.area().intersect(&self.win);
         if alpha <= 0.0 || area.is_empty() {
             return;
         }
@@ -1869,10 +2027,12 @@ impl DrawDevice {
         };
         let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).0 };
         let w = self.width as usize;
+        let org = self.org();
         let clip = self.eff.as_ref();
         // Axial and radial shadings go a row at a time (D79).
         let mut rows = ShadeRows {
             area,
+            org,
             inv,
             alpha,
             clip,
@@ -1892,7 +2052,7 @@ impl DrawDevice {
                     return;
                 }
             }
-            let (Ok(xu), Ok(yu)) = (usize::try_from(x), usize::try_from(y)) else {
+            let Some((xu, yu)) = local(org, x, y) else {
                 return;
             };
             let at = yu.saturating_mul(w).saturating_add(xu).saturating_mul(4);
@@ -2115,7 +2275,9 @@ impl DrawDevice {
             self.refresh_clip();
             return Ok(());
         }
-        let rect = bounds(&polys, self.area());
+        let reach = bounds(&polys, self.area());
+        // Values are kept only in the window.
+        let rect = reach.intersect(&self.win);
         let size = rect.width().saturating_mul(rect.height());
         if self.mask_bytes.saturating_add(size) > self.max_bytes {
             return Err(too_big("clipping", self.max_bytes));
@@ -2123,7 +2285,7 @@ impl DrawDevice {
         let mut data = vec![0u8; size];
         let prev = self.clips.last().and_then(Option::as_ref);
         let w = rect.width();
-        fill(&polys, rule, rect, &mut |y, x0, cov| {
+        fill_window(&polys, rule, reach, rect, &mut |y, x0, cov, _| {
             let row = usize::try_from(i64::from(y).saturating_sub(i64::from(rect.y0))).unwrap_or(0);
             let col =
                 usize::try_from(i64::from(x0).saturating_sub(i64::from(rect.x0))).unwrap_or(0);
@@ -2144,6 +2306,7 @@ impl DrawDevice {
             rect,
             data,
             outside: 0,
+            reach,
         }))));
         self.refresh_clip();
         Ok(())

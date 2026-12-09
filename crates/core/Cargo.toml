@@ -12,11 +12,11 @@ repository.workspace = true
 aes = { version = "0.8", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 sha2 = { version = "0.10", default-features = false }
-zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "wasm_simd"] }
 zune-core = { version = "0.5", default-features = false, features = ["std"] }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # JPEG 2000 (JPXDecode) images (#118, D113); std only, no dependencies.
-hayro-jpeg2000 = { version = "=0.5.0", optional = true, default-features = false, features = ["std"] }
+hayro-jpeg2000 = { version = "=0.5.0", optional = true, default-features = false, features = ["std", "simd"] }
 zlib-rs = { version = "0.6.8", optional = true, default-features = false, features = ["rust-allocator"] }
 # WebP images (#143, D145); like `jpx`, the WASM core takes it from the
 # codecs module instead.

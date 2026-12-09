@@ -731,6 +731,69 @@ export class Pdf implements Disposable {
   [Symbol.dispose](): void;
 }
 
+/** Options of `RenderPool.open`. */
+export interface RenderPoolOptions extends OpenOptions {
+  /** Workers to start: 0–64; default one less than the cores, 1–4. 0 renders on this thread. */
+  workers?: number;
+  /** Substitute fonts each worker registers, as `registerFonts` takes them. */
+  fonts?: Record<string, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>;
+  /** CID → Unicode maps each worker registers, as `registerCidMaps` takes them. */
+  cidMaps?: (Uint8Array | ArrayBuffer)[];
+  /**
+   * The URL or package name of @sahilfruitwala/quire-codecs: each worker
+   * imports it and registers what its `loadCodecs()` resolves to.
+   */
+  codecs?: string | URL;
+}
+
+/** Options of `RenderPool.renderPage` and `RenderPool.render`. */
+export interface PoolRenderOptions extends RenderOptions {
+  /** "pixels" (default) resolves as `renderPage`; "png" and "jpeg" as `renderPageImage`. */
+  type?: "pixels" | "png" | "jpeg";
+  /** JPEG quality, 1–100; default 85. */
+  quality?: number;
+  /** Drops pages still waiting for a worker; a page being rendered finishes. */
+  signal?: AbortSignal;
+}
+
+/** One page from `RenderPool.render`: its result, or the error it failed with. */
+export type PoolResult =
+  | ({ page: number } & RenderedPage)
+  | ({ page: number } & RenderedImage)
+  | { page: number; error: QuireError };
+
+/**
+ * Pages of one document rendered on Web Workers (worker_threads in Node)
+ * that stay up (D173). Each worker opens its own copy of the document, so
+ * pages render side by side. Where no worker starts, pages render on this
+ * thread, with the same output.
+ */
+export class RenderPool implements AsyncDisposable {
+  private constructor();
+  /**
+   * Start the workers and open `data` in each. Rejects as `Pdf.open` throws
+   * when the document does not open. Where no worker starts, `fonts`,
+   * `cidMaps` and `codecs` are registered on this thread.
+   */
+  static open(data: Uint8Array | ArrayBuffer, opts?: RenderPoolOptions): Promise<RenderPool>;
+  readonly pageCount: number;
+  /** Workers running; 0 when pages render on this thread. */
+  readonly workers: number;
+  /** One page (0-based). The pixels are the caller's: no copy is kept. */
+  renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage>;
+  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage>;
+  /**
+   * Pages (0-based), yielded in the order they finish. A failed page yields
+   * `{ page, error }` and the others go on. Aborting `signal`, or leaving
+   * the loop early, drops the pages not yet started; aborting throws its
+   * reason.
+   */
+  render(pages: Iterable<number>, opts?: PoolRenderOptions): AsyncGenerator<PoolResult, void, undefined>;
+  /** End the workers. Pages still waiting reject with "freed"; so do later calls. */
+  close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
 /** One-shot merge (open each input, `Pdf.merge`, save, free); see `Pdf.merge`. */
 export function merge(
   inputs: (Uint8Array | ArrayBuffer | { data: Uint8Array | ArrayBuffer; pages?: PageSelection; password?: string; title?: string })[],
@@ -845,6 +908,13 @@ export interface RenderOptions {
    * Hidden and no-view annotations and pop-ups are never drawn.
    */
   annotations?: boolean;
+  /**
+   * Draw only this rectangle of the page, `[x, y, width, height]` in
+   * pixels of the whole page at the chosen size, from its top left (plan
+   * 3.2). The result is `width × height`, with exactly the pixels a render
+   * of the whole page has there, so tiles fit together without seams.
+   */
+  region?: [number, number, number, number];
 }
 
 export interface RenderImageOptions extends RenderOptions {

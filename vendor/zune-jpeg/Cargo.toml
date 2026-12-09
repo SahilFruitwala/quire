@@ -48,6 +48,8 @@ default = [
 ]
 log = ["zune-core/log"]
 neon = []
+# Quire: WebAssembly SIMD IDCT and colour conversion (wasm32 with simd128 only).
+wasm_simd = []
 portable_simd = []
 std = ["zune-core/std"]
 x86 = []

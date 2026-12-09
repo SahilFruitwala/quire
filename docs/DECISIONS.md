@@ -2502,3 +2502,189 @@ Decided 2026-12-06 (as D160 on `claude/elegant-pascal-6nwjkx`; renumbered when m
 - **Still lost, not in D34:** catalog entries come from the first input only. After an untagged first file, the output loses `/Lang` (318 of 380), `/Metadata` (254), `/ViewerPreferences /DisplayDocTitle` (117) and the PDF/UA identification in the metadata (3).
 - **Tests:** `struct_tree_drops_tags_of_dropped_links`, `struct_tree_keeps_rows_of_empty_cells` (both the first merge and the indexed one), `struct_tree_without_parent_tree_gets_none`, `struct_tree_page_twice_links_first_copy`, `struct_parent_without_entry_is_dropped`, `struct_parent_of_xobject_rekeyed`. Each fails without its fix.
 - **Size:** WASM core 2,536,121 → 2,538,934 bytes (+2,813) over master after D162, 82,506 under D130's 2.5 MiB.
+
+## D164 — Soft masks drawn only where painted (#174, render-speed plan 2.4)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md` (PR #235), item 2.4.
+- **Before:** a soft mask was drawn when an ExtGState set it, over the clip ∩ its group's `/BBox` (D89). Real files and generators often give the group a page-sized BBox, so a page with many small objects, each under a mask of its own, drew and took the luminosity of the whole page once per object: 200 masked squares took 4.2 s in WASM against MuPDF's 12 ms.
+- **Change:** an ExtGState now records the mask (`Soft`: the mask dictionary, the CTM and the clip's area when it was set) without drawing it. Before each paint the interpreter makes sure it covers the device pixels the paint can reach: paths by their points (control points bound curves), widened for strokes by half the width times the miter limit (√2 for other joins) plus a pixel, 2 pixels for anti-aliasing; text by the whole string's glyphs, once per show operator; images by the unit square; shadings and tiles by the clip; a transparency group by its form's BBox before it is composited (its clip is popped by then). The first paint draws the mask over just its own pixels. A paint beyond them draws it again over what the old code drew (the clip ∩ BBox when set, widened by every later set of the same cached mask) together with what is needed now. So a mask is drawn at most twice, unless a later, wider clip needs more. The (id, CTM) cache stays, so one mask over many fills is drawn twice, not per fill. Painting outside the drawn rectangle never happens, so the mask's `outside` value is only read beyond the BBox, where it is right.
+- **Where:** `Interp::ensure_soft` / `grow_soft` call `draw_soft_mask` with an area to draw. The interpreter, not the graphics state, tracks the mask in force: pattern cells and Type 3 glyphs run with their own state while the device keeps masking. Only the raster device draws lazily (`Device::lazy_soft_masks`). SVG and PDF output write each mask out whole, so they still draw it over the clip when it is set.
+- **Pixels:** byte-identical to master on the corpus, all 1,280 files, pages 1–3, RGB at 1.5× and four formats at 0.25× (`scripts/render-same.mjs`: 12,955 renders, `renderPage` and `renderPageView`). The mask is drawn on a canvas with another origin, so float rounding at a mask's edges can move a level: quire-bench's new visual diff (`render-diff.mjs`) finds one changed page out of 2,599 on the corpus and its soft-mask pages, the generated `smask_alpha` page (50 pixels off by 1, PSNR 93 dB). A new test checks a mid-gray mask against constant alpha 0.5 pixel for pixel under fills far apart, strokes, a narrow then wider clip, a group, an image, a shading and a non-rectangular clip; with growing disabled it fails by 127 levels.
+- **Result** (WASM, 1.5× RGB, page 1, best of 3; quire-bench `scripts/gen-smask.py`, every mask group page-sized):
+
+  | page | MuPDF | master | D164 |
+  |---|---|---|---|
+  | 200 squares, a mask each | 11.5 ms | 4,240 ms | 37 ms |
+  | same, white `/BC` | 12.7 | 4,345 | 38 |
+  | same, alpha masks | 6.5 | 293 | 24 |
+  | 60 images, a mask each | 21.5 | 1,417 | 27 |
+  | 40 text lines, a mask each | 11.6 | 904 | 20 |
+  | 40 group forms, a mask each | 6.1 | 860 | 28 |
+  | one mask, 400 fills | 8.2 | 25.6 | 25.7 |
+  | one mask, 100 fills in nested clips | 20.7 | 52 | 51 |
+
+  The corpus has few such pages: total 1.5× time over the 1,239 files every engine renders 84.6 → 83.5 s (tier C 82.9 → 81.9 s; `--jobs 4`, quire-bench `results/render-quire-d164.json`). Quire / MuPDF total 0.960× → 0.947×.
+- **Not changed:** `refresh_clip` (the plan's other 2.4 note) still multiplies a non-rectangular clip by the mask on each clip change. On the nested-clip page Quire is at MuPDF's time or under, so it was left alone.
+- **Size:** WASM 2,538,843 → 2,546,814 bytes (+7,971), 74,626 under D130's 2.5 MiB.
+
+## D165 — Converting before averaging under a finer mask: tried, no gain (#174, render-speed plan 2.2)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md`, item 2.2. Not adopted.
+- **Idea:** an image in CMYK, ICC or a tint space under a mask finer than itself is reduced by averaging its samples per grid block, then converting each averaged colour, which the conversion cache rarely hits. Convert each source pixel once (cache hits), then average in RGB weighted by alpha.
+- **Tried:** the conversion done before the reduction for these images, with a test that the result matches the same image in RGB within one level.
+- **Result:** native, `--release`, tier C (997 files every build renders), pages 1–3 at 1.5×, old and new interleaved on the 13 files the first full pass showed furthest apart, 3 runs each: no file moved beyond run-to-run noise (±10%). Four were slightly slower (0000387 920 → 1,000 ms, 0000943 830 → 900, 0000967 240 → 270, 0000450 112 → 123). The full pass's 4.6% total gain (37.4 → 35.6 s) was run order, not the change. A synthetic 644 × 222 CMYK image under a 4× mask: 4 → 5.7 ms at scale 2, equal at 3–7.
+- **Why:** where a block holds one image pixel (mask at a whole multiple of the image) the averaged colour repeats and the old cache already hits; the plan's 20–50 ms per image was inferred, not measured, and doesn't reproduce.
+- **Left as is:** `image.rs` unchanged. A later look should profile a real slow page first (0000943, 0000387) to find where its time goes.
+
+## D166 — Masks unpack straight into the plane (#174, render-speed plan 2.3)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md`, item 2.3, in part.
+- **Measured first:** `plane()` took 3–100 ms on about 45 of the 997 tier-C files, 1.3% of the corpus's render time. The slowest cold renders: 0000057 (3132 × 4277 1-bit JBIG2 mask, 99 ms of a 200 ms page), 0000157 (18500 × 2431 8-bit Flate mask, 77 ms of 212), 0000785 (two JBIG2 masks, 77 and 53 ms of 433). Decoding the filter is most of it (JBIG2 64–81 ms, Flate 37 ms); unpacking the samples into alpha, the part this item can reach, is 18–40 ms.
+- **Change:** a 1-bit or 8-bit mask goes from its bytes into the plane through a table (eight levels per byte for 1-bit), not through a row of `u16` samples first. Missing data stays sample 0, as `unpack` leaves it. Masks of other depths, and `/Decode` and stencil handling, are unchanged.
+- **Not done:** reducing the mask while decoding it, and decoding JPEG masks at reduced size. The plane stays full size: the reduction grid and `Plane::at` read it at full resolution, and the saving left (the 45 MB buffer) is under 40 ms on one file.
+- **Pixels:** byte-identical to master over all 997 tier-C files that open, pages 1–3, RGB at 1.5× and at 0.25× (1,994 hashed renders).
+- **Result** (native, cold single render, 25 runs, minimum / median): 0000785 381 / 412 → 355 / 384 ms (−7%); 0000057 199 / 213 → 194 / 215 (−2%, within noise); 0000157 219 / 232 → 216 / 235 (within noise). Over the corpus this is well under 1%. Kept because it is never slower, exact and small; the real cost of these pages is JBIG2 and Flate decoding.
+
+## D167 — JPEG IDCT and colour conversion in WebAssembly SIMD (#174, render-speed plan 2.6)
+Decided 2026-12-07. Follows D158, which built the core with WebAssembly SIMD, and D90, which vendored zune-jpeg. Numbered after D164 (#238) and D165–D166 (#239), which are still open.
+- **Where the time goes:** a WASM CPU profile (names kept, `wasm-opt -g`) of 40 tier-C files heavy with JPEGs, pages 1–3. zune-jpeg is 23% of self time at 1.5× and 33% at 0.25×, but most of that is Huffman decoding (12% and 26%), which SIMD can't help. The full 8×8 IDCT is 2.6%, colour conversion 3.7% and upsampling 0.4% at 1.5×. Reduced decoding (D90's `idct_scaled`, 2.1%) has its own float IDCT and is left alone.
+- **Change:** zune-jpeg already has NEON code for both, which Quire never built (`default-features = false`). A new feature, `wasm_simd`, adds `idct/wasm.rs` and `color_convert/wasm.rs`, translations of the NEON files to `core::arch::wasm32`. They're chosen at compile time on wasm32 with `simd128`; every other target stays scalar. `crates/core` turns the feature on. See `vendor/zune-jpeg/QUIRE.md`.
+- **Identical output:** the integer arithmetic wraps like the scalar code's `wrapping_*`, and the final narrowing saturates before the clamp, so the result equals the scalar clamp. Checked three ways:
+  - Renders: the 530 tier-C files with DCTDecode, pages 1–3 at 1.5× and 0.25×, 2,414 renders, all byte-identical with master.
+  - IDCT: 140 million random blocks through `idct_wasm` and `idct_int` in WASM (full-range, realistic, sparse, DC-only, and strides with too short an output), no mismatches.
+  - Colour conversion is private to the crate, so only the corpus checks it.
+- **One difference on broken files:** for a block whose AC terms are all zero, the scalar code (`idct_int_1x1`) indexes the output directly and panics, which traps in WASM, when the output is too short. The SIMD code skips the store, as the scalar full IDCT already does.
+- **Result:** the 40 files, cold renders, median of 7, builds interleaved: −2.0% at 1.5× (1,900 → 1,862 ms) and −1.7% at 0.25× (848 → 833 ms). Master run twice differs by 0.0% and 0.2%.
+- **Size:** WASM core 2,538,956 → 2,542,694 bytes (+3,738), 78,746 under D130's 2.5 MiB.
+- **Not done:** the 4×4 IDCT (1.1–1.75%) has only an AVX2 version upstream. Huffman decoding is the bigger part of JPEG time, but it's serial bit-reading, not SIMD work.
+
+## D168 — Opaque fills drawn in runs (#174, render-speed plan 2.7)
+Decided 2026-12-07. Numbered after D167 (#240), which is still open, as are D164–D166 (#238, #239).
+- **Where the time goes:** a WASM CPU profile at 1.5×, pages 1–3. On the 117 tier-C files without images, `Ink::row` is 27% of self time and `raster::fill` 21%. On 80 transparency files they are 12% and 7%, and on the third-party files 10% and 7%. The plan's other targets are nowhere near that: `blend::composite`, `blend::lerp` and `composite_layer` have no samples of their own (they are inlined), `Mask::at` and `refresh_clip` round to 0, and `Clip::at` is 1–3%.
+- **What `Ink::row` spends it on:** counters on the slowest page, tier-C 0000387 (691 ms for one page). Its three pages emit 122 million pixels, about 37 layers of page-sized overdraw. 92 million of them are opaque ink at full coverage, which already ended up as a plain copy of the colour, but each went through the coverage scale, the clip test and the `a >= 1` branch first. Only 7 million blend.
+- **Change:** where opaque ink at full coverage is exactly its colour, a run of full coverage is now filled with the colour in one go. That is the whole row without a clip, or the whole pixels inside a plain rectangular clip that covers the row fully. Everything else takes the per-pixel path as before. Clips other than a plain rectangle now read the clip a row at a time (`RowClip`, D75/D158), whose values are exactly `Clip::at`'s.
+- **Identical output:** native `render_hash`, pages 1–3, 7,363 renders, no differences with master: tier C and the third-party files at 1.5× and 0.25× in RGBA, and tier C at 1.5× in RGB.
+- **Result (WASM, cold, median of 7, builds interleaved; master run twice differs by ≤ 0.1%):**
+
+  | Set | Master | This change | Change |
+  |---|---|---|---|
+  | 117 tier-C files without images | 1,993 ms | 1,844 ms | −7.5% |
+  | 80 tier-C files with transparency | 2,212 ms | 2,126 ms | −3.9% |
+  | Third-party files | 458 ms | 450 ms | −1.7% |
+  | 0000387 alone | 672 ms | 555 ms | −17.4% |
+
+  Natively 0000387 is −13%. Two files with few opaque runs, 0000638 and 0000020, came out +4% and +3%, in the range of native noise for whole-process timing.
+- **Size:** WASM core +830 bytes.
+- **Not done:** the plan's integer compositing. Blending in integers rather than `f32` would change pixels, and those functions don't show in the profile, so it isn't worth giving up identical output here. The blending pixels (7 of 122 million on 0000387) could take `f32x4` lanes with the same operations in the same order, which keeps output identical. `raster::fill` is the other large cost, and plan item 2.11 covers it.
+
+## D169 — Function-based shadings on a sampled grid: not adopted (#174, render-speed plan 2.8)
+Decided 2026-12-07. Numbered after D164–D168 (#238–#241), which are still open.
+- **The plan:** sample a type 1 shading's function on a grid and interpolate, instead of evaluating it at every pixel. On a generated test page this took 949 ms, against 167 ms for MuPDF.
+- **Measured first:** a counter in `fill_shading`'s function-based branch, every page at 0.25×. Over tier C (1,000 files), the third-party files (258) and the generated corpus, it never fired. The counter does fire on `axial_radial_and_function_shadings`, the render test that has one. A byte search finds no `/ShadingType 1` either, though that misses dictionaries in object streams.
+- **Not adopted:** interpolating would change the pixels of every page that uses such a shading, while speeding up none in the corpus. Every other render-speed change so far keeps output identical. Worth revisiting if a real document shows up slow here.
+
+## D170 — The JPEG 2000 decoder's SIMD paths (#118, #174, render-speed plan 2.10)
+Decided 2026-12-07. Amends D158, which left the codecs module without WebAssembly SIMD.
+- **Change:** hayro-jpeg2000's `simd` feature is on (`crates/core/Cargo.toml`). It adds one crate, `fearless_simd` (MIT OR Apache-2.0, no dependencies of its own). `scripts/build-wasm.sh` builds the codecs module with `-C target-feature=+simd128` and `wasm-opt --enable-simd`, as D158 does for the core. Natively the crate picks NEON or AVX at run time.
+- **Why it was off:** D158 tried simd128 on the codecs module without the feature, relying on the compiler alone. It grew 34 KB and decoded no faster, so it was left out. hayro's hand-written SIMD paths (`f32x8` in the wavelet transform, colour conversion and sample output) are what make the difference.
+- **Identical output:** without `relaxed-simd`, which the build doesn't enable, fearless_simd's `mul_add` on wasm is a multiply then an add, as hayro's scalar fallback is there. On aarch64 both are fused. Checked on the 23 files with JPXDecode (19 in tier C, 4 third-party), pages 1–3 at 1.5× and 0.25×:
+  - **Native:** 108 renders identical with master, and all of tier C at 1.5× (2,235 renders) too.
+  - **WASM:** 108 renders identical. 71 of them differ from a render without the codecs module, so JPX really is decoded there.
+- **Result (WASM, the 23 files, cold, median of 7, builds interleaved):** −15.5% at 1.5× (3,461 → 2,924 ms) and −2.9% at 0.25× (769 → 747 ms). Master run twice differs by 0.4% and 0.1%.
+- **Size:** codecs module 399,963 → 421,279 bytes (+21,316); the core is unchanged. Older browsers without SIMD already can't load the core (D158), so the codecs module needing it loses no one.
+
+## D171 — The rasteriser's accumulator in f32: tried, not adopted (#174, render-speed plan 2.11)
+Decided 2026-12-07. Numbered after D164–D170 (#238–#242), which are still open.
+- **The plan:** accumulate coverage in `f32` rather than `f64`, halving the memory `raster::fill` walks, as a step towards SIMD prefix sums. `raster::fill` is 21% of WASM self time on tier-C pages without images (D168's profile).
+- **Tried:** the cell array, `add` and the running sum along a row in `f32`; edge geometry stayed `f64`.
+- **Speed:** none. Natively, six fill-heavy tier-C files moved −0.3% in total (median of 5). In WASM, cold renders at 1.5×, median of 7, builds interleaved: −0.2% on the 117 tier-C files without images, +0.1% on the third-party files, 0.0% on 80 transparency files and on 0000387 alone. Master run twice differs by up to 0.1%. The fill isn't limited by the width of its accumulator.
+- **Output:** not identical. At 1.5×, 1,333 of 2,530 pages (tier C and third-party, pages 1–3) change, in 7.5e-5 of all pixels. Every change is 1 level, or 2 in 0.1% of cases, on partly covered edge pixels: glyph edges and thin rules. Alpha never changes.
+- **Not adopted:** a change to output for no gain. SIMD prefix sums would build on this, so they're dropped with it. What `raster::fill` spends its time on needs a profile below the function level first.
+
+## D172 — The rasteriser keeps its buffers between fills (#174)
+Decided 2026-12-07. Follows D171's note that `raster::fill` needed a profile below the function level. Numbered after D164–D171 (#238–#243), which are still open.
+- **Profile:** a WASM build with `accumulate`, `push_edge` and `coverage` kept apart (`#[inline(never)]`, and `wasm-opt --one-caller-inline-max-function-size 0`), at 1.5×. On the 117 tier-C files without images the fill itself, not counting the rows it hands to the painter, is 28% of self time:
+
+  | Part | Share |
+  |---|---|
+  | `accumulate` | 10.2% |
+  | `fill`'s own loop: bands, row walks, zeroing | 8.1% |
+  | Edge sort | 3.4% |
+  | `push_edge` | 2.7% |
+  | Allocator | 1.7–2.7% |
+  | `bounds` | 1.1% |
+
+  Counters show the shape: 0000387 makes 34,749 fills, 92% of them under 128 pixels wide with about 31 edges each, almost all from `paint` (path fills and strokes; glyphs are cached). So every fill paid for fresh buffers (edges, active edges, the accumulator, the coverage row, the span lists) and their zeroing, and the dense walk matched the fill rule on every cell.
+- **Change:**
+  - The buffers live in a thread-local `Scratch` and are reused. Each use clears or zeroes them first, exactly as fresh ones would start. After a huge fill (over 65,536 edges, or 262,144 cells) they are let go, so a thread doesn't hold them. A fill from inside `emit`, which nothing does today, gets buffers of its own.
+  - The dense row walk is written once per fill rule (`dense_row`).
+  - `accumulate` and the edge sort are unchanged: reordering their float sums or the order of equal edges changes output bits.
+- **Identical output:** native `render_hash` (a thread per core, so each thread's buffers are exercised), 7,363 renders, no differences with master: tier C and the third-party files at 1.5× and 0.25× in RGBA, tier C at 1.5× in RGB. Test `reused_scratch_matches_fresh` fills a sequence of shapes, widths and rules and checks each against fresh buffers.
+- **Result:**
+  - **WASM** (cold, median of 7, builds interleaved; master run twice differs by ≤ 0.1%):
+
+    | Set | Change |
+    |---|---|
+    | 117 tier-C files without images, 1.5× | −3.2% |
+    | Same files, 0.25× | −5.9% |
+    | 80 transparency files, 1.5× | −1.2% |
+    | Third-party files, 1.5× | −1.0% |
+    | 0000387, 1.5× | −0.8% |
+
+  - **Native,** six fill-heavy files: −0.7% to −8.6%.
+- **Size:** WASM core +1,552 bytes.
+
+## D173 — Render on workers that stay up: `RenderPool` (#174, plan 3.1)
+Decided 2026-12-07. Item 3.1 of `docs/research/render-speed-plan.md` (PR #235), at the owner's go-ahead after a WASM spike. Amends D43 only in sharing its worker.
+- **Why:** the plan measured 2.4× natively on 4 threads, each opening its own document. Shared-memory threads stay out, for D43's reasons and because `Document` isn't `Sync`.
+- **Spike first (WASM in Node, production build of master c45985b, 8 cores of which 4 are performance cores, median of 7, one process per run):** persistent workers, each with its own copy of the document open, against one thread, rendering the first 16 pages of each file.
+  - 30 multi-page tier-C files, 422 pages, 1.5×: one thread 3,652 ms; 2 workers 1.75×, 4 workers 2.73×, 6 and 8 workers 2.89×.
+  - The same at 0.25×: 2 workers 1.65×, 4 workers 2.42×.
+  - 26 multi-page third-party files, 416 light pages (0.6 ms each), 1.5×: 4 workers 1.23×. Copying, opening and closing the document per worker outweighs pages this cheap, so the gain shows on documents that stay open.
+  - Starting 4 workers took 14 ms; opening a document in all four, under 1 ms per document.
+  - The first page came back no later than on one thread. Pixels were identical for every worker count.
+- **API (JS):**
+  - `RenderPool.open(data, { workers, fonts, cidMaps, codecs, ...openOptions })` starts the workers and opens a copy of `data` in each; it rejects as `Pdf.open` throws. One document per pool.
+  - `workers` defaults to one less than the cores, 1–4: more added about 6% on 4 performance cores, and each worker holds the whole document and its caches. `0` renders on this thread, and so does a pool where no worker starts. Unlike `saveAsync`, `1` is one worker: for a viewer, one worker already frees the UI thread.
+  - `renderPage(page, opts)` resolves to one page; `render(pages, opts)` is an async generator yielding `{ page, ...result }` in the order pages finish, or `{ page, error }` for a page that fails while the rest go on. Both take `renderPage`'s options plus `type` (`"pixels"`, or `"png"`/`"jpeg"` as `renderPageImage`), `quality` and `signal`.
+  - Pages wait in one queue that any free worker takes from, oldest first. Aborting `signal` drops pages still waiting; one being rendered finishes. Leaving a `render` loop early drops its waiting pages too.
+  - Pixels are copied once in the worker and transferred, so the result is the caller's.
+  - `close()` (or `await using`) ends the workers; waiting pages, pages being rendered and later calls reject with `"freed"`.
+- **Workers don't share this thread's registrations** (D66, D107, D68): fonts, CID maps and codecs are options of `open`, sent to each worker once. Codecs are functions, which can't be sent, so `codecs` is the codecs module's URL or package name, which each worker imports. On this thread they are registered on it, as `registerFonts` and the others would.
+- **A worker that stops** (it exits, or a Web Worker reports an error) fails its page with `"internal"` and is restarted once; after that the pool goes on without it, and on this thread when none is left. A render that throws inside a worker is an ordinary failed page, as `call` makes it on this thread.
+- **Worker:** `worker.js` serves both jobs: bytes are a D43 image job, as before; an object `{ op }` is a pool request. The JS side of the pool is `poolWorkerMessage` in api.js. `saveAsync` still starts and ends its workers per call.
+- **Speed of `RenderPool` itself** (same machine and method, production build of this branch, 16 pages per file at 1.5×, a new pool per document, so each document pays start-up):
+  - Start-up is about 15 ms for 1 to 4 workers (each worker starting and instantiating the WASM module, side by side). It is paid once per pool.
+  - 30 tier-C files: `Pdf` on one thread 3,601 ms; pool on 2 workers 1.46×, 4 workers 2.06×. The spike's 2.73× is the same work without start-up per document. The first page came 10 ms later per document, the start-up.
+  - 26 third-party files of light pages: workers are 0.46× of one thread here (560 against 262 ms), almost all start-up. For documents this cheap, use `Pdf` or `workers: 0`.
+  - `workers: 0` against `Pdf`: 1.00× on tier C, 0.95× on the light set. It renders one page per task (`setImmediate`, else a `MessageChannel` message): a 0 ms timer per page made the light set 2.9 times as slow, and 8 ms slices held back the first page.
+  - Pixels were identical in every mode and round, on both sets.
+- **Not done:** affinity of pages to workers (each worker's image and glyph caches are its own; worth it with 3.4), several documents per pool (it would spare the 15 ms start-up per document; compiling the module once and sending it to the workers would cut it too), and rendering an edited `Pdf` without a `save()`.
+- **Checked:** `pool.test.mjs`: every page of four documents in three option sets, and PNG and JPEG, equal `Pdf.renderPage` and `renderPageImage`, on 3 workers and on this thread; failed pages; option checks; open errors (password); abort before and while waiting; leaving a loop early; `close` with pages waiting and running; fonts and codecs given to workers. Rust is unchanged, so the corpus render hashes are too.
+
+## D174 — Region rendering (render-speed plan 3.2)
+Decided 2026-12-07. `RenderOptions::region` (`[x, y, width, height]` in pixels of the whole page at the chosen size, from its top left) draws only that part of the page and returns `width × height` pixels. At the owner's choice ("exact window") they are exactly the pixels a render of the whole page has there, so tiles join without seams. An empty region, or one reaching past the page, is an invalid argument. WASM: `region` in `renderPage`, `renderPageView` and `renderPageImage`; FFI: `QuireRenderOptions.region`, appended (D148), all zeros for the whole page.
+- **Prototype first, not adopted:** translating the page matrix by the region's origin and rendering a page of the region's size. With four quarter tiles and a centre tile per page, 118 of 2,232 tier-C pages at 1.5× (107 at 0.25×, 19 of 319 third-party) had a tile that differed from the whole page's crop, 59 of them by 16 or more in some byte: pixel centres, image steps, gridfitted edges and band edges all move with the translation and with where clips and rows now start. Speed was the same as the design below.
+- **Design:** nothing moves. The device keeps whole-page coordinates (`DrawDevice::with_window(page, window, …)`) and stores only the window: every row index subtracts the window's origin (`local`).
+  - The rasteriser computes exactly what it does for the whole page and only cuts what it emits (`raster::fill_window`): coverage bands above the window are skipped whole (band edges stay where the whole page puts them), rows outside it are dropped and pieces clipped to it. A unit test checks random polygons and windows against `fill`.
+  - Images step from where the uncut piece starts, then skip to the window (`Step::at`), so sampling is the whole page's to the bit.
+  - Clip masks store only their part in the window but keep their whole rectangle (`Mask::reach`), which is what bounds later fills.
+  - Soft masks render through a sub-device windowed the same way; a soft mask outside the window is empty with the same reach.
+  - Layers, group buffers and shading rows are allocated and composited only within the window. The page size the layout and content see is the whole page's.
+- **Found by the tile check:** tier-C 0000851 differed in one tile. A shading in a group marked its whole clip as drawn, past the window, and the next group's buffer was cleared only within that mark clipped to the buffer's width, which skipped rows. The drawn area is now cut to the window, and buffer clearing clamps rectangles to the buffer. The core test doesn't reproduce this one; the corpus check does.
+- **Checks:** whole-page renders are byte-identical to master (`render_hash`, tier C and third-party, pages 1–3, RGBA at 1.5× and 0.25×, RGB at 1.5×). For every such page at 1.5× and 0.25× (third-party at 1.5×), four quarter tiles and a centre tile equal the whole page's crops, byte for byte. Tests: `region_is_exactly_that_part_of_the_page` (clips, shadings, soft masks, groups with blending, rotated and reduced images, stencil, dashes, at 1×, 3.3× and 0.7×, uneven tiles, RGB, invalid regions), a WASM binding test and an FFI smoke check.
+- **Timing** (native release build, cold renders; time of a centre tile of a quarter of the page over the whole page's): at 4×, page 1 of 40 tier-C files with images 0.27 and of 40 without 0.59 (median of 3); at 1.5×, all 2,232 tier-C pages 0.34, the 254 without images 0.72. The four quarters together cost 1.3× (all) to 2.8× (no images) the whole page at 1.5×: parsing, fonts and image decoding are paid per tile, so tiles help a zoomed-in viewer, not a normal-size page.
+- **Size:** WASM core 2,538,956 → 2,543,412 bytes (+4,456) over master, 78,028 under D130's 2.5 MiB; codecs unchanged.
+
+## D175 — Render-speed Phases 2 and 3 merged (#174, #235, #238–#246)
+Decided 2026-12-09. The plan (#235) and D164–D174 (#238–#246) were each checked against v1.31.0 on their own and merged together on `claude/integration`, then into master as one release (`version.yml` versions only PRs into master, so the ten land as one).
+- **Merge:** only `raster.rs` needed work: D172's reused buffers and D174's window combine as `fill_window` taking the thread's buffers, `fill_with` taking both the area and the window. `RenderPool` passes `region` through (a pool test checks it against `renderPage`). The other conflicts were entries appended to this file.
+- **Gate:** byte-identical to v1.31.0 (`render_hash`, tiers A + B + C and third-party, pages 1–3, RGBA at 1.5× and 0.25×, RGB at 1.5×); tiles equal the whole page's crops on all 2,232 tier-C pages at 1.5× and 0.25× and 319 third-party pages at 1.5×; local CI, 98 WASM binding tests (one skipped: pyHanko absent) and the FFI test pass.
+- **Benchmark** (quire-bench `render-quire.mjs`, `--jobs 1`, median of 3, RGB, pages 1–3, the 1,239 files every engine renders; darwin-arm64, Node 26, MuPDF 1.28.6, all builds interleaved in one run, so ratios aren't comparable with D162's Linux run). Quire / MuPDF at 1.5×, geomean (total):
+
+  | Group | v1.31.0 `renderPage` | merged `renderPage` | v1.31.0 `renderPageView` | merged `renderPageView` |
+  |---|---|---|---|---|
+  | All | 0.784× (0.831×) | 0.749× (0.789×) | 0.751× (0.824×) | 0.717× (0.783×) |
+  | Tiers A + B | 0.718× (0.474×) | 0.703× (0.461×) | 0.633× (0.446×) | 0.619× (0.433×) |
+  | Tier C, images | 0.830× (0.847×) | 0.788× (0.807×) | 0.818× (0.842×) | 0.775× (0.802×) |
+  | Tier C, no images | 0.739× (0.799×) | 0.703× (0.744×) | 0.710× (0.786×) | 0.675× (0.731×) |
+
+  Totals at 1.5×: 36.5 → 34.7 s (`renderPage`), MuPDF 43.9 s. Thumbnails (0.25×, All): 0.519× → 0.508× geomean, 16.8 → 16.3 s, MuPDF 23.6 s.
+- **Size:** WASM core 2,538,956 → 2,559,272 bytes (+20,316), 62,168 under D130's 2.5 MiB; codecs 399,963 → 421,279 (D167's and D170's SIMD paths).

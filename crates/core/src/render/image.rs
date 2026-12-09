@@ -608,6 +608,44 @@ fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<P
     } else {
         Vec::new()
     };
+    // 1 and 8 bits, the usual masks: each byte straight to its levels in
+    // the plane, not through a row of u16 first. Missing data is sample 0,
+    // as `unpack` leaves it (the plane starts filled with its level).
+    if matches!(bpc, 1 | 8) {
+        let zero = table.first().copied().unwrap_or(0);
+        a.resize(w.saturating_mul(h), zero);
+        let by_bits: Vec<[u8; 8]> = if bpc == 1 {
+            (0..=255u8)
+                .map(|b| {
+                    std::array::from_fn(|j| {
+                        let bit = usize::from(
+                            b.checked_shl(u32::try_from(j).unwrap_or(7)).unwrap_or(0) & 0x80 != 0,
+                        );
+                        table.get(bit).copied().unwrap_or(0)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (y, dst) in a.chunks_exact_mut(w.max(1)).enumerate() {
+            let start = y.saturating_mul(row_bytes);
+            let row = smp.data.get(start..).unwrap_or_default();
+            if bpc == 8 {
+                for (d, b) in dst.iter_mut().zip(row) {
+                    *d = table.get(usize::from(*b)).copied().unwrap_or(0);
+                }
+            } else {
+                for (chunk, byte) in dst.chunks_mut(8).zip(row) {
+                    if let Some(l) = by_bits.get(usize::from(*byte)) {
+                        let n = chunk.len();
+                        chunk.copy_from_slice(l.get(..n).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        return Some(Plane { w, h, a });
+    }
     for y in 0..h {
         let start = y.saturating_mul(row_bytes);
         unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);

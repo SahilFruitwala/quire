@@ -35,7 +35,7 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 ## Setup: Node and browsers
 
-The core module uses WebAssembly SIMD (D158), which every current browser has (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4. Where it is missing, the module fails to load.
+The core module uses WebAssembly SIMD (D158), as does the codecs module (D170). Every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4. Where it is missing, the modules fail to load.
 
 **Node** loads the WASM synchronously, so there is nothing to initialise:
 
@@ -549,6 +549,12 @@ img.data.set(v.data);                           // the one copy, straight into t
 ctx.putImageData(img, 0, 0);
 ```
 
+**Part of a page** (D174). `region: [x, y, width, height]` draws only that rectangle, in pixels of the whole page at the chosen size from its top left, and returns `width × height` pixels. They are exactly the pixels a render of the whole page has there, so tiles fit together without seams. A viewer zoomed in draws just what is on screen: at 4×, a quarter of the page took 27–58% of the whole page's time on tier C. Parsing the page and loading its fonts and images still cost what they do for the whole page, so splitting a normal-size page into tiles costs more than drawing it once.
+
+```js
+const tile = pdf.renderPage(0, { scale: 4, region: [800, 1200, 1024, 768] });  // 1024 × 768
+```
+
 Each `Pdf` keeps one pixel buffer and draws every page into it, so rendering page after page doesn't allocate a new canvas each time (in Rust: `Document::render_page_into`).
 
 Or get an image file directly:
@@ -558,6 +564,18 @@ const png = pdf.renderPageImage(0, { scale: 2 });                        // PNG 
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300, quality: 80 });
 await writeFile("page1.jpg", jpg.data);                                    // { width, height, type: "image/jpeg", data }
 ```
+
+**On workers** (D173). `RenderPool` renders pages of one document on Web Workers (`worker_threads` in Node) that stay up, each with its own copy of the document open, so several pages render at once. Results arrive as each page finishes. On 30 multi-page tier-C files at 1.5×, 4 workers that were already up rendered 2.7 times as fast as one thread. Each worker holds the whole document and its caches, so memory grows with `workers`, which defaults to one less than the cores, at most 4. Starting a pool takes about 15 ms, so for a document of a few cheap pages `Pdf` is faster.
+
+```js
+await using pool = await RenderPool.open(bytes, { codecs: "@sahilfruitwala/quire-codecs", fonts: await loadFonts() });
+const first = await pool.renderPage(0, { scale: 1.5 });        // as renderPage; the pixels are yours
+for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
+  if (r.error) console.warn(r.page, r.error); else show(r.page, r.data);
+}
+```
+
+`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"` or `"jpeg"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts`, `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
 
 PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
 
@@ -714,6 +732,7 @@ The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPe
 
 - **Reuse the `Pdf`** for several edits; opening parses the file each time.
 - **Lossy image work is the slow part.** `saveAsync` and `compressAsync` run it on Web Workers (`worker_threads` in Node). `workers` defaults to the core count, up to 8; with `1`, without `images`, or where workers can't start, it runs on the calling thread. The result is byte-identical to `save()`. Edits to the `Pdf` throw until the promise settles.
+- **Many pages to render:** `RenderPool` keeps workers up, each with the document open, and renders pages side by side (see [Render](#render)).
 - **Large outputs:** `saveTo` streams into a sink instead of holding the file twice.
 - **Browsers:** run Quire in a Web Worker so the UI thread stays responsive; each worker needs its own `init()` and its own `registerFonts()`.
 - **Binary size** is under 2.5 MiB. Fonts are separate packages loaded only when you render.

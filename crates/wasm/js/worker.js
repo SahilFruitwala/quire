@@ -1,24 +1,41 @@
-// Image-job worker for Pdf.saveAsync (#54). Each message is one encoded job
-// from the engine; the reply is its encoded result. A Web Worker (module
-// type) in browsers, a worker_threads Worker in Node.
+// Worker for Pdf.saveAsync (#54) and RenderPool (D173). A message that is
+// bytes is one encoded image job from the engine, and the reply is its
+// encoded result. Any other message is a RenderPool request ({ op }), and
+// the reply is { ok } or { error }. A Web Worker (module type) in browsers,
+// a worker_threads Worker in Node.
 const node = typeof process !== "undefined" && !!process.versions?.node && typeof WorkerGlobalScope === "undefined";
 
 if (node) {
-  const { parentPort } = await import("node:worker_threads");
   await import("./node.js"); // initialises the module synchronously
-  const { runImageJob } = await import("./quire.js");
-  parentPort.on("message", (job) => {
-    const out = runImageJob(job);
-    parentPort.postMessage(out, [out.buffer]);
-  });
-  parentPort.postMessage("ready");
 } else {
   const { default: init } = await import("./index.js");
   await init();
-  const { runImageJob } = await import("./quire.js");
-  self.onmessage = (e) => {
-    const out = runImageJob(e.data);
-    self.postMessage(out, [out.buffer]);
+}
+const { runImageJob } = await import("./quire.js");
+const { poolWorkerMessage } = await import("./api.js");
+
+// The open document of a RenderPool.
+const state = { pdf: null };
+
+async function reply(m) {
+  if (m instanceof Uint8Array) {
+    const out = runImageJob(m);
+    return [out, [out.buffer]];
+  }
+  return poolWorkerMessage(state, m);
+}
+
+if (node) {
+  const { parentPort } = await import("node:worker_threads");
+  parentPort.on("message", async (m) => {
+    const [out, transfer] = await reply(m);
+    parentPort.postMessage(out, transfer);
+  });
+  parentPort.postMessage("ready");
+} else {
+  self.onmessage = async (e) => {
+    const [out, transfer] = await reply(e.data);
+    self.postMessage(out, transfer);
   };
   self.postMessage("ready");
 }
