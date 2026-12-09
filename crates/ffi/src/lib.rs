@@ -1095,6 +1095,11 @@ pub struct QuireRenderOptions {
     pub transparent: bool,
     /// Draw annotations' appearances (D91). Default true.
     pub annotations: bool,
+    /// Draw only this rectangle of the page, `[x, y, width, height]` in
+    /// pixels of the whole page at the chosen size, from its top left;
+    /// width 0 = the whole page. The pixels are exactly the whole page's
+    /// there (plan 3.2). Default whole page.
+    pub region: [u32; 4],
 }
 
 impl Default for QuireRenderOptions {
@@ -1109,6 +1114,7 @@ impl Default for QuireRenderOptions {
             background: [1.0; 3],
             transparent: false,
             annotations: true,
+            region: [0; 4],
         }
     }
 }
@@ -1143,6 +1149,7 @@ impl QuireRenderOptions {
         o.background = self.background;
         o.transparent = self.transparent;
         o.annotations = self.annotations;
+        o.region = (self.region[2] > 0).then_some(self.region);
         o.fonts = fonts();
         Ok(o)
     }

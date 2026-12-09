@@ -1858,3 +1858,137 @@ fn render_into_reuses_the_buffer() {
         assert_eq!(*ptr.get_or_insert(buf.as_ptr()), buf.as_ptr());
     }
 }
+
+/// A page with what a window could draw differently from the whole page,
+/// if it drew in its own coordinates (plan 3.2): a non-rectangular clip, a
+/// soft mask from a shading, a group with a blend mode, a rotated image, a
+/// stencil mask, a dashed stroke and a radial shading.
+fn region_doc() -> Document {
+    let rgb: String = (0..36u32)
+        .map(|i| format!("{:02x}", (i * 53 + 17) % 256))
+        .collect();
+    // Line art: a gray image of hard black and white strokes, drawn reduced
+    // (as scans are) and slightly rotated, so its samples step across many
+    // pixels per row.
+    let art: String = (0..197u32 * 131)
+        .map(|i| {
+            let (x, y) = (i % 197, i / 197);
+            if (x * 7 + y * 3) % 23 < 4 || (x + 2 * y) % 31 == 0 {
+                "00"
+            } else {
+                "ff"
+            }
+        })
+        .collect();
+    let content = format!(
+        "q 10 5 m 90 12 l 70 45 l 20 40 l h W n /S sh Q \
+         q /G gs 1 0 0 rg 5 5 90 40 re f Q \
+         q 1 0.3 -0.3 1 30 8 cm 40 0 0 25 0 0 cm BI /W 4 /H 3 /CS /RGB /BPC 8 /F /AHx ID {rgb}> EI Q \
+         q 0.5 0 0.5 rg 50 0 0 10 45 30 cm BI /W 8 /H 2 /IM true /F /AHx ID 0FF0> EI Q \
+         q 0 0 1 RG 1.3 w [3 2] 0 d 5 45 m 95 3 l S Q \
+         q /B gs /H Do Q q /B gs /F Do Q \
+         q 60 2 30 20 re W n /R sh Q \
+         q 0.99 0.07 -0.07 0.99 4 3 cm 41 0 0 27 0 0 cm BI /W 197 /H 131 /CS /G /BPC 8 /F /AHx ID {art}> EI Q"
+    );
+    let grey = "<</FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 1 1] /N 1>>";
+    doc(
+        "/Resources <</ExtGState <</G 5 0 R /B 8 0 R>> /Shading <</S 7 0 R /R 10 0 R>> /XObject <</F 9 0 R /H 11 0 R>>>>",
+        &content,
+        &[
+            "<</Type /ExtGState /SMask <</S /Luminosity /G 6 0 R>>>>".to_string(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceGray>> /Resources <</Shading <</S 7 0 R>>>>",
+                "/S sh",
+            ),
+            format!(
+                "<</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 30] /Extend [true true] /Function {grey}>>"
+            ),
+            "<</Type /ExtGState /BM /Multiply /ca 0.7>>".to_string(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /I true>>",
+                "0 1 0 rg 30.3 10.4 40.2 30.1 re f 1 0 1 RG 0.7 w 2 2 m 98 47 l S",
+            ),
+            "<</ShadingType 3 /ColorSpace /DeviceRGB /Coords [75 12 0 75 12 12] /Function <</FunctionType 2 /Domain [0 1] /C0 [1 1 0] /C1 [0 0.5 1] /N 1>>>>".to_string(),
+            // A group drawing a shading over a clip wider than most tiles,
+            // then another group (9) in the buffer it leaves.
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency>> /Resources <</Shading <</R 10 0 R>>>>",
+                "5 30 90 15 re W n /R sh",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn region_is_exactly_that_part_of_the_page() {
+    let d = region_doc();
+    for scale in [1.0, 3.3, 0.7] {
+        let mut o = RenderOptions::default();
+        o.scale = scale;
+        let full = d.render_page(0, &o).unwrap();
+        assert!(ink(&full) > 50, "the page draws something");
+        let (w, h) = (full.width, full.height);
+        // Uneven tiles over the whole page, and some lone regions.
+        let cuts = |n: u32| {
+            let mut v = vec![0, n * 3 / 10 + 1, n * 7 / 10, n];
+            v.dedup();
+            v
+        };
+        let (xs, ys) = (cuts(w), cuts(h));
+        let mut regions = Vec::new();
+        for x in xs.windows(2) {
+            for y in ys.windows(2) {
+                regions.push([x[0], y[0], x[1] - x[0], y[1] - y[0]]);
+            }
+        }
+        regions.extend([
+            [w / 3, h / 4, w / 2, h / 3],
+            [w - 1, h - 1, 1, 1],
+            [0, 0, w, h],
+            [7.min(w - 1), 0, 1, h],
+        ]);
+        for r in regions {
+            o.region = Some(r);
+            let tile = d.render_page(0, &o).unwrap();
+            assert_eq!(
+                (tile.width, tile.height, tile.stride),
+                (r[2], r[3], r[2] as usize * 4)
+            );
+            for y in 0..r[3] as usize {
+                let at = (r[1] as usize + y) * full.stride + r[0] as usize * 4;
+                assert_eq!(
+                    &tile.data[y * tile.stride..(y + 1) * tile.stride],
+                    &full.data[at..at + tile.stride],
+                    "scale {scale}, region {r:?}, row {y}"
+                );
+            }
+        }
+        o.region = None;
+    }
+    // Other formats convert the same pixels.
+    let mut o = RenderOptions::default();
+    o.scale = 2.0;
+    o.format = PixelFormat::Rgb;
+    let full = d.render_page(0, &o).unwrap();
+    o.region = Some([20, 10, 50, 30]);
+    let tile = d.render_page(0, &o).unwrap();
+    for y in 0..30 {
+        let at = (10 + y) * full.stride + 20 * 3;
+        assert_eq!(&tile.data[y * 150..(y + 1) * 150], &full.data[at..at + 150]);
+    }
+    // A region must be a non-empty part of the page.
+    for r in [
+        [0, 0, 0, 10],
+        [0, 0, 10, 0],
+        [150, 0, 51, 10],
+        [0, 90, 10, 11],
+        [u32::MAX, 0, 2, 2],
+    ] {
+        o.region = Some(r);
+        assert_eq!(
+            d.render_page(0, &o).unwrap_err().kind,
+            ErrorKind::InvalidArgument,
+            "{r:?}"
+        );
+    }
+}

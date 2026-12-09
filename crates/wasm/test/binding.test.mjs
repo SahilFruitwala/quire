@@ -776,6 +776,34 @@ test("renderPage draws paths (D62, #113, #114)", () => {
   assert.throws(() => pdf.renderPage(0, { background: [1, 1] }), { code: "invalid-argument" });
 });
 
+test("region renders exactly that part of the page (plan 3.2)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 52>>\nstream\n1 0 0 rg 0 0 50 25 re f 0 0 1 RG 3 w 3 47 m 97 2 l S\nendstream",
+  ]));
+  for (const format of ["rgba", "rgb", "gray"]) {
+    const full = pdf.renderPage(0, { scale: 2.5, format });
+    const ch = full.stride / full.width;
+    for (const r of [[0, 0, 250, 125], [37, 11, 101, 64], [249, 124, 1, 1]]) {
+      const t = pdf.renderPage(0, { scale: 2.5, format, region: r });
+      assert.deepEqual([t.width, t.height, t.stride], [r[2], r[3], r[2] * ch]);
+      for (let y = 0; y < r[3]; y++) {
+        const at = (r[1] + y) * full.stride + r[0] * ch;
+        assert.deepEqual(t.data.subarray(y * t.stride, (y + 1) * t.stride), full.data.subarray(at, at + t.stride), `${format} ${r} row ${y}`);
+      }
+    }
+  }
+  const v = pdf.renderPageView(0, { region: [10, 20, 30, 5] });
+  assert.deepEqual([v.width, v.height, v.data.length], [30, 5, 600]);
+  const png = pdf.renderPageImage(0, { region: [10, 20, 30, 5] });
+  assert.deepEqual([png.width, png.height], [30, 5]);
+  for (const region of [[0, 0, 0, 5], [0, 0, 5], [90, 0, 11, 5], [0, 0, 1.5, 2], [-1, 0, 2, 2], "0,0,1,1"]) {
+    assert.throws(() => pdf.renderPage(0, { region }), { code: "invalid-argument" }, String(region));
+  }
+});
+
 test("renderPageView reads pixels in engine memory until the next render (D159)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

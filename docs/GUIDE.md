@@ -549,6 +549,12 @@ img.data.set(v.data);                           // the one copy, straight into t
 ctx.putImageData(img, 0, 0);
 ```
 
+**Part of a page** (D174). `region: [x, y, width, height]` draws only that rectangle, in pixels of the whole page at the chosen size from its top left, and returns `width × height` pixels. They are exactly the pixels a render of the whole page has there, so tiles fit together without seams. A viewer zoomed in draws just what is on screen: at 4×, a quarter of the page took 27–58% of the whole page's time on tier C. Parsing the page and loading its fonts and images still cost what they do for the whole page, so splitting a normal-size page into tiles costs more than drawing it once.
+
+```js
+const tile = pdf.renderPage(0, { scale: 4, region: [800, 1200, 1024, 768] });  // 1024 × 768
+```
+
 Each `Pdf` keeps one pixel buffer and draws every page into it, so rendering page after page doesn't allocate a new canvas each time (in Rust: `Document::render_page_into`).
 
 Or get an image file directly:

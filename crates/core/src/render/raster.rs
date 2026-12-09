@@ -343,17 +343,39 @@ thread_local! {
 /// `emit(y, x0, coverage)` is called for each row with any coverage;
 /// `coverage[i]` is the pixel at `x0 + i`, 0–255.
 pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(i32, i32, &[u8])) {
+    fill_window(polys, rule, area, area, &mut |y, x0, cov, _| {
+        emit(y, x0, cov)
+    });
+}
+
+/// `fill_window`'s output: row, start of the piece in the window, its
+/// coverage, and where the uncut piece started.
+pub type WindowEmit<'a> = dyn FnMut(i32, i32, &[u8], i32) + 'a;
+
+/// [`fill`], emitting only what lies in `window` (a region of the page,
+/// plan 3.2): each piece is cut to it, and bands of rows wholly outside it
+/// are skipped. Coverage is worked out exactly as [`fill`] over `area` works
+/// it out (the same bounds, bands and order of sums), so every pixel
+/// emitted equals [`fill`]'s. `emit(y, x0, coverage, start)` also gets
+/// where the uncut piece started.
+pub fn fill_window(
+    polys: &[Vec<P>],
+    rule: FillRule,
+    area: IRect,
+    window: IRect,
+    emit: &mut WindowEmit<'_>,
+) {
     // A fill from inside `emit` (none today) gets buffers of its own.
     let reused = SCRATCH.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else {
             return false;
         };
-        fill_with(&mut s, polys, rule, area, emit);
+        fill_with(&mut s, polys, rule, area, window, emit);
         s.trim();
         true
     });
     if !reused {
-        fill_with(&mut Scratch::default(), polys, rule, area, emit);
+        fill_with(&mut Scratch::default(), polys, rule, area, window, emit);
     }
 }
 
@@ -362,12 +384,28 @@ fn fill_with(
     polys: &[Vec<P>],
     rule: FillRule,
     area: IRect,
-    emit: &mut dyn FnMut(i32, i32, &[u8]),
+    window: IRect,
+    emit: &mut WindowEmit<'_>,
 ) {
     let b = bounds(polys, area);
-    if b.is_empty() {
+    if b.is_empty() || b.intersect(&window).is_empty() {
         return;
     }
+    let mut cut = |y: i32, x0: i32, cov: &[u8]| {
+        if y < window.y0 || y >= window.y1 {
+            return;
+        }
+        let len = i32::try_from(cov.len()).unwrap_or(i32::MAX);
+        let from = window.x0.saturating_sub(x0).clamp(0, len);
+        let to = window.x1.saturating_sub(x0).clamp(0, len);
+        let (Ok(f), Ok(t)) = (usize::try_from(from), usize::try_from(to)) else {
+            return;
+        };
+        if let Some(run) = cov.get(f..t).filter(|r| !r.is_empty()) {
+            emit(y, x0.saturating_add(from), run, x0);
+        }
+    };
+    let emit: &mut dyn FnMut(i32, i32, &[u8]) = &mut cut;
     let (w, h) = (b.width(), b.height());
     let (ox, oy) = (f64::from(b.x0), f64::from(b.y0));
     let wf = w as f64;
@@ -417,8 +455,14 @@ fn fill_with(
     let level = |sum: f64| -> u8 { coverage(rule, sum) };
     active.clear();
     let mut next = 0usize;
-    let mut top = 0usize;
-    while top < h {
+    // The first band that reaches the window: bands keep their place, so
+    // the rows computed are the rows `fill` computes.
+    let skip = usize::try_from(i64::from(window.y0).saturating_sub(i64::from(b.y0))).unwrap_or(0);
+    let mut top = skip.saturating_sub(skip % BAND);
+    let end = usize::try_from(i64::from(window.y1).saturating_sub(i64::from(b.y0))).unwrap_or(0);
+    // A band is computed whole even where the window ends inside it, as
+    // `fill` computes it.
+    while top < h && top < end {
         let rows = BAND.min(h.saturating_sub(top));
         let (t, bot) = (top as f64, (top.saturating_add(rows)) as f64);
         active.retain(|e| e.y1 > t);
@@ -604,7 +648,8 @@ mod tests {
                 polys,
                 rule,
                 IRect::new(0, 0, 200, 70),
-                &mut |y, x0, cov| {
+                IRect::new(0, 0, 200, 70),
+                &mut |y, x0, cov, _| {
                     out.push((y, x0, cov.to_vec()));
                 },
             );
@@ -731,5 +776,68 @@ mod tests {
         let huge = vec![(-1e12, -1e12), (1e12, -1e12), (1e12, 1e12), (-1e12, 1e12)];
         let img = render(&[huge], FillRule::NonZero, 10, 10);
         assert!(img.iter().all(|c| *c == 255));
+    }
+
+    /// A window's coverage is exactly the whole fill's there, whatever the
+    /// window, for wide (sparse) and narrow (dense) shapes, and each piece
+    /// knows where its uncut piece starts (plan 3.2).
+    #[test]
+    fn window_is_exactly_the_fill() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (w, h) = (300, 90);
+        for case in 0..40 {
+            let n = 3 + case % 9;
+            let size = if case % 2 == 0 { 300.0 } else { 40.0 };
+            let poly: Vec<P> = (0..n)
+                .map(|_| (next() * size - 5.0, next() * 95.0 - 3.0))
+                .collect();
+            let polys = vec![poly, square(next() * 250.0, next() * 60.0, 33.3)];
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let whole = render(&polys, rule, w, h);
+                for _ in 0..6 {
+                    let (x0, y0) = ((next() * 280.0) as i32, (next() * 80.0) as i32);
+                    let win = IRect::new(
+                        x0,
+                        y0,
+                        x0 + 1 + (next() * 120.0) as i32,
+                        y0 + 1 + (next() * 40.0) as i32,
+                    );
+                    let mut got = vec![0u8; (w * h) as usize];
+                    let mut starts_ok = true;
+                    fill_window(
+                        &polys,
+                        rule,
+                        IRect::new(0, 0, w, h),
+                        win,
+                        &mut |y, x0, cov, start| {
+                            assert!(y >= win.y0 && y < win.y1 && x0 >= win.x0);
+                            assert!(x0 + cov.len() as i32 <= win.x1);
+                            starts_ok &= start <= x0;
+                            for (i, c) in cov.iter().enumerate() {
+                                got[(y * w + x0) as usize + i] = *c;
+                            }
+                        },
+                    );
+                    assert!(starts_ok);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let i = (y * w + x) as usize;
+                            let inside = x >= win.x0 && x < win.x1 && y >= win.y0 && y < win.y1;
+                            assert_eq!(
+                                got[i],
+                                if inside { whole[i] } else { 0 },
+                                "case {case} {win:?} ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

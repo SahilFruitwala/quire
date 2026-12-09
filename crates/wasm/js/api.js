@@ -318,7 +318,15 @@ function renderArgs(page, opts, usage) {
     bg = opts.background;
   }
   if (opts.annotations !== undefined && typeof opts.annotations !== "boolean") throw invalid("annotations must be true or false");
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false];
+  let region = [];
+  if (opts.region !== undefined) {
+    const r = opts.region;
+    if (!Array.isArray(r) || r.length !== 4 || !r.every((v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff) || r[2] === 0 || r[3] === 0) {
+      throw invalid("region must be [x, y, width, height] in whole pixels, with width and height above 0");
+    }
+    region = r;
+  }
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region)];
 }
 
 /** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
@@ -1437,7 +1445,7 @@ export class Pdf {
   /** Renders into this Pdf's pixel buffer in engine memory (D159). */
   #render(page, opts, name) {
     const r = this.#live();
-    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }`);
+    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region? }`);
     this.#renders++;
     const [at, len, w, h, ch] = call(() => r.renderPage(...a));
     return { at, len, width: w, height: h, stride: w * ch, format: a[5] };
@@ -1453,7 +1461,7 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region? }");
     const type = opts.type ?? "png";
     if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
     const quality = opts.quality ?? 85;

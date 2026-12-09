@@ -908,6 +908,13 @@ export interface RenderOptions {
    * Hidden and no-view annotations and pop-ups are never drawn.
    */
   annotations?: boolean;
+  /**
+   * Draw only this rectangle of the page, `[x, y, width, height]` in
+   * pixels of the whole page at the chosen size, from its top left (plan
+   * 3.2). The result is `width × height`, with exactly the pixels a render
+   * of the whole page has there, so tiles fit together without seams.
+   */
+  region?: [number, number, number, number];
 }
 
 export interface RenderImageOptions extends RenderOptions {
