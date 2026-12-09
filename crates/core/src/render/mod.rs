@@ -244,6 +244,116 @@ impl ImageCache {
     }
 }
 
+/// Parsed content streams kept on the document between renders (plan
+/// 3.4b): a page's joined contents by page object, and form XObjects and
+/// Type 3 glyph procedures by stream object, up to
+/// [`ContentCache::MAX_BYTES`] (an estimate of the parsed operations'
+/// size). Cleared on every edit, like [`ImageCache`].
+#[derive(Default)]
+pub(crate) struct ContentCache {
+    /// By page object, with the page's `/Contents` as it was then.
+    pages: std::collections::HashMap<
+        crate::object::ObjId,
+        (Option<crate::object::Object>, Arc<Vec<crate::content::Op>>),
+    >,
+    streams: std::collections::HashMap<crate::object::ObjId, Arc<Vec<crate::content::Op>>>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ContentCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ContentCache({} pages, {} streams, {} bytes)",
+            self.pages.len(),
+            self.streams.len(),
+            self.bytes
+        )
+    }
+}
+
+impl ContentCache {
+    /// Most bytes of parsed content kept per document.
+    pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    fn page(
+        &self,
+        id: crate::object::ObjId,
+        contents: Option<&crate::object::Object>,
+    ) -> Option<Arc<Vec<crate::content::Op>>> {
+        let (c, ops) = self.pages.get(&id)?;
+        (c.as_ref() == contents).then(|| Arc::clone(ops))
+    }
+
+    fn stream(&self, id: crate::object::ObjId) -> Option<Arc<Vec<crate::content::Op>>> {
+        self.streams.get(&id).cloned()
+    }
+
+    fn insert_page(
+        &mut self,
+        id: crate::object::ObjId,
+        contents: Option<&crate::object::Object>,
+        ops: &Arc<Vec<crate::content::Op>>,
+    ) {
+        if self.make_room(ops) {
+            self.pages.insert(id, (contents.cloned(), Arc::clone(ops)));
+        }
+    }
+
+    fn insert_stream(&mut self, id: crate::object::ObjId, ops: &Arc<Vec<crate::content::Op>>) {
+        if self.make_room(ops) {
+            self.streams.insert(id, Arc::clone(ops));
+        }
+    }
+
+    /// Count `ops` in, emptying the cache first if they'd take it past its
+    /// limit; false when they're too big to keep at all.
+    fn make_room(&mut self, ops: &[crate::content::Op]) -> bool {
+        let n = ops_bytes(ops);
+        if n > Self::MAX_BYTES {
+            return false;
+        }
+        if self.bytes.saturating_add(n) > Self::MAX_BYTES {
+            self.pages.clear();
+            self.streams.clear();
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        true
+    }
+}
+
+/// About how many bytes parsed operations take.
+fn ops_bytes(ops: &[crate::content::Op]) -> usize {
+    use crate::content::Op;
+    use crate::object::Object;
+    fn obj(o: &Object) -> usize {
+        let own = match o {
+            Object::Name(n) => n.as_bytes().len(),
+            Object::String(s) => s.bytes.len(),
+            Object::Array(a) => a.iter().fold(0usize, |n, o| n.saturating_add(obj(o))),
+            Object::Dict(d) => d.iter().fold(0usize, |n, (k, v)| {
+                n.saturating_add(k.as_bytes().len()).saturating_add(obj(v))
+            }),
+            Object::Stream(s) => s.dict.len().saturating_mul(64),
+            _ => 0,
+        };
+        own.saturating_add(std::mem::size_of::<Object>())
+    }
+    ops.iter().fold(0, |n, op| {
+        let own = match op {
+            Op::Op { operator, operands } => operands
+                .iter()
+                .fold(operator.len(), |n, o| n.saturating_add(obj(o))),
+            Op::InlineImage(ii) => ii.dict.iter().fold(ii.data.len(), |n, (k, v)| {
+                n.saturating_add(k.as_bytes().len()).saturating_add(obj(v))
+            }),
+        };
+        n.saturating_add(own)
+            .saturating_add(std::mem::size_of::<Op>())
+    })
+}
+
 /// What the interpreter draws onto (D62). Paths are in the content's user
 /// space; `ctm` maps them to page default user space.
 pub(crate) trait Device {

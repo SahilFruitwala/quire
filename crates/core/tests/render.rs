@@ -1211,6 +1211,39 @@ fn image_cache_follows_edits() {
     assert_eq!(px(&render(&d), 50, 25), [0, 0, 255, 255]);
 }
 
+/// Parsed content is kept on the document between renders (plan 3.4b);
+/// an edit to a form or to the page's contents clears it, so the next
+/// render shows the change.
+#[test]
+fn content_cache_follows_edits() {
+    let mut d = doc(
+        "/Resources <</XObject <</F 5 0 R>>>>",
+        "/F Do",
+        &[stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50]",
+            "1 0 0 rg 0 0 100 50 re f",
+        )],
+    );
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&render(&d), 50, 25), [255, 0, 0, 255]); // from the cache
+    let set = |d: &mut Document, n: u32, content: &[u8]| {
+        let id = quire_pdf::object::ObjId::new(n, 0);
+        let Ok(quire_pdf::object::Object::Stream(mut s)) = d.get(id).cloned() else {
+            panic!("object {n} is a stream");
+        };
+        s.dict.remove(b"Filter");
+        s.data = quire_pdf::object::StreamData::Owned {
+            bytes: content.to_vec(),
+            encoded: false,
+        };
+        d.set(id, quire_pdf::object::Object::Stream(s));
+    };
+    set(&mut d, 5, b"0 0 1 rg 0 0 100 50 re f");
+    assert_eq!(px(&render(&d), 50, 25), [0, 0, 255, 255]);
+    set(&mut d, 4, b"0 1 0 rg 0 0 100 50 re f");
+    assert_eq!(px(&render(&d), 50, 25), [0, 255, 0, 255]);
+}
+
 /// A decoded image serves every size it would be decoded the same at
 /// (plan 2.9): renders through a zoom, on one document, match renders on
 /// fresh ones, with an image reduced at most sizes and one whose soft mask

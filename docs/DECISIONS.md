@@ -2700,3 +2700,12 @@ Decided 2026-12-09. D73 keyed decoded images by object and rounded drawn size, s
 - **Timing:** native `redisplay_bench`, all 1,258 files, old/new/old2 median of 3: total 213.9 → 154.7 s (−28%), zoom 147.8 → 89.3 s (−40%), back to 1× 8.3 → 5.2 s. Pan 32.3 → 35.0 s (+8%, repeatable). Open and flip are unchanged. WASM (`renderPageView`), first 200 tier-C files, median of 7: total 60.2 → 49.8 s (−17%), zoom 41.8 → 32.0 s, pan within 1%. Cold renders are unchanged.
 - **Size:** core WASM 2,559,272 → 2,559,755 bytes.
 - **GUIDE:** the region section names the Rust, C and Python spellings (D176).
+
+## D178 — Parsed content kept between renders (render-speed plan 3.4b)
+Decided 2026-12-09. Every render decoded and parsed the page's content streams again. It also parsed each form XObject and Type 3 glyph procedure every time one was drawn, so a Type 3 font's procedures were parsed once per glyph shown.
+- **Measured first:** timers in a re-display session (D177's `redisplay_bench`) on 200 tier-C files. Decoding and parsing took 2.5 of 39.6 s, 6%. Page content was 1.94 s (3,194 parses), Type 3 procedures 0.41 s (45,597 parses) and forms 0.18 s (1,441 parses). Tiling patterns didn't come up, so they aren't cached.
+- **Cache** (`render::ContentCache`, on the `Document`, `Arc`s like D73's images): a page's joined contents are keyed by page object, along with the page's `/Contents` entry, and a page whose entry differs is parsed again. Forms and Type 3 procedures are keyed by stream object, and only indirect ones are kept. The cache holds up to 32 MB, an estimate of the parsed operations' size, is emptied when full and is cleared on every edit (`set`, `add`, `trailer_mut`, `restore`). Test: `content_cache_follows_edits` edits a form, then the page's contents, after rendering. It fails when the clearing is removed.
+- **Output:** byte-identical to master in the 1.5×/0.25× RGBA/RGB gate over tier C and third-party, and in warm sessions on all 1,258 files.
+- **Timing:** native `redisplay_bench`, 1,000 tier-C files, old/new/old2 median of 3: total 210.8 → 199.5 s (−5.4%), pan −10%, back to 1× −9%, flip −8%. WASM (`renderPageView`), 200 files, median of 7: total 60.2 → 58.5 s (−2.9%).
+- **Memory:** a rendered document can keep up to 32 MB of parsed content until it's edited or dropped, besides D73's 64 MB of images.
+- **Size:** core WASM 2,559,272 → 2,567,533 bytes.
