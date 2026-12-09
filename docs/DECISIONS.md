@@ -2525,3 +2525,19 @@ Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md` (PR #235), 
   The corpus has few such pages: total 1.5× time over the 1,239 files every engine renders 84.6 → 83.5 s (tier C 82.9 → 81.9 s; `--jobs 4`, quire-bench `results/render-quire-d164.json`). Quire / MuPDF total 0.960× → 0.947×.
 - **Not changed:** `refresh_clip` (the plan's other 2.4 note) still multiplies a non-rectangular clip by the mask on each clip change. On the nested-clip page Quire is at MuPDF's time or under, so it was left alone.
 - **Size:** WASM 2,538,843 → 2,546,814 bytes (+7,971), 74,626 under D130's 2.5 MiB.
+
+## D165 — Converting before averaging under a finer mask: tried, no gain (#174, render-speed plan 2.2)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md`, item 2.2. Not adopted.
+- **Idea:** an image in CMYK, ICC or a tint space under a mask finer than itself is reduced by averaging its samples per grid block, then converting each averaged colour, which the conversion cache rarely hits. Convert each source pixel once (cache hits), then average in RGB weighted by alpha.
+- **Tried:** the conversion done before the reduction for these images, with a test that the result matches the same image in RGB within one level.
+- **Result:** native, `--release`, tier C (997 files every build renders), pages 1–3 at 1.5×, old and new interleaved on the 13 files the first full pass showed furthest apart, 3 runs each: no file moved beyond run-to-run noise (±10%). Four were slightly slower (0000387 920 → 1,000 ms, 0000943 830 → 900, 0000967 240 → 270, 0000450 112 → 123). The full pass's 4.6% total gain (37.4 → 35.6 s) was run order, not the change. A synthetic 644 × 222 CMYK image under a 4× mask: 4 → 5.7 ms at scale 2, equal at 3–7.
+- **Why:** where a block holds one image pixel (mask at a whole multiple of the image) the averaged colour repeats and the old cache already hits; the plan's 20–50 ms per image was inferred, not measured, and doesn't reproduce.
+- **Left as is:** `image.rs` unchanged. A later look should profile a real slow page first (0000943, 0000387) to find where its time goes.
+
+## D166 — Masks unpack straight into the plane (#174, render-speed plan 2.3)
+Decided 2026-12-07. Phase 2b of `docs/research/render-speed-plan.md`, item 2.3, in part.
+- **Measured first:** `plane()` took 3–100 ms on about 45 of the 997 tier-C files, 1.3% of the corpus's render time. The slowest cold renders: 0000057 (3132 × 4277 1-bit JBIG2 mask, 99 ms of a 200 ms page), 0000157 (18500 × 2431 8-bit Flate mask, 77 ms of 212), 0000785 (two JBIG2 masks, 77 and 53 ms of 433). Decoding the filter is most of it (JBIG2 64–81 ms, Flate 37 ms); unpacking the samples into alpha, the part this item can reach, is 18–40 ms.
+- **Change:** a 1-bit or 8-bit mask goes from its bytes into the plane through a table (eight levels per byte for 1-bit), not through a row of `u16` samples first. Missing data stays sample 0, as `unpack` leaves it. Masks of other depths, and `/Decode` and stencil handling, are unchanged.
+- **Not done:** reducing the mask while decoding it, and decoding JPEG masks at reduced size. The plane stays full size: the reduction grid and `Plane::at` read it at full resolution, and the saving left (the 45 MB buffer) is under 40 ms on one file.
+- **Pixels:** byte-identical to master over all 997 tier-C files that open, pages 1–3, RGB at 1.5× and at 0.25× (1,994 hashed renders).
+- **Result** (native, cold single render, 25 runs, minimum / median): 0000785 381 / 412 → 355 / 384 ms (−7%); 0000057 199 / 213 → 194 / 215 (−2%, within noise); 0000157 219 / 232 → 216 / 235 (within noise). Over the corpus this is well under 1%. Kept because it is never slower, exact and small; the real cost of these pages is JBIG2 and Flate decoding.
