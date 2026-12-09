@@ -2672,3 +2672,19 @@ Decided 2026-12-07. `RenderOptions::region` (`[x, y, width, height]` in pixels o
 - **Checks:** whole-page renders are byte-identical to master (`render_hash`, tier C and third-party, pages 1–3, RGBA at 1.5× and 0.25×, RGB at 1.5×). For every such page at 1.5× and 0.25× (third-party at 1.5×), four quarter tiles and a centre tile equal the whole page's crops, byte for byte. Tests: `region_is_exactly_that_part_of_the_page` (clips, shadings, soft masks, groups with blending, rotated and reduced images, stencil, dashes, at 1×, 3.3× and 0.7×, uneven tiles, RGB, invalid regions), a WASM binding test and an FFI smoke check.
 - **Timing** (native release build, cold renders; time of a centre tile of a quarter of the page over the whole page's): at 4×, page 1 of 40 tier-C files with images 0.27 and of 40 without 0.59 (median of 3); at 1.5×, all 2,232 tier-C pages 0.34, the 254 without images 0.72. The four quarters together cost 1.3× (all) to 2.8× (no images) the whole page at 1.5×: parsing, fonts and image decoding are paid per tile, so tiles help a zoomed-in viewer, not a normal-size page.
 - **Size:** WASM core 2,538,956 → 2,543,412 bytes (+4,456) over master, 78,028 under D130's 2.5 MiB; codecs unchanged.
+
+## D175 — Render-speed Phases 2 and 3 merged (#174, #235, #238–#246)
+Decided 2026-12-09. The plan (#235) and D164–D174 (#238–#246) were each checked against v1.31.0 on their own and merged together on `claude/integration`, then into master as one release (`version.yml` versions only PRs into master, so the ten land as one).
+- **Merge:** only `raster.rs` needed work: D172's reused buffers and D174's window combine as `fill_window` taking the thread's buffers, `fill_with` taking both the area and the window. `RenderPool` passes `region` through (a pool test checks it against `renderPage`). The other conflicts were entries appended to this file.
+- **Gate:** byte-identical to v1.31.0 (`render_hash`, tiers A + B + C and third-party, pages 1–3, RGBA at 1.5× and 0.25×, RGB at 1.5×); tiles equal the whole page's crops on all 2,232 tier-C pages at 1.5× and 0.25× and 319 third-party pages at 1.5×; local CI, 98 WASM binding tests (one skipped: pyHanko absent) and the FFI test pass.
+- **Benchmark** (quire-bench `render-quire.mjs`, `--jobs 1`, median of 3, RGB, pages 1–3, the 1,239 files every engine renders; darwin-arm64, Node 26, MuPDF 1.28.6, all builds interleaved in one run, so ratios aren't comparable with D162's Linux run). Quire / MuPDF at 1.5×, geomean (total):
+
+  | Group | v1.31.0 `renderPage` | merged `renderPage` | v1.31.0 `renderPageView` | merged `renderPageView` |
+  |---|---|---|---|---|
+  | All | 0.784× (0.831×) | 0.749× (0.789×) | 0.751× (0.824×) | 0.717× (0.783×) |
+  | Tiers A + B | 0.718× (0.474×) | 0.703× (0.461×) | 0.633× (0.446×) | 0.619× (0.433×) |
+  | Tier C, images | 0.830× (0.847×) | 0.788× (0.807×) | 0.818× (0.842×) | 0.775× (0.802×) |
+  | Tier C, no images | 0.739× (0.799×) | 0.703× (0.744×) | 0.710× (0.786×) | 0.675× (0.731×) |
+
+  Totals at 1.5×: 36.5 → 34.7 s (`renderPage`), MuPDF 43.9 s. Thumbnails (0.25×, All): 0.519× → 0.508× geomean, 16.8 → 16.3 s, MuPDF 23.6 s.
+- **Size:** WASM core 2,538,956 → 2,559,272 bytes (+20,316), 62,168 under D130's 2.5 MiB; codecs 399,963 → 421,279 (D167's and D170's SIMD paths).
