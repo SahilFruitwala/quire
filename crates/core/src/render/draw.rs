@@ -345,23 +345,63 @@ impl Ink {
             _ => None,
         };
         let scale = self.alpha / 255.0;
-        for (i, (px, c)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
-            if *c == 0 {
+        // Other clips (a mask, or a rectangle within one): their row once.
+        let row_clip = match (clip, rect) {
+            (Some(c), None) => Some(RowClip::new(Some(c), y)),
+            _ => None,
+        };
+        // Where an opaque ink at full coverage is just its colour: the whole
+        // row without a clip, the whole pixels inside a plain rectangle
+        // that covers the row fully. There `a` below is exactly 1, so runs
+        // of full coverage are filled with `solid` without the per-pixel
+        // work (most pixels of large opaque fills).
+        let solid_span = if self.alpha < 1.0 {
+            (0, 0)
+        } else {
+            match (clip, rect) {
+                (None, _) => (0, cov.len()),
+                (Some(_), Some((sy, i0, i1, _))) if sy >= 1.0 => (i0, i1),
+                _ => (0, 0),
+            }
+        };
+        let px_all = dst.as_chunks_mut::<4>().0;
+        let n = px_all.len().min(cov.len());
+        let mut i = 0usize;
+        while i < n {
+            let (Some(px), Some(&c)) = (px_all.get_mut(i), cov.get(i)) else {
+                break;
+            };
+            if c == 255 && i >= solid_span.0 && i < solid_span.1 {
+                let end = solid_span.1.min(n);
+                let run = cov
+                    .get(i..end)
+                    .and_then(|r| r.iter().position(|&v| v != 255))
+                    .unwrap_or(end.saturating_sub(i));
+                let j = i.saturating_add(run);
+                if let Some(px) = px_all.get_mut(i..j) {
+                    px.fill(self.solid);
+                }
+                i = j;
                 continue;
             }
-            let mut a = f32::from(*c) * scale;
+            let at = i;
+            i = i.saturating_add(1);
+            if c == 0 {
+                continue;
+            }
+            let mut a = f32::from(c) * scale;
             if let Some((sy, i0, i1, r)) = rect {
-                if i < i0 || i >= i1 {
-                    let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                if at < i0 || at >= i1 {
+                    let x = x0.saturating_add(i32::try_from(at).unwrap_or(i32::MAX));
                     a *= span(x, r[0], r[2]) as f32;
                 }
                 a *= sy;
                 if a <= 0.0 {
                     continue;
                 }
-            } else if let Some(m) = &clip {
-                let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                a *= m.at(x, y);
+            } else if let Some(m) = &row_clip {
+                let x = x0.saturating_add(i32::try_from(at).unwrap_or(i32::MAX));
+                a *= m.at(x);
                 if a <= 0.0 {
                     continue;
                 }
