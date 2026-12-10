@@ -157,7 +157,7 @@ cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
 ./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
 ./scripts/python-test.sh        # Python package tests (needs pytest)
-python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
+python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb); the Publish fonts workflow publishes them
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
 (cd tests/harness && node outline.mjs)   # outline gate: read and edit vs pdf.js (D60)
