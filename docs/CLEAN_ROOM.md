@@ -24,3 +24,20 @@ Quire is not open source and may stay proprietary, so every reference and depend
 ## Enforcement
 - CI runs `cargo deny` with a license allowlist; any GPL/AGPL/LGPL crate fails the build.
 - New dependencies are recorded in `THIRD_PARTY_NOTICES` with their license.
+
+## Verifying it (`scripts/clean-room-check.sh`)
+The check reads only Quire's files and build artefacts, offline (it runs in a network namespace
+when the OS allows). It never fetches, opens or prints MuPDF source, so running it, by a person or
+an AI session, cannot bring MuPDF code into the working context.
+- **deps:** no MuPDF/other-engine package in any lockfile, manifest or `cargo metadata`.
+- **source:** no `fz_*`/`pdf_*` API names, MuPDF source paths or file names, "ported from" wording,
+  Artifex or AGPL text in code, tests or scripts. Plain "MuPDF" mentions in code are listed for a
+  person to confirm each states observable behaviour only.
+- **artefacts:** no MuPDF symbols or strings in `.wasm`, native libraries, npm tarballs or wheels
+  (archives are opened in memory). Pass built files with `--artefact`.
+- **history:** no commit ever added the above.
+- **fingerprints (optional):** the only check that sees a hand-typed, renamed port. Someone on a
+  separate machine who may hold the MuPDF tree runs `--make-fingerprints DIR -o mupdf.fp` (64-bit
+  hashes of normalised token windows; no text can be recovered). Here, `--fingerprints mupdf.fp`
+  reports Quire files that overlap, by Quire path only. Never make the file in a Quire session.
+- `--self-test` shows each detector fires, using fixtures that are not MuPDF.
