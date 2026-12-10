@@ -15,7 +15,7 @@ Copyright protects code, not ideas or the PDF format. This policy keeps the engi
 - Applies equally to human and AI-generated code.
 
 ## Closed-source use
-Quire is not open source and may stay proprietary, so every reference and dependency must allow use in a closed-source product.
+Quire is open source under MIT OR Apache-2.0 and is also used in closed-source products, so every reference and dependency must allow use in a closed-source product.
 - Reading or borrowing code is limited to licences that allow that: MIT, MIT-0, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, BSL-1.0, CC0, IJG, Unicode (the `deny.toml` allowlist). Bundled fonts: OFL-1.1 or Apache-2.0 only. Bundled data (such as Adobe's CMaps, D107): a licence on that allowlist, shipped with its notice.
 - Never read code under GPL, AGPL, LGPL, MPL, EPL, CDDL, SSPL, "source-available" or unclear licences, including forks, ports and snippets copied from them (e.g. forum answers quoting MuPDF or Poppler).
 - MuPDF is used only as a black box (run it, compare outputs). Not its source, not ports of it.

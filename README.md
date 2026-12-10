@@ -179,4 +179,15 @@ Tools: Rust 1.99.1 with `wasm32-unknown-unknown` (pinned in `rust-toolchain.toml
 
 ## Licence
 
-Proprietary, all rights reserved (`UNLICENSED` in `Cargo.toml`). Bundled substitute fonts are OFL; see `THIRD_PARTY_NOTICES`.
+Licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT license ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option. Third-party code and data keep their own licences; see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES). The optional font packages are OFL-1.1 and the CMap package is BSD-3-Clause.
+
+This software is provided as is, with no warranty. Like any codec or crypto library it may implement techniques covered by third-party patents; the Apache-2.0 patent grant covers only contributors' own patents.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Quire by you, as defined in the Apache-2.0 licence, is dual licensed as above, without any additional terms or conditions.

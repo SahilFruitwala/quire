@@ -1,5 +1,6 @@
 {
   "name": "@sahilfruitwala/quire",
+  "license": "MIT OR Apache-2.0",
   "version": "1.33.0",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
   "publishConfig": { "registry": "https://npm.pkg.github.com" },
@@ -10,5 +11,5 @@
     ".": { "types": "./api.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_bg.wasm": "./quire_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_bg.wasm"]
+  "files": ["*.js", "*.d.ts", "quire_bg.wasm", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES"]
 }

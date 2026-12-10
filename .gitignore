@@ -23,3 +23,5 @@ __pycache__/
 /dist/
 /python/build/
 /python/quire.egg-info/
+/python/LICENSE-*
+/python/THIRD_PARTY_NOTICES
