@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Quire</title>
-<meta name="description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.5 MB of WebAssembly. See how version 1.34.2 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
+<meta name="description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.6 MB of WebAssembly. See how version 1.34.2 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
 <meta name="color-scheme" content="light dark">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Quire">
-<meta property="og:description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.5 MB of WebAssembly. See how version 1.34.2 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
+<meta property="og:description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.6 MB of WebAssembly. See how version 1.34.2 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -45,7 +45,7 @@
     <div class="stage" id="stage">
       <div class="intro" id="intro">
         <h1>PDFs,<br>rebuilt from scratch.</h1>
-        <p class="lede">A PDF engine written in Rust. It runs in the browser as 2.5&nbsp;MB of WebAssembly.</p>
+        <p class="lede">A PDF engine written in Rust. It runs in the browser as 2.6&nbsp;MB of WebAssembly.</p>
         <div class="cta">
           <a class="btn primary" href="docs.html">Get started</a>
           <a class="btn ghost" href="#faster">See the numbers</a>
@@ -106,9 +106,9 @@ pdf.deletePages([5]);
       <h2 class="rv" style="--i:1">Lighter where it counts on the web.</h2>
 
       <div class="size" id="size" aria-label="Download size, drawn to scale">
-        <div class="size-row"><span>Quire</span><div class="size-bar"><div class="size-fill q short" data-w="25"><span>2.5 MB</span></div></div></div>
-        <div class="size-row"><span>MuPDF</span><div class="size-bar"><div class="size-fill m" data-w="100">10.2 MB</div></div></div>
-        <p class="size-note">WebAssembly download, drawn to scale: about 4× smaller, or 0.8 MB against 3.5 MB with Brotli. MuPDF’s figure includes fonts and image decoders that Quire ships as optional packages.</p>
+        <div class="size-row"><span>Quire</span><div class="size-bar"><div class="size-fill q short" data-w="25"><span>2.6 MB</span></div></div></div>
+        <div class="size-row"><span>MuPDF</span><div class="size-bar"><div class="size-fill m" data-w="100">10.4 MB</div></div></div>
+        <p class="size-note">WebAssembly download, drawn to scale: about 4× smaller, or 0.8 MB against 3.6 MB with Brotli. MuPDF’s figure includes fonts and image decoders that Quire ships as optional packages.</p>
       </div>
 
       <div class="stats">
@@ -174,7 +174,7 @@ pdf.deletePages([5]);
         <table>
           <thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead>
           <tbody id="rows">
-            <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.5 MB and 16 ms, against 10.2 MB and 25 ms.</p></td></tr>
+            <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.6 MB and 16 ms, against 10.4 MB and 25 ms.</p></td></tr>
             <tr data-r="good"><td>Large documents</td><td><span class="tag good">Quire ahead</span></td><td><p>On scans and photos of 13 to 258 MB, Quire takes 0.24 to 1.11× MuPDF’s time and less peak memory. MuPDF ran out of WebAssembly memory merging and splitting the two files over 200 MB; Quire finished them.</p></td></tr>
             <tr data-r="good"><td>Merging untagged files</td><td><span class="tag good">Quire ahead</span></td><td><p>843 real files, each merged with itself: Quire takes 0.59× MuPDF’s time on the typical file and 0.49× in total.</p></td></tr>
             <tr data-r="warn"><td>Merging tagged files</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>The other 372 files carry accessibility tags. Quire copies the tag structure and takes 2.2× MuPDF’s time on the typical one, enough to make it 1.4× slower in total across all 1,215 files.</p></td></tr>
