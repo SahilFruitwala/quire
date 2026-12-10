@@ -7,7 +7,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "quire"
+name = "quire-pdf"
 dynamic = ["version"]
 description = "The Quire PDF engine for Python"
 requires-python = ">=3.9"

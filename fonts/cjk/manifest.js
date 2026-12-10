@@ -1,4 +1,4 @@
-// Font files per slot (registerFont in @sahilfruitwala/quire), tried in order.
+// Font files per slot (registerFont in quire-pdf), tried in order.
 export const manifest = {
   "cjk-japanese": ["NotoSansJP-Regular.otf"],
   "cjk-korean": ["NotoSansKR-Regular.otf"],

@@ -5,7 +5,7 @@ export { manifest };
 
 /**
  * Load the CMaps as `Uint8Array[]`, ready for `registerCidMaps` from
- * @sahilfruitwala/quire. `collections` limits which are fetched.
+ * quire-pdf. `collections` limits which are fetched.
  */
 export async function loadCidMaps({ collections } = {}) {
   return Promise.all(Object.entries(manifest)

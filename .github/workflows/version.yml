@@ -96,7 +96,6 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-          scope: "@sahilfruitwala"
       # Build only (D144): tests run before the PR, with scripts/ci-local.sh.
       - name: Build WASM package (includes the 2.5 MiB size gate)
         run: scripts/build-wasm.sh
@@ -111,7 +110,7 @@ jobs:
           name: quire-npm-v${{ env.VERSION }}
           path: dist/*.tgz
       # Needs the NPM_TOKEN repository secret (an npm automation token that can
-      # publish the @sahilfruitwala scope). --provenance needs id-token: write.
+      # publish the quire-pdf packages). --provenance needs id-token: write.
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

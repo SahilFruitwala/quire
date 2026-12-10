@@ -1,8 +1,8 @@
-/** The decoders, for `registerCodecs` from @sahilfruitwala/quire. */
+/** The decoders, for `registerCodecs` from quire-pdf. */
 export interface Codecs {
   /** JBIG2 data and globals (empty if none) to `[width, height]` (u32 LE) and the page's rows, or undefined. */
   jbig2(data: Uint8Array, globals: Uint8Array): Uint8Array | undefined;
-  /** JPEG 2000 data to the encoded image (see `Codecs` in @sahilfruitwala/quire), or undefined. */
+  /** JPEG 2000 data to the encoded image (see `Codecs` in quire-pdf), or undefined. */
   jpx(data: Uint8Array, palette: boolean): Uint8Array | undefined;
   /** A WebP file to the encoded image (as `jpx`), or undefined; `max` caps the pixels' bytes. */
   webp(data: Uint8Array, max: number): Uint8Array | undefined;

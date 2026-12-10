@@ -6,7 +6,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
-- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to npm as `@sahilfruitwala/quire`.
+- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to npm as `quire-pdf`.
 
 ## What it does
 
@@ -19,7 +19,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file; `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
-| Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text and returns its quads. CJK fonts without `/ToUnicode` need Adobe's CID maps from the optional `@sahilfruitwala/quire-cmaps` (`registerCidMaps`, D107) |
+| Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text and returns its quads. CJK fonts without `/ToUnicode` need Adobe's CID maps from the optional `quire-pdf-cmaps` (`registerCidMaps`, D107) |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 
@@ -28,14 +28,14 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 ## Install
 
 ```sh
-npm install @sahilfruitwala/quire
+npm install quire-pdf
 ```
 
 ## Quick start
 
 ```js
 import { readFile, writeFile } from "node:fs/promises";
-import { Pdf } from "@sahilfruitwala/quire";
+import { Pdf } from "quire-pdf";
 
 // Open, edit, save
 const pdf = Pdf.open(await readFile("in.pdf"));
@@ -68,10 +68,10 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 | Path | What |
 |---|---|
 | `crates/core` | `quire-pdf`, the engine |
-| `crates/wasm` | `quire-pdf-wasm`, the npm binding (`@sahilfruitwala/quire`); `js/` holds the hand-written entries |
+| `crates/wasm` | `quire-pdf-wasm`, the npm binding (`quire-pdf`); `js/` holds the hand-written entries |
 | `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D148) |
 | `python` | the `quire` Python package over the C ABI (D149) |
-| `fonts` | optional substitute-font packages for rendering (`@sahilfruitwala/quire-fonts`, `-cjk`; D66) |
+| `fonts` | optional substitute-font packages for rendering (`quire-pdf-fonts`, `-cjk`; D66) |
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
 | `deny.toml` | license gate: permissive licences only |
 
@@ -80,10 +80,10 @@ const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
 `pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`) is applied with the document's default configuration (D95). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `region: [x, y, width, height]` draws only that part of the page, with exactly the pixels of the whole page there (D174). `pdf.renderPageView(page, opts)` returns the same pixels without copying them out of engine memory, valid until the next render of that `Pdf` (D159). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `RenderPool.open(bytes, { workers })` renders pages of one document on workers that stay up, each with its own copy open, and yields each page as it finishes (D173). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
-import { Pdf, registerFonts } from "@sahilfruitwala/quire";
-import { loadFonts } from "@sahilfruitwala/quire-fonts";       // Latin, symbols
+import { Pdf, registerFonts } from "quire-pdf";
+import { loadFonts } from "quire-pdf-fonts";       // Latin, symbols
 registerFonts(await loadFonts());                             // once per WASM instance
-// CJK: registerFonts(await (await import("@sahilfruitwala/quire-fonts-cjk")).loadFonts({ slots: ["cjk-japanese"] }));
+// CJK: registerFonts(await (await import("quire-pdf-fonts-cjk")).loadFonts({ slots: ["cjk-japanese"] }));
 ```
 
 The packages hold OFL fonts only: Liberation, Courier Prime, Noto. To match the original fonts more closely, register your own instead of them or ahead of them, for example system fonts, licensed Adobe fonts, or pdf.js's Foxit fonts. Accepted formats are `.ttf`, `.otf`, `.pfb`/`.pfa` and bare CFF. You decide whether each font's licence suits your product:
