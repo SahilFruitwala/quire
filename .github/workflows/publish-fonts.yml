@@ -1,4 +1,4 @@
-# Publishes the optional data packages to npm: quire-pdf-fonts,
+# Publishes the optional data packages to npm: @sahil_fruitwala/quire-pdf-fonts,
 # -fonts-cjk and -cmaps (D66, D107, D180). They are versioned on their own, in
 # fonts/*/package.json, and change rarely, so they are not part of the release
 # in version.yml. Run this by hand after bumping a package's version: each
@@ -63,6 +63,8 @@ jobs:
             if npm view "$name@$version" version >/dev/null 2>&1; then
               echo "$name@$version is already on npm; skipped."
             else
-              npm publish "./dist/$name-$version.tgz" --access public --provenance
+              # npm pack names @scope/pkg's tarball scope-pkg-version.tgz.
+              file=${name#@}
+              npm publish "./dist/${file/\//-}-$version.tgz" --access public --provenance
             fi
           done

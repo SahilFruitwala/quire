@@ -1,4 +1,4 @@
-// Public types for quire-pdf (D17).
+// Public types for @sahil_fruitwala/quire-pdf (D17).
 
 export type ErrorCode =
   | "syntax" | "xref" | "unsupported" | "encrypted" | "password" | "invalid-argument" | "internal"
@@ -740,7 +740,7 @@ export interface RenderPoolOptions extends OpenOptions {
   /** CID → Unicode maps each worker registers, as `registerCidMaps` takes them. */
   cidMaps?: (Uint8Array | ArrayBuffer)[];
   /**
-   * The URL or package name of quire-pdf-codecs: each worker
+   * The URL or package name of @sahil_fruitwala/quire-pdf-codecs: each worker
    * imports it and registers what its `loadCodecs()` resolves to.
    */
   codecs?: string | URL;
@@ -1126,13 +1126,13 @@ export type FontSlot =
 /**
  * Add a substitute font for text whose font isn't embedded: OpenType
  * (`.ttf`/`.otf`) or Type 1 (`.pfb`/`.pfa`) bytes, any font you are licensed
- * to use (`quire-pdf-fonts` is one ready-made set). A slot can
+ * to use (`@sahil_fruitwala/quire-pdf-fonts` is one ready-made set). A slot can
  * hold several fonts, tried in order. Applies to every later render in this
  * WASM instance; each worker registers its own. Throws `invalid-argument`
  * for an unknown slot or unreadable font.
  */
 export function registerFont(slot: FontSlot, data: Uint8Array | ArrayBuffer): void;
-/** `registerFont` for each entry, e.g. what `loadFonts()` from quire-pdf-fonts gives. */
+/** `registerFont` for each entry, e.g. what `loadFonts()` from @sahil_fruitwala/quire-pdf-fonts gives. */
 export function registerFonts(fonts: Partial<Record<FontSlot, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>>): void;
 /** Remove every registered substitute font. */
 export function clearFonts(): void;
@@ -1140,19 +1140,19 @@ export function clearFonts(): void;
 export function fontSlots(): FontSlot[];
 /**
  * Add a CID → Unicode CMap for an Adobe character collection, such as
- * `Adobe-Japan1-UCS2` (`quire-pdf-cmaps` ships Adobe's five).
+ * `Adobe-Japan1-UCS2` (`@sahil_fruitwala/quire-pdf-cmaps` ships Adobe's five).
  * Text in a composite font of that collection with an Identity encoding then
  * maps where the PDF's `/ToUnicode` doesn't. Applies to documents opened
  * later in this WASM instance; each worker registers its own. Returns the
  * collection (`"Adobe-Japan1"`). Throws `invalid-argument` for anything else.
  */
 export function registerCidMap(data: Uint8Array | ArrayBuffer): string;
-/** `registerCidMap` for each, e.g. what `loadCidMaps()` from quire-pdf-cmaps gives. */
+/** `registerCidMap` for each, e.g. what `loadCidMaps()` from @sahil_fruitwala/quire-pdf-cmaps gives. */
 export function registerCidMaps(maps: (Uint8Array | ArrayBuffer)[]): string[];
 /** Remove every registered CID → Unicode map. */
 export function clearCidMaps(): void;
 
-/** The decoders of quire-pdf-codecs, as its `loadCodecs()` resolves them. */
+/** The decoders of @sahil_fruitwala/quire-pdf-codecs, as its `loadCodecs()` resolves them. */
 export interface Codecs {
   /** JBIG2 data and globals (empty if none) to `[width, height]` (u32 LE) and the page's rows, or undefined. */
   jbig2(data: Uint8Array, globals: Uint8Array): Uint8Array | undefined;

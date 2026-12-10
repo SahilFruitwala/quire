@@ -4,7 +4,7 @@ import { initSync, jbig2, jpx, webp } from "./quire_codecs.js";
 
 let codecs;
 
-/** Load the codecs module once; resolves to the decoders, ready for `registerCodecs` from quire-pdf. */
+/** Load the codecs module once; resolves to the decoders, ready for `registerCodecs` from @sahil_fruitwala/quire-pdf. */
 export async function loadCodecs() {
   if (!codecs) {
     initSync({ module: readFileSync(new URL("./quire_codecs_bg.wasm", import.meta.url)) });
