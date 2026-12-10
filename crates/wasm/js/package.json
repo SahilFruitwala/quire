@@ -3,7 +3,7 @@
   "license": "MIT OR Apache-2.0",
   "version": "1.33.0",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
-  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
   "types": "./api.d.ts",
   "sideEffects": ["./node.js", "./index.js", "./dispose-polyfill.js", "./worker.js"],

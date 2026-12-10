@@ -4,7 +4,7 @@
   "description": "CJK substitute fonts for Quire rendering: Noto Sans JP, KR, SC and TC (regular)",
   "license": "OFL-1.1",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "fonts/cjk" },
-  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
   "types": "./index.d.ts",
   "sideEffects": false,

@@ -13,14 +13,6 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 
 ## Install
 
-The package is on GitHub Packages. Point the scope at that registry and authenticate with a token that has `read:packages`:
-
-```ini
-# .npmrc
-@sahilfruitwala:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
-```
-
 ```sh
 npm install @sahilfruitwala/quire
 # optional substitute fonts for rendering (see "Render")

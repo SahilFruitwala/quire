@@ -6,7 +6,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
-- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
+- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to npm as `@sahilfruitwala/quire`.
 
 ## What it does
 
@@ -27,14 +27,9 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 
 ## Install
 
-The package is published to GitHub Packages, so point the scope at that registry first:
-
 ```sh
-echo "@sahilfruitwala:registry=https://npm.pkg.github.com" >> .npmrc
 npm install @sahilfruitwala/quire
 ```
-
-You need a token with `read:packages` in your npm config to install from GitHub Packages.
 
 ## Quick start
 

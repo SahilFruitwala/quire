@@ -4,7 +4,7 @@
   "description": "Adobe's CID to Unicode CMaps for Quire text extraction from CJK fonts without /ToUnicode",
   "license": "BSD-3-Clause",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "fonts/cmaps" },
-  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
   "types": "./index.d.ts",
   "sideEffects": false,

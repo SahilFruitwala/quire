@@ -69,13 +69,14 @@ jobs:
   # Runs here rather than on the tag: a tag pushed with GITHUB_TOKEN does not
   # trigger other workflows.
   package:
-    name: Build, publish to GitHub Packages, attach to release
+    name: Build, publish to npm, attach to release
     needs: bump
     if: needs.bump.outputs.version != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       packages: write
+      id-token: write
     env:
       VERSION: ${{ needs.bump.outputs.version }}
     steps:
@@ -95,7 +96,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://npm.pkg.github.com
+          registry-url: https://registry.npmjs.org
           scope: "@sahilfruitwala"
       # Build only (D144): tests run before the PR, with scripts/ci-local.sh.
       - name: Build WASM package (includes the 2.5 MiB size gate)
@@ -110,10 +111,12 @@ jobs:
         with:
           name: quire-npm-v${{ env.VERSION }}
           path: dist/*.tgz
-      - name: Publish to GitHub Packages
+      # Needs the NPM_TOKEN repository secret (an npm automation token that can
+      # publish the @sahilfruitwala scope). --provenance needs id-token: write.
+      - name: Publish to npm
         env:
-          NODE_AUTH_TOKEN: ${{ github.token }}
-        run: for t in ./dist/*.tgz; do npm publish "$t"; done
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: for t in ./dist/*.tgz; do npm publish "$t" --access public --provenance; done
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
