@@ -4,9 +4,11 @@ A static page. No build step, no dependencies.
 
 ```
 site/
-  index.html        page markup
+  index.html        overview and comparison with MuPDF
+  docs.html         how to install and use each package
   assets/styles.css all styles (light and dark themes are CSS variables at the top)
-  assets/app.js     scroll story, counters, comparison, table filter, theme toggle
+  assets/app.js     scroll story, counters, comparison, table filter
+  assets/theme.js   theme toggle, used by both pages
   favicon.svg
   robots.txt
 ```
@@ -30,5 +32,5 @@ The only external request is the Inter font from Google Fonts. Without it the pa
 ## Notes
 
 - The theme toggle (auto, light, dark) stores the choice in `localStorage` under `quire-theme`.
-- Numbers come from a benchmark of Quire 1.25.0 against MuPDF 1.28.6 (official npm package, used as a black box) on Node 22, Linux: 1,000 real-world PDFs from the tier-C set and a synthetic 272 MB scan. The lossy and 1-bit scan rows are still from the earlier Quire 1.0.0 vs filemite run. The page lists the caveats.
+- Numbers come from the private `quire-bench` harness: Quire 1.34.2 against MuPDF 1.28.6 (official npm package, used as a black box) on Node 26, Apple M2, macOS, December 2026. The page lists the method. When updating them, change `index.html` and the `D` object in `assets/app.js` together, and the version in `docs.html`.
 - Before launch, add a canonical URL and an `og:image` to `index.html` once you know the domain.

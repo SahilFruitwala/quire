@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -15,15 +15,15 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 
 ```sh
 npm install @sahil_fruitwala/quire-pdf
-# optional substitute fonts for rendering (see "Render")
-npm install @sahil_fruitwala/quire-pdf-fonts @sahil_fruitwala/quire-pdf-fonts-cjk
-# optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
-npm install @sahil_fruitwala/quire-pdf-cmaps
 # optional image decoders: JBIG2 and JPEG 2000 (see "Render"), WebP (see "Comic books and images")
 npm install @sahil_fruitwala/quire-pdf-codecs
 ```
 
 The package is ESM only and ships its own types. There are no native dependencies.
+
+Two more optional packages are **not on npm yet** and have to be built from the repository: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
+
+Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md).
 
 ## Setup: Node and browsers
 

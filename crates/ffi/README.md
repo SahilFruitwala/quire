@@ -1,0 +1,73 @@
+# quire-ffi: the C API
+
+`libquire`, the [Quire](https://github.com/SahilFruitwala/quire) PDF engine with a C ABI. The header is [`include/quire.h`](include/quire.h); every function is documented there.
+
+## Build
+
+```sh
+cargo build --release -p quire-ffi
+```
+
+This writes the shared library (`libquire.so`, `libquire.dylib` or `quire.dll`) and the static one (`libquire.a`) to `target/release/`.
+
+```sh
+# shared
+cc app.c -Icrates/ffi/include -Ltarget/release -lquire -o app
+# static, on Linux
+cc app.c -Icrates/ffi/include target/release/libquire.a -lpthread -ldl -lm -o app
+```
+
+## Example
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include "quire.h"
+
+int main(void) {
+  FILE *f = fopen("in.pdf", "rb");
+  if (!f) return 1;
+  fseek(f, 0, SEEK_END);
+  size_t len = (size_t)ftell(f);
+  fseek(f, 0, SEEK_SET);
+  uint8_t *bytes = malloc(len);
+  if (!bytes || fread(bytes, 1, len, f) != len) return 1;
+  fclose(f);
+
+  QuireDoc *doc = NULL;
+  if (quire_open(bytes, len, NULL, &doc) != QUIRE_STATUS_OK) {
+    fprintf(stderr, "%s: %s\n", quire_last_error_code(), quire_last_error_message());
+    return 1;
+  }
+  free(bytes); /* the engine keeps its own copy */
+
+  uint32_t first[] = {1};
+  quire_rotate_pages(doc, first, 1, 90);
+
+  QuireSaveOptions opts;
+  quire_save_options_init(&opts);
+  opts.compress_level = 6;
+  QuireBuffer out = {NULL, 0};
+  if (quire_save(doc, &opts, &out) == QUIRE_STATUS_OK) {
+    FILE *o = fopen("out.pdf", "wb");
+    if (o) {
+      fwrite(out.data, 1, out.len, o);
+      fclose(o);
+    }
+    quire_buffer_free(&out);
+  }
+  quire_free(doc);
+  return 0;
+}
+```
+
+## Conventions
+
+- Pages are 1-based, in JSON results too.
+- A failed call returns a status other than `QUIRE_STATUS_OK` and sets a per-thread error code and message.
+- Free every buffer the library returns with `quire_buffer_free`, and every document with `quire_free`.
+- Fill option structs with their `_init` function before changing fields.
+
+## Test
+
+`scripts/ffi-test.sh` checks that the header is current and runs `tests/c/smoke.c` under the sanitizers.
