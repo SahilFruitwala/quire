@@ -190,4 +190,4 @@ This software is provided as is, with no warranty. Like any codec or crypto libr
 
 ### Contribution
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Quire by you, as defined in the Apache-2.0 licence, is dual licensed as above, without any additional terms or conditions.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) (it includes the clean-room rule) and report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Quire by you, as defined in the Apache-2.0 licence, is dual licensed as above, without any additional terms or conditions.
