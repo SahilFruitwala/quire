@@ -5,7 +5,7 @@ let pending;
 
 /**
  * Load the codecs module once; resolves to the decoders, ready for
- * `registerCodecs` from @sahilfruitwala/quire. `input` is where to fetch
+ * `registerCodecs` from quire-pdf. `input` is where to fetch
  * the `.wasm` from (default: next to this file).
  */
 export function loadCodecs(input) {

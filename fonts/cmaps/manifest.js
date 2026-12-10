@@ -1,4 +1,4 @@
-// Adobe's CID → Unicode CMaps (registerCidMap in @sahilfruitwala/quire), by
+// Adobe's CID → Unicode CMaps (registerCidMap in quire-pdf), by
 // character collection.
 export const manifest = {
   "Adobe-Japan1": "Adobe-Japan1-UCS2",

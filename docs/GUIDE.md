@@ -1,4 +1,4 @@
-# Using `@sahilfruitwala/quire`
+# Using `quire-pdf`
 
 A task-oriented guide to the JavaScript / TypeScript package. The complete, typed reference is [`crates/wasm/js/api.d.ts`](../crates/wasm/js/api.d.ts); your editor shows it as you type. Design rationale lives in [`DECISIONS.md`](DECISIONS.md).
 
@@ -14,13 +14,13 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 ## Install
 
 ```sh
-npm install @sahilfruitwala/quire
+npm install quire-pdf
 # optional substitute fonts for rendering (see "Render")
-npm install @sahilfruitwala/quire-fonts @sahilfruitwala/quire-fonts-cjk
+npm install quire-pdf-fonts quire-pdf-fonts-cjk
 # optional CID maps for CJK text in fonts without /ToUnicode (see "Text")
-npm install @sahilfruitwala/quire-cmaps
+npm install quire-pdf-cmaps
 # optional image decoders: JBIG2 and JPEG 2000 (see "Render"), WebP (see "Comic books and images")
-npm install @sahilfruitwala/quire-codecs
+npm install quire-pdf-codecs
 ```
 
 The package is ESM only and ships its own types. There are no native dependencies.
@@ -32,14 +32,14 @@ The core module uses WebAssembly SIMD (D158), as does the codecs module (D170). 
 **Node** loads the WASM synchronously, so there is nothing to initialise:
 
 ```js
-import { Pdf } from "@sahilfruitwala/quire";
+import { Pdf } from "quire-pdf";
 ```
 
 **Browsers and bundlers** must initialise once before any other call. `init()` is idempotent, so calling it from several places is fine:
 
 ```js
-import init, { Pdf } from "@sahilfruitwala/quire";
-import wasmUrl from "@sahilfruitwala/quire/quire_bg.wasm?url"; // Vite; use your bundler's asset syntax
+import init, { Pdf } from "quire-pdf";
+import wasmUrl from "quire-pdf/quire_bg.wasm?url"; // Vite; use your bundler's asset syntax
 
 await init(wasmUrl);   // or await init() to let the package locate the file
 const pdf = Pdf.open(bytes);
@@ -78,7 +78,7 @@ Using a `Pdf` after `free()` throws code `freed`.
 
 ```js
 import { readFile, writeFile } from "node:fs/promises";
-import { Pdf } from "@sahilfruitwala/quire";
+import { Pdf } from "quire-pdf";
 
 using pdf = Pdf.open(await readFile("in.pdf"));
 console.log(pdf.pageCount, pdf.warnings);
@@ -164,7 +164,7 @@ What survives a merge: outlines, named destinations and internal links (re-point
 One-shot form that opens, merges, saves and frees for you:
 
 ```js
-import { merge } from "@sahilfruitwala/quire";
+import { merge } from "quire-pdf";
 const { bytes, warnings } = merge([
   await readFile("a.pdf"),
   { data: await readFile("b.pdf"), pages: "1-2", password: "secret" },
@@ -178,7 +178,7 @@ After a split or extraction, add `compress: true, subsetFonts: true` to `save()`
 `Pdf.open` also opens comic book archives and images (#143, D145). It tells the format from the bytes: anything with `%PDF-` in its first 1024 bytes is a PDF, a ZIP is a CBZ, a TAR is a CBT, and JPEG, PNG, BMP, GIF, TIFF and WebP files are images. `detectFormat(bytes)` says which it will use, and `format` forces one.
 
 ```js
-import { Pdf, detectFormat } from "@sahilfruitwala/quire";
+import { Pdf, detectFormat } from "quire-pdf";
 
 using comic = Pdf.open(await readFile("vol1.cbz"));    // a page per image
 using scan = Pdf.open(await readFile("fax.tif"));      // a page per TIFF image
@@ -189,7 +189,7 @@ await writeFile("vol1.pdf", comic.save());
 
 Pages are sized as `fromImages` sizes them (the image at its resolution, 96 dpi when it states none). Archive members are taken in name order with case ignored and numbers compared as numbers (`p2` before `p10`); only image files count, and hidden files and `__MACOSX` are skipped. A member that isn't a readable image is skipped with warning `unreadable-image` (an error with `strict`). A GIF or animated WebP gives its first frame. The result is an ordinary document: render it, extract it, edit it and save it as PDF.
 
-WebP needs the optional codecs module, which also draws JBIG2 and JPEG 2000 images: `registerCodecs(await loadCodecs())` with `loadCodecs` from `@sahilfruitwala/quire-codecs`. Without it, WebP files throw `unsupported`, and WebP pages of an archive are skipped with `unreadable-image`.
+WebP needs the optional codecs module, which also draws JBIG2 and JPEG 2000 images: `registerCodecs(await loadCodecs())` with `loadCodecs` from `quire-pdf-codecs`. Without it, WebP files throw `unsupported`, and WebP pages of an archive are skipped with `unreadable-image`.
 
 ### Images to PDF
 
@@ -204,7 +204,7 @@ const pdf = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")], {
 await writeFile("album.pdf", pdf.save());
 
 // One-shot:
-import { imagesToPdf } from "@sahilfruitwala/quire";
+import { imagesToPdf } from "quire-pdf";
 const { bytes } = imagesToPdf(images, { pageSize: "letter" });
 ```
 
@@ -233,7 +233,7 @@ const { bytes, fit, step } = pdf.saveToTarget(1_000_000);
 pdf.save({ compress: true, trimVectors: true });
 
 // One-shot, from bytes
-import { compress, compressAsync, compressToTarget } from "@sahilfruitwala/quire";
+import { compress, compressAsync, compressToTarget } from "quire-pdf";
 const { bytes, warnings } = compress(input, { images: true, subsetFonts: true, trimVectors: true });
 const small = compressToTarget(input, 500_000, { grayscale: true });
 ```
@@ -365,7 +365,7 @@ Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `
 ### Draw
 
 ```js
-import { Drawing } from "@sahilfruitwala/quire";
+import { Drawing } from "quire-pdf";
 
 const d = new Drawing()
   .fillColor([0.95, 0.95, 1]).strokeColor([0, 0, 0.6]).lineWidth(1.5)
@@ -407,7 +407,7 @@ Rects are displayed-page coordinates (top-left origin). Images that can't be dec
 PAdES B-B, or B-T with a timestamp, written as an incremental update so earlier signatures stay valid. `sign()` returns the signed bytes; the `Pdf` is not modified. Quire does no networking and holds no keys: you provide the certificate and a `signer` callback.
 
 ```js
-import { Pdf, webCryptoSigner } from "@sahilfruitwala/quire";
+import { Pdf, webCryptoSigner } from "quire-pdf";
 
 const key = await crypto.subtle.importKey("pkcs8", pkcs8Der,
   { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
@@ -562,7 +562,7 @@ await writeFile("page1.jpg", jpg.data);                                    // { 
 **On workers** (D173). `RenderPool` renders pages of one document on Web Workers (`worker_threads` in Node) that stay up, each with its own copy of the document open, so several pages render at once. Results arrive as each page finishes. On 30 multi-page tier-C files at 1.5×, 4 workers that were already up rendered 2.7 times as fast as one thread. Each worker holds the whole document and its caches, so memory grows with `workers`, which defaults to one less than the cores, at most 4. Starting a pool takes about 15 ms, so for a document of a few cheap pages `Pdf` is faster.
 
 ```js
-await using pool = await RenderPool.open(bytes, { codecs: "@sahilfruitwala/quire-codecs", fonts: await loadFonts() });
+await using pool = await RenderPool.open(bytes, { codecs: "quire-pdf-codecs", fonts: await loadFonts() });
 const first = await pool.renderPage(0, { scale: 1.5 });        // as renderPage; the pixels are yours
 for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
   if (r.error) console.warn(r.page, r.error); else show(r.page, r.data);
@@ -574,7 +574,7 @@ for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
 **A viewer: a thumbnail first, then sharp tiles** (plan 3.3). Put a small render on screen at once, stretched to the page's place. When the user zooms, render only the tiles in view at the new scale, with `region` on a `RenderPool`, and draw each one over the stretched thumbnail as it arrives. Abort the tiles still waiting when the zoom changes again.
 
 ```js
-await using pool = await RenderPool.open(bytes, { codecs: "@sahilfruitwala/quire-codecs", fonts: await loadFonts() });
+await using pool = await RenderPool.open(bytes, { codecs: "quire-pdf-codecs", fonts: await loadFonts() });
 using pdf = Pdf.open(bytes);   // for page sizes only
 
 // The page's size in pixels at `scale`, as renders work it out.
@@ -627,12 +627,12 @@ Paths stay vectors, with their fills, strokes, dashes and clips, and colours sta
 **Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:
 
 ```js
-import { registerFonts } from "@sahilfruitwala/quire";
-import { loadFonts } from "@sahilfruitwala/quire-fonts";
+import { registerFonts } from "quire-pdf";
+import { loadFonts } from "quire-pdf-fonts";
 registerFonts(await loadFonts());   // once per WASM instance
 
 // CJK on demand:
-const cjk = await import("@sahilfruitwala/quire-fonts-cjk");
+const cjk = await import("quire-pdf-fonts-cjk");
 registerFonts(await cjk.loadFonts({ slots: ["cjk-japanese"] }));
 ```
 
@@ -641,8 +641,8 @@ Bring your own fonts (`.ttf`, `.otf`, `.pfb`/`.pfa`, bare CFF) with `registerFon
 **JBIG2 and JPEG 2000 images** (common in scanned and archival documents) need the optional codecs module, which keeps the main WASM within its size budget. Without it they are left blank:
 
 ```js
-import { registerCodecs } from "@sahilfruitwala/quire";
-import { loadCodecs } from "@sahilfruitwala/quire-codecs";
+import { registerCodecs } from "quire-pdf";
+import { loadCodecs } from "quire-pdf-codecs";
 registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()` undoes it
 ```
 
@@ -681,8 +681,8 @@ In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `
 **CJK fonts without `/ToUnicode`.** Japanese, Chinese and Korean PDFs often use CID fonts that carry no `/ToUnicode`, only an Adobe character collection (Adobe-Japan1, -GB1, -CNS1, -Korea1, -KR). Their text needs Adobe's CID → Unicode tables, about 1.1 MB, which ship in a separate package rather than in the WASM:
 
 ```js
-import { registerCidMaps } from "@sahilfruitwala/quire";
-import { loadCidMaps } from "@sahilfruitwala/quire-cmaps";
+import { registerCidMaps } from "quire-pdf";
+import { loadCidMaps } from "quire-pdf-cmaps";
 registerCidMaps(await loadCidMaps());   // or loadCidMaps({ collections: ["Adobe-Japan1"] })
 ```
 
@@ -708,7 +708,7 @@ Known limits: CJK text in fonts without a `/ToUnicode` map that use a predefined
 For anything the functions above don't cover, read and write the PDF's objects directly:
 
 ```js
-import { PdfName, PdfString, PdfRef } from "@sahilfruitwala/quire";
+import { PdfName, PdfString, PdfRef } from "quire-pdf";
 
 const catalog = pdf.object(pdf.catalogRef);         // a plain object, one level deep
 catalog.PageMode = PdfName.of("UseOutlines");       // names are PdfName; plain strings are text

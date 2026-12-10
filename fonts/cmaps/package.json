@@ -1,5 +1,5 @@
 {
-  "name": "@sahilfruitwala/quire-cmaps",
+  "name": "quire-pdf-cmaps",
   "version": "1.0.0",
   "description": "Adobe's CID to Unicode CMaps for Quire text extraction from CJK fonts without /ToUnicode",
   "license": "BSD-3-Clause",

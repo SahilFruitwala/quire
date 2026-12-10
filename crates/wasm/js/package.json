@@ -1,5 +1,5 @@
 {
-  "name": "@sahilfruitwala/quire",
+  "name": "quire-pdf",
   "license": "MIT OR Apache-2.0",
   "version": "1.33.1",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },

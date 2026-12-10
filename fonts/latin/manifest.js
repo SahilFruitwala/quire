@@ -1,4 +1,4 @@
-// Font files per slot (registerFont in @sahilfruitwala/quire), tried in order.
+// Font files per slot (registerFont in quire-pdf), tried in order.
 export const manifest = {
   "sans": ["LiberationSans-Regular.ttf"],
   "sans-bold": ["LiberationSans-Bold.ttf"],

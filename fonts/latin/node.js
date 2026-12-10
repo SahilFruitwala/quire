@@ -6,7 +6,7 @@ export { manifest };
 
 /**
  * Load the fonts as `{ slot: Uint8Array[] }`, ready for `registerFonts`
- * from @sahilfruitwala/quire. `slots` limits which are read.
+ * from quire-pdf. `slots` limits which are read.
  */
 export async function loadFonts({ slots } = {}) {
   const out = {};
