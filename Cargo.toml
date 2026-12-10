@@ -7,7 +7,7 @@ exclude = ["fuzz", "vendor"]
 version = "1.33.1"
 edition = "2024"
 rust-version = "1.99"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
 publish = false
 repository = "https://github.com/SahilFruitwala/quire"
 

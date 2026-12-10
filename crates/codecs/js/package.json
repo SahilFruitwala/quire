@@ -1,9 +1,10 @@
 {
   "name": "@sahilfruitwala/quire-codecs",
+  "license": "MIT OR Apache-2.0",
   "version": "1.33.1",
   "description": "Optional image decoders (JBIG2, JPEG 2000) for @sahilfruitwala/quire",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
-  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
   "types": "./index.d.ts",
   "sideEffects": false,
@@ -11,5 +12,5 @@
     ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm"]
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

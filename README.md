@@ -6,7 +6,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
-- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to GitHub Packages as `@sahilfruitwala/quire`.
+- **Semver:** the JS API follows semver (D44). Releases are tagged `vX.Y.Z` and published to npm as `@sahilfruitwala/quire`.
 
 ## What it does
 
@@ -27,14 +27,9 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 
 ## Install
 
-The package is published to GitHub Packages, so point the scope at that registry first:
-
 ```sh
-echo "@sahilfruitwala:registry=https://npm.pkg.github.com" >> .npmrc
 npm install @sahilfruitwala/quire
 ```
-
-You need a token with `read:packages` in your npm config to install from GitHub Packages.
 
 ## Quick start
 
@@ -162,7 +157,7 @@ cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
 ./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
 ./scripts/python-test.sh        # Python package tests (needs pytest)
-python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb)
+python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb); the Publish fonts workflow publishes them
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)
 (cd tests/harness && node outline.mjs)   # outline gate: read and edit vs pdf.js (D60)
@@ -179,4 +174,15 @@ Tools: Rust 1.99.1 with `wasm32-unknown-unknown` (pinned in `rust-toolchain.toml
 
 ## Licence
 
-Proprietary, all rights reserved (`UNLICENSED` in `Cargo.toml`). Bundled substitute fonts are OFL; see `THIRD_PARTY_NOTICES`.
+Licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT license ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option. Third-party code and data keep their own licences; see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES). The optional font packages are OFL-1.1 and the CMap package is BSD-3-Clause.
+
+This software is provided as is, with no warranty. Like any codec or crypto library it may implement techniques covered by third-party patents; the Apache-2.0 patent grant covers only contributors' own patents.
+
+### Contribution
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) (it includes the clean-room rule) and report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Quire by you, as defined in the Apache-2.0 licence, is dual licensed as above, without any additional terms or conditions.

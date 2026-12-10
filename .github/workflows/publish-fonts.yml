@@ -1,0 +1,69 @@
+# Publishes the optional data packages to npm: @sahilfruitwala/quire-fonts,
+# -fonts-cjk and -cmaps (D66, D107, D180). They are versioned on their own, in
+# fonts/*/package.json, and change rarely, so they are not part of the release
+# in version.yml. Run this by hand after bumping a package's version: each
+# package is published only if its version isn't on npm yet.
+name: Publish fonts
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and pack only; publish nothing
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish-fonts
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish the font and CMap packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          scope: "@sahilfruitwala"
+      - name: Cache font sources
+        uses: actions/cache@v4
+        with:
+          path: target/fonts-cache
+          key: fonts-${{ hashFiles('scripts/build-fonts.py') }}
+      # The full build, CJK included. Sources are pinned by URL and SHA-256.
+      - name: Build packages
+        run: |
+          pip install --quiet fonttools==4.60.1
+          python3 scripts/build-fonts.py
+      - name: npm pack
+        run: |
+          mkdir -p dist
+          for p in quire-fonts quire-fonts-cjk quire-cmaps; do
+            npm pack "./target/fonts/$p" --pack-destination dist
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quire-fonts-npm
+          path: dist/*.tgz
+      # Needs the NPM_TOKEN repository secret, as in version.yml.
+      - name: Publish to npm
+        if: ${{ !inputs.dry_run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for p in quire-fonts quire-fonts-cjk quire-cmaps; do
+            name=$(node -p "require('./target/fonts/$p/package.json').name")
+            version=$(node -p "require('./target/fonts/$p/package.json').version")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version is already on npm; skipped."
+            else
+              npm publish "./dist/sahilfruitwala-$p-$version.tgz" --access public --provenance
+            fi
+          done

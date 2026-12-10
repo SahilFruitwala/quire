@@ -23,7 +23,7 @@ allow = [
 ]
 
 [licenses.private]
-# Our own crates are unpublished and UNLICENSED until the package licence is decided.
+# Our own crates are MIT OR Apache-2.0 but unpublished to crates.io (publish = false).
 ignore = true
 
 [bans]

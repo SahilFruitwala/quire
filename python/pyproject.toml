@@ -11,7 +11,8 @@ name = "quire"
 dynamic = ["version"]
 description = "The Quire PDF engine for Python"
 requires-python = ">=3.9"
-license = "LicenseRef-Proprietary"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 classifiers = ["Private :: Do Not Upload"]
 
 [tool.setuptools]
