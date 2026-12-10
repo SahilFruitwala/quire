@@ -1,7 +1,7 @@
 {
   "name": "quire-pdf-codecs",
   "license": "MIT OR Apache-2.0",
-  "version": "1.34.0",
+  "version": "1.34.1",
   "description": "Optional image decoders (JBIG2, JPEG 2000) for quire-pdf",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
   "publishConfig": { "access": "public", "provenance": true },
