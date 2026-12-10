@@ -516,6 +516,8 @@ def main() -> int:
     ap.add_argument("--skip", action="append", default=[], choices=["deps", "source", "artefacts", "history"])
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--log", type=Path, metavar="FILE",
+                    help="append a timestamped result line (UTC, commit, checks run) to FILE")
     a = ap.parse_args()
 
     if a.self_test:
@@ -546,6 +548,28 @@ def main() -> int:
 
     print("\n== result")
     print(f"  {len(rep.fail)} failures, {len(rep.review)} notes")
+    if a.log:
+        import datetime
+        try:
+            c = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                               capture_output=True, text=True).stdout.strip() or "n/a"
+            dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                                   capture_output=True, text=True).stdout.strip()
+        except OSError:
+            c, dirty = "n/a", ""
+        ran = [n for n in ("deps", "source", "artefacts", "history") if n not in a.skip]
+        if a.fingerprints:
+            ran.append("fingerprints")
+        art = "artefacts-found" if any("no built artefacts" in x for x in rep.review) is False else "no-artefacts"
+        line = (f"| {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%SZ} | {c}{'+dirty' if dirty else ''} "
+                f"| {'PASS' if not rep.fail else 'FAIL'} | {len(rep.fail)} | {', '.join(ran)} | {art} |\n")
+        new = not a.log.exists()
+        with a.log.open("a") as f:
+            if new:
+                f.write("# Clean-room check log\n\nAppended by `scripts/clean-room-check.sh --log docs/CLEAN_ROOM_LOG.md`.\n\n"
+                        "| When (UTC) | Commit | Result | Failures | Checks run | Artefacts |\n|---|---|---|---|---|---|\n")
+            f.write(line)
+        print(f"  logged to {a.log}")
     return 1 if rep.fail else 0
 
 

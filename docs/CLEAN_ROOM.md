@@ -40,4 +40,5 @@ an AI session, cannot bring MuPDF code into the working context.
   separate machine who may hold the MuPDF tree runs `--make-fingerprints DIR -o mupdf.fp` (64-bit
   hashes of normalised token windows; no text can be recovered). Here, `--fingerprints mupdf.fp`
   reports Quire files that overlap, by Quire path only. Never make the file in a Quire session.
+- `--log docs/CLEAN_ROOM_LOG.md` appends a timestamped result line; the log is committed.
 - `--self-test` shows each detector fires, using fixtures that are not MuPDF.
