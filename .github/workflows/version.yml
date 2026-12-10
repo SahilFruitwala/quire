@@ -31,7 +31,12 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:
+      # If a ruleset protects master, GITHUB_TOKEN can't push the bump commit:
+      # set RELEASE_TOKEN, a fine-grained token (this repository; Contents:
+      # read and write) of an account the ruleset lets bypass it.
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
       - name: Find the merged PR's body
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,7 +69,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "chore(release): v$VERSION [skip ci]"
           git tag -a "v$VERSION" -m "v$VERSION"
-          git push origin "HEAD:${{ github.ref_name }}" "v$VERSION"
+          # The branch first: if it is refused, no tag is left behind.
+          git push origin "HEAD:${{ github.ref_name }}"
+          git push origin "v$VERSION"
 
   # Runs here rather than on the tag: a tag pushed with GITHUB_TOKEN does not
   # trigger other workflows.
