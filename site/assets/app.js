@@ -115,7 +115,7 @@
   } else fillSize();
 
   /* ---------- nav: active section ---------- */
-  var links = $$("#navlinks a"), map = {};
+  var links = $$('#navlinks a[href^="#"]'), map = {};
   links.forEach(function (a) { map[a.getAttribute("href").slice(1)] = a; });
   if ("IntersectionObserver" in window) {
     var so = new IntersectionObserver(function (entries) {
@@ -132,13 +132,13 @@
   /* ---------- interactive comparison (measured values, ms and MB) ---------- */
   var D = {
     typical: {
-      note: "Average per file over 1,000 real-world PDFs from a public web crawl, with the engine already running (merge: the first 50 files into one).",
-      ops: { extract: [5.06, 4.25], organize: [6.52, 5.24], split: [6.26, 8.76], merge: [225, 186] }, mem: null
+      note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
+      ops: { extract: [3.8, 2.2], split: [4.6, 3.8], merge: [28.6, 7.7] }, mem: null
     },
     large: {
-      note: "A 272 MB, 85-page colour scan with the engine already running. MuPDF could not merge two copies: its WebAssembly memory ran out.",
-      ops: { extract: [528, 288], organize: [1158, 536], split: [572, 470] },
-      mem: { extract: [1732, 1358], organize: [2247, 1615], split: [1639, 1392] }
+      note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+      ops: { extract: [113, 42], resave: [90, 47], compress: [113, 87] },
+      mem: { extract: [2207, 617], resave: [2124, 613], compress: [2125, 615] }
     }
   };
   var ds = "typical", op = "extract", raf = 0;
@@ -184,24 +184,6 @@
   if ("IntersectionObserver" in window && !reduce) {
     new IntersectionObserver(function (en, o) { if (en[0].isIntersecting && !started) { started = true; run(); o.disconnect(); } }, { threshold: .5 }).observe(raceBox);
   } else run();
-
-  /* ---------- theme: auto, light, dark ---------- */
-  var themeBtn = $("#theme"), modes = ["auto", "light", "dark"], names = { auto: "match system", light: "light", dark: "dark" };
-  var mode = "auto";
-  try { var saved = localStorage.getItem("quire-theme"); if (saved === "light" || saved === "dark") mode = saved; } catch (e) {}
-  function applyTheme() {
-    if (mode === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", mode);
-    var next = modes[(modes.indexOf(mode) + 1) % 3];
-    themeBtn.setAttribute("data-mode", mode);
-    themeBtn.setAttribute("title", "Theme: " + names[mode]);
-    themeBtn.setAttribute("aria-label", "Theme: " + names[mode] + ". Switch to " + names[next] + ".");
-  }
-  themeBtn.addEventListener("click", function () {
-    mode = modes[(modes.indexOf(mode) + 1) % 3];
-    try { if (mode === "auto") localStorage.removeItem("quire-theme"); else localStorage.setItem("quire-theme", mode); } catch (e) {}
-    applyTheme();
-  });
-  applyTheme();
 
   /* ---------- table filter ---------- */
   var rows = $$("#rows tr");

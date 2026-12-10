@@ -1,0 +1,94 @@
+# Quire for Python
+
+The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+. Merge, split, edit, fill, redact, compress, render and extract text. It calls the native library through `ctypes`, so there are no Python dependencies.
+
+## Install
+
+The package is **not on PyPI**. (`quire` on PyPI is an unrelated project.) Use a wheel from the [GitHub releases](https://github.com/SahilFruitwala/quire/releases), or build one:
+
+```sh
+git clone https://github.com/SahilFruitwala/quire && cd quire
+scripts/build-wheel.sh            # needs Rust; writes dist/quire_pdf-*.whl
+pip install dist/quire_pdf-*.whl
+```
+
+To work from a checkout without a wheel:
+
+```sh
+cargo build --release -p quire-ffi
+export QUIRE_LIBRARY=$PWD/target/release/libquire.so   # .dylib on macOS
+export PYTHONPATH=$PWD/python
+```
+
+## Use
+
+Page numbers are **1-based**.
+
+```python
+import quire
+
+with quire.open("in.pdf") as doc:          # a path or bytes
+    print(doc.page_count, doc.warnings)
+
+    doc.rotate([1], 90)
+    doc.delete_pages([3])
+
+    with open("out.pdf", "wb") as f:
+        f.write(doc.save(compress_level=6))
+```
+
+### Merge and extract
+
+```python
+with quire.open("a.pdf") as a, quire.open("b.pdf") as b:
+    with quire.merge([{"doc": a, "pages": "1-3"}, b], bookmarks=True) as merged:
+        data = merged.save()
+```
+
+### Compress
+
+```python
+doc.save(compress_level=9, subset_fonts=True)             # lossless
+doc.save(compress_level=6, image_quality=75, max_dpi=150) # lossy images
+result = doc.save_to_target(1_000_000)                    # {"bytes", "fit", "step", "tries"}
+```
+
+### Render and extract text
+
+```python
+png = doc.render_png(1, dpi=150)
+jpg = doc.render_jpeg(1, quality=80, width=300)
+svg = doc.render_svg(1)
+
+text = doc.text(1)
+hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
+```
+
+Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.
+
+### Forms, metadata, outline
+
+```python
+doc.fill({"name": "Ada", "agree": True})
+doc.flatten()
+
+doc.metadata = {**doc.metadata, "title": "Report"}
+doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
+```
+
+### Passwords
+
+```python
+doc = quire.open("locked.pdf", password="secret")
+doc.save(encrypt={"userPassword": "new-secret", "permissions": {"copy": False}})
+```
+
+### Errors
+
+Failures raise `quire.QuireError`, whose `code` matches the JavaScript API (`password`, `syntax`, `invalid-argument`, …).
+
+Calls release the GIL, so separate documents can be processed in parallel threads.
+
+## Licence
+
+MIT OR Apache-2.0.

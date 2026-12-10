@@ -25,6 +25,20 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 
 Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY.md`.
 
+## Packages
+
+| Package | For | Get it | Docs |
+|---|---|---|---|
+| `@sahil_fruitwala/quire-pdf` | JavaScript and TypeScript, Node and browsers | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf) | [README](crates/wasm/js/README.md), [guide](docs/GUIDE.md) |
+| `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
+| `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | not on npm yet; build from source | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
+| `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | not on npm yet; build from source | [README](fonts/cmaps/README.md) |
+| Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |
+| `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
+| `libquire` | C and anything with a C FFI | build from source | [README](crates/ffi/README.md) |
+
+How it compares with MuPDF, measured: <https://quire.simplystupidapps.com/>
+
 ## Install
 
 ```sh
@@ -43,7 +57,6 @@ pdf.rotate([1], 90);
 pdf.deletePages([3]);
 pdf.fill({ name: "Ada Lovelace", agree: true });
 await writeFile("out.pdf", pdf.save());
-pdf.free();
 
 // Merge selected pages of several documents
 const a = Pdf.open(await readFile("a.pdf"));
@@ -54,12 +67,16 @@ await writeFile("merged.pdf", merged.save());
 // Images to PDF
 const album = Pdf.fromImages([await readFile("1.jpg"), await readFile("2.png")]);
 
-// Render page 1 to pixels
-const { width, height, data } = pdf.renderPage(1, { scale: 2 });
+// Render page 1 to pixels (render and text calls count pages from 0)
+const { width, height, data } = pdf.renderPage(0, { scale: 2 });
 
 // …or to a PNG / JPEG file
-const thumb = pdf.renderPageImage(1, { type: "jpeg", width: 200, quality: 80 });
+const thumb = pdf.renderPageImage(0, { type: "jpeg", width: 200, quality: 80 });
+
+for (const doc of [pdf, a, b, merged, album]) doc.free();
 ```
+
+In browsers, call `await init()` once first; see the [guide](docs/GUIDE.md#setup-node-and-browsers).
 
 `Pdf` implements `Disposable`, so `using pdf = Pdf.open(bytes)` frees it automatically. Errors are `QuireError` with a stable `code` (`syntax`, `xref`, `password`, `encrypted`, `limit:*`, …). Non-fatal problems are collected as warnings, and `strict: true` turns them into errors. See [`docs/GUIDE.md`](docs/GUIDE.md) for every task; the full API is typed in `crates/wasm/js/api.d.ts`.
 
@@ -97,7 +114,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG or SVG or redraws pages as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, and extracts text as plain text, HTML or structured JSON, with search. Forms, annotations, redaction and encryption are still to come.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG or SVG or redraws pages as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, extracts text as plain text, HTML or structured JSON, with search, handles forms and annotations, redacts, and encrypts on save.
 
 ```c
 #include "quire.h"
@@ -125,7 +142,7 @@ Build with `cargo build --release -p quire-ffi`, then link `target/release/libqu
 
 ## Python
 
-`python/` is the `quire` package (D149): Python over `libquire` through `ctypes`, so it needs no build step of its own. Until wheels ship the library inside, build it and point `QUIRE_LIBRARY` at it (or copy it next to `quire/__init__.py`):
+`python/` is the `quire` module (D149): Python over `libquire` through `ctypes`. Install a wheel, which has the library inside, or build the library and point `QUIRE_LIBRARY` at it (see [`python/README.md`](python/README.md)):
 
 ```python
 import quire  # QUIRE_LIBRARY=target/release/libquire.so

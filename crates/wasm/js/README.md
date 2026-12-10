@@ -1,0 +1,123 @@
+# @sahil_fruitwala/quire-pdf
+
+A PDF engine written from scratch in Rust and shipped as WebAssembly. Merge, split, edit, fill, sign, redact, compress, render and extract text, in Node and in the browser, with no native dependencies.
+
+- Permissive licence (MIT OR Apache-2.0), no copyleft code in the tree
+- About 2.5 MiB of WASM (under 1 MB compressed)
+- TypeScript types included, ESM only
+- Needs WebAssembly SIMD: every current browser, and Node 16.4 or newer
+
+```sh
+npm install @sahil_fruitwala/quire-pdf
+```
+
+## Node
+
+Nothing to initialise:
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { Pdf } from "@sahil_fruitwala/quire-pdf";
+
+const pdf = Pdf.open(await readFile("in.pdf"));
+try {
+  pdf.rotate([1], 90);                              // pages are 1-based here
+  await writeFile("out.pdf", pdf.save({ compress: true }));
+} finally {
+  pdf.free();                                       // releases WASM memory
+}
+```
+
+With TypeScript 5.2+ or a runtime that has `using`, write `using pdf = Pdf.open(bytes)` and skip `free()`.
+
+## Browser and bundlers
+
+Call `init()` once before anything else:
+
+```js
+import init, { Pdf } from "@sahil_fruitwala/quire-pdf";
+import wasmUrl from "@sahil_fruitwala/quire-pdf/quire_bg.wasm?url"; // Vite syntax
+
+await init(wasmUrl);                                // or await init()
+
+const bytes = new Uint8Array(await file.arrayBuffer());
+using pdf = Pdf.open(bytes);
+const blob = new Blob([pdf.save({ compress: true })], { type: "application/pdf" });
+```
+
+Run it in a Web Worker for large files so the page stays responsive.
+
+## Page numbers
+
+| 1-based | 0-based |
+|---|---|
+| `rotate`, `deletePages`, `reorder`, `merge` page selections | `renderPage`, `pageText`, `pageInfo`, `drawText`, `redact`, `addAnnotation`, `links` |
+
+## Common tasks
+
+```js
+// Merge, with a page selection from the second file
+using merged = Pdf.merge([a, { pdf: b, pages: "2-4,9" }], { bookmarks: true });
+
+// Extract pages 5-8 (there is no separate split call)
+using part = Pdf.merge([{ pdf, pages: "5-8" }]);
+
+// Fill a form, then make the values permanent
+pdf.fill({ name: "Ada Lovelace", agree: true });
+pdf.flatten();
+
+// Compress: lossless, lossy, or to a size limit
+pdf.save({ compress: true });
+pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
+const { bytes, fit } = pdf.saveToTarget(1_000_000);
+
+// Text and search
+const text = pdf.pageText(0);
+const hits = pdf.search("annual report");          // [{ page, quads }]
+
+// Render the first page
+const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels
+const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300 });  // jpg.data
+
+// Images to PDF
+using album = Pdf.fromImages([jpegBytes, pngBytes], { pageSize: "a4", margin: 36 });
+
+// Passwords
+using locked = Pdf.open(bytes, { password: "secret" });
+locked.save({ encrypt: { userPassword: "new-secret" } });   // saves are decrypted unless you ask
+
+// Remove content for good (not just cover it)
+pdf.redact(0, [[72, 100, 300, 130]]);
+```
+
+## Errors
+
+Failures throw `QuireError` with a stable `code` (`syntax`, `xref`, `password`, `encrypted`, `unsupported`, `invalid-argument`, `limit:*`, …). Problems Quire repaired are listed in `pdf.warnings`; `Pdf.open(bytes, { strict: true })` makes them errors.
+
+## Optional extras
+
+JBIG2, JPEG 2000 and WebP images need [`@sahil_fruitwala/quire-pdf-codecs`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs), at the same version as this package:
+
+```js
+import { registerCodecs } from "@sahil_fruitwala/quire-pdf";
+import { loadCodecs } from "@sahil_fruitwala/quire-pdf-codecs";
+registerCodecs(await loadCodecs());
+```
+
+When rendering, text in fonts a PDF doesn't embed is skipped unless you supply a substitute:
+
+```js
+import { registerFont } from "@sahil_fruitwala/quire-pdf";
+registerFont("sans", await readFile("LiberationSans-Regular.ttf"));
+```
+
+## More
+
+- [Usage guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md): every task in detail
+- [API types](https://github.com/SahilFruitwala/quire/blob/master/crates/wasm/js/api.d.ts)
+- [Benchmarks against MuPDF](https://quire.simplystupidapps.com/)
+- [Source and issues](https://github.com/SahilFruitwala/quire)
+
+## Licence
+
+MIT OR Apache-2.0. Third-party notices ship in the package.

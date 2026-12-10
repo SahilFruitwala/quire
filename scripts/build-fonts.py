@@ -154,7 +154,7 @@ def package(name, src_dir, fonts, notes):
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts"):
+    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts", "README.md"):
         shutil.copy(ROOT / "fonts" / src_dir / f, out / f)
     for f in fonts:
         shutil.copy(f, out / f.name)
@@ -176,7 +176,7 @@ def cmaps():
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts"):
+    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts", "README.md"):
         shutil.copy(ROOT / "fonts/cmaps" / f, out / f)
     maps = [n for n in CMAP_SOURCES if n.endswith("-UCS2")]
     manifest = (out / "manifest.js").read_text()
