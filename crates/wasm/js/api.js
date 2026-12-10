@@ -2416,7 +2416,7 @@ export function registerFont(slot, data) {
 
 /**
  * `registerFont` for each entry of `{ slot: bytes | bytes[] }`, e.g. what
- * `loadFonts()` from quire-pdf-fonts resolves to.
+ * `loadFonts()` from @sahil_fruitwala/quire-pdf-fonts resolves to.
  */
 export function registerFonts(fonts) {
   if (fonts === null || typeof fonts !== "object") throw invalid("registerFonts takes { slot: Uint8Array | Uint8Array[] }");
@@ -2433,7 +2433,7 @@ export function fontSlots() { return call(() => JSON.parse(rawFontSlots())); }
 
 /**
  * Add a CID → Unicode CMap for an Adobe character collection (#125, D107),
- * such as `Adobe-Japan1-UCS2` from quire-pdf-cmaps. Text in
+ * such as `Adobe-Japan1-UCS2` from @sahil_fruitwala/quire-pdf-cmaps. Text in
  * a composite font of that collection with an Identity encoding and no
  * `/ToUnicode` then extracts (and draws with substitute fonts) instead of
  * giving U+FFFD. Applies to documents opened later in this WASM instance.
@@ -2444,7 +2444,7 @@ export function registerCidMap(data) {
   return call(() => rawRegisterCidMap(bytes));
 }
 
-/** `registerCidMap` for each map, e.g. what `loadCidMaps()` from quire-pdf-cmaps resolves to. */
+/** `registerCidMap` for each map, e.g. what `loadCidMaps()` from @sahil_fruitwala/quire-pdf-cmaps resolves to. */
 export function registerCidMaps(maps) {
   if (!Array.isArray(maps)) throw invalid("registerCidMaps takes an array of Uint8Array");
   return maps.map((m) => registerCidMap(m));
@@ -2454,7 +2454,7 @@ export function registerCidMaps(maps) {
 export function clearCidMaps() { call(() => rawClearCidMaps()); }
 
 /**
- * Use the image decoders of the optional quire-pdf-codecs
+ * Use the image decoders of the optional @sahil_fruitwala/quire-pdf-codecs
  * module (D68, D112, D113): what its `loadCodecs()` resolves to. Pages then
  * draw JBIG2 and JPEG 2000 images, which are otherwise left blank. Applies
  * to every later render in this WASM instance; each worker registers its
@@ -2463,7 +2463,7 @@ export function clearCidMaps() { call(() => rawClearCidMaps()); }
 export function registerCodecs(codecs) {
   guard();
   if (codecs === null || typeof codecs !== "object" || typeof codecs.jbig2 !== "function") {
-    throw invalid("registerCodecs takes what loadCodecs() from quire-pdf-codecs resolves to");
+    throw invalid("registerCodecs takes what loadCodecs() from @sahil_fruitwala/quire-pdf-codecs resolves to");
   }
   setCodecs(codecs);
   rawSetJbig2Codec(true);

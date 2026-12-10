@@ -1,4 +1,4 @@
-import type { FontSlot } from "quire-pdf";
+import type { FontSlot } from "@sahil_fruitwala/quire-pdf";
 
 /** Font files per slot, tried in order. */
 export const manifest: Partial<Record<FontSlot, string[]>>;

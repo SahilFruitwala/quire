@@ -24,7 +24,7 @@ use crate::object::{Dict, Object};
 /// CID → Unicode maps for Adobe character collections, supplied by the
 /// caller (#125, D107): Adobe's `Adobe-Japan1-UCS2`, `Adobe-GB1-UCS2`,
 /// `Adobe-CNS1-UCS2`, `Adobe-Korea1-UCS2` and `Adobe-KR-UCS2` CMaps, as
-/// the `quire-pdf-cmaps` package ships them. A composite
+/// the `@sahil_fruitwala/quire-pdf-cmaps` package ships them. A composite
 /// font in one of those collections, with an Identity encoding (CID =
 /// code), uses the map for codes its `/ToUnicode` doesn't cover. Quire
 /// bundles none (they are about 1.1 MB).

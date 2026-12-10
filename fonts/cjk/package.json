@@ -1,5 +1,5 @@
 {
-  "name": "quire-pdf-fonts-cjk",
+  "name": "@sahil_fruitwala/quire-pdf-fonts-cjk",
   "version": "1.0.0",
   "description": "CJK substitute fonts for Quire rendering: Noto Sans JP, KR, SC and TC (regular)",
   "license": "OFL-1.1",
