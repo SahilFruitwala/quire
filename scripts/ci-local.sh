@@ -121,6 +121,7 @@ job_rust() {
   cargo_tool cargo-deny "$CARGO_DENY_VERSION" cargo-deny
   step "rust: deny"
   cargo deny check
+  python3 scripts/gen-licenses.py --check
   cargo_tool cbindgen "$CBINDGEN_VERSION" cbindgen
   step "rust: C ABI"
   scripts/ffi-test.sh

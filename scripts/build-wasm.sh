@@ -21,7 +21,7 @@ wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
 wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/pkg/
-cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES crates/wasm/pkg/
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/
 
 size=$(wc -c < crates/wasm/pkg/quire_bg.wasm | tr -d ' ')
 echo "quire_bg.wasm: $size bytes"
@@ -36,5 +36,5 @@ wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_codecs \
 wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/codecs/pkg/quire_codecs_bg.wasm -o crates/codecs/pkg/quire_codecs_bg.wasm
 cp crates/codecs/js/*.js crates/codecs/js/*.d.ts crates/codecs/js/package.json crates/codecs/pkg/
-cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES crates/codecs/pkg/
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/codecs/pkg/
 echo "quire_codecs_bg.wasm: $(wc -c < crates/codecs/pkg/quire_codecs_bg.wasm | tr -d ' ') bytes"

@@ -77,12 +77,12 @@ fi
 export QUIRE_WHEEL_PLAT
 echo "platform tag: $QUIRE_WHEEL_PLAT"
 
-cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES python/
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES python/
 rm -rf python/build python/quire.egg-info
 mkdir -p dist
 "$PYTHON" -m pip wheel --quiet --no-deps --wheel-dir dist ./python
 rm -rf python/build python/quire.egg-info
-rm -f python/LICENSE-MIT python/LICENSE-APACHE python/THIRD_PARTY_NOTICES
+rm -f python/LICENSE-MIT python/LICENSE-APACHE python/THIRD_PARTY_NOTICES python/THIRD_PARTY_LICENSES
 wheel=$(ls -t dist/quire-*-py3-none-"$QUIRE_WHEEL_PLAT".whl | head -1)
 echo "built $wheel ($(wc -c < "$wheel") bytes)"
 

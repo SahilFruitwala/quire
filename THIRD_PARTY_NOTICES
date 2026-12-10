@@ -4,6 +4,10 @@ Third-party software used by Quire
 Every dependency compiled into a Quire artefact is listed here with its
 licence (docs/CLEAN_ROOM.md). Build-only tools are listed separately.
 
+The full licence and copyright text of every Rust crate compiled into an
+artefact is in THIRD_PARTY_LICENSES, generated from the build graph by
+scripts/gen-licenses.py (CI fails when it is out of date).
+
 Runtime dependencies
 --------------------
 
@@ -46,13 +50,20 @@ from pdfjs-dist 6.5.438 and written in Rust
   Copyright 2024 Mozilla Foundation
   License: Apache-2.0 (full text below)
 
-wasm-bindgen 0.2.130 (crates/wasm)
+wasm-bindgen 0.2.130, wasm-bindgen-shared (crates/wasm), with unicode-ident 1.0
+((MIT OR Apache-2.0) AND Unicode-3.0; Unicode identifier tables)
   https://github.com/wasm-bindgen/wasm-bindgen
   License: MIT OR Apache-2.0
 
-miniz_oxide 0.9 (crates/core)
+miniz_oxide 0.9 (crates/core), with its dependency adler2 2.0 (0BSD OR MIT
+OR Apache-2.0)
   https://github.com/Frommi/miniz_oxide
   License: MIT OR Zlib OR Apache-2.0
+
+zlib-rs 0.6 (crates/core behind the `zlib-rs` feature, on in the WASM build;
+Flate decoding, #86)
+  https://github.com/trifectatechfoundation/zlib-rs
+  License: Zlib (Copyright (C) 2024 Trifecta Tech Foundation)
 
 aes 0.8, sha2 0.10 (crates/core, RustCrypto; decryption, D21)
   https://github.com/RustCrypto/block-ciphers
@@ -61,7 +72,8 @@ aes 0.8, sha2 0.10 (crates/core, RustCrypto; decryption, D21)
   With their RustCrypto/support dependencies: cipher, crypto-common,
   digest, block-buffer, inout, cpufeatures (MIT OR Apache-2.0);
   generic-array (MIT); typenum (MIT OR Apache-2.0); cfg-if (MIT OR
-  Apache-2.0); libc (MIT OR Apache-2.0; native targets only).
+  Apache-2.0); libc (MIT OR Apache-2.0; native targets only); getrandom 0.3 (MIT OR
+  Apache-2.0; native C library only).
 
 zune-jpeg 0.5, zune-core 0.5 (crates/core; JPEG decoding, D23)
   https://github.com/etemesi254/zune-image
@@ -71,8 +83,10 @@ zune-jpeg 0.5, zune-core 0.5 (crates/core; JPEG decoding, D23)
 
 hayro-jpeg2000 0.5.0 (crates/core behind the `jpx` feature, and the optional
 codecs module crates/codecs, @sahilfruitwala/quire-codecs; JPEG 2000
-decoding, D113), built without default features (no dependencies)
+decoding, D113), built without default features, with its dependency
+  fearless_simd 1.2 (Apache-2.0 OR MIT)
   https://github.com/LaurenzV/hayro
+  https://github.com/linebender/fearless_simd
   License: MIT OR Apache-2.0
 
 image-webp 0.2.5 (crates/core behind the `webp` feature, and the optional

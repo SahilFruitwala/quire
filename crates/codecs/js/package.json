@@ -12,5 +12,5 @@
     ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES"]
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

@@ -36,6 +36,7 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny check
+      - run: python3 scripts/gen-licenses.py --check
       - uses: taiki-e/install-action@v2
         with:
           tool: cbindgen@0.29.2
