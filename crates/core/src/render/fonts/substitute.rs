@@ -314,8 +314,16 @@ impl FontSet {
     }
 
     /// The address of the shared fonts: sets that share them are one set.
+    /// Every empty set is the same set, 0: each `FontSet::default()` has
+    /// its own allocation, so a caller making fresh `RenderOptions` for
+    /// each render would otherwise empty its `RenderCache` whenever the
+    /// allocator didn't happen to reuse the last one's address.
     pub(crate) fn identity(&self) -> usize {
-        Arc::as_ptr(&self.faces) as usize
+        if self.faces.is_empty() {
+            0
+        } else {
+            Arc::as_ptr(&self.faces) as usize
+        }
     }
 
     /// See the `stamp` field.
@@ -527,6 +535,15 @@ pub(crate) fn find(chain: &[Arc<Face>], u: u32) -> Option<(Path, Option<f64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fresh `RenderOptions` for each render keep the `RenderCache` (D179):
+    /// two empty sets, each with its own allocation, are one set.
+    #[test]
+    fn empty_sets_are_one_set() {
+        let (a, b) = (FontSet::new(), FontSet::default());
+        assert_eq!(a.identity(), b.identity());
+        assert_eq!(a.stamp(), b.stamp());
+    }
 
     #[test]
     fn slot_names_round_trip() {
