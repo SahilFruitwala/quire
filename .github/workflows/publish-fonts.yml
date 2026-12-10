@@ -1,5 +1,5 @@
 # Publishes the optional data packages to npm: @sahilfruitwala/quire-fonts,
-# -fonts-cjk and -cmaps (D66, D107, D179). They are versioned on their own, in
+# -fonts-cjk and -cmaps (D66, D107, D180). They are versioned on their own, in
 # fonts/*/package.json, and change rarely, so they are not part of the release
 # in version.yml. Run this by hand after bumping a package's version: each
 # package is published only if its version isn't on npm yet.

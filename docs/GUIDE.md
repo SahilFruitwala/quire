@@ -571,6 +571,43 @@ for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
 
 `renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"` or `"jpeg"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts`, `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
 
+**A viewer: a thumbnail first, then sharp tiles** (plan 3.3). Put a small render on screen at once, stretched to the page's place. When the user zooms, render only the tiles in view at the new scale, with `region` on a `RenderPool`, and draw each one over the stretched thumbnail as it arrives. Abort the tiles still waiting when the zoom changes again.
+
+```js
+await using pool = await RenderPool.open(bytes, { codecs: "@sahilfruitwala/quire-codecs", fonts: await loadFonts() });
+using pdf = Pdf.open(bytes);   // for page sizes only
+
+// The page's size in pixels at `scale`, as renders work it out.
+const side = (points, scale) => Math.max(1, Math.ceil(points * scale - 1e-6));
+
+// 1. At once: blurry, but on screen.
+const thumb = await pool.renderPage(page, { width: 300 });
+drawStretched(thumb);
+
+// 2. When zooming settles: the tiles in `view` (x, y, width, height in pixels at `scale`), sharp.
+const TILE = 512;
+let zoom;   // the latest zoom's AbortController
+async function showSharp(page, scale, view) {
+  zoom?.abort();                       // drop the previous zoom's tiles that haven't started
+  const ac = (zoom = new AbortController());
+  const info = pdf.pageInfo(page);
+  const [w, h] = [side(info.width, scale), side(info.height, scale)];
+  const tiles = [];
+  for (let y = Math.floor(view.y / TILE) * TILE; y < Math.min(view.y + view.height, h); y += TILE) {
+    for (let x = Math.floor(view.x / TILE) * TILE; x < Math.min(view.x + view.width, w); x += TILE) {
+      const region = [x, y, Math.min(TILE, w - x), Math.min(TILE, h - y)];
+      tiles.push(pool.renderPage(page, { scale, region, signal: ac.signal }).then(
+        (t) => { if (!ac.signal.aborted) drawTile(t, x, y); },
+        (e) => { if (!ac.signal.aborted) throw e; },
+      ));
+    }
+  }
+  await Promise.all(tiles);
+}
+```
+
+Tiles from one grid fit together without seams, because each is exactly that part of the whole page (see **Part of a page**). Keep the grid fixed for each scale, so panning asks for the same tiles again. That makes caching drawn tiles on your side easy, keyed by page, scale and tile. Each worker keeps its own decoded images, fonts and parsed content, and any worker may get any tile. So the first tiles of a page at a new zoom each pay for parsing it and decoding its images on their worker; later tiles and zooms reuse them. For a page whose whole render at the new scale is cheap, one `renderPage` without `region` can beat several tiles.
+
 PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
 
 **SVG, and pages redrawn as PDF** (D152). The same drawing can be written as vectors instead of pixels:
@@ -585,7 +622,7 @@ await writeFile("flat.pdf", flat.save());
 
 Paths stay vectors, with their fills, strokes, dashes and clips, and colours stay in the device family they resolved to in the PDF output (gray, RGB or CMYK; SVG is sRGB). Text becomes glyph shapes: each glyph is written once and reused, but it can't be selected or searched (extract it with `pageText` instead). Images are embedded losslessly (PNG in SVG, Flate in PDF), each once however often it's drawn, so a page of JPEG photos grows. Transparency groups, blend modes and opacity carry over. Shadings, soft masks and tiling patterns of more than 4,096 cells become images at `rasterDpi` (default 150). The PDF has each page upright at its displayed size and keeps nothing else: no fonts, annotations (their appearances are drawn unless `annotations: false`), form fields, links, outline or metadata. In Rust: `Document::render_page_svg` and `Document::pages_to_pdf` with `render::VectorOptions`.
 
-**Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images, at the size they were drawn (up to 64 MB per document), and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
+**Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images (up to 64 MB per document), reused at any size that decodes them the same way, so zooming in steps decodes an image only when it needs more of its detail (D177); each page's and form's parsed content (up to 32 MB, D178); and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 
 **Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:
 

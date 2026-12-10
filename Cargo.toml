@@ -4,7 +4,7 @@ members = ["crates/core", "crates/wasm", "crates/codecs", "crates/ffi"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "1.33.0"
+version = "1.33.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
