@@ -31,7 +31,13 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:
+      # The master ruleset requires pull requests and signed commits, so the
+      # bump commit can't be pushed with GITHUB_TOKEN. RELEASE_TOKEN is a
+      # fine-grained token (this repository; Contents: read and write) of an
+      # account that the ruleset lets bypass it (Repository admin).
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
       - name: Find the merged PR's body
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,7 +65,13 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Commit and tag
         if: env.SKIP != '1'
+        env:
+          HAS_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
         run: |
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::error::RELEASE_TOKEN is not set; the master ruleset refuses a push with GITHUB_TOKEN."
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "chore(release): v$VERSION [skip ci]"
