@@ -165,6 +165,18 @@ impl Document {
     /// (`unsupported`): viewers stop at such a stream, so a drawing after
     /// it would not show. Add an annotation instead.
     pub fn draw_annotation(&mut self, page: usize, annot: &Annotation) -> Result<()> {
+        if matches!(
+            annot.kind,
+            crate::AnnotKind::Popup { .. }
+                | crate::AnnotKind::Reply { .. }
+                | crate::AnnotKind::FileAttachment { .. }
+        ) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "pop-ups, replies and file attachments are annotations: they can't be drawn \
+                 into the page content",
+            ));
+        }
         if let Some(pg) = self.page_tree()?.pages.get(page)
             && !self.content_decodable(&pg.dict)
         {
