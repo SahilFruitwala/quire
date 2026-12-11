@@ -33,6 +33,8 @@ use crate::object::{Dict, Object};
 use crate::redact::DisplayFrame;
 use crate::sortkey::order_of;
 
+mod actual;
+mod bidi;
 pub mod html;
 pub mod search;
 
@@ -262,6 +264,8 @@ impl Document {
             fonts: Vec::new(),
             raws: Vec::new(),
             marked: Vec::new(),
+            structs: actual::page_actual(self, &page),
+            used: Vec::new(),
         };
         walk_page(self, &page, &mut |v| c.visit(self, v))?;
         let Collector { fonts, raws, .. } = c;
@@ -311,6 +315,10 @@ struct Raw {
     /// Content order.
     seq: usize,
     synthetic: bool,
+    /// Text standing in for something drawn (an image, a path) with
+    /// `/ActualText`: its box says little about where words break, so a
+    /// space goes between it and its neighbours.
+    stands_in: bool,
 }
 
 fn dot(p: (f64, f64), d: (f64, f64)) -> f64 {
@@ -379,9 +387,26 @@ struct Collector {
     height: f64,
     fonts: Vec<TextFont>,
     raws: Vec<Raw>,
-    /// Open marked-content sections: `/ActualText` and where its
-    /// characters start, or `None`.
-    marked: Vec<Option<(String, usize)>>,
+    /// Open marked-content sections: `None` unless the section has
+    /// `/ActualText`.
+    marked: Vec<Option<Marked>>,
+    /// Structure elements' `/ActualText` by the page's MCIDs.
+    structs: actual::PageActual,
+    /// Structure elements whose text a section already gave.
+    used: Vec<usize>,
+}
+
+/// A marked-content section with `/ActualText`.
+struct Marked {
+    text: String,
+    /// Where its characters start in `raws`.
+    start: usize,
+    /// What it draws (images, filled and stroked paths), in displayed-page
+    /// coordinates, for text with no glyphs of its own.
+    drawn: Option<Rect>,
+    /// Where the pen is at its start.
+    pen: (f64, f64),
+    size: f64,
 }
 
 impl Collector {
@@ -389,20 +414,99 @@ impl Collector {
         match v.op.operator() {
             b"BMC" => self.marked.push(None),
             b"BDC" => {
-                let actual = actual_text(doc, v);
-                self.marked.push(actual.map(|t| (t, self.raws.len())));
+                let m = self.begin(doc, v);
+                self.marked.push(m);
             }
             b"EMC" => {
-                if let Some(Some((text, start))) = self.marked.pop() {
-                    self.replace(text, start);
+                if let Some(Some(m)) = self.marked.pop() {
+                    self.replace(m);
                 }
             }
-            _ => {}
+            _ => {
+                if self.marked.iter().any(Option::is_some) {
+                    self.paint(doc, v);
+                }
+            }
         }
         if let Some(font) = v.font
             && !v.glyphs.is_empty()
         {
             self.glyphs(font, v);
+        }
+    }
+
+    /// A `BDC` with `/ActualText`: its own, else the text of the structure
+    /// element its `/MCID` belongs to (once per element).
+    fn begin(&mut self, doc: &Document, v: &Visit<'_>) -> Option<Marked> {
+        let props = property_list(doc, v)?;
+        let text = match props.get(b"ActualText").and_then(|o| doc.resolve(o).ok()) {
+            Some(Object::String(s)) => crate::fill::decode_text(&s.bytes),
+            _ => {
+                // MCIDs in a form XObject belong to the form's own
+                // `/StructParents`, not the page's.
+                let mcid = props.get(b"MCID").and_then(|o| doc.resolve(o).ok());
+                let (Some(Object::Integer(mcid)), None) = (mcid, v.location.form) else {
+                    return None;
+                };
+                let (group, text) = self.structs.get(*mcid)?;
+                if self.used.contains(&group) {
+                    // Another section already shows it: this one adds nothing.
+                    String::new()
+                } else {
+                    self.used.push(group);
+                    text.to_owned()
+                }
+            }
+        };
+        let t = &v.state.text;
+        let m = concat(&t.matrix, &v.state.ctm);
+        Some(Marked {
+            text,
+            start: self.raws.len(),
+            drawn: None,
+            pen: self.frame.to_display(m[4], m[5]),
+            size: (t.size * self.frame.unit).max(0.0),
+        })
+    }
+
+    /// Note what a painting operation covers, for the open sections.
+    fn paint(&mut self, doc: &Document, v: &Visit<'_>) {
+        let area = match v.op.operator() {
+            b"Do" => {
+                let is_image = match (v.op.operands().first(), v.resources) {
+                    (Some(Object::Name(n)), Some(res)) => res
+                        .get(b"XObject")
+                        .and_then(|x| doc.resolve(x).ok())
+                        .and_then(Object::as_dict)
+                        .and_then(|x| x.get(n.as_bytes()))
+                        .and_then(|x| doc.resolve(x).ok())
+                        .and_then(Object::as_dict)
+                        .is_some_and(|d| {
+                            d.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
+                        }),
+                    _ => false,
+                };
+                is_image.then(|| Rect::new(0.0, 0.0, 1.0, 1.0).transform(&v.state.ctm))
+            }
+            b"BI" => Some(Rect::new(0.0, 0.0, 1.0, 1.0).transform(&v.state.ctm)),
+            b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => v.path,
+            _ => None,
+        };
+        let Some(a) = area else { return };
+        let (x0, y0) = self.frame.to_display(a.x0, a.y0);
+        let (x1, y1) = self.frame.to_display(a.x1, a.y1);
+        let r = Rect::new(x0, y0, x1, y1);
+        if !(r.x0.is_finite() && r.x1.is_finite() && r.y0.is_finite() && r.y1.is_finite()) {
+            return;
+        }
+        for m in self.marked.iter_mut().flatten() {
+            match &mut m.drawn {
+                Some(d) => {
+                    d.include(r.x0, r.y0);
+                    d.include(r.x1, r.y1);
+                }
+                None => m.drawn = Some(r),
+            }
         }
     }
 
@@ -481,21 +585,27 @@ impl Collector {
                 vertical: font.vertical,
                 seq,
                 synthetic: false,
+                stands_in: false,
             });
         }
     }
 
-    /// Replace the characters from `start` on with `text` (`/ActualText`).
-    fn replace(&mut self, text: String, start: usize) {
-        if start >= self.raws.len() {
-            return;
-        }
-        let group = self.raws.split_off(start);
-        let text = clean(text);
-        let Some(first) = group.first() else { return };
+    /// Replace the characters since the section started with its text
+    /// (`/ActualText`); without characters, put the text where the section
+    /// drew, else at the pen.
+    fn replace(&mut self, m: Marked) {
+        let text = clean(m.text);
         if text.is_empty() {
+            self.raws.truncate(m.start);
             return;
         }
+        if m.start >= self.raws.len() {
+            self.raws.truncate(m.start);
+            self.place(text, m.drawn, m.pen, m.size);
+            return;
+        }
+        let group = self.raws.split_off(m.start);
+        let Some(first) = group.first() else { return };
         let d = first.dir;
         let n = normal(d);
         let (mut a, mut b) = (
@@ -517,6 +627,54 @@ impl Collector {
         }
         self.raws.push(merged);
     }
+
+    /// Text with no glyphs of its own: upright, over what the section drew
+    /// (as high as it is, at most as wide as the text needs), else a line
+    /// at the pen.
+    fn place(&mut self, text: String, drawn: Option<Rect>, pen: (f64, f64), size: f64) {
+        let page = Rect::new(0.0, 0.0, self.width, self.height);
+        let (a, b, size) = match drawn.and_then(|r| r.intersect(&page)) {
+            Some(r) if r.y1 - r.y0 > 0.5 => (
+                (r.x0, r.x1.max(r.x0 + 0.5)),
+                (r.y0, r.y1),
+                (r.y1 - r.y0).min(r.x1 - r.x0).max(1.0),
+            ),
+            _ => {
+                let size = if size > 0.5 { size } else { 10.0 };
+                let w = size * 0.5 * text.chars().count() as f64;
+                ((pen.0, pen.0 + w), (pen.1 - size, pen.1), size)
+            }
+        };
+        if !(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()) {
+            return;
+        }
+        let d = (1.0, 0.0);
+        let font = match self.fonts.iter().position(|f| f.name.is_empty()) {
+            Some(i) => i,
+            None => {
+                self.fonts.push(TextFont {
+                    name: "".into(),
+                    style: FontStyle::default(),
+                });
+                self.fonts.len().saturating_sub(1)
+            }
+        };
+        let seq = self.raws.len();
+        self.raws.push(Raw {
+            text,
+            quad: frame_quad(d, a, b),
+            origin: (a.0, b.1),
+            next: (a.1, b.1),
+            dir: d,
+            size,
+            font,
+            colour: 0,
+            vertical: false,
+            seq,
+            synthetic: false,
+            stands_in: true,
+        });
+    }
 }
 
 /// The text a code shows: the font's Unicode mapping, else for a simple or
@@ -534,11 +692,11 @@ fn char_text(font: &Font, code: u32) -> String {
     }
 }
 
-/// `/ActualText` of a `BDC`'s property list (inline, or named in the
-/// stream's `/Properties`).
-fn actual_text(doc: &Document, v: &Visit<'_>) -> Option<String> {
-    let props = match v.op.operands().get(1)? {
-        Object::Dict(d) => d.clone(),
+/// A `BDC`'s property list (inline, or named in the stream's
+/// `/Properties`).
+fn property_list(doc: &Document, v: &Visit<'_>) -> Option<Dict> {
+    match v.op.operands().get(1)? {
+        Object::Dict(d) => Some(d.clone()),
         Object::Name(n) => {
             let res: &Dict = v.resources?;
             let all = match doc.resolve(res.get(b"Properties")?).ok()? {
@@ -546,14 +704,10 @@ fn actual_text(doc: &Document, v: &Visit<'_>) -> Option<String> {
                 _ => return None,
             };
             match doc.resolve(all.get(n.as_bytes())?).ok()? {
-                Object::Dict(d) => d.clone(),
-                _ => return None,
+                Object::Dict(d) => Some(d.clone()),
+                _ => None,
             }
         }
-        _ => return None,
-    };
-    match doc.resolve(props.get(b"ActualText")?).ok()? {
-        Object::String(s) => Some(crate::fill::decode_text(&s.bytes)),
         _ => None,
     }
 }
@@ -951,7 +1105,7 @@ fn add_spaces(line: &mut Line) {
                 (prev.span().1, r.span().0)
             };
             let size = prev.size.max(r.size);
-            if start - end > SPACE_GAP * size {
+            if start - end > SPACE_GAP * size || prev.stands_in || r.stands_in {
                 let across = prev
                     .quad
                     .iter()
@@ -1195,6 +1349,9 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
         for r in l.chars {
             split_chars(r, opts.ligatures, &mut chars);
         }
+        if !l.vertical {
+            reading_order(&mut chars);
+        }
         let mut corners: Vec<(f64, f64)> = Vec::with_capacity(chars.len().saturating_mul(4));
         for c in &chars {
             corners.extend_from_slice(&c.quad);
@@ -1212,6 +1369,29 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
         bbox: bbox_of(&block_box),
         lines,
     }
+}
+
+/// Put a line's characters in reading order (they come in visual order,
+/// left to right), when it has right-to-left letters.
+fn reading_order(chars: &mut Vec<TextChar>) {
+    if !chars.iter().any(|c| c.c as u32 >= 0x590) {
+        return;
+    }
+    let text: Vec<char> = chars.iter().map(|c| c.c).collect();
+    if let Some(order) = bidi::logical_order(&text) {
+        let mut slots: Vec<Option<TextChar>> =
+            std::mem::take(chars).into_iter().map(Some).collect();
+        chars.extend(
+            order
+                .into_iter()
+                .filter_map(|i| slots.get_mut(i).and_then(Option::take)),
+        );
+    }
+}
+
+/// Arabic Presentation Forms-A and -B: glyph variants of letters.
+fn arabic_form(c: char) -> bool {
+    matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}')
 }
 
 /// Spell out a ligature character.
@@ -1235,6 +1415,7 @@ fn split_chars(r: Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
     let mut it = r.text.chars();
     if let (Some(c), None) = (it.next(), it.next())
         && (keep_ligatures || ligature(c).is_none())
+        && !arabic_form(c)
     {
         out.push(TextChar {
             c,
@@ -1249,9 +1430,21 @@ fn split_chars(r: Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
     }
     let mut text = String::new();
     for c in r.text.chars() {
-        match ligature(c).filter(|_| !keep_ligatures) {
-            Some(s) => text.push_str(s),
-            None => text.push(c),
+        if let Some(s) = ligature(c).filter(|_| !keep_ligatures) {
+            text.push_str(s);
+        } else if arabic_form(c)
+            && let Some(letters) = crate::saslprep::compat_decomposition(c)
+        {
+            // A presentation form (isolated, initial, medial, final, or a
+            // ligature such as lam-alef) is the letter or letters it
+            // stands for, in reading order; they sit on the page right to
+            // left, so they get their slots of the glyph's box that way.
+            // An isolated mark decomposes to a space and the mark.
+            let mut letters: Vec<char> = letters.into_iter().skip_while(|c| *c == ' ').collect();
+            letters.reverse();
+            text.extend(letters);
+        } else {
+            text.push(c);
         }
     }
     let is_mark = |c: char| matches!(c, '\u{0300}'..='\u{036F}');
