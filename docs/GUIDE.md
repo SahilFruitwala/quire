@@ -518,6 +518,8 @@ Keys come from `crypto.getRandomValues`, so every save gives different bytes. Pe
 
 Rendering is experimental. It draws paths, text, shadings, patterns, images (including inline images), transparency, and annotations and form fields as their appearance streams show them, to a pixel buffer. Text and choice fields without an appearance, or all of them when the form sets `/NeedAppearances`, are drawn from their values. Hidden and no-view annotations and pop-ups aren't drawn; `annotations: false` leaves all annotations out.
 
+Colours are converted to sRGB: CalGray, CalRGB, Lab, ICC-based spaces (through the profile, under the rendering intent set by `ri`, an ExtGState `/RI` or an image's `/Intent`; the default is relative colorimetric, D184), and Separation and DeviceN through their tint transforms. When the catalog has `/OutputIntents` with a `/DestOutputProfile`, DeviceCMYK (and DeviceGray or DeviceRGB, when the profile has that many components and isn't sRGB) is converted through it, so CMYK PDF/X pages render as their profile says. Overprint isn't simulated, and `/DefaultGray`, `/DefaultRGB` and `/DefaultCMYK` are ignored.
+
 ```js
 const page = pdf.renderPage(0, { scale: 2 });       // 72 dpi × 2
 // or { dpi: 150 }, { width: 800 }, { height: 600 }
