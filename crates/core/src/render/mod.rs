@@ -2,15 +2,16 @@
 //!
 //! The interpreter ([`interp`], #113) reads a page's content and drives a
 //! [`Device`]; [`draw::DrawDevice`] (#114) rasterises into a pixmap. This
-//! first stage draws paths: fills, strokes, clipping, device, ICC-based,
-//! Lab, Indexed colour, constant alpha, and form XObjects, plus text in
+//! first stage draws paths: fills, strokes, clipping, device, CalGray,
+//! CalRGB, ICC-based (under the rendering intent, and DeviceCMYK through
+//! the output intent's profile, D184), Lab, Indexed colour, constant alpha, and form XObjects, plus text in
 //! embedded fonts and Type 3 fonts (#115), and in fonts that aren't
 //! embedded through substitutes the caller registers in a [`FontSet`]
 //! (#116, D66), images (#117, D67; CCITT D110, and JBIG2 and JPEG 2000
 //! through [`crate::codecs::Codecs`], D112, D113), shadings and patterns (#120, D69), and transparency (#121,
 //! D78): groups, soft masks and blend modes, and annotations' appearance
-//! streams (#122, D91). Knockout groups and group colour spaces are not
-//! drawn yet.
+//! streams (#122, D91). Knockout groups, group colour spaces and overprint
+//! simulation are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -215,11 +216,12 @@ impl ImageCache {
         id: crate::object::ObjId,
         fit: Option<(f64, f64)>,
         budget: usize,
+        intent: colour::Intent,
     ) -> Option<Arc<image::Raster>> {
         self.map
             .get(&id)?
             .iter()
-            .find(|(u, _)| u.fits(fit, budget))
+            .find(|(u, _)| u.fits(fit, budget, intent))
             .map(|(_, r)| Arc::clone(r))
     }
 

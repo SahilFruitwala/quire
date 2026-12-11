@@ -94,7 +94,12 @@ fn finite(v: &[f64]) -> bool {
 
 impl Shading {
     /// Read a shading dictionary or stream. `None` when it can't be drawn.
-    pub fn parse(doc: &Document, o: &Object, res: Option<&Dict>) -> Option<Shading> {
+    pub fn parse(
+        doc: &Document,
+        o: &Object,
+        res: Option<&Dict>,
+        intent: super::colour::Intent,
+    ) -> Option<Shading> {
         let o = doc.resolve(o).ok()?;
         let (dict, stream) = match o {
             Object::Dict(d) => (d, None),
@@ -103,7 +108,7 @@ impl Shading {
         };
         let get = |k: &[u8]| dict.get(k).and_then(|o| doc.resolve(o).ok());
         let kind_no = get(b"ShadingType").and_then(number)? as i64;
-        let cs = ColourSpace::resolve(doc, dict.get(b"ColorSpace")?, res);
+        let cs = ColourSpace::resolve(doc, dict.get(b"ColorSpace")?, res).with_intent(intent);
         if matches!(cs, ColourSpace::Pattern(_)) {
             return None;
         }

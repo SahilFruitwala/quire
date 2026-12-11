@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::colour::{ColourSpace, DeviceColour};
+use super::colour::{ColourSpace, DeviceColour, Intent};
 use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
 use super::function::Function;
@@ -83,6 +83,8 @@ struct GState {
     blend: Blend,
     /// Soft mask (`/SMask` in an ExtGState, #121).
     soft: Option<Rc<Soft>>,
+    /// Rendering intent (`ri`, `/RI`, D184).
+    intent: Intent,
 }
 
 /// A soft mask set by an ExtGState (#121), drawn at device resolution
@@ -218,6 +220,45 @@ type MaskCache = Vec<((ObjId, [u64; 6]), Option<Rc<Soft>>)>;
 /// Soft masks kept at once; the list empties when full.
 const MAX_CACHED_MASKS: usize = 32;
 
+/// A device that draws nothing and keeps the shape of the fills and
+/// stencil masks painted onto it, in page space (D185).
+#[derive(Default)]
+struct Shape {
+    path: Path,
+}
+
+impl Device for Shape {
+    fn fill_path(&mut self, path: &Path, _: FillRule, ctm: &Matrix, _: &Paint) -> Result<()> {
+        self.path.segs.extend(path.transform(ctm).segs);
+        Ok(())
+    }
+    fn stroke_path(&mut self, _: &Path, _: &StrokeStyle, _: &Matrix, _: &Paint) -> Result<()> {
+        Ok(())
+    }
+    fn clip_path(&mut self, _: &Path, _: FillRule, _: &Matrix) -> Result<()> {
+        Ok(())
+    }
+    fn pop_clip(&mut self) {}
+    fn clip_stroke(&mut self, _: &Path, _: &StrokeStyle, _: &Matrix) -> Result<()> {
+        Ok(())
+    }
+    fn fill_shading(&mut self, _: &Shading, _: &Matrix, _: f64) -> Result<()> {
+        Ok(())
+    }
+    fn fill_tiles(&mut self, _: &Raster, _: &Matrix, _: f64) -> Result<()> {
+        Ok(())
+    }
+    fn fill_image(&mut self, _: &Raster, _: &Matrix, _: f64) -> Result<()> {
+        Ok(())
+    }
+    fn fill_image_mask(&mut self, mask: &Raster, ctm: &Matrix, _: &Paint) -> Result<()> {
+        if let Some(p) = image::stencil_path(mask) {
+            self.path.segs.extend(p.transform(ctm).segs);
+        }
+        Ok(())
+    }
+}
+
 /// Text objects' matrices and the clip their glyphs build.
 #[derive(Debug, Clone, Default)]
 struct TextRun {
@@ -257,6 +298,20 @@ impl GState {
             stroke_pattern: None,
             blend: Blend::Normal,
             soft: None,
+            intent: Intent::default(),
+        }
+    }
+
+    /// Change the rendering intent, for the colour spaces now set too.
+    fn set_intent(&mut self, i: Intent) {
+        if i == self.intent {
+            return;
+        }
+        self.intent = i;
+        for cs in [&mut self.fill_cs, &mut self.stroke_cs] {
+            if cs.uses_intent() {
+                Rc::make_mut(cs).set_intent(i);
+            }
         }
     }
 
@@ -632,6 +687,15 @@ impl Interp<'_> {
                         gs.style.phase = p;
                     }
                 }
+                b"ri" => {
+                    if let Some(i) = operands
+                        .first()
+                        .and_then(Object::as_name)
+                        .and_then(Intent::from_name)
+                    {
+                        gs.set_intent(i);
+                    }
+                }
                 b"gs" => {
                     if let Some(Object::Name(name)) = operands.first() {
                         let ext = res
@@ -733,7 +797,8 @@ impl Interp<'_> {
                 // Colour.
                 b"CS" | b"cs" => {
                     if let Some(o) = operands.first() {
-                        let cs = Rc::new(ColourSpace::resolve(self.doc, o, res));
+                        let cs =
+                            Rc::new(ColourSpace::resolve(self.doc, o, res).with_intent(gs.intent));
                         let init = cs.initial();
                         // A pattern space starts with no pattern (§8.6.8).
                         if op.operator() == b"CS" {
@@ -767,7 +832,9 @@ impl Interp<'_> {
                             .and_then(|r| dict_of(self.doc, r.get(b"Shading")))
                             .and_then(|d| d.get(name.as_bytes()))
                             .cloned();
-                        if let Some(sh) = o.and_then(|o| Shading::parse(self.doc, &o, res)) {
+                        if let Some(sh) =
+                            o.and_then(|o| Shading::parse(self.doc, &o, res, gs.intent))
+                        {
                             self.shade(&sh, &gs.ctm, gs.fill_alpha)?;
                         }
                     }
@@ -784,7 +851,8 @@ impl Interp<'_> {
                             .get(v.len().saturating_sub(want)..)
                             .unwrap_or(&[])
                             .to_vec();
-                        let cs = Rc::new(ColourSpace::by_components(want));
+                        let cs =
+                            Rc::new(ColourSpace::device(self.doc, want).with_intent(gs.intent));
                         if op.operator().iter().all(u8::is_ascii_uppercase) {
                             gs.stroke_cs = cs;
                             gs.stroke = v;
@@ -813,7 +881,7 @@ impl Interp<'_> {
                 b"BI" if self.hidden > 0 => {}
                 b"BI" => {
                     if let Op::InlineImage(ii) = op {
-                        self.inline_image(ii, res, gs)?;
+                        self.inline_image(ii, res, gs, depth)?;
                     }
                 }
                 // Marked content: `/OC` sections hide what they enclose
@@ -1001,8 +1069,8 @@ impl Interp<'_> {
             (4..=7).contains(&mode),
         );
         let draw = (fill || stroke || clip) && font.drawable() && size != 0.0;
-        // Type 3 glyphs don't add to the clip yet; other fonts clip even
-        // when their glyphs can't be drawn.
+        // Type 3 glyphs add the shape they paint to the clip (D185); other
+        // fonts clip even when their glyphs can't be drawn.
         if clip && !bytes.is_empty() && font.type3.is_none() {
             text.clipping = true;
         }
@@ -1065,7 +1133,15 @@ impl Interp<'_> {
                 let gm = glyph_matrix(g.origin, &text.tm);
                 if let Some(t3) = &font.type3 {
                     if fill || stroke {
-                        self.type3_glyph(t3, g.code, &gm, res, depth, gs)?;
+                        self.type3_glyph(t3, g.code, &gm, res, depth, gs, None)?;
+                    }
+                    // A clipping mode adds what the glyph paints to the
+                    // clip; one that paints no shape (a coloured image,
+                    // say) leaves it alone rather than clipping all away.
+                    if clip {
+                        let before = text.clip.segs.len();
+                        self.type3_glyph(t3, g.code, &gm, res, depth, gs, Some(&mut text.clip))?;
+                        text.clipping |= text.clip.segs.len() > before;
                     }
                 } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
                     if self.soft.is_some() && ((fill && gs.paint(false).is_some()) || stroke) {
@@ -1187,7 +1263,7 @@ impl Interp<'_> {
             Some(2) => {
                 let Some(sh) = dict
                     .get(b"Shading")
-                    .and_then(|o| Shading::parse(doc, o, res))
+                    .and_then(|o| Shading::parse(doc, o, res, gs.intent))
                 else {
                     return Ok(());
                 };
@@ -1414,7 +1490,10 @@ impl Interp<'_> {
         self.dev.fill_tiles(&raster, &cell, alpha)
     }
 
-    /// Run a Type 3 glyph procedure with glyph space mapped by `gm`.
+    /// Run a Type 3 glyph procedure with glyph space mapped by `gm`; with
+    /// `clip`, draw nothing and add the shape it paints to `clip` (page
+    /// space), for text in a clipping render mode (D185).
+    #[allow(clippy::too_many_arguments)]
     fn type3_glyph(
         &mut self,
         t3: &super::fonts::Type3,
@@ -1423,6 +1502,7 @@ impl Interp<'_> {
         res: Option<&Dict>,
         depth: usize,
         gs: &GState,
+        clip: Option<&mut Path>,
     ) -> Result<()> {
         if depth >= MAX_FORM_DEPTH {
             return Ok(());
@@ -1459,7 +1539,37 @@ impl Interp<'_> {
         if let Some(id) = id {
             self.active.insert(id);
         }
-        let r = self.run(&ops, res, inner, depth.saturating_add(1));
+        let r = match clip {
+            None => self.run(&ops, res, inner, depth.saturating_add(1)),
+            Some(out) => {
+                // The paths and stencil masks the procedure paints, in
+                // whatever colour: pattern fills too, as plain fills.
+                inner.fill_cs = Rc::new(ColourSpace::Gray);
+                inner.fill = vec![0.0];
+                inner.fill_pattern = None;
+                let mut shape = Shape::default();
+                let r = {
+                    let mut it = Interp {
+                        doc,
+                        dev: &mut shape,
+                        active: self.active.clone(),
+                        fonts: std::mem::take(&mut self.fonts),
+                        sub_fonts: self.sub_fonts,
+                        codecs: self.codecs,
+                        masks: Vec::new(),
+                        soft: None,
+                        oc: self.oc.clone(),
+                        hidden: 0,
+                        marked: Vec::new(),
+                    };
+                    let r = it.run(&ops, res, inner, depth.saturating_add(1));
+                    self.fonts = std::mem::take(&mut it.fonts);
+                    r
+                };
+                out.segs.extend(shape.path.segs);
+                r
+            }
+        };
         if let Some(id) = id {
             self.active.remove(&id);
         }
@@ -1492,6 +1602,12 @@ impl Interp<'_> {
         }
         if let Some(v) = get(b"ca").and_then(number) {
             gs.fill_alpha = v.clamp(0.0, 1.0);
+        }
+        if let Some(i) = get(b"RI")
+            .and_then(Object::as_name)
+            .and_then(Intent::from_name)
+        {
+            gs.set_intent(i);
         }
         // Blend mode: a name, or an array to take the first known one of
         // (§11.6.3).
@@ -1858,7 +1974,9 @@ impl Interp<'_> {
                 // size it would be decoded the same at (D73, plan 2.9).
                 let (fit, budget) = (self.fit(gs), self.dev.spare_bytes());
                 let id = xo.as_ref_id();
-                let cached = id.and_then(|id| self.doc.images.borrow().get(id, fit, budget));
+                let intent = image::intent_of(&s.dict, gs.intent);
+                let cached =
+                    id.and_then(|id| self.doc.images.borrow().get(id, fit, budget, intent));
                 let raster = match cached {
                     Some(r) => Some(r),
                     None => {
@@ -1876,7 +1994,7 @@ impl Interp<'_> {
                     return Ok(());
                 };
                 let layered = gs.blend != Blend::Normal && self.dev.begin_group(true);
-                let res = self.draw_image(&r, gs);
+                let res = self.draw_image(&r, gs, parent, depth);
                 if layered {
                     self.dev.end_group(gs.blend, 1.0, None);
                 }
@@ -1887,9 +2005,15 @@ impl Interp<'_> {
         }
     }
 
-    fn inline_image(&mut self, ii: &InlineImage, res: Option<&Dict>, gs: &GState) -> Result<()> {
+    fn inline_image(
+        &mut self,
+        ii: &InlineImage,
+        res: Option<&Dict>,
+        gs: &GState,
+        depth: usize,
+    ) -> Result<()> {
         match self.load_image(&ii.dict, Data::Inline(&ii.data), res, gs, &mut None) {
-            Some(r) => self.draw_image(&r, gs),
+            Some(r) => self.draw_image(&r, gs, res, depth),
             None => Ok(()),
         }
     }
@@ -1910,9 +2034,11 @@ impl Interp<'_> {
         used: &mut Option<image::Reduced>,
     ) -> Option<Raster> {
         let fit = self.fit(gs);
-        // A stencil mask in a pattern colour isn't drawn yet (#120); skip
-        // decoding it.
-        if gs.paint(false).is_none() && image::is_stencil(self.doc, dict, data) {
+        // A stencil mask that paints nothing (not a pattern) isn't decoded.
+        if gs.paint(false).is_none()
+            && gs.fill_pattern.is_none()
+            && image::is_stencil(self.doc, dict, data)
+        {
             return None;
         }
         image::load(
@@ -1924,10 +2050,17 @@ impl Interp<'_> {
             self.dev.spare_bytes(),
             self.codecs,
             used,
+            image::intent_of(dict, gs.intent),
         )
     }
 
-    fn draw_image(&mut self, r: &Raster, gs: &GState) -> Result<()> {
+    fn draw_image(
+        &mut self,
+        r: &Raster,
+        gs: &GState,
+        res: Option<&Dict>,
+        depth: usize,
+    ) -> Result<()> {
         if self.soft.is_some() {
             let mut unit = Path::default();
             unit.rect(0.0, 0.0, 1.0, 1.0);
@@ -1938,7 +2071,18 @@ impl Interp<'_> {
         if r.stencil {
             match gs.paint(false) {
                 Some(p) => self.dev.fill_image_mask(r, &gs.ctm, &p),
-                None => Ok(()),
+                // Painted in a pattern: the mask's pixels clip the pattern
+                // (§8.9.6.2, D185).
+                None => match image::stencil_path(r) {
+                    Some(shape) => self.pattern(
+                        Through::Fill(&shape, FillRule::NonZero),
+                        gs,
+                        false,
+                        res,
+                        depth,
+                    ),
+                    None => Ok(()),
+                },
             }
         } else {
             self.dev.fill_image(r, &gs.ctm, gs.fill_alpha)

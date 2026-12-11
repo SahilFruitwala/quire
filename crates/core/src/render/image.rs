@@ -13,7 +13,8 @@
 //! while it's converted, to whole multiples of that area, so a thumbnail
 //! of a scanned page holds a thumbnail-sized raster, not the scan.
 
-use super::colour::ColourSpace;
+use super::colour::{ColourSpace, Intent};
+use super::path::Path;
 use crate::codecs::Codecs;
 use crate::content::number;
 use crate::document::Document;
@@ -238,6 +239,7 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
             crate::codecs::JpxSpace::Cmyk => Some(ColourSpace::Cmyk),
             crate::codecs::JpxSpace::Icc(p) => {
                 super::icc::Profile::parse(&p).map(|profile| ColourSpace::Icc {
+                    intent: Intent::default(),
                     profile: std::sync::Arc::new(profile),
                     alt: Box::new(ColourSpace::by_components(n)),
                 })
@@ -1121,15 +1123,96 @@ pub(crate) struct Reduced {
     gh: usize,
     chans: usize,
     f: (usize, usize),
+    /// The rendering intent its colours were converted under (D184).
+    intent: Intent,
 }
 
 impl Reduced {
     /// Whether decoding at `fit` within `budget` gives the same raster.
-    pub(crate) fn fits(&self, fit: Option<(f64, f64)>, budget: usize) -> bool {
-        self.scale
-            .is_none_or(|s| jpeg_scale(self.w, self.h, fit, budget) == s)
+    pub(crate) fn fits(&self, fit: Option<(f64, f64)>, budget: usize, intent: Intent) -> bool {
+        self.intent == intent
+            && self
+                .scale
+                .is_none_or(|s| jpeg_scale(self.w, self.h, fit, budget) == s)
             && reduction(self.gw, self.gh, fit, self.chans, budget) == Some(self.f)
     }
+}
+
+/// The rendering intent an image is drawn with: its own `/Intent`
+/// (§8.9.5, Table 89), else the graphics state's.
+pub(crate) fn intent_of(dict: &Dict, current: Intent) -> Intent {
+    dict.get(b"Intent")
+        .and_then(Object::as_name)
+        .and_then(Intent::from_name)
+        .unwrap_or(current)
+}
+
+/// Most rectangles a stencil mask may be turned into for clipping.
+const MAX_STENCIL_RECTS: usize = 1 << 17;
+
+/// A stencil mask's painted pixels (coverage of 128 or more) as a path in
+/// the unit square the image is drawn into, one rectangle per run of
+/// pixels, merged with the run above it when it has the same extent; so a
+/// pattern can be painted through it (D185). `None` when the mask is
+/// malformed or would take more than [`MAX_STENCIL_RECTS`].
+pub(crate) fn stencil_path(r: &Raster) -> Option<Path> {
+    let (ew, eh) = r.extent;
+    if r.w == 0 || r.h == 0 || r.data.len() < r.w.checked_mul(r.h)? || !(ew > 0.0 && eh > 0.0) {
+        return None;
+    }
+    let mut path = Path::default();
+    let rects = std::cell::Cell::new(0usize);
+    let add = |path: &mut Path, (x0, x1, y0): (usize, usize, usize), y1: usize| {
+        let u = |x: usize| (x as f64 / ew).min(1.0);
+        let v = |y: usize| 1.0 - (y as f64 / eh).min(1.0);
+        path.rect(u(x0), v(y1), u(x1) - u(x0), v(y0) - v(y1));
+        rects.set(rects.get().saturating_add(1));
+    };
+    // Runs of the row above that are still growing: (first x, past-last x,
+    // first row).
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
+    for (y, row) in r.data.chunks_exact(r.w).take(r.h).enumerate() {
+        let mut next = Vec::new();
+        let mut j = 0;
+        let mut x = 0;
+        while x < r.w {
+            if row.get(x).is_none_or(|v| *v < 128) {
+                x = x.saturating_add(1);
+                continue;
+            }
+            let a = x;
+            while row.get(x).is_some_and(|v| *v >= 128) {
+                x = x.saturating_add(1);
+            }
+            while let Some(o) = open.get(j).filter(|o| o.0 < a) {
+                add(&mut path, *o, y);
+                j = j.saturating_add(1);
+            }
+            match open.get(j) {
+                Some(o) if o.0 == a && o.1 == x => {
+                    next.push(*o);
+                    j = j.saturating_add(1);
+                }
+                Some(o) if o.0 == a => {
+                    add(&mut path, *o, y);
+                    j = j.saturating_add(1);
+                    next.push((a, x, y));
+                }
+                _ => next.push((a, x, y)),
+            }
+        }
+        for o in open.get(j..).unwrap_or_default() {
+            add(&mut path, *o, y);
+        }
+        open = next;
+        if rects.get() > MAX_STENCIL_RECTS {
+            return None;
+        }
+    }
+    for o in &open {
+        add(&mut path, *o, r.h);
+    }
+    (rects.get() <= MAX_STENCIL_RECTS).then_some(path)
 }
 
 /// The scale a JPEG that would be reduced anyway is decoded at (D90).
@@ -1151,6 +1234,7 @@ pub(crate) fn load(
     budget: usize,
     codecs: &Codecs,
     used: &mut Option<Reduced>,
+    intent: Intent,
 ) -> Option<Raster> {
     let src = Src {
         doc,
@@ -1174,7 +1258,7 @@ pub(crate) fn load(
         None
     } else {
         src.get(b"ColorSpace", b"CS")
-            .map(|o| ColourSpace::resolve(doc, o, res))
+            .map(|o| ColourSpace::resolve(doc, o, res).with_intent(intent))
     };
     let indexed = matches!(given, Some(ColourSpace::Indexed { .. }));
     let mut smp = samples(&src, w, h, scale, indexed)?;
@@ -1189,16 +1273,18 @@ pub(crate) fn load(
     }
     // The data's own colour space (JPEG 2000) where the dictionary gives
     // none or one that doesn't fit, else by the component count.
-    let own = smp.space.take();
+    let own = smp.space.take().map(|c| c.with_intent(intent));
     let cs = if stencil {
         ColourSpace::Gray
     } else {
         match (given, smp.n) {
             (Some(cs), Some(n)) if cs.components() != n => {
-                own.unwrap_or_else(|| ColourSpace::by_components(n))
+                own.unwrap_or_else(|| ColourSpace::device(doc, n).with_intent(intent))
             }
             (Some(cs), _) => cs,
-            (None, Some(n)) => own.unwrap_or_else(|| ColourSpace::by_components(n)),
+            (None, Some(n)) => {
+                own.unwrap_or_else(|| ColourSpace::device(doc, n).with_intent(intent))
+            }
             (None, None) => return None,
         }
     };
@@ -1305,6 +1391,7 @@ pub(crate) fn load(
         gh,
         chans,
         f: (fx, fy),
+        intent,
     });
     // The image pixel of each grid column, worked out once.
     let xmap: Vec<usize> = (0..gw).map(ix).collect();
