@@ -2,6 +2,8 @@
 //! ISO 32000-2 §11.3.5 (blend functions) and §11.3.6 (the compositing
 //! formula), on premultiplied 8-bit RGBA.
 
+use super::gamut::GroupSpace;
+
 /// A blend mode (`/BM`, §11.3.5). `Compatible` reads as `Normal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Blend {
@@ -208,6 +210,50 @@ pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
         *d = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
     }
     dst[3] = (a_o * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
+/// [`composite`] in the colour space `space` of the group below (§11.3.4,
+/// D188): the colours are taken to its components, blended and composited
+/// there, in straight form (§11.3.6, with the complement terms folded in):
+/// `Cr = (1 − αs/αr)·Cb + (αs/αr)·((1 − αb)·Cs + αb·B(Cb, Cs))`, and then
+/// shown in sRGB again. Where the space makes no difference, that is for a
+/// Normal source that is opaque or a backdrop that is clear, the result is
+/// the source's own colour, which the page's projection then takes to the
+/// space, so it is [`composite`]'s.
+pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, space: &GroupSpace) {
+    let a_s = f32::from(src[3]) / 255.0 * k;
+    if a_s <= 0.0 {
+        return;
+    }
+    let a_b = f32::from(dst[3]) / 255.0;
+    if a_b <= 0.0 || (bm == Blend::Normal && a_s >= 1.0) {
+        return composite(dst, src, k, bm);
+    }
+    let straight = |px: [u8; 4], a: f32| {
+        let alpha = f32::from(px[3]);
+        if alpha <= 0.0 || a <= 0.0 {
+            return [0.0f32; 3];
+        }
+        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
+    };
+    let cs = space.to_group(straight(src, a_s));
+    let cb = space.to_group(straight(*dst, a_b));
+    let a_r = a_s + a_b - a_s * a_b;
+    let ratio = a_s / a_r;
+    let blended = if bm == Blend::Normal {
+        cs
+    } else {
+        space.blend(bm, cb, cs)
+    };
+    let mut cr = [0.0f32; 4];
+    for (((r, b), s), m) in cr.iter_mut().zip(cb).zip(cs).zip(blended) {
+        *r = (1.0 - ratio) * b + ratio * ((1.0 - a_b) * s + a_b * m);
+    }
+    let rgb = space.show(cr);
+    for (d, v) in dst.iter_mut().zip(rgb) {
+        *d = (v.clamp(0.0, 1.0) * a_r * 255.0 + 0.5) as u8;
+    }
+    dst[3] = (a_r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
 }
 
 /// `dst` moved towards `src` by `k` (0–1), channel by channel: a

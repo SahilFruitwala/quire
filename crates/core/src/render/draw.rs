@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::blend::{Blend, composite, lerp};
+use super::blend::{Blend, composite, composite_in, lerp};
+use super::gamut::GroupSpace;
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill, fill_window};
 use super::shading::{Kind, LUT_SIZE, Vertex};
@@ -83,6 +84,13 @@ struct Layer {
     below: Vec<u8>,
     rect: IRect,
     isolated: bool,
+    /// The colour space drawing into the layer blends in (D188): the
+    /// group's own `/CS` when it is isolated and has one, else the space
+    /// below.
+    space: GroupSpace,
+    /// Whether the layer is shown through `space` when it ends: it is an
+    /// isolated group with a Gray or CMYK `/CS`.
+    project: bool,
     /// Every pixel drawn into the layer so far: outside it, an isolated
     /// layer is still clear and a non-isolated one still the backdrop,
     /// and compositing either leaves the canvas as it is.
@@ -503,6 +511,11 @@ pub struct DrawDevice {
     spare: Option<Vec<u8>>,
     /// Where [`DrawDevice::spare`] may not be clear.
     spare_dirty: IRect,
+    /// The page group's colour space, where the page's content blends
+    /// (D188); RGB when it has none.
+    page_space: GroupSpace,
+    /// The pixel the canvas started as, which isn't page content.
+    backdrop: [u8; 4],
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -594,6 +607,8 @@ impl DrawDevice {
             layers: Vec::new(),
             spare: None,
             spare_dirty: IRect::default(),
+            page_space: GroupSpace::Rgb,
+            backdrop: px4,
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -653,7 +668,14 @@ impl DrawDevice {
         }
     }
 
-    /// Composite a group's layer `group` over `rect` onto the canvas.
+    /// The colour space in force: the innermost group's, else the page's.
+    fn space(&self) -> &GroupSpace {
+        self.layers.last().map_or(&self.page_space, |l| &l.space)
+    }
+
+    /// Composite a group's layer `group` over `rect` onto the canvas,
+    /// blending in `space` where it isn't RGB (D188).
+    #[allow(clippy::too_many_arguments)]
     fn composite_layer(
         &mut self,
         group: &[u8],
@@ -662,7 +684,9 @@ impl DrawDevice {
         blend: Blend,
         alpha: f32,
         mask: Option<&Rc<Mask>>,
+        space: &GroupSpace,
     ) {
+        let space = (!space.is_rgb()).then_some(space);
         let r = rect;
         let w = self.width as usize;
         let org = self.org();
@@ -687,7 +711,10 @@ impl DrawDevice {
                     None => alpha,
                 };
                 if isolated {
-                    composite(d, *s, k, blend);
+                    match space {
+                        Some(sp) => composite_in(d, *s, k, blend, sp),
+                        None => composite(d, *s, k, blend),
+                    }
                 } else if k >= 1.0 {
                     *d = *s;
                 } else {
@@ -1217,7 +1244,7 @@ impl Device for DrawDevice {
         Some([w.x0, w.y0, w.x1, w.y1])
     }
 
-    fn begin_group(&mut self, isolated: bool) -> bool {
+    fn begin_group(&mut self, isolated: bool, space: Option<&GroupSpace>) -> bool {
         let rect = self.area().intersect(&self.full()).intersect(&self.win);
         let len = self.data.len();
         if rect.is_empty() {
@@ -1253,13 +1280,29 @@ impl Device for DrawDevice {
             }
         }
         let below = std::mem::replace(&mut self.data, layer);
+        let project = isolated && space.is_some_and(|s| !s.is_rgb());
+        let space = space.unwrap_or_else(|| self.space()).clone();
         self.layers.push(Layer {
             below,
             rect,
             isolated,
+            space,
+            project,
             dirty: Dirty::default(),
         });
         true
+    }
+
+    fn page_group(&mut self, space: &GroupSpace) {
+        self.page_space = space.clone();
+    }
+
+    fn end_page_group(&mut self) {
+        let (width, backdrop) = (self.width, self.backdrop);
+        let space = self.page_space.clone();
+        for row in rect_rows(&mut self.data, IRect::new(0, 0, i32::MAX, i32::MAX), width) {
+            space.project(row, backdrop);
+        }
     }
 
     fn flattens_plain_groups(&self) -> bool {
@@ -1270,7 +1313,7 @@ impl Device for DrawDevice {
         let Some(layer) = self.layers.pop() else {
             return;
         };
-        let group = std::mem::replace(&mut self.data, layer.below);
+        let mut group = std::mem::replace(&mut self.data, layer.below);
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0) as f32
         } else {
@@ -1280,7 +1323,17 @@ impl Device for DrawDevice {
         // is: skip it.
         let drawn = layer.rect.intersect(&layer.dirty.rect());
         if alpha > 0.0 && !drawn.is_empty() {
-            self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask);
+            // An isolated group with its own Gray or CMYK space shows what
+            // it drew as that space can (D188), then composites into the
+            // space below.
+            if layer.project {
+                let to = self.to_canvas(drawn);
+                for row in rect_rows(&mut group, to, self.width) {
+                    layer.space.project(row, [0; 4]);
+                }
+            }
+            let below = self.space().clone();
+            self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask, &below);
             let mut d = Dirty::default();
             d.add(drawn);
             self.touch(d);

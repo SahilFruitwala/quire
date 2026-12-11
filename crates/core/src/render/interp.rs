@@ -25,6 +25,7 @@ use super::colour::{ColourSpace, DeviceColour, Intent};
 use super::draw::DrawDevice;
 use super::fonts::{FontSet, RenderFont};
 use super::function::Function;
+use super::gamut::GroupSpace;
 use super::image::{self, Data};
 use super::oc::OptionalContent;
 use super::path::{Path, Seg, max_scale};
@@ -356,7 +357,23 @@ pub(crate) fn run_page(
         hidden: 0,
         marked: Vec::new(),
     };
+    // A page group in a Gray or CMYK space (§11.4.7, D188).
+    let page_space = dict_of(doc, page.dict.get(b"Group"))
+        .filter(|g| {
+            g.get(b"S")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(Object::as_name)
+                == Some(b"Transparency".as_slice())
+        })
+        .and_then(|g| GroupSpace::of_group(doc, g, res))
+        .filter(|s| !s.is_rgb());
+    if let Some(s) = &page_space {
+        it.dev.page_group(s);
+    }
     let mut r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
+    if page_space.is_some() {
+        it.dev.end_page_group();
+    }
     if r.is_ok() && annotations {
         r = it.annotations(page);
     }
@@ -602,7 +619,7 @@ impl Interp<'_> {
                 _ => false,
             };
             let blend = gs.blend;
-            let layered = paints && blend != Blend::Normal && self.dev.begin_group(true);
+            let layered = paints && blend != Blend::Normal && self.dev.begin_group(true, None);
             let r = self.run_op(
                 op, res, depth, gs, stack, overflow, path, cur, start_pt, clip, text,
             );
@@ -1993,7 +2010,7 @@ impl Interp<'_> {
                 let Some(r) = raster else {
                     return Ok(());
                 };
-                let layered = gs.blend != Blend::Normal && self.dev.begin_group(true);
+                let layered = gs.blend != Blend::Normal && self.dev.begin_group(true, None);
                 let res = self.draw_image(&r, gs, parent, depth);
                 if layered {
                     self.dev.end_group(gs.blend, 1.0, None);
@@ -2226,12 +2243,18 @@ impl Interp<'_> {
                 .and_then(Object::as_name)
                 == Some(b"Transparency".as_slice())
         });
-        let isolated = group.is_some_and(|g| {
+        let flagged = group.is_some_and(|g| {
             matches!(
                 g.get(b"I").and_then(|o| doc.resolve(o).ok()),
                 Some(Object::Bool(true))
             )
-        }) || gs.blend != Blend::Normal;
+        });
+        let isolated = flagged || gs.blend != Blend::Normal;
+        // An isolated group's `/CS` is the space it blends and is shown in;
+        // a non-isolated one inherits (§11.6.6, D188).
+        let space = group
+            .filter(|_| flagged)
+            .and_then(|g| GroupSpace::of_group(doc, g, res));
         // A non-isolated group at alpha 1 in Normal blending and without a
         // soft mask composites by copying its layer back: drawn straight
         // onto the canvas, it gives the same pixels without the layer.
@@ -2244,7 +2267,7 @@ impl Interp<'_> {
         if plain {
             inner.stroke_alpha = 1.0;
         }
-        let layered = group.is_some() && !plain && self.dev.begin_group(isolated);
+        let layered = group.is_some() && !plain && self.dev.begin_group(isolated, space.as_ref());
         // The layer is composited over what the form's BBox reaches.
         let reach = self
             .dev

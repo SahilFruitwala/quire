@@ -61,6 +61,9 @@ pub(crate) struct Profile {
     /// The media white point (`wtpt`), which absolute colorimetric scales
     /// the PCS by; `None` when the profile has none.
     white: Option<[f64; 3]>,
+    /// The tables a CMYK group colour space made from this profile
+    /// (`render::gamut`, D188), on first use.
+    pub(super) gamut: super::gamut::GamutCell,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,7 +329,12 @@ impl Profile {
             }
         };
         let white = tag(b"wtpt").and_then(xyz_tag);
-        Some(Profile { n, model, white })
+        Some(Profile {
+            n,
+            model,
+            white,
+            gamut: super::gamut::GamutCell::default(),
+        })
     }
 
     /// Whether this is an sRGB profile: an RGB matrix/TRC model whose
