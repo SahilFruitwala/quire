@@ -8,8 +8,6 @@
 //! it drew as images or paths. The outermost element with one wins, since
 //! it replaces everything beneath it.
 
-use std::collections::{BTreeMap, HashMap};
-
 use crate::document::Document;
 use crate::object::{Dict, ObjId, Object};
 use crate::pagetree::Page;
@@ -22,8 +20,8 @@ const MAX_DEPTH: usize = 32;
 /// The structure `/ActualText` of one page's marked content.
 #[derive(Default)]
 pub(super) struct PageActual {
-    /// MCID to the index of its text in `texts`.
-    by_mcid: HashMap<i64, usize>,
+    /// MCID (ascending) to the index of its text in `texts`.
+    by_mcid: Vec<(i64, usize)>,
     /// Each element's text, once.
     texts: Vec<String>,
 }
@@ -31,7 +29,8 @@ pub(super) struct PageActual {
 impl PageActual {
     /// The group an MCID belongs to and its text.
     pub(super) fn get(&self, mcid: i64) -> Option<(usize, &str)> {
-        let i = *self.by_mcid.get(&mcid)?;
+        let at = self.by_mcid.binary_search_by_key(&mcid, |e| e.0).ok()?;
+        let i = self.by_mcid.get(at)?.1;
         Some((i, self.texts.get(i)?.as_str()))
     }
 }
@@ -66,27 +65,30 @@ pub(super) fn page_actual(doc: &Document, page: &Page) -> PageActual {
         return out;
     };
     // Element -> its outermost ancestor-or-self with text, memoised.
-    let mut memo: HashMap<ObjId, Option<usize>> = HashMap::new();
-    let mut group_of: BTreeMap<ObjId, usize> = BTreeMap::new();
+    let mut memo: Sorted<Option<usize>> = Vec::new();
+    let mut group_of: Sorted<usize> = Vec::new();
     for (mcid, e) in elems.iter().enumerate() {
         let Object::Ref(id) = e else { continue };
         let Some(g) = outermost(doc, *id, &mut memo, &mut group_of, &mut out.texts) else {
             continue;
         };
         if let Ok(m) = i64::try_from(mcid) {
-            out.by_mcid.insert(m, g);
+            out.by_mcid.push((m, g));
         }
     }
     out
 }
+
+/// Entries sorted by object id.
+type Sorted<T> = Vec<(ObjId, T)>;
 
 /// The group of the outermost element at or above `id` that has
 /// `/ActualText`.
 fn outermost(
     doc: &Document,
     id: ObjId,
-    memo: &mut HashMap<ObjId, Option<usize>>,
-    groups: &mut BTreeMap<ObjId, usize>,
+    memo: &mut Sorted<Option<usize>>,
+    groups: &mut Sorted<usize>,
     texts: &mut Vec<String>,
 ) -> Option<usize> {
     let mut path = Vec::new();
@@ -96,8 +98,8 @@ fn outermost(
         if path.len() >= MAX_UP {
             break;
         }
-        if let Some(m) = memo.get(&c) {
-            found = *m;
+        if let Ok(at) = memo.binary_search_by_key(&c, |e| e.0) {
+            found = memo.get(at).and_then(|e| e.1);
             break;
         }
         path.push(c);
@@ -119,15 +121,20 @@ fn outermost(
         {
             // Outermost wins: keep `best` once set above this element.
             if best.is_none() {
-                let n = texts.len();
-                let g = *groups.entry(*c).or_insert_with(|| {
-                    texts.push(t);
-                    n
-                });
-                best = Some(g);
+                best = match groups.binary_search_by_key(c, |e| e.0) {
+                    Ok(at) => groups.get(at).map(|e| e.1),
+                    Err(at) => {
+                        let n = texts.len();
+                        texts.push(t);
+                        groups.insert(at, (*c, n));
+                        Some(n)
+                    }
+                };
             }
         }
-        memo.insert(*c, best);
+        if let Err(at) = memo.binary_search_by_key(c, |e| e.0) {
+            memo.insert(at, (*c, best));
+        }
     }
     best
 }

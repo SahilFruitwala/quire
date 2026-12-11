@@ -66,8 +66,18 @@ fn class(c: char) -> Class {
             Class::Al
         }
         0x590 | 0x200E => Class::L,
-        _ if c.is_alphabetic() => Class::L,
-        _ => Class::On,
+        // Punctuation, symbols and spaces; every other character is a letter
+        // (or a digit of another script, which the rules treat alike).
+        0x20..=0x2F
+        | 0x3A..=0x40
+        | 0x5B..=0x60
+        | 0x7B..=0xBF
+        | 0xD7
+        | 0xF7
+        | 0x2000..=0x2BFF
+        | 0x3000..=0x303F
+        | 0xFF00..=0xFF0F => Class::On,
+        _ => Class::L,
     }
 }
 
