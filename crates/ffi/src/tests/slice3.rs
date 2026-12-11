@@ -79,6 +79,14 @@ fn zeroed_annot(kind: u32) -> QuireAnnotation {
         author: ptr::null(),
         contents: ptr::null(),
         date: ptr::null(),
+        line_ends: [0; 2],
+        cloud: 0,
+        parent: 0,
+        name: ptr::null(),
+        mime: ptr::null(),
+        data: ptr::null(),
+        data_len: 0,
+        flags: 0,
     }
 }
 
@@ -440,6 +448,99 @@ fn add(doc: *mut QuireDoc, a: &QuireAnnotation) -> (QuireStatus, u32) {
     // SAFETY: live handle, a valid spec and out pointer.
     let s = unsafe { quire_add_annotation(doc, 1, a, false, &raw mut id) };
     (s, id)
+}
+
+#[test]
+fn stamps_popups_replies_attachments_and_line_ends() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let approved = CString::new("Approved").unwrap();
+    let mut stamp = zeroed_annot(QUIRE_ANNOT_STAMP);
+    stamp.name = approved.as_ptr();
+    stamp.rect = [10.0, 10.0, 160.0, 40.0];
+    let (s, stamp_id) = add(doc, &stamp);
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    assert!(stamp_id > 0);
+    // A stamp takes a name or an image, not neither and not both.
+    let none = zeroed_annot(QUIRE_ANNOT_STAMP);
+    assert_eq!(add(doc, &none).0, QuireStatus::InvalidArgument);
+    let data = [1u8, 2, 3];
+    stamp.data = data.as_ptr();
+    stamp.data_len = 3;
+    assert_eq!(add(doc, &stamp).0, QuireStatus::InvalidArgument);
+    let nope = CString::new("Nope").unwrap();
+    stamp.data = ptr::null();
+    stamp.data_len = 0;
+    stamp.name = nope.as_ptr();
+    assert_eq!(add(doc, &stamp).0, QuireStatus::InvalidArgument);
+
+    let at = [200.0, 200.0];
+    let mut note = zeroed_annot(QUIRE_ANNOT_NOTE);
+    note.points = at.as_ptr();
+    note.point_count = 1;
+    let (s, note_id) = add(doc, &note);
+    assert_eq!(s, QuireStatus::Ok);
+    let mut popup = zeroed_annot(QUIRE_ANNOT_POPUP);
+    popup.parent = note_id;
+    popup.rect = [210.0, 100.0, 290.0, 190.0];
+    popup.flags = QUIRE_ANNOT_FLAG_OPEN;
+    assert_eq!(add(doc, &popup).0, QuireStatus::Ok);
+    assert_eq!(
+        add(doc, &popup).0,
+        QuireStatus::InvalidArgument,
+        "one pop-up each"
+    );
+    popup.flags = QUIRE_ANNOT_FLAG_GROUP;
+    assert_eq!(add(doc, &popup).0, QuireStatus::InvalidArgument, "bad flag");
+    let text = CString::new("agreed").unwrap();
+    let mut reply = zeroed_annot(QUIRE_ANNOT_REPLY);
+    reply.parent = note_id;
+    reply.contents = text.as_ptr();
+    reply.flags = QUIRE_ANNOT_FLAG_GROUP;
+    assert_eq!(add(doc, &reply).0, QuireStatus::Ok);
+    reply.parent = 0;
+    assert_eq!(add(doc, &reply).0, QuireStatus::InvalidArgument);
+
+    let clip_at = [20.0, 100.0];
+    let file = CString::new("hi.txt").unwrap();
+    let icon = CString::new("Paperclip").unwrap();
+    let body = b"hello";
+    let mut att = zeroed_annot(QUIRE_ANNOT_ATTACHMENT);
+    att.points = clip_at.as_ptr();
+    att.point_count = 1;
+    att.text = file.as_ptr();
+    att.name = icon.as_ptr();
+    att.data = body.as_ptr();
+    att.data_len = body.len();
+    assert_eq!(add(doc, &att).0, QuireStatus::Ok, "{:?}", last_message());
+
+    let ends = [20.0, 250.0, 120.0, 250.0];
+    let mut line = zeroed_annot(QUIRE_ANNOT_LINE);
+    line.points = ends.as_ptr();
+    line.point_count = 2;
+    line.line_ends = [QUIRE_LINE_END_OPEN_ARROW, QUIRE_LINE_END_SLASH];
+    assert_eq!(add(doc, &line).0, QuireStatus::Ok);
+    line.line_ends = [10, 0];
+    assert_eq!(add(doc, &line).0, QuireStatus::InvalidArgument);
+    let mut sq = zeroed_annot(QUIRE_ANNOT_SQUARE);
+    sq.rect = [0.0, 0.0, 50.0, 50.0];
+    sq.line_ends = [1, 0];
+    assert_eq!(add(doc, &sq).0, QuireStatus::InvalidArgument);
+    sq.line_ends = [0, 0];
+    sq.cloud = 2;
+    assert_eq!(add(doc, &sq).0, QuireStatus::Ok);
+    sq.cloud = 3;
+    assert_eq!(add(doc, &sq).0, QuireStatus::InvalidArgument);
+
+    let json = annotations(doc, 1);
+    assert!(json.contains("\"type\":\"stamp\""), "{json}");
+    assert!(json.contains("\"name\":\"Approved\""), "{json}");
+    assert!(
+        json.contains("\"lineEnds\":[\"OpenArrow\",\"Slash\"]"),
+        "{json}"
+    );
+    assert!(json.contains("\"cloud\":2"), "{json}");
+    assert!(json.contains("\"replyTo\":"), "{json}");
+    free(doc);
 }
 
 #[test]

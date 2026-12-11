@@ -3,7 +3,7 @@
 use std::ffi::c_char;
 use std::fmt::Write as _;
 
-use quire_pdf::{AnnotKind, Annotation, ObjId, Point, Rect, RedactOptions};
+use quire_pdf::{AnnotKind, Annotation, ImageFit, LineEnd, ObjId, Point, Rect, RedactOptions};
 
 use crate::{
     QuireBuffer, QuireDoc, QuireStatus, Result, bad, doc_mut, doc_ref, guard, json_num, json_str,
@@ -30,10 +30,43 @@ pub const QUIRE_ANNOT_LINE: u32 = 7;
 pub const QUIRE_ANNOT_POLYGON: u32 = 8;
 /// An open polyline.
 pub const QUIRE_ANNOT_POLYLINE: u32 = 9;
-/// Text in a box (Helvetica, wrapped).
+/// Text in a box (Helvetica, wrapped); with `points` (2 or 3) a callout.
 pub const QUIRE_ANNOT_FREETEXT: u32 = 10;
+/// A stamp in `rect`: a standard `name` ("Approved", "Draft", …), or an
+/// image (JPEG or PNG bytes in `data`).
+pub const QUIRE_ANNOT_STAMP: u32 = 11;
+/// A caret in `rect`.
+pub const QUIRE_ANNOT_CARET: u32 = 12;
+/// The pop-up of annotation `parent`, in `rect`.
+pub const QUIRE_ANNOT_POPUP: u32 = 13;
+/// A reply to annotation `parent`; its words are `contents`.
+pub const QUIRE_ANNOT_REPLY: u32 = 14;
+/// A file attachment: `data` embedded as `text`, icon `name` at the point.
+pub const QUIRE_ANNOT_ATTACHMENT: u32 = 15;
 
-const TYPES: [&str; 11] = [
+/// `flags`: a pop-up starts open.
+pub const QUIRE_ANNOT_FLAG_OPEN: u32 = 1;
+/// `flags`: a reply is grouped with its parent (`/RT /Group`).
+pub const QUIRE_ANNOT_FLAG_GROUP: u32 = 2;
+/// `flags`: a caret has the paragraph symbol.
+pub const QUIRE_ANNOT_FLAG_PARAGRAPH: u32 = 4;
+/// `flags`: an image stamp is stretched to `rect` instead of fitted.
+pub const QUIRE_ANNOT_FLAG_FILL: u32 = 8;
+
+/// `line_ends` values: none, square, circle, diamond, open arrow, closed
+/// arrow, butt, reversed open arrow, reversed closed arrow, slash.
+pub const QUIRE_LINE_END_NONE: u32 = 0;
+pub const QUIRE_LINE_END_SQUARE: u32 = 1;
+pub const QUIRE_LINE_END_CIRCLE: u32 = 2;
+pub const QUIRE_LINE_END_DIAMOND: u32 = 3;
+pub const QUIRE_LINE_END_OPEN_ARROW: u32 = 4;
+pub const QUIRE_LINE_END_CLOSED_ARROW: u32 = 5;
+pub const QUIRE_LINE_END_BUTT: u32 = 6;
+pub const QUIRE_LINE_END_ROPEN_ARROW: u32 = 7;
+pub const QUIRE_LINE_END_RCLOSED_ARROW: u32 = 8;
+pub const QUIRE_LINE_END_SLASH: u32 = 9;
+
+const TYPES: [&str; 16] = [
     "note",
     "highlight",
     "underline",
@@ -45,6 +78,11 @@ const TYPES: [&str; 11] = [
     "polygon",
     "polyline",
     "freetext",
+    "stamp",
+    "caret",
+    "popup",
+    "reply",
+    "attachment",
 ];
 
 /// A markup annotation for `quire_add_annotation` and
@@ -60,7 +98,11 @@ const TYPES: [&str; 11] = [
 ///   axis-aligned rects, `x0 y0 x1 y1` each; not both.
 /// - ink: `points` holds every stroke's points in turn, `stroke_lens` the
 ///   point count of each stroke.
-/// - square, circle, freetext: `rect`.
+/// - square, circle, freetext, stamp, caret, popup: `rect`.
+/// - freetext callout: `rect` is the text box, `points` the callout line
+///   (2 points, or 3 with a knee).
+/// - attachment: `points` holds 1 point, the icon's lower-left corner.
+/// - popup and reply: `parent` is the annotation's id (on the same page).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct QuireAnnotation {
@@ -97,6 +139,23 @@ pub struct QuireAnnotation {
     /// Modification date as a PDF date string (`D:20261204120000Z`); NULL
     /// for none.
     pub date: *const c_char,
+    /// Line, polyline: the endings at the start and end; a callout's
+    /// first. `QUIRE_LINE_END_*`, 0 for none.
+    pub line_ends: [u32; 2],
+    /// Cloudy border intensity (square, circle, polygon): 1 or 2; 0 for
+    /// none.
+    pub cloud: u32,
+    /// The annotation a pop-up or reply belongs to (its id).
+    pub parent: u32,
+    /// A stamp's standard name, an attachment's icon ("PushPin" when NULL).
+    pub name: *const c_char,
+    /// An attachment's MIME type; NULL for none.
+    pub mime: *const c_char,
+    /// An image stamp's JPEG or PNG bytes, or an attachment's file.
+    pub data: *const u8,
+    pub data_len: usize,
+    /// `QUIRE_ANNOT_FLAG_*`.
+    pub flags: u32,
 }
 
 /// `n` items of `k` numbers each from `p`.
@@ -155,8 +214,98 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
     );
     let boxed = matches!(
         k,
-        QUIRE_ANNOT_SQUARE | QUIRE_ANNOT_CIRCLE | QUIRE_ANNOT_FREETEXT
+        QUIRE_ANNOT_SQUARE
+            | QUIRE_ANNOT_CIRCLE
+            | QUIRE_ANNOT_FREETEXT
+            | QUIRE_ANNOT_STAMP
+            | QUIRE_ANNOT_CARET
+            | QUIRE_ANNOT_POPUP
     );
+    // SAFETY: per the callers' contracts.
+    let name = unsafe { opt_str(a.name, "name") }?;
+    // SAFETY: per the callers' contracts.
+    let mime = unsafe { opt_str(a.mime, "mime") }?;
+    let data: &[u8] = if a.data.is_null() {
+        only(a.data_len == 0, "data_len is for data")?;
+        &[]
+    } else {
+        // SAFETY: non-null, and the caller vouches for `data_len` bytes.
+        unsafe { std::slice::from_raw_parts(a.data, a.data_len) }
+    };
+    let flags = a.flags;
+    let flag = |bit: u32, ok: bool, what: &str| -> Result<bool> {
+        if flags & bit != 0 && !ok {
+            return Err(bad(&format!("{ty}: {what}")));
+        }
+        Ok(flags & bit != 0)
+    };
+    let known = QUIRE_ANNOT_FLAG_OPEN
+        | QUIRE_ANNOT_FLAG_GROUP
+        | QUIRE_ANNOT_FLAG_PARAGRAPH
+        | QUIRE_ANNOT_FLAG_FILL;
+    only(flags & !known == 0, "unknown flags")?;
+    let open = flag(
+        QUIRE_ANNOT_FLAG_OPEN,
+        k == QUIRE_ANNOT_POPUP,
+        "OPEN is for popup",
+    )?;
+    let group = flag(
+        QUIRE_ANNOT_FLAG_GROUP,
+        k == QUIRE_ANNOT_REPLY,
+        "GROUP is for reply",
+    )?;
+    let paragraph = flag(
+        QUIRE_ANNOT_FLAG_PARAGRAPH,
+        k == QUIRE_ANNOT_CARET,
+        "PARAGRAPH is for caret",
+    )?;
+    let fill_fit = flag(
+        QUIRE_ANNOT_FLAG_FILL,
+        k == QUIRE_ANNOT_STAMP,
+        "FILL is for image stamps",
+    )?;
+    only(
+        a.parent == 0 || matches!(k, QUIRE_ANNOT_POPUP | QUIRE_ANNOT_REPLY),
+        "parent is for popup and reply",
+    )?;
+    only(
+        mime.is_none() || k == QUIRE_ANNOT_ATTACHMENT,
+        "mime is for attachment",
+    )?;
+    only(
+        name.is_none() || matches!(k, QUIRE_ANNOT_STAMP | QUIRE_ANNOT_ATTACHMENT),
+        "name is for stamp and attachment",
+    )?;
+    only(
+        data.is_empty() || matches!(k, QUIRE_ANNOT_STAMP | QUIRE_ANNOT_ATTACHMENT),
+        "data is for stamp and attachment",
+    )?;
+    only(
+        a.cloud == 0
+            || (matches!(
+                k,
+                QUIRE_ANNOT_SQUARE | QUIRE_ANNOT_CIRCLE | QUIRE_ANNOT_POLYGON
+            ) && a.cloud <= 2),
+        "cloud is 1 or 2, for square, circle and polygon",
+    )?;
+    only(
+        a.line_ends == [0, 0]
+            || matches!(
+                k,
+                QUIRE_ANNOT_LINE | QUIRE_ANNOT_POLYLINE | QUIRE_ANNOT_FREETEXT
+            ),
+        "line_ends are for line, polyline and freetext",
+    )?;
+    let object = |id: u32| {
+        if id == 0 {
+            Err(bad(&format!("{ty} needs parent")))
+        } else {
+            Ok(ObjId {
+                num: id,
+                generation: 0,
+            })
+        }
+    };
     only(
         rects.is_empty() || markup,
         "rects are for highlight, underline and strikeout",
@@ -165,11 +314,14 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
         lens.is_empty() || k == QUIRE_ANNOT_INK,
         "stroke_lens are for ink",
     )?;
-    only(pts.is_empty() || !boxed, "takes rect, not points")?;
+    only(
+        pts.is_empty() || !boxed || k == QUIRE_ANNOT_FREETEXT,
+        "takes rect, not points",
+    )?;
     only(a.rect == [0.0; 4] || boxed, "takes points, not rect")?;
     only(
-        text.is_none() || k == QUIRE_ANNOT_FREETEXT,
-        "text is for freetext",
+        text.is_none() || matches!(k, QUIRE_ANNOT_FREETEXT | QUIRE_ANNOT_ATTACHMENT),
+        "text is for freetext and attachment",
     )?;
     only(
         a.font_size == 0.0 || k == QUIRE_ANNOT_FREETEXT,
@@ -188,6 +340,11 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
             (true, true) => Err(bad(&format!("{ty} needs quads or rects"))),
             (false, false) => Err(bad(&format!("{ty} takes quads or rects, not both"))),
         }
+    };
+    let callout = if k == QUIRE_ANNOT_FREETEXT {
+        pts.clone()
+    } else {
+        Vec::new()
     };
     let kind = match k {
         QUIRE_ANNOT_NOTE => match pts.as_slice() {
@@ -222,7 +379,7 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
         },
         QUIRE_ANNOT_POLYGON => AnnotKind::Polygon(pts),
         QUIRE_ANNOT_POLYLINE => AnnotKind::PolyLine(pts),
-        _ => AnnotKind::FreeText {
+        QUIRE_ANNOT_FREETEXT => AnnotKind::FreeText {
             rect: a.rect,
             text: text.ok_or_else(|| bad("freetext needs text"))?,
             size: if a.font_size == 0.0 {
@@ -231,8 +388,49 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
                 a.font_size
             },
         },
+        QUIRE_ANNOT_STAMP => match (name, data.is_empty()) {
+            (Some(name), true) => AnnotKind::Stamp { rect: a.rect, name },
+            (None, false) => AnnotKind::ImageStamp {
+                rect: a.rect,
+                image: data.to_vec(),
+                fit: if fill_fit {
+                    ImageFit::Fill
+                } else {
+                    ImageFit::Contain
+                },
+            },
+            _ => return Err(bad("stamp takes a name or data (an image), not both")),
+        },
+        QUIRE_ANNOT_CARET => AnnotKind::Caret {
+            rect: a.rect,
+            paragraph,
+        },
+        QUIRE_ANNOT_POPUP => AnnotKind::Popup {
+            parent: object(a.parent)?,
+            rect: a.rect,
+            open,
+        },
+        QUIRE_ANNOT_REPLY => AnnotKind::Reply {
+            to: object(a.parent)?,
+            group,
+        },
+        _ => match pts.as_slice() {
+            [p] => AnnotKind::FileAttachment {
+                at: *p,
+                file_name: text.ok_or_else(|| bad("attachment needs text (the file name)"))?,
+                data: data.to_vec(),
+                icon: name.unwrap_or_else(|| "PushPin".to_owned()),
+                mime,
+            },
+            _ => return Err(bad("attachment takes 1 point")),
+        },
     };
     let mut out = Annotation::new(kind);
+    for (e, i) in out.line_ends.iter_mut().zip(a.line_ends) {
+        *e = LineEnd::from_index(i as usize).ok_or_else(|| bad("unknown line ending"))?;
+    }
+    out.cloud = a.cloud as u8;
+    out.callout = callout;
     if a.has_color {
         out.color = a.color;
     }
@@ -487,6 +685,21 @@ fn spec_json(s: &mut String, m: &Annotation) {
             json_num(s, *size);
             "freetext"
         }
+        AnnotKind::Stamp { rect: r, name } => {
+            rect(s, r);
+            s.push_str(",\"name\":");
+            json_str(s, name);
+            "stamp"
+        }
+        AnnotKind::Caret {
+            rect: r, paragraph, ..
+        } => {
+            rect(s, r);
+            let _ = write!(s, ",\"paragraph\":{paragraph}");
+            "caret"
+        }
+        // Not read back as drawn types.
+        _ => "",
     };
     let _ = write!(s, ",\"type\":\"{ty}\",\"color\":");
     json_nums(s, &m.color);
@@ -498,6 +711,17 @@ fn spec_json(s: &mut String, m: &Annotation) {
     json_num(s, m.opacity);
     s.push_str(",\"width\":");
     json_num(s, m.width);
+    if m.line_ends.iter().any(|e| *e != LineEnd::None) {
+        let [a, b] = m.line_ends;
+        let _ = write!(s, ",\"lineEnds\":[\"{}\",\"{}\"]", a.name(), b.name());
+    }
+    if !m.callout.is_empty() {
+        s.push_str(",\"callout\":");
+        json_points(s, &m.callout);
+    }
+    if m.cloud > 0 {
+        let _ = write!(s, ",\"cloud\":{}", m.cloud);
+    }
 }
 
 /// Page `page`'s annotations (1-based) as a UTF-8 JSON array, as the JS
@@ -506,9 +730,10 @@ fn spec_json(s: &mut String, m: &Annotation) {
 /// present. Types Quire draws also carry their spec fields (`type`, the
 /// geometry as `at`, `quads`, `paths`, `rect` (which then replaces the
 /// annotation's `/Rect`, as in the JS objects), `from` and `to` or
-/// `points`, `color`, `fill`, `opacity`, `width`, and a free text's `text`
-/// and `fontSize`), in default user space as `quire_add_annotation` takes
-/// them.
+/// `points`, `color`, `fill`, `opacity`, `width`, a free text's `text`,
+/// `fontSize` and `callout`, a stamp's `name`, a caret's `paragraph`, and
+/// `lineEnds` (names) and `cloud`), in default user space as
+/// `quire_add_annotation` takes them.
 ///
 /// # Safety
 /// `doc` is a live handle; `out` is valid for writes.
@@ -538,7 +763,9 @@ pub unsafe extern "C" fn quire_annotations_json(
                 Some(
                     AnnotKind::Square(r)
                     | AnnotKind::Circle(r)
-                    | AnnotKind::FreeText { rect: r, .. },
+                    | AnnotKind::FreeText { rect: r, .. }
+                    | AnnotKind::Stamp { rect: r, .. }
+                    | AnnotKind::Caret { rect: r, .. },
                 ) => *r,
                 _ => a.rect,
             };

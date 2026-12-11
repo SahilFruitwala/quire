@@ -4,12 +4,12 @@
 //! page's own content), the redaction rects are mapped through the inverse
 //! of the image's matrix to a pixel region, and the region is painted:
 //! black for colour images, unpainted for image masks, with a soft mask
-//! made opaque over the same area so the black shows. The image is copied
+//! made opaque (or a stencil `/Mask` made painted) over the same area so
+//! the black shows. The image is copied
 //! under a new resource name, never edited in place, so other users of the
 //! same object keep the original. CCITT, JBIG2 and JPX images are decoded
 //! to plain samples first (D115, [`super::codec`]). An image that can't be
-//! decoded or painted safely (unusual colour spaces, a stencil `/Mask`, a
-//! `/Matte` soft mask, JBIG2 or JPX without a built-in decoder) is removed
+//! decoded or painted safely (unusual colour spaces, a `/Matte` soft mask, JBIG2 or JPX without a built-in decoder) is removed
 //! from the page whole.
 
 use std::collections::HashMap;
@@ -383,9 +383,16 @@ fn scale_region(r: Region, w: usize, h: usize, sw: usize, sh: usize) -> Region {
     )
 }
 
-/// A painted image XObject: the image, a painted soft mask if it has one,
-/// and an ICC profile stream for its colour space (D115).
-type Painted = (Stream, Option<Stream>, Option<Stream>);
+/// A painted image XObject: the image, a painted soft mask or stencil mask
+/// if it has one, and an ICC profile stream for its colour space (D115).
+type Painted = (Stream, Option<Cover>, Option<Stream>);
+
+/// A painted image's mask: a soft mask (`/SMask`) or a stencil (`/Mask`).
+#[derive(Clone)]
+enum Cover {
+    Soft(Stream),
+    Stencil(Stream),
+}
 
 /// A soft mask (or an image) as data the painting code reads: its
 /// dictionary and a closure for its unfiltered samples, with CCITT, JBIG2
@@ -421,9 +428,14 @@ fn icc_space(profile: &[u8], n: usize) -> Option<(Object, Stream)> {
 /// `None` to remove the image.
 fn redact_xobject(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[Rect]) -> Option<Painted> {
     let od = &s.dict;
-    if od.get(b"F").is_some()
-        || matches!(od.get(b"Mask"), Some(o) if !matches!(o, Object::Array(_)))
-    {
+    // A stencil `/Mask` is painted below, like a soft mask. Anything else
+    // that isn't a colour key can't be.
+    let stencil = match od.get(b"Mask").map(|o| doc.resolve(o)) {
+        Some(Ok(Object::Stream(ms))) => Some(ms),
+        Some(Ok(Object::Array(_))) | None => None,
+        Some(_) => return None,
+    };
+    if od.get(b"F").is_some() {
         return None;
     }
     let (dict, dec) = prepared(doc, s)?;
@@ -475,7 +487,14 @@ fn redact_xobject(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[Rect]) -> O
         &regions,
         doc.limits().max_stream_decoded,
     )?;
-    let nd = painted_dict(d, jpeg, false);
+    let mut nd = painted_dict(d, jpeg, false);
+    let alpha_in_data = dec.as_ref().is_some_and(|x| x.alpha.is_some());
+    // The soft mask wins over a stencil `/Mask` (the renderer's order,
+    // §8.9.6.1), which is then dropped: it would point at the original.
+    let has_soft = alpha_in_data || d.get(b"SMask").is_some();
+    if stencil.is_some() {
+        nd.remove(b"Mask");
+    }
     let smask = if let Some(alpha) = dec.as_ref().and_then(|x| x.alpha.as_ref()) {
         // A JPX alpha channel (/SMaskInData) as an 8-bit soft mask, opaque
         // under the rects so the paint shows.
@@ -503,21 +522,27 @@ fn redact_xobject(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[Rect]) -> O
             Object::Name(Name::from("DeviceGray")),
         );
         md.insert(Name::from("BitsPerComponent"), Object::Integer(8));
-        Some(Stream {
+        Some(Cover::Soft(Stream {
             dict: md,
             data: StreamData::Owned {
                 bytes: a,
                 encoded: false,
             },
-        })
+        }))
     } else {
         match d.get(b"SMask") {
             None => None,
             Some(o) => match doc.resolve(o).ok()? {
-                Object::Stream(sm) => Some(redact_smask(doc, sm, &regions, w, h)?),
+                Object::Stream(sm) => Some(Cover::Soft(redact_smask(doc, sm, &regions, w, h)?)),
                 _ => None,
             },
         }
+    };
+    let smask = match (smask, stencil) {
+        (None, Some(ms)) if !has_soft => {
+            Some(Cover::Stencil(redact_stencil(doc, ms, &regions, w, h)?))
+        }
+        (m, _) => m,
     };
     Some((
         Stream {
@@ -586,6 +611,60 @@ fn redact_smask(
     )?;
     Some(Stream {
         dict: painted_dict(&sd, jpeg, false),
+        data: StreamData::Owned {
+            bytes: data,
+            encoded: jpeg,
+        },
+    })
+}
+
+/// A stencil `/Mask` made painted (decoded 0) under `regions` (of its
+/// `w × h` image), so the black the image is painted with shows there.
+fn redact_stencil(
+    doc: &Document,
+    ms: &Stream,
+    regions: &[Region],
+    w: usize,
+    h: usize,
+) -> Option<Stream> {
+    // The renderer reads any stream in `/Mask` as a stencil, so this does
+    // too, with or without `/ImageMask`.
+    let mut st = ms.clone();
+    st.dict.insert(Name::from("ImageMask"), Object::Bool(true));
+    let (sd, sdec) = prepared(doc, &st)?;
+    let sk = Keys {
+        dict: &sd,
+        inline: false,
+    };
+    let (sw, sh) = (
+        int_of(doc, sd.get(b"Width"))?,
+        int_of(doc, sd.get(b"Height"))?,
+    );
+    let mut mp = paint_for(doc, &sk, None, sw, sh)?;
+    // `paint_for` gives the sample that leaves a stencil pixel unpainted;
+    // the other one paints it.
+    mp.values = vec![1u32.saturating_sub(mp.values.first().copied().unwrap_or(0))];
+    let rs: Vec<Region> = regions
+        .iter()
+        .map(|&r| scale_region(r, w, h, sw, sh))
+        .collect();
+    let raw = doc.raw(&st).ok()?;
+    let samples = || match &sdec {
+        Some(x) => Some(x.data.clone()),
+        None => doc.decoded(&st).ok(),
+    };
+    let (data, jpeg) = paint_samples(
+        &sk,
+        &mp,
+        raw,
+        &samples,
+        &rs,
+        doc.limits().max_stream_decoded,
+    )?;
+    let mut nd = painted_dict(&sd, jpeg, false);
+    nd.remove(b"ColorSpace");
+    Some(Stream {
+        dict: nd,
         data: StreamData::Owned {
             bytes: data,
             encoded: jpeg,
@@ -694,7 +773,7 @@ enum Change {
     Remove,
     Inline(InlineImage),
     /// Draw this new image XObject instead.
-    Draw(Stream, Option<Stream>, Option<Stream>),
+    Draw(Stream, Option<Cover>, Option<Stream>),
 }
 
 /// Paint the image pixels under `rects` (default user space) in images
@@ -826,9 +905,16 @@ pub(crate) fn image_pass(
                         Object::Array(vec![Object::Name(Name::from("ICCBased")), Object::Ref(pid)]),
                     );
                 }
-                if let Some(sm) = smask {
-                    let sid = doc.add(Object::Stream(sm))?;
-                    img.dict.insert(Name::from("SMask"), Object::Ref(sid));
+                match smask {
+                    Some(Cover::Soft(sm)) => {
+                        let sid = doc.add(Object::Stream(sm))?;
+                        img.dict.insert(Name::from("SMask"), Object::Ref(sid));
+                    }
+                    Some(Cover::Stencil(sm)) => {
+                        let sid = doc.add(Object::Stream(sm))?;
+                        img.dict.insert(Name::from("Mask"), Object::Ref(sid));
+                    }
+                    None => {}
                 }
                 let id = doc.add(Object::Stream(img))?;
                 let name = add_xobject(doc, &mut t.res, id);
@@ -1031,6 +1117,197 @@ mod tests {
             panic!()
         };
         assert_eq!(doc.decoded(sm).unwrap(), [255]);
+    }
+
+    /// The decoded data of the stream `dict`'s `key` points to.
+    fn linked(doc: &Document, dict: &Dict, key: &[u8]) -> (Dict, Vec<u8>) {
+        let Object::Stream(s) = doc.resolve(dict.get(key).unwrap()).unwrap() else {
+            panic!("/{} isn't a stream", String::from_utf8_lossy(key));
+        };
+        (s.dict.clone(), doc.decoded(s).unwrap())
+    }
+
+    /// Whether any stream saved in `doc` decodes to `data`.
+    fn holds(doc: &Document, data: &[u8]) -> bool {
+        doc.object_ids().into_iter().any(|id| {
+            matches!(doc.get(id), Ok(Object::Stream(s)) if doc.decoded(s).is_ok_and(|d| d == data))
+        })
+    }
+
+    #[test]
+    fn stencil_mask_painted() {
+        // A 2 × 1 gray image under an 8 × 2 stencil (finer than the image)
+        // whose rows are 10100101; the left half is redacted. Mask
+        // pixels 0-3 are painted (0), the base's left pixel is black.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            1,
+            &[9, 9],
+        );
+        let mask = image("/ImageMask true", 8, 2, &[0xA5, 0xA5]);
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(
+            pdf(body, &[img, mask], &[]),
+            Rect::new(0.0, 0.0, 49.0, 100.0),
+        );
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(data, [0, 9]);
+        let (md, mdata) = linked(&doc, &d, b"Mask");
+        assert_eq!(mdata, [0x05, 0x05]);
+        assert_eq!(md.get(b"ImageMask"), Some(&Object::Bool(true)));
+        // Nothing left in the file holds the unredacted mask.
+        assert!(!holds(&doc, &[0xA5, 0xA5]));
+
+        // `/Decode [1 0]` swaps the senses: painted is 1.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            1,
+            &[9, 9],
+        );
+        let mask = image("/ImageMask true /Decode [1 0]", 8, 2, &[0xA5, 0xA5]);
+        let (doc, r) = run(
+            pdf(body, &[img, mask], &[]),
+            Rect::new(0.0, 0.0, 49.0, 100.0),
+        );
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(data, [0, 9]);
+        assert_eq!(linked(&doc, &d, b"Mask").1, [0xF5, 0xF5]);
+
+        // A stream in `/Mask` without `/ImageMask` is a stencil too, as
+        // the renderer reads it.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            1,
+            &[9, 9],
+        );
+        let mask = image("", 8, 2, &[0xA5, 0xA5]);
+        let (doc, r) = run(
+            pdf(body, &[img, mask], &[]),
+            Rect::new(0.0, 0.0, 49.0, 100.0),
+        );
+        one_painted(r);
+        let (d, _) = drawn(&doc, "QRedact1");
+        assert_eq!(linked(&doc, &d, b"Mask").1, [0x05, 0x05]);
+
+        // Away from the rect the image is left alone.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            1,
+            &[9, 9],
+        );
+        let mask = image("/ImageMask true", 8, 2, &[0xA5, 0xA5]);
+        let (_, r) = run(
+            pdf(body, &[img, mask], &[]),
+            Rect::new(150.0, 150.0, 160.0, 160.0),
+        );
+        assert_eq!(r, ImageRedaction::default());
+    }
+
+    #[test]
+    fn stencil_mask_under_a_soft_mask_is_dropped() {
+        // `/SMask` wins over `/Mask` (§8.9.6.1): the painted copy keeps
+        // the soft mask and no longer points at the unredacted stencil.
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 6 0 R /Mask 7 0 R",
+            2,
+            1,
+            &[9, 9],
+        );
+        let sm = image("/ColorSpace /DeviceGray /BitsPerComponent 8", 2, 1, &[0, 0]);
+        let mask = image("/ImageMask true", 8, 1, &[0xA5]);
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(
+            pdf(body, &[img, sm, mask], &[]),
+            Rect::new(0.0, 0.0, 49.0, 100.0),
+        );
+        one_painted(r);
+        let (d, _) = drawn(&doc, "QRedact1");
+        assert_eq!(d.get(b"Mask"), None);
+        assert_eq!(linked(&doc, &d, b"SMask").1, [255, 0]);
+        assert!(!holds(&doc, &[0xA5]));
+    }
+
+    #[test]
+    fn ccitt_stencil_mask_painted() {
+        // An 8 × 8 Group 4 stencil, every pixel 1 (unpainted), its
+        // dictionary claiming 1 × 1; the image is 2 × 2.
+        let g4 = crate::ccitt::encode_g4(&[0xFF; 8], 8, 8).unwrap();
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            2,
+            &[9; 4],
+        );
+        let mask = image(
+            "/ImageMask true /Filter /CCITTFaxDecode \
+             /DecodeParms << /K -1 /Columns 8 /Rows 8 >>",
+            1,
+            1,
+            &g4,
+        );
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let (doc, r) = run(
+            pdf(body, &[img, mask], &[]),
+            Rect::new(0.0, 0.0, 49.0, 100.0),
+        );
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(data, [0, 9, 0, 9]);
+        let (md, mdata) = linked(&doc, &d, b"Mask");
+        assert_eq!(md.get(b"Width"), Some(&Object::Integer(8)));
+        // The left four columns are painted, in every row.
+        assert_eq!(mdata, [0x0F; 8]);
+    }
+
+    #[cfg(feature = "jpx")]
+    #[test]
+    fn jpx_stencil_masks_painted() {
+        // `jpx-rgb.jp2` as a stencil: 16 × 8, its first channel 255 (bit 1,
+        // unpainted) on the left half and 0 (painted) on the right.
+        let body = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        let rect = Rect::new(0.0, 0.0, 100.0, 50.0); // the bottom half
+        let mask = image(
+            "/Filter /JPXDecode /ImageMask true",
+            16,
+            8,
+            &fixture("jpx-rgb.jp2"),
+        );
+        let img = image(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+            2,
+            2,
+            &[9; 4],
+        );
+        let (doc, r) = run(pdf(body, &[img, mask], &[]), rect);
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(data, [9, 9, 0, 0]);
+        let (md, mdata) = linked(&doc, &d, b"Mask");
+        assert_eq!(md.get(b"BitsPerComponent"), None);
+        let mut want = [0xFF, 0x00].repeat(4);
+        want.extend([0x00; 8]);
+        assert_eq!(mdata, want);
+        // The same data drawn as the stencil itself: the bottom half
+        // becomes unpainted (1).
+        let mask = image(
+            "/Filter /JPXDecode /ImageMask true",
+            16,
+            8,
+            &fixture("jpx-rgb.jp2"),
+        );
+        let (doc, r) = run(pdf(body, &[mask], &[]), rect);
+        one_painted(r);
+        let (d, data) = drawn(&doc, "QRedact1");
+        assert_eq!(d.get(b"ImageMask"), Some(&Object::Bool(true)));
+        let mut want = [0xFF, 0x00].repeat(4);
+        want.extend([0xFF; 8]);
+        assert_eq!(data, want);
     }
 
     #[test]

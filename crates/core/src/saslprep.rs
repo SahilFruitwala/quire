@@ -114,6 +114,17 @@ fn decompose(t: &Tables, c: u32, out: &mut Vec<u32>) {
     }
 }
 
+/// The compatibility decomposition of one character (UAX #15), where it
+/// has one: how text extraction turns Arabic presentation forms back into
+/// letters.
+pub(crate) fn compat_decomposition(c: char) -> Option<Vec<char>> {
+    let t = tables();
+    t.keys.binary_search(&u32::from(c)).ok()?;
+    let mut out = Vec::new();
+    decompose(t, u32::from(c), &mut out);
+    Some(out.into_iter().filter_map(char::from_u32).collect())
+}
+
 /// The primary composite of `a` and `b`, if any.
 // The Hangul arithmetic stays within the jamo and syllable blocks.
 #[allow(clippy::arithmetic_side_effects)]

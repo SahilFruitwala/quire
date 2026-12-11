@@ -84,14 +84,32 @@ for (const [path, key] of files) {
     c = Pdf.open(classic);
     const cText = textOf(c);
     const fText = textOf(f);
-    // Page sources: ["c", i] page i of C, ["f", i] page i of F, ["blank"].
+    // Copied pages leave F's structure tree behind (D119), so text that
+    // comes from it (`/ActualText` on structure elements, D182) doesn't
+    // come with them: a copy reads like F without `/StructTreeRoot`.
+    const fCopyText = (() => {
+      const g = Pdf.open(plain);
+      try {
+        const root = g.catalogRef;
+        const cat = root && g.object(root);
+        if (!cat || !("StructTreeRoot" in cat)) return fText;
+        const { StructTreeRoot, ...rest } = cat;
+        g.setObject(root, rest);
+        return textOf(g);
+      } finally {
+        g.free();
+      }
+    })();
+    // Page sources: ["c", i] page i of C, ["f", i] page i of F, ["fc", i]
+    // a copy of page i of F in another document, ["blank"].
     const F = Array.from({ length: n }, (_, i) => ["f", i]);
+    const FC = Array.from({ length: n }, (_, i) => ["fc", i]);
     const cases = [];
     try {
       c.insertPages(2, f);
       c.insertBlankPage(2);
       c.insertPages(c.pageCount + 1, c, [3]);
-      cases.push([`${basename(path)} into classic`, c, [["c", 0], ["blank"], ...F, ["c", 1], ["c", 2], ["f", 0]]]);
+      cases.push([`${basename(path)} into classic`, c, [["c", 0], ["blank"], ...FC, ["c", 1], ["c", 2], ["fc", 0]]]);
     } catch (e) {
       fails.push(`${basename(path)} into classic: ${e.code ?? ""} ${e.message}`);
     }
@@ -113,7 +131,7 @@ for (const [path, key] of files) {
         const got = textOf(back);
         if (got.length !== want.length) problems.push(`${got.length} pages, not ${want.length}`);
         else {
-          const i = want.findIndex(([src, k], j) => got[j] !== (src === "blank" ? "" : (src === "c" ? cText : fText)[k]));
+          const i = want.findIndex(([src, k], j) => got[j] !== (src === "blank" ? "" : { c: cText, f: fText, fc: fCopyText }[src][k]));
           if (i >= 0) problems.push(`Quire text differs on page ${i + 1}`);
         }
       } catch (e) {

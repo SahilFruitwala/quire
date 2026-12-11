@@ -2,6 +2,7 @@
 
 mod agl;
 pub mod annot_edit;
+mod annot_ext;
 pub mod annots;
 pub mod attachments;
 mod ccitt;
@@ -69,7 +70,7 @@ pub mod writer;
 pub mod xref;
 
 pub use annot_edit::AnnotInfo;
-pub use annots::{AnnotKind, Annotation, Point};
+pub use annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
 pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace};

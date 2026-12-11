@@ -340,6 +340,85 @@ int main(int argc, char **argv) {
   CHECK(contains(&report, "{\"drawn\":2,\"removed\":0,\"annotations\":{\"drawn\":1,"));
   quire_buffer_free(&report);
   CHECK(text_is(f3, 2, "Page 2"));
+
+  /* Stamps, pop-ups, replies, attachments, line endings and callouts (D186). */
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_STAMP;
+  an.name = "Approved";
+  an.rect[0] = 72; an.rect[1] = 600; an.rect[2] = 222; an.rect[3] = 630;
+  uint32_t stamp = 0;
+  OK(quire_add_annotation(f3, 1, &an, false, &stamp));
+  an.name = "Nope";
+  CHECK(quire_add_annotation(f3, 1, &an, false, NULL) == QUIRE_STATUS_INVALID_ARGUMENT);
+
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_NOTE;
+  double at[2] = {300, 300};
+  an.points = at;
+  an.point_count = 1;
+  an.contents = "look";
+  uint32_t sticky = 0;
+  OK(quire_add_annotation(f3, 1, &an, false, &sticky));
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_POPUP;
+  an.parent = sticky;
+  an.rect[0] = 320; an.rect[1] = 200; an.rect[2] = 450; an.rect[3] = 290;
+  an.flags = QUIRE_ANNOT_FLAG_OPEN;
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+  CHECK(quire_add_annotation(f3, 1, &an, false, NULL) == QUIRE_STATUS_INVALID_ARGUMENT); /* one pop-up */
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_REPLY;
+  an.parent = sticky;
+  an.contents = "agreed";
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+  CHECK(quire_add_annotation(f3, 1, &an, true, NULL) == QUIRE_STATUS_INVALID_ARGUMENT); /* not in content */
+
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_ATTACHMENT;
+  double clip_at[2] = {72, 500};
+  an.points = clip_at;
+  an.point_count = 1;
+  an.text = "hi.txt";
+  an.name = "Paperclip";
+  an.mime = "text/plain";
+  an.data = (const uint8_t *)"hello";
+  an.data_len = 5;
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_LINE;
+  double ends[4] = {72, 400, 272, 420};
+  an.points = ends;
+  an.point_count = 2;
+  an.line_ends[0] = QUIRE_LINE_END_NONE;
+  an.line_ends[1] = QUIRE_LINE_END_CLOSED_ARROW;
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_FREETEXT;
+  double callout[4] = {350, 350, 400, 400};
+  an.points = callout;
+  an.point_count = 2;
+  an.rect[0] = 400; an.rect[1] = 390; an.rect[2] = 500; an.rect[3] = 410;
+  an.text = "Here";
+  an.line_ends[0] = QUIRE_LINE_END_OPEN_ARROW;
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+
+  OK(quire_annotations_json(f3, 1, &json));
+  CHECK(contains(&json, "\"type\":\"stamp\""));
+  CHECK(contains(&json, "\"name\":\"Approved\""));
+  CHECK(contains(&json, "\"replyTo\":"));
+  CHECK(contains(&json, "\"subtype\":\"Popup\""));
+  CHECK(contains(&json, "\"lineEnds\":[\"None\",\"ClosedArrow\"]"));
+  CHECK(contains(&json, "\"callout\":[[350,350],[400,400]]"));
+  quire_buffer_free(&json);
+  OK(quire_delete_annotation(f3, 1, sticky)); /* with its pop-up and reply */
+  OK(quire_annotations_json(f3, 1, &json));
+  CHECK(!contains(&json, "\"subtype\":\"Popup\""));
+  CHECK(!contains(&json, "\"replyTo\":"));
+  quire_buffer_free(&json);
+  (void)stamp;
+
   double everything[4] = {0, 0, 10000, 10000};
   double red[3] = {1, 0, 0};
   OK(quire_redact(f3, 2, everything, 1, red, false, &report));

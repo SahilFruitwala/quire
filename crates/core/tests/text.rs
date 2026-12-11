@@ -509,3 +509,197 @@ fn cid_maps_reject_other_cmaps() {
     }
     assert!(maps.is_empty());
 }
+
+// ---------------------------------------------------------------------
+// /ActualText of structure elements (D182).
+
+/// A tagged page whose marked content is `content`. `elems` are the
+/// structure elements of MCIDs 0, 1, ... (object 10 on): each is the body
+/// of a `/StructElem` dictionary without `/Type`, `/S` and `/P` (its
+/// parent is the document element, object 8). Object 7 is a 1 × 1 image.
+fn tagged(content: &str, elems: &[&str]) -> Document {
+    let ids: Vec<String> = (0..elems.len())
+        .map(|i| format!("{} 0 R", 10 + i))
+        .collect();
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /StructParents 0 /Resources <</Font <</F1 5 0 R>> /XObject <</Im0 7 0 R>>>>>>"
+            .to_string(),
+        stream("", content),
+        HELVETICA.to_string(),
+        "<</Type /StructTreeRoot /K 8 0 R /ParentTree 9 0 R>>".to_string(),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+             /ColorSpace /DeviceGray /BitsPerComponent 8",
+            "x",
+        ),
+        format!(
+            "<</Type /StructElem /S /Document /P 6 0 R /K [{}]>>",
+            ids.join(" ")
+        ),
+        format!("<</Type /NumberTree /Nums [0 [{}]]>>", ids.join(" ")),
+    ];
+    for (i, e) in elems.iter().enumerate() {
+        objs.push(format!(
+            "<</Type /StructElem /S /Span /P 8 0 R /K {i} {e}>>"
+        ));
+    }
+    Document::open(build(&objs), OpenOptions::default()).unwrap()
+}
+
+#[test]
+fn struct_actual_text_stands_for_images() {
+    // Word draws text it can't set as an image per run, with the text on
+    // the structure element: the image boxes touch, yet the runs are words.
+    let d = tagged(
+        "/Span <</MCID 0>> BDC q 40 0 0 12 20 150 cm /Im0 Do Q EMC \
+         /Span <</MCID 1>> BDC q 50 0 0 12 55 150 cm /Im0 Do Q EMC \
+         /Span <</MCID 2>> BDC q 50 0 0 12 20 120 cm /Im0 Do Q EMC",
+        &[
+            "/ActualText (Hello)",
+            "/ActualText <FEFF0077006F0072006C0064>",
+            "/ActualText (next line)",
+        ],
+    );
+    assert_eq!(text(&d).text(), "Hello world\n\nnext line\n\n");
+}
+
+#[test]
+fn struct_actual_text_replaces_glyphs_and_ancestors_win() {
+    // The paragraph's own text covers all three runs (the outermost element
+    // with `/ActualText` wins, and its text comes out once); its
+    // `/ParentTree` is a number tree with `/Kids`.
+    let objs_content = "BT /F1 10 Tf 20 150 Td /Span <</MCID 0>> BDC (xx) Tj EMC \
+         /Span <</MCID 1>> BDC (yy) Tj EMC /Span <</MCID 2>> BDC ( Tail) Tj EMC ET";
+    let d = {
+        let bytes = build(&[
+            "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+             /StructParents 0 /Resources <</Font <</F1 5 0 R>>>>>>"
+                .to_string(),
+            stream("", objs_content),
+            HELVETICA.to_string(),
+            "<</Type /StructTreeRoot /K 8 0 R /ParentTree 9 0 R>>".to_string(),
+            "null".to_string(),
+            "<</Type /StructElem /S /P /P 6 0 R /ActualText (Whole) /K [10 0 R 11 0 R 12 0 R]>>"
+                .to_string(),
+            "<</Type /NumberTree /Kids [13 0 R]>>".to_string(),
+            "<</Type /StructElem /S /Span /P 8 0 R /ActualText (inner) /K 0>>".to_string(),
+            "<</Type /StructElem /S /Span /P 8 0 R /K 1>>".to_string(),
+            "<</Type /StructElem /S /Span /P 8 0 R /ActualText (Tail) /K 2>>".to_string(),
+            "<</Limits [0 5] /Nums [0 [10 0 R 11 0 R 12 0 R]]>>".to_string(),
+        ]);
+        Document::open(bytes, OpenOptions::default()).unwrap()
+    };
+    assert_eq!(text(&d).text(), "Whole\n\n");
+}
+
+/// A page showing `content` in a font whose codes A to E map to `maps`.
+fn mapped(content: &str, maps: &[u32]) -> Document {
+    let body: String = maps
+        .iter()
+        .enumerate()
+        .map(|(i, u)| format!("<{:02X}> <{u:04X}>\n", 0x41 + i))
+        .collect();
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         1 begincodespacerange <00> <FF> endcodespacerange \
+         {} beginbfchar\n{body}endbfchar endcmap end end",
+        maps.len()
+    );
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", content),
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R>>".to_string(),
+        stream("", &cmap),
+    ];
+    Document::open(build(&objs), OpenOptions::default()).unwrap()
+}
+
+#[test]
+fn hebrew_in_visual_order_reads_in_logical_order() {
+    // Glyphs left to right: the word's last letter first.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (12 DCBA) Tj ET",
+        &[0x5E9, 0x5DC, 0x5D5, 0x5DD],
+    );
+    assert_eq!(text(&d).text(), "\u{5E9}\u{5DC}\u{5D5}\u{5DD} 12\n\n");
+}
+
+#[test]
+fn arabic_presentation_forms_become_letters_in_reading_order() {
+    // "khadamat" as five joined forms on the page, left to right.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (EDCBA) Tj ET",
+        &[0xFEA7, 0xFEAA, 0xFEE4, 0xFE8E, 0xFE96],
+    );
+    // Codes A..E are initial kha, final dal, medial meem, final alef,
+    // final teh; shown E D C B A they read right to left as the word.
+    assert_eq!(text(&d).text(), "\u{62E}\u{62F}\u{645}\u{627}\u{62A}\n\n");
+    // A lam-alef ligature is two letters, lam first.
+    let d = mapped("BT /F1 10 Tf 20 150 Td (A) Tj ET", &[0xFEFB]);
+    assert_eq!(text(&d).text(), "\u{644}\u{627}\n\n");
+}
+
+#[test]
+fn left_to_right_text_is_not_reordered() {
+    let d = mapped("BT /F1 10 Tf 20 150 Td (ABC 12) Tj ET", &[0x61, 0x62, 0x63]);
+    assert_eq!(text(&d).text(), "abc 12\n\n");
+}
+
+#[test]
+fn right_to_left_glyphs_drawn_in_reading_order_join_into_one_line() {
+    // Some producers show a right-to-left word in logical order, moving
+    // the pen left after every letter.
+    let d = mapped(
+        "BT /F1 10 Tf 100 150 Td (A) Tj -6.5 0 Td (B) Tj -6.5 0 Td (C) Tj ET",
+        &[0x5E9, 0x5DC, 0x5D5],
+    );
+    assert_eq!(text(&d).text(), "\u{5E9}\u{5DC}\u{5D5}\n\n");
+}
+
+#[test]
+fn a_glyph_holding_a_whole_right_to_left_word_keeps_its_order() {
+    // One glyph whose `/ToUnicode` text is a whole Hebrew word, already in
+    // reading order (as some producers write Arabic and Hebrew words),
+    // left of a one-letter word: the line reads right to left, and the
+    // glyph's letters keep their order.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         1 begincodespacerange <00> <FF> endcodespacerange \
+         2 beginbfchar\n<41> <05E905DC05D5>\n<43> <05D0>\nendbfchar endcmap end end";
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td (A C) Tj ET"),
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R>>".to_string(),
+        stream("", cmap),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    assert_eq!(text(&d).text(), "\u{5D0} \u{5E9}\u{5DC}\u{5D5}\n\n");
+}
+
+#[test]
+fn struct_actual_text_survives_a_resize() {
+    // Resizing moves the page's content into a form XObject without
+    // `/StructParents`; its MCIDs still belong to the page.
+    let mut d = tagged(
+        "/Span <</MCID 0>> BDC q 40 0 0 12 20 150 cm /Im0 Do Q EMC \
+         /Span <</MCID 1>> BDC q 50 0 0 12 55 150 cm /Im0 Do Q EMC",
+        &["/ActualText (Hello)", "/ActualText (world)"],
+    );
+    assert_eq!(text(&d).text(), "Hello world\n\n");
+    d.resize_pages(&[0], quire_pdf::Resize::Scale(0.5)).unwrap();
+    let saved = d.save(&quire_pdf::SaveOptions::default()).unwrap();
+    let d = Document::open(saved, OpenOptions::default()).unwrap();
+    assert_eq!(text(&d).text(), "Hello world\n\n");
+}

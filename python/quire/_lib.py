@@ -276,9 +276,18 @@ class NewField(Structure):
 ANNOT_KINDS = {
     name: i
     for i, name in enumerate(
-        ("note", "highlight", "underline", "strikeout", "ink", "square", "circle", "line", "polygon", "polyline", "freetext")
+        (
+            "note", "highlight", "underline", "strikeout", "ink", "square", "circle", "line", "polygon", "polyline",
+            "freetext", "stamp", "caret", "popup", "reply", "attachment",
+        )
     )
 }
+
+ANNOT_FLAG_OPEN, ANNOT_FLAG_GROUP, ANNOT_FLAG_PARAGRAPH, ANNOT_FLAG_FILL = 1, 2, 4, 8
+
+LINE_ENDS = (
+    "None", "Square", "Circle", "Diamond", "OpenArrow", "ClosedArrow", "Butt", "ROpenArrow", "RClosedArrow", "Slash",
+)
 
 
 class Annotation(Structure):
@@ -302,6 +311,14 @@ class Annotation(Structure):
         ("author", c_char_p),
         ("contents", c_char_p),
         ("date", c_char_p),
+        ("line_ends", c_uint32 * 2),
+        ("cloud", c_uint32),
+        ("parent", c_uint32),
+        ("name", c_char_p),
+        ("mime", c_char_p),
+        ("data", POINTER(c_uint8)),
+        ("data_len", c_size_t),
+        ("flags", c_uint32),
     ]
 
 

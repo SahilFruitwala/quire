@@ -262,8 +262,24 @@ pub fn deflate_zlib_best(input: &[u8]) -> Vec<u8> {
 /// [`deflate_zlib_best`] at miniz `level` (clamped to 1–9) instead of 9:
 /// what compress writes at its chosen level (D22, D92).
 pub fn deflate_zlib_at(input: &[u8], level: u8) -> Vec<u8> {
-    let best = deflate_zlib_level(input, level.clamp(1, 9));
-    if input.len() <= SMALL_INPUT {
+    let level = level.clamp(1, 9);
+    if input.len() >= RUN_MIN {
+        let runs = find_runs(input);
+        if !runs.is_empty()
+            && let Some(z) = deflate_spliced(input, level, &runs)
+        {
+            return z;
+        }
+    }
+    // The small-input encoder alone is cheaper than miniz's table reset
+    // below `TINY_INPUT`, and loses 0.07% there; above `BOTH_INPUT` it wins
+    // on 1 stream in 12 by a few bytes, for as much time as miniz takes
+    // (D183). Between them, the smaller of the two, as before.
+    if input.len() < TINY_INPUT {
+        return crate::deflate_small::deflate_zlib(input);
+    }
+    let best = deflate_zlib_level(input, level);
+    if input.len() <= BOTH_INPUT {
         let small = crate::deflate_small::deflate_zlib(input);
         if small.len() < best.len() {
             return small;
@@ -272,52 +288,241 @@ pub fn deflate_zlib_at(input: &[u8], level: u8) -> Vec<u8> {
     best
 }
 
+/// Inputs shorter than this are encoded by [`crate::deflate_small`] alone
+/// in [`deflate_zlib_at`].
+const TINY_INPUT: usize = 512;
+/// Inputs up to this are encoded both ways in [`deflate_zlib_at`] and the
+/// smaller kept.
+const BOTH_INPUT: usize = 2048;
+
 /// zlib-compress `input` with miniz_oxide at `level` (0–10), reusing the
 /// per-thread compressor. Compress uses 9.
 pub fn deflate_zlib_level(input: &[u8], level: u8) -> Vec<u8> {
     use miniz_oxide::DataFormat;
-    use miniz_oxide::deflate::core::{
-        CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
-    };
-    use std::cell::RefCell;
+    use miniz_oxide::deflate::core::TDEFLFlush;
 
-    thread_local! {
-        static COMP: RefCell<Option<Box<CompressorOxide>>> = const { RefCell::new(None) };
-    }
+    let done = with_compressor(DataFormat::Zlib, level, |comp| {
+        let mut out = vec![0u8; (input.len() / 2).max(64)];
+        let mut written = 0usize;
+        feed(comp, input, TDEFLFlush::Finish, &mut out, &mut written).then(|| {
+            out.truncate(written);
+            out
+        })
+    });
+    // Not expected, or the compressor is in use: the allocating path.
+    done.unwrap_or_else(|| miniz_oxide::deflate::compress_to_vec_zlib(input, level))
+}
+
+thread_local! {
+    static COMP: std::cell::RefCell<Option<Box<miniz_oxide::deflate::core::CompressorOxide>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the per-thread compressor, reset and set to `format` and
+/// `level`. `None` if it is already in use, or `f` gave up (the compressor
+/// is then replaced, as its state is unknown).
+fn with_compressor<R>(
+    format: miniz_oxide::DataFormat,
+    level: u8,
+    f: impl FnOnce(&mut miniz_oxide::deflate::core::CompressorOxide) -> Option<R>,
+) -> Option<R> {
+    use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
     COMP.with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
-            return miniz_oxide::deflate::compress_to_vec_zlib(input, level);
-        };
+        let mut slot = cell.try_borrow_mut().ok()?;
         let comp = slot.get_or_insert_with(|| {
             Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(
                 6, 1, 0,
             )))
         });
-        comp.set_format_and_level(DataFormat::Zlib, level);
+        comp.set_format_and_level(format, level);
         comp.reset();
-        let mut out = vec![0u8; (input.len() / 2).max(64)];
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        while let (Some(src), Some(dst)) = (input.get(in_pos..), out.get_mut(out_pos..)) {
-            let (status, n_in, n_out) = compress(comp, src, dst, TDEFLFlush::Finish);
-            in_pos = in_pos.saturating_add(n_in);
-            out_pos = out_pos.saturating_add(n_out);
-            match status {
-                TDEFLStatus::Done => {
-                    out.truncate(out_pos);
-                    return out;
+        let r = f(comp);
+        if r.is_none() {
+            **comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
+        }
+        r
+    })
+}
+
+/// Compresses all of `src` into `out[*written..]` (growing it), then
+/// applies `flush`. `true` when done: for `Finish` the stream is complete,
+/// for `Full` everything is written, ending on a byte with the dictionary
+/// cleared. `false` if the compressor failed.
+fn feed(
+    comp: &mut miniz_oxide::deflate::core::CompressorOxide,
+    src: &[u8],
+    flush: miniz_oxide::deflate::core::TDEFLFlush,
+    out: &mut Vec<u8>,
+    written: &mut usize,
+) -> bool {
+    use miniz_oxide::deflate::core::{TDEFLFlush, TDEFLStatus, compress};
+    let mut pos = 0usize;
+    loop {
+        if out.len().saturating_sub(*written) < 64 {
+            out.resize(
+                out.len()
+                    .saturating_mul(2)
+                    .max(written.saturating_add(4096)),
+                0,
+            );
+        }
+        let (Some(rest), Some(dst)) = (src.get(pos..), out.get_mut(*written..)) else {
+            return false;
+        };
+        let room = dst.len();
+        let (status, n_in, n_out) = compress(comp, rest, dst, flush);
+        pos = pos.saturating_add(n_in);
+        *written = written.saturating_add(n_out);
+        match status {
+            TDEFLStatus::Done => return true,
+            TDEFLStatus::Okay => {
+                // A flush without `Finish` has no end marker: it is over
+                // when the input is used up and the output did not fill.
+                if flush != TDEFLFlush::Finish && pos >= src.len() && n_out < room {
+                    return true;
                 }
-                TDEFLStatus::Okay => {
-                    if out.len().saturating_sub(out_pos) < 30 {
-                        out.resize(out.len().saturating_mul(2), 0);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// A run of one byte at least this long is written apart from the bytes
+/// around it (D183). Longer than the 32 KiB window, so nothing after the
+/// run could have referred to anything before it.
+pub const RUN_MIN: usize = 32 * 1024;
+
+/// Index ranges of the runs of one byte in `data` that are at least
+/// [`RUN_MIN`] long, in order. Probes every `RUN_MIN / 4` bytes, which any
+/// such run contains, and measures a run by words, so the scan costs a small
+/// part of what compressing the same bytes does.
+fn find_runs(data: &[u8]) -> Vec<(usize, usize)> {
+    const STRIDE: usize = RUN_MIN / 4;
+    let word = |at: usize| {
+        data.get(at..at.saturating_add(8))
+            .and_then(|w| <[u8; 8]>::try_from(w).ok())
+            .map(u64::from_le_bytes)
+    };
+    let mut runs = Vec::new();
+    let (mut probe, mut floor) = (STRIDE, 0usize);
+    while let Some(&v) = data.get(probe) {
+        let pat = u64::from_ne_bytes([v; 8]);
+        // Forward from the probe.
+        let mut end = probe;
+        loop {
+            match word(end) {
+                Some(w) if w == pat => end = end.saturating_add(8),
+                Some(w) => {
+                    end = end.saturating_add((w ^ pat).trailing_zeros() as usize / 8);
+                    break;
+                }
+                None => {
+                    while data.get(end) == Some(&v) {
+                        end = end.saturating_add(1);
                     }
+                    break;
                 }
-                _ => break,
             }
         }
-        // Not expected; fall back to the allocating path.
-        **comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
-        miniz_oxide::deflate::compress_to_vec_zlib(input, level)
-    })
+        // Back, not past the previous run.
+        let mut start = probe;
+        while start > floor.saturating_add(7) {
+            match word(start.saturating_sub(8)) {
+                Some(w) if w == pat => start = start.saturating_sub(8),
+                Some(w) => {
+                    start = start.saturating_sub((w ^ pat).leading_zeros() as usize / 8);
+                    break;
+                }
+                None => break,
+            }
+        }
+        while start > floor && data.get(start.saturating_sub(1)) == Some(&v) {
+            start = start.saturating_sub(1);
+        }
+        if end.saturating_sub(start) >= RUN_MIN {
+            runs.push((start, end));
+            floor = end;
+            probe = end.div_ceil(STRIDE).saturating_mul(STRIDE);
+        } else {
+            probe = probe.saturating_add(STRIDE).max(end);
+        }
+    }
+    runs
+}
+
+/// Adler-32 state `(a, b)` after `data`.
+fn adler_update((mut a, mut b): (u32, u32), data: &[u8]) -> (u32, u32) {
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a = a.wrapping_add(u32::from(x));
+            b = b.wrapping_add(a);
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (a, b)
+}
+
+/// Adler-32 state after `n` bytes of `v`, in closed form:
+/// `a' = a + n*v`, `b' = b + n*a + v*n*(n+1)/2`.
+fn adler_run((a, b): (u32, u32), v: u8, n: usize) -> (u32, u32) {
+    const M: u128 = 65521;
+    let (a, b, v, n) = (u128::from(a), u128::from(b), u128::from(v), n as u128);
+    // n < 2^64, so n * (n + 1) fits.
+    let tri = (n.saturating_mul(n.saturating_add(1)) / 2) % M;
+    let n = n % M;
+    let a2 = a.saturating_add(n.saturating_mul(v)) % M;
+    let b2 = b
+        .saturating_add(n.saturating_mul(a))
+        .saturating_add(v.saturating_mul(tri))
+        % M;
+    (a2 as u32, b2 as u32)
+}
+
+/// zlib-compress `input` at `level` with the `runs` from [`find_runs`]
+/// written as blocks of their own (D183): miniz handles what lies between
+/// them and is flushed at each (dictionary cleared, block ended on a byte),
+/// and each run becomes a literal and matches at distance 1, which costs
+/// time proportional to the matches, not the bytes. `None` if the compressor
+/// failed.
+fn deflate_spliced(input: &[u8], level: u8, runs: &[(usize, usize)]) -> Option<Vec<u8>> {
+    use miniz_oxide::DataFormat;
+    use miniz_oxide::deflate::core::TDEFLFlush;
+
+    // The two header bytes depend only on the level.
+    let head = miniz_oxide::deflate::compress_to_vec_zlib(&[], level);
+    let mut out = Vec::with_capacity((input.len() / 64).saturating_add(1024));
+    out.extend_from_slice(head.get(..2)?);
+    let mut adler = (1u32, 0u32);
+    let mut at = 0usize;
+    with_compressor(DataFormat::Raw, level, |comp| {
+        let mut written = out.len();
+        for &(start, end) in runs {
+            let before = input.get(at..start)?;
+            if !before.is_empty() {
+                adler = adler_update(adler, before);
+                if !feed(comp, before, TDEFLFlush::Full, &mut out, &mut written) {
+                    return None;
+                }
+                out.truncate(written);
+            }
+            let byte = *input.get(start)?;
+            let n = end.checked_sub(start)?;
+            adler = adler_run(adler, byte, n);
+            crate::deflate_small::push_run_blocks(&mut out, byte, n);
+            written = out.len();
+            at = end;
+        }
+        let rest = input.get(at..)?;
+        adler = adler_update(adler, rest);
+        if !feed(comp, rest, TDEFLFlush::Finish, &mut out, &mut written) {
+            return None;
+        }
+        out.truncate(written);
+        Some(())
+    })?;
+    out.extend_from_slice(&((adler.1 << 16) | adler.0).to_be_bytes());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -347,5 +552,126 @@ mod deflate_tests {
                 miniz_oxide::deflate::compress_to_vec_zlib(input, 9)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::{RUN_MIN, deflate_zlib_at, find_runs};
+
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        (0..n as u32)
+            .map(|i| (i.wrapping_add(seed).wrapping_mul(2_654_435_761) >> 15) as u8)
+            .collect()
+    }
+
+    fn check(input: &[u8], level: u8) -> usize {
+        let z = deflate_zlib_at(input, level);
+        let back = miniz_oxide::inflate::decompress_to_vec_zlib(&z).expect("valid zlib");
+        assert!(back == input, "round trip differs (len {})", input.len());
+        z.len()
+    }
+
+    #[test]
+    fn closed_form_adler_matches_the_loop() {
+        for (v, n) in [
+            (0u8, 0usize),
+            (255, 1),
+            (17, 5),
+            (255, 65_521),
+            (1, 2_000_003),
+        ] {
+            let start = super::adler_update((1, 0), b"seed bytes");
+            let looped = super::adler_update(start, &vec![v; n]);
+            assert_eq!(super::adler_run(start, v, n), looped, "v {v} n {n}");
+        }
+    }
+
+    #[test]
+    fn small_inputs_take_the_small_encoder() {
+        let text = b"BT /F1 12 Tf (x) Tj ET\n".repeat(10);
+        assert!(text.len() < super::TINY_INPUT);
+        assert_eq!(
+            deflate_zlib_at(&text, 6),
+            crate::deflate_small::deflate_zlib(&text)
+        );
+        // Larger ones are miniz's, or the small encoder's when smaller.
+        let more = text.repeat(40);
+        let z = deflate_zlib_at(&more, 6);
+        assert!(z.len() <= miniz_oxide::deflate::compress_to_vec_zlib(&more, 6).len());
+    }
+
+    #[test]
+    fn finds_runs_of_any_alignment() {
+        let mut data = noise(100_000, 1);
+        data.splice(10_001..10_001, vec![9u8; RUN_MIN]);
+        data.splice(90_007..90_007, vec![0u8; RUN_MIN + 5]);
+        let runs = find_runs(&data);
+        assert_eq!(
+            runs,
+            vec![(10_001, 10_001 + RUN_MIN), (90_007, 90_007 + RUN_MIN + 5)]
+        );
+        // One byte short of the minimum is not a run.
+        let mut short = noise(100_000, 2);
+        short.splice(50_000..50_000, vec![7u8; RUN_MIN - 1]);
+        assert!(find_runs(&short).is_empty());
+        assert!(find_runs(&noise(1000, 3)).is_empty());
+        assert!(find_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn runs_round_trip_at_every_remainder() {
+        // Run lengths around the 258-byte match, so every tail (none, a
+        // short match, one or two bytes over) is met, at each position.
+        for extra in 0..520usize {
+            let n = RUN_MIN + extra;
+            for (before, after) in [(0, 0), (0, 77), (300, 0), (4000, 9000)] {
+                let mut data = noise(before, 5);
+                // Not the byte the noise ends on, so the run is maximal.
+                data.extend(std::iter::repeat_n(0xA5u8, n));
+                data.extend(noise(after, 6).into_iter().map(|b| b | 1));
+                if before > 0 && data.get(before.wrapping_sub(1)) == Some(&0xA5) {
+                    continue;
+                }
+                check(&data, 6);
+            }
+        }
+    }
+
+    #[test]
+    fn many_runs_and_levels_round_trip() {
+        let mut data = Vec::new();
+        for i in 0..12u32 {
+            data.extend(noise(1000 + 331 * i as usize, i));
+            data.extend(std::iter::repeat_n(
+                (i * 20) as u8,
+                RUN_MIN * (1 + i as usize % 3) + i as usize,
+            ));
+        }
+        // Different bytes back to back: two runs with no gap.
+        data.extend(vec![1u8; RUN_MIN]);
+        data.extend(vec![2u8; RUN_MIN + 1]);
+        for level in [1, 4, 6, 9] {
+            check(&data, level);
+        }
+        // Mostly runs: far smaller than the bytes, smaller than the
+        // unspliced encoding's work could be told from here, so the check
+        // is the size.
+        assert!(check(&vec![0u8; 5_000_000], 6) < 6_000);
+        assert!(check(&vec![255u8; RUN_MIN], 1) < 100);
+    }
+
+    #[test]
+    fn run_blocks_end_on_a_byte_for_the_next_block() {
+        // Text on both sides refers back within its own side only.
+        let text = b"BT /F1 12 Tf 72 712 Td (Hello) Tj ET\n".repeat(900);
+        let mut data = text.clone();
+        data.extend(vec![0u8; RUN_MIN + 3]);
+        data.extend(&text);
+        let z = check(&data, 6);
+        // Each side costs what it would alone; the run and its markers a
+        // few dozen bytes.
+        let alone = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6).len();
+        assert!(z < 2 * alone + 100);
     }
 }

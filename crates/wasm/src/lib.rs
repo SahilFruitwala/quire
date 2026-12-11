@@ -829,9 +829,37 @@ impl RawPdf {
                         let _ = write!(s, ",\"fontSize\":{size}");
                         "freetext"
                     }
+                    AnnotKind::Stamp { rect, name } => {
+                        flat(&[(rect[0], rect[1]), (rect[2], rect[3])]);
+                        s.push_str(",\"name\":");
+                        json_str(&mut s, name);
+                        "stamp"
+                    }
+                    AnnotKind::Caret { rect, paragraph } => {
+                        flat(&[(rect[0], rect[1]), (rect[2], rect[3])]);
+                        let _ = write!(s, ",\"paragraph\":{paragraph}");
+                        "caret"
+                    }
+                    // Not read back as drawn types.
+                    _ => "",
                 };
                 let _ = write!(s, ",\"type\":\"{ty}\",\"geom\":");
                 nums(&mut s, &geom);
+                if m.line_ends.iter().any(|e| *e != quire_pdf::LineEnd::None) {
+                    let _ = write!(
+                        s,
+                        ",\"ends\":[{},{}]",
+                        m.line_ends[0] as u8, m.line_ends[1] as u8
+                    );
+                }
+                if !m.callout.is_empty() {
+                    s.push_str(",\"callout\":");
+                    let c: Vec<f64> = m.callout.iter().flat_map(|(x, y)| [*x, *y]).collect();
+                    nums(&mut s, &c);
+                }
+                if m.cloud > 0 {
+                    let _ = write!(s, ",\"cloud\":{}", m.cloud);
+                }
                 if !lens.is_empty() {
                     let l: Vec<f64> = lens.iter().map(|n| *n as f64).collect();
                     s.push_str(",\"lens\":");
@@ -1373,8 +1401,13 @@ impl RawPdf {
     }
 
     /// Add an annotation (D32), or with `update` (an object number) replace
-    /// that annotation (#135). `geom` holds the kind's numbers flat (see
-    /// `api.js`); `lens` the point count of each ink stroke.
+    /// that annotation (#135), and return its object number (0 when drawn
+    /// into the content). `geom` holds the kind's numbers flat (see
+    /// `api.js`); `lens` the point count of each ink stroke. D186's kinds
+    /// take `parent` (the annotation a pop-up or reply belongs to), `data`
+    /// (an image or a file), `label` (a stamp's name, an attachment's
+    /// icon), `mime`, `flag` (open, group, paragraph, stretch), `ends`
+    /// (line ending indexes), `cloud` and `callout` (flat points).
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addAnnotation)]
     pub fn add_annotation(
@@ -1394,8 +1427,20 @@ impl RawPdf {
         size: f64,
         content: bool,
         update: u32,
-    ) -> Result<(), JsValue> {
+        parent: u32,
+        data: Vec<u8>,
+        label: Option<String>,
+        mime: Option<String>,
+        flag: bool,
+        ends: Vec<u8>,
+        cloud: u8,
+        callout: Vec<f64>,
+    ) -> Result<u32, JsValue> {
         let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+        let link = ObjId {
+            num: parent,
+            generation: 0,
+        };
         let pts = |g: &[f64]| -> Vec<(f64, f64)> {
             g.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y)).collect()
         };
@@ -1447,6 +1492,42 @@ impl RawPdf {
                 text: text.unwrap_or_default(),
                 size,
             },
+            "stamp" => AnnotKind::Stamp {
+                rect: four(&geom)?,
+                name: label.unwrap_or_default(),
+            },
+            "image" => AnnotKind::ImageStamp {
+                rect: four(&geom)?,
+                image: data,
+                fit: if flag {
+                    quire_pdf::ImageFit::Fill
+                } else {
+                    quire_pdf::ImageFit::Contain
+                },
+            },
+            "caret" => AnnotKind::Caret {
+                rect: four(&geom)?,
+                paragraph: flag,
+            },
+            "popup" => AnnotKind::Popup {
+                parent: link,
+                rect: four(&geom)?,
+                open: flag,
+            },
+            "reply" => AnnotKind::Reply {
+                to: link,
+                group: flag,
+            },
+            "attachment" => match geom.as_slice() {
+                [x, y] => AnnotKind::FileAttachment {
+                    at: (*x, *y),
+                    file_name: text.unwrap_or_default(),
+                    data,
+                    icon: label.unwrap_or_default(),
+                    mime,
+                },
+                _ => return Err(bad("attachment takes [x, y]")),
+            },
             _ => return Err(bad("unknown annotation type")),
         };
         let rgb = |c: &[f64]| -> Result<[f64; 3], JsValue> {
@@ -1465,6 +1546,12 @@ impl RawPdf {
         a.author = author;
         a.contents = contents;
         a.modified = modified;
+        for (e, i) in a.line_ends.iter_mut().zip(&ends) {
+            *e = quire_pdf::LineEnd::from_index(usize::from(*i))
+                .ok_or_else(|| bad("unknown line ending"))?;
+        }
+        a.cloud = cloud;
+        a.callout = pts(&callout);
         let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -1476,12 +1563,16 @@ impl RawPdf {
                 num: update,
                 generation: 0,
             };
-            doc.update_annotation(page as usize, id, &a).map_err(js_err)
+            doc.update_annotation(page as usize, id, &a)
+                .map(|()| update)
+                .map_err(js_err)
         } else if content {
-            doc.draw_annotation(page as usize, &a).map_err(js_err)
+            doc.draw_annotation(page as usize, &a)
+                .map(|()| 0)
+                .map_err(js_err)
         } else {
             doc.add_annotation(page as usize, &a)
-                .map(|_| ())
+                .map(|id| id.num)
                 .map_err(js_err)
         }
     }

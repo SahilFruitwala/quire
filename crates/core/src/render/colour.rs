@@ -6,6 +6,7 @@
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) use super::icc::Intent;
 use super::icc::Profile;
 
 use super::function::Function;
@@ -79,10 +80,24 @@ pub enum ColourSpace {
     /// A pattern, with the space of an uncoloured pattern's colour.
     Pattern(Option<Box<ColourSpace>>),
     /// `ICCBased` with a usable profile; `alt` (by `/N` or `/Alternate`)
-    /// gives the components' count and initial value.
+    /// gives the components' count and initial value. `intent` picks the
+    /// profile's table (D184). Also DeviceGray, DeviceRGB and DeviceCMYK
+    /// when the document's output intent has a profile for them.
     Icc {
         profile: Arc<Profile>,
         alt: Box<ColourSpace>,
+        intent: Intent,
+    },
+    /// `CalGray` (§8.6.5.2): `A^gamma` is the luminance of the white point.
+    CalGray {
+        gamma: f64,
+    },
+    /// `CalRGB` (§8.6.5.3): per-channel gamma, then the matrix straight to
+    /// linear sRGB (the `/Matrix`, the white point's Bradford adaptation to
+    /// D65 and XYZ → sRGB multiplied together).
+    CalRgb {
+        gamma: [f64; 3],
+        m: [[f64; 3]; 3],
     },
 }
 
@@ -90,8 +105,8 @@ impl ColourSpace {
     /// Number of colour components.
     pub fn components(&self) -> usize {
         match self {
-            ColourSpace::Gray | ColourSpace::Indexed { .. } => 1,
-            ColourSpace::Rgb | ColourSpace::Lab { .. } => 3,
+            ColourSpace::Gray | ColourSpace::Indexed { .. } | ColourSpace::CalGray { .. } => 1,
+            ColourSpace::Rgb | ColourSpace::Lab { .. } | ColourSpace::CalRgb { .. } => 3,
             ColourSpace::Cmyk => 4,
             ColourSpace::Special { n, .. } => *n,
             ColourSpace::Pattern(base) => base.as_ref().map_or(0, |b| b.components()),
@@ -102,8 +117,10 @@ impl ColourSpace {
     /// The initial colour after `cs` (§8.6.8 table 74).
     pub fn initial(&self) -> Vec<f64> {
         match self {
-            ColourSpace::Gray | ColourSpace::Indexed { .. } => vec![0.0],
-            ColourSpace::Rgb => vec![0.0; 3],
+            ColourSpace::Gray | ColourSpace::Indexed { .. } | ColourSpace::CalGray { .. } => {
+                vec![0.0]
+            }
+            ColourSpace::Rgb | ColourSpace::CalRgb { .. } => vec![0.0; 3],
             ColourSpace::Cmyk => vec![0.0, 0.0, 0.0, 1.0],
             ColourSpace::Lab { range, .. } => vec![
                 0.0,
@@ -120,10 +137,27 @@ impl ColourSpace {
     pub fn to_device(&self, c: &[f64]) -> Option<DeviceColour> {
         let at = |i: usize| c.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
         match self {
-            ColourSpace::Icc { profile, .. } => {
+            ColourSpace::Icc {
+                profile, intent, ..
+            } => {
                 let c = [at(0), at(1), at(2), at(3)];
                 let c = c.get(..profile.components()).unwrap_or(&c);
-                Some(DeviceColour::Rgb(profile.to_linear_srgb(c).map(encode)))
+                Some(DeviceColour::Rgb(
+                    profile.to_linear_srgb(c, *intent).map(encode),
+                ))
+            }
+            ColourSpace::CalGray { gamma } => {
+                let l = at(0).clamp(0.0, 1.0).powf(*gamma);
+                Some(DeviceColour::Gray(encode(l)))
+            }
+            ColourSpace::CalRgb { gamma, m } => {
+                let [gr, gg, gb] = *gamma;
+                let lin = [
+                    at(0).clamp(0.0, 1.0).powf(gr),
+                    at(1).clamp(0.0, 1.0).powf(gg),
+                    at(2).clamp(0.0, 1.0).powf(gb),
+                ];
+                Some(DeviceColour::Rgb(mul3(m, lin).map(encode)))
             }
             ColourSpace::Gray => Some(DeviceColour::Gray(at(0))),
             ColourSpace::Rgb => Some(DeviceColour::Rgb([at(0), at(1), at(2)])),
@@ -206,6 +240,51 @@ impl ColourSpace {
         }
     }
 
+    /// Whether an intent changes how this space converts (it holds a
+    /// profile).
+    pub(crate) fn uses_intent(&self) -> bool {
+        match self {
+            ColourSpace::Icc { .. } => true,
+            ColourSpace::Indexed { base, .. } => base.uses_intent(),
+            ColourSpace::Pattern(Some(base)) => base.uses_intent(),
+            ColourSpace::Special {
+                tint: Some((alt, _)),
+                ..
+            } => alt.uses_intent(),
+            _ => false,
+        }
+    }
+
+    /// This space converting under `i`.
+    pub(crate) fn set_intent(&mut self, i: Intent) {
+        match self {
+            ColourSpace::Icc { intent, .. } => *intent = i,
+            ColourSpace::Indexed { base, .. } | ColourSpace::Pattern(Some(base)) => {
+                base.set_intent(i);
+            }
+            ColourSpace::Special {
+                tint: Some((alt, _)),
+                ..
+            } => alt.set_intent(i),
+            _ => {}
+        }
+    }
+
+    /// [`ColourSpace::set_intent`] for a space just made.
+    pub(crate) fn with_intent(mut self, i: Intent) -> ColourSpace {
+        if i != Intent::default() {
+            self.set_intent(i);
+        }
+        self
+    }
+
+    /// The device space with `n` components, through the document's output
+    /// intent profile when it has one for that many (D184); else
+    /// [`ColourSpace::by_components`].
+    pub(crate) fn device(doc: &Document, n: usize) -> ColourSpace {
+        device(doc, ColourSpace::by_components(n))
+    }
+
     /// Resolve a colour-space operand: a name (looked up in the resource
     /// dictionary's `/ColorSpace` unless it's a device family) or an array.
     /// Anything unreadable is DeviceGray, the initial space.
@@ -214,11 +293,29 @@ impl ColourSpace {
     }
 }
 
-fn family(name: &[u8]) -> Option<ColourSpace> {
+/// A device space, as the output intent's profile renders it (§14.11.5,
+/// D184): the profile of the document's `/OutputIntents` when its colour
+/// space has as many components. Otherwise `base` itself.
+fn device(doc: &Document, base: ColourSpace) -> ColourSpace {
+    match doc.output_profile() {
+        Some(profile) if profile.components() == base.components() => ColourSpace::Icc {
+            profile,
+            alt: Box::new(base),
+            intent: Intent::default(),
+        },
+        _ => base,
+    }
+}
+
+fn family(doc: &Document, name: &[u8]) -> Option<ColourSpace> {
     Some(match name {
-        b"DeviceGray" | b"G" | b"CalGray" => ColourSpace::Gray,
-        b"DeviceRGB" | b"RGB" | b"CalRGB" => ColourSpace::Rgb,
-        b"DeviceCMYK" | b"CMYK" | b"CalCMYK" => ColourSpace::Cmyk,
+        b"DeviceGray" | b"G" => device(doc, ColourSpace::Gray),
+        b"DeviceRGB" | b"RGB" => device(doc, ColourSpace::Rgb),
+        b"DeviceCMYK" | b"CMYK" => device(doc, ColourSpace::Cmyk),
+        // Without their dictionary, the Cal spaces are the device ones.
+        b"CalGray" => ColourSpace::Gray,
+        b"CalRGB" => ColourSpace::Rgb,
+        b"CalCMYK" => ColourSpace::Cmyk,
         b"Pattern" => ColourSpace::Pattern(None),
         _ => return None,
     })
@@ -231,7 +328,7 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
     let o = doc.resolve(o).ok()?;
     match o {
         Object::Name(n) => {
-            if let Some(cs) = family(n.as_bytes()) {
+            if let Some(cs) = family(doc, n.as_bytes()) {
                 return Some(cs);
             }
             let named = res
@@ -253,6 +350,9 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                         return None;
                     };
                     let n = s.dict.get(b"N").and_then(number).map(|v| v as i64);
+                    // The alternate stays the plain device space: it gives
+                    // the count and the initial colour, and is what an
+                    // unusable profile falls back to.
                     let alt = match n {
                         Some(1) => Some(ColourSpace::Gray),
                         Some(3) => Some(ColourSpace::Rgb),
@@ -279,9 +379,54 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                         Some(profile) => ColourSpace::Icc {
                             profile,
                             alt: Box::new(alt),
+                            intent: Intent::default(),
                         },
                         None => alt,
                     })
+                }
+                b"CalGray" => {
+                    let d = arg(1).and_then(Object::as_dict);
+                    let gamma = d
+                        .and_then(|d| d.get(b"Gamma"))
+                        .and_then(number)
+                        .filter(|g| g.is_finite() && *g > 0.0 && *g <= 10.0)
+                        .unwrap_or(1.0);
+                    Some(ColourSpace::CalGray { gamma })
+                }
+                b"CalRGB" => {
+                    let d = arg(1).and_then(Object::as_dict);
+                    let nums = |k: &[u8], n: usize| -> Option<Vec<f64>> {
+                        let Some(Object::Array(v)) = d.and_then(|d| d.get(k)) else {
+                            return None;
+                        };
+                        let v: Vec<f64> = v
+                            .iter()
+                            .filter_map(|o| number(doc.resolve(o).ok()?))
+                            .collect();
+                        (v.len() == n && v.iter().all(|x| x.is_finite())).then_some(v)
+                    };
+                    let white = nums(b"WhitePoint", 3).filter(|w| w.iter().all(|v| *v > 0.0));
+                    let Some(white) = white else {
+                        // §8.6.5.3 requires a white point; without a usable
+                        // one the colours are device RGB's.
+                        return Some(ColourSpace::Rgb);
+                    };
+                    let gamma = nums(b"Gamma", 3)
+                        .filter(|g| g.iter().all(|v| *v > 0.0 && *v <= 10.0))
+                        .and_then(|g| Some([*g.first()?, *g.get(1)?, *g.get(2)?]))
+                        .unwrap_or([1.0; 3]);
+                    // The matrix's columns A, B, C are (XA YA ZA), … as
+                    // written, so row-major it reads transposed.
+                    let to_xyz = match nums(b"Matrix", 9).as_deref() {
+                        Some(&[xa, ya, za, xb, yb, zb, xc, yc, zc]) => {
+                            [[xa, xb, xc], [ya, yb, yc], [za, zb, zc]]
+                        }
+                        _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    };
+                    let [wx, wy, wz] = white.as_slice().try_into().ok()?;
+                    let adapt = bradford([wx, wy, wz], D65);
+                    let m = mul_mm(&XYZ_D65_TO_SRGB, &mul_mm(&adapt, &to_xyz));
+                    Some(ColourSpace::CalRgb { gamma, m })
                 }
                 b"Lab" => {
                     let d = arg(1).and_then(Object::as_dict);
@@ -351,7 +496,7 @@ fn resolve(doc: &Document, o: &Object, res: Option<&Dict>, depth: usize) -> Opti
                         .and_then(|b| resolve(doc, b, res, depth.saturating_add(1)))
                         .map(Box::new),
                 )),
-                other => family(other),
+                other => family(doc, other),
             }
         }
         _ => None,
@@ -383,6 +528,52 @@ fn process(name: &[u8]) -> Option<usize> {
         b"Black" => Some(3),
         _ => None,
     }
+}
+
+/// The D65 white point (sRGB's), XYZ.
+const D65: [f64; 3] = [0.9505, 1.0, 1.089];
+/// XYZ (D65) to linear sRGB (IEC 61966-2-1).
+const XYZ_D65_TO_SRGB: [[f64; 3]; 3] = [
+    [3.2406, -1.5372, -0.4986],
+    [-0.9689, 1.8758, 0.0415],
+    [0.0557, -0.2040, 1.0570],
+];
+/// The Bradford cone response matrix.
+const BRADFORD: [[f64; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+const BRADFORD_INV: [[f64; 3]; 3] = [
+    [0.986_993, -0.147_054, 0.159_963],
+    [0.432_305, 0.518_360, 0.049_291],
+    [-0.008_529, 0.040_043, 0.968_487],
+];
+
+fn mul3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+}
+
+fn mul_mm(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let [[b00, b01, b02], [b10, b11, b12], [b20, b21, b22]] = *b;
+    let [c0, c1, c2] = [
+        mul3(a, [b00, b10, b20]),
+        mul3(a, [b01, b11, b21]),
+        mul3(a, [b02, b12, b22]),
+    ];
+    let [[c00, c10, c20], [c01, c11, c21], [c02, c12, c22]] = [c0, c1, c2];
+    [[c00, c01, c02], [c10, c11, c12], [c20, c21, c22]]
+}
+
+/// Chromatic adaptation of XYZ from white `from` to white `to` (Bradford).
+fn bradford(from: [f64; 3], to: [f64; 3]) -> [[f64; 3]; 3] {
+    let (s, d) = (mul3(&BRADFORD, from), mul3(&BRADFORD, to));
+    let scale = [
+        [d[0] / s[0], 0.0, 0.0],
+        [0.0, d[1] / s[1], 0.0],
+        [0.0, 0.0, d[2] / s[2]],
+    ];
+    mul_mm(&BRADFORD_INV, &mul_mm(&scale, &BRADFORD))
 }
 
 /// CIE L*a*b* (white point `w`) to sRGB, with a von Kries scaling from

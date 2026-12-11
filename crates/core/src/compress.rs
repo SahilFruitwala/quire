@@ -10,6 +10,10 @@ use crate::idhash;
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::writer::{Prepared, write_object};
 
+/// Decoded streams of at least this many bytes are left alone when their
+/// Flate data is already 70% or more of that size (D183).
+const NEAR_INCOMPRESSIBLE_MIN: usize = 256 * 1024;
+
 /// Re-encode a stream's raw bytes when that makes them smaller. Only
 /// unfiltered streams and streams whose whole filter chain is one
 /// FlateDecode are touched; predictors stay as they are (the Flate layer is
@@ -50,6 +54,13 @@ pub(crate) fn recompress<'a>(
             }
             let (plain, end) = inflate_capped(&raw, cap);
             if end != End::Complete {
+                return raw;
+            }
+            // Little for a re-encode to find in what is already within
+            // 70% of its decoded size, and a lot of work finding it (D183).
+            if plain.len() >= NEAR_INCOMPRESSIBLE_MIN
+                && raw.len().saturating_mul(10) >= plain.len().saturating_mul(7)
+            {
                 return raw;
             }
             let cand = deflate_zlib_at(&plain, level);
