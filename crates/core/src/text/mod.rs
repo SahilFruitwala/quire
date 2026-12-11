@@ -442,12 +442,24 @@ impl Collector {
         let text = match props.get(b"ActualText").and_then(|o| doc.resolve(o).ok()) {
             Some(Object::String(s)) => crate::fill::decode_text(&s.bytes),
             _ => {
-                // MCIDs in a form XObject belong to the form's own
-                // `/StructParents`, not the page's.
+                // MCIDs in a form XObject with its own `/StructParents`
+                // belong to that, not the page's (not mapped). A form
+                // without one is read as part of the page: Quire's resize
+                // and N-up (D121) move a page's content into such a form,
+                // keeping the page's `/StructParents`.
                 let mcid = props.get(b"MCID").and_then(|o| doc.resolve(o).ok());
-                let (Some(Object::Integer(mcid)), None) = (mcid, v.location.form) else {
+                let Some(Object::Integer(mcid)) = mcid else {
                     return None;
                 };
+                if let Some(form) = v.location.form
+                    && doc
+                        .get(form)
+                        .ok()
+                        .and_then(Object::as_dict)
+                        .is_none_or(|d| d.get(b"StructParents").is_some())
+                {
+                    return None;
+                }
                 let (group, text) = self.structs.get(*mcid)?;
                 if self.used.contains(&group) {
                     // Another section already shows it: this one adds nothing.

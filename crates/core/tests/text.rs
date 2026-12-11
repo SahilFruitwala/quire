@@ -687,3 +687,19 @@ fn a_glyph_holding_a_whole_right_to_left_word_keeps_its_order() {
     let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
     assert_eq!(text(&d).text(), "\u{5D0} \u{5E9}\u{5DC}\u{5D5}\n\n");
 }
+
+#[test]
+fn struct_actual_text_survives_a_resize() {
+    // Resizing moves the page's content into a form XObject without
+    // `/StructParents`; its MCIDs still belong to the page.
+    let mut d = tagged(
+        "/Span <</MCID 0>> BDC q 40 0 0 12 20 150 cm /Im0 Do Q EMC \
+         /Span <</MCID 1>> BDC q 50 0 0 12 55 150 cm /Im0 Do Q EMC",
+        &["/ActualText (Hello)", "/ActualText (world)"],
+    );
+    assert_eq!(text(&d).text(), "Hello world\n\n");
+    d.resize_pages(&[0], quire_pdf::Resize::Scale(0.5)).unwrap();
+    let saved = d.save(&quire_pdf::SaveOptions::default()).unwrap();
+    let d = Document::open(saved, OpenOptions::default()).unwrap();
+    assert_eq!(text(&d).text(), "Hello world\n\n");
+}
