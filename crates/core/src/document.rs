@@ -1165,6 +1165,41 @@ impl Document {
         parsed.filter(|p| p.components() == n)
     }
 
+    /// The profile of the catalog's `/OutputIntents` (§14.11.5, D184): the
+    /// first `DestOutputProfile` that parses and isn't sRGB (sRGB colours
+    /// already are sRGB), parsed once per document.
+    pub(crate) fn output_profile(&self) -> Option<Arc<crate::render::icc::Profile>> {
+        // Object 0 is never a real object: its slot holds this answer.
+        let key = ObjId::new(0, 0);
+        if let Some(p) = self.icc.borrow().get(&key) {
+            return p.clone();
+        }
+        let found = self.find_output_profile();
+        self.icc.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn find_output_profile(&self) -> Option<Arc<crate::render::icc::Profile>> {
+        let cat = self.catalog().ok()?;
+        let Ok(Object::Array(intents)) = self.get_key(cat, b"OutputIntents") else {
+            return None;
+        };
+        intents.iter().find_map(|o| {
+            let Ok(Object::Dict(d)) = self.resolve(o) else {
+                return None;
+            };
+            let Some(Object::Ref(id)) = d.get(b"DestOutputProfile") else {
+                return None;
+            };
+            let Ok(Object::Stream(s)) = self.get(*id) else {
+                return None;
+            };
+            let n =
+                usize::try_from(s.dict.get(b"N").and_then(crate::content::number)? as i64).ok()?;
+            self.icc_profile(*id, n).filter(|p| !p.is_srgb())
+        })
+    }
+
     /// Glyph → text of the TrueType program in stream `id`, built once per
     /// document.
     pub(crate) fn glyph_text(&self, id: ObjId) -> Option<Arc<crate::unicode::GlyphText>> {

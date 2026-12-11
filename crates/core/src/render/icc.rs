@@ -6,7 +6,10 @@
 //! gray and RGB matrix/TRC profiles, and `AToB` lookup tables (`mft1`,
 //! `mft2`, `mAB `) for gray, RGB and CMYK. Gray and RGB use their
 //! matrix/TRC model when they have one; CMYK and table-only profiles use
-//! `A2B0` (perceptual), falling back to `A2B1` and `A2B2`. Anything else
+//! the `AToB` table of the rendering intent (D184): `A2B0` perceptual,
+//! `A2B1` relative colorimetric (and absolute, scaled by the media white
+//! point), `A2B2` saturation, each falling back to the others in the order
+//! the ICC specification gives (ICC.1:2010 §9.2.1–9.2.3). Anything else
 //! is `None`, and the caller uses the colour space's alternate.
 //!
 //! Lenient (D10, D14): offsets and counts are checked against the data,
@@ -17,11 +20,47 @@ const MAX_CLUT: usize = 1 << 22;
 /// Most entries in one curve table.
 const MAX_CURVE: usize = 1 << 16;
 
+/// A rendering intent (ISO 32000-1 §8.6.5.8, Table 70; ICC.1:2010 §7.2.15).
+/// The initial intent is relative colorimetric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Intent {
+    Perceptual,
+    #[default]
+    RelativeColorimetric,
+    Saturation,
+    AbsoluteColorimetric,
+}
+
+impl Intent {
+    /// The intent a name gives; `None` for an unknown name.
+    pub(crate) fn from_name(name: &[u8]) -> Option<Intent> {
+        Some(match name {
+            b"Perceptual" => Intent::Perceptual,
+            b"RelativeColorimetric" => Intent::RelativeColorimetric,
+            b"Saturation" => Intent::Saturation,
+            b"AbsoluteColorimetric" => Intent::AbsoluteColorimetric,
+            _ => return None,
+        })
+    }
+
+    /// The `AToB` tables to try, in order (A2B0, A2B1, A2B2 are 0, 1, 2).
+    fn tables(self) -> [usize; 3] {
+        match self {
+            Intent::Perceptual => [0, 1, 2],
+            Intent::RelativeColorimetric | Intent::AbsoluteColorimetric => [1, 0, 2],
+            Intent::Saturation => [2, 0, 1],
+        }
+    }
+}
+
 /// A parsed profile: its input components and how they become sRGB.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Profile {
     n: usize,
     model: Model,
+    /// The media white point (`wtpt`), which absolute colorimetric scales
+    /// the PCS by; `None` when the profile has none.
+    white: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,7 +69,49 @@ enum Model {
     Gray(Curve),
     /// RGB matrix/TRC: curves to linear, then columns rXYZ, gXYZ, bXYZ.
     Matrix([Curve; 3], [[f64; 3]; 3]),
-    Lut(Lut),
+    /// `AToB` tables, one per intent family, each read on first use.
+    Tables(Box<Tables>),
+}
+
+/// The profile's bytes and the `AToB0`–`AToB2` tables read from them so
+/// far (profiles with CMYK tables run to megabytes; most pages use one
+/// intent).
+#[derive(Debug, Clone, PartialEq)]
+struct Tables {
+    data: Vec<u8>,
+    n: usize,
+    pcs_lab: bool,
+    luts: [std::sync::OnceLock<Option<Lut>>; 3],
+}
+
+impl Tables {
+    /// The table for `intent`, with the fallbacks of [`Intent::tables`].
+    fn pick(&self, intent: Intent) -> Option<&Lut> {
+        intent.tables().into_iter().find_map(|i| {
+            self.luts
+                .get(i)?
+                .get_or_init(|| {
+                    let sig = [b"A2B0", b"A2B1", b"A2B2"].get(i)?;
+                    find_tag(&self.data, sig).and_then(|t| lut(t, self.n, self.pcs_lab))
+                })
+                .as_ref()
+        })
+    }
+}
+
+/// The data of tag `sig`.
+fn find_tag<'a>(data: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
+    let r = Reader(data);
+    let count = usize::try_from(r.u32(128)?).ok()?.min(1024);
+    (0..count).find_map(|i| {
+        let at = i.checked_mul(12)?.checked_add(132)?;
+        if r.tag_sig(at)? != *sig {
+            return None;
+        }
+        let off = usize::try_from(r.u32(at.checked_add(4)?)?).ok()?;
+        let len = usize::try_from(r.u32(at.checked_add(8)?)?).ok()?;
+        data.get(off..off.checked_add(len)?)
+    })
 }
 
 /// A one-dimensional curve on 0–1.
@@ -210,18 +291,7 @@ impl Profile {
             b"Lab " => true,
             _ => return None,
         };
-        let count = usize::try_from(r.u32(128)?).ok()?.min(1024);
-        let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
-            (0..count).find_map(|i| {
-                let at = i.checked_mul(12)?.checked_add(132)?;
-                if r.tag_sig(at)? != *sig {
-                    return None;
-                }
-                let off = usize::try_from(r.u32(at.checked_add(4)?)?).ok()?;
-                let len = usize::try_from(r.u32(at.checked_add(8)?)?).ok()?;
-                data.get(off..off.checked_add(len)?)
-            })
-        };
+        let tag = |sig: &[u8; 4]| find_tag(data, sig);
         let model = match n {
             1 => tag(b"kTRC").and_then(curve).map(Model::Gray),
             3 => (|| {
@@ -243,12 +313,20 @@ impl Profile {
         };
         let model = match model {
             Some(m) => m,
-            None => [b"A2B0", b"A2B1", b"A2B2"]
-                .into_iter()
-                .find_map(|s| tag(s).and_then(|t| lut(t, n, pcs_lab)))
-                .map(Model::Lut)?,
+            None => {
+                let tables = Tables {
+                    data: data.to_vec(),
+                    n,
+                    pcs_lab,
+                    luts: Default::default(),
+                };
+                // At least one table must read, or the profile is no use.
+                tables.pick(Intent::Perceptual)?;
+                Model::Tables(Box::new(tables))
+            }
         };
-        Some(Profile { n, model })
+        let white = tag(b"wtpt").and_then(xyz_tag);
+        Some(Profile { n, model, white })
     }
 
     /// Whether this is an sRGB profile: an RGB matrix/TRC model whose
@@ -291,11 +369,16 @@ impl Profile {
         self.n
     }
 
-    /// Linear sRGB (clipped to 0–1) of `c`, components 0–1.
-    pub(crate) fn to_linear_srgb(&self, c: &[f64]) -> [f64; 3] {
+    /// Linear sRGB (clipped to 0–1) of `c`, components 0–1, under
+    /// `intent`. Gray and matrix/TRC profiles have one rendering for the
+    /// perceptual, relative colorimetric and saturation intents; absolute
+    /// colorimetric also scales the PCS by the media white point
+    /// (ICC.1:2010 §6.3.2), so paper white keeps its tint.
+    pub(crate) fn to_linear_srgb(&self, c: &[f64], intent: Intent) -> [f64; 3] {
         let at = |i: usize| c.get(i).copied().unwrap_or(0.0);
-        let xyz = match &self.model {
+        let mut xyz = match &self.model {
             Model::Gray(trc) => {
+                // Neutral at every intent: the curve gives luminance.
                 let y = trc.eval(at(0));
                 return [y; 3];
             }
@@ -303,8 +386,18 @@ impl Profile {
                 let lin = [trc[0].eval(at(0)), trc[1].eval(at(1)), trc[2].eval(at(2))];
                 mul(m, lin)
             }
-            Model::Lut(l) => l.eval(c),
+            Model::Tables(t) => match t.pick(intent) {
+                Some(l) => l.eval(c),
+                None => return [0.0; 3],
+            },
         };
+        if intent == Intent::AbsoluteColorimetric
+            && let Some(w) = self.white
+        {
+            for ((v, w), d) in xyz.iter_mut().zip(w).zip(D50) {
+                *v *= w / d;
+            }
+        }
         mul(&XYZ_D50_TO_SRGB, xyz).map(|v| {
             if v.is_finite() {
                 v.clamp(0.0, 1.0)
@@ -686,11 +779,19 @@ mod tests {
     fn matrix_trc() {
         let p = Profile::parse(&srgb_like()).unwrap();
         assert_eq!(p.components(), 3);
-        assert!(close(p.to_linear_srgb(&[1.0, 1.0, 1.0]), [1.0; 3], 0.01));
-        assert!(close(p.to_linear_srgb(&[0.0; 3]), [0.0; 3], 1e-9));
-        let red = p.to_linear_srgb(&[1.0, 0.0, 0.0]);
+        assert!(close(
+            p.to_linear_srgb(&[1.0, 1.0, 1.0], Intent::default()),
+            [1.0; 3],
+            0.01
+        ));
+        assert!(close(
+            p.to_linear_srgb(&[0.0; 3], Intent::default()),
+            [0.0; 3],
+            1e-9
+        ));
+        let red = p.to_linear_srgb(&[1.0, 0.0, 0.0], Intent::default());
         assert!(close(red, [1.0, 0.0, 0.0], 0.01), "{red:?}");
-        let mid = p.to_linear_srgb(&[0.5; 3]);
+        let mid = p.to_linear_srgb(&[0.5; 3], Intent::default());
         assert!(close(mid, [0.5f64.powf(2.2); 3], 0.01), "{mid:?}");
     }
 
@@ -724,7 +825,7 @@ mod tests {
     #[test]
     fn gray_trc() {
         let p = Profile::parse(&profile(b"GRAY", b"XYZ ", &[(b"kTRC", gamma(1.0))])).unwrap();
-        assert_eq!(p.to_linear_srgb(&[0.25]), [0.25; 3]);
+        assert_eq!(p.to_linear_srgb(&[0.25], Intent::default()), [0.25; 3]);
     }
 
     /// A 2-point-grid CMYK → Lab `mft2`: identity curves, and a CLUT where
@@ -755,11 +856,106 @@ mod tests {
         }
         let p = Profile::parse(&profile(b"CMYK", b"Lab ", &[(b"A2B0", t)])).unwrap();
         assert_eq!(p.components(), 4);
-        let white = p.to_linear_srgb(&[0.0; 4]);
+        let white = p.to_linear_srgb(&[0.0; 4], Intent::default());
         assert!(close(white, [1.0; 3], 0.01), "{white:?}");
         // L* 50 is Y 0.184; gray stays gray.
-        let ink = p.to_linear_srgb(&[0.0, 0.0, 0.0, 1.0]);
+        let ink = p.to_linear_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::default());
         assert!(close(ink, [0.184; 3], 0.01), "{ink:?}");
+    }
+
+    /// A CMYK → Lab `mft2` like `mft2_cmyk_lab`, with L* of any ink `l`.
+    fn cmyk_table(l: u16) -> Vec<u8> {
+        let mut t = b"mft2".to_vec();
+        t.extend_from_slice(&[0; 4]);
+        t.extend_from_slice(&[4, 3, 2, 0]);
+        for i in 0..9 {
+            t.extend_from_slice(&fixed(if i % 4 == 0 { 1.0 } else { 0.0 }));
+        }
+        t.extend_from_slice(&2u16.to_be_bytes());
+        t.extend_from_slice(&2u16.to_be_bytes());
+        let ramp = |t: &mut Vec<u8>| t.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+        for _ in 0..4 {
+            ramp(&mut t);
+        }
+        for corner in 0..16 {
+            let l = if corner == 0 { 0xFF00 } else { l };
+            for v in [l, 0x8000, 0x8000] {
+                t.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        for _ in 0..3 {
+            ramp(&mut t);
+        }
+        t
+    }
+
+    /// Each intent reads its own table, and falls back as the ICC
+    /// specification says when its tag is missing (D184).
+    #[test]
+    fn intents_pick_tables() {
+        let all = Profile::parse(&profile(
+            b"CMYK",
+            b"Lab ",
+            &[
+                (b"A2B0", cmyk_table(0x7F80)), // L* 50
+                (b"A2B1", cmyk_table(0x3300)), // L* 20
+                (b"A2B2", cmyk_table(0xB200)), // L* 70
+            ],
+        ))
+        .unwrap();
+        let ink = [0.0, 0.0, 0.0, 1.0];
+        let y = |p: &Profile, i| p.to_linear_srgb(&ink, i)[0];
+        let (per, rel, sat) = (
+            y(&all, Intent::Perceptual),
+            y(&all, Intent::RelativeColorimetric),
+            y(&all, Intent::Saturation),
+        );
+        assert!((per - 0.184).abs() < 0.01, "{per}"); // L* 50
+        assert!(rel < per && per < sat, "{rel} {per} {sat}");
+        assert_eq!(y(&all, Intent::AbsoluteColorimetric), rel); // no wtpt
+        // Only A2B0: every intent uses it. Only A2B1: perceptual does too.
+        let only0 =
+            Profile::parse(&profile(b"CMYK", b"Lab ", &[(b"A2B0", cmyk_table(0x7F80))])).unwrap();
+        for i in [Intent::RelativeColorimetric, Intent::Saturation] {
+            assert_eq!(y(&only0, i), per);
+        }
+        let only1 =
+            Profile::parse(&profile(b"CMYK", b"Lab ", &[(b"A2B1", cmyk_table(0x3300))])).unwrap();
+        assert_eq!(y(&only1, Intent::Perceptual), rel);
+        // A profile with no readable table is refused.
+        assert_eq!(Profile::parse(&profile(b"CMYK", b"Lab ", &[])), None);
+    }
+
+    /// Absolute colorimetric scales by the media white point; the other
+    /// intents don't.
+    #[test]
+    fn absolute_scales_by_the_media_white() {
+        let mut tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"rXYZ", xyz([0.4361, 0.2225, 0.0139])),
+            (b"gXYZ", xyz([0.3851, 0.7169, 0.0971])),
+            (b"bXYZ", xyz([0.1431, 0.0606, 0.7141])),
+            (b"rTRC", gamma(1.0)),
+            (b"gTRC", gamma(1.0)),
+            (b"bTRC", gamma(1.0)),
+        ];
+        let plain = Profile::parse(&profile(b"RGB ", b"XYZ ", &tags)).unwrap();
+        tags.push((b"wtpt", xyz([0.9, 0.95, 0.7])));
+        let tinted = Profile::parse(&profile(b"RGB ", b"XYZ ", &tags)).unwrap();
+        let white = [1.0; 3];
+        for i in [
+            Intent::Perceptual,
+            Intent::RelativeColorimetric,
+            Intent::Saturation,
+        ] {
+            assert!(close(tinted.to_linear_srgb(&white, i), [1.0; 3], 0.01));
+        }
+        let abs = tinted.to_linear_srgb(&white, Intent::AbsoluteColorimetric);
+        assert!(abs[2] < 0.86 && abs[2] < abs[0], "{abs:?}");
+        assert!(close(
+            plain.to_linear_srgb(&white, Intent::AbsoluteColorimetric),
+            [1.0; 3],
+            0.01
+        ));
     }
 
     /// An `mAB ` with only B curves and a matrix: RGB → XYZ.
@@ -792,9 +988,13 @@ mod tests {
             t.extend_from_slice(&fixed(0.0));
         }
         let p = Profile::parse(&profile(b"RGB ", b"XYZ ", &[(b"A2B0", t)])).unwrap();
-        assert!(close(p.to_linear_srgb(&[1.0; 3]), [1.0; 3], 0.01));
         assert!(close(
-            p.to_linear_srgb(&[0.0, 1.0, 0.0]),
+            p.to_linear_srgb(&[1.0; 3], Intent::default()),
+            [1.0; 3],
+            0.01
+        ));
+        assert!(close(
+            p.to_linear_srgb(&[0.0, 1.0, 0.0], Intent::default()),
             [0.0, 1.0, 0.0],
             0.01
         ));

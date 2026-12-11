@@ -2078,3 +2078,362 @@ fn region_is_exactly_that_part_of_the_page() {
         );
     }
 }
+
+// ---- colour: CalRGB, CalGray, intents, output intents (#119, D184) ---------
+
+fn fixed(v: f64) -> [u8; 4] {
+    ((v * 65536.0).round() as i32).to_be_bytes()
+}
+
+/// An ICC profile of class `mntr` with `tags` (signature, element bytes).
+fn icc(space: &[u8; 4], pcs: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut head = vec![0u8; 128];
+    head[12..16].copy_from_slice(b"mntr");
+    head[16..20].copy_from_slice(space);
+    head[20..24].copy_from_slice(pcs);
+    let mut table = (tags.len() as u32).to_be_bytes().to_vec();
+    let mut body = Vec::new();
+    let start = 128 + 4 + 12 * tags.len();
+    for (sig, data) in tags {
+        table.extend_from_slice(*sig);
+        table.extend_from_slice(&((start + body.len()) as u32).to_be_bytes());
+        table.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    [head, table, body].concat()
+}
+
+fn xyz_tag(v: [f64; 3]) -> Vec<u8> {
+    [
+        b"XYZ ".to_vec(),
+        vec![0; 4],
+        fixed(v[0]).to_vec(),
+        fixed(v[1]).to_vec(),
+        fixed(v[2]).to_vec(),
+    ]
+    .concat()
+}
+
+fn gamma_tag(g: f64) -> Vec<u8> {
+    [
+        b"curv".to_vec(),
+        vec![0; 4],
+        1u32.to_be_bytes().to_vec(),
+        ((g * 256.0) as u16).to_be_bytes().to_vec(),
+    ]
+    .concat()
+}
+
+/// A gamma 2.2 RGB matrix profile (D50 primaries) whose media white point
+/// is tinted, so that absolute colorimetric shows the paper's colour.
+fn tinted_rgb_profile() -> Vec<u8> {
+    icc(
+        b"RGB ",
+        b"XYZ ",
+        &[
+            (b"rXYZ", xyz_tag([0.4361, 0.2225, 0.0139])),
+            (b"gXYZ", xyz_tag([0.3851, 0.7169, 0.0971])),
+            (b"bXYZ", xyz_tag([0.1431, 0.0606, 0.7141])),
+            (b"rTRC", gamma_tag(2.2)),
+            (b"gTRC", gamma_tag(2.2)),
+            (b"bTRC", gamma_tag(2.2)),
+            (b"wtpt", xyz_tag([0.9, 0.95, 0.7])),
+        ],
+    )
+}
+
+/// A CMYK profile (`mft2`, 2-point grid, legacy Lab) where no ink is white
+/// and any ink is `l_ink` (0x7F80 is L* 50).
+fn cmyk_table(l_ink: u16) -> Vec<u8> {
+    let mut t = b"mft2".to_vec();
+    t.extend_from_slice(&[0; 4]);
+    t.extend_from_slice(&[4, 3, 2, 0]);
+    for i in 0..9 {
+        t.extend_from_slice(&fixed(if i % 4 == 0 { 1.0 } else { 0.0 }));
+    }
+    t.extend_from_slice(&2u16.to_be_bytes());
+    t.extend_from_slice(&2u16.to_be_bytes());
+    let ramp = |t: &mut Vec<u8>| t.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+    for _ in 0..4 {
+        ramp(&mut t);
+    }
+    for corner in 0..16 {
+        let l: u16 = if corner == 0 { 0xFF00 } else { l_ink };
+        for v in [l, 0x8000, 0x8000] {
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    for _ in 0..3 {
+        ramp(&mut t);
+    }
+    t
+}
+
+fn hex_stream(dict: &str, data: &[u8]) -> String {
+    stream(&format!("{dict} /Filter /ASCIIHexDecode"), &hex(data))
+}
+
+#[test]
+fn cal_gray_and_cal_rgb() {
+    // CalGray: A^gamma is luminance, then sRGB's encoding. Gamma 1: 0.5 is
+    // 188; gamma 2.2: 0.5 is 128.
+    let d = doc(
+        "/Resources <</ColorSpace <</G1 [/CalGray <</WhitePoint [0.9505 1 1.089] /Gamma 1>>] \
+         /G2 [/CalGray <</WhitePoint [0.9505 1 1.089] /Gamma 2.2>>]>>>>",
+        "/G1 cs 0.5 sc 0 0 10 10 re f /G2 cs 0.5 sc 10 0 10 10 re f",
+        &[],
+    );
+    let p = render(&d);
+    let a = px(&p, 5, 45);
+    assert!(
+        a[0].abs_diff(188) <= 1 && a[0] == a[1] && a[1] == a[2],
+        "{a:?}"
+    );
+    let b = px(&p, 15, 45);
+    assert!(b[0].abs_diff(128) <= 1 && b[0] == b[2], "{b:?}");
+
+    // CalRGB with sRGB's primaries and white (D65): red stays red, and
+    // mid-gray at gamma 2.2 is 128.
+    let srgb = "/CalRGB <</WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] \
+                /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505]>>";
+    // D50 primaries and white: adapted to D65 (Bradford), white is white.
+    let d50 = "/CalRGB <</WhitePoint [0.9642 1 0.8249] /Gamma [1.8 1.8 1.8] \
+               /Matrix [0.4361 0.2225 0.0139 0.3851 0.7169 0.0971 0.1431 0.0606 0.7141]>>";
+    let d = doc(
+        &format!("/Resources <</ColorSpace <</A [{srgb}] /B [{d50}]>>>>"),
+        "/A cs 1 0 0 sc 0 0 10 10 re f /A cs 0.5 0.5 0.5 sc 10 0 10 10 re f \
+         /B cs 1 1 1 sc 20 0 10 10 re f /B cs 0.5 0.5 0.5 sc 30 0 10 10 re f \
+         /B cs 1 0 0 sc 40 0 10 10 re f",
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 5, 45), [255, 0, 0, 255]);
+    let g = px(&p, 15, 45);
+    assert!(
+        g[0].abs_diff(128) <= 1 && g[0] == g[1] && g[1] == g[2],
+        "{g:?}"
+    );
+    let w = px(&p, 25, 45);
+    assert!(w[0] >= 254 && w[1] >= 254 && w[2] >= 254, "{w:?}");
+    let g = px(&p, 35, 45);
+    assert!(g[0].abs_diff(146) <= 2 && g[0].abs_diff(g[2]) <= 1, "{g:?}");
+    let r = px(&p, 45, 45);
+    assert!(r[0] >= 254 && r[1] <= 1 && r[2] <= 1, "{r:?}");
+
+    // Missing white point (required): treated as device RGB.
+    let d = doc(
+        "/Resources <</ColorSpace <</A [/CalRGB <</Gamma [1 1 1]>>]>>>>",
+        "/A cs 0.5 0.5 0.5 sc 0 0 10 10 re f",
+        &[],
+    );
+    assert_eq!(px(&render(&d), 5, 45), [128, 128, 128, 255]);
+
+    // A CalRGB image goes through the same conversion.
+    let d = doc(
+        &format!("/Resources <</XObject <</I 5 0 R>> /ColorSpace <</A [{srgb}]>>>>"),
+        "q 100 0 0 50 0 0 cm /I Do Q",
+        &[stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+             /ColorSpace [/CalRGB <</WhitePoint [0.9505 1 1.089] /Gamma [1 1 1] \
+             /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505]>>] \
+             /Filter /ASCIIHexDecode",
+            "808080>",
+        )],
+    );
+    // 0.502 linear is 188 in sRGB.
+    let i = px(&render(&d), 50, 25);
+    assert!(i[0].abs_diff(188) <= 2 && i[0] == i[1], "{i:?}");
+}
+
+#[test]
+fn rendering_intents_choose_the_icc_table() {
+    let profile = hex_stream("/N 3", &tinted_rgb_profile());
+    let res = "/Resources <</ColorSpace <</P [/ICCBased 5 0 R]>> /ExtGState <</Abs <</RI /AbsoluteColorimetric>>>> \
+               /XObject <</Plain 6 0 R /Abs 7 0 R>>>>";
+    let img = |extra: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+                 /ColorSpace [/ICCBased 5 0 R] /Filter /ASCIIHexDecode {extra}"
+            ),
+            "ffffff>",
+        )
+    };
+    let d = doc(
+        res,
+        // Default (relative colorimetric): white. `ri`: the paper's tint,
+        // which `gs /RI` restores to the initial state with Q.
+        "/P cs 1 1 1 sc 0 0 10 10 re f \
+         q /AbsoluteColorimetric ri 10 0 10 10 re f Q \
+         q /Abs gs 20 0 10 10 re f Q \
+         30 0 10 10 re f \
+         q /Perceptual ri 40 0 10 10 re f Q \
+         q 10 0 0 10 50 0 cm /Plain Do Q \
+         q 10 0 0 10 60 0 cm /Abs Do Q \
+         q /AbsoluteColorimetric ri 10 0 0 10 70 0 cm /Plain Do Q",
+        &[profile, img(""), img("/Intent /AbsoluteColorimetric")],
+    );
+    let p = render(&d);
+    let white = |x: u32| px(&p, x, 45);
+    let tinted = |c: [u8; 4]| c[2] < 245 && c[2] + 8 < c[0] && c[3] == 255;
+    for x in [5, 35, 45, 55] {
+        let c = white(x);
+        assert!(c[0] >= 253 && c[1] >= 253 && c[2] >= 253, "{x}: {c:?}");
+    }
+    for x in [15, 25, 65, 75] {
+        assert!(tinted(white(x)), "{x}: {:?}", white(x));
+    }
+    // The tint is the media white point: XYZ (0.9, 0.95, 0.7) in sRGB.
+    let c = white(15);
+    assert!(
+        c[0].abs_diff(247) <= 2 && c[1].abs_diff(250) <= 2 && c[2].abs_diff(235) <= 3,
+        "{c:?}"
+    );
+
+    // An image drawn again under another intent isn't served from the cache.
+    let again = doc(
+        res,
+        "q 10 0 0 10 0 0 cm /Plain Do Q q /AbsoluteColorimetric ri 10 0 0 10 10 0 cm /Plain Do Q",
+        &[hex_stream("/N 3", &tinted_rgb_profile()), img(""), img("")],
+    );
+    let p = render(&again);
+    assert!(px(&p, 5, 45)[2] >= 253);
+    assert!(tinted(px(&p, 15, 45)));
+}
+
+#[test]
+fn cmyk_tables_follow_the_intent_and_output_intents_apply() {
+    // A2B0 (perceptual) makes any ink L* 50; A2B1 (relative) makes it L* 20.
+    let profile = icc(
+        b"CMYK",
+        b"Lab ",
+        &[(b"A2B0", cmyk_table(0x7F80)), (b"A2B1", cmyk_table(0x3300))],
+    );
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R /OutputIntents [<</Type /OutputIntent /S /GTS_PDFX \
+         /OutputConditionIdentifier (X) /DestOutputProfile 5 0 R>>]>>"
+            .to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources \
+         <</ColorSpace <</D /DeviceCMYK /I [/ICCBased 5 0 R]>>>>>>"
+            .to_string(),
+        stream(
+            "",
+            // Device operators and names go through the output profile; the
+            // initial intent is relative colorimetric.
+            "0 0 0 1 k 0 0 10 10 re f \
+             q /Perceptual ri 0 0 0 1 k 10 0 10 10 re f Q \
+             /D cs 0 0 0 1 sc 20 0 10 10 re f \
+             /I cs 0 0 0 1 sc 30 0 10 10 re f \
+             q /Perceptual ri /I cs 0 0 0 1 sc 40 0 10 10 re f Q \
+             0 0 0 0 k 50 0 10 10 re f",
+        ),
+        hex_stream("/N 4", &profile),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    let level = |x: u32| px(&p, x, 45)[0];
+    // L* 20 is about 49; L* 50 about 119.
+    for x in [5, 25, 35] {
+        assert!(level(x).abs_diff(49) <= 3, "{x}: {}", level(x));
+    }
+    for x in [15, 45] {
+        assert!(level(x).abs_diff(119) <= 3, "{x}: {}", level(x));
+    }
+    assert!(level(55) >= 254);
+
+    // Without the output intent, DeviceCMYK is pdf.js's polynomial (D71).
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        objs[1].clone(),
+        objs[2].clone(),
+        objs[3].clone(),
+        objs[4].clone(),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let p = render(&d);
+    assert_eq!(px(&p, 5, 45), [44, 46, 53, 255]);
+}
+
+// ---- stencil masks in patterns, Type 3 clips (#120, D185) -------------------
+
+#[test]
+fn stencil_masks_paint_through_patterns() {
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources <<>>",
+        "1 0 0 rg 0 0 10 10 re f",
+    );
+    let res = "/Resources <</Pattern <</P 5 0 R>> /XObject <</M 6 0 R>>>>";
+    // An inline mask, left pixel painted: only that half shows the pattern.
+    let d = doc(
+        res,
+        "/Pattern cs /P scn q 100 0 0 50 0 0 cm BI /W 2 /H 1 /IM true /F /AHx ID 40> EI Q",
+        &[cell.clone(), String::new()],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 255, 255, 255]);
+    // An image XObject mask, 2 × 2 with a diagonal painted (bit 0 paints).
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode",
+        "40 80>",
+    );
+    let d = doc(
+        res,
+        "/Pattern cs /P scn q 100 0 0 50 0 0 cm /M Do Q",
+        &[cell, mask],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 12), [255, 0, 0, 255]); // top left
+    assert_eq!(px(&p, 75, 12), [255, 255, 255, 255]); // top right
+    assert_eq!(px(&p, 25, 37), [255, 255, 255, 255]); // bottom left
+    assert_eq!(px(&p, 75, 37), [255, 0, 0, 255]); // bottom right
+}
+
+#[test]
+fn type3_glyphs_add_their_shape_to_text_clips() {
+    // Glyph a (`d1`, 12 × 14 pt at size 20): a rectangle; b (`d0`): red.
+    // Mode 7 clips only; the blue box shows through the glyph shapes.
+    let d = type3_doc("BT /T3 20 Tf 7 Tr 10 10 Td (ab) Tj ET 0 0 1 rg 0 0 100 50 re f");
+    let p = render(&d);
+    assert_eq!(px(&p, 15, 33), [0, 0, 255, 255]); // inside a
+    assert_eq!(px(&p, 35, 33), [0, 0, 255, 255]); // inside b
+    assert_eq!(px(&p, 25, 33), [255, 255, 255, 255]); // the gap
+    assert_eq!(px(&p, 15, 10), [255, 255, 255, 255]); // above
+    assert_eq!(px(&p, 80, 33), [255, 255, 255, 255]); // far right
+    // Mode 4 fills and clips: a drawn in the fill colour, then more paint.
+    let d = type3_doc("0 1 0 rg BT /T3 20 Tf 4 Tr 10 10 Td (a) Tj ET 0 0 1 rg 0 0 100 50 re f");
+    let p = render(&d);
+    assert_eq!(px(&p, 15, 33), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 50, 33), [255, 255, 255, 255]);
+    // Without a clipping mode nothing clips.
+    let d = type3_doc("BT /T3 20 Tf 10 10 Td (a) Tj ET 0 0 1 rg 0 0 100 50 re f");
+    assert_eq!(px(&render(&d), 50, 33), [0, 0, 255, 255]);
+}
+
+#[test]
+fn type3_stencil_glyphs_clip_to_their_pixels() {
+    // A bitmap glyph: a 2 × 1 stencil whose left pixel is painted fills
+    // the left half of the glyph square (1000 units, size 40).
+    let res = "/Resources <</Font <</T3 5 0 R>>>>";
+    let font = "<</Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                /CharProcs <</a 6 0 R>> /Encoding <</Differences [97 /a]>> \
+                /FirstChar 97 /LastChar 97 /Widths [1000]>>"
+        .to_string();
+    let a = stream(
+        "",
+        "1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm BI /W 2 /H 1 /IM true /F /AHx ID 40> EI Q",
+    );
+    let d = doc(
+        res,
+        "BT /T3 40 Tf 7 Tr 10 5 Td (a) Tj ET 0 0 1 rg 0 0 100 50 re f",
+        &[font, a],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [0, 0, 255, 255]); // painted pixel
+    assert_eq!(px(&p, 40, 25), [255, 255, 255, 255]); // unpainted pixel
+    assert_eq!(px(&p, 70, 25), [255, 255, 255, 255]); // beyond the glyph
+}
