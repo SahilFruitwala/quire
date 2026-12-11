@@ -131,6 +131,35 @@ struct Samples {
     alpha: Option<Vec<u8>>,
 }
 
+impl Samples {
+    /// A stencil whose data decoded to 8-bit samples (JPEG 2000, or a
+    /// JPEG): the first component of each pixel, at least 128 being 1,
+    /// packed as the 1-bit rows a stencil reads. Codecs that give bits
+    /// (CCITT, JBIG2) and unfiltered data are left as they are.
+    fn pack_bits(&mut self) {
+        if self.bpc != Some(8) {
+            return;
+        }
+        let n = self.n.unwrap_or(1).max(1);
+        let stride = self.w.div_ceil(8);
+        let mut out = vec![0u8; stride.saturating_mul(self.h)];
+        for (y, row) in out.chunks_mut(stride.max(1)).enumerate() {
+            let start = y.saturating_mul(self.w).saturating_mul(n);
+            let px = self.data.get(start..).unwrap_or_default();
+            for (x, p) in px.chunks(n).take(self.w).enumerate() {
+                if p.first().is_some_and(|v| *v >= 128)
+                    && let Some(b) = row.get_mut(x / 8)
+                {
+                    *b |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        self.data = out;
+        self.bpc = Some(1);
+        self.n = Some(1);
+    }
+}
+
 /// Names in a `/Filter` or `/DecodeParms` entry, as a list.
 fn list(doc: &Document, o: Option<&Object>) -> Vec<Object> {
     match o {
@@ -576,7 +605,10 @@ fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<P
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
-    let smp = samples(&src, w, h, 1, false)?;
+    let mut smp = samples(&src, w, h, 1, false)?;
+    if stencil {
+        smp.pack_bits();
+    }
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1
@@ -1262,6 +1294,9 @@ pub(crate) fn load(
     };
     let indexed = matches!(given, Some(ColourSpace::Indexed { .. }));
     let mut smp = samples(&src, w, h, scale, indexed)?;
+    if stencil {
+        smp.pack_bits();
+    }
     let (w, h) = (smp.w, smp.h);
     let bpc = if stencil {
         1

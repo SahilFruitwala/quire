@@ -235,9 +235,32 @@ pub(super) fn decode(
                 (img.data, None)
             };
             if mask {
-                // A JPX stencil: one channel, kept at 8 bits isn't allowed
-                // for masks, so leave it to removal.
-                return None;
+                // A JPX stencil: the first channel's samples of 128 or
+                // more are 1, packed to the 1-bit rows a stencil has, as
+                // the renderer reads it. `/Decode` still applies.
+                let stride = img.width.div_ceil(8);
+                let mut bits = vec![0u8; stride.checked_mul(img.height)?];
+                for (row, px) in bits
+                    .chunks_mut(stride)
+                    .zip(colour.chunks(img.width.checked_mul(n)?))
+                {
+                    for (x, p) in px.chunks(n).enumerate() {
+                        if p.first().is_some_and(|v| *v >= 128)
+                            && let Some(b) = row.get_mut(x / 8)
+                        {
+                            *b |= 0x80 >> (x % 8);
+                        }
+                    }
+                }
+                size(&mut nd, img.width, img.height, 1)?;
+                nd.remove(b"SMaskInData");
+                nd.remove(b"ColorSpace");
+                return Some(Some(Decoded {
+                    dict: nd,
+                    data: bits,
+                    icc: None,
+                    alpha: None,
+                }));
             }
             size(&mut nd, img.width, img.height, 8)?;
             // /Decode is ignored for JPX colour images (§8.9.5.2).

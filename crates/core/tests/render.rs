@@ -613,6 +613,96 @@ fn image_masks_and_alpha() {
 }
 
 #[test]
+fn stencil_mask_images_of_other_sizes_and_senses() {
+    // A 4 × 1 red image under a coarser 2 × 1 stencil with `/Decode [1 0]`
+    // (§8.9.6.2: sample 1 paints), bits 01: the left half is masked out.
+    let red = [255u8, 0, 0].repeat(4);
+    let rgb4 = "/Width 4 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ImageMask true /Decode [1 0] /Filter /AHx",
+        &hex(&[0b0100_0000]),
+    );
+    let d = image_doc(&format!("{rgb4} /Mask 6 0 R"), "", &red, &[mask]);
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 40, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 60, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
+    // The same mask over an image taller than it is wide, drawn once with
+    // a taller mask: each mask pixel covers whole image pixels.
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 2 /ImageMask true /Filter /AHx",
+        &hex(&[0x00, 0x80]),
+    );
+    let d = image_doc(
+        "/Width 2 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &[0; 8],
+        &[mask],
+    );
+    let p = render(&d);
+    // The page shows the image 100 × 50: its top half is painted (mask
+    // row 0 is 0), the bottom half masked out.
+    assert_eq!(px(&p, 50, 10), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 50, 40), [255, 255, 255, 255]);
+}
+
+/// A JPEG 2000 stencil: its first component is the mask, 128 and over
+/// being sample 1. `jpx-rgb.jp2` is red (255) on the left half, blue (0)
+/// on the right.
+#[cfg(feature = "jpx")]
+#[test]
+fn jpx_stencil_masks() {
+    let red = [255u8, 0, 0].repeat(2);
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 16 /Height 8 /ImageMask true /Filter [/AHx /JPXDecode]",
+        &hex(&jpx("jpx-rgb.jp2")),
+    );
+    // As an image's `/Mask`: the left half is sample 1, unpainted.
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &red,
+        std::slice::from_ref(&mask),
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
+    // With `/Decode [1 0]` the halves swap.
+    let flipped = mask.replace("/ImageMask true", "/ImageMask true /Decode [1 0]");
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &red,
+        &[flipped],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 255, 255]);
+    // A stream in `/Mask` without `/ImageMask` is read the same way.
+    let plain = mask.replace("/ImageMask true", "");
+    let d = image_doc(
+        "/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+        "",
+        &red,
+        &[plain],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
+    // Drawn itself, the stencil paints the fill colour (black) on the right.
+    let d = image_doc(
+        "/Width 16 /Height 8 /ImageMask true",
+        "/JPXDecode",
+        &jpx("jpx-rgb.jp2"),
+        &[],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 20, 25), [255, 255, 255, 255]);
+    assert_eq!(px(&p, 80, 25), [0, 0, 0, 255]);
+}
+
+#[test]
 fn stencil_masks_and_inline_images() {
     // An inline stencil in the fill colour: bit 0 paints, bit 1 doesn't.
     let d = doc(
