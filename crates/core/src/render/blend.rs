@@ -2,6 +2,8 @@
 //! ISO 32000-2 §11.3.5 (blend functions) and §11.3.6 (the compositing
 //! formula), on premultiplied 8-bit RGBA.
 
+use super::gamut::GroupSpace;
+
 /// A blend mode (`/BM`, §11.3.5). `Compatible` reads as `Normal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Blend {
@@ -210,6 +212,143 @@ pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
     dst[3] = (a_o * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
 }
 
+/// [`composite`] in the colour space `space` of the group below (§11.3.4,
+/// D188): the colours are taken to its components, blended and composited
+/// there, in straight form (§11.3.6, with the complement terms folded in):
+/// `Cr = (1 − αs/αr)·Cb + (αs/αr)·((1 − αb)·Cs + αb·B(Cb, Cs))`, and then
+/// shown in sRGB again. Where the space makes no difference, that is for a
+/// Normal source that is opaque or a backdrop that is clear, the result is
+/// the source's own colour, which the page's projection then takes to the
+/// space, so it is [`composite`]'s.
+pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, space: &GroupSpace) {
+    let a_s = f32::from(src[3]) / 255.0 * k;
+    if a_s <= 0.0 {
+        return;
+    }
+    let a_b = f32::from(dst[3]) / 255.0;
+    if a_b <= 0.0 || (bm == Blend::Normal && a_s >= 1.0) {
+        return composite(dst, src, k, bm);
+    }
+    let straight = |px: [u8; 4], a: f32| {
+        let alpha = f32::from(px[3]);
+        if alpha <= 0.0 || a <= 0.0 {
+            return [0.0f32; 3];
+        }
+        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
+    };
+    let cs = space.to_group(straight(src, a_s));
+    let cb = space.to_group(straight(*dst, a_b));
+    let a_r = a_s + a_b - a_s * a_b;
+    let ratio = a_s / a_r;
+    let blended = if bm == Blend::Normal {
+        cs
+    } else {
+        space.blend(bm, cb, cs)
+    };
+    let mut cr = [0.0f32; 4];
+    for (((r, b), s), m) in cr.iter_mut().zip(cb).zip(cs).zip(blended) {
+        *r = (1.0 - ratio) * b + ratio * ((1.0 - a_b) * s + a_b * m);
+    }
+    let rgb = space.show(cr);
+    for (d, v) in dst.iter_mut().zip(rgb) {
+        *d = (v.clamp(0.0, 1.0) * a_r * 255.0 + 0.5) as u8;
+    }
+    dst[3] = (a_r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
+/// One slot of [`Memo`]: the call `(dst, src, k bits)` and its result,
+/// valid when `epoch` is the memo's own.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    key: [u32; 3],
+    out: [u8; 4],
+    epoch: u32,
+}
+
+/// Remembers [`composite_in`]'s results over one composite pass (D189).
+/// The call is a pure function of the backdrop pixel, the source pixel and
+/// `k` once the blend mode and space are fixed, and a layer is mostly runs
+/// and a few repeated colours, so two levels catch nearly every pixel: the
+/// previous call, and a direct-mapped table of the last call per slot. A
+/// hit gives the very bytes a call would, so output is unchanged.
+#[derive(Default)]
+pub(crate) struct Memo {
+    /// The table, made on the first call that misses `last`.
+    slots: Vec<Slot>,
+    /// Marks which slots belong to the current pass; 0 is never current,
+    /// so a fresh slot can't hit.
+    epoch: u32,
+    /// The previous call's key and result.
+    last: Option<([u32; 3], [u8; 4])>,
+}
+
+impl Memo {
+    const SLOTS: usize = 4096;
+
+    /// Start a pass: the blend mode or space may differ from the last, so
+    /// everything held goes. Bumping the epoch drops the table in O(1).
+    pub(crate) fn begin(&mut self) {
+        self.last = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // Wrapped after 2³² passes: old slots would match again.
+            self.slots.clear();
+            self.epoch = 1;
+        }
+    }
+
+    /// [`composite_in`] with the same arguments, remembered.
+    pub(crate) fn composite_in(
+        &mut self,
+        dst: &mut [u8; 4],
+        src: [u8; 4],
+        k: f32,
+        bm: Blend,
+        space: &GroupSpace,
+    ) {
+        let key = [
+            u32::from_le_bytes(*dst),
+            u32::from_le_bytes(src),
+            k.to_bits(),
+        ];
+        if let Some((last, out)) = &self.last
+            && *last == key
+        {
+            *dst = *out;
+            return;
+        }
+        let h = key[0]
+            .wrapping_mul(0x9E37_79B1)
+            .rotate_left(11)
+            .wrapping_add(key[1])
+            .wrapping_mul(0x85EB_CA6B)
+            .rotate_left(13)
+            .wrapping_add(key[2])
+            .wrapping_mul(0xC2B2_AE35);
+        let i = (h >> 20) as usize % Self::SLOTS;
+        if self.slots.is_empty() {
+            self.slots.resize(Self::SLOTS, Slot::default());
+        }
+        let out = match self.slots.get_mut(i) {
+            Some(s) if s.epoch == self.epoch && s.key == key => s.out,
+            slot => {
+                composite_in(dst, src, k, bm, space);
+                if let Some(s) = slot {
+                    *s = Slot {
+                        key,
+                        out: *dst,
+                        epoch: self.epoch,
+                    };
+                }
+                self.last = Some((key, *dst));
+                return;
+            }
+        };
+        *dst = out;
+        self.last = Some((key, out));
+    }
+}
+
 /// `dst` moved towards `src` by `k` (0–1), channel by channel: a
 /// non-isolated group's result, whose layer started as the backdrop, at
 /// group opacity `k` (D78).
@@ -304,5 +443,71 @@ mod tests {
         let mut d = [0, 100, 200, 255];
         lerp(&mut d, [100, 100, 0, 255], 0.5);
         assert_eq!(d, [50, 100, 100, 255]);
+    }
+
+    /// A rough generator for pixels: runs, repeats and a spread of values
+    /// (enough keys that slots collide).
+    fn pixels(n: usize, seed: u32) -> Vec<([u8; 4], [u8; 4], f32)> {
+        let mut x = seed;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut out: Vec<([u8; 4], [u8; 4], f32)> = Vec::new();
+        while out.len() < n {
+            let a = next().to_le_bytes();
+            // Premultiplied: colour at most alpha.
+            let d = [a[0] % 200, a[1] % 200, a[2] % 200, 200 + a[3] % 56];
+            let s = next().to_le_bytes();
+            let s = [s[0] % 100, s[1] % 100, s[2] % 100, s[3]];
+            let k = [1.0, 0.5, 0.25, 0.0][(next() % 4) as usize];
+            for _ in 0..1 + next() % 5 {
+                out.push((d, s, k));
+            }
+            // Sometimes back to an earlier pixel.
+            if let Some(&e) = out.get((next() as usize) % out.len()) {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_memo_gives_what_composite_in_gives() {
+        let space = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let mut memo = Memo::default();
+        // Several passes on one memo, with the mode changing between
+        // them: nothing may carry over.
+        for (pass, bm) in [Blend::Normal, Blend::Multiply, Blend::Normal, Blend::Screen]
+            .into_iter()
+            .enumerate()
+        {
+            memo.begin();
+            for (d, s, k) in pixels(6000, 7 + pass as u32) {
+                let (mut want, mut got) = (d, d);
+                composite_in(&mut want, s, k, bm, &space);
+                memo.composite_in(&mut got, s, k, bm, &space);
+                assert_eq!(got, want, "{bm:?} {d:?} {s:?} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_memo_never_hits() {
+        // An all-zero key is a real call (clear over clear), and a slot
+        // nobody wrote holds an all-zero key.
+        let space = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let mut memo = Memo::default();
+        memo.begin();
+        let mut d = [0; 4];
+        memo.composite_in(&mut d, [0; 4], 0.0, Blend::Multiply, &space);
+        assert_eq!(d, [0; 4]);
+        let mut d = [10, 20, 30, 255];
+        memo.composite_in(&mut d, [0, 0, 0, 255], 1.0, Blend::Multiply, &space);
+        let mut want = [10, 20, 30, 255];
+        composite_in(&mut want, [0, 0, 0, 255], 1.0, Blend::Multiply, &space);
+        assert_eq!(d, want);
     }
 }

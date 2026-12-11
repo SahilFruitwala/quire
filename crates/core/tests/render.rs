@@ -2527,3 +2527,219 @@ fn type3_stencil_glyphs_clip_to_their_pixels() {
     assert_eq!(px(&p, 40, 25), [255, 255, 255, 255]); // unpainted pixel
     assert_eq!(px(&p, 70, 25), [255, 255, 255, 255]); // beyond the glyph
 }
+
+// Group colour spaces, stage 1 (#121, D188). The CMYK values below are the
+// colours DeviceCMYK's polynomial can't show nearer to the sRGB asked for,
+// found by a brute-force search independent of the renderer.
+
+/// A page with `group` as its `/Group` entry, a `content` stream, and
+/// `extra` objects from 5.
+fn group_doc(group: &str, content: &str, extra: &[String]) -> Document {
+    doc(group, content, extra)
+}
+
+fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol)
+}
+
+const CMYK_PAGE: &str = "/Group <</S /Transparency /CS /DeviceCMYK>>";
+
+#[test]
+fn a_cmyk_page_group_shows_rgb_as_cmyk_prints_it() {
+    let green = "0 1 0 rg 0 0 100 50 re f";
+    // The brightest green the polynomial prints is (22, 176, 78).
+    let p = render(&group_doc(CMYK_PAGE, green, &[]));
+    assert!(
+        near(px(&p, 50, 25), [22, 176, 78, 255], 3),
+        "{:?}",
+        px(&p, 50, 25)
+    );
+    // The same page without the group, or with an RGB group, is unchanged.
+    for g in [
+        "",
+        "/Group <</S /Transparency>>",
+        "/Group <</S /Transparency /CS /DeviceRGB>>",
+    ] {
+        let p = render(&group_doc(g, green, &[]));
+        assert_eq!(px(&p, 50, 25), [0, 255, 0, 255], "{g}");
+    }
+    // Paper, and colours CMYK can print, don't move.
+    let p = render(&group_doc(CMYK_PAGE, "0.5 g 0 0 50 50 re f", &[]));
+    assert_eq!(px(&p, 90, 25), [255, 255, 255, 255]);
+    assert!(
+        near(px(&p, 10, 25), [128, 128, 128, 255], 2),
+        "{:?}",
+        px(&p, 10, 25)
+    );
+}
+
+#[test]
+fn cmyk_fills_are_the_same_with_or_without_a_cmyk_group() {
+    let content = "0.2 0.4 0.6 0.1 k 0 0 25 50 re f 1 0 0 0 k 25 0 25 50 re f \
+                   0 1 1 0 k 50 0 25 50 re f 0 0 0 1 k 75 0 25 50 re f";
+    let with = render(&group_doc(CMYK_PAGE, content, &[]));
+    let without = render(&group_doc("", content, &[]));
+    // Pure cyan sits on the gamut's edge, where the 17-point table's chord
+    // is up to 3 levels off (D188).
+    for x in [10, 35, 60, 90] {
+        assert!(
+            near(px(&with, x, 25), px(&without, x, 25), 4),
+            "x {x}: {:?} vs {:?}",
+            px(&with, x, 25),
+            px(&without, x, 25)
+        );
+    }
+}
+
+#[test]
+fn a_gray_page_group_turns_colours_gray() {
+    let p = render(&group_doc(
+        "/Group <</S /Transparency /CS /DeviceGray>>",
+        "1 0 0 rg 0 0 50 50 re f 0 0 1 rg 50 0 50 50 re f",
+        &[],
+    ));
+    // 0.3 R and 0.11 B, the luminosity a soft mask takes.
+    assert_eq!(px(&p, 10, 25), [77, 77, 77, 255]);
+    assert_eq!(px(&p, 80, 25), [28, 28, 28, 255]);
+}
+
+fn form_in_page(form_group: &str) -> Vec<String> {
+    vec![stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Group <</S /Transparency {form_group}>>"
+        ),
+        "0 1 0 rg 0 0 100 50 re f",
+    )]
+}
+
+#[test]
+fn an_isolated_form_group_is_shown_in_its_own_space_only() {
+    let page = "/Resources <</XObject <</F 5 0 R>>>>";
+    let content = "0 1 0 rg 60 0 40 50 re f /F Do";
+    let p = render(&group_doc(
+        page,
+        content,
+        &form_in_page("/I true /CS /DeviceCMYK"),
+    ));
+    // Inside the form (x < 50): what CMYK prints. Outside: the page's RGB.
+    assert!(
+        near(px(&p, 20, 25), [22, 176, 78, 255], 3),
+        "{:?}",
+        px(&p, 20, 25)
+    );
+    assert_eq!(px(&p, 80, 25), [0, 255, 0, 255]);
+    // An isolated group in RGB changes nothing.
+    let p = render(&group_doc(
+        page,
+        content,
+        &form_in_page("/I true /CS /DeviceRGB"),
+    ));
+    assert_eq!(px(&p, 20, 25), [0, 255, 0, 255]);
+}
+
+#[test]
+fn a_non_isolated_form_group_ignores_its_cs() {
+    let page = "/Resources <</XObject <</F 5 0 R>>>>";
+    let content = "0.5 0.2 0.1 rg 0 0 100 50 re f /F Do";
+    let with = render(&group_doc(page, content, &form_in_page("/CS /DeviceCMYK")));
+    let without = render(&group_doc(page, content, &form_in_page("")));
+    assert_eq!(with.data, without.data);
+    assert_eq!(px(&with, 20, 25), [0, 255, 0, 255]);
+}
+
+#[test]
+fn blend_modes_in_a_cmyk_page_group_act_on_the_inks() {
+    // 40 20 0 10 % ink and 0 50 60 0 %, Multiply: in CMYK the complements
+    // multiply, so the inks add up to C 40, M 60, Y 60, K 10, which prints
+    // as (150, 104, 94). Multiplying the two colours' sRGB gives (132, 102,
+    // 86).
+    let content = "0.4 0.2 0 0.1 k 0 0 60 50 re f /GS0 gs 0 0.5 0.6 0 k 40 0 60 50 re f";
+    let p = render(&gs_doc("/BM /Multiply", "", content, &[]));
+    assert!(
+        near(px(&p, 50, 25), [132, 102, 86, 255], 3),
+        "{:?}",
+        px(&p, 50, 25)
+    );
+    let p = render(&group_doc(
+        "/Resources <</ExtGState <</GS0 <</BM /Multiply>>>>>> /Group <</S /Transparency /CS /DeviceCMYK>>",
+        content,
+        &[],
+    ));
+    // The inks are worked back from the pixels, which can't tell the
+    // inks of a clamped channel or a K apart, so a few levels may differ.
+    assert!(
+        near(px(&p, 50, 25), [150, 104, 94, 255], 3),
+        "{:?}",
+        px(&p, 50, 25)
+    );
+    // Where nothing overlaps, the fills are what they were.
+    assert!(
+        near(px(&p, 10, 25), [132, 176, 211, 255], 3),
+        "{:?}",
+        px(&p, 10, 25)
+    );
+    assert!(
+        near(px(&p, 80, 25), [255, 148, 104, 255], 3),
+        "{:?}",
+        px(&p, 80, 25)
+    );
+}
+
+#[test]
+fn a_cmyk_group_on_a_transparent_page_leaves_clear_pixels_clear() {
+    let d = group_doc(CMYK_PAGE, "0 1 0 rg 0 0 50 50 re f", &[]);
+    let mut o = RenderOptions::default();
+    o.transparent = true;
+    let p = d.render_page(0, &o).unwrap();
+    assert_eq!(px(&p, 80, 25), [0, 0, 0, 0]);
+    assert!(
+        near(px(&p, 10, 25), [22, 176, 78, 255], 3),
+        "{:?}",
+        px(&p, 10, 25)
+    );
+    // A half-transparent fill is projected too, keeping its alpha.
+    let d = group_doc(
+        "/Resources <</ExtGState <</GS0 <</ca 0.5>>>>>> /Group <</S /Transparency /CS /DeviceCMYK>>",
+        "/GS0 gs 0 1 0 rg 0 0 50 50 re f",
+        &[],
+    );
+    let p = d.render_page(0, &o).unwrap();
+    let q = px(&p, 10, 25);
+    assert!(
+        q[3].abs_diff(128) <= 1 && q[1] > 150 && q[1] < 190 && q[0] < 40,
+        "{q:?}"
+    );
+}
+
+#[test]
+fn a_region_of_a_cmyk_group_page_is_that_part_of_the_page() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /I true /CS /DeviceCMYK>> /Resources <</ExtGState <</M <</BM /Multiply>>>>>>",
+        "/M gs 0 1 0 rg 10 5 50 30 re f 0.3 0.1 1 0 k 40 20 50 25 re f",
+    );
+    let d = group_doc(
+        "/Resources <</ExtGState <</M <</BM /Screen /ca 0.8>>>> /XObject <</F 5 0 R>>>> /Group <</S /Transparency /CS /DeviceCMYK>>",
+        "0 0 1 rg 0 0 60 50 re f /M gs 1 0 0 rg 30 10 60 30 re f /F Do",
+        &[form],
+    );
+    let mut o = RenderOptions::default();
+    o.scale = 2.0;
+    let full = d.render_page(0, &o).unwrap();
+    for r in [
+        [0, 0, 200, 100],
+        [33, 17, 77, 61],
+        [150, 0, 50, 100],
+        [90, 40, 1, 1],
+    ] {
+        o.region = Some(r);
+        let tile = d.render_page(0, &o).unwrap();
+        for y in 0..r[3] as usize {
+            let at = (r[1] as usize + y) * full.stride + r[0] as usize * 4;
+            assert_eq!(
+                &tile.data[y * tile.stride..(y + 1) * tile.stride],
+                &full.data[at..at + tile.stride],
+                "region {r:?}, row {y}"
+            );
+        }
+    }
+}

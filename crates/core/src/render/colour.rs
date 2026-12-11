@@ -291,6 +291,16 @@ impl ColourSpace {
     pub fn resolve(doc: &Document, o: &Object, res: Option<&Dict>) -> ColourSpace {
         resolve(doc, o, res, 0).unwrap_or(ColourSpace::Gray)
     }
+
+    /// [`ColourSpace::resolve`], `None` for a space that can't be read
+    /// rather than DeviceGray.
+    pub(crate) fn try_resolve(
+        doc: &Document,
+        o: &Object,
+        res: Option<&Dict>,
+    ) -> Option<ColourSpace> {
+        resolve(doc, o, res, 0)
+    }
 }
 
 /// A device space, as the output intent's profile renders it (§14.11.5,
@@ -602,7 +612,7 @@ fn lab_to_srgb(l: f64, a: f64, b: f64, w: [f64; 3]) -> [f64; 3] {
 /// Linear light to the sRGB transfer curve (IEC 61966-2-1), 0–1:
 /// exact in the linear toe, a 4,096-step table with interpolation above
 /// (`powf` per pixel was a fifth of the time on photos, D71).
-fn encode(v: f64) -> f64 {
+pub(super) fn encode(v: f64) -> f64 {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     let v = if v.is_finite() {
         v.clamp(0.0, 1.0)

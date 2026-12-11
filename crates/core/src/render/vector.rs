@@ -13,7 +13,9 @@ use std::rc::Rc;
 use super::draw::DrawDevice;
 use super::path::{Seg, max_scale};
 use super::stroke::stroke;
-use super::{Blend, Device, FillRule, FontSet, Mask, Paint, Path, Raster, Shading, StrokeStyle};
+use super::{
+    Blend, Device, FillRule, FontSet, GroupSpace, Mask, Paint, Path, Raster, Shading, StrokeStyle,
+};
 use crate::content::{Matrix, concat, transform};
 use crate::error::{Error, ErrorKind, Result};
 
@@ -428,7 +430,7 @@ impl<B: Backend> Device for VectorDevice<B> {
         Some((side(self.size.0), side(self.size.1)))
     }
 
-    fn begin_group(&mut self, isolated: bool) -> bool {
+    fn begin_group(&mut self, isolated: bool, _space: Option<&GroupSpace>) -> bool {
         let (b, st) = self.split();
         b.begin_group(&st, isolated);
         true

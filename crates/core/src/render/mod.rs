@@ -10,8 +10,9 @@
 //! (#116, D66), images (#117, D67; CCITT D110, and JBIG2 and JPEG 2000
 //! through [`crate::codecs::Codecs`], D112, D113), shadings and patterns (#120, D69), and transparency (#121,
 //! D78): groups, soft masks and blend modes, and annotations' appearance
-//! streams (#122, D91). Knockout groups, group colour spaces and overprint
-//! simulation are not drawn yet.
+//! streams (#122, D91). Group colour spaces (Gray and CMYK page and
+//! isolated groups, D188) are blended and shown in their gamut; knockout
+//! groups and overprint simulation are not drawn yet.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -23,6 +24,7 @@ mod draw;
 mod encode;
 mod fonts;
 pub(crate) mod function;
+mod gamut;
 pub(crate) mod icc;
 mod image;
 mod interp;
@@ -49,6 +51,7 @@ use crate::redact::DisplayFrame;
 pub(crate) use blend::Blend;
 pub(crate) use colour::DeviceColour;
 pub(crate) use draw::Mask;
+pub(crate) use gamut::GroupSpace;
 pub(crate) use image::Raster;
 pub(crate) use path::Path;
 pub(crate) use raster::FillRule;
@@ -433,13 +436,24 @@ pub(crate) trait Device {
     }
     /// Start a transparency group (#121): drawing goes into a layer until
     /// [`Device::end_group`]. An isolated group starts transparent, a
-    /// non-isolated one from the backdrop. `false` when no layer could be
-    /// made (drawing then goes straight to the canvas, and `end_group`
-    /// must not be called).
-    fn begin_group(&mut self, isolated: bool) -> bool {
-        let _ = isolated;
+    /// non-isolated one from the backdrop. `space` is the colour space of
+    /// an isolated group's `/CS`, which the group blends and is shown in
+    /// (§11.6.6, D188); `None` inherits the space in force. `false` when
+    /// no layer could be made (drawing then goes straight to the canvas,
+    /// and `end_group` must not be called).
+    fn begin_group(&mut self, isolated: bool, space: Option<&GroupSpace>) -> bool {
+        let _ = (isolated, space);
         false
     }
+    /// The page has a transparency group in a Gray or CMYK space (§11.4.7,
+    /// D188): blends in the page's content happen in it. Called before the
+    /// content runs.
+    fn page_group(&mut self, space: &GroupSpace) {
+        let _ = space;
+    }
+    /// The page's content is done: show what it drew as the page group's
+    /// space can (D188). Called before annotations.
+    fn end_page_group(&mut self) {}
     /// Whether a non-isolated group in Normal blending, at alpha 1 and
     /// without a soft mask, may be drawn straight onto what's below
     /// instead of into a layer: compositing such a layer copies it back
