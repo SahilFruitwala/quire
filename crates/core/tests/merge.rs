@@ -1568,6 +1568,121 @@ fn struct_tree_split_page_by_page() {
     }
 }
 
+/// A tagged file whose elements need no pruning when every page is kept,
+/// except one `/Pg` that names an object outside the page tree (an orphan
+/// page): `Sect` (page 13, its kid is on page 2), `P` (an indirect `/K`
+/// array of MCIDs on page 1) and `P` on page 2.
+fn tagged_loose() -> Vec<u8> {
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 1>>",
+        "<</Type /StructTreeRoot /K [6 0 R] /ParentTree 12 0 R /ParentTreeNextKey 2>>",
+        "<</Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R]>>",
+        "<</Type /StructElem /S /Sect /P 6 0 R /Pg 13 0 R /K [9 0 R]>>",
+        "<</Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 14 0 R>>",
+        "<</Type /StructElem /S /P /P 7 0 R /Pg 4 0 R /K 0>>",
+        "null",
+        "null",
+        "<</Nums [0 [8 0 R 8 0 R] 1 [9 0 R]]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "[0 1]",
+    ])
+}
+
+/// Elements of a tagged document by type (`S`), in depth-first order.
+fn elem_dicts(doc: &Document) -> Vec<Dict> {
+    fn walk(doc: &Document, d: &Dict, out: &mut Vec<Dict>) {
+        let k = match d.get(b"K") {
+            Some(Object::Array(a)) => a.clone(),
+            Some(o) => vec![o.clone()],
+            None => Vec::new(),
+        };
+        for x in k {
+            if let Ok(Object::Dict(c)) = doc.resolve(&x)
+                && c.get(b"S").is_some()
+            {
+                out.push(c.clone());
+                walk(doc, c, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc, &struct_root(doc), &mut out);
+    out
+}
+
+/// Pruning that changes nothing leaves an element as it is, and one that
+/// changes only its `/Pg` drops just that, in a merge that keeps every
+/// page (D181): `/K` given as a reference to an array is written inline
+/// (as it always was), a `/Pg` outside the page tree goes, the rest stays.
+#[test]
+fn struct_tree_whole_merge_prunes_only_what_it_must() {
+    let a = open(tagged_loose());
+    for _ in 0..2 {
+        let m = merge(&[whole(&a), whole(&a)]).unwrap();
+        let back = round_trip(&m);
+        let els = elem_dicts(&back);
+        let types: Vec<_> = els
+            .iter()
+            .map(|d| {
+                String::from_utf8_lossy(d.get(b"S").and_then(Object::as_name).unwrap()).into_owned()
+            })
+            .collect();
+        assert_eq!(
+            types,
+            ["Document", "Sect", "P", "P", "Document", "Sect", "P", "P"]
+        );
+        // Sect: orphan page gone, kid kept.
+        assert!(els[1].get(b"Pg").is_none());
+        assert!(matches!(els[1].get(b"K"), Some(Object::Array(k)) if k.len() == 1));
+        // The P under Sect, on page 2, is as it was.
+        assert_eq!(els[2].get(b"K"), Some(&Object::Integer(0)));
+        // The other P: its indirect /K array is inline, its page kept.
+        assert_eq!(
+            els[3].get(b"K"),
+            Some(&Object::Array(vec![Object::Integer(0), Object::Integer(1)]))
+        );
+        assert!(els[3].get(b"Pg").is_some());
+        let root = struct_root(&back);
+        assert_eq!(parent_tree_keys(&back, &root), [0, 1, 2, 3]);
+    }
+}
+
+/// Whole-document merges don't build the structure index (they would skip
+/// nothing), and don't count towards the second merge that does (D139,
+/// D181): a split after any number of them still prunes each page right.
+#[test]
+fn struct_tree_split_after_whole_merges() {
+    let a = open(tagged_split());
+    for _ in 0..3 {
+        let m = merge(&[whole(&a), whole(&a)]).unwrap();
+        let back = round_trip(&m);
+        assert_eq!(
+            elems(&back, &struct_root(&back)),
+            [
+                "Document", "P", "Custom", "Link", "Figure", "Note", "Document", "P", "Custom",
+                "Link", "Figure", "Note"
+            ]
+        );
+    }
+    for i in [0, 1, 0, 1] {
+        let m = merge(&[MergeInput {
+            doc: &a,
+            pages: Some(&[i]),
+        }])
+        .unwrap();
+        let back = round_trip(&m);
+        let want: &[&str] = if i == 0 {
+            &["Document", "P", "Link", "Note"]
+        } else {
+            &["Document", "Custom", "Figure", "Note"]
+        };
+        assert_eq!(elems(&back, &struct_root(&back)), want, "page {i}");
+    }
+}
+
 #[test]
 fn struct_trees_of_several_inputs() {
     let a = open(tagged());

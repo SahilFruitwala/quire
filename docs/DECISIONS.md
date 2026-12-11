@@ -2723,6 +2723,32 @@ Decided with the open-source release. Resolves the earlier "Package license" ite
 - **Distribution:** npm packages are public on npmjs with provenance; `quire-bench` stays private because it depends on AGPL MuPDF (D18).
 - **Data packages:** `quire-fonts`, `quire-fonts-cjk` and `quire-cmaps` have their own versions (`fonts/*/package.json`) and aren't part of the release in `version.yml`. The manual `publish-fonts.yml` workflow builds them with `scripts/build-fonts.py` and publishes each one whose version isn't on npm yet; to release a change, bump that package's version and run it.
 
+## D181 — Tagged merge: fewer copies, no index for whole merges
+Decided 2026-12-11. Amends D34, D139 and D163. quire-bench's `gaps-quire-1.33.0.md` item 2: merge-with-self of the 368 tagged files was 1.54× MuPDF's time (untagged 0.47×), and tagged files were 78% of Quire's merge time (tier-C 0000376: 1.89 s against 0.17 s).
+- **Profile** (callgrind and timers, native release build, `merge_files`-style open + merge with itself + save; 0000376, 0000174, 0000406, 0000181): no quadratic step. Every phase is linear in the number of structure elements, with a high constant: the pruner (`Pruner`) cloned every element dictionary three times (`get(..).clone()`, `d.clone()` in `elem`, the override kept for the copier) and the copier cloned it again (`drain`, then `copy`); the first pruning pass also parses every element, and the second input of a self-merge built D139's index (a second walk, with a page set per element) that skipped nothing. On 0000376: pruner 235 + 197 ms, index 64 ms, copying the tree 210 + 285 ms, of 1.9 s; the save's object-stream deflate (written objects are mostly small dictionaries) is another 35–45% of the instructions and is untouched here.
+- **Changes** (output byte for byte the same):
+  - **Pruner without copies.** It reads each element by reference. An element that pruning leaves as it is (every kid kept, `/Pg` kept) gets no override at all, so the copier reads it from the source; the pruned dictionary is built, and stored, only when its `/K` or `/Pg` changes. The memo and overrides are hash maps keyed by object id (a multiplicative hasher), the kid list is collected once.
+  - **Copier borrows.** `drain` copies straight from the source object and clones it only for the two cases that change it (an annotation's `/StructParent`, an XObject's keys), which also stops cloning unfiltered stream data of `Owned` streams. `copy_dict` pushes entries instead of looking each key up (keys are unique): `Dict::with_capacity`.
+  - **No index for whole merges.** `Index::get` builds the index (D139's second-merge walk) only when some page is left out. A merge that keeps every page skips no subtree, so the index only cost a walk, and such a merge doesn't count as the first of the two that trigger the index. Splitting page by page still builds it on its second merge. The parent tree of those merges is read per input instead of taken from the index.
+- **Equivalence** (the same `merge_bench`, built from master 3950fc8 and from this change; SHA-256 of the saved bytes): identical outputs for all 997 tier-C files that open and for the 214 third-party files that open, in four modes: a file merged with itself, odd pages plus the whole file, page 1 twice plus the whole file plus the last page, and five single-page merges from one open document (the index path). 0 differences in 8 runs of about 1,200 files, 361 tier-C and 22 third-party files tagged. Since the bytes are the same, `qpdf --check` and pdf.js results are the ones D163 recorded.
+- **Time** (native, best of 6 runs over 1,000 tier-C files with a load average of 9 on 4 cores, so ratios are better than absolute times; instructions from callgrind in brackets):
+
+  | File | before | after | instructions |
+  |---|---|---|---|
+  | 0000376 | 1,609 ms | 1,017 ms | 11.09 G → 8.65 G |
+  | 0000174 | 285 ms | 182 ms | 2.52 G → 1.92 G |
+  | 0000406 | 192 ms | 131 ms | 1.81 G → 1.35 G |
+  | 0000508 | 173 ms | 120 ms | 1.71 G → 1.35 G |
+  | 0000425 | 181 ms | 118 ms | |
+  | 0000181 | 18.8 ms | 14.0 ms | 228 M → 164 M |
+  | 0000528 | 22.1 ms | 14.5 ms | 214 M → 153 M |
+  | Tagged tier C (361 files) | 6,235 ms | 4,625 ms (−26%; per-file geomean 0.80×) | |
+  | Untagged tier C (636 files) | 1,573 ms | 1,509 ms (−4%) | |
+
+  The WASM and quire-bench numbers (against MuPDF) are not re-measured here; the tagged files stay behind MuPDF, whose `graftPage` drops the tree.
+- **Left:** about 45% of a tagged self-merge is now the save (object-stream deflate, serialising, the ID hash), 10% parsing the elements, and 15% copying them. The remaining merge-side saving is the second pruning pass of a document merged with itself (the result depends only on the kept pages, so inputs of one document with the same pages could share it), about 5% of the instructions; and `Name` is a `Box<[u8]>`, so every copied key is an allocation.
+- **Tests** (`crates/core/tests/merge.rs`; they pin the unchanged semantics and pass before and after): `struct_tree_whole_merge_prunes_only_what_it_must` (an indirect `/K` array is written inline, an orphan `/Pg` goes while the element and its `/K` stay; fails if the `/Pg` check is dropped from the unchanged test), `struct_tree_split_after_whole_merges` (whole merges don't spoil the index of the splits after them).
+
 ## D184 — Colour management, stage 2 (#119): CalGray, CalRGB, rendering intents, OutputIntents
 Decided 2026-12-11. Finishes D71's list except overprint. Written from ISO 32000-1 (§8.6.5.2 CalGray, §8.6.5.3 CalRGB, §8.6.5.8 rendering intents, §8.9.5 the image `/Intent`, §8.4.5 the ExtGState `/RI`, §14.11.5 output intents) and ICC.1:2010 (§7.2.15 the header's rendering intent, §9.2 `AToB0Tag`–`AToB2Tag` and `mediaWhitePointTag`). Nothing else was read (CLEAN_ROOM.md); the Bradford matrix and the XYZ → sRGB matrix are published constants.
 - **CalGray:** `A^Gamma` (default 1) is the luminance of the white point, which is neutral, so it becomes the sRGB encoding of `A^Gamma` as gray. `/BlackPoint` isn't in §8.6.5.2's formula and is ignored.

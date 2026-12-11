@@ -14,6 +14,7 @@ mod form;
 pub(crate) mod nav;
 pub(crate) mod structure;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::document::{Document, OpenOptions};
@@ -123,7 +124,14 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         }
         let first_page = page_ids.first().copied();
         let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
-        let splan = structure::plan(&mut copier, &mut out, &selected, &page_ids, &mut tagged)?;
+        let splan = structure::plan(
+            &mut copier,
+            &mut out,
+            &selected,
+            &page_ids,
+            tree.pages.len(),
+            &mut tagged,
+        )?;
         let first_leaf = leaves.len();
         let mut seen = BTreeSet::new();
         for (page, new_id) in selected.iter().zip(page_ids) {
@@ -877,9 +885,10 @@ impl<'s> Copier<'s> {
     }
 
     fn copy_dict(&mut self, d: &Dict, out: &mut Document) -> Result<Dict> {
-        let mut c = Dict::new();
+        // Keys of a dictionary are unique, so no lookup per key.
+        let mut c = Dict::with_capacity(d.len());
         for (k, v) in d.iter() {
-            c.insert(k.clone(), self.copy(v, out)?);
+            c.push_new(k.clone(), self.copy(v, out)?);
         }
         Ok(c)
     }
@@ -971,14 +980,17 @@ impl<'s> Copier<'s> {
     /// overflow the stack through references).
     pub(crate) fn drain(&mut self, out: &mut Document) -> Result<()> {
         while let Some((old, new)) = self.queue.pop_front() {
-            let mut obj = match self.overrides.get(&old) {
-                Some(o) => o.clone(),
-                None => self.src.get(old)?.clone(),
+            // Cloned only when the object is changed below.
+            let src = self.src;
+            let mut obj: Cow<'_, Object> = match self.overrides.get(&old) {
+                Some(o) => Cow::Owned(o.clone()),
+                None => Cow::Borrowed(src.get(old)?),
             };
-            if let Object::Dict(d) = &mut obj
+            if let Object::Dict(d) = &*obj
                 && d.get(b"StructParent").is_some()
                 && d.get(b"Rect").is_some()
                 && d.get(b"Subtype").is_some()
+                && let Object::Dict(d) = obj.to_mut()
             {
                 // An annotation keeps a `/StructParent` only with a new key:
                 // the source's would name some other entry of the output's
@@ -992,11 +1004,14 @@ impl<'s> Copier<'s> {
                     }
                 }
             }
-            if let Object::Stream(st) = &mut obj
+            if let Object::Stream(st) = &*obj
                 && matches!(
                     st.dict.get(b"Subtype").and_then(Object::as_name),
                     Some(b"Form" | b"Image")
                 )
+                && (st.dict.get(b"StructParent").is_some()
+                    || st.dict.get(b"StructParents").is_some())
+                && let Object::Stream(st) = obj.to_mut()
             {
                 self.rekey_xobject(&mut st.dict);
             }

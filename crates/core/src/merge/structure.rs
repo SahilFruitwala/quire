@@ -12,7 +12,8 @@
 //! elements keep their `/ID`). `/MarkInfo /Marked true` is set only when
 //! every input is tagged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::document::Document;
@@ -140,7 +141,8 @@ pub(crate) fn num_tree(src: &Document, root: &Object) -> BTreeMap<i64, Object> {
 /// pages are kept, built on a document's second merge and cached on it
 /// (D139), so that splitting a tagged file page by page doesn't walk its
 /// whole tree once per page. A single merge doesn't build it: that would
-/// cost more than the one walk it saves.
+/// cost more than the one walk it saves. Nor does a merge that keeps every
+/// page, however often it is repeated: it skips no subtree (D181).
 #[derive(Default)]
 pub(crate) struct Index {
     /// Per structure element (by object id): every `/Pg` in its subtree.
@@ -178,12 +180,15 @@ impl Index {
         self.elems.get(i).map(|(_, w, p)| (*w, &**p))
     }
 
-    /// The cached index, built on the second call for `src`.
-    fn get(src: &Document) -> Option<Arc<Index>> {
+    /// The cached index, built on the second call for `src`. With `build`
+    /// false (every page of the source is kept) none is built and the call
+    /// doesn't count: nothing could be skipped, so the walk would cost more
+    /// than it saves (D181).
+    fn get(src: &Document, build: bool) -> Option<Arc<Index>> {
         if let Some(ix) = src.struct_index.get() {
             return Some(Arc::clone(ix));
         }
-        if !src.struct_merged.replace(true) {
+        if !build || !src.struct_merged.replace(true) {
             return None;
         }
         let ix = Arc::new(Index::build(src));
@@ -312,19 +317,46 @@ impl Index {
     }
 }
 
+/// Hashes an object id by its number: a cheap hasher for the pruner's maps.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type IdMap<V> = HashMap<ObjId, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 struct Pruner<'a> {
     src: &'a Document,
     kept_pages: &'a BTreeSet<ObjId>,
     /// Element id → kept (and strong)?
-    memo: BTreeMap<ObjId, Option<bool>>,
-    overrides: BTreeMap<ObjId, Object>,
+    memo: IdMap<Option<bool>>,
+    /// Elements whose pruned dictionary differs from the source's.
+    overrides: IdMap<Object>,
     index: Option<&'a Index>,
     /// Annotations on kept pages that merge drops (links to pages not in
     /// the output, widgets without their form): their `/OBJR`s go too.
     dropped_annots: &'a BTreeSet<ObjId>,
 }
 
-impl Pruner<'_> {
+impl<'a> Pruner<'a> {
     fn page_kept(&self, pg: Option<ObjId>) -> bool {
         pg.is_some_and(|p| self.kept_pages.contains(&p))
     }
@@ -354,20 +386,18 @@ impl Pruner<'_> {
         match v {
             Object::Integer(_) => self.page_kept(pg).then(|| (v.clone(), true)),
             Object::Array(a) => {
-                let kept: Vec<(Object, bool)> = a
-                    .iter()
-                    .filter_map(|x| self.value(x, pg, depth.saturating_add(1)))
-                    .collect();
-                let strong = kept.iter().any(|(_, s)| *s);
+                let mut kept = Vec::with_capacity(a.len());
+                let mut strong = false;
+                for x in a {
+                    if let Some((o, s)) = self.value(x, pg, depth.saturating_add(1)) {
+                        strong |= s;
+                        kept.push(o);
+                    }
+                }
                 // Kids all without content (a row of empty cells) keep
                 // the array as weak; a kid dropped with its page drops it.
                 let weak = !kept.is_empty() && kept.len() == a.len();
-                (strong || weak).then(|| {
-                    (
-                        Object::Array(kept.into_iter().map(|(o, _)| o).collect()),
-                        strong,
-                    )
-                })
+                (strong || weak).then_some((Object::Array(kept), strong))
             }
             Object::Ref(id) => {
                 // An element none of whose pages is kept (nor the page it
@@ -386,44 +416,51 @@ impl Pruner<'_> {
                 if let Some(k) = self.memo.get(id) {
                     return k.map(|strong| (v.clone(), strong));
                 }
-                let d = self.src.get(*id).ok()?.as_dict()?.clone();
-                if is_elem(&d) {
+                let src: &'a Document = self.src;
+                let d = src.get(*id).ok()?.as_dict()?;
+                if is_elem(d) {
                     if self.memo.len() >= MAX_ELEMS {
                         return None;
                     }
                     // Mark first so a cycle back to this element ends.
                     self.memo.insert(*id, None);
-                    let (pruned, strong) = self.elem(&d, pg, depth)?;
+                    let (pruned, strong) = self.elem(d, pg, depth)?;
                     self.memo.insert(*id, Some(strong));
-                    self.overrides.insert(*id, Object::Dict(pruned));
+                    // An element that loses nothing is copied as it is.
+                    if let Some(pruned) = pruned {
+                        self.overrides.insert(*id, Object::Dict(pruned));
+                    }
                     Some((v.clone(), strong))
                 } else {
-                    self.keeps_ref(&d, pg).then(|| (v.clone(), true))
+                    self.keeps_ref(d, pg).then(|| (v.clone(), true))
                 }
             }
             Object::Dict(d) if is_elem(d) => {
-                self.elem(d, pg, depth).map(|(d, s)| (Object::Dict(d), s))
+                let (pruned, strong) = self.elem(d, pg, depth)?;
+                Some((Object::Dict(pruned.unwrap_or_else(|| d.clone())), strong))
             }
             Object::Dict(d) => self.keeps_ref(d, pg).then(|| (v.clone(), true)),
             _ => None,
         }
     }
 
-    fn elem(&mut self, d: &Dict, pg: Option<ObjId>, depth: u32) -> Option<(Dict, bool)> {
+    /// Prune one element. The dictionary is `None` when pruning left it as
+    /// it is (the usual case when most pages are kept), so it isn't cloned.
+    fn elem(&mut self, d: &Dict, pg: Option<ObjId>, depth: u32) -> Option<(Option<Dict>, bool)> {
         let pg = Self::own_pg(d, pg);
-        let k = match d.get(b"K") {
+        let k: Cow<'_, Object> = match d.get(b"K") {
             Some(k @ Object::Ref(r)) if !matches!(self.src.get(*r), Ok(Object::Dict(_))) => {
-                self.src.resolve(k).ok()?.clone()
+                Cow::Owned(self.src.resolve(k).ok()?.clone())
             }
-            Some(k) => k.clone(),
-            None => Object::Null,
+            Some(k) => Cow::Borrowed(k),
+            None => Cow::Owned(Object::Null),
         };
-        let empty = match &k {
+        let empty = match &*k {
             Object::Null => true,
             Object::Array(a) => a.is_empty(),
             _ => false,
         };
-        let mut d = d.clone();
+        let mut new_k = None;
         let strong = if empty {
             if pg.is_some() && !self.page_kept(pg) {
                 return None;
@@ -431,16 +468,26 @@ impl Pruner<'_> {
             false
         } else {
             let (kept, strong) = self.value(&k, pg, depth.saturating_add(1))?;
-            d.insert(Name::from("K"), kept);
+            if d.get(b"K") != Some(&kept) {
+                new_k = Some(kept);
+            }
             strong
         };
-        if d.get(b"Pg")
+        let drop_pg = d
+            .get(b"Pg")
             .and_then(Object::as_ref_id)
-            .is_some_and(|p| !self.kept_pages.contains(&p))
-        {
+            .is_some_and(|p| !self.kept_pages.contains(&p));
+        if new_k.is_none() && !drop_pg {
+            return Some((None, strong));
+        }
+        let mut d = d.clone();
+        if let Some(kept) = new_k {
+            d.insert(Name::from("K"), kept);
+        }
+        if drop_pg {
             d.remove(b"Pg");
         }
-        Some((d, strong))
+        Some((Some(d), strong))
     }
 }
 
@@ -451,6 +498,7 @@ pub(super) fn plan(
     out: &mut Document,
     selected: &[&Page],
     page_ids: &[ObjId],
+    total_pages: usize,
     acc: &mut Acc,
 ) -> Result<Option<Plan>> {
     let src = copier.src;
@@ -492,12 +540,13 @@ pub(super) fn plan(
             }
         }
     }
-    let index = Index::get(src);
+    // Kept pages: when every page is kept the index could skip nothing.
+    let index = Index::get(src, kept_pages.len() < total_pages);
     let mut p = Pruner {
         src,
         kept_pages: &kept_pages,
-        memo: BTreeMap::new(),
-        overrides: BTreeMap::new(),
+        memo: IdMap::default(),
+        overrides: IdMap::default(),
         index: index.as_deref(),
         dropped_annots: &dropped_annots,
     };
