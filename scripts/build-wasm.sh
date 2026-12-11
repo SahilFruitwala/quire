@@ -13,7 +13,11 @@ fi
 # it (Chrome and Firefox since 2021, Safari since 16.4), and the package
 # needs it to load. The codecs module has it too since D170, for the
 # JPEG 2000 decoder's SIMD paths.
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+# LLVM's inliner threshold is 150 here, not the opt-level 2 default of 225
+# (D130): the default inlines every feature into its callers' giant
+# functions, and 150 is 83 KB smaller with render, text, save and merge times
+# unchanged within noise.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128 -C llvm-args=-inline-threshold=150" \
   cargo build -p quire-pdf-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/wasm/pkg
 wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
