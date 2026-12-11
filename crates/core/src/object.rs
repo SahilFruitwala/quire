@@ -58,6 +58,10 @@ impl Dict {
         Dict(Vec::new())
     }
 
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Dict(Vec::with_capacity(n))
+    }
+
     /// A dictionary from `(key, value)` pairs; a later key replaces an
     /// earlier one.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
