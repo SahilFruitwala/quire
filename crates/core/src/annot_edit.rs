@@ -2,7 +2,7 @@
 //! the appearance of the types [`Document::add_annotation`] draws), and
 //! delete them with their popups and replies.
 
-use crate::annots::{AnnotKind, Annotation, Point};
+use crate::annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fill::{decode_text, text_string};
@@ -40,9 +40,15 @@ fn invalid(m: &str) -> Error {
     Error::new(ErrorKind::InvalidArgument, m.to_owned())
 }
 
+/// The name `k` of `d` as text.
+fn text_name(doc: &Document, d: &Dict, k: &[u8]) -> Option<String> {
+    let n = doc.get_key(d, k).ok()?.as_name()?;
+    Some(String::from_utf8_lossy(n).into_owned())
+}
+
 /// Keys [`Document::build_annotation`] may write, cleared before a rebuild
 /// so none is left over from the old version.
-const BUILT: [&str; 13] = [
+const BUILT: [&str; 19] = [
     "Rect",
     "C",
     "IC",
@@ -56,6 +62,12 @@ const BUILT: [&str; 13] = [
     "Vertices",
     "DA",
     "Contents",
+    "LE",
+    "BE",
+    "CL",
+    "IT",
+    "RD",
+    "Sy",
 ];
 
 impl Document {
@@ -96,6 +108,7 @@ impl Document {
             Ok(Object::String(s)) => Some(decode_text(&s.bytes)),
             _ => None,
         };
+        let mut callouts = Vec::new();
         let kind = match sub {
             b"Text" => AnnotKind::Note((rect[0], rect[1])),
             b"Highlight" => AnnotKind::Highlight(quads()),
@@ -107,6 +120,15 @@ impl Document {
             }),
             b"Square" => AnnotKind::Square(rect),
             b"Circle" => AnnotKind::Circle(rect),
+            b"Stamp" | b"Caret" if d.get(b"C").is_none() => return None,
+            b"Stamp" => match text_name(self, d, b"Name") {
+                Some(n) if STAMP_NAMES.contains(&n.as_str()) => AnnotKind::Stamp { rect, name: n },
+                _ => return None,
+            },
+            b"Caret" => AnnotKind::Caret {
+                rect,
+                paragraph: text_name(self, d, b"Sy").as_deref() == Some("P"),
+            },
             b"Line" => match self.numbers_of(d.get(b"L"))[..] {
                 [a, b, c, e] => AnnotKind::Line((a, b), (c, e)),
                 _ => return None,
@@ -124,6 +146,14 @@ impl Document {
                     .and_then(|w| w.parse::<f64>().ok())
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .unwrap_or(12.0);
+                let cl = pts(self.numbers_of(d.get(b"CL")));
+                let callout = text_name(self, d, b"IT").as_deref() == Some("FreeTextCallout")
+                    && matches!(cl.len(), 2 | 3);
+                let mut rect = rect;
+                if callout && let [l, t, r, b] = self.numbers_of(d.get(b"RD"))[..] {
+                    rect = [rect[0] + l, rect[1] + b, rect[2] - r, rect[3] - t];
+                }
+                callouts = if callout { cl } else { Vec::new() };
                 AnnotKind::FreeText {
                     rect,
                     text: text(b"Contents").unwrap_or_default(),
@@ -137,6 +167,35 @@ impl Document {
             _ => None,
         };
         let mut a = Annotation::new(kind);
+        a.callout = callouts;
+        // `/LE`: a name, or two names (line, polyline) for the start and end.
+        let le = |o: Option<&Object>| match o.and_then(|o| self.resolve(o).ok()) {
+            Some(Object::Name(n)) => LineEnd::from_name(n.as_bytes()).map(|e| [e, LineEnd::None]),
+            Some(Object::Array(v)) => {
+                let one = |i: usize| {
+                    v.get(i)
+                        .and_then(|o| self.resolve(o).ok())
+                        .and_then(Object::as_name)
+                        .and_then(LineEnd::from_name)
+                        .unwrap_or_default()
+                };
+                Some([one(0), one(1)])
+            }
+            _ => None,
+        };
+        a.line_ends = le(d.get(b"LE")).unwrap_or_default();
+        // Cloudy border: `/BE /S /C`, intensity `/I`.
+        if let Some(be) = self.get_key(d, b"BE").ok().and_then(Object::as_dict)
+            && be
+                .get(b"S")
+                .and_then(|o| self.resolve(o).ok())
+                .and_then(Object::as_name)
+                == Some(b"C")
+        {
+            a.cloud = self
+                .number_of(be.get(b"I"))
+                .map_or(1, |i| i.round().clamp(1.0, 2.0) as u8);
+        }
         if let Some(c) = rgb(b"C") {
             a.color = c;
         }
@@ -203,7 +262,7 @@ impl Document {
 
     /// The annotation `id` on page `page`, found by object number: its
     /// reference in `/Annots` and its dictionary.
-    fn find_annot(&self, page: usize, id: ObjId) -> Result<(ObjId, ObjId, Dict)> {
+    pub(crate) fn find_annot(&self, page: usize, id: ObjId) -> Result<(ObjId, ObjId, Dict)> {
         let (pg, annots) = self.page_annots(page)?;
         annots
             .iter()
@@ -230,6 +289,10 @@ impl Document {
         let mut d = old;
         for k in BUILT {
             d.remove(k.as_bytes());
+        }
+        // A stamp's name goes with its words.
+        if built.get(b"Subtype").and_then(Object::as_name) == Some(b"Stamp") {
+            d.remove(b"Name");
         }
         for (k, v) in built.iter() {
             // Its flags, page, type and a sticky note's icon stay; the rest

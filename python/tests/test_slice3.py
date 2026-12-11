@@ -49,6 +49,94 @@ def test_annotations(classic):
     assert classic.add_annotation(1, {"type": "freetext", "rect": [10, 10, 200, 40], "text": "x"}, mode="content") == 0
 
 
+def test_annotations_d186(classic, tmp_path):
+    stamp = classic.add_annotation(1, {"type": "stamp", "name": "Approved", "rect": [10, 10, 160, 40]})
+    note = classic.add_annotation(1, {"type": "note", "at": [200, 200], "contents": "look", "author": "Ada"})
+    popup = classic.add_annotation(1, {"type": "popup", "parent": note, "rect": [210, 100, 290, 190], "open": True})
+    reply = classic.add_annotation(1, {"type": "reply", "replyTo": note, "contents": "agreed", "author": "Bob"})
+    classic.add_annotation(1, {"type": "reply", "replyTo": reply, "group": True, "contents": "+1"})
+    classic.add_annotation(
+        1,
+        {"type": "attachment", "at": [10, 100], "file": b"hello", "fileName": "hi.txt", "icon": "Paperclip", "mime": "text/plain"},
+    )
+    classic.add_annotation(
+        1, {"type": "line", "from": [20, 250], "to": [120, 250], "lineEnds": ["OpenArrow", "Diamond"], "fill": [1, 0, 0]}
+    )
+    classic.add_annotation(
+        1,
+        {
+            "type": "freetext", "rect": [100, 120, 180, 150], "text": "Here",
+            "callout": [[40, 60], [60, 135], [100, 135]], "lineEnds": ["ClosedArrow"],
+        },
+    )
+    classic.add_annotation(1, {"type": "caret", "rect": [150, 60, 165, 75], "paragraph": True})
+    classic.add_annotation(1, {"type": "square", "rect": [180, 20, 280, 80], "cloud": 2})
+    png = _png(4, 4)
+    img = classic.add_annotation(1, {"type": "stamp", "image": png, "rect": [200, 220, 260, 280], "fit": "fill"})
+    assert min(stamp, note, popup, reply, img) > 0
+
+    with quire.open(classic.save()) as back:
+        lst = back.annotations(1)
+        by = lambda t: next(a for a in lst if a.get("type") == t)  # noqa: E731
+        assert by("stamp")["name"] == "Approved" and by("stamp")["rect"] == [10, 10, 160, 40]
+        n = next(a for a in lst if a["subtype"] == "Text" and a.get("contents") == "look")
+        p = next(a for a in lst if a["subtype"] == "Popup")
+        assert n["popup"] == p["id"]
+        replies = [a for a in lst if "replyTo" in a]
+        assert [r["replyTo"] for r in replies] == [n["id"], replies[0]["id"]]
+        assert replies[0]["contents"] == "agreed" and replies[0]["author"] == "Bob"
+        att = [a for a in back.attachments if a["kind"] == "annotation"]
+        assert len(att) == 1 and att[0]["fileName"] == "hi.txt" and att[0]["mime"] == "text/plain"
+        assert back.attachment(att[0]) == b"hello"
+        assert by("line")["lineEnds"] == ["OpenArrow", "Diamond"]
+        ft = by("freetext")
+        assert ft["callout"] == [[40, 60], [60, 135], [100, 135]] and ft["rect"] == [100, 120, 180, 150]
+        assert by("caret")["paragraph"] is True
+        assert by("square")["cloud"] == 2
+        assert sum(1 for a in lst if a["subtype"] == "Stamp") == 2
+        # Edit a stamp and a callout; deleting the note takes its popup and replies.
+        back.update_annotation(1, by("stamp")["id"], {"name": "Final"})
+        back.update_annotation(1, ft["id"], {"callout": [[20, 20], [100, 135]], "lineEnds": [None, None]})
+        lst = back.annotations(1)
+        assert next(a for a in lst if a.get("type") == "stamp")["name"] == "Final"
+        ft2 = next(a for a in lst if a.get("type") == "freetext")
+        assert ft2["callout"] == [[20, 20], [100, 135]] and "lineEnds" not in ft2
+        back.delete_annotation(1, n["id"])
+        assert not [a for a in back.annotations(1) if a["subtype"] == "Popup" or "replyTo" in a]
+
+    bad = [
+        {"type": "stamp", "name": "Nope", "rect": [0, 0, 10, 10]},
+        {"type": "stamp", "rect": [0, 0, 10, 10]},
+        {"type": "stamp", "name": "Draft", "image": png, "rect": [0, 0, 10, 10]},
+        {"type": "popup", "parent": 999, "rect": [0, 0, 10, 10]},
+        {"type": "popup", "rect": [0, 0, 10, 10]},
+        {"type": "reply", "replyTo": 999},
+        {"type": "attachment", "at": [0, 0], "file": b"x"},
+        {"type": "attachment", "at": [0, 0], "file": b"x", "fileName": "a", "icon": "Star"},
+        {"type": "line", "from": [0, 0], "to": [9, 9], "lineEnds": ["Blob"]},
+        {"type": "square", "rect": [0, 0, 9, 9], "cloud": 3},
+        {"type": "freetext", "rect": [0, 0, 9, 9], "text": "x", "callout": [[0, 0]]},
+    ]
+    for spec in bad:
+        with pytest.raises(quire.QuireError):
+            classic.add_annotation(1, spec)
+    with pytest.raises(quire.QuireError):
+        classic.add_annotation(1, {"type": "reply", "replyTo": note}, mode="content")
+
+
+def _png(w, h):
+    """An opaque black RGB PNG (CRCs aren't checked)."""
+    import struct
+    import zlib
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + b"\0\0\0\0"
+
+    raw = (b"\0" + b"\0" * (3 * w)) * h
+    ihdr = struct.pack(">II", w, h) + bytes([8, 2, 0, 0, 0])
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def test_redact(classic):
     before = classic.text(1)
     r = classic.redact(1, [[0, 0, 10000, 10000]])

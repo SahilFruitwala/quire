@@ -266,12 +266,17 @@ impl Document {
             .find(|k| decode_text(k) == name)
     }
 
-    /// Embed `data` as the attachment `name` (also its file name). An
-    /// attachment with that name is replaced.
-    pub fn add_attachment(&mut self, name: &str, data: &[u8], opts: &AttachOptions) -> Result<()> {
-        if name.is_empty() {
-            return Err(invalid("attachment name is empty"));
-        }
+    /// A file specification embedding `data` under `name`: the
+    /// `/EmbeddedFile` stream (with `/Params`), and a `/Filespec` with
+    /// `/F`, `/UF`, `/EF` and, from `opts`, `/Desc` and `/AFRelationship`.
+    /// Shared by [`Document::add_attachment`] and file attachment
+    /// annotations.
+    pub(crate) fn new_filespec(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        opts: &AttachOptions,
+    ) -> Result<ObjId> {
         let modified = match &opts.modified {
             Some(m) => Some(
                 iso_to_pdf_date(m).ok_or_else(|| invalid("modified must be an ISO 8601 date"))?,
@@ -330,7 +335,16 @@ impl Document {
         if let Some(r) = &opts.relationship {
             fs.push_new(Name::from("AFRelationship"), name_obj(r));
         }
-        let fs = self.add(Object::Dict(fs))?;
+        self.add(Object::Dict(fs))
+    }
+
+    /// Embed `data` as the attachment `name` (also its file name). An
+    /// attachment with that name is replaced.
+    pub fn add_attachment(&mut self, name: &str, data: &[u8], opts: &AttachOptions) -> Result<()> {
+        if name.is_empty() {
+            return Err(invalid("attachment name is empty"));
+        }
+        let fs = self.new_filespec(name, data, opts)?;
 
         let key = self
             .embedded_key(name)

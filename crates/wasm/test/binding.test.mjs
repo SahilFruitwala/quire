@@ -727,6 +727,102 @@ test("add annotations (D32)", () => {
   assert.throws(() => pdf.addAnnotation(0, { type: "square", rect: [0, 0, 1] }), { code: "invalid-argument" });
 });
 
+test("stamps, pop-ups, replies, attachments, line endings, callouts, carets and clouds (D186)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]>>",
+  ]));
+  const stamp = pdf.addAnnotation(0, { type: "stamp", name: "Approved", rect: [10, 10, 160, 40] });
+  assert.ok(Number.isInteger(stamp) && stamp > 0);
+  const note = pdf.addAnnotation(0, { type: "note", at: [200, 200], contents: "look", author: "Ada" });
+  const popup = pdf.addAnnotation(0, { type: "popup", parent: note, rect: [210, 100, 290, 190], open: true });
+  const reply = pdf.addAnnotation(0, { type: "reply", replyTo: note, contents: "agreed", author: "Bob" });
+  pdf.addAnnotation(0, { type: "reply", replyTo: reply, group: true, contents: "+1" });
+  pdf.addAnnotation(0, { type: "attachment", at: [10, 100], file: new TextEncoder().encode("hello"), fileName: "hi.txt", icon: "Paperclip", mime: "text/plain" });
+  pdf.addAnnotation(0, { type: "line", from: [20, 250], to: [120, 250], lineEnds: ["OpenArrow", "Diamond"], fill: [1, 0, 0] });
+  pdf.addAnnotation(0, { type: "polyline", points: [[20, 200], [60, 220], [100, 200]], lineEnds: ["Slash", "ClosedArrow"] });
+  pdf.addAnnotation(0, { type: "freetext", rect: [100, 120, 180, 150], text: "Here", callout: [[40, 60], [60, 135], [100, 135]], lineEnds: ["ClosedArrow"] });
+  pdf.addAnnotation(0, { type: "caret", rect: [150, 60, 165, 75], paragraph: true });
+  pdf.addAnnotation(0, { type: "square", rect: [180, 20, 280, 80], cloud: 2 });
+  assert.equal(pdf.addAnnotation(0, { type: "stamp", name: "Draft", rect: [10, 50, 80, 70], mode: "content" }), 0);
+
+  const roundTrip = (p) => Pdf.open(p.save(), { strict: true });
+  using back = roundTrip(pdf);
+  {
+    using inc = Pdf.open(pdf.save({ incremental: true }), { strict: true });
+    assert.equal(inc.annotations(0).length, back.annotations(0).length);
+  }
+  const list = back.annotations(0);
+  const byType = (t) => list.find((a) => a.type === t);
+  const st = byType("stamp");
+  assert.equal(st.subtype, "Stamp");
+  assert.equal(st.name, "Approved");
+  assert.deepEqual(st.rect, [10, 10, 160, 40]);
+  const n = list.find((a) => a.subtype === "Text" && a.contents === "look");
+  const p = list.find((a) => a.subtype === "Popup");
+  assert.equal(n.popup, p.id);
+  const replies = list.filter((a) => a.replyTo !== undefined);
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].replyTo, n.id);
+  assert.equal(replies[0].contents, "agreed");
+  assert.equal(replies[1].replyTo, replies[0].id);
+  const att = back.attachments.filter((a) => a.kind === "annotation");
+  assert.equal(att.length, 1);
+  assert.equal(att[0].fileName, "hi.txt");
+  assert.equal(att[0].mime, "text/plain");
+  assert.equal(new TextDecoder().decode(back.attachment(att[0])), "hello");
+  assert.deepEqual(byType("line").lineEnds, ["OpenArrow", "Diamond"]);
+  assert.deepEqual(byType("polyline").lineEnds, ["Slash", "ClosedArrow"]);
+  const ft = byType("freetext");
+  assert.deepEqual(ft.callout, [[40, 60], [60, 135], [100, 135]]);
+  assert.deepEqual(ft.rect, [100, 120, 180, 150]);
+  assert.equal(byType("caret").paragraph, true);
+  assert.equal(byType("square").cloud, 2);
+  assert.equal(list.filter((a) => a.subtype === "Stamp").length, 1, "content-mode stamp leaves no annotation");
+
+  // Stamps and callouts can be edited; the rest of the spec reads back as given.
+  const ft2 = { ...ft };
+  back.updateAnnotation(0, st.id, { name: "Final" });
+  assert.equal(back.annotations(0).find((a) => a.id === st.id).name, "Final");
+  back.updateAnnotation(0, ft.id, { callout: [[20, 20], [100, 135]], lineEnds: [undefined, undefined] });
+  const ft3 = back.annotations(0).find((a) => a.id === ft.id);
+  assert.deepEqual(ft3.callout, [[20, 20], [100, 135]]);
+  assert.deepEqual(ft3.rect, ft2.rect);
+  assert.equal(ft3.lineEnds, undefined);
+  back.deleteAnnotation(0, n.id);
+  assert.equal(back.annotations(0).filter((a) => a.subtype === "Popup" || a.replyTo !== undefined).length, 0);
+
+  // Renders: the stamp border shows.
+  const px = roundTrip(pdf).renderPage(0);
+  let inked = 0;
+  for (let y = 258; y < 292; y++) for (let x = 12; x < 158; x++) if (px.data[(y * 300 + x) * 4 + 1] !== 255) inked++;
+  assert.ok(inked > 100, `stamp border drawn (${inked})`);
+
+  // An image stamp.
+  const chunk = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32BE(body.length); h.write(type, 4, "latin1"); return Buffer.concat([h, body, Buffer.alloc(4)]); };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(4, 0); ihdr.writeUInt32BE(4, 4); ihdr.set([8, 2, 0, 0, 0], 8);
+  const png = Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(Buffer.alloc(4 * (1 + 12)))), chunk("IEND", Buffer.alloc(0))]);
+  const img = pdf.addAnnotation(0, { type: "stamp", image: png, rect: [200, 200, 260, 260], fit: "fill" });
+  assert.ok(img > 0);
+  // Errors.
+  const bad = (spec) => assert.throws(() => pdf.addAnnotation(0, spec), { code: "invalid-argument" });
+  bad({ type: "stamp", name: "Nope", rect: [0, 0, 10, 10] });
+  bad({ type: "stamp", rect: [0, 0, 10, 10] });
+  bad({ type: "stamp", name: "Draft", image: png, rect: [0, 0, 10, 10] });
+  bad({ type: "popup", parent: 999, rect: [0, 0, 10, 10] });
+  bad({ type: "popup", rect: [0, 0, 10, 10] });
+  bad({ type: "popup", parent: popup, rect: [0, 0, 10, 10] });
+  bad({ type: "reply", replyTo: 999 });
+  bad({ type: "attachment", at: [0, 0], file: new Uint8Array(1) });
+  bad({ type: "attachment", at: [0, 0], file: new Uint8Array(1), fileName: "a", icon: "Star" });
+  bad({ type: "line", from: [0, 0], to: [9, 9], lineEnds: ["Blob"] });
+  bad({ type: "square", rect: [0, 0, 9, 9], cloud: 3 });
+  bad({ type: "square", rect: [0, 0, 9, 9], callout: [[0, 0], [1, 1]] });
+  bad({ type: "freetext", rect: [0, 0, 9, 9], text: "x", callout: [[0, 0]] });
+  bad({ type: "reply", replyTo: note, mode: "content" });
+});
+
 test("annotations drawn into content, and flattened (D61)", () => {
   const page = () => Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

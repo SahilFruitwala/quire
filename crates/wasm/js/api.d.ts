@@ -540,8 +540,16 @@ export class Pdf implements Disposable {
    * space (origin bottom-left of the media box, before rotation). With
    * `mode: "content"` the same appearance is drawn into the page content
    * and no annotation is left (D61).
+   *
+   * Also stamps (a standard name, or an image), carets, file attachments,
+   * line endings, free text callouts and cloudy borders (D186). A pop-up
+   * (`parent`) or a reply (`replyTo`) belongs to an annotation on the same
+   * page, so add that one first. Returns the new annotation's object
+   * number, which `annotations`, `updateAnnotation` and `deleteAnnotation`
+   * use; 0 in "content" mode, where nothing is left on the page (pop-ups,
+   * replies and attachments can't be drawn into the content).
    */
-  addAnnotation(page: number, spec: AnnotationSpec): void;
+  addAnnotation(page: number, spec: AnnotationSpec): number;
   /** A page's annotations (#135); drawn types also carry their `addAnnotation` spec fields. */
   annotations(page: number): AnnotationInfo[];
   /**
@@ -893,6 +901,23 @@ export interface AnnotationCommon {
   mode?: "annotation" | "content";
 }
 
+/** A line ending style (`/LE`, ISO 32000 §12.5.6.7). */
+export type LineEnding =
+  | "None" | "Square" | "Circle" | "Diamond" | "OpenArrow" | "ClosedArrow"
+  | "Butt" | "ROpenArrow" | "RClosedArrow" | "Slash";
+
+/** The standard stamp names (`/Name`, §12.5.6.12). */
+export type StampName =
+  | "Approved" | "Experimental" | "NotApproved" | "AsIs" | "Expired"
+  | "NotForPublicRelease" | "Confidential" | "Final" | "Sold" | "Departmental"
+  | "ForComment" | "TopSecret" | "Draft" | "ForPublicRelease";
+
+/** Options for the shapes that can be drawn with a cloudy border (D186). */
+export interface AnnotationCloud {
+  /** Cloudy border (`/BE /S /C`): the intensity, 1 or 2. Default none. Squares, circles and polygons. */
+  cloud?: 1 | 2;
+}
+
 export interface RenderOptions {
   scale?: number;
   dpi?: number;
@@ -970,11 +995,36 @@ export type AnnotationSpec = AnnotationCommon & (
   /** `quads`: 8 numbers each (upper-left, upper-right, lower-left, lower-right), or axis-aligned `rects`. */
   | { type: "highlight" | "underline" | "strikeout"; quads?: number[][]; rects?: Rect[] }
   | { type: "ink"; paths: Pt[][] }
-  | { type: "square" | "circle"; rect: Rect }
-  | { type: "line"; from: Pt; to: Pt }
-  | { type: "polygon" | "polyline"; points: Pt[] }
-  /** Helvetica, wrapped to the box; `fontSize` default 12. */
-  | { type: "freetext"; rect: Rect; text: string; fontSize?: number }
+  | ({ type: "square" | "circle"; rect: Rect } & AnnotationCloud)
+  /** `lineEnds`: `/LE` styles for the start and end; closed ones are filled with `fill`. */
+  | { type: "line"; from: Pt; to: Pt; lineEnds?: [LineEnding?, LineEnding?] }
+  | { type: "polyline"; points: Pt[]; lineEnds?: [LineEnding?, LineEnding?] }
+  | ({ type: "polygon"; points: Pt[] } & AnnotationCloud)
+  /**
+   * Helvetica, wrapped to the box; `fontSize` default 12. With `callout`
+   * (2 points, or 3 with a knee: from, to the box) it is a callout
+   * (`/IT /FreeTextCallout`, `/CL`): the box is bordered and a line runs
+   * from the first point to the box, with `lineEnds[0]` at the first
+   * point. `rect` stays the text box; the annotation's rectangle grows to
+   * hold the line.
+   */
+  | { type: "freetext"; rect: Rect; text: string; fontSize?: number; callout?: Pt[]; lineEnds?: [LineEnding?, LineEnding?] }
+  /**
+   * A standard stamp: a bordered box with its words in Helvetica-Bold, as
+   * large as fit (colour default red, green or blue by name), or an
+   * `image` (JPEG or PNG) fitted into `rect` (`fit` "contain", the
+   * default, or "fill"). `rect` is in default user space.
+   */
+  | { type: "stamp"; rect: Rect; name: StampName; image?: undefined; fit?: undefined }
+  | { type: "stamp"; rect: Rect; image: Uint8Array | ArrayBuffer; fit?: "contain" | "fill"; name?: undefined }
+  /** An insertion mark in `rect`; `paragraph` adds the paragraph symbol (`/Sy /P`). */
+  | { type: "caret"; rect: Rect; paragraph?: boolean }
+  /** The pop-up window of annotation `parent` (id) on the same page, at `rect`; the parent gets `/Popup`. One per annotation. */
+  | { type: "popup"; parent: number; rect: Rect; open?: boolean }
+  /** A reply to annotation `replyTo` (id) on the same page: a text annotation with `/IRT` and `/RT` (`/Group` when `group`, else `/R`); the words are `contents`. */
+  | { type: "reply"; replyTo: number; group?: boolean }
+  /** A file attachment: `file` embedded as `fileName`, with an icon at `at` (its lower-left corner, 20 × 20 points). `icon` default "PushPin". */
+  | { type: "attachment"; at: Pt; file: Uint8Array | ArrayBuffer; fileName: string; icon?: "PushPin" | "GraphPushPin" | "Paperclip" | "Tag"; mime?: string }
 );
 
 /** A field for `Pdf.addField`. Rects are `[x0, y0, x1, y1]` in displayed-page coordinates. */
@@ -1345,7 +1395,7 @@ export interface AnnotationInfo {
   /** Object number of the annotation it replies to. */
   replyTo?: number;
   /** For drawn types: the `addAnnotation` type and its fields. */
-  type?: AnnotationSpec["type"];
+  type?: "note" | "highlight" | "underline" | "strikeout" | "ink" | "square" | "circle" | "line" | "polygon" | "polyline" | "freetext" | "stamp" | "caret";
   at?: [number, number];
   quads?: number[][];
   paths?: [number, number][][];
@@ -1354,6 +1404,13 @@ export interface AnnotationInfo {
   points?: [number, number][];
   text?: string;
   fontSize?: number;
+  /** Stamps (standard names only) and carets (D186). */
+  name?: StampName;
+  paragraph?: boolean;
+  /** Line, polyline and callout free text (D186). */
+  lineEnds?: [LineEnding, LineEnding];
+  callout?: [number, number][];
+  cloud?: 1 | 2;
   color?: [number, number, number];
   fill?: [number, number, number];
   opacity?: number;
@@ -1375,6 +1432,11 @@ export interface AnnotationChanges {
   points?: [number, number][];
   text?: string;
   fontSize?: number;
+  name?: StampName;
+  paragraph?: boolean;
+  lineEnds?: [LineEnding?, LineEnding?];
+  callout?: [number, number][];
+  cloud?: 0 | 1 | 2;
   color?: [number, number, number];
   fill?: [number, number, number];
   opacity?: number;

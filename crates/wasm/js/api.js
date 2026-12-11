@@ -368,7 +368,9 @@ function viewArgs(v, what) {
   return [view, nums];
 }
 
-/** `addAnnotation`'s arguments after `page`, from a spec (D32). */
+const LINE_ENDS = ["None", "Square", "Circle", "Diamond", "OpenArrow", "ClosedArrow", "Butt", "ROpenArrow", "RClosedArrow", "Slash"];
+
+/** `addAnnotation`'s arguments after `page`, from a spec (D32, D186). */
 function annotationArgs(spec) {
   if (spec === null || typeof spec !== "object") throw invalid("annotation spec must be an object");
   const num = (v) => { if (typeof v !== "number" || !Number.isFinite(v)) throw invalid("annotation numbers must be finite"); return v; };
@@ -382,6 +384,9 @@ function annotationArgs(spec) {
   };
   const type = spec.type;
   let geom = [], lens = [];
+  // D186: the link target, bytes, label, mime and flag of the new types.
+  let kind = type, parent = 0, data = new Uint8Array(0), label, mime, flag = false;
+  const id = (v, name) => { if (!Number.isInteger(v) || v <= 0 || v > 0xffffffff) throw invalid(`${name} must be an annotation id`); return v; };
   switch (type) {
     case "note": geom = pt(spec.at); break;
     case "highlight": case "underline": case "strikeout": {
@@ -397,8 +402,36 @@ function annotationArgs(spec) {
     case "square": case "circle": case "freetext": geom = nums(spec.rect, 4); break;
     case "line": geom = [...pt(spec.from), ...pt(spec.to)]; break;
     case "polygon": case "polyline": geom = pts(spec.points); break;
+    case "stamp":
+      geom = nums(spec.rect, 4);
+      if (spec.image !== undefined) {
+        if (spec.name !== undefined) throw invalid("a stamp takes a name or an image, not both");
+        kind = "image"; data = toBytes(spec.image);
+        if (spec.fit !== undefined && spec.fit !== "contain" && spec.fit !== "fill") throw invalid('fit is "contain" or "fill"');
+        flag = spec.fit === "fill";
+      } else if (typeof spec.name === "string") label = spec.name;
+      else throw invalid("a stamp needs a standard name or an image");
+      break;
+    case "caret": geom = nums(spec.rect, 4); flag = spec.paragraph === true; break;
+    case "popup": geom = nums(spec.rect, 4); parent = id(spec.parent, "parent"); flag = spec.open === true; break;
+    case "reply": parent = id(spec.replyTo, "replyTo"); flag = spec.group === true; break;
+    case "attachment":
+      kind = "attachment"; geom = pt(spec.at); data = toBytes(spec.file);
+      if (typeof spec.fileName !== "string" || spec.fileName === "") throw invalid("attachment needs a fileName");
+      label = spec.icon ?? "PushPin"; mime = spec.mime;
+      if (typeof label !== "string" || (mime !== undefined && typeof mime !== "string")) throw invalid("icon and mime must be strings");
+      break;
     default: throw invalid(`unknown annotation type ${JSON.stringify(type)}`);
   }
+  let ends = [];
+  if (spec.lineEnds !== undefined) {
+    if (!Array.isArray(spec.lineEnds) || spec.lineEnds.length > 2) throw invalid("lineEnds is [start, end]");
+    ends = spec.lineEnds.map((e) => { if (e === undefined) return 0; const i = LINE_ENDS.indexOf(e); if (i < 0) throw invalid(`unknown line ending ${JSON.stringify(e)}`); return i; });
+  }
+  const cloud = spec.cloud === undefined ? 0 : spec.cloud;
+  if (cloud !== 0 && cloud !== 1 && cloud !== 2) throw invalid("cloud is 1 or 2");
+  const callout = spec.callout === undefined ? [] : pts(spec.callout);
+  if (callout.length !== 0 && type !== "freetext") throw invalid("callout is for freetext");
   const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
   let date = spec.date;
   if (date instanceof Date) {
@@ -408,13 +441,22 @@ function annotationArgs(spec) {
   } else str(date, "date");
   if (type === "freetext" && typeof spec.text !== "string") throw invalid("freetext needs text");
   return [
-    type, Float64Array.from(geom), Uint32Array.from(lens),
+    kind, Float64Array.from(geom), Uint32Array.from(lens),
     color(spec.color, "color") ?? new Float64Array(0), color(spec.fill, "fill"),
     spec.opacity === undefined ? 1 : num(spec.opacity),
     spec.width === undefined ? 1 : num(spec.width),
     str(spec.author, "author"), str(spec.contents, "contents"), date,
-    spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+    type === "attachment" ? spec.fileName : spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
+    // After `content` and `update`.
+    parent, data, label, mime, flag, Uint8Array.from(ends), cloud, Float64Array.from(callout),
   ];
+}
+
+/** `r.addAnnotation` with `spec`'s arguments, `content` and `update` in place; the new id. */
+function addAnnotationCall(r, page, spec, content, update) {
+  const a = annotationArgs(spec);
+  const rest = a.splice(12);
+  return call(() => r.addAnnotation(page, ...a, content, update, ...rest));
 }
 
 /**
@@ -1146,14 +1188,15 @@ export class Pdf {
    * PDF points in the page's default user space. See `AnnotationSpec`.
    * `spec.mode`: "annotation" (default) or "content", which draws the same
    * appearance into the page content and leaves no annotation (D61).
+   * Returns the new annotation's id (`annotations` lists it too), which a
+   * pop-up (`parent`) or reply (`replyTo`) takes; 0 in "content" mode.
    */
   addAnnotation(page, spec) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
-    const args = annotationArgs(spec);
     const mode = spec.mode ?? "annotation";
     if (mode !== "annotation" && mode !== "content") throw invalid('mode is "annotation" or "content"');
-    call(() => r.addAnnotation(page, ...args, mode === "content", 0));
+    return addAnnotationCall(r, page, spec, mode === "content", 0);
   }
 
   /**
@@ -1173,6 +1216,10 @@ export class Pdf {
       const g = a.geom, lens = a.lens;
       delete a.geom; delete a.lens;
       if (!g) continue;
+      const ends = a.ends, co = a.callout;
+      delete a.ends;
+      if (ends) a.lineEnds = ends.map((i) => LINE_ENDS[i]);
+      if (co) a.callout = Array.from({ length: co.length >> 1 }, (_, i) => [co[2 * i], co[2 * i + 1]]);
       const pairs = (v) => { const out = []; for (let i = 0; i + 1 < v.length; i += 2) out.push([v[i], v[i + 1]]); return out; };
       switch (a.type) {
         case "note": a.at = [g[0], g[1]]; break;
@@ -1198,8 +1245,8 @@ export class Pdf {
     const r = this.#live();
     if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
     if (changes === null || typeof changes !== "object") throw invalid("changes must be an object");
-    const GEOM = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize"];
-    const STYLE = ["color", "fill", "opacity", "width"];
+    const GEOM = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize", "name", "paragraph", "callout"];
+    const STYLE = ["color", "fill", "opacity", "width", "lineEnds", "cloud"];
     const TEXT = ["contents", "author", "date"];
     checkKeys(changes, [...GEOM, ...STYLE, ...TEXT], "annotation change");
     const cur = this.annotations(page).find((a) => a.id === id);
@@ -1221,8 +1268,7 @@ export class Pdf {
       if (changes.contents === undefined) spec.contents = spec.text;
     }
     if (spec.author === "") delete spec.author;
-    const args = annotationArgs(spec);
-    call(() => r.addAnnotation(page, ...args, false, id));
+    addAnnotationCall(r, page, spec, false, id);
   }
 
   /**

@@ -312,7 +312,37 @@ pdf.addAnnotation(0, { type: "ink", paths: [[[10, 10], [40, 60], [80, 20]]] });
 pdf.addAnnotation(0, { type: "freetext", rect: [72, 400, 300, 440], text: "Draft", fontSize: 14 });
 ```
 
-Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left.
+Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`, `stamp`, `caret`, `popup`, `reply`, `attachment`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left (not for pop-ups, replies and attachments, which are annotations by nature). `addAnnotation` returns the new annotation's id (0 in content mode).
+
+Stamps, pop-ups, replies, attachments, line endings, callouts, carets and clouds (D186):
+
+```js
+// A standard stamp: Approved, Experimental, NotApproved, AsIs, Expired, NotForPublicRelease,
+// Confidential, Final, Sold, Departmental, ForComment, TopSecret, Draft or ForPublicRelease.
+pdf.addAnnotation(0, { type: "stamp", name: "Approved", rect: [72, 700, 220, 730] });
+pdf.addAnnotation(0, { type: "stamp", image: await readFile("seal.png"), rect: [300, 700, 380, 780], fit: "contain" });
+
+// A pop-up and replies belong to an annotation on the same page: add that first.
+const note = pdf.addAnnotation(0, { type: "note", at: [72, 650], contents: "Check this", author: "Ada" });
+pdf.addAnnotation(0, { type: "popup", parent: note, rect: [100, 560, 300, 660], open: true });
+const reply = pdf.addAnnotation(0, { type: "reply", replyTo: note, contents: "Done", author: "Bob" });
+pdf.addAnnotation(0, { type: "reply", replyTo: reply, group: true, contents: "Thanks" }); // /RT /Group
+
+// A file attachment: the file is embedded, with an icon (PushPin, GraphPushPin, Paperclip, Tag).
+pdf.addAnnotation(0, { type: "attachment", at: [72, 600], file: bytes, fileName: "data.csv", icon: "Paperclip", mime: "text/csv" });
+
+// Line endings on lines and polylines: None, Square, Circle, Diamond, OpenArrow, ClosedArrow,
+// Butt, ROpenArrow, RClosedArrow, Slash. Closed ones are filled with `fill`.
+pdf.addAnnotation(0, { type: "line", from: [72, 500], to: [300, 520], lineEnds: ["None", "ClosedArrow"], fill: [1, 0, 0] });
+
+// A free text callout: a line from the first point to the text box (2 or 3 points).
+pdf.addAnnotation(0, { type: "freetext", rect: [200, 400, 320, 440], text: "Look here", callout: [[100, 300], [160, 420], [200, 420]], lineEnds: ["OpenArrow"] });
+
+pdf.addAnnotation(0, { type: "caret", rect: [150, 360, 165, 375], paragraph: true });
+pdf.addAnnotation(0, { type: "square", rect: [72, 200, 220, 280], cloud: 2 });   // cloudy border; also circle, polygon
+```
+
+A stamp is a bordered box with its words in Helvetica-Bold, as large as fits (the default colour is red, green or blue by name; `color`, `fill` and `width` change it). A pop-up has no appearance, and neither does a reply: viewers show them in their own comment lists. A cloud's scallops stay inside `rect`. A callout's `rect` is the text box; the annotation's own `/Rect` grows to hold the line, and `/RD` says by how much.
 
 Existing annotations can be listed, changed and deleted:
 
@@ -324,7 +354,7 @@ pdf.updateAnnotation(0, list[0].id, { contents: "Reviewed", author: "Bob" }); //
 pdf.deleteAnnotation(0, hl.id);                    // with its popup and replies
 ```
 
-Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Other types (stamps, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
+Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Standard stamps (with a `/C`) and carets are among them, and so are `lineEnds`, `callout` and `cloud`. Other types (image stamps, pop-ups, replies, attachments, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
 
 ### Place images
 

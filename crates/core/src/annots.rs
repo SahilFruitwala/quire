@@ -5,10 +5,14 @@
 //! lower-left of the media box, before `/Rotate`). Appearances are drawn
 //! in page coordinates: `/BBox` equals `/Rect` and there is no `/Matrix`.
 
+use crate::annot_ext as ext;
+use crate::attachments::AttachOptions;
+use crate::content::{Rect, concat};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fill::{fmt, glyph_width, lit, text_string, win_ansi};
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+use crate::stamp::{ImageFit, orientation};
 
 /// Most points in one annotation (ink strokes, polygons, quads × 4).
 const MAX_POINTS: usize = 100_000;
@@ -43,6 +47,131 @@ pub enum AnnotKind {
         text: String,
         size: f64,
     },
+    /// A standard stamp (`/Name`: "Approved", "Draft", …, see
+    /// [`STAMP_NAMES`]) in `[x0 y0 x1 y1]`, drawn as a bordered box with
+    /// its words.
+    Stamp {
+        rect: [f64; 4],
+        name: String,
+    },
+    /// An image stamp (JPEG or PNG) in `[x0 y0 x1 y1]`, default user
+    /// space.
+    ImageStamp {
+        rect: [f64; 4],
+        image: Vec<u8>,
+        fit: ImageFit,
+    },
+    /// A caret (an insertion mark) in `[x0 y0 x1 y1]`; `paragraph` adds
+    /// the paragraph symbol (`/Sy /P`).
+    Caret {
+        rect: [f64; 4],
+        paragraph: bool,
+    },
+    /// The pop-up window of annotation `parent` (on the same page), at
+    /// `rect`, open or not. The parent gets the `/Popup` key.
+    Popup {
+        parent: ObjId,
+        rect: [f64; 4],
+        open: bool,
+    },
+    /// A reply to annotation `to` (on the same page): a text annotation
+    /// with `/IRT` and `/RT` (`/R`, or `/Group` when `group`). Its words
+    /// are the annotation's `contents`.
+    Reply {
+        to: ObjId,
+        group: bool,
+    },
+    /// A file attachment with its icon's lower-left corner at `at`. The
+    /// file is embedded under `file_name`; `icon` is "PushPin",
+    /// "GraphPushPin", "Paperclip" or "Tag".
+    FileAttachment {
+        at: Point,
+        file_name: String,
+        data: Vec<u8>,
+        icon: String,
+        mime: Option<String>,
+    },
+}
+
+/// The standard stamp names (`/Name`).
+pub const STAMP_NAMES: [&str; 14] = [
+    "Approved",
+    "Experimental",
+    "NotApproved",
+    "AsIs",
+    "Expired",
+    "NotForPublicRelease",
+    "Confidential",
+    "Final",
+    "Sold",
+    "Departmental",
+    "ForComment",
+    "TopSecret",
+    "Draft",
+    "ForPublicRelease",
+];
+
+/// A line ending style (`/LE`, ISO 32000 §12.5.6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineEnd {
+    #[default]
+    None,
+    Square,
+    Circle,
+    Diamond,
+    OpenArrow,
+    ClosedArrow,
+    Butt,
+    ROpenArrow,
+    RClosedArrow,
+    Slash,
+}
+
+impl LineEnd {
+    const NAMES: [&'static str; 10] = [
+        "None",
+        "Square",
+        "Circle",
+        "Diamond",
+        "OpenArrow",
+        "ClosedArrow",
+        "Butt",
+        "ROpenArrow",
+        "RClosedArrow",
+        "Slash",
+    ];
+    const ALL: [LineEnd; 10] = [
+        LineEnd::None,
+        LineEnd::Square,
+        LineEnd::Circle,
+        LineEnd::Diamond,
+        LineEnd::OpenArrow,
+        LineEnd::ClosedArrow,
+        LineEnd::Butt,
+        LineEnd::ROpenArrow,
+        LineEnd::RClosedArrow,
+        LineEnd::Slash,
+    ];
+
+    /// The PDF name, "OpenArrow" and so on.
+    pub fn name(self) -> &'static str {
+        Self::NAMES.get(self as usize).copied().unwrap_or("None")
+    }
+
+    /// The style named `name`.
+    pub fn from_name(name: &[u8]) -> Option<LineEnd> {
+        Self::NAMES
+            .iter()
+            .position(|n| n.as_bytes() == name)
+            .and_then(|i| Self::ALL.get(i).copied())
+    }
+
+    /// The style at `i` in the order of the PDF names (None, Square,
+    /// Circle, Diamond, OpenArrow, ClosedArrow, Butt, ROpenArrow,
+    /// RClosedArrow, Slash).
+    pub fn from_index(i: usize) -> Option<LineEnd> {
+        Self::ALL.get(i).copied()
+    }
 }
 
 /// An annotation for [`Document::add_annotation`].
@@ -63,19 +192,40 @@ pub struct Annotation {
     pub contents: Option<String>,
     /// Modification date as a PDF date string (`D:YYYYMMDDHHmmSSZ`).
     pub modified: Option<String>,
+    /// Line endings at the start and end of a line or polyline (`/LE`); a
+    /// free text callout's `/LE` is the first. Closed shapes are filled
+    /// with `fill` (`/IC`).
+    pub line_ends: [LineEnd; 2],
+    /// A free text's callout line (`/CL`): 2 points (from, to the text
+    /// box) or 3 (from, knee, to). Empty for plain free text.
+    pub callout: Vec<Point>,
+    /// Cloudy border (`/BE /S /C`) on squares, circles and polygons: the
+    /// intensity 1 or 2, or 0 for none.
+    pub cloud: u8,
 }
 
 impl Annotation {
     pub fn new(kind: AnnotKind) -> Self {
+        // Standard stamps are red, green or blue; the rest yellow.
+        let color = match &kind {
+            AnnotKind::Stamp { name, .. } => ext::STAMPS
+                .iter()
+                .find(|s| s.0 == name)
+                .map_or([1.0, 0.82, 0.0], |s| s.2),
+            _ => [1.0, 0.82, 0.0],
+        };
         Annotation {
             kind,
-            color: [1.0, 0.82, 0.0],
+            color,
             fill: None,
             opacity: 1.0,
             width: 1.0,
             author: None,
             contents: None,
             modified: None,
+            line_ends: [LineEnd::None; 2],
+            callout: Vec::new(),
+            cloud: 0,
         }
     }
 }
@@ -133,7 +283,7 @@ fn path(out: &mut String, pts: &[Point], close: bool) {
 }
 
 #[inline(never)]
-fn ellipse(out: &mut String, r: [f64; 4]) {
+pub(crate) fn ellipse(out: &mut String, r: [f64; 4]) {
     let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
     let (rx, ry) = ((r[2] - r[0]) / 2.0, (r[3] - r[1]) / 2.0);
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
@@ -177,6 +327,25 @@ fn ellipse(out: &mut String, r: [f64; 4]) {
     ));
 }
 
+/// `/Resources /Font` with `/Helv` as the standard font `base`.
+#[inline(never)]
+fn font_res(base: &str) -> Object {
+    let mut font = Dict::new();
+    font.insert(Name::from("Type"), name("Font"));
+    font.insert(Name::from("Subtype"), name("Type1"));
+    font.insert(Name::from("BaseFont"), name(base));
+    font.insert(Name::from("Encoding"), name("WinAnsiEncoding"));
+    let mut fonts = Dict::new();
+    fonts.insert(Name::from("Helv"), Object::Dict(font));
+    Object::Dict(fonts)
+}
+
+/// The scallop size of a cloudy border of intensity `i` on a shape whose
+/// smaller side is `side`.
+fn cloud_size(i: u8, side: f64) -> f64 {
+    (6.0 + 3.0 * f64::from(i)).min(side / 3.0).max(0.5)
+}
+
 fn finite(a: &Annotation) -> bool {
     let mut ok = a
         .color
@@ -204,7 +373,16 @@ fn finite(a: &Annotation) -> bool {
             pt(b);
         }
         AnnotKind::Polygon(p) | AnnotKind::PolyLine(p) => p.iter().for_each(pt),
+        AnnotKind::Stamp { rect, .. }
+        | AnnotKind::ImageStamp { rect, .. }
+        | AnnotKind::Caret { rect, .. }
+        | AnnotKind::Popup { rect, .. } => rect.iter().for_each(|v| ok &= v.is_finite()),
+        AnnotKind::FileAttachment { at, .. } => pt(at),
+        AnnotKind::Reply { .. } => {}
     }
+    a.callout
+        .iter()
+        .for_each(|p| ok &= p.0.is_finite() && p.1.is_finite());
     ok
 }
 
@@ -228,6 +406,12 @@ impl Document {
             .get(page)
             .ok_or_else(|| invalid("page index out of range"))?
             .id;
+        if matches!(
+            annot.kind,
+            AnnotKind::Popup { .. } | AnnotKind::Reply { .. }
+        ) {
+            return self.add_linked(page, pg, annot);
+        }
         let d = self.build_annotation(pg, annot)?;
         let id = self.add(Object::Dict(d))?;
         let (_, mut annots) = self.page_annots(page)?;
@@ -236,20 +420,116 @@ impl Document {
         Ok(id)
     }
 
+    /// A pop-up or a reply to an annotation on page `page`, linked to it.
+    fn add_linked(&mut self, page: usize, pg: ObjId, annot: &Annotation) -> Result<ObjId> {
+        if !finite(annot) {
+            return Err(invalid("annotation numbers must be finite"));
+        }
+        let (to, popup) = match &annot.kind {
+            AnnotKind::Popup { parent, .. } => (*parent, true),
+            AnnotKind::Reply { to, .. } => (*to, false),
+            _ => return Err(invalid("not a pop-up or reply")),
+        };
+        let (_, pr, mut parent) = self.find_annot(page, to)?;
+        let sub = self
+            .get_key(&parent, b"Subtype")
+            .ok()
+            .and_then(Object::as_name);
+        if matches!(sub, Some(b"Popup" | b"Link" | b"Widget")) {
+            return Err(invalid(
+                "pop-ups and replies belong to markup annotations, not links, widgets or pop-ups",
+            ));
+        }
+        let mut d = Dict::new();
+        d.insert(Name::from("Type"), name("Annot"));
+        d.insert(Name::from("P"), Object::Ref(pg));
+        match &annot.kind {
+            AnnotKind::Popup { rect, open, .. } => {
+                if parent.get(b"Popup").is_some() {
+                    return Err(invalid("that annotation already has a pop-up"));
+                }
+                d.insert(Name::from("Subtype"), name("Popup"));
+                d.insert(Name::from("Rect"), nums(&norm(*rect)));
+                d.insert(Name::from("Open"), Object::Bool(*open));
+                d.insert(Name::from("Parent"), Object::Ref(pr));
+            }
+            _ => {
+                let group = matches!(annot.kind, AnnotKind::Reply { group: true, .. });
+                // A reply has no appearance of its own; it sits where the
+                // annotation it answers does.
+                let rect = match self.get_key(&parent, b"Rect") {
+                    Ok(r) => r.clone(),
+                    Err(_) => nums(&[0.0; 4]),
+                };
+                d.insert(Name::from("Subtype"), name("Text"));
+                d.insert(Name::from("F"), Object::Integer(4));
+                d.insert(Name::from("Rect"), rect);
+                d.insert(Name::from("IRT"), Object::Ref(pr));
+                d.insert(Name::from("RT"), name(if group { "Group" } else { "R" }));
+                d.insert(
+                    Name::from("C"),
+                    nums(&annot.color.map(|v| v.clamp(0.0, 1.0))),
+                );
+                self.text_keys(&mut d, annot);
+            }
+        }
+        let id = self.add(Object::Dict(d))?;
+        if popup {
+            parent.insert(Name::from("Popup"), Object::Ref(id));
+            self.set(pr, Object::Dict(parent));
+        }
+        let (_, mut annots) = self.page_annots(page)?;
+        annots.push(Object::Ref(id));
+        self.set_annots(pg, annots)?;
+        Ok(id)
+    }
+
+    /// `/T`, `/Contents` and `/M` from `annot`.
+    fn text_keys(&self, d: &mut Dict, annot: &Annotation) {
+        for (key, v) in [("T", &annot.author), ("Contents", &annot.contents)] {
+            if let Some(v) = v {
+                d.insert(Name::from(key), text_string(v));
+            }
+        }
+        if let Some(m) = &annot.modified {
+            d.insert(
+                Name::from("M"),
+                Object::String(PdfString {
+                    bytes: m.as_bytes().to_vec(),
+                    hex: false,
+                }),
+            );
+        }
+    }
+
     /// The dictionary of `annot` on page object `pg`, with its appearance
     /// stream added to the document.
     pub(crate) fn build_annotation(&mut self, pg: ObjId, annot: &Annotation) -> Result<Dict> {
         if !finite(annot) {
             return Err(invalid("annotation numbers must be finite"));
         }
-        if count(&annot.kind) > MAX_POINTS {
+        if count(&annot.kind).saturating_add(annot.callout.len()) > MAX_POINTS {
             return Err(invalid("too many points in one annotation"));
+        }
+        if matches!(
+            annot.kind,
+            AnnotKind::Popup { .. } | AnnotKind::Reply { .. }
+        ) {
+            return Err(invalid("pop-ups and replies are added, not built"));
         }
         let color = annot.color.map(|v| v.clamp(0.0, 1.0));
         let fill = annot.fill.map(|c| c.map(|v| v.clamp(0.0, 1.0)));
         let opacity = annot.opacity.clamp(0.0, 1.0);
         let w = annot.width.clamp(0.0, 1000.0);
         let half = w / 2.0;
+        let cloud = annot.cloud.min(2);
+        let ends = annot.line_ends;
+        // Room a line ending takes beyond the line.
+        let le_pad = if ends.iter().any(|e| *e != LineEnd::None) {
+            ext::end_size(w)
+        } else {
+            0.0
+        };
 
         let mut d = Dict::new();
         d.insert(Name::from("Type"), name("Annot"));
@@ -369,8 +649,25 @@ impl Document {
                 );
                 body.push_str(&stroke);
                 let op = fill_op(&mut body);
-                let inner = [r[0] + half, r[1] + half, r[2] - half, r[3] - half];
-                if circle {
+                let mut inner = [r[0] + half, r[1] + half, r[2] - half, r[3] - half];
+                if cloud > 0 {
+                    // Scallops bulge outward to the rectangle's edge.
+                    let side = (r[2] - r[0]).min(r[3] - r[1]);
+                    let dd = cloud_size(cloud, side);
+                    let i = (dd / 2.0 + half).min((side / 2.0 - 1e-3).max(0.0));
+                    inner = [r[0] + i, r[1] + i, r[2] - i, r[3] - i];
+                    let pts = if circle {
+                        ext::ellipse_points(inner, dd)
+                    } else {
+                        vec![
+                            (inner[0], inner[1]),
+                            (inner[2], inner[1]),
+                            (inner[2], inner[3]),
+                            (inner[0], inner[3]),
+                        ]
+                    };
+                    ext::cloud(&mut body, &pts, dd);
+                } else if circle {
                     ellipse(&mut body, inner);
                 } else {
                     body.push_str(&format!(
@@ -390,7 +687,8 @@ impl Document {
                 body.push_str(&stroke);
                 path(&mut body, &[*a, *b], false);
                 body.push_str("S\n");
-                bounds([*a, *b].into_iter(), half + 1.0).unwrap_or_default()
+                ext::line_ends(&mut body, &[*a, *b], ends, ext::end_size(w), w, fill);
+                bounds([*a, *b].into_iter(), half + 1.0 + le_pad).unwrap_or_default()
             }
             AnnotKind::Polygon(p) | AnnotKind::PolyLine(p) => {
                 need(
@@ -408,9 +706,20 @@ impl Document {
                 );
                 body.push_str(&stroke);
                 let op = if closed { fill_op(&mut body) } else { "S\n" };
-                path(&mut body, p, closed);
+                let mut pad = half + 1.0 + le_pad;
+                if closed && cloud > 0 {
+                    let b = bounds(p.iter().copied(), 0.0).unwrap_or_default();
+                    let dd = cloud_size(cloud, (b[2] - b[0]).min(b[3] - b[1]).max(3.0));
+                    ext::cloud(&mut body, p, dd);
+                    pad += dd / 2.0;
+                } else {
+                    path(&mut body, p, closed);
+                }
                 body.push_str(op);
-                bounds(p.iter().copied(), half + 1.0).unwrap_or_default()
+                if !closed {
+                    ext::line_ends(&mut body, p, ends, ext::end_size(w), w, fill);
+                }
+                bounds(p.iter().copied(), pad).unwrap_or_default()
             }
             AnnotKind::FreeText { rect, text, size } => {
                 let r = norm(*rect);
@@ -426,14 +735,11 @@ impl Document {
                 if annot.contents.is_none() {
                     d.insert(Name::from("Contents"), text_string(text));
                 }
-                let mut font = Dict::new();
-                font.insert(Name::from("Type"), name("Font"));
-                font.insert(Name::from("Subtype"), name("Type1"));
-                font.insert(Name::from("BaseFont"), name("Helvetica"));
-                font.insert(Name::from("Encoding"), name("WinAnsiEncoding"));
-                let mut fonts = Dict::new();
-                fonts.insert(Name::from("Helv"), Object::Dict(font));
-                res.insert(Name::from("Font"), Object::Dict(fonts));
+                res.insert(Name::from("Font"), font_res("Helvetica"));
+                need(
+                    matches!(annot.callout.len(), 0 | 2 | 3),
+                    "a callout line has 2 or 3 points",
+                )?;
                 if let Some(f) = fill {
                     body.push_str(&format!(
                         "{} rg {} {} {} {} re f\n",
@@ -443,6 +749,29 @@ impl Document {
                         fmt(r[2] - r[0]),
                         fmt(r[3] - r[1])
                     ));
+                }
+                let callout = &annot.callout;
+                if !callout.is_empty() {
+                    body.push_str(&stroke);
+                    if w > 0.0 {
+                        body.push_str(&format!(
+                            "{} {} {} {} re S\n",
+                            fmt(r[0] + half),
+                            fmt(r[1] + half),
+                            fmt(r[2] - r[0] - w),
+                            fmt(r[3] - r[1] - w)
+                        ));
+                    }
+                    path(&mut body, callout, false);
+                    body.push_str("S\n");
+                    ext::line_ends(
+                        &mut body,
+                        callout,
+                        [ends[0], LineEnd::None],
+                        ext::end_size(w),
+                        w,
+                        None,
+                    );
                 }
                 let pad = 2.0;
                 let iw = r[2] - r[0] - 2.0 * pad;
@@ -492,7 +821,102 @@ impl Document {
                     y -= lead;
                 }
                 body.push_str("ET\n");
+                if callout.is_empty() {
+                    r
+                } else {
+                    // The rectangle holds the line too; `/RD` gives the
+                    // text box inside it.
+                    let pad = half
+                        + 1.0
+                        + if ends[0] == LineEnd::None {
+                            0.0
+                        } else {
+                            le_pad
+                        };
+                    let all = callout.iter().copied().chain([(r[0], r[1]), (r[2], r[3])]);
+                    let o = bounds(all, pad).unwrap_or(r);
+                    d.insert(Name::from("IT"), name("FreeTextCallout"));
+                    d.insert(
+                        Name::from("CL"),
+                        nums(
+                            &callout
+                                .iter()
+                                .flat_map(|(x, y)| [*x, *y])
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                    d.insert(
+                        Name::from("RD"),
+                        nums(&[r[0] - o[0], o[3] - r[3], o[2] - r[2], r[1] - o[1]]),
+                    );
+                    o
+                }
+            }
+            AnnotKind::Stamp { rect, name: n } => {
+                let Some((_, label, _)) = ext::STAMPS.iter().find(|s| s.0 == n) else {
+                    return Err(invalid("unknown stamp name"));
+                };
+                let r = norm(*rect);
+                d.insert(Name::from("Subtype"), name("Stamp"));
+                d.insert(Name::from("Name"), name(n));
+                res.insert(Name::from("Font"), font_res("Helvetica-Bold"));
+                body.push_str(&ext::stamp(r, label, color, w, fill));
                 r
+            }
+            AnnotKind::ImageStamp { rect, image, fit } => {
+                let r = norm(*rect);
+                need(
+                    r[2] > r[0] && r[3] > r[1],
+                    "an image stamp needs a rectangle with an area",
+                )?;
+                let (im, fr, orient) =
+                    self.fitted_image(image, Rect::new(r[0], r[1], r[2], r[3]), *fit)?;
+                d.insert(Name::from("Subtype"), name("Stamp"));
+                let mut xo = Dict::new();
+                xo.insert(Name::from("Im0"), Object::Ref(im));
+                res.insert(Name::from("XObject"), Object::Dict(xo));
+                let place = [fr.x1 - fr.x0, 0.0, 0.0, fr.y1 - fr.y0, fr.x0, fr.y0];
+                let ctm = concat(&orientation(orient), &place);
+                let ctm: Vec<String> = ctm.iter().map(|v| fmt(*v)).collect();
+                body.push_str(&format!("{} cm /Im0 Do\n", ctm.join(" ")));
+                [fr.x0, fr.y0, fr.x1, fr.y1]
+            }
+            AnnotKind::Caret { rect, paragraph } => {
+                let r = norm(*rect);
+                d.insert(Name::from("Subtype"), name("Caret"));
+                d.insert(
+                    Name::from("Sy"),
+                    name(if *paragraph { "P" } else { "None" }),
+                );
+                body.push_str(&format!("{} rg\n", rgb(color)));
+                body.push_str(&ext::caret(r));
+                r
+            }
+            AnnotKind::FileAttachment {
+                at: (x, y),
+                file_name,
+                data,
+                icon,
+                mime,
+            } => {
+                need(!file_name.is_empty(), "the attached file needs a name")?;
+                need(
+                    ext::ICONS.contains(&icon.as_str()),
+                    "icon is PushPin, GraphPushPin, Paperclip or Tag",
+                )?;
+                let opts = AttachOptions {
+                    mime: mime.clone(),
+                    ..AttachOptions::default()
+                };
+                let fs = self.new_filespec(file_name, data, &opts)?;
+                d.insert(Name::from("Subtype"), name("FileAttachment"));
+                d.insert(Name::from("Name"), name(icon));
+                d.insert(Name::from("FS"), Object::Ref(fs));
+                body.push_str(&ext::icon(icon, *x, *y, color));
+                [*x, *y, x + 20.0, y + 20.0]
+            }
+            AnnotKind::Popup { .. } | AnnotKind::Reply { .. } => {
+                return Err(invalid("pop-ups and replies are added, not built"));
             }
         };
         if !rect.iter().all(|v| v.is_finite()) {
@@ -502,10 +926,35 @@ impl Document {
             fill,
             matches!(
                 annot.kind,
-                AnnotKind::Square(_) | AnnotKind::Circle(_) | AnnotKind::Polygon(_)
+                AnnotKind::Square(_)
+                    | AnnotKind::Circle(_)
+                    | AnnotKind::Polygon(_)
+                    | AnnotKind::Line(..)
+                    | AnnotKind::PolyLine(_)
+                    | AnnotKind::Stamp { .. }
             ),
         ) {
             d.insert(Name::from("IC"), nums(&f));
+        }
+        let has_le = matches!(annot.kind, AnnotKind::Line(..) | AnnotKind::PolyLine(_));
+        if has_le && ends.iter().any(|e| *e != LineEnd::None) {
+            d.insert(
+                Name::from("LE"),
+                Object::Array(ends.iter().map(|e| name(e.name())).collect()),
+            );
+        } else if ends[0] != LineEnd::None && !annot.callout.is_empty() {
+            d.insert(Name::from("LE"), name(ends[0].name()));
+        }
+        if cloud > 0
+            && matches!(
+                annot.kind,
+                AnnotKind::Square(_) | AnnotKind::Circle(_) | AnnotKind::Polygon(_)
+            )
+        {
+            let mut be = Dict::new();
+            be.insert(Name::from("S"), name("C"));
+            be.insert(Name::from("I"), Object::Integer(i64::from(cloud)));
+            d.insert(Name::from("BE"), Object::Dict(be));
         }
         if matches!(
             annot.kind,
@@ -515,7 +964,9 @@ impl Document {
                 | AnnotKind::Polygon(_)
                 | AnnotKind::PolyLine(_)
                 | AnnotKind::Ink(_)
-        ) {
+                | AnnotKind::Stamp { .. }
+        ) || (matches!(annot.kind, AnnotKind::FreeText { .. }) && !annot.callout.is_empty())
+        {
             let mut bs = Dict::new();
             bs.insert(Name::from("W"), Object::Real(w));
             d.insert(Name::from("BS"), Object::Dict(bs));
@@ -535,20 +986,7 @@ impl Document {
             res.insert(Name::from("ExtGState"), Object::Dict(ext));
             body.insert_str(0, "/A0 gs\n");
         }
-        for (key, v) in [("T", &annot.author), ("Contents", &annot.contents)] {
-            if let Some(v) = v {
-                d.insert(Name::from(key), text_string(v));
-            }
-        }
-        if let Some(m) = &annot.modified {
-            d.insert(
-                Name::from("M"),
-                Object::String(PdfString {
-                    bytes: m.as_bytes().to_vec(),
-                    hex: false,
-                }),
-            );
-        }
+        self.text_keys(&mut d, annot);
 
         let mut sd = Dict::new();
         sd.insert(Name::from("Type"), name("XObject"));

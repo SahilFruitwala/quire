@@ -823,6 +823,9 @@ class Document:
     _ANNOT_KEYS = (
         "type", "at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize",
         "color", "fill", "opacity", "width", "author", "contents", "date",
+        # D186
+        "name", "image", "fit", "paragraph", "parent", "open", "replyTo", "group", "file", "fileName", "icon",
+        "mime", "lineEnds", "callout", "cloud",
     )
 
     @staticmethod
@@ -859,11 +862,15 @@ class Document:
                 p = points(path, "paths")
                 flat += p
                 lens.append(len(p) // 2)
-        elif kind in ("square", "circle", "freetext"):
+        elif kind in ("square", "circle", "freetext", "stamp", "caret", "popup"):
             a.rect[:] = _nums(spec.get("rect", ()), 4, "rect")
+            if kind == "freetext" and spec.get("callout"):
+                flat = points(spec["callout"], "callout")
+        elif kind == "attachment":
+            flat = _nums(spec.get("at", ()), 2, "at")
         elif kind == "line":
             flat = _nums(spec.get("from", ()), 2, "from") + _nums(spec.get("to", ()), 2, "to")
-        else:
+        elif kind != "reply":
             flat = points(spec.get("points", ()), "points")
         if flat:
             arr = _doubles(flat)
@@ -885,6 +892,55 @@ class Document:
             if spec.get(k) is not None:
                 setattr(a, c, _nums([spec[k]], 1, k)[0])
         a.text = _str(spec.get("text"), "text")
+        flags = 0
+        raw = None
+        if kind == "stamp":
+            if spec.get("image") is not None:
+                if spec.get("name") is not None:
+                    raise _invalid("a stamp takes a name or an image, not both")
+                raw = bytes(spec["image"])
+                if spec.get("fit") not in (None, "contain", "fill"):
+                    raise _invalid('fit is "contain" or "fill"')
+                flags |= _lib.ANNOT_FLAG_FILL if spec.get("fit") == "fill" else 0
+            elif spec.get("name") is None:
+                raise _invalid("a stamp needs a standard name or an image")
+        elif kind == "caret":
+            flags |= _lib.ANNOT_FLAG_PARAGRAPH if spec.get("paragraph") else 0
+        elif kind == "popup":
+            flags |= _lib.ANNOT_FLAG_OPEN if spec.get("open") else 0
+            a.parent = _u32(spec.get("parent") or 0, "parent")
+        elif kind == "reply":
+            flags |= _lib.ANNOT_FLAG_GROUP if spec.get("group") else 0
+            a.parent = _u32(spec.get("replyTo") or 0, "replyTo")
+        elif kind == "attachment":
+            if spec.get("file") is None or not spec.get("fileName"):
+                raise _invalid("attachment needs file and fileName")
+            raw = bytes(spec["file"])
+            a.text = _str(spec["fileName"], "fileName")
+            a.mime = _str(spec.get("mime"), "mime")
+            a.name = _str(spec.get("icon"), "icon")
+        if kind == "stamp":
+            a.name = _str(spec.get("name"), "name")
+        if raw is not None:
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            keep.append(buf)
+            a.data = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
+            a.data_len = len(raw)
+        a.flags = flags
+        ends = spec.get("lineEnds")
+        if ends is not None:
+            if not isinstance(ends, (list, tuple)) or len(ends) > 2:
+                raise _invalid("lineEnds is [start, end]")
+            for i, e in enumerate(ends):
+                if e is None:
+                    continue
+                if e not in _lib.LINE_ENDS:
+                    raise _invalid(f"unknown line ending {e!r}")
+                a.line_ends[i] = _lib.LINE_ENDS.index(e)
+        if spec.get("cloud") is not None:
+            if spec["cloud"] not in (0, 1, 2) or isinstance(spec["cloud"], bool):
+                raise _invalid("cloud is 1 or 2")
+            a.cloud = spec["cloud"]
         a.author = _str(spec.get("author"), "author")
         a.contents = _str(spec.get("contents"), "contents")
         a.date = _pdf_date(spec.get("date"), "date")
