@@ -317,11 +317,20 @@ impl Cmyk {
         // table lookup: a small direct-mapped cache of straight colours.
         const SLOTS: usize = 1024;
         let mut cache = [(u32::MAX, [0u8; 3]); SLOTS];
+        // The previous pixel's input and result (D189): a run of one
+        // pixel, which is most of a page, skips the hash. Skipped pixels
+        // (including alpha 0) never reach it, so the start can be anything.
+        let mut prev = ([0u8; 4], [0u8; 4]);
         for p in px.as_chunks_mut::<4>().0 {
             let a = p[3];
             if *p == skip || a == 0 {
                 continue;
             }
+            if *p == prev.0 {
+                *p = prev.1;
+                continue;
+            }
+            let input = *p;
             let straight = if a == 255 {
                 [p[0], p[1], p[2]]
             } else {
@@ -352,6 +361,7 @@ impl Cmyk {
                 p[1] = pre(out[1]);
                 p[2] = pre(out[2]);
             }
+            prev = (input, *p);
         }
     }
 }
@@ -943,5 +953,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn runs_project_as_single_pixels_do() {
+        let g = poly();
+        let skip = [255, 255, 255, 255];
+        let mut rng = Rng(5);
+        let mut px = Vec::new();
+        for _ in 0..400 {
+            let a = [rng.next(), rng.next(), rng.next(), rng.next()].map(|v| (v * 255.0) as u8);
+            // Premultiplied, and sometimes opaque, clear or the backdrop.
+            let a = match a[3] % 5 {
+                0 => [a[0], a[1], a[2], 255],
+                1 => [0; 4],
+                2 => skip,
+                _ => [a[0].min(a[3]), a[1].min(a[3]), a[2].min(a[3]), a[3]],
+            };
+            for _ in 0..1 + a[0] % 4 {
+                px.extend_from_slice(&a);
+            }
+        }
+        let mut one = px.clone();
+        for p in one.as_chunks_mut::<4>().0 {
+            g.project(p, skip);
+        }
+        let mut run = px;
+        g.project(&mut run, skip);
+        assert_eq!(run, one);
     }
 }

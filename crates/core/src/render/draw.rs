@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::blend::{Blend, composite, composite_in, lerp};
+use super::blend::{Blend, Memo, composite, lerp};
 use super::gamut::GroupSpace;
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill, fill_window};
@@ -516,6 +516,10 @@ pub struct DrawDevice {
     page_space: GroupSpace,
     /// The pixel the canvas started as, which isn't page content.
     backdrop: [u8; 4],
+    /// Remembered ink-space composites for [`DrawDevice::composite_layer`]
+    /// (D189): a fixed 4096 slots (80 KiB), made on first use and not
+    /// counted in `max_bytes`.
+    memo: Memo,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -609,6 +613,7 @@ impl DrawDevice {
             spare_dirty: IRect::default(),
             page_space: GroupSpace::Rgb,
             backdrop: px4,
+            memo: Memo::default(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -687,6 +692,7 @@ impl DrawDevice {
         space: &GroupSpace,
     ) {
         let space = (!space.is_rgb()).then_some(space);
+        self.memo.begin();
         let r = rect;
         let w = self.width as usize;
         let org = self.org();
@@ -712,7 +718,7 @@ impl DrawDevice {
                 };
                 if isolated {
                     match space {
-                        Some(sp) => composite_in(d, *s, k, blend, sp),
+                        Some(sp) => self.memo.composite_in(d, *s, k, blend, sp),
                         None => composite(d, *s, k, blend),
                     }
                 } else if k >= 1.0 {
