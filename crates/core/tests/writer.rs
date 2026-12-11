@@ -419,3 +419,94 @@ fn compress_level_is_honoured() {
         );
     }
 }
+
+/// A one-page file whose content stream is `data` as stored, with `extra`
+/// in its dictionary.
+fn one_stream_pdf(extra: &str, data: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    let head = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R>>".to_string(),
+    ];
+    for (i, o) in head.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        format!("4 0 obj\n<</Length {} {extra}>>\nstream\n", data.len()).as_bytes(),
+    );
+    pdf.extend_from_slice(data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size 5 /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+/// Long runs of one byte are written apart from the rest (D183): a stream
+/// stored with the fastest Flate level, mostly white with some content
+/// between, is smaller after compress and decodes to the same bytes.
+#[test]
+fn compress_recompresses_run_heavy_streams() {
+    let mut x: u32 = 7;
+    let mut plain = Vec::new();
+    for band in 0..12u32 {
+        for _ in 0..3000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            plain.push((x >> 20) as u8);
+        }
+        // Not the byte the band ended on, whatever it is.
+        plain.extend(std::iter::repeat_n(255u8, 40_000 + 7919 * band as usize));
+    }
+    plain.extend_from_slice(b"tail");
+    let fast = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+    let doc = open(one_stream_pdf("/Filter /FlateDecode", &fast));
+    let out = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    assert!(out.len() < fast.len(), "{} vs {}", out.len(), fast.len());
+    let d = strict(out);
+    let page = d.page_tree().unwrap().pages[0].clone();
+    assert_eq!(d.page_content(&page).unwrap(), [&plain[..], b"\n"].concat());
+}
+
+/// A stream already within 70% of its decoded size is left as written
+/// (D183), so it is byte for byte what the input had.
+#[test]
+fn compress_keeps_nearly_incompressible_flate_streams() {
+    let mut x: u32 = 99;
+    let plain: Vec<u8> = (0..400_000)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            // Noise with a little redundancy: it deflates to ~90%.
+            ((x >> 16) as u8) & 0xfe
+        })
+        .collect();
+    let fast = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+    assert!(fast.len() * 10 >= plain.len() * 7);
+    let doc = open(one_stream_pdf("/Filter /FlateDecode", &fast));
+    let out = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    assert!(
+        out.windows(fast.len()).any(|w| w == &fast[..]),
+        "stored bytes were rewritten"
+    );
+    let d = strict(out);
+    let page = d.page_tree().unwrap().pages[0].clone();
+    assert_eq!(d.page_content(&page).unwrap(), [&plain[..], b"\n"].concat());
+}

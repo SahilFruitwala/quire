@@ -534,6 +534,89 @@ const FIXED_DC: [u32; 30] = {
     c
 };
 
+/// A dynamic block's code-length tables (RFC 1951 §3.2.7).
+struct DynTables {
+    hlit: usize,
+    hdist: usize,
+    hclen: usize,
+    cl: Vec<u8>,
+    rle: Vec<(u8, u8)>,
+}
+
+impl DynTables {
+    fn new(ll: &[u8], dl: &[u8]) -> Self {
+        let hlit = ll
+            .iter()
+            .rposition(|&l| l > 0)
+            .map_or(257, |p| p.saturating_add(1))
+            .max(257);
+        let hdist = dl
+            .iter()
+            .rposition(|&l| l > 0)
+            .map_or(1, |p| p.saturating_add(1))
+            .max(1);
+        let mut all = ll.get(..hlit).unwrap_or_default().to_vec();
+        all.extend_from_slice(dl.get(..hdist).unwrap_or_default());
+        let rle = rle_lengths(&all);
+        let mut cl_freq = vec![0u32; 19];
+        for &(s, _) in &rle {
+            if let Some(f) = cl_freq.get_mut(usize::from(s)) {
+                *f = f.wrapping_add(1);
+            }
+        }
+        let cl = code_lengths(&cl_freq, 7);
+        let hclen = CL_ORDER
+            .iter()
+            .rposition(|&s| cl.get(s).is_some_and(|&l| l > 0))
+            .map_or(4, |p| p.saturating_add(1))
+            .max(4);
+        Self {
+            hlit,
+            hdist,
+            hclen,
+            cl,
+            rle,
+        }
+    }
+
+    /// Bits the tables take after the 3-bit block header.
+    fn bits(&self) -> u64 {
+        let rle_bits: u64 = self
+            .rle
+            .iter()
+            .map(|&(s, _)| {
+                u64::from(self.cl.get(usize::from(s)).copied().unwrap_or(0))
+                    .saturating_add(u64::from(cl_extra(s)))
+            })
+            .fold(0, u64::saturating_add);
+        (self.hclen as u64)
+            .saturating_mul(3)
+            .saturating_add(14)
+            .saturating_add(rle_bits)
+    }
+
+    fn write(&self, w: &mut Bits) {
+        w.put(self.hlit.saturating_sub(257) as u32, 5);
+        w.put(self.hdist.saturating_sub(1) as u32, 5);
+        w.put(self.hclen.saturating_sub(4) as u32, 4);
+        for &s in CL_ORDER.get(..self.hclen).unwrap_or_default() {
+            w.put(u32::from(self.cl.get(s).copied().unwrap_or(0)), 3);
+        }
+        let cc = canonical(&self.cl);
+        for &(s, e) in &self.rle {
+            let su = usize::from(s);
+            w.code(
+                cc.get(su).copied().unwrap_or(0),
+                u32::from(self.cl.get(su).copied().unwrap_or(0)),
+            );
+            let eb = cl_extra(s);
+            if eb > 0 {
+                w.put(u32::from(e), eb);
+            }
+        }
+    }
+}
+
 /// zlib-compress `data` (at most [`MAX_INPUT`] bytes) as one deflate block.
 pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
     let n = data.len().min(MAX_INPUT);
@@ -562,42 +645,8 @@ pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
     // Dynamic code and its header.
     let ll = code_lengths(&lit_freq, 15);
     let dl = code_lengths(&dist_freq, 15);
-    let hlit = ll
-        .iter()
-        .rposition(|&l| l > 0)
-        .map_or(257, |p| p.saturating_add(1))
-        .max(257);
-    let hdist = dl
-        .iter()
-        .rposition(|&l| l > 0)
-        .map_or(1, |p| p.saturating_add(1))
-        .max(1);
-    let mut all = ll.get(..hlit).unwrap_or_default().to_vec();
-    all.extend_from_slice(dl.get(..hdist).unwrap_or_default());
-    let rle = rle_lengths(&all);
-    let mut cl_freq = vec![0u32; 19];
-    for &(s, _) in &rle {
-        if let Some(f) = cl_freq.get_mut(usize::from(s)) {
-            *f = f.wrapping_add(1);
-        }
-    }
-    let cl = code_lengths(&cl_freq, 7);
-    let hclen = CL_ORDER
-        .iter()
-        .rposition(|&s| cl.get(s).is_some_and(|&l| l > 0))
-        .map_or(4, |p| p.saturating_add(1))
-        .max(4);
-    let rle_bits: u64 = rle
-        .iter()
-        .map(|&(s, _)| {
-            u64::from(cl.get(usize::from(s)).copied().unwrap_or(0))
-                .saturating_add(u64::from(cl_extra(s)))
-        })
-        .fold(0, u64::saturating_add);
-    let header_bits = (hclen as u64)
-        .saturating_mul(3)
-        .saturating_add(14)
-        .saturating_add(rle_bits);
+    let tables = DynTables::new(&ll, &dl);
+    let header_bits = tables.bits();
     let dyn_bits = header_bits.saturating_add(body_bits(&lit_freq, &dist_freq, &ll, &dl));
     let fixed_bits = body_bits(&lit_freq, &dist_freq, &FIXED_LL, &FIXED_DL);
     let stored_bits = (n as u64).saturating_add(5).saturating_mul(8);
@@ -620,24 +669,7 @@ pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
             emit_tokens(&mut w, &toks, &FIXED_LL, &FIXED_LC, &FIXED_DL, &FIXED_DC);
         } else {
             w.put(0b101, 3); // BFINAL, dynamic Huffman
-            w.put(hlit.saturating_sub(257) as u32, 5);
-            w.put(hdist.saturating_sub(1) as u32, 5);
-            w.put(hclen.saturating_sub(4) as u32, 4);
-            for &s in CL_ORDER.get(..hclen).unwrap_or_default() {
-                w.put(u32::from(cl.get(s).copied().unwrap_or(0)), 3);
-            }
-            let cc = canonical(&cl);
-            for &(s, e) in &rle {
-                let su = usize::from(s);
-                w.code(
-                    cc.get(su).copied().unwrap_or(0),
-                    u32::from(cl.get(su).copied().unwrap_or(0)),
-                );
-                let eb = cl_extra(s);
-                if eb > 0 {
-                    w.put(u32::from(e), eb);
-                }
-            }
+            tables.write(&mut w);
             let (lc, dc) = (canonical(&ll), canonical(&dl));
             emit_tokens(&mut w, &toks, &ll, &lc, &dl, &dc);
         }
@@ -646,6 +678,103 @@ pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
     let mut out = w.out;
     out.extend_from_slice(&adler32(data).to_be_bytes());
     out
+}
+
+/// Appends to `out` the deflate blocks for `n` copies of `byte` (D183): a
+/// literal, then matches at distance 1, under a dynamic code built for just
+/// those symbols (about two bits per 258 bytes), then an empty stored block
+/// so the next block starts on a byte. `out` must end on a byte boundary,
+/// as after a sync flush; the bytes before the run are never referred to.
+/// Needs `n >= 1`.
+pub(crate) fn push_run_blocks(out: &mut Vec<u8>, byte: u8, n: usize) {
+    let rest = n.saturating_sub(1);
+    let mut full = rest / MAX_MATCH;
+    let short = rest % MAX_MATCH;
+    // Lengths of the matches after the 258s, and literals for what is too
+    // short to match (a match is at least three bytes).
+    let mut tail: Vec<usize> = Vec::new();
+    let mut lits = 0usize;
+    if short >= MIN_MATCH {
+        tail.push(short);
+    } else if short > 0 && full == 0 {
+        lits = short;
+    } else if short > 0 {
+        // One 258 and one or two bytes: a match of 255 or 256 and one of 3.
+        full = full.saturating_sub(1);
+        tail.extend([
+            short.saturating_add(MAX_MATCH).saturating_sub(MIN_MATCH),
+            MIN_MATCH,
+        ]);
+    }
+    let mut lit_freq = vec![0u32; 286];
+    let mut dist_freq = vec![0u32; 30];
+    let add = |f: &mut Vec<u32>, i: usize, k: u32| {
+        if let Some(x) = f.get_mut(i) {
+            *x = x.saturating_add(k);
+        }
+    };
+    add(
+        &mut lit_freq,
+        usize::from(byte),
+        1u32.saturating_add(lits as u32),
+    );
+    add(&mut lit_freq, 256, 1);
+    let big = 257usize.saturating_add(len_index(MAX_MATCH));
+    add(&mut lit_freq, big, u32::try_from(full).unwrap_or(u32::MAX));
+    for &l in &tail {
+        add(&mut lit_freq, 257usize.saturating_add(len_index(l)), 1);
+    }
+    let matches = full.saturating_add(tail.len());
+    add(
+        &mut dist_freq,
+        0,
+        u32::try_from(matches).unwrap_or(u32::MAX),
+    );
+    let ll = code_lengths(&lit_freq, 15);
+    let dl = code_lengths(&dist_freq, 15);
+    let (lc, dc) = (canonical(&ll), canonical(&dl));
+    let mut w = Bits {
+        out: std::mem::take(out),
+        buf: 0,
+        n: 0,
+    };
+    w.put(0b100, 3); // not final, dynamic Huffman
+    DynTables::new(&ll, &dl).write(&mut w);
+    let sym = |w: &mut Bits, s: usize| {
+        w.code(
+            lc.get(s).copied().unwrap_or(0),
+            u32::from(ll.get(s).copied().unwrap_or(0)),
+        );
+    };
+    let dist0 = |w: &mut Bits| {
+        w.code(
+            dc.first().copied().unwrap_or(0),
+            u32::from(dl.first().copied().unwrap_or(0)),
+        );
+    };
+    sym(&mut w, usize::from(byte));
+    for _ in 0..full {
+        sym(&mut w, big);
+        dist0(&mut w);
+    }
+    for &l in &tail {
+        let li = len_index(l);
+        sym(&mut w, 257usize.saturating_add(li));
+        let extra = LEN_EXTRA.get(li).copied().unwrap_or(0);
+        if extra > 0 {
+            let base = LEN_BASE.get(li).copied().unwrap_or(3);
+            w.put(l.wrapping_sub(usize::from(base)) as u32, u32::from(extra));
+        }
+        dist0(&mut w);
+    }
+    for _ in 0..lits {
+        sym(&mut w, usize::from(byte));
+    }
+    sym(&mut w, 256);
+    w.put(0, 3); // an empty stored block, to end on a byte
+    w.flush();
+    w.out.extend_from_slice(&[0, 0, 0xff, 0xff]);
+    *out = w.out;
 }
 
 #[cfg(test)]
