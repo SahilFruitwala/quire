@@ -1346,11 +1346,16 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
         attach_accents(&mut l);
         add_spaces(&mut l);
         let mut chars: Vec<TextChar> = Vec::with_capacity(l.chars.len());
-        for r in l.chars {
+        // The glyph each character came from: a glyph whose text is several
+        // characters (a ligature, or a whole word in one glyph) already
+        // holds them in reading order.
+        let mut glyph: Vec<usize> = Vec::with_capacity(l.chars.len());
+        for (g, r) in l.chars.into_iter().enumerate() {
             split_chars(r, opts.ligatures, &mut chars);
+            glyph.resize(chars.len(), g);
         }
         if !l.vertical {
-            reading_order(&mut chars);
+            reading_order(&mut chars, &glyph);
         }
         let mut corners: Vec<(f64, f64)> = Vec::with_capacity(chars.len().saturating_mul(4));
         for c in &chars {
@@ -1372,13 +1377,19 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
 }
 
 /// Put a line's characters in reading order (they come in visual order,
-/// left to right), when it has right-to-left letters.
-fn reading_order(chars: &mut Vec<TextChar>) {
+/// left to right), when it has right-to-left letters. `glyph[i]` is the
+/// glyph character `i` came from: a glyph's text is already in reading
+/// order, so the characters of one glyph that reordering leaves side by
+/// side go back to the order they were written in.
+fn reading_order(chars: &mut Vec<TextChar>, glyph: &[usize]) {
     if !chars.iter().any(|c| c.c as u32 >= 0x590) {
         return;
     }
     let text: Vec<char> = chars.iter().map(|c| c.c).collect();
-    if let Some(order) = bidi::logical_order(&text) {
+    if let Some(mut order) = bidi::logical_order(&text) {
+        for run in order.chunk_by_mut(|a, b| glyph.get(*a) == glyph.get(*b)) {
+            run.sort_unstable();
+        }
         let mut slots: Vec<Option<TextChar>> =
             std::mem::take(chars).into_iter().map(Some).collect();
         chars.extend(
@@ -1437,12 +1448,9 @@ fn split_chars(r: Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
         {
             // A presentation form (isolated, initial, medial, final, or a
             // ligature such as lam-alef) is the letter or letters it
-            // stands for, in reading order; they sit on the page right to
-            // left, so they get their slots of the glyph's box that way.
-            // An isolated mark decomposes to a space and the mark.
-            let mut letters: Vec<char> = letters.into_iter().skip_while(|c| *c == ' ').collect();
-            letters.reverse();
-            text.extend(letters);
+            // stands for, in reading order. An isolated mark decomposes to
+            // a space and the mark.
+            text.extend(letters.into_iter().skip_while(|c| *c == ' '));
         } else {
             text.push(c);
         }

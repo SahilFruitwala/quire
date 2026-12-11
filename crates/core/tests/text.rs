@@ -664,3 +664,26 @@ fn right_to_left_glyphs_drawn_in_reading_order_join_into_one_line() {
     );
     assert_eq!(text(&d).text(), "\u{5E9}\u{5DC}\u{5D5}\n\n");
 }
+
+#[test]
+fn a_glyph_holding_a_whole_right_to_left_word_keeps_its_order() {
+    // One glyph whose `/ToUnicode` text is a whole Hebrew word, already in
+    // reading order (as some producers write Arabic and Hebrew words),
+    // left of a one-letter word: the line reads right to left, and the
+    // glyph's letters keep their order.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         1 begincodespacerange <00> <FF> endcodespacerange \
+         2 beginbfchar\n<41> <05E905DC05D5>\n<43> <05D0>\nendbfchar endcmap end end";
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td (A C) Tj ET"),
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R>>".to_string(),
+        stream("", cmap),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    assert_eq!(text(&d).text(), "\u{5D0} \u{5E9}\u{5DC}\u{5D5}\n\n");
+}
