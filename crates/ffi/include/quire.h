@@ -77,8 +77,58 @@
 // An open polyline.
 #define QUIRE_ANNOT_POLYLINE 9
 
-// Text in a box (Helvetica, wrapped).
+// Text in a box (Helvetica, wrapped); with `points` (2 or 3) a callout.
 #define QUIRE_ANNOT_FREETEXT 10
+
+// A stamp in `rect`: a standard `name` ("Approved", "Draft", …), or an
+// image (JPEG or PNG bytes in `data`).
+#define QUIRE_ANNOT_STAMP 11
+
+// A caret in `rect`.
+#define QUIRE_ANNOT_CARET 12
+
+// The pop-up of annotation `parent`, in `rect`.
+#define QUIRE_ANNOT_POPUP 13
+
+// A reply to annotation `parent`; its words are `contents`.
+#define QUIRE_ANNOT_REPLY 14
+
+// A file attachment: `data` embedded as `text`, icon `name` at the point.
+#define QUIRE_ANNOT_ATTACHMENT 15
+
+// `flags`: a pop-up starts open.
+#define QUIRE_ANNOT_FLAG_OPEN 1
+
+// `flags`: a reply is grouped with its parent (`/RT /Group`).
+#define QUIRE_ANNOT_FLAG_GROUP 2
+
+// `flags`: a caret has the paragraph symbol.
+#define QUIRE_ANNOT_FLAG_PARAGRAPH 4
+
+// `flags`: an image stamp is stretched to `rect` instead of fitted.
+#define QUIRE_ANNOT_FLAG_FILL 8
+
+// `line_ends` values: none, square, circle, diamond, open arrow, closed
+// arrow, butt, reversed open arrow, reversed closed arrow, slash.
+#define QUIRE_LINE_END_NONE 0
+
+#define QUIRE_LINE_END_SQUARE 1
+
+#define QUIRE_LINE_END_CIRCLE 2
+
+#define QUIRE_LINE_END_DIAMOND 3
+
+#define QUIRE_LINE_END_OPEN_ARROW 4
+
+#define QUIRE_LINE_END_CLOSED_ARROW 5
+
+#define QUIRE_LINE_END_BUTT 6
+
+#define QUIRE_LINE_END_ROPEN_ARROW 7
+
+#define QUIRE_LINE_END_RCLOSED_ARROW 8
+
+#define QUIRE_LINE_END_SLASH 9
 
 // No other annotations are flattened (the default).
 #define QUIRE_FLATTEN_NO_ANNOTATIONS 0
@@ -361,7 +411,11 @@ typedef struct QuirePixmap {
 //   axis-aligned rects, `x0 y0 x1 y1` each; not both.
 // - ink: `points` holds every stroke's points in turn, `stroke_lens` the
 //   point count of each stroke.
-// - square, circle, freetext: `rect`.
+// - square, circle, freetext, stamp, caret, popup: `rect`.
+// - freetext callout: `rect` is the text box, `points` the callout line
+//   (2 points, or 3 with a knee).
+// - attachment: `points` holds 1 point, the icon's lower-left corner.
+// - popup and reply: `parent` is the annotation's id (on the same page).
 typedef struct QuireAnnotation {
   // A `QUIRE_ANNOT_*` value.
   uint32_t kind;
@@ -396,6 +450,23 @@ typedef struct QuireAnnotation {
   // Modification date as a PDF date string (`D:20261204120000Z`); NULL
   // for none.
   const char *date;
+  // Line, polyline: the endings at the start and end; a callout's
+  // first. `QUIRE_LINE_END_*`, 0 for none.
+  uint32_t line_ends[2];
+  // Cloudy border intensity (square, circle, polygon): 1 or 2; 0 for
+  // none.
+  uint32_t cloud;
+  // The annotation a pop-up or reply belongs to (its id).
+  uint32_t parent;
+  // A stamp's standard name, an attachment's icon ("PushPin" when NULL).
+  const char *name;
+  // An attachment's MIME type; NULL for none.
+  const char *mime;
+  // An image stamp's JPEG or PNG bytes, or an attachment's file.
+  const uint8_t *data;
+  size_t data_len;
+  // `QUIRE_ANNOT_FLAG_*`.
+  uint32_t flags;
 } QuireAnnotation;
 
 // Options for `quire_add_attachment`: UTF-8 strings, each NULL for none.
@@ -889,9 +960,10 @@ enum QuireStatus quire_delete_annotation(struct QuireDoc *doc, uint32_t page, ui
 // present. Types Quire draws also carry their spec fields (`type`, the
 // geometry as `at`, `quads`, `paths`, `rect` (which then replaces the
 // annotation's `/Rect`, as in the JS objects), `from` and `to` or
-// `points`, `color`, `fill`, `opacity`, `width`, and a free text's `text`
-// and `fontSize`), in default user space as `quire_add_annotation` takes
-// them.
+// `points`, `color`, `fill`, `opacity`, `width`, a free text's `text`,
+// `fontSize` and `callout`, a stamp's `name`, a caret's `paragraph`, and
+// `lineEnds` (names) and `cloud`), in default user space as
+// `quire_add_annotation` takes them.
 //
 // # Safety
 // `doc` is a live handle; `out` is valid for writes.

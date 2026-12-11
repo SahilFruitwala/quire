@@ -43,7 +43,8 @@ function diff(q, p) {
     // pdf.js draws a sticky note without an appearance at its 22 pt icon
     // size, and changes the rectangle to match.
     const icon = a.subtype === "Text" && Math.abs(b.rect[2] - b.rect[0] - 22) < 0.01;
-    if (b.rect.length === 4 && !icon && !close(a.rect, b.rect)) return `${a.id}: rect ${a.rect} vs ${b.rect}`;
+    // A free text callout's `rect` is its text box (D186); /Rect also holds the line.
+    if (b.rect.length === 4 && !icon && !a.callout && !close(a.rect, b.rect)) return `${a.id}: rect ${a.rect} vs ${b.rect}`;
     // A popup shows its parent's text and author in pdf.js; Quire lists the
     // popup's own keys.
     if (a.subtype !== "Popup") {
