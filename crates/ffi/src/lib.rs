@@ -682,7 +682,13 @@ pub unsafe extern "C" fn quire_merge(
             // SAFETY: each is a live handle per the contract.
             inputs.push(unsafe { doc_ref(h) }?);
         }
-        *out = pages::merge(&inputs, &vec![None; count], vec![None; count], bookmarks)?;
+        *out = pages::merge(
+            &inputs,
+            &vec![None; count],
+            vec![None; count],
+            bookmarks,
+            false,
+        )?;
         Ok(())
     })
 }

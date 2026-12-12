@@ -214,6 +214,48 @@ int main(int argc, char **argv) {
   OK(quire_page_count(sel, &pages));
   CHECK(pages == 5 + broken_pages);
 
+  /* Merge options (D190): the structure tree is kept unless dropped. */
+  static const char tagged_pdf[] =
+      "%PDF-1.7\n"
+      "1 0 obj\n<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>\nendobj\n"
+      "2 0 obj\n<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>\nendobj\n"
+      "3 0 obj\n<</Type /Page /Parent 2 0 R /StructParents 0 /Annots [7 0 R]>>\nendobj\n"
+      "4 0 obj\nnull\nendobj\n"
+      "5 0 obj\n<</Type /StructTreeRoot /K 6 0 R /ParentTree 8 0 R /ParentTreeNextKey 2>>\nendobj\n"
+      "6 0 obj\n<</Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K 0>>\nendobj\n"
+      "7 0 obj\n<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1>>\nendobj\n"
+      "8 0 obj\n<</Nums [0 [6 0 R] 1 6 0 R]>>\nendobj\n"
+      "trailer\n<</Size 9 /Root 1 0 R>>\n%%EOF\n";
+  QuireDoc *tagged = NULL;
+  OK(quire_open((const uint8_t *)tagged_pdf, sizeof tagged_pdf - 1, NULL, &tagged));
+  QuireMergeInput ti[2] = {{tagged, NULL, 0, NULL, NULL}, {tagged, NULL, 0, NULL, NULL}};
+  QuireMergeOptions mo;
+  quire_merge_options_init(&mo);
+  CHECK(mo.struct_size == sizeof mo && !mo.bookmarks && !mo.drop_structure_tree);
+  QuireSaveOptions cs;
+  quire_save_options_init(&cs);
+  cs.classic_xref = true;
+  for (int pass = 0; pass < 3; pass++) {
+    /* 0: NULL options, 1: defaults, 2: drop the tree. */
+    mo.drop_structure_tree = pass == 2;
+    QuireDoc *tm = NULL;
+    OK(quire_merge_with_options(ti, 2, pass == 0 ? NULL : &mo, &tm));
+    OK(quire_page_count(tm, &pages));
+    CHECK(pages == 2);
+    QuireBuffer tb = {NULL, 0};
+    OK(quire_save(tm, &cs, &tb));
+    CHECK(contains(&tb, "StructTreeRoot") == (pass != 2));
+    CHECK(contains(&tb, "StructElem") == (pass != 2));
+    CHECK(contains(&tb, "StructParent") == (pass != 2));
+    CHECK(contains(&tb, "MarkInfo") == (pass != 2));
+    quire_buffer_free(&tb);
+    quire_free(tm);
+  }
+  QuireDoc *no_docs = NULL;
+  CHECK(quire_merge_with_options(NULL, 0, &mo, &no_docs) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(no_docs == NULL);
+  quire_free(tagged);
+
   /* Outline, with a NAN for an unset view number. */
   QuireOutlineItem items[2];
   memset(items, 0, sizeof items);

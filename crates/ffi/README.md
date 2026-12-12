@@ -61,6 +61,10 @@ int main(void) {
 }
 ```
 
+## Merging
+
+`quire_merge_with(inputs, count, bookmarks, &out)` merges page selections of several documents. `quire_merge_with_options` takes a `QuireMergeOptions` instead (`quire_merge_options_init` fills it; NULL means the defaults): `bookmarks` adds one outline item per input, and `drop_structure_tree` leaves the tagging (structure tree) out of the output, which is faster on tagged files. By default the tree is kept.
+
 ## Conventions
 
 - Pages are 1-based, in JSON results too.

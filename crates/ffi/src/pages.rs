@@ -7,6 +7,7 @@ use quire_pdf::{Document, MergeInput, MergeOptions};
 
 use crate::{
     QuireDoc, QuireStatus, Result, bad, doc_mut, doc_ref, guard, opt_str, out_ptr, page_index,
+    read_options,
 };
 
 /// A page selection from C: `count` 1-based page numbers at `pages`, or a
@@ -67,6 +68,7 @@ pub struct QuireMergeInput {
 /// document (D16); with `bookmarks`, one outline item per input (D58),
 /// titled by its `title`. The inputs are unchanged; one document may be
 /// given more than once. On success `*out` is a new handle.
+/// `quire_merge_with_options` adds more options.
 ///
 /// # Safety
 /// `inputs` is valid for `count` structs, each with a live `doc` and
@@ -81,31 +83,110 @@ pub unsafe extern "C" fn quire_merge_with(
 ) -> QuireStatus {
     guard(|| {
         // SAFETY: per this function's contract.
-        let out = unsafe { out_ptr(out, "out") }?;
-        *out = ptr::null_mut();
-        if count == 0 {
-            return Err(bad("no documents to merge"));
-        }
-        if inputs.is_null() {
-            return Err(bad("inputs is NULL"));
-        }
-        // SAFETY: non-null and valid for `count` structs per the contract.
-        let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
-        let mut docs = Vec::with_capacity(count);
-        let mut pages = Vec::with_capacity(count);
-        let mut titles = Vec::with_capacity(count);
-        for i in inputs {
-            // SAFETY: a live handle per the contract.
-            let d = unsafe { doc_ref(i.doc) }?;
-            // SAFETY: per the contract.
-            pages.push(unsafe { selection(&d.doc, i.pages, i.page_count, i.spec) }?);
-            // SAFETY: per the contract.
-            titles.push(unsafe { opt_str(i.title, "title") }?);
-            docs.push(d);
-        }
-        *out = merge(&docs, &pages, titles, bookmarks)?;
-        Ok(())
+        unsafe { merge_inputs(inputs, count, bookmarks, false, out) }
     })
+}
+
+/// Options for `quire_merge_with_options`. Fill with
+/// `quire_merge_options_init`, then set fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireMergeOptions {
+    /// `sizeof(QuireMergeOptions)`, set by `quire_merge_options_init`.
+    pub struct_size: usize,
+    /// One top-level outline item per input (D58), titled by its `title`.
+    /// Default false.
+    pub bookmarks: bool,
+    /// Drop the logical structure tree (tagging), as for an untagged
+    /// input: no `/StructTreeRoot`, and no structure keys on pages,
+    /// annotations or XObjects. Marked content in the pages is left as
+    /// is. Faster on tagged files, but the output is not tagged; no
+    /// warning is issued (D190). Default false: the tree is kept.
+    pub drop_structure_tree: bool,
+}
+
+impl Default for QuireMergeOptions {
+    fn default() -> Self {
+        let m = MergeOptions::default();
+        QuireMergeOptions {
+            struct_size: size_of::<QuireMergeOptions>(),
+            bookmarks: m.bookmarks,
+            drop_structure_tree: m.drop_structure_tree,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_merge_options_init(opts: *mut QuireMergeOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireMergeOptions::default();
+    }
+}
+
+/// `quire_merge_with` with an options struct. `opts` may be NULL for the
+/// defaults: no bookmarks, the structure tree kept.
+///
+/// # Safety
+/// `inputs` is valid for `count` structs, each with a live `doc` and
+/// `pages`, `spec` and `title` valid as their comments say; `opts` is NULL
+/// or a struct filled by `quire_merge_options_init`; `out` is valid for
+/// writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_merge_with_options(
+    inputs: *const QuireMergeInput,
+    count: usize,
+    opts: *const QuireMergeOptions,
+    out: *mut *mut QuireDoc,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireMergeOptions::default()) }?;
+        // SAFETY: per this function's contract.
+        unsafe { merge_inputs(inputs, count, o.bookmarks, o.drop_structure_tree, out) }
+    })
+}
+
+/// The body of `quire_merge_with` and `quire_merge_with_options`.
+///
+/// # Safety
+/// As for `quire_merge_with`.
+unsafe fn merge_inputs(
+    inputs: *const QuireMergeInput,
+    count: usize,
+    bookmarks: bool,
+    drop_structure_tree: bool,
+    out: *mut *mut QuireDoc,
+) -> Result<()> {
+    // SAFETY: per this function's contract.
+    let out = unsafe { out_ptr(out, "out") }?;
+    *out = ptr::null_mut();
+    if count == 0 {
+        return Err(bad("no documents to merge"));
+    }
+    if inputs.is_null() {
+        return Err(bad("inputs is NULL"));
+    }
+    // SAFETY: non-null and valid for `count` structs per the contract.
+    let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
+    let mut docs = Vec::with_capacity(count);
+    let mut pages = Vec::with_capacity(count);
+    let mut titles = Vec::with_capacity(count);
+    for i in inputs {
+        // SAFETY: a live handle per the contract.
+        let d = unsafe { doc_ref(i.doc) }?;
+        // SAFETY: per the contract.
+        pages.push(unsafe { selection(&d.doc, i.pages, i.page_count, i.spec) }?);
+        // SAFETY: per the contract.
+        titles.push(unsafe { opt_str(i.title, "title") }?);
+        docs.push(d);
+    }
+    *out = merge(&docs, &pages, titles, bookmarks, drop_structure_tree)?;
+    Ok(())
 }
 
 /// Merge `docs` (each with its page selection) into a new handle that
@@ -115,6 +196,7 @@ pub(crate) fn merge(
     pages: &[Option<Vec<usize>>],
     titles: Vec<Option<String>>,
     bookmarks: bool,
+    drop_structure_tree: bool,
 ) -> Result<*mut QuireDoc> {
     let inputs: Vec<MergeInput<'_>> = docs
         .iter()
@@ -126,6 +208,7 @@ pub(crate) fn merge(
         .collect();
     let mut opts = MergeOptions::default();
     opts.bookmarks = bookmarks;
+    opts.drop_structure_tree = drop_structure_tree;
     opts.titles = titles;
     let merged = quire_pdf::merge_with(&inputs, &opts)?;
     let mut inherited = Vec::new();

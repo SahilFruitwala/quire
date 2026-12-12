@@ -1417,6 +1417,40 @@ test("merge with one bookmark per input (#103)", () => {
   throwsCode(() => Pdf.merge([a], { outline: true }), "invalid-argument");
 });
 
+test("merge with dropStructureTree leaves no tagging (D190)", () => {
+  const tagged = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+    "<</Type /Page /Parent 2 0 R /StructParents 0 /Annots [7 0 R]>>",
+    "null",
+    "<</Type /StructTreeRoot /K 6 0 R /ParentTree 8 0 R /ParentTreeNextKey 2>>",
+    "<</Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K 0>>",
+    "<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1 /A <</S /URI /URI (https://example.com)>>>>",
+    "<</Nums [0 [6 0 R] 1 6 0 R]>>",
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  const tags = /StructTreeRoot|StructElem|MarkInfo|StructParent/;
+  using a = Pdf.open(tagged);
+  using kept = Pdf.merge([a, a]);
+  assert.match(text(kept.save({ xref: "classic" })), tags);
+  using dropped = Pdf.merge([a, a], { dropStructureTree: true });
+  assert.equal(dropped.pageCount, 2);
+  assert.equal(dropped.warnings.length, 0);
+  const out = text(dropped.save({ xref: "classic" }));
+  assert.doesNotMatch(out, tags);
+  assert.match(out, /example\.com/);
+  // false is the default, byte for byte.
+  using explicit = Pdf.merge([a, a], { dropStructureTree: false });
+  assert.deepEqual(explicit.save(), kept.save());
+  // One-shot form, with another merge option beside it.
+  const r = merge([tagged, tagged], { dropStructureTree: true, bookmarks: true, xref: "classic" });
+  assert.doesNotMatch(text(r.bytes), tags);
+  assert.match(text(r.bytes), /\/Title \(Document 1\)/);
+  throwsCode(() => Pdf.merge([a], { dropStructureTree: "yes" }), "invalid-argument");
+  throwsCode(() => Pdf.merge([a], { dropStructureTree: 1 }), "invalid-argument");
+  throwsCode(() => Pdf.merge([a], { dropStructure: true }), "invalid-argument");
+});
+
 test("saveAsync: image work on workers gives the bytes save gives (#54)", async () => {
   // Four separate inputs, so the merged file has four images to share out.
   const parts = [0, 1, 2, 3].map(() => Pdf.open(corpus("image.pdf")));

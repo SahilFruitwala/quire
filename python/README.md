@@ -45,6 +45,15 @@ with quire.open("a.pdf") as a, quire.open("b.pdf") as b:
         data = merged.save()
 ```
 
+By default a merge keeps the tagging (structure tree) of tagged inputs. With
+`drop_structure_tree=True` the output has none, which is faster on tagged
+files:
+
+```python
+with quire.merge([a, b], drop_structure_tree=True) as merged:
+    data = merged.save()
+```
+
 ### Compress
 
 ```python

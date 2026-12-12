@@ -159,7 +159,7 @@ for (let p = 1; p <= one.pageCount; p++) {
 }
 ```
 
-What survives a merge: outlines, named destinations and internal links (re-pointed at the copied pages; those whose page was dropped are removed with a warning), form fields with a widget on a kept page, attachments, and the tagging structure. Clashing field or attachment names are renamed `name_2`, `name_3`, … Signed signature fields are kept empty, since merging invalidates signatures. Document JavaScript and XFA data are dropped. Each of these emits a notice in `warnings`. `bookmarks: true` adds one top-level outline item per input.
+What survives a merge: outlines, named destinations and internal links (re-pointed at the copied pages; those whose page was dropped are removed with a warning), form fields with a widget on a kept page, attachments, and the tagging structure. Clashing field or attachment names are renamed `name_2`, `name_3`, … Signed signature fields are kept empty, since merging invalidates signatures. Document JavaScript and XFA data are dropped. Each of these emits a notice in `warnings`. `bookmarks: true` adds one top-level outline item per input. `dropStructureTree: true` leaves the tagging out, as if every input were untagged: the output has no `/StructTreeRoot` and no structure keys on pages, annotations or XObjects (marked content in the pages stays). It is faster on tagged files and the output is smaller, but it is no longer tagged, and no notice is issued. The default keeps the tree.
 
 One-shot form that opens, merges, saves and frees for you:
 

@@ -808,7 +808,7 @@ export function merge(
   opts?: OpenOptions & SaveOptions & MergeOptions,
 ): { bytes: Uint8Array; warnings: Warning[] };
 
-/** Merge options (D58). */
+/** Merge options (D58, D190). */
 export interface MergeOptions {
   /**
    * One top-level outline item per input that has a page in the output,
@@ -817,6 +817,15 @@ export interface MergeOptions {
    * outline is nested under it, closed. Default false.
    */
   bookmarks?: boolean;
+  /**
+   * Drop the logical structure tree (tagging): no `/StructTreeRoot`, and no
+   * structure keys on pages, annotations or XObjects, as for an untagged
+   * input. Marked content in the pages is left as is. Faster and smaller on
+   * tagged files, but the output is no longer tagged (accessibility, reflow,
+   * text extraction by structure). No warning is issued. Default false: the
+   * tree is kept, pruned to the pages in the output (D190).
+   */
+  dropStructureTree?: boolean;
 }
 
 /** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. */

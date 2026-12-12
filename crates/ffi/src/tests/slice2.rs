@@ -156,6 +156,63 @@ fn merge_with_selections_and_titles() {
 }
 
 #[test]
+fn merge_options_bookmarks_and_structure_tree() {
+    let tagged = b"%PDF-1.7\n\
+1 0 obj\n<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>\nendobj\n\
+2 0 obj\n<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>\nendobj\n\
+3 0 obj\n<</Type /Page /Parent 2 0 R /StructParents 0>>\nendobj\n\
+4 0 obj\nnull\nendobj\n\
+5 0 obj\n<</Type /StructTreeRoot /K 6 0 R /ParentTree 7 0 R>>\nendobj\n\
+6 0 obj\n<</Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K 0>>\nendobj\n\
+7 0 obj\n<</Nums [0 [6 0 R]]>>\nendobj\n\
+trailer\n<</Size 8 /Root 1 0 R>>\n%%EOF\n";
+    let a = open(tagged, None);
+    let input = QuireMergeInput {
+        doc: a,
+        pages: ptr::null(),
+        page_count: 0,
+        spec: ptr::null(),
+        title: ptr::null(),
+    };
+    let mut o = QuireMergeOptions::default();
+    o.struct_size = 0;
+    // SAFETY: a valid struct to fill.
+    unsafe { quire_merge_options_init(&raw mut o) };
+    assert_eq!(o.struct_size, size_of::<QuireMergeOptions>());
+    assert!(!o.bookmarks && !o.drop_structure_tree);
+    let merged_with = |opts: *const QuireMergeOptions| {
+        let mut out = ptr::null_mut();
+        // SAFETY: one input with a live handle; NULL or valid options.
+        let s = unsafe { quire_merge_with_options(&raw const input, 1, opts, &raw mut out) };
+        assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+        let mut buf = QuireBuffer::EMPTY;
+        let mut save = QuireSaveOptions::default();
+        save.classic_xref = true;
+        // SAFETY: live handle, options and out pointer.
+        let s = unsafe { quire_save(out, &raw const save, &raw mut buf) };
+        assert_eq!(s, QuireStatus::Ok);
+        free(out);
+        String::from_utf8_lossy(&take(buf)).into_owned()
+    };
+    // NULL options and the defaults keep the tree; the option drops it.
+    assert!(merged_with(ptr::null()).contains("/StructTreeRoot"));
+    assert!(merged_with(&raw const o).contains("/StructElem"));
+    o.drop_structure_tree = true;
+    let dropped = merged_with(&raw const o);
+    for key in ["StructTreeRoot", "StructElem", "StructParents", "MarkInfo"] {
+        assert!(!dropped.contains(key), "{key}");
+    }
+    // A struct without a usable size is refused.
+    o.struct_size = 0;
+    let mut out = ptr::null_mut();
+    // SAFETY: as above.
+    let s = unsafe { quire_merge_with_options(&raw const input, 1, &raw const o, &raw mut out) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    assert!(out.is_null());
+    free(a);
+}
+
+#[test]
 fn insert_blank_and_copied_pages() {
     let doc = open(&fixture("classic.pdf"), None);
     // SAFETY: live handle.
