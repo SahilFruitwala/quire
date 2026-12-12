@@ -2880,3 +2880,37 @@ Decided 2026-12-11. D188's speed section left pages with a Gray or CMYK transpar
 - **Checks:** tier-C, 1,000 files, pages 1–3 at 1.5× and 0.25× in RGBA and gray (8,931 renders): every hash equal to before. **Speed** (the 43-file set of D188 with a CMYK or ICC group, pages 1–3 at 1.5×, cold, best of 3, the PR and this change measured back to back): total 11,789 → 10,443 ms against 8,968 ms for v1.35.1, so 1.31× → 1.16×. 0000520 1.76× → 0.90×, 0000769 1.73× → 0.97×, 0000925 1.55× → 1.06×, 0000833 1.49× → 1.13×, 0000826 2.34× → 1.85× (its ink-space layers are mostly varied pixels, and its node solves and projection remain).
 - **Size:** WASM core 2,568,893 → 2,569,756 bytes (+863, binaryen 125 for both), 51,684 under D130's limit.
 - **Not done:** the projection and composite are still per pixel for varied content; a table finer than 4096 slots, or a second level for 0000826's gradients, was not tried.
+
+## D190 — An option to drop the structure tree on merge
+Decided 2026-12-12. Amends D34. Clean-room: MuPDF was used as a black box (its output), not read.
+- **Why:** quire-bench compares "merge a file with itself and save" against MuPDF. On tagged files Quire takes 1.17× MuPDF's time. MuPDF's page grafting drops the structure tree: for tier-C 0000174 its output has 727 objects and no structure elements, where Quire's keeps about 37,700 (D34, D163, D181). The work of keeping tags (pruning, copying, rebuilding the parent tree) is what the time goes on, so the two did not do the same job. Some users also want the speed more than the tags.
+- **The option:** `MergeOptions::drop_structure_tree: bool`, default false. The default is D34 as it was: the tree is kept, and the output is byte for byte what it was before.
+- **What goes with it:** the merge treats every input as untagged.
+  - No `/StructTreeRoot` and nothing only it references (elements, `/OBJR`, `/ParentTree`, `/RoleMap`, `/ClassMap`, `/IDTree`).
+  - No `/MarkInfo` (it is only written with a tree).
+  - No `/StructParents` on pages, `/StructParent` on annotations, or `/StructParent(s)` on form and image XObjects. These are the keys D34 already removes for an untagged input, so nothing new was needed in the copier.
+  - Kept: marked content (`BDC`/`EMC`, MCIDs) in content streams, which is left as is, and the other carried catalog keys (`/Lang`, `/Metadata`, ...).
+  - **No notice:** `dropped-struct-tree` is not issued, neither for the tree nor for an unreadable one, since dropping was asked for.
+- **How:** in `merge_with`, `structure::plan` is not called when the option is set, so every input takes the untagged path. The state `plan` would have set (the counts of inputs and of marked ones, the output root) is only read by `structure::finish`, which writes nothing without a root. D139's split index is built inside `plan`, so it is not built and the document's second-merge flag is not set (a later default merge of the same document behaves as if this one had not happened).
+- **Bindings:**
+  - Rust: `merge_with(inputs, &MergeOptions { drop_structure_tree: true, .. })`.
+  - JS: `Pdf.merge(inputs, { dropStructureTree: true })` and the one-shot `merge(inputs, { dropStructureTree: true })`. A value that is not a boolean is `invalid-argument`, as for `bookmarks`.
+  - C: `quire_merge_with` is unchanged (no ABI break). New `QuireMergeOptions { struct_size, bookmarks, drop_structure_tree }`, `quire_merge_options_init` and `quire_merge_with_options(inputs, count, opts, out)`; NULL `opts` is the defaults. `quire.h` regenerated.
+  - Python: `quire.merge(inputs, bookmarks=False, drop_structure_tree=False)`, through the new C function.
+- **Tests:** `tests/merge.rs`: a tagged file merged twice, and one with an XObject `/StructParent`, with the option leaves no structure root, element, `/OBJR`, `/MCR`, parent tree, role map, `/MarkInfo` or structure key in any object, issues no warning for a good or an unreadable tree, and the default is unchanged. Also a Rust FFI test, the C smoke test (NULL options, defaults, drop; checks the saved bytes), a Python test and a Node test (including a non-boolean value being refused).
+- **Checks:**
+  - *Default is unchanged:* open, merge with itself, save, SHA-256 of the output, before and after the change: the 1,000 tier-C files and the 26 files of `tests/corpus/generated` and `tests/corpus/sign` (the "third-party" directory the plan named is not in the repository). 1,015 files merge and every hash is equal; 11 cannot be opened (tier-C 0000300, 0000819 and 0000920, and the 8 encrypted generated files) before and after alike.
+  - *Option on:* the 361 tagged tier-C files, merged with themselves, open in pikepdf with twice the pages and have no `/StructTreeRoot`, `/MarkInfo`, `/StructParents`, `/StructParent`, no `/StructElem`, `/OBJR` or `/MCR` object, and no dictionary with `/S`, `/P` and `/K` or `/Pg`. 0 failures. The same check finds all of them in default output. 0000174 has 740 objects (MuPDF's 727).
+- **Speed** (open + merge with itself + save, best of 5, 361 tagged tier-C files, one process, nothing else running):
+
+  | | default | drop | ratio |
+  |---|---|---|---|
+  | open | 201 ms | 209 ms | 1.04 |
+  | merge | 2,077 ms | 669 ms | 0.32 |
+  | save | 2,452 ms | 602 ms | 0.25 |
+  | total | 4,765 ms | 1,500 ms | 0.31 |
+  | output bytes | 492.9 MB | 477.9 MB | 0.97 |
+
+  The median file takes 0.40× the time and no file is slower. The files where it matters: 0000376 970 → 85 ms (output 18.3 → 14.7 MB), 0000174 223 → 12 ms, 0000406 141 → 8 ms, 0000425 106 → 9 ms, 0000508 107 → 13 ms, 0000169 59 → 4 ms. Where the file is mostly images (0000849, 0000522) the saving is 1.0–1.1×. Against MuPDF (quire-bench `real.mjs`, WASM build of this change, the corpus's 1,026 files, merge with itself and save, median of 3; `results/real-quire-1.36.0+d190-all.json`): on the 348 tagged files both handle, Quire with the tree kept takes 1.22× MuPDF's time (geomean; 6,017 vs 4,388 ms in total), and with `dropStructureTree`, the like-for-like mode, 0.45× (geomean; 1,954 vs 4,388 ms). Over all 976 files both handle, the default is 0.61×.
+- **Size:** WASM core 2,569,912 bytes (+156 over 2,569,756, binaryen 125), 51,528 under D130's limit of 2,621,440.
+- **Not done:** the tree is all or nothing. Keeping the marked content but not the tree, or dropping tags only for chosen inputs, is not offered.

@@ -1355,13 +1355,20 @@ class _locked:
 MergeInput = Union[Document, dict]
 
 
-def merge(inputs: Sequence[MergeInput], *, bookmarks: bool = False) -> Document:
+def merge(
+    inputs: Sequence[MergeInput], *, bookmarks: bool = False, drop_structure_tree: bool = False
+) -> Document:
     """The pages of ``inputs``, in order, as a new document. Each input is a
     :class:`Document` (every page) or a dict ``{"doc", "pages", "title"}``:
     ``pages`` a selection (a range string such as ``"1, 3-5"`` or page
     numbers, repeats allowed), ``title`` the input's bookmark title. With
-    ``bookmarks``, one outline item per input. The inputs are unchanged;
-    a document may be given more than once."""
+    ``bookmarks``, one outline item per input. With ``drop_structure_tree``,
+    the output has no tagging (structure tree), as if the inputs were
+    untagged: faster, and smaller on tagged files, but no longer tagged;
+    by default the tree is kept, pruned to the pages in the output. The
+    inputs are unchanged; a document may be given more than once."""
+    if not isinstance(drop_structure_tree, bool):
+        raise _invalid("drop_structure_tree must be a bool")
     docs: list[Document] = []
     structs = []
     for item in inputs:
@@ -1383,10 +1390,14 @@ def merge(inputs: Sequence[MergeInput], *, bookmarks: bool = False) -> Document:
         docs.append(doc)
     if not docs:
         raise _invalid("no documents to merge")
+    opts = _lib.MergeOptions()
+    lib.quire_merge_options_init(ctypes.byref(opts))
+    opts.bookmarks = bookmarks
+    opts.drop_structure_tree = drop_structure_tree
     out = _lib.Doc()
     with _locked(docs):
         for (m, _), d in zip(structs, docs):
             m.doc = d._handle().value
         arr = (_lib.MergeInput * len(structs))(*[m for m, _ in structs])
-        _check(lib.quire_merge_with(arr, len(structs), bookmarks, ctypes.byref(out)))
+        _check(lib.quire_merge_with_options(arr, len(structs), ctypes.byref(opts), ctypes.byref(out)))
     return Document(out.value)

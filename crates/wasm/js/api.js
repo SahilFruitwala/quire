@@ -598,14 +598,19 @@ export class Pdf {
    * Merge inputs into a new Pdf; inputs are left untouched. With
    * `{ bookmarks: true }`, each input gets a top-level outline item (its
    * `title`, else its metadata title, else "Document N") pointing at its
-   * first page, with its own outline nested under it (D58).
+   * first page, with its own outline nested under it (D58). With
+   * `{ dropStructureTree: true }`, the output has no tagging (structure
+   * tree), as if the inputs were untagged: faster, and smaller on tagged
+   * files (D190).
    */
   static merge(inputs, opts) {
     guard();
     if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-    checkKeys(opts, ["bookmarks"], "merge option");
+    checkKeys(opts, ["bookmarks", "dropStructureTree"], "merge option");
     const bookmarks = opts?.bookmarks ?? false;
     if (typeof bookmarks !== "boolean") throw invalid("bookmarks must be a boolean");
+    const dropStructureTree = opts?.dropStructureTree ?? false;
+    if (typeof dropStructureTree !== "boolean") throw invalid("dropStructureTree must be a boolean");
     const m = new RawMerge();
     try {
       for (const input of inputs) {
@@ -622,7 +627,7 @@ export class Pdf {
         const raw = pdf.#live();
         call(() => m.add(raw, spec, list, title));
       }
-      return new Pdf(call(() => m.run(bookmarks)), TOKEN);
+      return new Pdf(call(() => m.run(bookmarks, dropStructureTree)), TOKEN);
     } finally {
       m.free();
     }
@@ -1822,10 +1827,10 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, bookmarks, ...openOpts } = opts ?? {};
+  const { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, bookmarks, dropStructureTree, ...openOpts } = opts ?? {};
   const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined && grayscaleContent === undefined && grayscale === undefined
     ? undefined : { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale };
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks"], "merge option");
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks", "dropStructureTree"], "merge option");
   saveArg(saveOpts);
   const opened = [];
   let out;
@@ -1843,7 +1848,7 @@ export function merge(inputs, opts) {
       opened.push(pdf);
       return pages === undefined && title === undefined ? pdf : { pdf, pages, title };
     });
-    out = Pdf.merge(mergeInputs, bookmarks === undefined ? undefined : { bookmarks });
+    out = Pdf.merge(mergeInputs, bookmarks === undefined && dropStructureTree === undefined ? undefined : { bookmarks, dropStructureTree });
     return { bytes: out.save(saveOpts), warnings: out.warnings };
   } finally {
     out?.free();

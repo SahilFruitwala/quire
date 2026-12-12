@@ -55,6 +55,12 @@ pub struct MergeOptions {
     /// Titles for those items, by input index. A missing, `None` or empty
     /// title falls back to the input's metadata title, then `Document N`.
     pub titles: Vec<Option<String>>,
+    /// Drop the logical structure tree (tagging), as for an untagged input
+    /// (D190): the `/StructTreeRoot` and everything only it references, and
+    /// the structure keys on pages, annotations and XObjects. Marked content
+    /// in content streams is left as is. No warning is issued, since this
+    /// was asked for. Default `false`: the tree is kept (D34).
+    pub drop_structure_tree: bool,
 }
 
 /// Merge `inputs` in order into a new document. Limits and strictness come
@@ -124,14 +130,20 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         }
         let first_page = page_ids.first().copied();
         let plan = form::plan(&mut copier, &selected, &mut field_names, &acro)?;
-        let splan = structure::plan(
-            &mut copier,
-            &mut out,
-            &selected,
-            &page_ids,
-            tree.pages.len(),
-            &mut tagged,
-        )?;
+        // With the tree dropped it is not planned: the input is handled as
+        // an untagged one (its structure keys go, nothing is kept).
+        let splan = if merge_opts.drop_structure_tree {
+            None
+        } else {
+            structure::plan(
+                &mut copier,
+                &mut out,
+                &selected,
+                &page_ids,
+                tree.pages.len(),
+                &mut tagged,
+            )?
+        };
         let first_leaf = leaves.len();
         let mut seen = BTreeSet::new();
         for (page, new_id) in selected.iter().zip(page_ids) {
@@ -322,7 +334,7 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
             copier.drain(&mut out)?;
             merge_oc(&mut oc, &out, &copied);
         }
-        note_dropped(src, &out, cat, n)?;
+        note_dropped(src, &out, cat, n, !merge_opts.drop_structure_tree)?;
         if copier.dropped_links > 0 {
             out.warn(Warning::about(
                 WarningCode::DroppedLinks,
@@ -555,7 +567,13 @@ fn input_version(src: &Document) -> Option<Vec<u8>> {
     header.max(cat)
 }
 
-fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<()> {
+fn note_dropped(
+    src: &Document,
+    out: &Document,
+    cat: &Dict,
+    n: usize,
+    keeps_tree: bool,
+) -> Result<()> {
     // Name trees other than /Dests (attachments, JavaScript, …).
     let other_names: Vec<String> = match cat.get(b"Names").map(|v| src.resolve(v)) {
         Some(Ok(Object::Dict(d))) => d
@@ -578,10 +596,12 @@ fn note_dropped(src: &Document, out: &Document, cat: &Dict, n: usize) -> Result<
             ),
         ))?;
     }
-    if cat.get(b"StructTreeRoot").is_some_and(|r| {
-        r.as_ref_id()
-            .is_none_or(|id| !matches!(src.get(id), Ok(Object::Dict(_))))
-    }) {
+    if keeps_tree
+        && cat.get(b"StructTreeRoot").is_some_and(|r| {
+            r.as_ref_id()
+                .is_none_or(|id| !matches!(src.get(id), Ok(Object::Dict(_))))
+        })
+    {
         out.warn(Warning::about(
             WarningCode::DroppedStructTree,
             None,

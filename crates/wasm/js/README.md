@@ -59,6 +59,9 @@ Run it in a Web Worker for large files so the page stays responsive.
 // Merge, with a page selection from the second file
 using merged = Pdf.merge([a, { pdf: b, pages: "2-4,9" }], { bookmarks: true });
 
+// Merge without the tagging (structure tree): faster on tagged files, output not tagged
+using untagged = Pdf.merge([a, b], { dropStructureTree: true });
+
 // Extract pages 5-8 (there is no separate split call)
 using part = Pdf.merge([{ pdf, pages: "5-8" }]);
 

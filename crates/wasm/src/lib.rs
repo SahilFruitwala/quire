@@ -2675,8 +2675,9 @@ impl RawMerge {
         Ok(())
     }
 
-    /// Merge the inputs; with `bookmarks`, one outline item per input (D58).
-    pub fn run(&self, bookmarks: bool) -> Result<RawPdf, JsValue> {
+    /// Merge the inputs; with `bookmarks`, one outline item per input (D58);
+    /// with `drop_structure_tree`, no tagging in the output (D190).
+    pub fn run(&self, bookmarks: bool, drop_structure_tree: bool) -> Result<RawPdf, JsValue> {
         let inputs: Vec<MergeInput<'_>> = self
             .inputs
             .iter()
@@ -2687,6 +2688,7 @@ impl RawMerge {
             .collect();
         let mut opts = MergeOptions::default();
         opts.bookmarks = bookmarks;
+        opts.drop_structure_tree = drop_structure_tree;
         opts.titles = self.inputs.iter().map(|i| i.3.clone()).collect();
         let out = quire_pdf::merge_with(&inputs, &opts).map_err(js_err)?;
         let mut inherited = Vec::new();

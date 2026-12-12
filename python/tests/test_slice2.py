@@ -65,6 +65,49 @@ def test_merge_selections_and_titles(classic):
             quire.merge([bad])
 
 
+def tagged_pdf() -> bytes:
+    """One tagged page with a link annotation, as a classic-xref file."""
+    bodies = [
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0 /Annots [7 0 R]>>",
+        "null",
+        "<</Type /StructTreeRoot /K 6 0 R /ParentTree 8 0 R /ParentTreeNextKey 2>>",
+        "<</Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K 0>>",
+        "<</Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1 /A <</S /URI /URI (https://example.com)>>>>",
+        "<</Nums [0 [6 0 R] 1 6 0 R]>>",
+    ]
+    out = b"%PDF-1.7\n"
+    offsets = []
+    for i, body in enumerate(bodies):
+        offsets.append(len(out))
+        out += f"{i + 1} 0 obj\n{body}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(bodies) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010} 00000 n \n".encode() for o in offsets)
+    out += f"trailer\n<</Size {len(bodies) + 1} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return out
+
+
+def test_merge_drop_structure_tree():
+    tags = (b"StructTreeRoot", b"StructElem", b"MarkInfo", b"StructParent")
+    with quire.open(tagged_pdf()) as doc:
+        with quire.merge([doc, doc]) as kept:
+            assert all(t in kept.save(classic_xref=True) for t in tags)
+            with quire.merge([doc, doc], drop_structure_tree=False) as same:
+                assert same.save() == kept.save()
+        with quire.merge([doc, doc], bookmarks=True, drop_structure_tree=True) as dropped:
+            assert dropped.page_count == 2
+            data = dropped.save(classic_xref=True)
+            assert not any(t in data for t in tags)
+            assert b"example.com" in data
+            assert [i["title"] for i in dropped.outline] == ["Document 1", "Document 2"]
+        for bad in (1, None, "yes"):
+            with pytest.raises(quire.QuireError) as e:
+                quire.merge([doc], drop_structure_tree=bad)
+            assert e.value.code == "invalid-argument"
+
+
 def test_insert_blank_and_copied_pages(classic):
     classic.insert_blank_page(1, 300, 400)
     classic.insert_blank_page(classic.page_count + 1)

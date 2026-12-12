@@ -182,6 +182,14 @@ class MergeInput(Structure):
     ]
 
 
+class MergeOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("bookmarks", c_bool),
+        ("drop_structure_tree", c_bool),
+    ]
+
+
 class Metadata(Structure):
     _fields_ = [
         (name, c_char_p)
@@ -352,6 +360,8 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_open_options_init": (None, [POINTER(OpenOptions)]),
     "quire_open_with": (Status, [c_void_p, c_size_t, POINTER(OpenOptions), POINTER(Doc)]),
     "quire_merge_with": (Status, [POINTER(MergeInput), c_size_t, c_bool, POINTER(Doc)]),
+    "quire_merge_options_init": (None, [POINTER(MergeOptions)]),
+    "quire_merge_with_options": (Status, [POINTER(MergeInput), c_size_t, POINTER(MergeOptions), POINTER(Doc)]),
     "quire_insert_blank_page": (Status, [Doc, c_uint32, c_double, c_double]),
     "quire_insert_pages": (Status, [Doc, c_uint32, Doc, POINTER(c_uint32), c_size_t, c_char_p]),
     "quire_metadata_json": (Status, [Doc, POINTER(Buffer)]),

@@ -1716,6 +1716,123 @@ fn struct_trees_of_several_inputs() {
     assert!(back.catalog().unwrap().get(b"MarkInfo").is_none());
 }
 
+fn drop_tree() -> MergeOptions {
+    let mut o = MergeOptions::default();
+    o.drop_structure_tree = true;
+    o
+}
+
+/// Every place the structure tree or a key into it could be left in `doc`:
+/// the catalog's keys, and any object with a `/StructParent(s)` key or
+/// shaped like a structure element or a parent-tree node.
+fn struct_leftovers(doc: &Document) -> Vec<String> {
+    let mut found = Vec::new();
+    let cat = doc.catalog().unwrap();
+    for key in ["StructTreeRoot", "MarkInfo"] {
+        if cat.get(key.as_bytes()).is_some() {
+            found.push(format!("catalog /{key}"));
+        }
+    }
+    for id in doc.object_ids() {
+        let d = match doc.get(id).unwrap() {
+            Object::Dict(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => continue,
+        };
+        for key in ["StructParent", "StructParents", "ParentTree", "RoleMap"] {
+            if d.get(key.as_bytes()).is_some() {
+                found.push(format!("{id:?} /{key}"));
+            }
+        }
+        let is_elem = d.get(b"S").is_some()
+            && d.get(b"P").is_some()
+            && (d.get(b"K").is_some() || d.get(b"Pg").is_some());
+        let ty = d.get(b"Type").and_then(Object::as_name);
+        if is_elem
+            || matches!(
+                ty,
+                Some(b"StructTreeRoot" | b"StructElem" | b"OBJR" | b"MCR")
+            )
+        {
+            found.push(format!("{id:?} structure element"));
+        }
+    }
+    found
+}
+
+#[test]
+fn drop_structure_tree_leaves_nothing_of_it() {
+    let a = open(tagged());
+    // Default: the tree is there (and the checker sees it).
+    let kept = round_trip(&merge(&[whole(&a), whole(&a)]).unwrap());
+    assert!(!struct_leftovers(&kept).is_empty());
+    let m = merge_with(&[whole(&a), whole(&a)], &drop_tree()).unwrap();
+    assert!(codes(&m).is_empty(), "{:?}", codes(&m));
+    let back = round_trip(&m);
+    assert_eq!(back.pages().unwrap().len(), 4);
+    assert_eq!(struct_leftovers(&back), Vec::<String>::new());
+    // The annotations are still there, without their key.
+    let p = &back.pages().unwrap()[0];
+    let Object::Array(annots) = back.get_key(&p.dict, b"Annots").unwrap() else {
+        panic!()
+    };
+    let annot = back.resolve(&annots[0]).unwrap().as_dict().unwrap();
+    assert!(annot.get(b"A").is_some());
+    assert!(annot.get(b"StructParent").is_none());
+}
+
+#[test]
+fn drop_structure_tree_drops_xobject_keys() {
+    let a = tagged_xobject(true);
+    let m = merge_with(
+        &[MergeInput {
+            doc: &a,
+            pages: Some(&[1]),
+        }],
+        &drop_tree(),
+    )
+    .unwrap();
+    let back = round_trip(&m);
+    assert_eq!(xobject_struct_parent(&back), None);
+    assert_eq!(struct_leftovers(&back), Vec::<String>::new());
+    // Selecting every page of a file merged twice leaves none either.
+    let m = merge_with(&[whole(&a), whole(&a)], &drop_tree()).unwrap();
+    assert_eq!(struct_leftovers(&round_trip(&m)), Vec::<String>::new());
+}
+
+#[test]
+fn drop_structure_tree_does_not_warn_about_an_unreadable_tree() {
+    let bad = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 9 0 R /MarkInfo <</Marked true>>>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+        "<</Type /Page /Parent 2 0 R /StructParents 0>>",
+    ]));
+    let m = merge(&[whole(&bad)]).unwrap();
+    assert!(codes(&m).contains(&WarningCode::DroppedStructTree));
+    let m = merge_with(&[whole(&bad)], &drop_tree()).unwrap();
+    assert!(codes(&m).is_empty(), "{:?}", codes(&m));
+    assert_eq!(struct_leftovers(&round_trip(&m)), Vec::<String>::new());
+}
+
+#[test]
+fn drop_structure_tree_default_is_off() {
+    assert!(!MergeOptions::default().drop_structure_tree);
+    // An explicit false is the same merge, byte for byte.
+    let a = open(tagged());
+    let mut o = MergeOptions::default();
+    o.drop_structure_tree = false;
+    assert_eq!(
+        merge(&[whole(&a)])
+            .unwrap()
+            .save(&SaveOptions::default())
+            .unwrap(),
+        merge_with(&[whole(&a)], &o)
+            .unwrap()
+            .save(&SaveOptions::default())
+            .unwrap()
+    );
+}
+
 /// A two-page file without an outline.
 fn plain() -> Vec<u8> {
     build(&[

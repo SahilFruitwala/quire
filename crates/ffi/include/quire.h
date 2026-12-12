@@ -638,6 +638,22 @@ typedef struct QuireMergeInput {
   const char *title;
 } QuireMergeInput;
 
+// Options for `quire_merge_with_options`. Fill with
+// `quire_merge_options_init`, then set fields.
+typedef struct QuireMergeOptions {
+  // `sizeof(QuireMergeOptions)`, set by `quire_merge_options_init`.
+  size_t struct_size;
+  // One top-level outline item per input (D58), titled by its `title`.
+  // Default false.
+  bool bookmarks;
+  // Drop the logical structure tree (tagging), as for an untagged
+  // input: no `/StructTreeRoot`, and no structure keys on pages,
+  // annotations or XObjects. Marked content in the pages is left as
+  // is. Faster on tagged files, but the output is not tagged; no
+  // warning is issued (D190). Default false: the tree is kept.
+  bool drop_structure_tree;
+} QuireMergeOptions;
+
 // Options for `quire_page_text_with` and `quire_page_text_json`. Fill
 // with `quire_text_options_init`, then set fields.
 typedef struct QuireTextOptions {
@@ -1250,6 +1266,7 @@ enum QuireStatus quire_open_with(const uint8_t *data,
 // document (D16); with `bookmarks`, one outline item per input (D58),
 // titled by its `title`. The inputs are unchanged; one document may be
 // given more than once. On success `*out` is a new handle.
+// `quire_merge_with_options` adds more options.
 //
 // # Safety
 // `inputs` is valid for `count` structs, each with a live `doc` and
@@ -1259,6 +1276,25 @@ enum QuireStatus quire_merge_with(const struct QuireMergeInput *inputs,
                                   size_t count,
                                   bool bookmarks,
                                   struct QuireDoc **out);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_merge_options_init(struct QuireMergeOptions *opts);
+
+// `quire_merge_with` with an options struct. `opts` may be NULL for the
+// defaults: no bookmarks, the structure tree kept.
+//
+// # Safety
+// `inputs` is valid for `count` structs, each with a live `doc` and
+// `pages`, `spec` and `title` valid as their comments say; `opts` is NULL
+// or a struct filled by `quire_merge_options_init`; `out` is valid for
+// writes.
+enum QuireStatus quire_merge_with_options(const struct QuireMergeInput *inputs,
+                                          size_t count,
+                                          const struct QuireMergeOptions *opts,
+                                          struct QuireDoc **out);
 
 // Insert a blank page so it becomes page `at` (1-based; page count + 1
 // appends) (D119). With `width` and `height` both 0 it takes the
