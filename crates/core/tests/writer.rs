@@ -6,7 +6,10 @@
     clippy::arithmetic_side_effects
 )]
 
-use quire_pdf::{Document, Name, ObjId, Object, OpenOptions, SaveOptions, StreamData, XrefEntry};
+use quire_pdf::{
+    Document, MergeInput, Name, ObjId, Object, OpenOptions, SaveOptions, StreamData, XrefEntry,
+    merge,
+};
 
 const FILES: &[&str] = &[
     "classic.pdf",
@@ -584,4 +587,197 @@ fn huge_object_is_written_directly() {
     let (entry, n) = big_entry(out);
     assert!(matches!(entry, XrefEntry::InUse { .. }), "{entry:?}");
     assert_eq!(n, 300_000);
+}
+
+// ---- a page's /Contents keeps only streams (D193) ----------------------------
+
+/// Classic-xref PDF from bodies (object i+1 = bodies[i]); object 1 is the catalog.
+fn build(bodies: &[&str]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", bodies.len() + 1).as_bytes(),
+    );
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<</Size {} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+            bodies.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+const OPS: &str = "0 0 m 10 10 l S";
+
+/// One page (object 3, with no `/Type`) whose `/Contents` is `contents`;
+/// object 4 is a dictionary, 5 a stream, 9 does not exist.
+fn contents_pdf(contents: &str) -> Vec<u8> {
+    let key = if contents.is_empty() {
+        String::new()
+    } else {
+        format!("/Contents {contents}")
+    };
+    let stream = format!("<</Length {}>>\nstream\n{OPS}\nendstream", OPS.len());
+    build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        &format!("<</Parent 2 0 R /MediaBox [0 0 100 100] {key}>>"),
+        "<</Foo /Bar>>",
+        &stream,
+    ])
+}
+
+/// Save with each of the forms, reopen strictly and return the page's
+/// `/Contents` as written plus its decoded content.
+fn saved_contents(data: Vec<u8>, opts: &SaveOptions) -> (Option<Object>, Vec<u8>) {
+    let out = open(data).save(opts).unwrap();
+    let doc = strict(out);
+    let pages = doc.pages().unwrap();
+    assert_eq!(pages.len(), 1);
+    (
+        pages[0].dict.get(b"Contents").cloned(),
+        doc.page_content(&pages[0]).unwrap(),
+    )
+}
+
+fn each_form() -> [SaveOptions; 3] {
+    [
+        SaveOptions::default(),
+        classic(),
+        SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        },
+    ]
+}
+
+fn assert_one_stream(c: Option<Object>) {
+    match c {
+        Some(Object::Array(a)) => {
+            assert_eq!(a.len(), 1, "{a:?}");
+            assert!(matches!(a[0], Object::Ref(_)), "{a:?}");
+        }
+        other => panic!("expected a one-element array, got {other:?}"),
+    }
+}
+
+#[test]
+fn contents_array_drops_missing_entry() {
+    for opts in each_form() {
+        let (c, content) = saved_contents(contents_pdf("[5 0 R 9 0 R]"), &opts);
+        assert_one_stream(c);
+        assert_eq!(content, format!("{OPS}\n").into_bytes());
+        let (c, _) = saved_contents(contents_pdf("[9 0 R 5 0 R]"), &opts);
+        assert_one_stream(c);
+    }
+}
+
+#[test]
+fn contents_array_of_only_missing_entries_is_removed() {
+    for opts in each_form() {
+        for form in ["[9 0 R]", "[9 0 R null 9 0 R]", "[null]"] {
+            let (c, content) = saved_contents(contents_pdf(form), &opts);
+            assert!(c.is_none(), "{form}: {c:?}");
+            assert!(content.is_empty());
+        }
+    }
+}
+
+#[test]
+fn contents_single_missing_or_non_stream_is_removed() {
+    for opts in each_form() {
+        for form in ["9 0 R", "4 0 R", "null", "42"] {
+            let (c, content) = saved_contents(contents_pdf(form), &opts);
+            assert!(c.is_none(), "{form}: {c:?}");
+            assert!(content.is_empty());
+        }
+    }
+}
+
+#[test]
+fn contents_array_drops_non_stream_entries() {
+    for opts in each_form() {
+        for form in [
+            "[4 0 R 5 0 R]",
+            "[5 0 R 4 0 R]",
+            "[5 0 R 42 (x) <</A 1>> [5 0 R]]",
+        ] {
+            let (c, content) = saved_contents(contents_pdf(form), &opts);
+            assert_one_stream(c);
+            assert_eq!(content, format!("{OPS}\n").into_bytes(), "{form}");
+        }
+    }
+}
+
+/// Streams are never dropped or reshaped: a valid `/Contents` is written as
+/// it was, as an array, a reference or an empty array.
+#[test]
+fn valid_contents_is_unchanged() {
+    for (form, array) in [("5 0 R", false), ("[5 0 R]", true), ("[5 0 R 5 0 R]", true)] {
+        let (c, _) = saved_contents(contents_pdf(form), &SaveOptions::default());
+        match (c, array) {
+            (Some(Object::Ref(_)), false) => {}
+            (Some(Object::Array(a)), true) => {
+                assert_eq!(a.len(), form.matches("5 0 R").count());
+            }
+            (other, _) => panic!("{form}: {other:?}"),
+        }
+    }
+    let (c, _) = saved_contents(contents_pdf("[]"), &SaveOptions::default());
+    assert!(matches!(c, Some(Object::Array(a)) if a.is_empty()));
+}
+
+/// Merge builds its own pages; the written `/Contents` still has no `null`.
+#[test]
+fn contents_through_merge_has_only_streams() {
+    for form in ["[5 0 R 9 0 R]", "[9 0 R]", "9 0 R", "[4 0 R 5 0 R]"] {
+        let d = open(contents_pdf(form));
+        let inputs = [
+            MergeInput {
+                doc: &d,
+                pages: None,
+            },
+            MergeInput {
+                doc: &d,
+                pages: None,
+            },
+        ];
+        let out = merge(&inputs).unwrap().save(&classic()).unwrap();
+        let doc = strict(out);
+        let pages = doc.pages().unwrap();
+        assert_eq!(pages.len(), 2, "{form}");
+        for p in &pages {
+            let valid = form.contains("5 0 R");
+            match p.dict.get(b"Contents") {
+                None => assert!(!valid, "{form}"),
+                Some(Object::Array(a)) => {
+                    assert!(valid, "{form}");
+                    assert_eq!(a.len(), 1, "{form}: {a:?}");
+                    assert!(
+                        matches!(doc.resolve(&a[0]).unwrap(), Object::Stream(_)),
+                        "{form}"
+                    );
+                }
+                Some(other) => panic!("{form}: {other:?}"),
+            }
+            let content = doc.page_content(p).unwrap();
+            assert_eq!(
+                content,
+                if form.contains("5 0 R") {
+                    format!("{OPS}\n").into_bytes()
+                } else {
+                    Vec::new()
+                }
+            );
+        }
+    }
 }

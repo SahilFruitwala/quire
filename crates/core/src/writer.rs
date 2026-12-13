@@ -6,7 +6,7 @@
 //! Output is deterministic: identical input and options give identical bytes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -209,6 +209,11 @@ impl Document {
             Some(io) => crate::images::matte_plan(self, &placements, io, images),
             None => crate::images::MattePlan::default(),
         };
+        // Page objects, by the page tree (a leaf may lack `/Type`).
+        let page_ids: BTreeSet<ObjId> = self
+            .page_tree()
+            .map(|t| t.pages.iter().map(|p| p.id).collect())
+            .unwrap_or_default();
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
@@ -317,8 +322,21 @@ impl Document {
                     Prepared::Plain(Cow::Owned(Object::Dict(d)))
                 }
                 other => {
-                    collect_refs(other, &mut refs);
-                    Prepared::Plain(Cow::Borrowed(other))
+                    // A page's `/Contents` keeps only streams (D193).
+                    let fixed = match other {
+                        Object::Dict(d) if page_ids.contains(&id) => self.stream_contents(d)?,
+                        _ => None,
+                    };
+                    match fixed {
+                        Some(d) => {
+                            collect_refs_dict(&d, &mut refs);
+                            Prepared::Plain(Cow::Owned(Object::Dict(d)))
+                        }
+                        None => {
+                            collect_refs(other, &mut refs);
+                            Prepared::Plain(Cow::Borrowed(other))
+                        }
+                    }
                 }
             };
             for r in refs {
@@ -537,6 +555,41 @@ impl Document {
         order.push(id);
         queue.push_back(id);
         Ok(())
+    }
+
+    /// The page dictionary `page` with a `/Contents` of only streams, or
+    /// `None` when it already is (D193). A reference to a missing, free or
+    /// non-stream object, a `null` and any other direct value are dropped
+    /// from an array; a single such value, or an array left empty by
+    /// dropping, removes the key (a page without `/Contents` is blank,
+    /// ISO 32000-1 §7.7.3.3). Qpdf rejects a non-stream in the array.
+    fn stream_contents(&self, page: &Dict) -> Result<Option<Dict>> {
+        let Some(contents) = page.get(b"Contents") else {
+            return Ok(None);
+        };
+        let kept = match self.resolve(contents)? {
+            Object::Stream(_) => return Ok(None),
+            Object::Array(a) => {
+                let mut kept = Vec::with_capacity(a.len());
+                for e in a {
+                    if matches!(self.resolve(e)?, Object::Stream(_)) {
+                        kept.push(e.clone());
+                    }
+                }
+                if kept.len() == a.len() {
+                    return Ok(None);
+                }
+                kept
+            }
+            _ => Vec::new(),
+        };
+        let mut d = page.clone();
+        if kept.is_empty() {
+            d.remove(b"Contents");
+        } else {
+            d.insert(Name::from("Contents"), Object::Array(kept));
+        }
+        Ok(Some(d))
     }
 
     /// Stream dictionary with a direct `/Length` and the bytes to write.
