@@ -19,6 +19,28 @@ pub fn is_delimiter(b: u8) -> bool {
     )
 }
 
+/// White space, then `<digits> <white space> <digits> <white space> obj` and a
+/// delimiter, white space or the end of the data: what follows an `endobj`
+/// when another object starts.
+fn header_follows(data: &[u8], mut at: usize) -> bool {
+    let skip = |at: &mut usize, f: fn(u8) -> bool| {
+        let from = *at;
+        while data.get(*at).is_some_and(|b| f(*b)) {
+            *at = at.saturating_add(1);
+        }
+        *at > from
+    };
+    skip(&mut at, is_whitespace)
+        && skip(&mut at, |b| b.is_ascii_digit())
+        && skip(&mut at, is_whitespace)
+        && skip(&mut at, |b| b.is_ascii_digit())
+        && skip(&mut at, is_whitespace)
+        && data.get(at..).is_some_and(|r| r.starts_with(b"obj"))
+        && data
+            .get(at.saturating_add(3))
+            .is_none_or(|b| !is_regular(*b))
+}
+
 /// Regular characters: everything that is neither white space nor a delimiter.
 pub fn is_regular(b: u8) -> bool {
     !is_whitespace(b) && !is_delimiter(b)
@@ -55,9 +77,11 @@ pub enum Token<'a> {
 pub struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
-    /// Where `endobj` was first seen inside a literal string, if it was
-    /// (D192: a string left open can run into the objects that follow).
-    endobj_in_string: Option<usize>,
+    /// Where a literal string ran into the next object, if one did: the
+    /// offset of the string's `(` (the outermost one) and the offset of the
+    /// first `endobj` inside it that an object header follows (D192: a string
+    /// left open can run into the objects that follow).
+    runs_into_next: Option<(usize, usize)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -65,7 +89,7 @@ impl<'a> Lexer<'a> {
         Lexer {
             data,
             pos: 0,
-            endobj_in_string: None,
+            runs_into_next: None,
         }
     }
 
@@ -78,10 +102,12 @@ impl<'a> Lexer<'a> {
     }
 
     /// Move the cursor; positions past the end are clamped to the end.
-    /// Where `endobj` was first seen inside a literal string since the last
-    /// call, clearing it.
-    pub fn take_endobj_in_string(&mut self) -> Option<usize> {
-        self.endobj_in_string.take()
+    /// Where a literal string first ran into the next object since the last
+    /// call, clearing it: `(string start, endobj offset)`. An `endobj` inside
+    /// a string counts only when white space and an object header
+    /// (`N G obj`) follow it.
+    pub fn take_runs_into_next(&mut self) -> Option<(usize, usize)> {
+        self.runs_into_next.take()
     }
 
     pub fn set_pos(&mut self, pos: usize) {
@@ -201,13 +227,13 @@ impl<'a> Lexer<'a> {
                     out.push(b'\n');
                 }
                 b'e' => {
-                    if self.endobj_in_string.is_none()
+                    if self.runs_into_next.is_none()
                         && self
                             .data
                             .get(self.pos..)
                             .is_some_and(|r| r.starts_with(b"ndobj"))
                     {
-                        self.endobj_in_string = Some(self.pos.saturating_sub(1));
+                        self.note_endobj_in_string(start);
                     }
                     out.push(b);
                 }
@@ -218,6 +244,20 @@ impl<'a> Lexer<'a> {
             bytes: out,
             hex: false,
         })
+    }
+
+    /// The cursor is at `ndobj`, just past an `e` inside the literal string
+    /// that starts at `start`. Remember the string if this `endobj` is a
+    /// keyword followed by an object header: the next object, swallowed.
+    fn note_endobj_in_string(&mut self, start: usize) {
+        let at = self.pos.saturating_sub(1);
+        let keyword = at
+            .checked_sub(1)
+            .and_then(|i| self.byte_at(i))
+            .is_none_or(|b| !is_regular(b));
+        if keyword && header_follows(self.data, at.saturating_add(b"endobj".len())) {
+            self.runs_into_next = Some((start, at));
+        }
     }
 
     fn lex_escape(&mut self, out: &mut Vec<u8>) {
