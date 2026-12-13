@@ -510,3 +510,78 @@ fn compress_keeps_nearly_incompressible_flate_streams() {
     let page = d.page_tree().unwrap().pages[0].clone();
     assert_eq!(d.page_content(&page).unwrap(), [&plain[..], b"\n"].concat());
 }
+
+/// A one-page file whose catalog's `/Big` is a dictionary holding `zeros`
+/// zero integers (2 bytes each as written).
+fn with_big_object(zeros: usize) -> Document {
+    let body = "0 ".repeat(zeros);
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R /Big 4 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 10 10]>>".to_string(),
+        format!("<</Nums [{body}] /Tail (end)>>"),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size 5 /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    open(pdf)
+}
+
+/// The saved `/Big` object: its xref entry and the length of its `/Nums`.
+fn big_entry(out: Vec<u8>) -> (XrefEntry, usize) {
+    let back = open(out);
+    let cat = back.catalog().unwrap();
+    let Some(Object::Ref(id)) = cat.get(b"Big") else {
+        panic!("no /Big reference")
+    };
+    let entry = back.xref().entries[&id.num];
+    let big = back.get(*id).unwrap().as_dict().unwrap();
+    let Some(Object::Array(nums)) = big.get(b"Nums") else {
+        panic!("no /Nums")
+    };
+    assert!(matches!(big.get(b"Tail"), Some(Object::String(s)) if s.bytes == b"end"));
+    (entry, nums.len())
+}
+
+fn has_run_of_zeros(out: &[u8]) -> bool {
+    let run = b"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+    out.windows(run.len()).any(|w| w == run)
+}
+
+/// An object over 64 KiB, up to 512 KiB, gets an object stream of its own
+/// (D191) rather than being written directly.
+#[test]
+fn large_object_gets_its_own_object_stream() {
+    let out = with_big_object(50_000)
+        .save(&SaveOptions::default())
+        .unwrap(); // ~100 KB
+    assert!(out.len() < 10_000, "{} bytes", out.len());
+    assert!(!has_run_of_zeros(&out), "written directly");
+    let (entry, n) = big_entry(out);
+    assert!(matches!(entry, XrefEntry::Compressed { index: 0, .. }));
+    assert_eq!(n, 50_000);
+}
+
+/// Over 512 KiB it is still written directly.
+#[test]
+fn huge_object_is_written_directly() {
+    let out = with_big_object(300_000)
+        .save(&SaveOptions::default())
+        .unwrap(); // ~600 KB
+    assert!(out.len() > 600_000, "{} bytes", out.len());
+    assert!(has_run_of_zeros(&out));
+    let (entry, n) = big_entry(out);
+    assert!(matches!(entry, XrefEntry::InUse { .. }), "{entry:?}");
+    assert_eq!(n, 300_000);
+}
