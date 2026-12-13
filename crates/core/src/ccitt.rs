@@ -669,6 +669,80 @@ pub(crate) fn decode(data: &[u8], p: &FaxParams) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// [`decode`], and the bytes it used: the rows' data, an EOFB (two EOLs)
+/// after it if there is one, and the padding to the next byte. JBIG2
+/// halftone regions put several MMR bitmaps one after the other. A copy of
+/// `decode` rather than a change to it, so that the core WASM, which has no
+/// JBIG2, stays as it was (D197); the test `counted_decode_matches` keeps
+/// the two together.
+#[cfg(feature = "jbig2")]
+pub(crate) fn decode_counted(data: &[u8], p: &FaxParams) -> Option<(Vec<u8>, usize)> {
+    let w = p.columns;
+    let stride = w.checked_add(7)? / 8;
+    if w == 0 || w > 1 << 20 {
+        return None;
+    }
+    // White is 1 unless /BlackIs1.
+    let (white, ink) = if p.black_is_1 {
+        (0x00u8, 0xFFu8)
+    } else {
+        (0xFF, 0x00)
+    };
+    let mut out = vec![white; stride.checked_mul(p.rows)?];
+    let tables = [run_table(false), run_table(true)];
+    let mut r = Reader { data, pos: 0 };
+    let mut refc: Vec<usize> = vec![w, w];
+    let mut cur: Vec<usize> = Vec::new();
+    let mut ended = false;
+    for row in out.chunks_exact_mut(stride) {
+        if r.done() {
+            break;
+        }
+        let eol = r.eol();
+        if eol && r.peek(12) == 1 {
+            // A second EOL: EOFB (Group 4) or RTC (Group 3).
+            ended = true;
+            r.skip(12);
+            break;
+        }
+        if p.byte_align && !eol {
+            r.align();
+        }
+        let two_d = match p.k {
+            k if k < 0 => true,
+            0 => false,
+            _ => {
+                let tag = r.peek(1) == 0;
+                r.skip(1);
+                tag
+            }
+        };
+        cur.clear();
+        let ok = if two_d {
+            row_2d(&mut r, &tables, w, &refc, &mut cur)
+        } else {
+            row_1d(&mut r, &tables, w, &mut cur)
+        };
+        if ok.is_none() {
+            break;
+        }
+        // Black runs lie between change pairs: [c0, c1), [c2, c3), …
+        let ends = cur.iter().copied().chain([w, w]);
+        let mut it = ends;
+        while let (Some(a), Some(b)) = (it.next(), it.next()) {
+            fill(row, a.min(w), b.min(w), ink);
+        }
+        cur.push(w);
+        cur.push(w);
+        std::mem::swap(&mut refc, &mut cur);
+    }
+    if !ended && r.eol() && r.peek(12) == 1 {
+        r.skip(12);
+    }
+    r.align();
+    Some((out, (r.pos / 8).min(data.len())))
+}
+
 /// Set samples `a..b` of a packed row to `ink`'s bit.
 fn fill(row: &mut [u8], a: usize, b: usize, ink: u8) {
     let mut x = a;
@@ -694,6 +768,50 @@ fn fill(row: &mut [u8], a: usize, b: usize, ink: u8) {
 )]
 mod tests {
     use super::*;
+
+    /// `decode_counted` is `decode` and the bytes used: the same rows on
+    /// images and on damaged data, and the length of the whole stream, its
+    /// EOFB and padding, when that is all there is.
+    #[cfg(feature = "jbig2")]
+    #[test]
+    fn counted_decode_matches() {
+        let mut seed = 0x1357_9BDF_2468_ACE1u64;
+        for (w, h) in [(1, 1), (9, 5), (64, 7), (200, 40), (1728, 6)] {
+            let img = random_image(&mut seed, w, h);
+            let coded = encode_g4(&img, w, h).unwrap();
+            let p = FaxParams {
+                k: -1,
+                columns: w,
+                rows: h,
+                byte_align: false,
+                black_is_1: true,
+            };
+            let (rows, used) = decode_counted(&coded, &p).unwrap();
+            assert_eq!(Some(rows), decode(&coded, &p), "{w}x{h}");
+            assert_eq!(used, coded.len(), "{w}x{h}");
+            // Something after it: not used.
+            let mut more = coded.clone();
+            more.extend([0xAA, 0x55]);
+            assert_eq!(decode_counted(&more, &p).unwrap().1, coded.len());
+            // Without the EOFB (three bytes cover it and its padding).
+            let cut = &coded[..coded.len() - 3];
+            let (rows, used) = decode_counted(cut, &p).unwrap();
+            assert_eq!(Some(rows), decode(cut, &p));
+            assert!(used <= cut.len());
+            // Damaged data.
+            for _ in 0..50 {
+                let mut bad = coded.clone();
+                let n = seed as usize % bad.len();
+                bad[n] ^= (seed >> 9) as u8 | 1;
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let (rows, used) = decode_counted(&bad, &p).unwrap();
+                assert_eq!(Some(rows), decode(&bad, &p));
+                assert!(used <= bad.len());
+            }
+        }
+    }
 
     /// Random bilevel rows: runs of mixed lengths, rows sometimes copied
     /// from the one above.
