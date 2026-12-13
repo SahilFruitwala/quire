@@ -877,11 +877,16 @@ impl Sink for Vec<u8> {
 
 /// Stream data at least this long is referenced, not copied, until emitted.
 const BORROW_MIN: usize = 4096;
-/// Decoded size at which an object stream is closed, and the largest object
-/// packed into one; larger objects are written directly (well under the
+/// Decoded size at which a shared object stream is closed (well under the
 /// readers' per-stream decode limits).
 const OBJSTM_MAX_BYTES: usize = 256 * 1024;
+/// The largest object that shares an object stream; a larger one gets a
+/// stream of its own (see `OBJSTM_MAX_LONE`).
 const OBJSTM_MAX_OBJECT: usize = 64 * 1024;
+/// The largest object given an object stream of its own: half the 1 MiB
+/// tightest per-stream decode limit the writer is tested against, so such a
+/// stream still decodes under it. Larger objects are written directly.
+const OBJSTM_MAX_LONE: usize = 512 * 1024;
 /// Hex digits of the `/ID` hash.
 const ID_HEX: usize = 32;
 
@@ -1110,8 +1115,9 @@ impl<'a> Writer<'a> {
         map: Option<&Renum>,
         best: Option<u8>,
     ) {
-        // Each object serialized once; an object too large to share a stream
-        // is written directly, and a stream is closed at `per` objects or
+        // Each object serialized once. An object too large to share a stream
+        // gets a stream of its own up to OBJSTM_MAX_LONE and is written
+        // directly beyond that; a shared stream is closed at `per` objects or
         // OBJSTM_MAX_BYTES, so no object stream decodes past what a reader
         // with tight limits accepts.
         let mut chunks: Vec<Vec<(u32, Vec<u8>)>> = Vec::new();
@@ -1124,8 +1130,12 @@ impl<'a> Writer<'a> {
                     let mut bytes = Vec::new();
                     write_obj(&mut bytes, &o, map);
                     bytes.push(b'\n');
-                    if bytes.len() > OBJSTM_MAX_OBJECT {
+                    if bytes.len() > OBJSTM_MAX_LONE {
                         self.write_indirect(num, Prepared::Plain(o), map);
+                        continue;
+                    }
+                    if bytes.len() > OBJSTM_MAX_OBJECT {
+                        chunks.push(vec![(num, bytes)]);
                         continue;
                     }
                     if !cur.is_empty()
