@@ -115,6 +115,10 @@ pub(crate) trait Backend {
     ) -> Result<()>;
     /// Start a transparency group.
     fn begin_group(&mut self, st: &State, isolated: bool);
+    /// The group just begun is a knockout group (`/K true`, D196): a
+    /// backend that can say so writes it out, so the objects in it, drawn
+    /// as they are, knock each other out where the page is read again.
+    fn knockout_group(&mut self) {}
     /// Finish the innermost group and draw it.
     fn end_group(
         &mut self,
@@ -434,6 +438,10 @@ impl<B: Backend> Device for VectorDevice<B> {
         let (b, st) = self.split();
         b.begin_group(&st, isolated);
         true
+    }
+
+    fn knockout_group(&mut self) {
+        self.b.knockout_group();
     }
 
     fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
