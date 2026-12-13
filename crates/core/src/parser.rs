@@ -27,6 +27,9 @@ pub struct Parser<'a, 'd> {
     lex: Lexer<'a>,
     limits: &'d Limits,
     diag: &'d mut Diagnostics,
+    /// Reading a body that was cut short on purpose (D192): a key left
+    /// without a value at the end of the data is dropped, not set to null.
+    cut: bool,
 }
 
 impl<'a, 'd> Parser<'a, 'd> {
@@ -35,6 +38,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             lex: Lexer::new(data),
             limits,
             diag,
+            cut: false,
         }
     }
 
@@ -215,7 +219,9 @@ impl<'a, 'd> Parser<'a, 'd> {
                         start,
                         "dictionary not closed",
                     )?;
-                    insert(self, &mut dict, key, Object::Null, value_at)?;
+                    if !self.cut {
+                        insert(self, &mut dict, key, Object::Null, value_at)?;
+                    }
                     break;
                 }
                 Item::ArrayClose => {
@@ -275,6 +281,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     ) -> Result<(ObjId, Object)> {
         self.set_pos(offset);
         let id = self.parse_obj_header()?;
+        self.lex.take_runs_into_next();
         let obj_at = self.pos();
         let mut obj = match self.parse_item(0)? {
             Item::Obj(obj) => obj,
@@ -297,6 +304,35 @@ impl<'a, 'd> Parser<'a, 'd> {
         };
 
         let after = self.pos();
+        // A string left open can carry the body past its own `endobj` into
+        // the objects that follow (D192). Only a literal string can hold an
+        // `endobj` the parser didn't stop at, and the lexer notes the string
+        // when one has an object header after it, so nothing is searched
+        // here. Stream data starts after `after` and is not looked at.
+        if let Some((string_at, endobj_at)) = self.lex.take_runs_into_next()
+            && string_at >= obj_at
+        {
+            let err =
+                || Error::syntax("indirect object runs into the next object", endobj_at).in_obj(id);
+            if self.diag.is_strict() {
+                return Err(err());
+            }
+            // Keep what came before the string and drop the rest; with
+            // nothing before it, the object is unreadable.
+            let Some(kept) = self.parse_cut(obj_at, string_at)? else {
+                return Err(err());
+            };
+            self.stream_warn(
+                id,
+                WarningCode::UnterminatedString,
+                string_at,
+                format!(
+                    "indirect object runs into the next object; kept what came before the string at byte {string_at}"
+                ),
+            )?;
+            self.lex.set_pos(endobj_at.saturating_add(b"endobj".len()));
+            return Ok((id, kept));
+        }
         match self.lex.next_token(self.diag)? {
             Token::Keyword(b"endobj") => {}
             Token::Keyword(b"stream") => {
@@ -313,6 +349,24 @@ impl<'a, 'd> Parser<'a, 'd> {
             }
         }
         Ok((id, obj))
+    }
+
+    /// Parse the body at `obj_at` again as if the data ended at `end`: what
+    /// is open is closed (with warnings) and a key without a value is
+    /// dropped. `None` if there is no value before `end`. The cursor is left
+    /// where it was.
+    fn parse_cut(&mut self, obj_at: usize, end: usize) -> Result<Option<Object>> {
+        let data = self.lex.data();
+        let whole = std::mem::replace(&mut self.lex, Lexer::new(data.get(..end).unwrap_or(data)));
+        self.lex.set_pos(obj_at);
+        self.cut = true;
+        let item = self.parse_item(0);
+        self.cut = false;
+        self.lex = whole;
+        Ok(match item? {
+            Item::Obj(obj) => Some(obj),
+            _ => None,
+        })
     }
 
     fn parse_obj_header(&mut self) -> Result<ObjId> {
@@ -664,5 +718,174 @@ mod tests {
         .parse_indirect(0, &mut |_| None)
         .unwrap_err();
         assert_eq!(err.code, Some(WarningCode::BadLength));
+    }
+
+    /// The shape of tier-C 0000459: a `(` that is never closed swallows the
+    /// following objects (D192). What came before the string is kept.
+    #[test]
+    fn unclosed_string_running_into_next_object_keeps_what_came_before() {
+        let src = b"1 0 obj\r\n<<\r\n/Creator (Developer 2000)\r\n/CreatorDate (\r\n\
+/Author (Oracle Reports)\r\n>>\r\nendobj\r\n5 0 obj\r\n<</Length 6 0 R>>\r\nstream\r\nq Q\r\n\
+endstream\r\nendobj\r\n6 0 obj\r\n(x)\r\nendobj\r\n7 0 obj\r\n[1 2)\r\nendobj\r\n";
+        let (id, o, diag) = indirect(src);
+        assert_eq!(id, ObjId::new(1, 0));
+        let d = o.as_dict().unwrap();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(
+            d.get(b"Creator"),
+            Some(&Object::String(PdfString {
+                bytes: b"Developer 2000".to_vec(),
+                hex: false
+            }))
+        );
+        // The warning says where the string starts; the dictionary is closed
+        // with its own warning, not an error.
+        let string_at = src.windows(5).position(|w| w == b"Date ").unwrap() + 5;
+        assert_eq!(src[string_at], b'(');
+        let ours: Vec<_> = diag
+            .warnings()
+            .iter()
+            .filter(|w| w.msg.contains("runs into the next object"))
+            .collect();
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0].code, WarningCode::UnterminatedString);
+        assert_eq!(ours[0].obj, Some(ObjId::new(1, 0)));
+        assert_eq!(ours[0].offset, Some(string_at as u64));
+        assert!(diag.counts().contains_key(&WarningCode::UnterminatedDict));
+    }
+
+    #[test]
+    fn running_into_next_object_cuts_at_the_string_that_did_it() {
+        // The warning's offset is the `(` of the open string, not an earlier
+        // string that merely contains the word `endobj`.
+        let src = b"1 0 obj <</A 1 /B (see endobj) /C (a (b) endobj
+2 0 obj <</D 1>> endobj";
+        let (_, o, diag) = indirect(src);
+        let d = o.as_dict().unwrap();
+        assert_eq!(d.len(), 2);
+        assert!(d.get(b"A").is_some() && d.get(b"B").is_some());
+        let w = diag
+            .warnings()
+            .iter()
+            .find(|w| w.msg.contains("runs into the next object"))
+            .unwrap();
+        assert_eq!(
+            w.offset,
+            Some(src.windows(4).position(|w| w == b"(a (").unwrap() as u64)
+        );
+    }
+
+    #[test]
+    fn running_into_next_object_when_the_broken_string_is_the_first_value() {
+        // Nothing before it to keep: an empty dictionary (tier-C 0000749).
+        let src = b"6 0 obj <</Lang(x-unkn\x01 /Metadata 3 0 R /Type/Catalog>> endobj\n7 0 obj <</A 1>> endobj";
+        let (id, o, diag) = indirect(src);
+        assert_eq!(id, ObjId::new(6, 0));
+        assert_eq!(o.as_dict().map(Dict::len), Some(0));
+        assert!(
+            diag.warnings()
+                .iter()
+                .any(|w| w.msg.contains("runs into the next object"))
+        );
+    }
+
+    #[test]
+    fn running_into_next_object_inside_an_array_keeps_the_array_so_far() {
+        let src = b"1 0 obj <</A 1 /B [1 (oops /C 2>> endobj\n2 0 obj <</D 1>> endobj";
+        let (_, o, diag) = indirect(src);
+        let d = o.as_dict().unwrap();
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d.get(b"A"), Some(&Object::Integer(1)));
+        assert_eq!(d.get(b"B"), Some(&Object::Array(vec![Object::Integer(1)])));
+        assert!(d.get(b"C").is_none());
+        assert!(diag.counts().contains_key(&WarningCode::UnterminatedArray));
+    }
+
+    #[test]
+    fn running_into_next_object_drops_a_key_left_without_a_value() {
+        let src = b"1 0 obj <</A 1 /B (oops endobj\n2 0 obj <</D 1>> endobj";
+        let (_, o, _) = indirect(src);
+        let d = o.as_dict().unwrap();
+        assert_eq!(d.len(), 1);
+        assert!(d.get(b"B").is_none(), "no /B null");
+    }
+
+    #[test]
+    fn running_into_next_object_with_nothing_before_is_an_error() {
+        // The body is the string itself.
+        let limits = Limits::default();
+        let mut diag = Diagnostics::default();
+        let err = Parser::new(b"1 0 obj (a endobj\n2 0 obj (b) endobj", &limits, &mut diag)
+            .parse_indirect(0, &mut |_| None)
+            .unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::Syntax);
+        assert!(err.code.is_none(), "recoverable in lenient mode");
+        assert_eq!(err.obj, Some(ObjId::new(1, 0)));
+        assert_eq!(err.message(), "indirect object runs into the next object");
+        assert_eq!(err.offset, Some(11));
+    }
+
+    #[test]
+    fn running_into_next_object_keeps_only_the_dictionary_of_a_stream() {
+        let src =
+            b"1 0 obj <</Length 4 /T (a endobj\n2 0 obj\n<</D 1>> stream\nabcd\nendstream endobj";
+        let (_, o, _) = indirect(src);
+        let d = o.as_dict().expect("a dictionary, not a stream");
+        assert_eq!(d.get(b"Length"), Some(&Object::Integer(4)));
+        assert!(d.get(b"T").is_none());
+    }
+
+    #[test]
+    fn running_into_next_object_is_an_error_in_strict_mode() {
+        let src = b"1 0 obj <</A 1 /B (oops endobj\n2 0 obj <</D 1>> endobj )>>";
+        let limits = Limits::default();
+        let mut diag = Diagnostics::new(true, 100);
+        let err = Parser::new(src, &limits, &mut diag)
+            .parse_indirect(0, &mut |_| None)
+            .unwrap_err();
+        assert_eq!(err.obj, Some(ObjId::new(1, 0)));
+        assert_eq!(err.message(), "indirect object runs into the next object");
+        let at = src.windows(6).position(|w| w == b"endobj").unwrap();
+        assert_eq!(err.offset, Some(at as u64));
+    }
+
+    #[test]
+    fn endobj_text_without_a_header_is_fine() {
+        // In a string, followed by something that is not `N G obj`.
+        for body in [
+            &b"(see endobj and more)"[..],
+            b"(endobj 5 0)",
+            b"(endobj 5 0 object)",
+            b"(endobj 5 0 obj1)",
+            b"(endobj\r\n)",
+            b"(xendobj 5 0 obj)",
+        ] {
+            let mut src = b"1 0 obj <</T ".to_vec();
+            src.extend_from_slice(body);
+            src.extend_from_slice(b">> endobj");
+            let (id, o, diag) = indirect(&src);
+            assert_eq!(id, ObjId::new(1, 0));
+            assert!(matches!(o, Object::Dict(_)), "{body:?}");
+            assert!(diag.warnings().is_empty(), "{body:?}");
+        }
+        // The end of the data after `obj` counts as the end of the header.
+        let limits = Limits::default();
+        let mut diag = Diagnostics::default();
+        let err = Parser::new(b"1 0 obj (a endobj 2 0 obj", &limits, &mut diag)
+            .parse_indirect(0, &mut |_| None);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn stream_data_is_not_scanned_for_a_next_object() {
+        let src = b"1 0 obj <</Length 21>> stream\nendobj 5 0 obj (abc) \nendstream endobj\n";
+        let (_, o, diag) = indirect(src);
+        let Object::Stream(s) = o else { panic!() };
+        assert!(matches!(s.data, StreamData::Raw { len: 21, .. }));
+        assert!(diag.warnings().is_empty());
+        // Same with a /Length that is wrong, so the parser scans for endstream.
+        let src = b"1 0 obj <</Length 3>> stream\nendobj 5 0 obj (abc) \nendstream endobj\n";
+        let (_, o, _) = indirect(src);
+        assert!(matches!(o, Object::Stream(_)));
     }
 }
