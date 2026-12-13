@@ -2943,6 +2943,10 @@ Decided 2026-12-13. Follows D111 and D159, which left these three paths of `imag
   | 0000100 | RGB, 1654 × 2340 | 1,341.1M | 589.8M | 1,857.9M | 1,106.6M |
 
   0000932's `memset` went from 99.2M to 17.1M (none left from `load`) and `add_bits` is 266M → about 70M.
-- **Result:** TODO (bench)
+- **Result** (quire-bench `render-quire.mjs`, WASM with the codecs module, tier C at 1.5×, pages 1–3, median of 3, one job, master and this build interleaved in one run against MuPDF 1.28.6):
+  - Tier C, pages with images: 1.065× → **0.976×** MuPDF's total time (53.1 → 48.7 s; MuPDF 49.8 s). All of tier C 1.037× → 0.961×. Pages without images are unchanged (0.870× → 0.868×).
+  - By the files' image filters: CCITT 1.42× → 1.03×, JBIG2 1.57× → 1.28× (0000215 460 → 333 ms against MuPDF's 296; the rest of it is the JBIG2 generic-region decoder), DCT 1.09× → 1.03×, JPX 0.68× → 0.66×.
+  - Stencil-heavy 0000725 305 → 99 ms (MuPDF 156); scan 0000932 207 → 124 ms (MuPDF 80).
+  - So the 1.03× the handoff put on codec decode cost was mostly 1-bit scans and stencils and 8-bit RGB loading, which don't involve the codecs module.
 - **Size:** WASM core 2,569,973 → 2,574,729 bytes (+4,756, binaryen 125 for both), 46,711 under D130's limit of 2,621,440. The codecs module is unchanged at 421,276.
 - **Not done:** the finishing loop still appends each block's four bytes with `extend_from_slice`; `add_bits` still adds into `u64` sums per row (a narrower accumulator over a band's rows would be cheaper again); the stencil path for data cut short.
