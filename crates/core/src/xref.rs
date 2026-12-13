@@ -492,6 +492,7 @@ fn find_from(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 }
 
 /// Rebuild the xref by scanning for `N G obj` (Annex C.2, checklist section I).
+#[inline(never)] // D195: out of line, cold on a first call
 pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
     let x = scan(data, limits, true)?;
     let root_found = x.root().is_some_and(|r| x.entries.contains_key(&r.num));
@@ -505,6 +506,7 @@ pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
 
 /// The rebuild scan. `skip_streams` jumps over stream bodies so object
 /// headers inside them are not picked up.
+#[inline(never)] // D195: out of line, cold on a first call
 fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
     // Scanning damaged bytes produces noise; recovered problems are summarised
     // by the single `xref-reconstructed` warning the caller already emitted.

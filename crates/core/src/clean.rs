@@ -102,6 +102,7 @@ enum Loc {
 
 /// Plan a clean save. `trim` rounds the rewritten content as D133 does.
 /// `gray` converts the rewritten content's colours (D146).
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
     let mut plan = Plan::default();
     let Ok(pages) = doc.pages() else {

@@ -7,16 +7,25 @@
 //!
 //! Decoded: page information, end of stripe and end of page; generic
 //! regions, MMR-coded (T.6, through [`crate::ccitt::decode`]) or
-//! arithmetic-coded with templates 0–3 and typical prediction; symbol
-//! dictionaries and text regions, arithmetic-coded, with refinement and
-//! aggregate symbols. Huffman-coded dictionaries and text regions, pattern
-//! dictionaries, halftone regions, refinement regions and intermediate
-//! regions aren't decoded yet: data using them gives `None`, as data that
-//! is damaged does.
+//! arithmetic-coded with templates 0–3 and typical prediction; generic
+//! refinement regions (templates 0 and 1, typical prediction) over the page
+//! or over an intermediate region; symbol dictionaries (which may reuse an
+//! earlier dictionary's contexts) and text regions, arithmetic-coded, with
+//! refinement and aggregate symbols; pattern dictionaries and halftone
+//! regions, MMR- or arithmetic-coded; intermediate generic, text and
+//! halftone regions, kept for refinement regions to use instead of being
+//! drawn; Huffman-coded symbol dictionaries and text regions, with the
+//! standard tables and custom table segments (`huffman`, D198; a Huffman
+//! text region with refinement or custom tables isn't, see
+//! `huff_text_extras_enabled`). The
+//! extended generic template (EXTTEMPLATE, see `ext_template_enabled`)
+//! isn't decoded: data using it gives `None`, as data that is damaged does.
 
 use std::rc::Rc;
 
 use crate::codecs::Bilevel;
+
+mod huffman;
 
 /// Most pixels in any one bitmap: 2²⁸, the renderer's image limit.
 const MAX_PIXELS: usize = 1 << 28;
@@ -142,6 +151,19 @@ impl Bitmap {
             self.data
                 .copy_within(src..src.saturating_add(s), to.saturating_mul(s));
         }
+    }
+
+    /// The `w` columns from column `x`, as a bitmap of their own.
+    fn crop(&self, x: usize, w: usize) -> Option<Bitmap> {
+        let mut out = Bitmap::new(w, self.h, 0)?;
+        for y in 0..self.h {
+            for i in 0..w {
+                if self.get(x.saturating_add(i) as i64, y as i64) != 0 {
+                    out.set(i, y, 1);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Grow to `h` rows of `fill` (pages of unknown height).
@@ -481,14 +503,71 @@ fn int_cx() -> Vec<Cx> {
 // Generic regions (T.88 §6.2)
 
 /// Adaptive template pixels, (x, y) each.
-type At = [(i8, i8); 4];
+///
+/// 16 bits, not 8: a pattern dictionary's first one is (−width, 0), and a
+/// pattern can be 255 pixels wide.
+type At = [(i16, i16); 4];
 
-struct GenericParams {
+struct GenericParams<'a> {
     w: usize,
     h: usize,
     template: u8,
     tpgdon: bool,
     at: At,
+    /// Pixels not coded and taken as 0 (USESKIP and SKIP, §6.2.5.7), for
+    /// halftone regions.
+    skip: Option<&'a Bitmap>,
+    /// The extended template's twelve adaptive pixels (EXTTEMPLATE): with
+    /// `at` unused, template 0 is made of these and four fixed pixels.
+    ext: Option<&'a [(i16, i16); 12]>,
+}
+
+/// The extended template's fixed pixels: the left neighbour and the three
+/// above, which the twelve adaptive pixels leave out of the sixteen of
+/// template 0 (their nominal places are the other twelve).
+const EXT_FIXED: [(i64, i64); 4] = [(-1, 0), (-1, -1), (0, -1), (1, -1)];
+
+/// Whether the extended generic template (EXTTEMPLATE) is drawn: **never**
+/// outside the tests. Its twelve adaptive pixels and the four fixed ones
+/// are written from memory of the amendment to T.88, and no reference
+/// decoder (MuPDF, pdf.js, poppler) reads such a stream, so nothing
+/// confirms the layout and a wrong one would draw wrong pixels without
+/// notice. The code stays, with a round-trip test that turns this on
+/// (`features.rs`), for the day a decoder or the text confirms it; until
+/// then a region using it gives no image.
+#[cfg(not(test))]
+const fn ext_template_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXT_TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn ext_template_enabled() -> bool {
+    EXT_TEMPLATE.with(std::cell::Cell::get)
+}
+
+/// Whether a Huffman-coded text region may use refinement or custom tables
+/// (D198). Off outside tests: no reference decoder (MuPDF, pdf.js, poppler)
+/// confirmed what these vectors decode to, so the data gives no image, as
+/// EXTTEMPLATE's does, rather than pixels that may be wrong. The code and
+/// its round trips stay for when a reference can check them.
+#[cfg(not(test))]
+const fn huff_text_extras_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HUFF_TEXT_EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn huff_text_extras_enabled() -> bool {
+    HUFF_TEXT_EXTRAS.with(std::cell::Cell::get)
 }
 
 /// Contexts for a generic region with `template`.
@@ -519,6 +598,7 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
     };
     let at = p.at.map(|(x, y)| (i64::from(x), i64::from(y)));
     let [a0, a1, a2, a3] = at;
+    let skip = p.skip;
     let mut ltp = 0u32;
     for y in 0..p.h {
         if mq.exhausted() {
@@ -534,11 +614,33 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
                 continue;
             }
         }
-        if p.template == 0 && p.at == NOMINAL_AT {
+        if p.template == 0 && p.at == NOMINAL_AT && skip.is_none() && p.ext.is_none() {
             row_t0(mq, cx, &mut bm, y);
             continue;
         }
         let g = |bm: &Bitmap, x: i64, dy: i64| bm.get(x, yi.saturating_add(dy));
+        if let Some(ext) = p.ext {
+            for x in 0..p.w {
+                if x % 64 == 0 && mq.exhausted() {
+                    break;
+                }
+                let xi = x as i64;
+                let mut c = 0u32;
+                let adaptive = ext.iter().map(|&(a, b)| (i64::from(a), i64::from(b)));
+                for (i, (ox, oy)) in EXT_FIXED.iter().copied().chain(adaptive).enumerate() {
+                    c |= g(&bm, xi + ox, oy) << i;
+                }
+                let b = if skip.is_some_and(|s| s.get(xi, yi) != 0) {
+                    0
+                } else {
+                    cx.get_mut(c as usize).map_or(0, |c| mq.bit(c))
+                };
+                if b != 0 {
+                    bm.set(x, y, 1);
+                }
+            }
+            continue;
+        }
         match p.template {
             0 => {
                 let mut l1 = g(&bm, 1, -2) | (g(&bm, 0, -2) << 1);
@@ -556,7 +658,11 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
                         | (g(&bm, xi + a2.0, a2.1) << 11)
                         | (l1 << 12)
                         | (g(&bm, xi + a3.0, a3.1) << 15);
-                    let b = cx.get_mut(c as usize).map_or(0, |c| mq.bit(c));
+                    let b = if skip.is_some_and(|s| s.get(xi, yi) != 0) {
+                        0
+                    } else {
+                        cx.get_mut(c as usize).map_or(0, |c| mq.bit(c))
+                    };
                     if b != 0 {
                         bm.set(x, y, 1);
                     }
@@ -575,7 +681,11 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
                     }
                     let xi = x as i64;
                     let c = l3 | (g(&bm, xi + a0.0, a0.1) << 3) | (l2 << 4) | (l1 << 9);
-                    let b = cx.get_mut(c as usize).map_or(0, |c| mq.bit(c));
+                    let b = if skip.is_some_and(|s| s.get(xi, yi) != 0) {
+                        0
+                    } else {
+                        cx.get_mut(c as usize).map_or(0, |c| mq.bit(c))
+                    };
                     if b != 0 {
                         bm.set(x, y, 1);
                     }
@@ -594,7 +704,11 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
                     }
                     let xi = x as i64;
                     let c = l3 | (g(&bm, xi + a0.0, a0.1) << 2) | (l2 << 3) | (l1 << 7);
-                    let b = cx.get_mut(c as usize).map_or(0, |c| mq.bit(c));
+                    let b = if skip.is_some_and(|s| s.get(xi, yi) != 0) {
+                        0
+                    } else {
+                        cx.get_mut(c as usize).map_or(0, |c| mq.bit(c))
+                    };
                     if b != 0 {
                         bm.set(x, y, 1);
                     }
@@ -612,7 +726,11 @@ fn generic(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams, work: &mut u64) ->
                     }
                     let xi = x as i64;
                     let c = l2 | (g(&bm, xi + a0.0, a0.1) << 4) | (l1 << 5);
-                    let b = cx.get_mut(c as usize).map_or(0, |c| mq.bit(c));
+                    let b = if skip.is_some_and(|s| s.get(xi, yi) != 0) {
+                        0
+                    } else {
+                        cx.get_mut(c as usize).map_or(0, |c| mq.bit(c))
+                    };
                     if b != 0 {
                         bm.set(x, y, 1);
                     }
@@ -683,6 +801,12 @@ fn row_t0(mq: &mut Mq<'_>, cx: &mut [Cx], bm: &mut Bitmap, y: usize) {
 
 /// MMR generic region decoding (§6.2.6): T.6 with 1 for black.
 fn generic_mmr(data: &[u8], w: usize, h: usize, work: &mut u64) -> Option<Bitmap> {
+    generic_mmr_counted(data, w, h, work).map(|(bm, _)| bm)
+}
+
+/// [`generic_mmr`], and the bytes of `data` the bitmap used (its codes, an
+/// EOFB if there is one, and the padding to a byte).
+fn generic_mmr_counted(data: &[u8], w: usize, h: usize, work: &mut u64) -> Option<(Bitmap, usize)> {
     if area(w, h) > MAX_PIXELS {
         return None;
     }
@@ -694,17 +818,20 @@ fn generic_mmr(data: &[u8], w: usize, h: usize, work: &mut u64) -> Option<Bitmap
         byte_align: false,
         black_is_1: true,
     };
-    let data = if w == 0 || h == 0 {
-        Vec::new()
+    let (data, used) = if w == 0 || h == 0 {
+        (Vec::new(), 0)
     } else {
-        crate::ccitt::decode(data, &params)?
+        crate::ccitt::decode_counted(data, &params)?
     };
-    Some(Bitmap {
-        w,
-        h,
-        stride: w.div_ceil(8),
-        data,
-    })
+    Some((
+        Bitmap {
+            w,
+            h,
+            stride: w.div_ceil(8),
+            data,
+        },
+        used,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -718,55 +845,119 @@ struct RefineParams<'a> {
     dx: i64,
     dy: i64,
     at: [(i8, i8); 2],
+    /// Typical prediction (TPGRON): 0 in symbol dictionaries and text
+    /// regions.
+    tpgron: bool,
 }
+
+/// Widest refinement: 2²² pixels, three unpacked rows of 4 MB.
+const MAX_REFINE_WIDTH: usize = 1 << 22;
 
 fn refine_cx() -> Vec<Cx> {
     vec![0; 1 << 13]
 }
 
-/// Generic refinement region decoding (§6.3.5), without typical
-/// prediction (TPGRON is 0 in symbol dictionaries and text regions).
+/// Fill `row` with the reference's pixels at `y`, `row[i]` being the pixel
+/// at `i − 1 − dx`: the row, with a pixel of margin either side.
+fn reference_row(r: &Bitmap, dx: i64, y: i64, row: &mut [u8]) {
+    if y < 0 || y >= r.h as i64 {
+        row.fill(0);
+        return;
+    }
+    for (i, v) in row.iter_mut().enumerate() {
+        *v = r.get((i as i64).saturating_sub(1).saturating_sub(dx), y) as u8;
+    }
+}
+
+/// Three pixels of an unpacked row from `x`.
+fn triple(row: &[u8], x: usize) -> [u8; 3] {
+    match row.get(x..x.saturating_add(3)) {
+        Some(&[a, b, c]) => [a, b, c],
+        _ => [0; 3],
+    }
+}
+
+/// Generic refinement region decoding (§6.3.5), with typical prediction
+/// when `p.tpgron` (the SLTP context is the one whose only set pixel is the
+/// reference's centre).
 // Coordinates are below 2²⁸, offsets below 2³² (clamped here) and the
 // template's ±1, so i64 sums can't overflow.
 #[allow(clippy::arithmetic_side_effects)]
 fn refine(mq: &mut Mq<'_>, cx: &mut [Cx], p: &RefineParams<'_>, work: &mut u64) -> Option<Bitmap> {
     let lim = 1i64 << 32;
     let (dx, dy) = (p.dx.clamp(-lim, lim), p.dy.clamp(-lim, lim));
+    // Its rows are unpacked, three at a time: a width past this is damage
+    // (a bitmap 2²⁸ pixels wide and no rows is still a bitmap).
+    if p.w > MAX_REFINE_WIDTH {
+        return None;
+    }
     let mut bm = Bitmap::new(p.w, p.h, 0)?;
     spend(work, area(p.w, p.h))?;
     let r = p.reference;
     let (a1x, a1y) = (i64::from(p.at[0].0), i64::from(p.at[0].1));
     let (a2x, a2y) = (i64::from(p.at[1].0), i64::from(p.at[1].1));
+    // The reference's rows y − dy − 1, y − dy and y − dy + 1, unpacked and
+    // rolled down a row at a time.
+    let mut rows = [vec![0u8; p.w + 2], vec![0u8; p.w + 2], vec![0u8; p.w + 2]];
+    let mut sltp = 0u32;
     for y in 0..p.h {
         if mq.exhausted() {
             break;
         }
         let yi = y as i64;
         let ry = yi - dy;
+        if y == 0 {
+            for (k, row) in rows.iter_mut().enumerate() {
+                reference_row(r, dx, ry + k as i64 - 1, row);
+            }
+        } else {
+            rows.rotate_left(1);
+            if let Some(row) = rows.get_mut(2) {
+                reference_row(r, dx, ry + 1, row);
+            }
+        }
+        let [r0, r1, r2] = &rows;
+        if p.tpgron {
+            let c = if p.template == 0 { 0x10 } else { 0x08 };
+            sltp ^= cx.get_mut(c).map_or(0, |c| mq.bit(c));
+        }
         for x in 0..p.w {
             let xi = x as i64;
             let rx = xi - dx;
+            // The reference's pixels around (rx, ry): column x is rx − 1.
+            let (u, m, d) = (triple(r0, x), triple(r1, x), triple(r2, x));
+            if sltp == 1 {
+                // A reference pixel with all eight neighbours alike
+                // (TPGRPIX) is the pixel's value.
+                let v = m[1];
+                if u.iter().chain(&m).chain(&d).all(|&q| q == v) {
+                    if v != 0 {
+                        bm.set(x, y, 1);
+                    }
+                    continue;
+                }
+            }
             let c = if p.template == 0 {
-                r.get(rx + 1, ry + 1)
-                    | (r.get(rx, ry + 1) << 1)
-                    | (r.get(rx - 1, ry + 1) << 2)
-                    | (r.get(rx + 1, ry) << 3)
-                    | (r.get(rx, ry) << 4)
-                    | (r.get(rx - 1, ry) << 5)
-                    | (r.get(rx + 1, ry - 1) << 6)
-                    | (r.get(rx, ry - 1) << 7)
+                u32::from(d[2])
+                    | (u32::from(d[1]) << 1)
+                    | (u32::from(d[0]) << 2)
+                    | (u32::from(m[2]) << 3)
+                    | (u32::from(m[1]) << 4)
+                    | (u32::from(m[0]) << 5)
+                    | (u32::from(u[2]) << 6)
+                    | (u32::from(u[1]) << 7)
                     | (r.get(rx + a2x, ry + a2y) << 8)
                     | (bm.get(xi - 1, yi) << 9)
                     | (bm.get(xi + 1, yi - 1) << 10)
                     | (bm.get(xi, yi - 1) << 11)
                     | (bm.get(xi + a1x, yi + a1y) << 12)
             } else {
-                r.get(rx + 1, ry + 1)
-                    | (r.get(rx, ry + 1) << 1)
-                    | (r.get(rx + 1, ry) << 2)
-                    | (r.get(rx, ry) << 3)
-                    | (r.get(rx - 1, ry) << 4)
-                    | (r.get(rx, ry - 1) << 5)
+                u32::from(d[2])
+                    | (u32::from(d[1]) << 1)
+                    | (u32::from(m[2]) << 2)
+                    | (u32::from(m[1]) << 3)
+                    | (u32::from(m[0]) << 4)
+                    | (u32::from(u[1]) << 5)
                     | (bm.get(xi - 1, yi) << 6)
                     | (bm.get(xi + 1, yi - 1) << 7)
                     | (bm.get(xi, yi - 1) << 8)
@@ -844,6 +1035,47 @@ fn code_len(n: usize) -> u32 {
     len
 }
 
+/// Draw one symbol instance on a text region (§6.4.5 steps vi to x): `ib`
+/// with its reference corner at (`cur_s`, `t`) in the region's direction.
+/// `cur_s` moves on by the instance's size, before the drawing for a right
+/// or bottom corner and after it for a left or top one.
+fn draw_instance(
+    bm: &mut Bitmap,
+    ib: &Bitmap,
+    cur_s: &mut i64,
+    t: i64,
+    p: &TextParams<'_>,
+    work: &mut u64,
+) -> Option<()> {
+    let (wi, hi) = (ib.w as i64, ib.h as i64);
+    if !p.transposed && (p.corner == 2 || p.corner == 3) {
+        *cur_s = cur_s.saturating_add(wi.saturating_sub(1));
+    } else if p.transposed && (p.corner == 0 || p.corner == 2) {
+        *cur_s = cur_s.saturating_add(hi.saturating_sub(1));
+    }
+    let s = *cur_s;
+    // The corner's coordinates, and how far the top left is from them.
+    let back = |v: i64, size: i64| v.saturating_sub(size).saturating_add(1);
+    let (x, y) = match (p.transposed, p.corner) {
+        (false, 1) => (s, t),
+        (false, 3) => (back(s, wi), t),
+        (false, 0) => (s, back(t, hi)),
+        (false, _) => (back(s, wi), back(t, hi)),
+        (true, 1) => (t, s),
+        (true, 3) => (back(t, wi), s),
+        (true, 0) => (t, back(s, hi)),
+        (true, _) => (back(t, wi), back(s, hi)),
+    };
+    spend(work, area(ib.w, ib.h))?;
+    bm.compose(ib, x, y, p.op);
+    if !p.transposed && (p.corner == 0 || p.corner == 1) {
+        *cur_s = cur_s.saturating_add(wi.saturating_sub(1));
+    } else if p.transposed && (p.corner == 1 || p.corner == 3) {
+        *cur_s = cur_s.saturating_add(hi.saturating_sub(1));
+    }
+    Some(())
+}
+
 /// Text region decoding (§6.4.5), arithmetic-coded.
 fn text(mq: &mut Mq<'_>, cx: &mut TextCx, p: &TextParams<'_>, work: &mut u64) -> Option<Bitmap> {
     let mut bm = Bitmap::new(p.w, p.h, p.default_pixel)?;
@@ -900,39 +1132,19 @@ fn text(mq: &mut Mq<'_>, cx: &mut TextCx, p: &TextParams<'_>, work: &mut u64) ->
                         dx: (rdw >> 1).saturating_add(rdx),
                         dy: (rdh >> 1).saturating_add(rdy),
                         at: p.rat,
+                        tpgron: false,
                     },
                     work,
                 )?;
                 &refined
             };
-            let (wi, hi) = (ib.w as i64, ib.h as i64);
-            if !p.transposed && (p.corner == 2 || p.corner == 3) {
-                cur_s = cur_s.saturating_add(wi.saturating_sub(1));
-            } else if p.transposed && (p.corner == 0 || p.corner == 2) {
-                cur_s = cur_s.saturating_add(hi.saturating_sub(1));
-            }
-            let s = cur_s;
-            // The corner's coordinates, and how far the top left is
-            // from them.
-            let back = |v: i64, size: i64| v.saturating_sub(size).saturating_add(1);
-            let (x, y) = match (p.transposed, p.corner) {
-                (false, 1) => (s, t),
-                (false, 3) => (back(s, wi), t),
-                (false, 0) => (s, back(t, hi)),
-                (false, _) => (back(s, wi), back(t, hi)),
-                (true, 1) => (t, s),
-                (true, 3) => (back(t, wi), s),
-                (true, 0) => (t, back(s, hi)),
-                (true, _) => (back(t, wi), back(s, hi)),
-            };
-            spend(work, area(ib.w, ib.h))?;
-            bm.compose(ib, x, y, p.op);
-            if !p.transposed && (p.corner == 0 || p.corner == 1) {
-                cur_s = cur_s.saturating_add(wi.saturating_sub(1));
-            } else if p.transposed && (p.corner == 1 || p.corner == 3) {
-                cur_s = cur_s.saturating_add(hi.saturating_sub(1));
-            }
+            draw_instance(&mut bm, ib, &mut cur_s, t, p, work)?;
             n = n.saturating_add(1);
+        }
+        // A strip ends with its OOB, the last one's too (§6.4.5 step 4c);
+        // inside an aggregate symbol the dictionary's data follows it.
+        if n >= p.instances {
+            let _ = mq.int(&mut cx.ds);
         }
     }
     Some(bm)
@@ -950,11 +1162,60 @@ struct SymbolParams<'a> {
     inputs: &'a [Rc<Bitmap>],
     exported: usize,
     new: usize,
+    /// The statistics a referred-to dictionary kept, to start from
+    /// ("bitmap coding context used", §7.4.2.1.1).
+    start: Option<&'a Retained>,
+    /// Whether to return the statistics at the end ("retained").
+    retain: bool,
+}
+
+/// The arithmetic coding statistics of a dictionary's bitmap coding: the
+/// generic region's and the refinement's (§7.4.2.2). The integer decoders'
+/// aren't kept.
+struct Retained {
+    template: u8,
+    gb: Vec<Cx>,
+    gr: Vec<Cx>,
+}
+
+/// Which of `all`, `total` symbols, are exported (§6.5.10): runs of symbols
+/// not exported and exported in turn, the first not, each run's length from
+/// `next`. `exported` is the count the dictionary says.
+fn export_runs(
+    all: &[Rc<Bitmap>],
+    total: usize,
+    exported: usize,
+    next: &mut dyn FnMut() -> Option<usize>,
+) -> Option<Vec<Rc<Bitmap>>> {
+    let mut out = Vec::with_capacity(exported.min(total));
+    let mut index = 0usize;
+    let mut export = false;
+    let mut rounds = 0usize;
+    while index < total {
+        rounds = rounds.saturating_add(1);
+        if rounds > total.saturating_mul(2).saturating_add(2) {
+            return None;
+        }
+        let end = index.checked_add(next()?)?;
+        if end > total {
+            return None;
+        }
+        if export {
+            out.extend(all.get(index..end)?.iter().cloned());
+        }
+        index = end;
+        export = !export;
+    }
+    Some(out)
 }
 
 /// Symbol dictionary decoding (§6.5.5), arithmetic-coded: the exported
-/// symbols.
-fn symbols(mq: &mut Mq<'_>, p: &SymbolParams<'_>, work: &mut u64) -> Option<Vec<Rc<Bitmap>>> {
+/// symbols, and the bitmap coding statistics if they are to be retained.
+fn symbols(
+    mq: &mut Mq<'_>,
+    p: &SymbolParams<'_>,
+    work: &mut u64,
+) -> Option<(Vec<Rc<Bitmap>>, Option<Retained>)> {
     let total = p.inputs.len().checked_add(p.new)?;
     // A dictionary can't hold more symbols than its data has bits.
     if p.new > mq.data.len().saturating_mul(8).saturating_add(64) {
@@ -963,6 +1224,15 @@ fn symbols(mq: &mut Mq<'_>, p: &SymbolParams<'_>, work: &mut u64) -> Option<Vec<
     let codelen = code_len(total);
     let mut tc = TextCx::new(codelen);
     let mut gb = generic_cx(p.template);
+    if let Some(start) = p.start {
+        // From the earlier dictionary, which must have been coded with
+        // the same templates.
+        if start.template != p.template || start.gb.len() != gb.len() {
+            return None;
+        }
+        gb.clone_from(&start.gb);
+        tc.gr.clone_from(&start.gr);
+    }
     let mut dh = int_cx();
     let mut dw = int_cx();
     let mut ex = int_cx();
@@ -998,6 +1268,8 @@ fn symbols(mq: &mut Mq<'_>, p: &SymbolParams<'_>, work: &mut u64) -> Option<Vec<
                         template: p.template,
                         tpgdon: false,
                         at: p.at,
+                        skip: None,
+                        ext: None,
                     },
                     work,
                 )?
@@ -1019,6 +1291,7 @@ fn symbols(mq: &mut Mq<'_>, p: &SymbolParams<'_>, work: &mut u64) -> Option<Vec<
                             dx: rdx,
                             dy: rdy,
                             at: p.rat,
+                            tpgron: false,
                         },
                         work,
                     )?
@@ -1050,31 +1323,93 @@ fn symbols(mq: &mut Mq<'_>, p: &SymbolParams<'_>, work: &mut u64) -> Option<Vec<
             all.push(Rc::new(bm));
         }
     }
-    // Which symbols are exported (§6.5.10): alternating runs.
-    let mut out = Vec::with_capacity(p.exported.min(total));
-    let mut index = 0usize;
-    let mut export = false;
-    let mut rounds = 0usize;
-    while index < total {
+    let out = export_runs(&all, total, p.exported, &mut || {
         if mq.exhausted() {
             return None;
         }
-        rounds = rounds.saturating_add(1);
-        if rounds > total.saturating_mul(2).saturating_add(2) {
-            return None;
-        }
-        let run = usize::try_from(mq.int(&mut ex)?).ok()?;
-        let end = index.checked_add(run)?;
-        if end > total {
-            return None;
-        }
-        if export {
-            out.extend(all.get(index..end)?.iter().cloned());
-        }
-        index = end;
-        export = !export;
+        usize::try_from(mq.int(&mut ex)?).ok()
+    })?;
+    let retained = p.retain.then_some(Retained {
+        template: p.template,
+        gb,
+        gr: tc.gr,
+    });
+    Some((out, retained))
+}
+
+// ---------------------------------------------------------------------------
+// Gray-scale images (T.88 Annex C)
+
+struct GrayParams<'a> {
+    w: usize,
+    h: usize,
+    /// Bit planes: ⌈log₂ of the pattern count⌉.
+    bpp: u32,
+    mmr: bool,
+    template: u8,
+    skip: Option<&'a Bitmap>,
+}
+
+/// Gray-scale image decoding (C.5): `bpp` bit planes, most significant
+/// first, each a generic region sharing one arithmetic decoder and its
+/// contexts (or MMR data one after the other), the planes Gray-coded: each
+/// is XORed with the one before it. Row-major values.
+fn gray_image(data: &[u8], p: &GrayParams<'_>, work: &mut u64) -> Option<Vec<u16>> {
+    let cells = p.w.checked_mul(p.h)?;
+    if p.bpp > 16 {
+        return None;
     }
-    Some(out)
+    let mut vals = vec![0u16; cells];
+    let mut mq = Mq::new(data);
+    let mut cx = generic_cx(p.template);
+    // The adaptive pixels (C.5): the first is one pixel nearer for the
+    // larger templates.
+    let at: At = [
+        (if p.template <= 1 { 3 } else { 2 }, -1),
+        (-3, -1),
+        (2, -2),
+        (-2, -2),
+    ];
+    let mut pos = 0usize;
+    let mut prev: Option<Bitmap> = None;
+    for j in (0..p.bpp).rev() {
+        let mut plane = if p.mmr {
+            let (bm, used) = generic_mmr_counted(data.get(pos..)?, p.w, p.h, work)?;
+            pos = pos.saturating_add(used);
+            bm
+        } else {
+            generic(
+                &mut mq,
+                &mut cx,
+                &GenericParams {
+                    w: p.w,
+                    h: p.h,
+                    template: p.template,
+                    tpgdon: false,
+                    at,
+                    skip: p.skip,
+                    ext: None,
+                },
+                work,
+            )?
+        };
+        if let Some(prev) = &prev {
+            for (a, b) in plane.data.iter_mut().zip(&prev.data) {
+                *a ^= *b;
+            }
+        }
+        for y in 0..p.h {
+            for x in 0..p.w {
+                if plane.get(x as i64, y as i64) != 0
+                    && let Some(v) = vals.get_mut(y.saturating_mul(p.w).saturating_add(x))
+                {
+                    *v |= 1 << j;
+                }
+            }
+        }
+        prev = Some(plane);
+    }
+    Some(vals)
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,14 +1425,40 @@ struct Page {
     end_row: usize,
 }
 
+/// A decoded symbol dictionary: its exported symbols, and the bitmap coding
+/// statistics if its flags retain them.
+struct Dict {
+    number: u32,
+    syms: Rc<Vec<Rc<Bitmap>>>,
+    retained: Option<Rc<Retained>>,
+}
+
+/// A decoded pattern dictionary's patterns (§6.7), all of one size.
+struct PatternDict {
+    number: u32,
+    list: Rc<Vec<Bitmap>>,
+}
+
 #[derive(Default)]
 struct State {
-    /// Exported symbols by segment number.
-    dicts: Vec<(u32, Rc<Vec<Rc<Bitmap>>>)>,
+    dicts: Vec<Dict>,
+    patterns: Vec<PatternDict>,
+    /// Custom Huffman tables (type 53) by segment number.
+    tables: Vec<(u32, Rc<huffman::Table>)>,
+    /// Intermediate regions (types 4, 20, 36, 40) by segment number.
+    regions: Vec<(u32, Rc<Bitmap>)>,
+    /// Pixels held in `regions`.
+    stored: usize,
     page: Option<Page>,
     done: bool,
     work: u64,
 }
+
+/// Most patterns in a pattern dictionary: a 16-bit gray value each.
+const MAX_PATTERNS: usize = 1 << 16;
+
+/// Most cells in a halftone region's grid: 2²⁴ (32 MB of gray values).
+const MAX_GRID: usize = 1 << 24;
 
 /// A big-endian reader over a segment.
 struct Rd<'a> {
@@ -1220,152 +1581,13 @@ impl State {
 
     fn segment(&mut self, number: u32, kind: u8, refs: &[u32], body: &[u8]) -> Option<()> {
         let mut r = Rd { d: body, p: 0 };
-        match kind {
-            // Symbol dictionary (§7.4.2).
-            0 => {
-                let flags = r.u16()?;
-                if flags & 1 != 0 || flags & 0x100 != 0 {
-                    // Huffman coding, or contexts from an earlier
-                    // dictionary: not yet.
-                    return None;
-                }
-                let refagg = flags & 2 != 0;
-                let template = ((flags >> 10) & 3) as u8;
-                let rtemplate = ((flags >> 12) & 1) as u8;
-                let mut at = [(0i8, 0i8); 4];
-                let n = if template == 0 { 4 } else { 1 };
-                for a in at.iter_mut().take(n) {
-                    *a = (r.i8()?, r.i8()?);
-                }
-                let mut rat = [(0i8, 0i8); 2];
-                if refagg && rtemplate == 0 {
-                    for a in &mut rat {
-                        *a = (r.i8()?, r.i8()?);
-                    }
-                }
-                let exported = r.u32()? as usize;
-                let new = r.u32()? as usize;
-                let inputs = self.inputs(refs);
-                let mut mq = Mq::new(r.rest());
-                let syms = symbols(
-                    &mut mq,
-                    &SymbolParams {
-                        refagg,
-                        template,
-                        rtemplate,
-                        at,
-                        rat,
-                        inputs: &inputs,
-                        exported,
-                        new,
-                    },
-                    &mut self.work,
-                )?;
-                self.dicts.push((number, Rc::new(syms)));
-            }
-            // Immediate text region (§7.4.3); intermediate ones (4) aren't
-            // supported.
-            6 | 7 => {
-                let reg = region(&mut r)?;
-                self.fits(&reg)?;
-                let flags = r.u16()?;
-                if flags & 1 != 0 {
-                    return None; // Huffman
-                }
-                let refine = flags & 2 != 0;
-                let strips = 1i64 << ((flags >> 2) & 3);
-                let corner = ((flags >> 4) & 3) as u8;
-                let transposed = flags & 0x40 != 0;
-                let op = ((flags >> 7) & 3) as u8;
-                let default_pixel = ((flags >> 9) & 1) as u8;
-                // A five-bit signed number.
-                let raw = i64::from((flags >> 10) & 0x1F);
-                let ds_offset = if raw >= 16 { raw.wrapping_sub(32) } else { raw };
-                let rtemplate = ((flags >> 15) & 1) as u8;
-                let mut rat = [(0i8, 0i8); 2];
-                if refine && rtemplate == 0 {
-                    for a in &mut rat {
-                        *a = (r.i8()?, r.i8()?);
-                    }
-                }
-                let instances = u64::from(r.u32()?);
-                let syms = self.inputs(refs);
-                let codelen = code_len(syms.len());
-                if codelen > 24 {
-                    return None;
-                }
-                let mut tc = TextCx::new(codelen);
-                let mut mq = Mq::new(r.rest());
-                let bm = text(
-                    &mut mq,
-                    &mut tc,
-                    &TextParams {
-                        w: reg.w,
-                        h: reg.h,
-                        instances,
-                        strips,
-                        refine,
-                        corner,
-                        transposed,
-                        op,
-                        default_pixel,
-                        ds_offset,
-                        rtemplate,
-                        rat,
-                        syms: &syms,
-                        codelen,
-                    },
-                    &mut self.work,
-                )?;
-                self.place(&reg, &bm)?;
-            }
-            // Immediate generic region (§7.4.6).
-            38 | 39 => {
-                let mut reg = region(&mut r)?;
-                let flags = r.u8()?;
-                let mmr = flags & 1 != 0;
-                let template = (flags >> 1) & 3;
-                let tpgdon = flags & 8 != 0;
-                if flags & 0x10 != 0 {
-                    return None; // EXTTEMPLATE
-                }
-                let mut at = [(0i8, 0i8); 4];
-                if !mmr {
-                    let n = if template == 0 { 4 } else { 1 };
-                    for a in at.iter_mut().take(n) {
-                        *a = (r.i8()?, r.i8()?);
-                    }
-                }
-                let mut rest = r.rest();
-                if reg.h == 0xFFFF_FFFF {
-                    // Unknown height: the row count follows the data
-                    // (§7.4.6.4).
-                    let n = rest.len().checked_sub(4)?;
-                    let tail = rest.get(n..)?;
-                    reg.h = u32::from_be_bytes(tail.try_into().ok()?) as usize;
-                    rest = rest.get(..n)?;
-                }
-                self.fits(&reg)?;
-                let bm = if mmr {
-                    generic_mmr(rest, reg.w, reg.h, &mut self.work)?
-                } else {
-                    let mut cx = generic_cx(template);
-                    let mut mq = Mq::new(rest);
-                    generic(
-                        &mut mq,
-                        &mut cx,
-                        &GenericParams {
-                            w: reg.w,
-                            h: reg.h,
-                            template,
-                            tpgdon,
-                            at,
-                        },
-                        &mut self.work,
-                    )?
-                };
-                self.place(&reg, &bm)?;
-            }
+        let (reg, bm) = match kind {
+            0 => return self.symbol_dictionary(number, refs, &mut r),
+            4 | 6 | 7 => self.text_region(refs, &mut r)?,
+            16 => return self.pattern_dictionary(number, &mut r),
+            20 | 22 | 23 => self.halftone_region(refs, &mut r)?,
+            36 | 38 | 39 => self.generic_region(&mut r)?,
+            40 | 42 | 43 => self.refinement_region(refs, &mut r)?,
             // Page information (§7.4.8).
             48 => {
                 let w = r.u32()?;
@@ -1386,9 +1608,13 @@ impl State {
                     striped_unknown: unknown,
                     end_row: 0,
                 });
+                return Some(());
             }
             // End of page, end of file.
-            49 | 51 => self.done = true,
+            49 | 51 => {
+                self.done = true;
+                return Some(());
+            }
             // End of stripe (§7.4.10).
             50 => {
                 let row = r.u32()? as usize;
@@ -1399,23 +1625,508 @@ impl State {
                     page.end_row = page.end_row.max(end);
                     page.bitmap.grow(end, page.default_pixel)?;
                 }
+                return Some(());
             }
-            // Profiles, tables, extensions: nothing to draw. Tables only
-            // serve Huffman coding, which isn't supported yet.
-            52 | 53 | 62 => {}
-            // Everything else, including intermediate regions, pattern
-            // dictionaries, halftone and refinement regions: not yet.
+            // Custom Huffman tables (§7.4.13), kept for the segments that
+            // refer to them; one that can't be read is as if missing.
+            53 => {
+                if let Some(t) = huffman::Table::parse(body) {
+                    self.tables.push((number, Rc::new(t)));
+                }
+                return Some(());
+            }
+            // Profiles, extensions: nothing to draw.
+            52 | 62 => return Some(()),
+            // Anything else.
             _ => return None,
+        };
+        if matches!(kind, 4 | 20 | 36 | 40) {
+            // Intermediate: kept for a refinement region, not drawn
+            // (§7.4.1.5).
+            self.stored = self.stored.saturating_add(area(bm.w, bm.h));
+            if self.stored > MAX_PIXELS {
+                return None;
+            }
+            self.regions.push((number, Rc::new(bm)));
+            Some(())
+        } else {
+            self.place(&reg, &bm)
         }
+    }
+
+    /// Symbol dictionary (§7.4.2).
+    fn symbol_dictionary(&mut self, number: u32, refs: &[u32], r: &mut Rd<'_>) -> Option<()> {
+        let flags = r.u16()?;
+        let huff = flags & 1 != 0;
+        let used = flags & 0x100 != 0;
+        let retain = flags & 0x200 != 0;
+        let refagg = flags & 2 != 0;
+        // Kept contexts are the arithmetic bitmap coding's; not with
+        // Huffman coding (they would be only the refinement's).
+        if huff && (used || retain) {
+            return None;
+        }
+        let template = ((flags >> 10) & 3) as u8;
+        let rtemplate = ((flags >> 12) & 1) as u8;
+        let mut at = [(0i16, 0i16); 4];
+        if !huff {
+            let n = if template == 0 { 4 } else { 1 };
+            for a in at.iter_mut().take(n) {
+                *a = (i16::from(r.i8()?), i16::from(r.i8()?));
+            }
+        }
+        let mut rat = [(0i8, 0i8); 2];
+        if refagg && rtemplate == 0 {
+            for a in &mut rat {
+                *a = (r.i8()?, r.i8()?);
+            }
+        }
+        let exported = r.u32()? as usize;
+        let new = r.u32()? as usize;
+        let inputs = self.inputs(refs);
+        if huff {
+            use huffman::Ch::{Bad, Std, User};
+            // The tables, from the flags; user ones in the order of the
+            // referred-to table segments (§7.4.2.1.6).
+            let custom = self.custom_tables(refs);
+            let mut pick = huffman::Pick::new(&custom);
+            let tables = huffman::DictTables {
+                dh: pick.get(&[Std(4), Std(5), Bad, User], (flags >> 2) & 3)?,
+                dw: pick.get(&[Std(2), Std(3), Bad, User], (flags >> 4) & 3)?,
+                bmsize: pick.get(&[Std(1), User], (flags >> 6) & 1)?,
+                agginst: pick.get(&[Std(1), User], (flags >> 7) & 1)?,
+            };
+            let syms = huffman::symbols(
+                r.rest(),
+                &huffman::DictParams {
+                    refagg,
+                    rtemplate,
+                    rat,
+                    inputs: &inputs,
+                    exported,
+                    new,
+                    tables: &tables,
+                },
+                &mut self.work,
+            )?;
+            self.dicts.push(Dict {
+                number,
+                syms: Rc::new(syms),
+                retained: None,
+            });
+            return Some(());
+        }
+        // The statistics of the last referred-to dictionary, if the flags
+        // ask for them (§7.4.2.2).
+        let start = if used {
+            let last = refs
+                .iter()
+                .rev()
+                .find_map(|n| self.dicts.iter().find(|d| d.number == *n))?;
+            Some(Rc::clone(last.retained.as_ref()?))
+        } else {
+            None
+        };
+        let mut mq = Mq::new(r.rest());
+        let (syms, retained) = symbols(
+            &mut mq,
+            &SymbolParams {
+                refagg,
+                template,
+                rtemplate,
+                at,
+                rat,
+                inputs: &inputs,
+                exported,
+                new,
+                start: start.as_deref(),
+                retain,
+            },
+            &mut self.work,
+        )?;
+        self.dicts.push(Dict {
+            number,
+            syms: Rc::new(syms),
+            retained: retained.map(Rc::new),
+        });
         Some(())
+    }
+
+    /// The referred-to custom tables, in order.
+    fn custom_tables(&self, refs: &[u32]) -> Vec<Rc<huffman::Table>> {
+        refs.iter()
+            .filter_map(|n| self.tables.iter().find(|t| t.0 == *n))
+            .map(|t| Rc::clone(&t.1))
+            .collect()
+    }
+
+    /// Text region (§7.4.3).
+    fn text_region(&mut self, refs: &[u32], r: &mut Rd<'_>) -> Option<(Region, Bitmap)> {
+        let reg = region(r)?;
+        self.fits(&reg)?;
+        let flags = r.u16()?;
+        let huff = flags & 1 != 0;
+        let huff_flags = if huff { r.u16()? } else { 0 };
+        let refine = flags & 2 != 0;
+        let strips = 1i64 << ((flags >> 2) & 3);
+        let corner = ((flags >> 4) & 3) as u8;
+        let transposed = flags & 0x40 != 0;
+        let op = ((flags >> 7) & 3) as u8;
+        let default_pixel = ((flags >> 9) & 1) as u8;
+        // A five-bit signed number.
+        let raw = i64::from((flags >> 10) & 0x1F);
+        let ds_offset = if raw >= 16 { raw.wrapping_sub(32) } else { raw };
+        let rtemplate = ((flags >> 15) & 1) as u8;
+        let mut rat = [(0i8, 0i8); 2];
+        if refine && rtemplate == 0 {
+            for a in &mut rat {
+                *a = (r.i8()?, r.i8()?);
+            }
+        }
+        let instances = u64::from(r.u32()?);
+        let syms = self.inputs(refs);
+        let codelen = code_len(syms.len());
+        if codelen > 24 {
+            return None;
+        }
+        let params = TextParams {
+            w: reg.w,
+            h: reg.h,
+            instances,
+            strips,
+            refine,
+            corner,
+            transposed,
+            op,
+            default_pixel,
+            ds_offset,
+            rtemplate,
+            rat,
+            syms: &syms,
+            codelen,
+        };
+        if huff {
+            use huffman::Ch::{Bad, Std, User};
+            // The tables, from the flags (§7.4.3.1.2); user ones in the
+            // order of the referred-to table segments.
+            let custom = self.custom_tables(refs);
+            // Refinement and user tables are unconfirmed (D198).
+            if (refine || !custom.is_empty()) && !huff_text_extras_enabled() {
+                return None;
+            }
+            let mut pick = huffman::Pick::new(&custom);
+            let sel = |at: u32| (huff_flags >> at) & 3;
+            let rd = [Std(14), Std(15), Bad, User];
+            let tables = huffman::TextTables {
+                fs: pick.get(&[Std(6), Std(7), Bad, User], sel(0))?,
+                ds: pick.get(&[Std(8), Std(9), Std(10), User], sel(2))?,
+                dt: pick.get(&[Std(11), Std(12), Std(13), User], sel(4))?,
+                rdw: pick.get(&rd, sel(6))?,
+                rdh: pick.get(&rd, sel(8))?,
+                rdx: pick.get(&rd, sel(10))?,
+                rdy: pick.get(&rd, sel(12))?,
+                rsize: pick.get(&[Std(1), User], (huff_flags >> 14) & 1)?,
+            };
+            let mut bits = huffman::Bits::new(r.rest());
+            let codes = huffman::symbol_codes(&mut bits, syms.len())?;
+            let mut gr = refine_cx();
+            let bm = huffman::text(
+                &mut bits,
+                &mut gr,
+                &tables,
+                &huffman::Ids::Code(&codes),
+                &params,
+                &mut self.work,
+            )?;
+            return Some((reg, bm));
+        }
+        let mut tc = TextCx::new(codelen);
+        let mut mq = Mq::new(r.rest());
+        let bm = text(&mut mq, &mut tc, &params, &mut self.work)?;
+        Some((reg, bm))
+    }
+
+    /// Generic region (§7.4.6).
+    fn generic_region(&mut self, r: &mut Rd<'_>) -> Option<(Region, Bitmap)> {
+        let mut reg = region(r)?;
+        let flags = r.u8()?;
+        let mmr = flags & 1 != 0;
+        let template = (flags >> 1) & 3;
+        let tpgdon = flags & 8 != 0;
+        // EXTTEMPLATE: twelve adaptive pixels for template 0, arithmetic
+        // coding only, and no typical prediction (its SLTP context isn't
+        // known). Refused unless `ext_template_enabled`: the layout is
+        // unconfirmed.
+        let ext_flag = flags & 0x10 != 0;
+        if ext_flag && (!ext_template_enabled() || mmr || template != 0 || tpgdon) {
+            return None;
+        }
+        let mut at = [(0i16, 0i16); 4];
+        let mut ext = [(0i16, 0i16); 12];
+        if ext_flag {
+            for a in &mut ext {
+                *a = (i16::from(r.i8()?), i16::from(r.i8()?));
+            }
+        } else if !mmr {
+            let n = if template == 0 { 4 } else { 1 };
+            for a in at.iter_mut().take(n) {
+                *a = (i16::from(r.i8()?), i16::from(r.i8()?));
+            }
+        }
+        let mut rest = r.rest();
+        if reg.h == 0xFFFF_FFFF {
+            // Unknown height: the row count follows the data (§7.4.6.4).
+            let n = rest.len().checked_sub(4)?;
+            let tail = rest.get(n..)?;
+            reg.h = u32::from_be_bytes(tail.try_into().ok()?) as usize;
+            rest = rest.get(..n)?;
+        }
+        self.fits(&reg)?;
+        let bm = if mmr {
+            generic_mmr(rest, reg.w, reg.h, &mut self.work)?
+        } else {
+            let mut cx = generic_cx(template);
+            let mut mq = Mq::new(rest);
+            generic(
+                &mut mq,
+                &mut cx,
+                &GenericParams {
+                    w: reg.w,
+                    h: reg.h,
+                    template,
+                    tpgdon,
+                    at,
+                    skip: None,
+                    ext: ext_flag.then_some(&ext),
+                },
+                &mut self.work,
+            )?
+        };
+        Some((reg, bm))
+    }
+
+    /// Generic refinement region (§7.4.7): the reference is the one
+    /// intermediate region the segment refers to, or the page's pixels
+    /// under the region (§7.4.7.4).
+    fn refinement_region(&mut self, refs: &[u32], r: &mut Rd<'_>) -> Option<(Region, Bitmap)> {
+        let reg = region(r)?;
+        self.fits(&reg)?;
+        let flags = r.u8()?;
+        let template = flags & 1;
+        let tpgron = flags & 2 != 0;
+        let mut at = [(0i8, 0i8); 2];
+        if template == 0 {
+            for a in &mut at {
+                *a = (r.i8()?, r.i8()?);
+            }
+        }
+        let reference = if refs.is_empty() {
+            Rc::new(self.page_crop(&reg)?)
+        } else {
+            let found = refs
+                .iter()
+                .find_map(|n| self.regions.iter().find(|(m, _)| m == n))?;
+            let bm = Rc::clone(&found.1);
+            // The reference is the size of the region (§7.4.7.4).
+            if bm.w != reg.w || bm.h != reg.h {
+                return None;
+            }
+            bm
+        };
+        let mut cx = refine_cx();
+        let mut mq = Mq::new(r.rest());
+        let bm = refine(
+            &mut mq,
+            &mut cx,
+            &RefineParams {
+                w: reg.w,
+                h: reg.h,
+                template,
+                reference: &reference,
+                dx: 0,
+                dy: 0,
+                at,
+                tpgron,
+            },
+            &mut self.work,
+        )?;
+        Some((reg, bm))
+    }
+
+    /// The page's pixels under a region (0 where the region leaves the
+    /// page).
+    fn page_crop(&mut self, reg: &Region) -> Option<Bitmap> {
+        let mut crop = Bitmap::new(reg.w, reg.h, 0)?;
+        spend(&mut self.work, area(reg.w, reg.h))?;
+        let page = &self.page.as_ref()?.bitmap;
+        for y in 0..reg.h {
+            let py = reg.y.saturating_add(y as i64);
+            if py < 0 || py >= page.h as i64 {
+                continue;
+            }
+            for x in 0..reg.w {
+                if page.get(reg.x.saturating_add(x as i64), py) != 0 {
+                    crop.set(x, y, 1);
+                }
+            }
+        }
+        Some(crop)
+    }
+
+    /// Pattern dictionary (§7.4.4): a bitmap of patterns side by side,
+    /// coded as a generic region (§6.7).
+    fn pattern_dictionary(&mut self, number: u32, r: &mut Rd<'_>) -> Option<()> {
+        let flags = r.u8()?;
+        let mmr = flags & 1 != 0;
+        let template = (flags >> 1) & 3;
+        let (pw, ph) = (usize::from(r.u8()?), usize::from(r.u8()?));
+        let count = (r.u32()? as usize).checked_add(1)?;
+        if pw == 0 || ph == 0 || count > MAX_PATTERNS {
+            return None;
+        }
+        let w = count.checked_mul(pw)?;
+        if area(w, ph) > MAX_SYMBOL {
+            return None;
+        }
+        let rest = r.rest();
+        let all = if mmr {
+            generic_mmr(rest, w, ph, &mut self.work)?
+        } else {
+            let mut cx = generic_cx(template);
+            let mut mq = Mq::new(rest);
+            // The first adaptive pixel is the one a pattern to the left
+            // (§6.7.5, Table 27).
+            generic(
+                &mut mq,
+                &mut cx,
+                &GenericParams {
+                    w,
+                    h: ph,
+                    template,
+                    tpgdon: false,
+                    at: [
+                        (i16::try_from(pw).ok()?.saturating_neg(), 0),
+                        (-3, -1),
+                        (2, -2),
+                        (-2, -2),
+                    ],
+                    skip: None,
+                    ext: None,
+                },
+                &mut self.work,
+            )?
+        };
+        let mut list = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut pat = Bitmap::new(pw, ph, 0)?;
+            for y in 0..ph {
+                for x in 0..pw {
+                    let sx = i.saturating_mul(pw).saturating_add(x);
+                    if all.get(sx as i64, y as i64) != 0 {
+                        pat.set(x, y, 1);
+                    }
+                }
+            }
+            list.push(pat);
+        }
+        spend(&mut self.work, area(w, ph))?;
+        self.patterns.push(PatternDict {
+            number,
+            list: Rc::new(list),
+        });
+        Some(())
+    }
+
+    /// Halftone region (§7.4.5, §6.6): a grid of gray values, each drawing
+    /// one of a pattern dictionary's patterns.
+    // The grid's coordinates are below 2²⁴ and its vectors below 2¹⁶, so
+    // the i64 sums can't overflow.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn halftone_region(&mut self, refs: &[u32], r: &mut Rd<'_>) -> Option<(Region, Bitmap)> {
+        let reg = region(r)?;
+        self.fits(&reg)?;
+        let flags = r.u8()?;
+        let mmr = flags & 1 != 0;
+        let template = (flags >> 1) & 3;
+        let enable_skip = flags & 8 != 0;
+        let op = (flags >> 4) & 7;
+        let default_pixel = flags >> 7;
+        let gw = r.u32()? as usize;
+        let gh = r.u32()? as usize;
+        let gx = i64::from(r.u32()? as i32);
+        let gy = i64::from(r.u32()? as i32);
+        let rx = i64::from(r.u16()?);
+        let ry = i64::from(r.u16()?);
+        // Skipped cells can't be left out of MMR data.
+        if mmr && enable_skip {
+            return None;
+        }
+        let pats = refs
+            .iter()
+            .find_map(|n| self.patterns.iter().find(|d| d.number == *n))?;
+        let list = Rc::clone(&pats.list);
+        let first = list.first()?;
+        let (pw, ph) = (first.w, first.h);
+        let cells = gw.checked_mul(gh).filter(|n| *n <= MAX_GRID)?;
+        // Where a cell's pattern goes (§6.6.5.2).
+        let at = |m: usize, n: usize| -> (i64, i64) {
+            let (m, n) = (m as i64, n as i64);
+            ((gx + m * ry + n * rx) >> 8, (gy + m * rx - n * ry) >> 8)
+        };
+        let (bw, bh) = (reg.w as i64, reg.h as i64);
+        let visible =
+            |x: i64, y: i64| x + (pw as i64) > 0 && x < bw && y + (ph as i64) > 0 && y < bh;
+        let skip = if enable_skip {
+            spend(&mut self.work, cells)?;
+            let mut s = Bitmap::new(gw, gh, 0)?;
+            for m in 0..gh {
+                for n in 0..gw {
+                    let (x, y) = at(m, n);
+                    if !visible(x, y) {
+                        s.set(n, m, 1);
+                    }
+                }
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let bpp = code_len(list.len());
+        let vals = gray_image(
+            r.rest(),
+            &GrayParams {
+                w: gw,
+                h: gh,
+                bpp,
+                mmr,
+                template,
+                skip: skip.as_ref(),
+            },
+            &mut self.work,
+        )?;
+        let mut bm = Bitmap::new(reg.w, reg.h, default_pixel)?;
+        spend(&mut self.work, area(reg.w, reg.h))?;
+        for m in 0..gh {
+            for n in 0..gw {
+                let (x, y) = at(m, n);
+                if !visible(x, y) {
+                    continue;
+                }
+                spend(&mut self.work, area(pw, ph))?;
+                let v = usize::from(*vals.get(m * gw + n)?);
+                let pat = list.get(v.min(list.len().saturating_sub(1)))?;
+                bm.compose(pat, x, y, op);
+            }
+        }
+        Some((reg, bm))
     }
 
     /// The exported symbols of the referred-to dictionaries, in order.
     fn inputs(&self, refs: &[u32]) -> Vec<Rc<Bitmap>> {
         let mut out = Vec::new();
         for r in refs {
-            if let Some((_, syms)) = self.dicts.iter().find(|(n, _)| n == r) {
-                out.extend(syms.iter().cloned());
+            if let Some(d) = self.dicts.iter().find(|d| d.number == *r) {
+                out.extend(d.syms.iter().cloned());
             }
         }
         out
@@ -1462,7 +2173,7 @@ fn unknown_length(d: &[u8]) -> Option<usize> {
     let at = if mmr {
         0
     } else if (flags >> 1) & 3 == 0 {
-        8
+        if flags & 0x10 != 0 { 24 } else { 8 }
     } else {
         2
     };
@@ -1475,6 +2186,9 @@ fn unknown_length(d: &[u8]) -> Option<usize> {
         .checked_add(start)?;
     at.checked_add(6).filter(|n| *n <= d.len())
 }
+
+#[cfg(test)]
+mod features;
 
 #[cfg(test)]
 #[allow(
@@ -1541,9 +2255,9 @@ mod tests {
     }
 
     /// A pseudo-random generator for test data.
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(super) fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -1552,7 +2266,7 @@ mod tests {
     }
 
     /// The MQ encoder of T.88 Annex E.2, for tests.
-    struct Enc {
+    pub(super) struct Enc {
         a: u32,
         c: u32,
         ct: i32,
@@ -1561,7 +2275,7 @@ mod tests {
     }
 
     impl Enc {
-        fn new() -> Enc {
+        pub(super) fn new() -> Enc {
             Enc {
                 a: 0x8000,
                 c: 0,
@@ -1614,7 +2328,7 @@ mod tests {
         }
 
         /// Code `d` in the context `cx` (state index, MPS).
-        fn code(&mut self, cx: &mut (usize, u32), d: u32) {
+        pub(super) fn code(&mut self, cx: &mut (usize, u32), d: u32) {
             let (qe, nmps, nlps, sw) = QE[cx.0];
             self.a -= qe;
             if d == cx.1 {
@@ -1644,7 +2358,7 @@ mod tests {
         }
 
         /// FLUSH (E.2.9), then the 0xFF 0xAC end marker.
-        fn finish(mut self) -> Vec<u8> {
+        pub(super) fn finish(mut self) -> Vec<u8> {
             let temp = self.c + self.a;
             self.c |= 0xFFFF;
             if self.c >= temp {
@@ -1690,7 +2404,7 @@ mod tests {
 
     /// A generic region's context at (x, y), pixel by pixel as T.88
     /// Figures 3–6 place them (the bit order the decoder uses).
-    fn context(bm: &Bitmap, x: i64, y: i64, template: u8, at: &At) -> usize {
+    pub(super) fn context(bm: &Bitmap, x: i64, y: i64, template: u8, at: &At) -> usize {
         let p = |dx: i64, dy: i64| bm.get(x + dx, y + dy) as usize;
         let a = |i: usize| p(i64::from(at[i].0), i64::from(at[i].1));
         let bits: Vec<usize> = match template {
@@ -1756,7 +2470,7 @@ mod tests {
     }
 
     /// A test image: random rectangles, some rows repeated (for TPGDON).
-    fn image(rng: &mut Rng, w: usize, h: usize) -> Bitmap {
+    pub(super) fn image(rng: &mut Rng, w: usize, h: usize) -> Bitmap {
         let mut bm = Bitmap::new(w, h, 0).unwrap();
         for _ in 0..(w * h / 40).max(1) {
             let (x0, y0) = (rng.next() as usize % w, rng.next() as usize % h);
@@ -1802,7 +2516,7 @@ mod tests {
     }
 
     /// One segment: header (short forms, page 1) and data.
-    fn segment(number: u32, kind: u8, refs: &[u8], data: &[u8]) -> Vec<u8> {
+    pub(super) fn segment(number: u32, kind: u8, refs: &[u8], data: &[u8]) -> Vec<u8> {
         let mut s = number.to_be_bytes().to_vec();
         s.push(kind);
         s.push((refs.len() as u8) << 5);
@@ -1813,7 +2527,7 @@ mod tests {
         s
     }
 
-    fn page_info(w: u32, h: u32, flags: u8) -> Vec<u8> {
+    pub(super) fn page_info(w: u32, h: u32, flags: u8) -> Vec<u8> {
         let mut d = Vec::new();
         for v in [w, h, 0, 0] {
             d.extend(v.to_be_bytes());
@@ -1824,7 +2538,7 @@ mod tests {
     }
 
     /// A region segment information field.
-    fn region_info(w: u32, h: u32, x: u32, y: u32, op: u8) -> Vec<u8> {
+    pub(super) fn region_info(w: u32, h: u32, x: u32, y: u32, op: u8) -> Vec<u8> {
         let mut d = Vec::new();
         for v in [w, h, x, y] {
             d.extend(v.to_be_bytes());
@@ -1834,7 +2548,7 @@ mod tests {
     }
 
     /// The PDF samples of a bitmap: rows packed, 0 for black.
-    fn samples(bm: &Bitmap) -> Vec<u8> {
+    pub(super) fn samples(bm: &Bitmap) -> Vec<u8> {
         let mut out = bm.data.iter().map(|b| !b).collect::<Vec<u8>>();
         if !bm.w.is_multiple_of(8) {
             for row in out.chunks_exact_mut(bm.stride) {
@@ -1904,6 +2618,8 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at: NOMINAL_AT,
+                skip: None,
+                ext: None,
             };
             let fast = generic(&mut mq, &mut cx, &p, &mut 0).unwrap();
             let mut mq = Mq::new(&data);
@@ -2011,7 +2727,7 @@ mod tests {
         let mut s = page_info(8, 8, 0);
         s.extend(segment(1, 38, &[], &d));
         assert!(decode(&s, None).is_none());
-        // A halftone region: not supported yet.
+        // A halftone region with no pattern dictionary to draw from.
         let mut s = page_info(8, 8, 0);
         s.extend(segment(1, 22, &[], &region_info(8, 8, 0, 0, 0)));
         assert!(decode(&s, None).is_none());

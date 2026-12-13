@@ -53,6 +53,7 @@ const MAX_MAGNITUDE: f64 = 1e15;
 /// shortens, by object. Streams that don't get shorter are left out.
 /// Pages in `skip` are left out (clean has rewritten them, trimming its
 /// output through [`trim_ops`]).
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn plan(
     doc: &Document,
     tolerance: f64,

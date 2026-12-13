@@ -94,6 +94,7 @@ const KNOWN = new Map([
   ["0000825.pdf", "a Multiply-blended red over a photo: pdf.js draws it flat; Quire, like a second renderer, lets the photo through"],
   ["0000558.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
   ["0000552.pdf", "soft-masked artwork that pdf.js draws differently from Quire and a second renderer"],
+  ["transparency-cmyk-group.pdf", "pdf.js ignores a group's /CS and mixes in sRGB; Quire mixes in the CMYK group space, as a second renderer does (D188, D196)"],
   // Scanned pages: every renderer resamples the scan its own way; pdf.js and
   // a second renderer differ from each other as much as from Quire.
   ["0000356.pdf", "a scanned book page resampled differently by every renderer"],

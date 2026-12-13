@@ -68,6 +68,7 @@ pub fn open(data: impl Into<Vec<u8>>, opts: OpenOptions) -> Result<Document> {
 }
 
 /// Open `data` as `format`, whatever its bytes look like.
+#[inline(never)] // D195: out of line, cold on a first call
 pub fn open_as(data: &[u8], format: Format, opts: OpenOptions) -> Result<Document> {
     if data.len() as u64 > opts.limits.max_file_size {
         return Err(Error::limit(

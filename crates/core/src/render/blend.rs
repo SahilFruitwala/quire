@@ -256,6 +256,48 @@ pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, s
     dst[3] = (a_r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
 }
 
+/// [`lerp`] in the colour space `space` of the group below (§11.3.4, D196):
+/// a non-isolated group's layer holds the backdrop with the group drawn
+/// on it, and compositing it at opacity `k` is the premultiplied mix
+/// `(1 − k)·αb·Cb + k·αl·Cl` of the two, in the space's components, shown
+/// in sRGB again. Equal pixels (most of the layer) and `k` of 0 or 1 need
+/// no space: they are [`lerp`]'s.
+pub(crate) fn lerp_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpace) {
+    if *dst == src || k <= 0.0 {
+        return;
+    }
+    if k >= 1.0 {
+        *dst = src;
+        return;
+    }
+    let a_b = f32::from(dst[3]) / 255.0;
+    let a_l = f32::from(src[3]) / 255.0;
+    let a_r = a_b + (a_l - a_b) * k;
+    if a_r <= 0.0 {
+        *dst = [0; 4];
+        return;
+    }
+    let straight = |px: [u8; 4]| {
+        let alpha = f32::from(px[3]);
+        if alpha <= 0.0 {
+            return [0.0f32; 3];
+        }
+        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
+    };
+    let cb = space.to_group(straight(*dst));
+    let cl = space.to_group(straight(src));
+    let (wb, wl) = ((1.0 - k) * a_b / a_r, k * a_l / a_r);
+    let mut cr = [0.0f32; 4];
+    for ((r, b), l) in cr.iter_mut().zip(cb).zip(cl) {
+        *r = wb * b + wl * l;
+    }
+    let rgb = space.show(cr);
+    for (d, v) in dst.iter_mut().zip(rgb) {
+        *d = (v.clamp(0.0, 1.0) * a_r * 255.0 + 0.5) as u8;
+    }
+    dst[3] = (a_r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
 /// One slot of [`Memo`]: the call `(dst, src, k bits)` and its result,
 /// valid when `epoch` is the memo's own.
 #[derive(Clone, Copy, Default)]
@@ -265,7 +307,8 @@ struct Slot {
     epoch: u32,
 }
 
-/// Remembers [`composite_in`]'s results over one composite pass (D189).
+/// Remembers [`composite_in`]'s (and [`lerp_in`]'s, D196) results over one
+/// composite pass (D189).
 /// The call is a pure function of the backdrop pixel, the source pixel and
 /// `k` once the blend mode and space are fixed, and a layer is mostly runs
 /// and a few repeated colours, so two levels catch nearly every pixel: the
@@ -306,6 +349,26 @@ impl Memo {
         bm: Blend,
         space: &GroupSpace,
     ) {
+        self.call(dst, src, k, space, Some(bm));
+    }
+
+    /// [`lerp_in`] with the same arguments, remembered (D196). One pass
+    /// uses either this or [`Memo::composite_in`], not both.
+    pub(crate) fn lerp_in(&mut self, dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpace) {
+        self.call(dst, src, k, space, None);
+    }
+
+    /// [`composite_in`] with `bm`, or [`lerp_in`] without, on `dst`, or
+    /// the remembered result for the same `(dst, src, k)`: a pure function
+    /// of those within a pass.
+    fn call(
+        &mut self,
+        dst: &mut [u8; 4],
+        src: [u8; 4],
+        k: f32,
+        space: &GroupSpace,
+        bm: Option<Blend>,
+    ) {
         let key = [
             u32::from_le_bytes(*dst),
             u32::from_le_bytes(src),
@@ -332,7 +395,10 @@ impl Memo {
         let out = match self.slots.get_mut(i) {
             Some(s) if s.epoch == self.epoch && s.key == key => s.out,
             slot => {
-                composite_in(dst, src, k, bm, space);
+                match bm {
+                    Some(bm) => composite_in(dst, src, k, bm, space),
+                    None => lerp_in(dst, src, k, space),
+                }
                 if let Some(s) = slot {
                     *s = Slot {
                         key,
@@ -445,6 +511,51 @@ mod tests {
         assert_eq!(d, [50, 100, 100, 255]);
     }
 
+    #[test]
+    fn lerping_in_a_space() {
+        let cmyk = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let (back, layer) = ([40, 200, 230, 255], [250, 240, 10, 255]);
+        // k of 0 and 1, and equal pixels, are the plain cases.
+        let mut d = back;
+        lerp_in(&mut d, layer, 0.0, &cmyk);
+        assert_eq!(d, back);
+        lerp_in(&mut d, layer, 1.0, &cmyk);
+        assert_eq!(d, layer);
+        let mut d = back;
+        lerp_in(&mut d, back, 0.5, &cmyk);
+        assert_eq!(d, back);
+        // The Gray space is linear: the same as lerping in sRGB, up to
+        // rounding, and lerp's alpha.
+        for k in [0.25, 0.5, 0.8] {
+            let (mut a, mut b) = ([100, 100, 100, 200], [100, 100, 100, 200]);
+            let src = [40, 40, 40, 255];
+            lerp(&mut a, src, k);
+            lerp_in(&mut b, src, k, &GroupSpace::Gray);
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1),
+                "{a:?} {b:?}"
+            );
+        }
+        // In CMYK it is the mix of the inks: half way between a cyan ink
+        // and a yellow one is (0.5, 0, 0.5, 0), as the forward map shows
+        // it, to within the accuracy of the inverse table (D188).
+        let (cyan, yellow) = ([0, 174, 239, 255], [255, 242, 0, 255]);
+        let mut d = cyan;
+        lerp_in(&mut d, yellow, 0.5, &cmyk);
+        let want = cmyk.show([0.5, 0.0, 0.5, 0.0]);
+        let want = want.map(|v| (v * 255.0 + 0.5) as u8);
+        assert!(
+            d[..3].iter().zip(want).all(|(x, y)| x.abs_diff(y) <= 12) && d[3] == 255,
+            "{d:?} {want:?}"
+        );
+        // Over a clear backdrop the layer's own colour comes back, at
+        // k of its alpha.
+        let mut d = [0, 0, 0, 0];
+        lerp_in(&mut d, [100, 0, 0, 255], 0.5, &cmyk);
+        assert_eq!(d[3], 128);
+        assert!(d[0] > 40 && d[1] < 10, "{d:?}");
+    }
+
     /// A rough generator for pixels: runs, repeats and a spread of values
     /// (enough keys that slots collide).
     fn pixels(n: usize, seed: u32) -> Vec<([u8; 4], [u8; 4], f32)> {
@@ -490,6 +601,21 @@ mod tests {
                 composite_in(&mut want, s, k, bm, &space);
                 memo.composite_in(&mut got, s, k, bm, &space);
                 assert_eq!(got, want, "{bm:?} {d:?} {s:?} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_memo_gives_what_lerp_in_gives() {
+        let space = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let mut memo = Memo::default();
+        for pass in 0..3 {
+            memo.begin();
+            for (d, s, k) in pixels(3000, 11 + pass) {
+                let (mut want, mut got) = (d, d);
+                lerp_in(&mut want, s, k, &space);
+                memo.lerp_in(&mut got, s, k, &space);
+                assert_eq!(got, want, "{d:?} {s:?} {k}");
             }
         }
     }

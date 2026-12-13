@@ -354,3 +354,23 @@ fn arguments_and_limits() {
     no_annots.annotations = false;
     assert!(d.render_page_svg(0, &no_annots).is_ok());
 }
+
+/// A knockout group is written out with `/K true`, so the page redrawn as
+/// PDF knocks its objects out as the original does (D196). SVG has no
+/// knockout and draws the group's objects over one another.
+#[test]
+fn a_knockout_group_stays_a_knockout_group() {
+    let d = corpus("transparency-knockout.pdf");
+    let back = as_pdf(&d);
+    let f = differ(&render(&d), &render(&back));
+    assert!(f < 0.005, "{:.3}% of pixels differ", f * 100.0);
+    let out = d.pages_to_pdf(&[0], &VectorOptions::default()).unwrap();
+    let bytes = out.save(&SaveOptions::default()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/K true"), "no /K in the redrawn PDF");
+    // A page without a knockout group gets no /K.
+    let plain = corpus("transparency-smask-tr.pdf");
+    let out = plain.pages_to_pdf(&[0], &VectorOptions::default()).unwrap();
+    let bytes = out.save(&SaveOptions::default()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("/K true"));
+}

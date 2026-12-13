@@ -164,6 +164,252 @@ fn jbig2_streams(data: &[u8]) -> Vec<Vec<u8>> {
         s.extend(segment(2, 6, &[1], &t));
         out.push(s);
     }
+    out.extend(jbig2_feature_streams(data, &page, &region));
+    out.extend(jbig2_huffman_streams(data, &page, &region));
+    out
+}
+
+/// JBIG2 streams for the parts D197 added, the input split in two where
+/// two coded parts are needed: generic refinement regions (over the page,
+/// over an intermediate generic region, chained through an intermediate
+/// refinement region), the extended generic template (refused), a pattern dictionary
+/// and halftone regions (each template, MMR, skipping, a rotated grid,
+/// every operator, an intermediate one refined), and a symbol dictionary
+/// that starts from another's contexts (plain and with aggregation).
+fn jbig2_feature_streams(data: &[u8], page: &dyn Fn(u32, u32) -> Vec<u8>, region: &dyn Fn(u32, u32, u32, u32) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let (a, b) = data.split_at(split);
+    let at4: &[u8] = &[3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE];
+    let with = |header: Vec<u8>, coded: &[u8]| [header, coded.to_vec()].concat();
+    let generic = |kind: u8, n: u8, coded: &[u8]| {
+        let d = [region(40, 30, 0, 0), vec![0], at4.to_vec(), coded.to_vec()].concat();
+        segment(n, kind, &[], &d)
+    };
+    let mut out = Vec::new();
+    // Refinement regions over the page, templates 0 and 1, with and
+    // without typical prediction.
+    for flags in [0u8, 2, 1, 3] {
+        let mut h = region(40, 30, 5, 4);
+        h.push(flags);
+        if flags & 1 == 0 {
+            h.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        let mut s = page(64, 48);
+        s.extend(generic(38, 1, a));
+        s.extend(segment(2, 42, &[], &with(h, b)));
+        out.push(s);
+    }
+    // Over an intermediate generic region, and through an intermediate
+    // refinement region.
+    for chain in [false, true] {
+        let mut h = region(40, 30, 3, 2);
+        h.push(0);
+        h.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        let mut s = page(64, 48);
+        s.extend(generic(36, 1, a));
+        if chain {
+            s.extend(segment(2, 40, &[1], &with(h.clone(), b)));
+            s.extend(segment(3, 43, &[2], &with(h, a)));
+        } else {
+            s.extend(segment(2, 42, &[1], &with(h, b)));
+        }
+        out.push(s);
+    }
+    // The extended generic template: not drawn (D197), so this only keeps
+    // its refusal under test.
+    let mut d = region(60, 40, 2, 3);
+    d.push(0x10);
+    d.extend([0xFE, 0, 0, 0xFE, 0xFE, 0xFF, 0xFF, 0xFE, 1, 0xFE, 2, 0xFF, 0xFD, 0, 0xFC, 0, 2, 0xFE, 3, 0xFF, 0xFE, 0xFE, 0xFD, 0xFF]);
+    d.extend_from_slice(data);
+    let mut s = page(64, 48);
+    s.extend(segment(1, 38, &[], &d));
+    out.push(s);
+    // A pattern dictionary (4 × 4, 16 patterns) and a halftone region
+    // using it, arithmetic-coded with each template and MMR-coded.
+    for (pd_flags, ht_flags, hrx, hry) in [
+        (0u8, 0u8, 0x400u16, 0u16),
+        (2, 2, 0x400, 0),
+        (4, 4, 0x300, 0),
+        (6, 6, 0x400, 0),
+        (1, 1, 0x400, 0),
+        (0, 0x08, 0x2D4, 0x2D4),
+        (0, 0x08 | 0x30, 0x400, 0x100),
+        (0, 0x20 | 0x80, 0x300, 0),
+        (0, 0x40 | 0x10, 0x3FF, 0x001),
+    ] {
+        let mut pd = vec![pd_flags, 4, 4];
+        pd.extend(15u32.to_be_bytes());
+        let mut h = region(40, 30, 0, 0);
+        h.push(ht_flags);
+        h.extend(10u32.to_be_bytes());
+        h.extend(8u32.to_be_bytes());
+        h.extend(0i32.to_be_bytes());
+        h.extend((-512i32).to_be_bytes());
+        h.extend(hrx.to_be_bytes());
+        h.extend(hry.to_be_bytes());
+        let mut s = page(64, 48);
+        s.extend(segment(1, 16, &[], &with(pd, a)));
+        s.extend(segment(2, 22, &[1], &with(h, b)));
+        out.push(s);
+    }
+    // An intermediate halftone region, refined onto the page.
+    let mut pd = vec![0, 3, 5];
+    pd.extend(7u32.to_be_bytes());
+    let mut h = region(40, 30, 0, 0);
+    h.push(0);
+    h.extend(8u32.to_be_bytes());
+    h.extend(6u32.to_be_bytes());
+    h.extend(0i32.to_be_bytes());
+    h.extend(0i32.to_be_bytes());
+    h.extend(0x300u16.to_be_bytes());
+    h.extend(0u16.to_be_bytes());
+    let mut r = region(40, 30, 1, 1);
+    r.extend([3, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut s = page(64, 48);
+    s.extend(segment(1, 16, &[], &with(pd, a)));
+    s.extend(segment(2, 20, &[1], &with(h, b)));
+    s.extend(segment(3, 42, &[2], &with(r, a)));
+    out.push(s);
+    // Dictionaries that start from the one before's contexts: the first
+    // keeps them (flag bit 9), the second uses them (bit 8), generic and
+    // aggregate, and a text region draws the second's symbols.
+    for refagg in [false, true] {
+        let dict = |flags: u16, numex: u32, new: u32, rat: bool, coded: &[u8]| {
+            let mut d = flags.to_be_bytes().to_vec();
+            d.extend_from_slice(at4);
+            if rat {
+                d.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+            d.extend(numex.to_be_bytes());
+            d.extend(new.to_be_bytes());
+            d.extend_from_slice(coded);
+            d
+        };
+        let (c1, c2) = a.split_at(a.len() / 2);
+        let mut t = region(64, 48, 0, 0);
+        t.extend([0x00, 0x10]);
+        t.extend(20u32.to_be_bytes());
+        t.extend_from_slice(b);
+        let mut s = page(64, 48);
+        s.extend(segment(1, 0, &[], &dict(0x0200, 4, 4, false, c1)));
+        if refagg {
+            s.extend(segment(2, 0, &[1], &dict(0x0302, 4, 4, true, c2)));
+        } else {
+            s.extend(segment(2, 0, &[1], &dict(0x0100, 8, 4, false, c2)));
+        }
+        s.extend(segment(3, 6, &[2], &t));
+        out.push(s);
+    }
+    out
+}
+
+/// JBIG2 streams for Huffman coding (D198), the input split in two where
+/// two coded parts are needed: symbol dictionaries (standard tables, each
+/// selection of a custom table, aggregate symbols with a refinement) and
+/// text regions (standard tables B.6 to B.15, custom tables, refinement,
+/// strips, corners, transposition), table segments of several shapes
+/// (with and without an out-of-band line, narrow and wide fields) that the
+/// dictionaries and regions refer to, and a Huffman dictionary with a
+/// Huffman text region over it.
+fn jbig2_huffman_streams(data: &[u8], page: &dyn Fn(u32, u32) -> Vec<u8>, region: &dyn Fn(u32, u32, u32, u32) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let (a, b) = data.split_at(split);
+    let mut out = Vec::new();
+    // Table segments (type 53): flags (out of band, prefix and range field
+    // sizes), HTLOW, HTHIGH, then the lines from the input. Alone, then
+    // four of them as a dictionary's tables.
+    let table = |n: u8, flags: u8, low: i32, high: i32, coded: &[u8]| {
+        let mut d = vec![flags];
+        d.extend(low.to_be_bytes());
+        d.extend(high.to_be_bytes());
+        d.extend_from_slice(coded);
+        segment(n, 53, &[], &d)
+    };
+    let tables = |coded: &[u8]| {
+        let mut v = Vec::new();
+        for (i, (flags, low, high)) in [
+            (0x25u8, -5i32, 60i32),
+            (0x01, 0, 4),
+            (0x77, -1000, 1000),
+            (0x4A, i32::MIN, i32::MAX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.push(table(10 + i as u8, flags, low, high, &coded[(i * 7).min(coded.len())..]));
+        }
+        v
+    };
+    for flags in [0x25u8, 0x00, 0x7F, 0x01] {
+        let mut s = page(64, 48);
+        s.extend(table(10, flags, -20, 300, data));
+        out.push(s);
+    }
+    // Dictionaries: (flags, how many custom tables it names).
+    let dict = |flags: u16, numex: u32, new: u32, rat: bool, coded: &[u8]| {
+        let mut d = flags.to_be_bytes().to_vec();
+        if rat {
+            d.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        d.extend(numex.to_be_bytes());
+        d.extend(new.to_be_bytes());
+        d.extend_from_slice(coded);
+        d
+    };
+    let text = |flags: u16, hflags: u16, rat: bool, coded: &[u8]| {
+        let mut t = region(64, 48, 0, 0);
+        t.extend(flags.to_be_bytes());
+        t.extend(hflags.to_be_bytes());
+        if rat {
+            t.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        t.extend(24u32.to_be_bytes());
+        t.extend_from_slice(coded);
+        t
+    };
+    for (dflags, customs, rat) in [
+        (0x0001u16, 0usize, false),
+        (0x0015, 0, false),
+        (0x0003, 0, true),
+        (0x000D, 1, false),
+        (0x0031, 1, false),
+        (0x00C1, 2, false),
+        (0x00FD, 4, false),
+        (0x00FF, 4, true),
+        (0x0203, 0, true),
+    ] {
+        let mut s = page(64, 48);
+        for t in tables(b).into_iter().take(customs) {
+            s.extend(t);
+        }
+        let refs: Vec<u8> = (10..10 + customs as u8).collect();
+        s.extend(segment(1, 0, &refs, &dict(dflags, 8, 8, rat, a)));
+        s.extend(segment(2, 6, &[1], &text(0x0001, 0x0000, false, b)));
+        out.push(s);
+    }
+    // Text regions: (region flags, Huffman flags, customs, refinement AT).
+    for (flags, hflags, customs, rat) in [
+        (0x0001u16, 0x0000u16, 0usize, false),
+        (0x0001, 0x0001, 0, false),
+        (0x0001 | 0x0004, 0x0002 | 0x0008 | 0x0020, 0, false),
+        (0x0001 | 0x0002, 0x0000, 0, true),
+        (0x0001 | 0x0002 | 0x8000, 0x4000, 1, false),
+        (0x0001 | 0x0002, 0x0555 & !0x0003, 0, true),
+        (0x0001 | 0x0010 | 0x0040, 0x0000, 0, false),
+        (0x0001 | 0x0030 | 0x0C00, 0x0003, 1, false),
+        (0x0001 | 0x0002, 0x0003 | 0x000C | 0x0030, 3, true),
+        (0x0001 | 0x0002, 0x0FC0 | 0x4000, 4, true),
+    ] {
+        let mut s = page(64, 48);
+        for t in tables(a).into_iter().take(customs) {
+            s.extend(t);
+        }
+        let refs: Vec<u8> = [1u8].into_iter().chain(10..10 + customs as u8).collect();
+        let refs = &refs[..refs.len().min(4)];
+        s.extend(segment(1, 0, &[], &dict(0x0001, 8, 8, false, a)));
+        s.extend(segment(2, 6, refs, &text(flags, hflags, rat, b)));
+        out.push(s);
+    }
     out
 }
 

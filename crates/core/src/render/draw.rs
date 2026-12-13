@@ -91,6 +91,11 @@ struct Layer {
     /// Whether the layer is shown through `space` when it ends: it is an
     /// isolated group with a Gray or CMYK `/CS`.
     project: bool,
+    /// A knockout group (§11.4.6.2, D196): what is painted in it, each
+    /// object and each nested group, is composited with the group's
+    /// initial backdrop, `below` for a non-isolated group and clear for an
+    /// isolated one, and replaces what the group has so far by its shape.
+    knockout: bool,
     /// Every pixel drawn into the layer so far: outside it, an isolated
     /// layer is still clear and a non-isolated one still the backdrop,
     /// and compositing either leaves the canvas as it is.
@@ -679,7 +684,8 @@ impl DrawDevice {
     }
 
     /// Composite a group's layer `group` over `rect` onto the canvas,
-    /// blending in `space` where it isn't RGB (D188).
+    /// blending in `space` where it isn't RGB (D188), and mixing a
+    /// non-isolated group's layer with the backdrop there too (D196).
     #[allow(clippy::too_many_arguments)]
     fn composite_layer(
         &mut self,
@@ -723,8 +729,110 @@ impl DrawDevice {
                     }
                 } else if k >= 1.0 {
                     *d = *s;
+                } else if let Some(sp) = space {
+                    self.memo.lerp_in(d, *s, k, sp);
                 } else {
                     lerp(d, *s, k);
+                }
+            }
+        }
+    }
+
+    /// Composite what a knockout group's element left in `group` over `rect`
+    /// into the group below (§11.4.6.2, D196): the element is composited
+    /// with the group's initial backdrop, at opacity `alpha` times `mask`
+    /// and in `blend`, and the result replaces what the group holds by the
+    /// element's shape `f`: `(1 − f)·prev + f·result` on premultiplied
+    /// pixels, which is the spec's `αg = (1 − f)·αg + f·α'` with the
+    /// colour weighted the same way. An element drawn by the interpreter
+    /// (`exact`) was painted at opacity 1, so its layer's alpha is its
+    /// shape. A nested group's alpha is shape times opacity, which isn't
+    /// told apart: its opacity is taken as the largest alpha it reached
+    /// (1 for opaque content, 0.5 where everything inside is at 0.5) and
+    /// its shape is alpha over that, so a uniformly translucent group
+    /// knocks out whole and keeps its anti-aliased edge.
+    #[allow(clippy::too_many_arguments)]
+    fn knock_layer(
+        &mut self,
+        group: &[u8],
+        rect: IRect,
+        exact: bool,
+        blend: Blend,
+        alpha: f32,
+        mask: Option<&Rc<Mask>>,
+        space: &GroupSpace,
+    ) {
+        let space = (!space.is_rgb()).then_some(space);
+        self.memo.begin();
+        let w = self.width as usize;
+        let org = self.org();
+        let Some(top) = self.layers.last() else {
+            return;
+        };
+        // The initial backdrop: the canvas under a non-isolated group,
+        // else clear.
+        let init = (!top.isolated).then_some(top.below.as_slice());
+        let span = |y: i32| {
+            let ((x0, yu), (x1, _)) = (local(org, rect.x0, y)?, local(org, rect.x1, y)?);
+            let from = yu.saturating_mul(w).saturating_add(x0).saturating_mul(4);
+            let to = yu.saturating_mul(w).saturating_add(x1).saturating_mul(4);
+            Some(from..to)
+        };
+        let peak = if exact {
+            255
+        } else {
+            (rect.y0..rect.y1)
+                .filter_map(|y| group.get(span(y)?))
+                .flat_map(|row| row.as_chunks::<4>().0.iter().map(|p| p[3]))
+                .max()
+                .unwrap_or(0)
+        };
+        if peak == 0 {
+            return;
+        }
+        let (peak_f, opacity) = (f32::from(peak), alpha * f32::from(peak) / 255.0);
+        for y in rect.y0..rect.y1 {
+            let Some(span) = span(y) else {
+                continue;
+            };
+            let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span.clone()))
+            else {
+                continue;
+            };
+            let back = init.and_then(|b| b.get(span)).map(|r| r.as_chunks::<4>().0);
+            let pairs = dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+                .enumerate();
+            for (i, (d, s)) in pairs {
+                let a = s[3];
+                if a == 0 {
+                    continue;
+                }
+                let x = rect.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                let q = match mask {
+                    Some(m) => opacity * f32::from(m.at(x, y)) / 255.0,
+                    None => opacity,
+                };
+                // The element's colour, opaque.
+                let un = |v: u8| {
+                    let up = u32::from(v)
+                        .saturating_mul(255)
+                        .saturating_add(u32::from(a) / 2);
+                    up.checked_div(u32::from(a)).unwrap_or(0).min(255) as u8
+                };
+                let px = [un(s[0]), un(s[1]), un(s[2]), 255];
+                let mut e = back.and_then(|b| b.get(i)).copied().unwrap_or([0; 4]);
+                match space {
+                    Some(sp) => self.memo.composite_in(&mut e, px, q, blend, sp),
+                    None => composite(&mut e, px, q, blend),
+                }
+                if a >= peak {
+                    *d = e;
+                } else {
+                    lerp(d, e, f32::from(a) / peak_f);
                 }
             }
         }
@@ -1294,9 +1402,20 @@ impl Device for DrawDevice {
             isolated,
             space,
             project,
+            knockout: false,
             dirty: Dirty::default(),
         });
         true
+    }
+
+    fn knockout_group(&mut self) {
+        if let Some(l) = self.layers.last_mut() {
+            l.knockout = true;
+        }
+    }
+
+    fn in_knockout(&self) -> bool {
+        self.layers.last().is_some_and(|l| l.knockout)
     }
 
     fn page_group(&mut self, space: &GroupSpace) {
@@ -1316,6 +1435,33 @@ impl Device for DrawDevice {
     }
 
     fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
+        self.finish_group(blend, alpha, mask, false);
+    }
+
+    fn end_element(&mut self, blend: Blend, alpha: f64) {
+        self.finish_group(blend, alpha, None, true);
+    }
+
+    fn lazy_soft_masks(&self) -> bool {
+        true
+    }
+
+    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
+        let same = match (&self.soft, &mask) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.soft = mask;
+            self.refresh_clip();
+        }
+    }
+}
+
+impl DrawDevice {
+    /// [`Device::end_group`], and [`Device::end_element`] when `exact`.
+    fn finish_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>, exact: bool) {
         let Some(layer) = self.layers.pop() else {
             return;
         };
@@ -1339,7 +1485,11 @@ impl Device for DrawDevice {
                 }
             }
             let below = self.space().clone();
-            self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask, &below);
+            if self.in_knockout() {
+                self.knock_layer(&group, drawn, exact, blend, alpha, mask, &below);
+            } else {
+                self.composite_layer(&group, drawn, layer.isolated, blend, alpha, mask, &below);
+            }
             let mut d = Dirty::default();
             d.add(drawn);
             self.touch(d);
@@ -1354,22 +1504,6 @@ impl Device for DrawDevice {
             self.spare_dirty = left.rect();
         } else {
             self.max_bytes = self.max_bytes.saturating_add(group.len());
-        }
-    }
-
-    fn lazy_soft_masks(&self) -> bool {
-        true
-    }
-
-    fn set_soft_mask(&mut self, mask: Option<Rc<Mask>>) {
-        let same = match (&self.soft, &mask) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.soft = mask;
-            self.refresh_clip();
         }
     }
 }

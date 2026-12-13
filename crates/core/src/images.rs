@@ -277,6 +277,7 @@ pub(crate) fn skip_inline_image(lx: &mut Lexer<'_>) {
 }
 
 /// Every image drawn on a page, with the largest size it is drawn at.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn placements(doc: &Document) -> HashMap<ObjId, Placement> {
     let mut w = Walker {
         doc,
@@ -819,6 +820,7 @@ pub(crate) struct MattePlan {
 /// stay in colour, since one mask can't have both. `done` holds outcomes
 /// from workers ([`Document::image_jobs`]); without it they are computed
 /// here.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn matte_plan(
     doc: &Document,
     places: &HashMap<ObjId, Placement>,
@@ -1767,6 +1769,7 @@ fn palette_outcome(
 
 /// The new dictionary (without `/Length`) and data for an outcome, or
 /// `None` to keep the stream as it is.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, Vec<u8>)> {
     let d = &s.dict;
     match out {
@@ -1928,6 +1931,7 @@ fn set_gray(nd: &mut Dict) {
 /// `/Length`), the new data and whether the writer must compare whole
 /// objects (see [`Outcome::checked_whole`]), or `None` to keep the stream
 /// as it is.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn recompress(
     doc: &Document,
     s: &Stream,

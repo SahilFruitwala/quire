@@ -42,6 +42,8 @@ struct Out {
     begin: Vec<u64>,
     min_depth: usize,
     isolated: bool,
+    /// `/K true` (D196).
+    knockout: bool,
 }
 
 /// An image's content key, and the colour a soft stencil is painted in.
@@ -528,6 +530,14 @@ impl PdfOut {
 
     /// A group's content as a form XObject; its name.
     fn group_form(&mut self, o: Out, w: f64, h: f64) -> Result<String> {
+        let mut g = dict(vec![
+            ("Type", name("Group")),
+            ("S", name("Transparency")),
+            ("I", Object::Bool(o.isolated)),
+        ]);
+        if o.knockout {
+            g.insert(Name::from("K"), Object::Bool(true));
+        }
         let d = dict(vec![
             ("Type", name("XObject")),
             ("Subtype", name("Form")),
@@ -535,14 +545,7 @@ impl PdfOut {
                 "BBox",
                 Object::Array(vec![int(0), int(0), real(w, 3), real(h, 3)]),
             ),
-            (
-                "Group",
-                Object::Dict(dict(vec![
-                    ("Type", name("Group")),
-                    ("S", name("Transparency")),
-                    ("I", Object::Bool(o.isolated)),
-                ])),
-            ),
+            ("Group", Object::Dict(g)),
             ("Resources", Object::Ref(self.res)),
             ("Filter", name("FlateDecode")),
         ]);
@@ -716,6 +719,14 @@ impl Backend for PdfOut {
             isolated,
             ..Out::default()
         });
+    }
+
+    fn knockout_group(&mut self) {
+        if self.streams.len() > 1
+            && let Some(o) = self.streams.last_mut()
+        {
+            o.knockout = true;
+        }
     }
 
     fn end_group(

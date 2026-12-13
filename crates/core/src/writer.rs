@@ -392,6 +392,7 @@ impl Document {
     }
 
     /// Original bytes plus changed and new objects (D29).
+    #[inline(never)] // D195: out of line, cold on a first call
     fn save_incremental(&self, sink: &mut dyn Sink) -> Result<u64> {
         let unsupported = |m: &str| Err(Error::new(ErrorKind::Unsupported, m.to_owned()));
         let data = self.data();
@@ -813,6 +814,7 @@ fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
 /// would encode it: Flate at `level`, or, without compress, left unfiltered
 /// when the input was (a plain save copies such streams as they are) and
 /// Flate at zlib's default otherwise. Its other filters are dropped.
+#[inline(never)] // D195: out of line, cold on a first call
 fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'static, [u8]>) {
     let mut dict = s.dict.clone();
     let unfiltered = s
