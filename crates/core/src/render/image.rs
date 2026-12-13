@@ -881,6 +881,159 @@ impl Conv {
     }
 }
 
+/// The three channel tables of an 8-bit DeviceRGB conversion, as arrays
+/// (their `1 << 8` entries make the lookups by a byte need no check).
+fn rgb_tables(conv: &Conv) -> Option<[&[u8; 256]; 3]> {
+    let Conv::Channels(t) = conv else {
+        return None;
+    };
+    let [Ok(t0), Ok(t1), Ok(t2)] = t.each_ref().map(|t| <&[u8; 256]>::try_from(t.as_slice()))
+    else {
+        return None;
+    };
+    Some([t0, t1, t2])
+}
+
+/// One row of 8-bit RGB samples to opaque pixels, each byte through its
+/// channel's table: what `unpack` and [`Conv::rgb`] give, without the
+/// `u16` copy and the per-pixel dispatch. Pixels past the row's end are
+/// left as they are.
+fn rgb_row(t: [&[u8; 256]; 3], row: &[u8], out: &mut [[u8; 4]]) {
+    let [t0, t1, t2] = t;
+    let at = |t: &[u8; 256], v: u8| t.get(usize::from(v)).copied().unwrap_or(0);
+    for (d, [r, g, b]) in out.iter_mut().zip(row.as_chunks::<3>().0) {
+        *d = [at(t0, *r), at(t1, *g), at(t2, *b), 255];
+    }
+}
+
+/// The leading blocks of `sums` (one sum each) whose colour `by_sum`
+/// already holds: each is written to `out` at alpha 255 and its sum
+/// cleared. How many there were.
+fn known_blocks(sums: &mut [u64], by_sum: &[Option<[u8; 3]>], out: &mut Vec<u8>) -> usize {
+    let mut done = 0usize;
+    for s in sums {
+        let Some(Some([r, g, b])) = usize::try_from(*s).ok().and_then(|i| by_sum.get(i)) else {
+            break;
+        };
+        out.extend_from_slice(&[*r, *g, *b, 255]);
+        *s = 0;
+        done = done.saturating_add(1);
+    }
+    done
+}
+
+/// Which of a 1-bit stencil's two sample values paint (§8.9.6.2): those
+/// whose decoded value, `s0 + v · (s1 - s0)`, is under a half.
+fn stencil_paint((s0, s1): (f64, f64)) -> [bool; 2] {
+    [0.0, 1.0].map(|v: f64| s0 + v * (s1 - s0) < 0.5)
+}
+
+/// Painted pixels in a block of `valid` pixels holding `ones` set bits (a
+/// missing bit is a 0 sample, so counts as a pixel of sample 0).
+fn stencil_painted(paint: [bool; 2], ones: u64, valid: u64) -> u64 {
+    match paint {
+        [false, false] => 0,
+        [true, true] => valid,
+        [true, false] => valid.saturating_sub(ones),
+        [false, true] => ones,
+    }
+}
+
+/// A block's painted-pixel sum (255 each) over its pixel count: the
+/// rounded average, with no division for a single pixel.
+fn block_avg(sum: u32, count: u32) -> u8 {
+    let avg = if count == 1 {
+        sum
+    } else {
+        sum.saturating_add(count / 2)
+            .checked_div(count)
+            .unwrap_or(0)
+    };
+    avg.min(255) as u8
+}
+
+/// A 1-bit stencil of `w` × `h` (rows of `w.div_ceil(8)` bytes) averaged
+/// down in blocks of `fx` × `fy`, one coverage byte per block: each
+/// block's painted pixels are counted from its set bits (`add_bits`)
+/// instead of pixel by pixel, which gives the sum the per-pixel path adds
+/// up (255 per painted pixel, saturating as its `u32` does). None for a
+/// block width `add_bits` declines, for data that doesn't hold every row
+/// (the per-pixel path's `unpack` leaves a stale chunk of samples where a
+/// short row ends, which is not worth matching), or when the raster can't
+/// be reserved.
+fn reduce_stencil(
+    data: &[u8],
+    (w, h): (usize, usize),
+    (fx, fy): (usize, usize),
+    paint: [bool; 2],
+) -> Option<Vec<u8>> {
+    let row_bytes = w.div_ceil(8);
+    if !bits_supported(fx) || data.len() < row_bytes.saturating_mul(h) {
+        return None;
+    }
+    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
+    let mut out = Vec::new();
+    out.try_reserve_exact(ow.saturating_mul(oh)).ok()?;
+    let mut ones = vec![0u64; ow];
+    // A block's byte from its set-bit count and pixel count, as the
+    // per-pixel path ends up with it.
+    let block = |o: u64, count: u32| {
+        let sum = stencil_painted(paint, o, u64::from(count)).saturating_mul(255);
+        block_avg(u32::try_from(sum).unwrap_or(u32::MAX), count)
+    };
+    // Full-width blocks take theirs from a table by count, made for each
+    // band height (the same one for every band but the last).
+    let (whole, mut table, mut table_rows) = (w.checked_div(fx).unwrap_or(0), Vec::new(), 0u32);
+    let mut rows = 0u32;
+    for y in 0..h {
+        let row = data.get(y.saturating_mul(row_bytes)..).unwrap_or_default();
+        add_bits(row, w, fx, &mut ones);
+        rows = rows.saturating_add(1);
+        let next = y.saturating_add(1);
+        if next.checked_rem(fy) == Some(0) || next == h {
+            let count = u32::try_from(fx).unwrap_or(u32::MAX).saturating_mul(rows);
+            if rows != table_rows && count <= 1 << 16 {
+                table = (0..=u64::from(count)).map(|o| block(o, count)).collect();
+                table_rows = rows;
+            }
+            let (full, edge) = ones.split_at_mut(whole.min(ow));
+            if rows == table_rows {
+                out.extend(full.iter_mut().map(|o| {
+                    let v = usize::try_from(*o).ok().and_then(|o| table.get(o)).copied();
+                    let v = v.unwrap_or_else(|| block(*o, count));
+                    *o = 0;
+                    v
+                }));
+            } else {
+                for o in full {
+                    out.push(block(*o, count));
+                    *o = 0;
+                }
+            }
+            for (bx, o) in edge.iter_mut().enumerate() {
+                let cols = w.saturating_sub(whole.saturating_add(bx).saturating_mul(fx));
+                let count = u32::try_from(cols.max(1))
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(rows);
+                out.push(block(*o, count));
+                *o = 0;
+            }
+            rows = 0;
+        }
+    }
+    Some(out)
+}
+
+/// Zero a block's sums (a plain store for the usual one component, not a
+/// call to `memset`).
+fn clear(sum: &mut [u64]) {
+    if let [s] = sum {
+        *s = 0;
+    } else {
+        sum.fill(0);
+    }
+}
+
 /// Add one row of `n` 8-bit components into `sums`, `fx` pixels to a
 /// block (D77): whole pixels at a time for the usual 1, 3 and 4.
 fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
@@ -902,69 +1055,88 @@ fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
     }
 }
 
+/// Whether [`add_bits`] takes blocks `fx` wide: a multiple of 8 or a
+/// divisor of it.
+fn bits_supported(fx: usize) -> bool {
+    let fx = fx.max(1);
+    fx.is_multiple_of(8) || 8usize.checked_rem(fx) == Some(0)
+}
+
 /// [`add_samples`] for one-component 1-bit rows (scans, D111): each
 /// block's sum is its count of set bits, by whole bytes when `fx` is a
-/// multiple of 8 and by bit groups when it divides 8. False, adding
-/// nothing, for other `fx`.
+/// multiple of 8 and by bit groups when it divides 8. Bits past `w` don't
+/// count and bytes past the row's end count 0. False, adding nothing, for
+/// other `fx`.
 fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
     let fx = fx.max(1);
+    if !bits_supported(fx) {
+        return false;
+    }
     let bytes = w.div_ceil(8);
-    // Bits past `w` in the last byte don't count.
+    // Bits past `w` in the last byte don't count; bytes past the row's end
+    // add nothing, so only those present are visited, the row's last byte
+    // (if present) masked.
     let tail = match w % 8 {
         0 => 0xFF,
         r => 0xFFu8 << 8usize.saturating_sub(r),
     };
-    let byte = |i: usize| {
-        let b = row.get(i).copied().unwrap_or(0);
-        if i.saturating_add(1) == bytes {
-            b & tail
-        } else {
-            b
-        }
+    let have = row.get(..bytes).unwrap_or(row);
+    let (body, last) = match have.split_last() {
+        Some((l, body)) if have.len() == bytes => (body, Some(*l & tail)),
+        _ => (have, None),
     };
     if fx.is_multiple_of(8) {
         let per = fx / 8;
-        for (i, s) in sums.iter_mut().enumerate() {
-            let first = i.saturating_mul(per);
-            for j in first..first.saturating_add(per).min(bytes) {
-                *s = s.saturating_add(u64::from(byte(j).count_ones()));
+        if per == 1 {
+            for (s, b) in sums.iter_mut().zip(body) {
+                *s = s.wrapping_add(u64::from(b.count_ones()));
+            }
+        } else {
+            for (s, bs) in sums.iter_mut().zip(body.chunks(per)) {
+                let c: u32 = bs.iter().map(|b| b.count_ones()).sum();
+                *s = s.wrapping_add(u64::from(c));
             }
         }
-        true
-    } else if 8usize.checked_rem(fx) == Some(0) {
-        // The set bits of each `FX`-bit group, counted for the whole byte at
-        // once (each count fits its group), then added group by group.
-        fn groups<const FX: usize>(sums: &mut [u64], bytes: usize, byte: impl Fn(usize) -> u8) {
-            let mask = ((1u16 << FX).saturating_sub(1)) as u8;
-            for (i, block) in sums
-                .chunks_mut(8usize.checked_div(FX).unwrap_or(1))
-                .enumerate()
-                .take(bytes)
-            {
-                let b = byte(i);
-                let c = match FX {
-                    1 => b,
-                    2 => b.wrapping_sub((b >> 1) & 0x55),
-                    _ => {
-                        let c2 = b.wrapping_sub((b >> 1) & 0x55);
-                        (c2 & 0x33).wrapping_add((c2 >> 2) & 0x33)
-                    }
-                };
-                for (g, s) in block.iter_mut().enumerate() {
-                    let shift = 8usize.saturating_sub(FX.saturating_mul(g.saturating_add(1)));
-                    *s = s.saturating_add(u64::from((c >> shift) & mask));
-                }
-            }
+        if let Some(b) = last
+            && let Some(s) = sums.get_mut(bytes.saturating_sub(1).checked_div(per).unwrap_or(0))
+        {
+            *s = s.wrapping_add(u64::from(b.count_ones()));
         }
-        match fx {
-            1 => groups::<1>(sums, bytes, byte),
-            2 => groups::<2>(sums, bytes, byte),
-            _ => groups::<4>(sums, bytes, byte),
-        }
-        true
-    } else {
-        false
+        return true;
     }
+    // The set bits of each `FX`-bit group of a byte, from a small table by
+    // the group's value, added to the `G` = 8 / `FX` sums the byte covers.
+    // Whole blocks go through fixed-size chunks; a trailing partial block
+    // and the masked last byte, at most two bytes, take the same steps on a
+    // slice.
+    fn groups<const FX: usize, const G: usize>(sums: &mut [u64], body: &[u8], last: Option<u8>) {
+        let table: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+        let mask = (1usize << FX).saturating_sub(1);
+        let add = |block: &mut [u64], b: u8| {
+            for (g, s) in block.iter_mut().enumerate() {
+                let shift = 8usize.saturating_sub(FX.saturating_mul(g.saturating_add(1)));
+                let v = usize::from(b >> shift) & mask;
+                *s = s.wrapping_add(u64::from(table.get(v).copied().unwrap_or(0)));
+            }
+        };
+        let (chunks, _) = sums.as_chunks_mut::<G>();
+        let whole = body.len().min(chunks.len());
+        for (b, block) in body.iter().zip(chunks.iter_mut()) {
+            add(block, *b);
+        }
+        for (i, b) in body.iter().copied().chain(last).enumerate().skip(whole) {
+            let at = i.saturating_mul(G);
+            if let Some(block) = sums.get_mut(at..at.saturating_add(G).min(sums.len())) {
+                add(block, b);
+            }
+        }
+    }
+    match fx {
+        1 => groups::<1, 8>(sums, body, last),
+        2 => groups::<2, 4>(sums, body, last),
+        _ => groups::<4, 2>(sums, body, last),
+    }
+    true
 }
 
 /// One row of the grid, of `n` 8-bit components, each weighed by its
@@ -1529,8 +1701,25 @@ pub(crate) fn load(
             rows = rows.saturating_add(1);
             let next = y.saturating_add(1);
             if next.checked_rem(fy) == Some(0) || next == gh {
-                for (bx, (sum, alpha)) in sums.chunks_exact_mut(n).zip(&mut alphas).enumerate() {
+                // One component, opaque, a band of `fy` rows: each block of
+                // `fx` columns is a full block, so one whose sum has its
+                // colour in `by_sum` is written at once (`known_blocks`).
+                let known = n == 1 && mask.is_none() && rows == fy as u64 && !by_sum.is_empty();
+                let whole = gw.checked_div(fx).unwrap_or(0);
+                let mut bx = 0usize;
+                while bx < ow {
+                    if known {
+                        let run = sums.get_mut(bx..whole).unwrap_or_default();
+                        bx = bx.saturating_add(known_blocks(run, &by_sum, &mut out));
+                    }
+                    let at = bx.saturating_mul(n);
+                    let (Some(sum), Some(alpha)) =
+                        (sums.get_mut(at..at.saturating_add(n)), alphas.get_mut(bx))
+                    else {
+                        break;
+                    };
                     let cols = fx.min(gw.saturating_sub(bx.saturating_mul(fx))).max(1);
+                    bx = bx.saturating_add(1);
                     let count = (cols as u64).saturating_mul(rows).max(1);
                     // Opaque: the plain average. Masked: the average weighed
                     // by alpha, drawn at the block's mean alpha.
@@ -1546,7 +1735,7 @@ pub(crate) fn load(
                     };
                     *alpha = 0;
                     if weight == 0 {
-                        sum.fill(0);
+                        clear(sum);
                         out.extend_from_slice(&[0, 0, 0, 0]);
                         continue;
                     }
@@ -1559,7 +1748,7 @@ pub(crate) fn load(
                         None
                     };
                     if let Some((_, Some(rgb))) = memo {
-                        sum.fill(0);
+                        clear(sum);
                         out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                         continue;
                     }
@@ -1647,6 +1836,28 @@ pub(crate) fn load(
             extent,
         });
     }
+    // A reduced 1-bit stencil: the painted pixels of each block counted
+    // from its bits, as the general path below adds them up.
+    if stencil
+        && bpc == 1
+        && (fx > 1 || fy > 1)
+        && (gw, gh) == (w, h)
+        && let Some(out) = reduce_stencil(
+            &smp.data,
+            (w, h),
+            (fx, fy),
+            stencil_paint(ranges.first().copied().unwrap_or((0.0, 1.0))),
+        )
+    {
+        return Some(Raster {
+            w: ow,
+            h: oh,
+            data: out,
+            stencil,
+            smooth,
+            extent,
+        });
+    }
 
     let mut out = Vec::new();
     out.try_reserve_exact(ow.saturating_mul(oh).saturating_mul(chans))
@@ -1663,12 +1874,23 @@ pub(crate) fn load(
         && key.is_none()
     {
         let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
+        let rgb8 = bpc == 8 && n == 3;
         let mut last = (u64::MAX, [0u8; 3]);
         // Every row gives `w` pixels, filled in place (D159).
         out.resize(w.saturating_mul(h).saturating_mul(4), 0);
         for (y, orow) in out.chunks_exact_mut(w.saturating_mul(4).max(1)).enumerate() {
             let orow = orow.as_chunks_mut::<4>().0;
             let start = y.saturating_mul(row_bytes);
+            // 8-bit RGB: from the bytes through the channel tables. A row
+            // cut short takes the general path below, which reads the
+            // missing samples as 0.
+            if rgb8
+                && let Some(t) = rgb_tables(&conv)
+                && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
+            {
+                rgb_row(t, row, orow);
+                continue;
+            }
             // 8-bit CMYK, Lab, ICC and the like: from the bytes, keyed as
             // the colour cache keys them (one call per pixel was most of a
             // CMYK photo's time).
@@ -1836,12 +2058,7 @@ pub(crate) fn load(
                 let cols = fx.min(gw.saturating_sub(ox.saturating_mul(fx))).max(1);
                 let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
                 // Unreduced (the usual case at preview size): no division.
-                let avg = if count == 1 {
-                    *v
-                } else {
-                    v.saturating_add(count / 2).checked_div(count).unwrap_or(0)
-                };
-                out.push(avg.min(255) as u8);
+                out.push(block_avg(*v, count));
                 *v = 0;
             }
             rows = 0;
@@ -2061,34 +2278,177 @@ mod tests {
         }
     }
 
-    /// Set-bit counts per block are exactly the sums of unpacked samples.
+    /// A xorshift stream of bytes, for rows.
+    fn bytes(x: &mut u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                *x ^= *x << 13;
+                *x ^= *x >> 7;
+                *x ^= *x << 17;
+                *x as u8
+            })
+            .collect()
+    }
+
+    /// Set-bit counts per block are exactly the sums of unpacked samples,
+    /// added onto what the sums hold: every width to 257, the block widths
+    /// the reduction picks, the row's width and 3 (declined), whole rows,
+    /// ones with extra bytes and ones cut short.
     #[test]
     fn bit_sums_match_unpacked_sums() {
         let mut x = 0x2545_F491_4F6C_DD1Du64;
-        for w in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 100, 257] {
-            let row: Vec<u8> = (0..w.div_ceil(8) + 2)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    x as u8
-                })
-                .collect();
-            let mut vals = vec![0u16; w];
-            unpack(&row, 1, &mut vals);
-            for fx in [1usize, 2, 4, 8, 16, 32, 64, 3, w] {
-                let ow = w.div_ceil(fx);
-                let mut want = vec![0u64; ow];
-                add_any(&vals, 1, fx, &mut want);
-                let mut got = vec![0u64; ow];
-                if add_bits(&row, w, fx, &mut got) {
-                    assert_eq!(got, want, "w {w} fx {fx}");
-                } else {
-                    assert!(got.iter().all(|v| *v == 0), "w {w} fx {fx} declined");
-                    assert!(!(fx % 8 == 0 || 8 % fx == 0));
+        for w in 1..=257usize {
+            let bytes_w = w.div_ceil(8);
+            let full = bytes(&mut x, bytes_w + 2);
+            for len in [bytes_w + 2, bytes_w, bytes_w - 1, bytes_w / 2, 0] {
+                let row = &full[..len];
+                let mut vals = vec![0u16; w];
+                unpack(row, 1, &mut vals);
+                for fx in [1usize, 2, 4, 8, 16, 32, 64, 3, w] {
+                    let ow = w.div_ceil(fx);
+                    let start: Vec<u64> = (0..ow as u64).map(|i| i * 5).collect();
+                    let mut want = start.clone();
+                    add_any(&vals, 1, fx, &mut want);
+                    let mut got = start.clone();
+                    if add_bits(row, w, fx, &mut got) {
+                        assert_eq!(got, want, "w {w} fx {fx} len {len}");
+                        assert!(bits_supported(fx));
+                    } else {
+                        assert_eq!(got, start, "w {w} fx {fx} declined");
+                        assert!(!bits_supported(fx));
+                        assert!(!(fx % 8 == 0 || 8 % fx == 0));
+                    }
                 }
             }
         }
+    }
+
+    /// A reduced 1-bit stencil's blocks, counted from the bits, are what
+    /// the per-pixel path gives (the path `load` still takes for block
+    /// widths `add_bits` declines): both `/Decode` orders, and the ones
+    /// that paint everything or nothing, widths to 40, blocks of 2, 4 and
+    /// 8 either way, heights that aren't whole blocks, and data cut short.
+    #[test]
+    fn stencil_blocks_match_the_per_pixel_path() {
+        // The general path's computation, as it was.
+        let general =
+            |data: &[u8], (w, h): (usize, usize), (fx, fy): (usize, usize), r: (f64, f64)| {
+                let (s0, s1) = r;
+                let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
+                let row_bytes = w.div_ceil(8);
+                let mut vals = vec![0u16; w];
+                let mut acc = vec![0u32; ow];
+                let mut out = Vec::new();
+                let mut rows = 0u32;
+                for y in 0..h {
+                    unpack(data.get(y * row_bytes..).unwrap_or_default(), 1, &mut vals);
+                    for (xi, v) in vals.iter().enumerate() {
+                        let a: u32 = if s0 + f64::from(*v) * (s1 - s0) < 0.5 {
+                            255
+                        } else {
+                            0
+                        };
+                        acc[xi / fx] = acc[xi / fx].saturating_add(a);
+                    }
+                    rows += 1;
+                    if (y + 1) % fy == 0 || y + 1 == h {
+                        for (i, v) in acc.iter_mut().enumerate() {
+                            let cols = fx.min(w - i * fx);
+                            let count = cols as u32 * rows;
+                            let avg = if count == 1 {
+                                *v
+                            } else {
+                                (*v + count / 2) / count
+                            };
+                            out.push(avg.min(255) as u8);
+                            *v = 0;
+                        }
+                        rows = 0;
+                    }
+                }
+                assert_eq!(out.len(), ow * oh);
+                out
+            };
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for r in [(0.0, 1.0), (1.0, 0.0), (0.0, 0.0), (1.0, 1.0), (0.2, 0.9)] {
+            for w in 1..=40usize {
+                for h in [1usize, 3, 8, 13, 17] {
+                    let row_bytes = w.div_ceil(8);
+                    let need = row_bytes * h;
+                    let full = bytes(&mut x, need + 3);
+                    // Whole, with bytes to spare, and cut short.
+                    for len in [need + 3, need, need - 1, need - row_bytes, need / 2, 1] {
+                        let data = &full[..len];
+                        for fx in [1usize, 2, 4, 8] {
+                            for fy in [1usize, 2, 4, 8] {
+                                if fx == 1 && fy == 1 {
+                                    continue;
+                                }
+                                let got = reduce_stencil(data, (w, h), (fx, fy), stencil_paint(r));
+                                // Cut short: left to the per-pixel path.
+                                let want =
+                                    (len >= need).then(|| general(data, (w, h), (fx, fy), r));
+                                assert_eq!(got, want, "{r:?} {w}x{h} / {fx}x{fy}, {len} bytes");
+                            }
+                        }
+                        // A block width `add_bits` declines.
+                        assert!(reduce_stencil(data, (w, h), (3, 2), stencil_paint(r)).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 8-bit RGB rows through the channel tables give what `unpack` and
+    /// `Conv::rgb` give, for a `/Decode` that inverts, swaps ranges and
+    /// narrows; rows with no table (other depths) and rows cut short are
+    /// left to the general path.
+    #[test]
+    fn rgb_rows_match_the_general_path() {
+        let ranges = vec![(1.0, 0.0), (0.0, 1.0), (0.2, 0.8)];
+        let conv = Conv::new(&ColourSpace::Rgb, ranges.clone(), 8);
+        let mut reference = Conv::new(&ColourSpace::Rgb, ranges.clone(), 8);
+        let t = rgb_tables(&conv).expect("tables");
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        for w in [1usize, 2, 3, 17, 256, 300] {
+            let mut row = bytes(&mut x, w * 3);
+            // Every value in every channel.
+            for (i, b) in row.iter_mut().take(256 * 3).enumerate() {
+                *b = (i / 3) as u8;
+            }
+            let mut vals = vec![0u16; w * 3];
+            unpack(&row, 8, &mut vals);
+            let mut want = vec![[0u8; 4]; w];
+            for (d, px) in want.iter_mut().zip(vals.as_chunks::<3>().0) {
+                let [r, g, b] = reference.rgb(&ColourSpace::Rgb, px);
+                *d = [r, g, b, 255];
+            }
+            let mut got = vec![[0u8; 4]; w];
+            rgb_row(t, &row, &mut got);
+            assert_eq!(got, want, "w {w}");
+        }
+        // Fewer than 8 bits has shorter tables: none as arrays.
+        let four = Conv::new(&ColourSpace::Rgb, ranges, 4);
+        assert!(rgb_tables(&four).is_none());
+    }
+
+    /// Colours already known for a block's sum are written at once and
+    /// stop at the first one that isn't.
+    #[test]
+    fn known_blocks_stop_at_a_miss() {
+        let by_sum = [Some([1, 2, 3]), None, Some([4, 5, 6])];
+        let mut sums = [2u64, 0, 1, 2];
+        let mut out = Vec::new();
+        assert_eq!(known_blocks(&mut sums, &by_sum, &mut out), 2);
+        assert_eq!(
+            (out.as_slice(), sums),
+            (&[4, 5, 6, 255, 1, 2, 3, 255][..], [0, 0, 1, 2])
+        );
+        let mut sums = [1u64, 2];
+        assert_eq!(known_blocks(&mut sums, &by_sum, &mut out), 0);
+        assert_eq!(sums, [1, 2]);
+        // A sum past the table, as for an edge block, is not known.
+        assert_eq!(known_blocks(&mut [7u64], &by_sum, &mut out), 0);
     }
 
     #[test]
