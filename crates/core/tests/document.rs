@@ -583,3 +583,151 @@ fn dangling_pages_without_a_better_xref_is_kept_and_resaves_cleanly() {
     let back = open(out);
     assert!(!back.xref().reconstructed);
 }
+
+/// Where `needle` ends in `data`.
+fn end_of(data: &[u8], needle: &[u8]) -> usize {
+    data.windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap()
+        + needle.len()
+}
+
+/// `data` with its classic xref cut off and a bare trailer, so that opening
+/// it rebuilds the xref by scanning.
+fn without_xref(data: &[u8], trailer: &str) -> Vec<u8> {
+    let cut = data.windows(4).position(|w| w == b"xref").unwrap();
+    let mut out = data[..cut].to_vec();
+    out.extend_from_slice(format!("trailer\n{trailer}\n").as_bytes());
+    out
+}
+
+fn runs_into_next(doc: &Document) -> Vec<quire_pdf::Warning> {
+    doc.warnings()
+        .into_iter()
+        .filter(|w| w.msg.contains("runs into the next object"))
+        .collect()
+}
+
+#[test]
+fn object_running_into_the_next_keeps_what_came_before_and_pages_still_open() {
+    // /Info has a `(` that is never closed (tier-C 0000459): the string runs
+    // on through the following objects until a `)` and the `>>` that close it
+    // (D192). The entries before it are kept.
+    let mut data = build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [4 0 R] /Count 1>>",
+        b"<</Creator (x)\n/CreatorDate (\n/Author (Oracle Reports)\n/Title (T)>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300]>>",
+        b"[1 2] )>>",
+    ]);
+    let at = end_of(&data, b"/Root 1 0 R");
+    data.splice(at..at, b" /Info 3 0 R".iter().copied());
+    let doc = open(data);
+    assert!(!doc.xref().reconstructed);
+    assert_eq!(doc.pages().unwrap().len(), 1);
+
+    let info = doc.trailer().get(b"Info").unwrap();
+    let info = doc.resolve(info).unwrap().as_dict().unwrap().clone();
+    assert_eq!(info.len(), 1, "{info:?}");
+    assert!(info.get(b"Creator").is_some());
+    let w = runs_into_next(&doc);
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].code, WarningCode::UnterminatedString);
+    assert_eq!(w[0].obj, Some(ObjId::new(3, 0)));
+    assert!(
+        !doc.warnings()
+            .iter()
+            .any(|w| w.code == WarningCode::UnreadableObject)
+    );
+
+    // The same from an xref rebuilt by scanning, and in what is saved.
+    let out = doc.save(&quire_pdf::SaveOptions::default()).unwrap();
+    assert!(
+        !out.windows(b"Oracle Reports".len())
+            .any(|w| w == b"Oracle Reports")
+    );
+    for bytes in [out, without_xref(doc.data(), "<</Root 1 0 R /Info 3 0 R>>")] {
+        let back = open(bytes);
+        assert_eq!(back.pages().unwrap().len(), 1);
+        let info = back.trailer().get(b"Info").unwrap();
+        let info = back.resolve(info).unwrap().as_dict().unwrap().clone();
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert!(info.get(b"Creator").is_some());
+    }
+}
+
+#[test]
+fn catalog_running_into_the_next_object_keeps_type_and_pages() {
+    // A `/Lang (` left open in the catalog (tier-C 0000279, bit-flipped): the
+    // string swallows the rest of the catalog and the objects after it. The
+    // catalog keeps what came before, so the document opens with its pages.
+    let data = build(&[
+        b"<</Type /Catalog /Pages 2 0 R /Lang (en-US- /StructTreeRoot 68 0 R>>",
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300]>>",
+        b"[1 2] )>>",
+    ]);
+    let doc = open(data.clone());
+    assert!(!doc.xref().reconstructed);
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    let catalog = doc.get(ObjId::new(1, 0)).unwrap();
+    let catalog = catalog.as_dict().unwrap();
+    assert_eq!(catalog.len(), 2, "{catalog:?}");
+    assert_eq!(catalog.get(b"Pages"), Some(&Object::Ref(ObjId::new(2, 0))));
+    assert_eq!(runs_into_next(&doc).len(), 1);
+
+    // And when the xref is rebuilt: the scan finds the catalog by its /Type.
+    let rebuilt = open(without_xref(&data, "<</Root 1 0 R>>"));
+    assert!(rebuilt.xref().reconstructed);
+    assert_eq!(rebuilt.pages().unwrap().len(), 1);
+    let out = rebuilt.save(&quire_pdf::SaveOptions::default()).unwrap();
+    assert_eq!(open(out).pages().unwrap().len(), 1);
+}
+
+#[test]
+fn catalog_whose_first_value_runs_into_the_next_object_still_opens() {
+    // The broken string is the catalog's first value (tier-C 0000749): there
+    // is nothing before it, so the catalog is an empty dictionary. It has no
+    // /Pages, and the page tree is found by scanning (`broken-page-tree`).
+    let data = build(&[
+        b"<</Lang(x-unkn /Metadata 3 0 R /Pages 2 0 R /Type /Catalog>>",
+        b"<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300]>>",
+        b"[1 2] )>>",
+    ]);
+    let doc = open(data.clone());
+    assert_eq!(doc.pages().unwrap().len(), 1);
+    let catalog = doc.get(ObjId::new(1, 0)).unwrap();
+    assert_eq!(catalog.as_dict().map(quire_pdf::Dict::len), Some(0));
+    assert_eq!(runs_into_next(&doc).len(), 1);
+    assert!(
+        doc.warning_counts()
+            .contains_key(&WarningCode::BrokenPageTree)
+    );
+    let out = doc.save(&quire_pdf::SaveOptions::default()).unwrap();
+    assert_eq!(open(out).pages().unwrap().len(), 1);
+
+    let rebuilt = open(without_xref(&data, "<</Root 1 0 R>>"));
+    assert_eq!(rebuilt.pages().unwrap().len(), 1);
+}
+
+#[test]
+fn object_running_into_the_next_is_an_error_in_strict_mode() {
+    let data = build(&[
+        CATALOG,
+        PAGES,
+        b"<</Author (Oracle\n/Title (T)>>",
+        b"<</K 1>>",
+        b"[1 2] )>>",
+    ]);
+    let doc = Document::open(
+        data,
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let err = doc.get(ObjId::new(3, 0)).unwrap_err();
+    assert!(err.message().contains("runs into the next object"));
+}
