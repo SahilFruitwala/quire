@@ -6,7 +6,7 @@
 //! Output is deterministic: identical input and options give identical bytes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -210,10 +210,11 @@ impl Document {
             None => crate::images::MattePlan::default(),
         };
         // Page objects, by the page tree (a leaf may lack `/Type`).
-        let page_ids: BTreeSet<ObjId> = self
+        let mut page_ids: Vec<ObjId> = self
             .page_tree()
             .map(|t| t.pages.iter().map(|p| p.id).collect())
             .unwrap_or_default();
+        page_ids.sort_unstable();
         let mut prepared: Vec<Prepared> = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
@@ -324,7 +325,9 @@ impl Document {
                 other => {
                     // A page's `/Contents` keeps only streams (D193).
                     let fixed = match other {
-                        Object::Dict(d) if page_ids.contains(&id) => self.stream_contents(d)?,
+                        Object::Dict(d) if page_ids.binary_search(&id).is_ok() => {
+                            self.stream_contents(d)?
+                        }
                         _ => None,
                     };
                     match fixed {
