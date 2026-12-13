@@ -5,7 +5,7 @@
 //! the parser scans for `endstream` and warns (lenient) or fails (strict).
 
 use crate::error::{Diagnostics, Error, LimitKind, Result, Warning, WarningCode};
-use crate::lexer::{Lexer, Token, is_whitespace};
+use crate::lexer::{Lexer, Token, is_regular, is_whitespace};
 use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 
@@ -275,6 +275,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     ) -> Result<(ObjId, Object)> {
         self.set_pos(offset);
         let id = self.parse_obj_header()?;
+        self.lex.take_endobj_in_string();
         let obj_at = self.pos();
         let mut obj = match self.parse_item(0)? {
             Item::Obj(obj) => obj,
@@ -297,6 +298,17 @@ impl<'a, 'd> Parser<'a, 'd> {
         };
 
         let after = self.pos();
+        // A string left open can carry the body past its own `endobj` into
+        // the objects that follow (D192). Only a literal string can hold an
+        // `endobj` the parser didn't stop at, so the body is searched only
+        // when the lexer saw one in a string. Stream data starts after
+        // `after` and is not looked at.
+        if let Some(from) = self.lex.take_endobj_in_string()
+            && from >= obj_at
+            && let Some(at) = runs_into_next_object(self.lex.data(), from, after)
+        {
+            return Err(Error::syntax("indirect object runs into the next object", at).in_obj(id));
+        }
         match self.lex.next_token(self.diag)? {
             Token::Keyword(b"endobj") => {}
             Token::Keyword(b"stream") => {
@@ -469,6 +481,50 @@ fn find(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len())
         .position(|w| w == needle)
         .map(|i| from.saturating_add(i))
+}
+
+/// The offset of an `endobj` inside `data[start..end]` that is followed by
+/// white space and an object header (`N G obj`), if there is one: the body
+/// has run past its own end into the next object (D192). `start` is where
+/// the lexer first saw `endobj` in a string; the header may extend past
+/// `end`.
+fn runs_into_next_object(data: &[u8], start: usize, end: usize) -> Option<usize> {
+    let body = data.get(start..end)?;
+    let mut from = 0;
+    while let Some(i) = find(body, from, b"endobj") {
+        from = i.saturating_add(b"endobj".len());
+        let at = start.saturating_add(i);
+        // The byte before, read from `data`: `start` can be mid-string.
+        let keyword = at == 0
+            || data
+                .get(at.saturating_sub(1))
+                .is_some_and(|b| !is_regular(*b));
+        if keyword && header_follows(data, start.saturating_add(from)) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// White space, then `<digits> <white space> <digits> <white space> obj` and a
+/// delimiter, white space or the end of the data.
+fn header_follows(data: &[u8], mut at: usize) -> bool {
+    let skip = |at: &mut usize, f: fn(u8) -> bool| {
+        let from = *at;
+        while data.get(*at).is_some_and(|b| f(*b)) {
+            *at = at.saturating_add(1);
+        }
+        *at > from
+    };
+    skip(&mut at, is_whitespace)
+        && skip(&mut at, |b| b.is_ascii_digit())
+        && skip(&mut at, is_whitespace)
+        && skip(&mut at, |b| b.is_ascii_digit())
+        && skip(&mut at, is_whitespace)
+        && data.get(at..).is_some_and(|r| r.starts_with(b"obj"))
+        && data
+            .get(at.saturating_add(3))
+            .is_none_or(|b| !is_regular(*b))
 }
 
 /// Drop one EOL (CRLF, LF or CR) immediately before `end`, not going below `start`.
@@ -664,5 +720,65 @@ mod tests {
         .parse_indirect(0, &mut |_| None)
         .unwrap_err();
         assert_eq!(err.code, Some(WarningCode::BadLength));
+    }
+
+    /// The shape of tier-C 0000459: a `(` that is never closed swallows the
+    /// following objects (D192).
+    #[test]
+    fn unclosed_string_running_into_next_object_is_an_error() {
+        let src = b"1 0 obj\r\n<<\r\n/Creator (Developer 2000)\r\n/CreatorDate (\r\n\
+/Author (Oracle Reports)\r\n>>\r\nendobj\r\n5 0 obj\r\n<</Length 6 0 R>>\r\nstream\r\nq Q\r\n\
+endstream\r\nendobj\r\n6 0 obj\r\n(x)\r\nendobj\r\n7 0 obj\r\n[1 2)\r\nendobj\r\n";
+        let limits = Limits::default();
+        let mut diag = Diagnostics::default();
+        let err = Parser::new(src, &limits, &mut diag)
+            .parse_indirect(0, &mut |_| None)
+            .unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::Syntax);
+        assert!(err.code.is_none(), "recoverable in lenient mode");
+        assert_eq!(err.obj, Some(ObjId::new(1, 0)));
+        assert_eq!(err.message(), "indirect object runs into the next object");
+        let at = src.windows(6).position(|w| w == b"endobj").unwrap();
+        assert_eq!(err.offset, Some(at as u64));
+    }
+
+    #[test]
+    fn endobj_text_without_a_header_is_fine() {
+        // In a string, followed by something that is not `N G obj`.
+        for body in [
+            &b"(see endobj and more)"[..],
+            b"(endobj 5 0)",
+            b"(endobj 5 0 object)",
+            b"(endobj 5 0 obj1)",
+            b"(endobj\r\n)",
+            b"(xendobj 5 0 obj)",
+        ] {
+            let mut src = b"1 0 obj <</T ".to_vec();
+            src.extend_from_slice(body);
+            src.extend_from_slice(b">> endobj");
+            let (id, o, diag) = indirect(&src);
+            assert_eq!(id, ObjId::new(1, 0));
+            assert!(matches!(o, Object::Dict(_)), "{body:?}");
+            assert!(diag.warnings().is_empty(), "{body:?}");
+        }
+        // The end of the data after `obj` counts as the end of the header.
+        let limits = Limits::default();
+        let mut diag = Diagnostics::default();
+        let err = Parser::new(b"1 0 obj (a endobj 2 0 obj", &limits, &mut diag)
+            .parse_indirect(0, &mut |_| None);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn stream_data_is_not_scanned_for_a_next_object() {
+        let src = b"1 0 obj <</Length 21>> stream\nendobj 5 0 obj (abc) \nendstream endobj\n";
+        let (_, o, diag) = indirect(src);
+        let Object::Stream(s) = o else { panic!() };
+        assert!(matches!(s.data, StreamData::Raw { len: 21, .. }));
+        assert!(diag.warnings().is_empty());
+        // Same with a /Length that is wrong, so the parser scans for endstream.
+        let src = b"1 0 obj <</Length 3>> stream\nendobj 5 0 obj (abc) \nendstream endobj\n";
+        let (_, o, _) = indirect(src);
+        assert!(matches!(o, Object::Stream(_)));
     }
 }

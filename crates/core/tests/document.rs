@@ -583,3 +583,77 @@ fn dangling_pages_without_a_better_xref_is_kept_and_resaves_cleanly() {
     let back = open(out);
     assert!(!back.xref().reconstructed);
 }
+
+#[test]
+fn object_running_into_the_next_is_dropped_and_pages_still_open() {
+    // /Info has a `(` that is never closed (tier-C 0000459): the string runs
+    // on through the following objects until a `)` and the `>>` that close it (D192).
+    let mut data = build(&[
+        CATALOG,
+        b"<</Type /Pages /Kids [4 0 R] /Count 1>>",
+        b"<</Creator (x)\n/CreatorDate (\n/Author (Oracle Reports)\n/Title (T)>>",
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300]>>",
+        b"[1 2] )>>",
+    ]);
+    let at = data
+        .windows(b"/Root 1 0 R".len())
+        .position(|w| w == b"/Root 1 0 R")
+        .unwrap()
+        + b"/Root 1 0 R".len();
+    data.splice(at..at, b" /Info 3 0 R".iter().copied());
+    let doc = open(data);
+    assert!(!doc.xref().reconstructed);
+    assert_eq!(doc.pages().unwrap().len(), 1);
+
+    let info = doc.trailer().get(b"Info").unwrap();
+    assert_eq!(doc.resolve(info).unwrap(), &Object::Null);
+    let w: Vec<_> = doc
+        .warnings()
+        .into_iter()
+        .filter(|w| w.code == WarningCode::UnreadableObject)
+        .collect();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].obj, Some(ObjId::new(3, 0)));
+    assert!(w[0].msg.contains("runs into the next object"));
+
+    // The object stays dropped when the xref is rebuilt by scanning, and in
+    // what is saved.
+    let out = doc.save(&quire_pdf::SaveOptions::default()).unwrap();
+    let back = open(out.clone());
+    assert_eq!(back.pages().unwrap().len(), 1);
+    assert!(
+        !out.windows(b"Oracle Reports".len())
+            .any(|w| w == b"Oracle Reports")
+    );
+    let mut scanned = b"%PDF-1.7\n".to_vec();
+    scanned.extend_from_slice(&doc.data()[b"%PDF-1.7\n".len()..]);
+    let cut = scanned.windows(4).position(|w| w == b"xref").unwrap();
+    scanned.truncate(cut);
+    scanned.extend_from_slice(b"trailer\n<</Root 1 0 R /Info 3 0 R>>\n");
+    let rebuilt = open(scanned);
+    assert!(rebuilt.xref().reconstructed);
+    assert_eq!(rebuilt.pages().unwrap().len(), 1);
+    let info = rebuilt.trailer().get(b"Info").unwrap();
+    assert_eq!(rebuilt.resolve(info).unwrap(), &Object::Null);
+}
+
+#[test]
+fn object_running_into_the_next_is_an_error_in_strict_mode() {
+    let data = build(&[
+        CATALOG,
+        PAGES,
+        b"<</Author (Oracle\n/Title (T)>>",
+        b"<</K 1>>",
+        b"[1 2] )>>",
+    ]);
+    let doc = Document::open(
+        data,
+        OpenOptions {
+            strict: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let err = doc.get(ObjId::new(3, 0)).unwrap_err();
+    assert!(err.message().contains("runs into the next object"));
+}

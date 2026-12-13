@@ -55,11 +55,18 @@ pub enum Token<'a> {
 pub struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Where `endobj` was first seen inside a literal string, if it was
+    /// (D192: a string left open can run into the objects that follow).
+    endobj_in_string: Option<usize>,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Lexer { data, pos: 0 }
+        Lexer {
+            data,
+            pos: 0,
+            endobj_in_string: None,
+        }
     }
 
     pub fn data(&self) -> &'a [u8] {
@@ -71,6 +78,12 @@ impl<'a> Lexer<'a> {
     }
 
     /// Move the cursor; positions past the end are clamped to the end.
+    /// Where `endobj` was first seen inside a literal string since the last
+    /// call, clearing it.
+    pub fn take_endobj_in_string(&mut self) -> Option<usize> {
+        self.endobj_in_string.take()
+    }
+
     pub fn set_pos(&mut self, pos: usize) {
         self.pos = pos.min(self.data.len());
     }
@@ -186,6 +199,17 @@ impl<'a> Lexer<'a> {
                         self.bump();
                     }
                     out.push(b'\n');
+                }
+                b'e' => {
+                    if self.endobj_in_string.is_none()
+                        && self
+                            .data
+                            .get(self.pos..)
+                            .is_some_and(|r| r.starts_with(b"ndobj"))
+                    {
+                        self.endobj_in_string = Some(self.pos.saturating_sub(1));
+                    }
+                    out.push(b);
                 }
                 _ => out.push(b),
             }
