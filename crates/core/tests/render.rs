@@ -2743,3 +2743,290 @@ fn a_region_of_a_cmyk_group_page_is_that_part_of_the_page() {
         }
     }
 }
+
+// Knockout groups, transfer functions, and group blends (#121, D196). The
+// pages are in tests/corpus/generated (scripts/gen-corpus.py transparency):
+// a row of 100 × 100 pt panels, whose values below follow from ISO 32000-2
+// §11.3.6 (compositing) and §11.4.6.2 (knockout groups).
+
+/// The pixel at `x` in panel `panel` of a fixture page, half way up.
+fn panel_px(p: &Pixmap, panel: u32, x: u32) -> [u8; 4] {
+    px(p, panel * 100 + x, 50)
+}
+
+fn fixture(name: &str) -> Pixmap {
+    render(&corpus(name))
+}
+
+/// Two half-transparent rectangles over a green (51, 204, 51) band: red
+/// (x 10–60) then blue (x 40.5–90.5; column 40 is half covered), both at
+/// opacity 0.5.
+#[test]
+fn knockout_groups_composite_each_object_with_the_initial_backdrop() {
+    let p = fixture("transparency-knockout.pdf");
+    let at = |panel, x| panel_px(&p, panel, x);
+    // Outside the groups: the band.
+    for panel in 0..7 {
+        assert_eq!(at(panel, 5), [51, 204, 51, 255], "panel {panel}");
+    }
+    // A, not a knockout group: the blue is over the red. Group colour
+    // 0.5 B + 0.25 R at alpha 0.75, over the band.
+    assert!(near(at(0, 25), [153, 102, 26, 255], 1), "{:?}", at(0, 25));
+    assert!(near(at(0, 50), [77, 51, 140, 255], 1), "{:?}", at(0, 50));
+    assert!(near(at(0, 75), [25, 102, 153, 255], 1), "{:?}", at(0, 75));
+    // B (isolated) and C (not): where the blue overlaps the red it replaces
+    // it, so the overlap is the blue alone over the band; at the half
+    // covered column the two results are mixed half and half: (153, 102,
+    // 26) and (25, 102, 153) give (89, 102, 89).
+    for panel in [1, 2] {
+        assert!(
+            near(at(panel, 25), [153, 102, 26, 255], 1),
+            "{panel} {:?}",
+            at(panel, 25)
+        );
+        assert!(
+            near(at(panel, 40), [89, 102, 89, 255], 1),
+            "{panel} {:?}",
+            at(panel, 40)
+        );
+        assert!(
+            near(at(panel, 50), [25, 102, 153, 255], 1),
+            "{panel} {:?}",
+            at(panel, 50)
+        );
+        assert!(
+            near(at(panel, 75), [25, 102, 153, 255], 1),
+            "{panel} {:?}",
+            at(panel, 75)
+        );
+    }
+    // D and E: the blue in Multiply. Its backdrop is the group's initial
+    // one: the green band in the non-isolated D, which gives Multiply(green,
+    // blue) = (0, 0, 51) at half opacity over the band: (26, 102, 51). The
+    // isolated E has nothing to multiply with, so its blue is plain.
+    assert!(near(at(3, 25), [153, 102, 26, 255], 1), "{:?}", at(3, 25));
+    assert!(near(at(3, 50), [26, 102, 51, 255], 1), "{:?}", at(3, 50));
+    assert!(near(at(3, 40), [89, 102, 39, 255], 1), "{:?}", at(3, 40));
+    assert!(near(at(4, 50), [25, 102, 153, 255], 1), "{:?}", at(4, 50));
+    assert!(near(at(4, 75), [25, 102, 153, 255], 1), "{:?}", at(4, 75));
+    // F and G: the blue comes from a nested group, one element: it knocks
+    // the red (opaque here) out whether its own content is opaque (F) or
+    // at half opacity (G), at half opacity over the band either way. The
+    // half covered column mixes the opaque red and that blue.
+    for panel in [5, 6] {
+        assert!(
+            near(at(panel, 25), [255, 0, 0, 255], 1),
+            "{panel} {:?}",
+            at(panel, 25)
+        );
+        assert!(
+            near(at(panel, 50), [25, 102, 153, 255], 1),
+            "{panel} {:?}",
+            at(panel, 50)
+        );
+        assert!(
+            near(at(panel, 40), [140, 51, 77, 255], 2),
+            "{panel} {:?}",
+            at(panel, 40)
+        );
+    }
+}
+
+/// Objects of every kind are elements of a knockout group: where one
+/// covers an earlier object, the result is what it alone gives.
+#[test]
+fn every_kind_of_object_knocks_out_in_a_knockout_group() {
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /AHx",
+        &hex(&[0, 0, 255]),
+    );
+    let shading = "<</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                   /Function <</FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1>>>>";
+    let build = |group: &str, content: &str| {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /I true {group}>> \
+                 /Resources <</ExtGState <</H <</ca 0.5 /CA 0.5>>>> /XObject <</Im 7 0 R>> /Shading <</Sh 8 0 R>> \
+                 /Font <</T3 9 0 R>>>>"
+            ),
+            content,
+        );
+        doc(
+            "/Resources <</XObject <</F 5 0 R>>>>",
+            "1 0.8 0 rg 0 0 100 50 re f /F Do",
+            &[
+                form.clone(),
+                form,
+                img.clone(),
+                shading.to_string(),
+                "<</Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                 /CharProcs <</a 10 0 R>> /Encoding <</Differences [97 /a]>> \
+                 /FirstChar 97 /LastChar 97 /Widths [1000]>>"
+                    .to_string(),
+                stream("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"),
+            ],
+        )
+    };
+    let base = "/H gs 1 0 0 rg 0 0 100 50 re f";
+    for element in [
+        "0 0 1 rg 20 5 60 40 re f",
+        "0 0 1 RG 20 w 10 25 m 90 25 l S",
+        "0 0 1 rg 0 0 1 RG 20 w 10 25 m 90 25 l B",
+        "q 80 0 0 40 10 5 cm /Im Do Q",
+        "q 80 0 0 40 10 5 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 0000ff> EI Q",
+        "/Sh sh",
+        "0 0 1 rg BT /T3 60 Tf 20 5 Td (a) Tj ET",
+    ] {
+        let alone = render(&build("/K true", &format!("/H gs {element}")));
+        let over = render(&build("/K true", &format!("{base} /H gs {element}")));
+        let plain = render(&build("", &format!("{base} /H gs {element}")));
+        // Under the element, the red is gone: the blue is at half opacity
+        // over the page's orange.
+        assert_eq!(px(&over, 50, 25), px(&alone, 50, 25), "{element}");
+        assert!(
+            near(px(&over, 50, 25), [128, 102, 128, 255], 1),
+            "{element}: {:?}",
+            px(&over, 50, 25)
+        );
+        // A group that isn't a knockout group has the red show through.
+        assert_ne!(px(&plain, 50, 25), px(&alone, 50, 25), "{element}");
+    }
+}
+
+/// An element clipped to part of the group knocks out only there, and the
+/// clip's anti-aliased edge is its shape: the half covered column mixes
+/// the element with what the group held.
+#[test]
+fn a_clipped_element_knocks_out_only_inside_its_clip() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /I true /K true>> \
+         /Resources <</ExtGState <</A <</ca 0.5>>>>>>",
+        // Red at half opacity everywhere, then blue at half opacity
+        // clipped to x 40.5–60.
+        "/A gs 1 0 0 rg 0 0 100 50 re f q 40.5 0 19.5 50 re W n 0 0 1 rg 0 0 100 50 re f Q",
+    );
+    let p = render(&doc(
+        "/Resources <</XObject <</F 5 0 R>>>>",
+        "/F Do",
+        &[form],
+    ));
+    let at = |x| px(&p, x, 25);
+    // Outside the clip: red at half opacity over white. Inside: the blue
+    // alone, at half opacity. At column 40, half of each, so the group
+    // holds (63.75, 0, 63.75) at alpha 0.5.
+    assert!(near(at(10), [255, 128, 128, 255], 1), "{:?}", at(10));
+    assert!(near(at(70), [255, 128, 128, 255], 1), "{:?}", at(70));
+    assert!(near(at(50), [128, 128, 255, 255], 1), "{:?}", at(50));
+    assert!(near(at(40), [191, 128, 191, 255], 1), "{:?}", at(40));
+}
+
+/// A soft mask's `/TR` is one function or `/Identity` (§11.6.5.2, Table
+/// 144): the levels 0.25 and 0.75 over red, untouched, inverted, through
+/// `/Identity` and through a threshold.
+#[test]
+fn soft_mask_transfer_functions() {
+    let p = fixture("transparency-smask-tr.pdf");
+    let at = |panel, x| panel_px(&p, panel, x);
+    // Level v lets v of the red through over white: 255 − v in G and B.
+    for (panel, left, right) in [
+        (0, [255, 191, 191, 255], [255, 64, 64, 255]),
+        (1, [255, 64, 64, 255], [255, 191, 191, 255]),
+        (2, [255, 191, 191, 255], [255, 64, 64, 255]),
+        (3, [255, 255, 255, 255], [255, 0, 0, 255]),
+    ] {
+        assert!(near(at(panel, 25), left, 1), "{panel} {:?}", at(panel, 25));
+        assert!(near(at(panel, 75), right, 1), "{panel} {:?}", at(panel, 75));
+    }
+}
+
+/// The graphics state's transfer functions (`/TR`, `/TR2`) are not applied
+/// (D196): they are an output device's adjustment, and MuPDF ignores them.
+#[test]
+fn graphics_state_transfer_functions_are_not_applied() {
+    let inv = "<</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>>";
+    let content = "/GS0 gs 0.25 0.5 0.75 rg 0 0 100 50 re f 0 1 1 0 k 50 0 50 50 re f";
+    let plain = render(&gs_doc("", "", content, &[]));
+    for gs in [
+        format!("/TR {inv}"),
+        format!("/TR2 {inv}"),
+        format!("/TR [{inv} {inv} {inv} {inv}]"),
+        format!("/TR {inv} /TR2 /Default"),
+        "/TR /Identity".to_string(),
+    ] {
+        let p = render(&gs_doc(&gs, "", content, &[]));
+        assert_eq!(p.data, plain.data, "{gs}");
+    }
+}
+
+/// A non-isolated group composited at a partial opacity mixes the backdrop
+/// and the group in the page group's own space (§11.3.6, D196): half a
+/// yellow page and half a magenta group is (0, 0.5, 0.5, 0) of ink, the
+/// colour that fill prints. Mixing the two colours as sRGB, as the group
+/// was composited before, is 13 levels off in one channel.
+#[test]
+fn a_non_isolated_group_mixes_in_the_group_space() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceCMYK>>",
+        "0 1 0 0 k 0 0 100 50 re f",
+    );
+    let res = "/Resources <</XObject <</F 5 0 R>> /ExtGState <</H <</ca 0.5>>>>>> /Group <</S /Transparency /CS /DeviceCMYK>>";
+    let mixed = render(&group_doc(
+        res,
+        "0 0 1 0 k 0 0 100 50 re f /H gs /F Do",
+        &[form],
+    ));
+    let direct = render(&group_doc(CMYK_PAGE, "0 0.5 0.5 0 k 0 0 100 50 re f", &[]));
+    assert!(
+        near(px(&mixed, 50, 25), px(&direct, 50, 25), 3),
+        "{:?} against {:?}",
+        px(&mixed, 50, 25),
+        px(&direct, 50, 25)
+    );
+    // The same group in an RGB page is the plain sRGB mix.
+    let rgb = render(&group_doc(
+        "/Resources <</XObject <</F 5 0 R>> /ExtGState <</H <</ca 0.5>>>>>>",
+        "1 1 0 rg 0 0 100 50 re f /H gs /F Do",
+        &[stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency>>",
+            "1 0 0 rg 0 0 100 50 re f",
+        )],
+    ));
+    assert!(near(px(&rgb, 50, 25), [255, 128, 0, 255], 1));
+}
+
+/// A region of a knockout page, and of a CMYK page with a non-isolated
+/// group at partial opacity, is exactly that part of the whole page's
+/// render (D196): the element layers and the ink-space mix read a window.
+#[test]
+fn a_region_of_a_knockout_or_mixing_page_is_that_part_of_the_page() {
+    let mix = group_doc(
+        "/Resources <</XObject <</F 5 0 R>> /ExtGState <</H <</ca 0.5>>>>>> /Group <</S /Transparency /CS /DeviceCMYK>>",
+        "0 0 1 0 k 0 0 100 50 re f /H gs /F Do",
+        &[stream(
+            "/Type /XObject /Subtype /Form /BBox [10 5 90 45] /Group <</S /Transparency /CS /DeviceCMYK>>",
+            "0 1 0 0 k 0 0 60 30 re f 1 0 0 0 k 40 20 60 30 re f",
+        )],
+    );
+    for d in [corpus("transparency-knockout.pdf"), mix] {
+        let mut o = RenderOptions::default();
+        o.scale = 1.3;
+        let full = d.render_page(0, &o).unwrap();
+        let (w, h) = (full.width, full.height);
+        for r in [
+            [w / 5, h / 6, w / 3, h / 2],
+            [0, 0, w / 2 + 1, h],
+            [w - 40, 3, 40, h - 3],
+        ] {
+            o.region = Some(r);
+            let tile = d.render_page(0, &o).unwrap();
+            for y in 0..r[3] as usize {
+                let at = (r[1] as usize + y) * full.stride + r[0] as usize * 4;
+                assert_eq!(
+                    &tile.data[y * tile.stride..(y + 1) * tile.stride],
+                    &full.data[at..at + tile.stride],
+                    "region {r:?}, row {y}"
+                );
+            }
+        }
+    }
+}

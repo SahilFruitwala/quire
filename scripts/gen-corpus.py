@@ -4,11 +4,112 @@
 Base file is hand-written; qpdf (black box) produces the structural variants;
 this script derives incremental-update and damaged variants from them.
 Re-run after changing: python3 scripts/gen-corpus.py
+`python3 scripts/gen-corpus.py transparency` writes only the transparency-*.pdf
+fixtures (pure Python, deterministic; no qpdf).
 """
-import pathlib, re, subprocess
+import pathlib, re, subprocess, sys, zlib
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "tests/corpus/generated"
 OUT.mkdir(parents=True, exist_ok=True)
+
+# --- Transparency fixtures (#121): knockout groups, /TR, group spaces ------
+# One page each, a row of 100 x 100 pt panels, hand-written so the expected
+# pixels follow from ISO 32000-2 §11.3.6 and §11.4.6 (crates/core/tests/render.rs
+# checks them). Pure Python and deterministic.
+def write_objects(path, objs):
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+    for n in sorted(objs):
+        offsets[n] = len(out)
+        out += b"%d 0 obj\n" % n + objs[n] + b"\nendobj\n"
+    xref = len(out)
+    size = max(objs) + 1
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    out += b"".join(b"%010d 00000 n \n" % offsets[n] for n in range(1, size))
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
+    path.write_bytes(out)
+
+def stream_obj(dict_body, data):
+    data = data.encode()
+    return (b"<< %s /Length %d >>\nstream\n" % (dict_body.encode(), len(data))) + data + b"\nendstream"
+
+def write_transparency_page(path, panels, resources, content, objs, page_extra=""):
+    """One page of `panels` 100 x 100 pt panels side by side; `objs` are the
+    bodies of objects 5, 6, ... (bytes)."""
+    all_objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d 100] /Contents 4 0 R %s /Resources << %s >> >>"
+            % (100 * panels, page_extra, resources)).encode(),
+        4: stream_obj("", content),
+    }
+    for i, body in enumerate(objs):
+        all_objs[5 + i] = body
+    write_objects(path, all_objs)
+
+def form(extra, content, resources=""):
+    res = f"/Resources << {resources} >>" if resources else ""
+    return stream_obj(f"/Type /XObject /Subtype /Form /BBox [0 0 100 100] {extra} {res}", content)
+
+def write_transparency():
+    # Knockout groups (§11.4.6.2). A green band, then seven groups of two
+    # overlapping rectangles at opacity 0.5: red (x 10-60) and blue (x
+    # 40.5-90.5, so column 40 is half covered). A is not a knockout group
+    # (the control: red shows through the blue). B and C knock red out where
+    # blue overlaps it, isolated and not; D and E use Multiply for the blue,
+    # which sees the green backdrop only in the non-isolated D; F and G paint
+    # the blue through a nested group (one element), at opacity 0.5 over
+    # opaque content in F, and with half transparent content in G.
+    two = "/H gs 1 0 0 rg 10 10 50 80 re f 0 0 1 rg 40.5 20 50 60 re f"
+    multiply = "/H gs 1 0 0 rg 10 10 50 80 re f /HM gs 0 0 1 rg 40.5 20 50 60 re f"
+    half = "/ExtGState << /H << /ca 0.5 >> /HM << /ca 0.5 /BM /Multiply >> >>"
+    iso = "/Group << /S /Transparency /I true >>"
+    ko = "/Group << /S /Transparency /K true >>"
+    iso_ko = "/Group << /S /Transparency /I true /K true >>"
+    objs = [
+        form(iso, two, half),                       # 5  A isolated
+        form(iso_ko, two, half),                    # 6  B isolated knockout
+        form(ko, two, half),                        # 7  C non-isolated knockout
+        form(ko, multiply, half),                   # 8  D non-isolated knockout, Multiply
+        form(iso_ko, multiply, half),               # 9  E isolated knockout, Multiply
+        form(iso_ko, "1 0 0 rg 10 10 50 80 re f /H gs /N Do",
+             half + " /XObject << /N 12 0 R >>"),   # 10 F nested, opaque content
+        form(iso_ko, "1 0 0 rg 10 10 50 80 re f /N Do",
+             "/XObject << /N 13 0 R >>"),           # 11 G nested, half transparent content
+        form(iso, "0 0 1 rg 40.5 20 50 60 re f"),   # 12 N, opaque
+        form(iso, "/H gs 0 0 1 rg 40.5 20 50 60 re f", half),  # 13 N, half transparent
+    ]
+    page = "0.2 0.8 0.2 rg 0 30 700 40 re f\n" + "".join(
+        f"q 1 0 0 1 {100 * i} 0 cm /{n} Do Q\n" for i, n in enumerate("ABCDEFG"))
+    res = "/XObject << " + " ".join(f"/{n} {5 + i} 0 R" for i, n in enumerate("ABCDEFG")) + " >>"
+    write_transparency_page(OUT / "transparency-knockout.pdf", 7, res, page, objs)
+
+    # Soft mask transfer functions (§11.6.5.2 /TR): a luminosity mask whose
+    # left half is 0.25 gray and right half 0.75, over red, through no /TR,
+    # an inverting function, /Identity, and a calculator threshold.
+    mask = form("/Group << /S /Transparency /CS /DeviceGray >>", "0.25 g 0 0 50 100 re f 0.75 g 50 0 50 100 re f")
+    inv = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"
+    thr = stream_obj("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ 0.5 gt { 1 } { 0 } ifelse }")
+    gs = lambda tr: f"<< /SMask << /S /Luminosity /G 5 0 R {tr} >> >>"
+    res = ("/ExtGState << /S0 " + gs("") + " /S1 " + gs(f"/TR {inv}") + " /S2 " + gs("/TR /Identity")
+           + " /S3 " + gs("/TR 6 0 R") + " >>")
+    page = "".join(f"q 1 0 0 1 {100 * i} 0 cm /S{i} gs 1 0 0 rg 0 0 100 100 re f Q\n" for i in range(4))
+    write_transparency_page(OUT / "transparency-smask-tr.pdf", 4, res, page, [mask, thr])
+
+    # Group colour spaces (D188): a CMYK page group over a cyan band, and in
+    # it a non-isolated and an isolated form group, each with a Multiply
+    # magenta/yellow rectangle: only the non-isolated one blends with the cyan.
+    m = "/M gs 0 1 1 0 k 10 10 80 80 re f"
+    mres = "/ExtGState << /M << /BM /Multiply >> >>"
+    objs = [form("/Group << /S /Transparency /CS /DeviceCMYK >>", m, mres),
+            form("/Group << /S /Transparency /CS /DeviceCMYK /I true >>", m, mres)]
+    page = "1 0 0 0 k 0 0 200 100 re f\nq /A Do Q\nq 1 0 0 1 100 0 cm /B Do Q\n"
+    write_transparency_page(OUT / "transparency-cmyk-group.pdf", 2, "/XObject << /A 5 0 R /B 6 0 R >>", page, objs,
+                            "/Group << /S /Transparency /CS /DeviceCMYK >>")
+
+if sys.argv[1:] == ["transparency"]:
+    write_transparency()
+    sys.exit(0)
 
 def page(n):
     content = f"BT /F1 24 Tf 72 720 Td (Page {n}) Tj ET".encode()
@@ -128,3 +229,4 @@ def write_image_pdf(path):
     path.write_bytes(out)
 
 write_image_pdf(OUT / "image.pdf")
+write_transparency()

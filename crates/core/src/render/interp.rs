@@ -356,6 +356,7 @@ pub(crate) fn run_page(
         oc: OptionalContent::of(doc).map(Rc::new),
         hidden: 0,
         marked: Vec::new(),
+        knockouts: 0,
     };
     // A page group in a Gray or CMYK space (§11.4.7, D188).
     let page_space = dict_of(doc, page.dict.get(b"Group"))
@@ -525,6 +526,10 @@ struct Interp<'a> {
     hidden: usize,
     /// Open marked-content sections, and whether each hides its content.
     marked: Vec<bool>,
+    /// Knockout groups (`/K true`) begun and not yet ended, anywhere
+    /// among the open groups (D196): while 0, nothing asks the device
+    /// whether the innermost group is one.
+    knockouts: usize,
 }
 
 impl Interp<'_> {
@@ -619,12 +624,44 @@ impl Interp<'_> {
                 _ => false,
             };
             let blend = gs.blend;
-            let layered = paints && blend != Blend::Normal && self.dev.begin_group(true, None);
+            // In a knockout group every object is its own element, drawn
+            // at opacity 1 so that its layer's alpha is its shape, then
+            // composited with the group's initial backdrop at its opacity
+            // (§11.4.6.2, D196).
+            let knock = paints && self.knockouts > 0 && self.dev.in_knockout();
+            let layered =
+                paints && (blend != Blend::Normal || knock) && self.dev.begin_group(true, None);
+            let kept = (gs.fill_alpha, gs.stroke_alpha);
+            let mut opacity = 1.0;
+            if layered && knock {
+                opacity = match op.operator() {
+                    b"S" | b"s" => kept.1,
+                    b"f" | b"F" | b"f*" | b"sh" | b"BI" => kept.0,
+                    // Text is filled, stroked or both by its render mode.
+                    b"Tj" | b"TJ" | b"'" | b"\"" => match gs.render_mode.rem_euclid(8) & 3 {
+                        1 => kept.1,
+                        2 => kept.0.max(kept.1),
+                        _ => kept.0,
+                    },
+                    // Fill and stroke in one object: the larger is its
+                    // opacity, and the other part is drawn at its ratio.
+                    _ => kept.0.max(kept.1),
+                };
+                if opacity > 0.0 {
+                    gs.fill_alpha = (kept.0 / opacity).min(1.0);
+                    gs.stroke_alpha = (kept.1 / opacity).min(1.0);
+                }
+            }
             let r = self.run_op(
                 op, res, depth, gs, stack, overflow, path, cur, start_pt, clip, text,
             );
             if layered {
-                self.dev.end_group(blend, 1.0, None);
+                if knock {
+                    (gs.fill_alpha, gs.stroke_alpha) = kept;
+                    self.dev.end_element(blend, opacity);
+                } else {
+                    self.dev.end_group(blend, 1.0, None);
+                }
             }
             r?;
         }
@@ -1462,6 +1499,7 @@ impl Interp<'_> {
                 oc: self.oc.clone(),
                 hidden: 0,
                 marked: Vec::new(),
+                knockouts: 0,
             };
             // The cell's content, and its neighbours' where their bounds
             // reach into the cell.
@@ -1578,6 +1616,7 @@ impl Interp<'_> {
                         oc: self.oc.clone(),
                         hidden: 0,
                         marked: Vec::new(),
+                        knockouts: 0,
                     };
                     let r = it.run(&ops, res, inner, depth.saturating_add(1));
                     self.fonts = std::mem::take(&mut it.fonts);
@@ -1940,6 +1979,7 @@ impl Interp<'_> {
                 oc: self.oc.clone(),
                 hidden: 0,
                 marked: Vec::new(),
+                knockouts: 0,
             };
             let r = it.form(g, None, &GState::new(*ctm), depth);
             self.fonts = std::mem::take(&mut it.fonts);
@@ -2010,10 +2050,24 @@ impl Interp<'_> {
                 let Some(r) = raster else {
                     return Ok(());
                 };
-                let layered = gs.blend != Blend::Normal && self.dev.begin_group(true, None);
-                let res = self.draw_image(&r, gs, parent, depth);
+                let knock = self.knockouts > 0 && self.dev.in_knockout();
+                let layered =
+                    (gs.blend != Blend::Normal || knock) && self.dev.begin_group(true, None);
+                let res = if layered && knock {
+                    // An element of a knockout group: drawn at opacity 1,
+                    // composited at the graphics state's (D196).
+                    let mut opaque = gs.clone();
+                    opaque.fill_alpha = 1.0;
+                    self.draw_image(&r, &opaque, parent, depth)
+                } else {
+                    self.draw_image(&r, gs, parent, depth)
+                };
                 if layered {
-                    self.dev.end_group(gs.blend, 1.0, None);
+                    if knock {
+                        self.dev.end_element(gs.blend, gs.fill_alpha);
+                    } else {
+                        self.dev.end_group(gs.blend, 1.0, None);
+                    }
                 }
                 res
             }
@@ -2249,7 +2303,16 @@ impl Interp<'_> {
                 Some(Object::Bool(true))
             )
         });
-        let isolated = flagged || gs.blend != Blend::Normal;
+        let knockout = group.is_some_and(|g| {
+            matches!(
+                g.get(b"K").and_then(|o| doc.resolve(o).ok()),
+                Some(Object::Bool(true))
+            )
+        });
+        // A group nested in a knockout group is one element of it, drawn
+        // isolated like one in another blend mode (D196).
+        let in_knockout = self.knockouts > 0 && self.dev.in_knockout();
+        let isolated = flagged || gs.blend != Blend::Normal || in_knockout;
         // An isolated group's `/CS` is the space it blends and is shown in;
         // a non-isolated one inherits (§11.6.6, D188).
         let space = group
@@ -2261,6 +2324,7 @@ impl Interp<'_> {
         // Inside it, strokes start at alpha 1 as in a layer.
         let plain = group.is_some()
             && !isolated
+            && !knockout
             && gs.fill_alpha == 1.0
             && gs.soft.is_none()
             && self.dev.flattens_plain_groups();
@@ -2268,6 +2332,11 @@ impl Interp<'_> {
             inner.stroke_alpha = 1.0;
         }
         let layered = group.is_some() && !plain && self.dev.begin_group(isolated, space.as_ref());
+        let knocks = layered && knockout;
+        if knocks {
+            self.dev.knockout_group();
+            self.knockouts = self.knockouts.saturating_add(1);
+        }
         // The layer is composited over what the form's BBox reaches.
         let reach = self
             .dev
@@ -2289,6 +2358,9 @@ impl Interp<'_> {
         let r = self.run(&ops, res, inner, depth.saturating_add(1));
         if let Some(id) = id {
             self.active.remove(&id);
+        }
+        if knocks {
+            self.knockouts = self.knockouts.saturating_sub(1);
         }
         if layered {
             if let Some(s) = &gs.soft {

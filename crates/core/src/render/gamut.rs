@@ -285,9 +285,8 @@ impl GroupSpace {
     /// separable modes act on the complements `1 − c` of all four inks and
     /// give the complement back; the non-separable ones act on the
     /// complements of C, M, Y as an RGB triple. K is then the backdrop's
-    /// for Hue, Saturation and Color and the source's for Luminosity (an
-    /// assumption from the spec's wording, which could not be checked
-    /// against the text here, D188).
+    /// for Hue, Saturation and Color and the source's for Luminosity
+    /// (§11.3.5.3; checked in D196).
     pub(crate) fn blend(&self, bm: Blend, cb: [f32; 4], cs: [f32; 4]) -> [f32; 4] {
         match self {
             GroupSpace::Rgb => {
@@ -924,6 +923,34 @@ mod tests {
         assert_eq!(s.blend(Blend::Hue, cb, cs)[3], 0.1);
         assert_eq!(s.blend(Blend::Color, cb, cs)[3], 0.1);
         assert_eq!(s.blend(Blend::Saturation, cb, cs)[3], 0.1);
+    }
+
+    /// §11.3.5.3 in a CMYK space (D196): the non-separable modes work on the
+    /// complements of C, M, Y as RGB, and K is the backdrop's for Hue,
+    /// Saturation and Color and the source's for Luminosity. The expected
+    /// inks are worked out by hand from the formulas: for the backdrop
+    /// (0.2, 0.4, 0, 0.3) and source (0.5, 0, 0.8, 0.6) the complements are
+    /// Cb = (0.8, 0.6, 1) with Lum 0.704 and Cs = (0.5, 1, 0.2) with Lum
+    /// 0.762. A CMYK pixmap from MuPDF 1.28.6, used as a black box, shows
+    /// the same inks to three decimals.
+    #[test]
+    fn cmyk_non_separable_modes_keep_the_right_k() {
+        let s = poly();
+        let (cb, cs) = ([0.2, 0.4, 0.0, 0.3], [0.5, 0.0, 0.8, 0.6]);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        // Hue: SetLum(SetSat(Cs, Sat(Cb)), Lum(Cb)) = (0.573, 0.823, 0.423).
+        let r = s.blend(Blend::Hue, cb, cs);
+        assert!(near(r, [0.427, 0.177, 0.577, 0.3]), "{r:?}");
+        // Saturation: SetSat(Cb, 0.8) = (0.4, 0, 0.8), then SetLum to 0.704
+        // overshoots and clips back to Cb itself.
+        let r = s.blend(Blend::Saturation, cb, cs);
+        assert!(near(r, [0.2, 0.4, 0.0, 0.3]), "{r:?}");
+        // Color: SetLum(Cs, Lum(Cb)) moves Cs by 0.704 − 0.762 = −0.058.
+        let r = s.blend(Blend::Color, cb, cs);
+        assert!(near(r, [0.558, 0.058, 0.858, 0.3]), "{r:?}");
+        // Luminosity: SetLum(Cb, Lum(Cs)) = (0.839, 0.678, 1) after clipping.
+        let r = s.blend(Blend::Luminosity, cb, cs);
+        assert!(near(r, [0.161, 0.322, 0.0, 0.6]), "{r:?}");
     }
 
     /// At a lattice point nothing is interpolated: the inks show exactly

@@ -12,7 +12,8 @@
 //! D78): groups, soft masks and blend modes, and annotations' appearance
 //! streams (#122, D91). Group colour spaces (Gray and CMYK page and
 //! isolated groups, D188) are blended and shown in their gamut; knockout
-//! groups and overprint simulation are not drawn yet.
+//! groups (D196) are drawn; overprint simulation, the page group's own
+//! `/K`, and graphics-state transfer functions (`/TR`, `/TR2`) are not.
 //!
 //! The module depends on the rest of the crate only through `Document`,
 //! the content parser and object types, so it can move to its own WASM
@@ -466,6 +467,22 @@ pub(crate) trait Device {
     /// opacity `alpha` times `mask` where given.
     fn end_group(&mut self, blend: Blend, alpha: f64, mask: Option<&Rc<Mask>>) {
         let _ = (blend, alpha, mask);
+    }
+    /// The group just begun is a knockout group (`/K true`, §11.4.6.2,
+    /// D196). Only the raster device draws them.
+    fn knockout_group(&mut self) {}
+    /// Whether the innermost group is a knockout group: each object
+    /// painted in it is then drawn into a layer of its own at opacity 1
+    /// and composited with [`Device::end_element`], and a group nested in
+    /// it is one element.
+    fn in_knockout(&self) -> bool {
+        false
+    }
+    /// [`Device::end_group`] for a layer holding one object painted at
+    /// opacity 1 inside a knockout group: its alpha is the object's shape,
+    /// and `alpha` is the opacity it was painted at.
+    fn end_element(&mut self, blend: Blend, alpha: f64) {
+        self.end_group(blend, alpha, None);
     }
     /// Multiply everything drawn from now on by a soft mask (#121), or
     /// stop doing so with `None`.
