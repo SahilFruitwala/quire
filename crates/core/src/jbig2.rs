@@ -14,14 +14,18 @@
 //! refinement and aggregate symbols; pattern dictionaries and halftone
 //! regions, MMR- or arithmetic-coded; intermediate generic, text and
 //! halftone regions, kept for refinement regions to use instead of being
-//! drawn. Huffman-coded dictionaries and text regions aren't decoded yet,
-//! and neither is the extended generic template (EXTTEMPLATE, see
-//! `ext_template_enabled`): data using them gives `None`, as data that is
-//! damaged does.
+//! drawn; Huffman-coded symbol dictionaries and text regions, with the
+//! standard tables and custom table segments (`huffman`, D198; a Huffman
+//! text region with refinement or custom tables isn't, see
+//! `huff_text_extras_enabled`). The
+//! extended generic template (EXTTEMPLATE, see `ext_template_enabled`)
+//! isn't decoded: data using it gives `None`, as data that is damaged does.
 
 use std::rc::Rc;
 
 use crate::codecs::Bilevel;
+
+mod huffman;
 
 /// Most pixels in any one bitmap: 2²⁸, the renderer's image limit.
 const MAX_PIXELS: usize = 1 << 28;
@@ -147,6 +151,19 @@ impl Bitmap {
             self.data
                 .copy_within(src..src.saturating_add(s), to.saturating_mul(s));
         }
+    }
+
+    /// The `w` columns from column `x`, as a bitmap of their own.
+    fn crop(&self, x: usize, w: usize) -> Option<Bitmap> {
+        let mut out = Bitmap::new(w, self.h, 0)?;
+        for y in 0..self.h {
+            for i in 0..w {
+                if self.get(x.saturating_add(i) as i64, y as i64) != 0 {
+                    out.set(i, y, 1);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Grow to `h` rows of `fill` (pages of unknown height).
@@ -531,6 +548,26 @@ thread_local! {
 #[cfg(test)]
 fn ext_template_enabled() -> bool {
     EXT_TEMPLATE.with(std::cell::Cell::get)
+}
+
+/// Whether a Huffman-coded text region may use refinement or custom tables
+/// (D198). Off outside tests: no reference decoder (MuPDF, pdf.js, poppler)
+/// confirmed what these vectors decode to, so the data gives no image, as
+/// EXTTEMPLATE's does, rather than pixels that may be wrong. The code and
+/// its round trips stay for when a reference can check them.
+#[cfg(not(test))]
+const fn huff_text_extras_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HUFF_TEXT_EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn huff_text_extras_enabled() -> bool {
+    HUFF_TEXT_EXTRAS.with(std::cell::Cell::get)
 }
 
 /// Contexts for a generic region with `template`.
@@ -998,6 +1035,47 @@ fn code_len(n: usize) -> u32 {
     len
 }
 
+/// Draw one symbol instance on a text region (§6.4.5 steps vi to x): `ib`
+/// with its reference corner at (`cur_s`, `t`) in the region's direction.
+/// `cur_s` moves on by the instance's size, before the drawing for a right
+/// or bottom corner and after it for a left or top one.
+fn draw_instance(
+    bm: &mut Bitmap,
+    ib: &Bitmap,
+    cur_s: &mut i64,
+    t: i64,
+    p: &TextParams<'_>,
+    work: &mut u64,
+) -> Option<()> {
+    let (wi, hi) = (ib.w as i64, ib.h as i64);
+    if !p.transposed && (p.corner == 2 || p.corner == 3) {
+        *cur_s = cur_s.saturating_add(wi.saturating_sub(1));
+    } else if p.transposed && (p.corner == 0 || p.corner == 2) {
+        *cur_s = cur_s.saturating_add(hi.saturating_sub(1));
+    }
+    let s = *cur_s;
+    // The corner's coordinates, and how far the top left is from them.
+    let back = |v: i64, size: i64| v.saturating_sub(size).saturating_add(1);
+    let (x, y) = match (p.transposed, p.corner) {
+        (false, 1) => (s, t),
+        (false, 3) => (back(s, wi), t),
+        (false, 0) => (s, back(t, hi)),
+        (false, _) => (back(s, wi), back(t, hi)),
+        (true, 1) => (t, s),
+        (true, 3) => (back(t, wi), s),
+        (true, 0) => (t, back(s, hi)),
+        (true, _) => (back(t, wi), back(s, hi)),
+    };
+    spend(work, area(ib.w, ib.h))?;
+    bm.compose(ib, x, y, p.op);
+    if !p.transposed && (p.corner == 0 || p.corner == 1) {
+        *cur_s = cur_s.saturating_add(wi.saturating_sub(1));
+    } else if p.transposed && (p.corner == 1 || p.corner == 3) {
+        *cur_s = cur_s.saturating_add(hi.saturating_sub(1));
+    }
+    Some(())
+}
+
 /// Text region decoding (§6.4.5), arithmetic-coded.
 fn text(mq: &mut Mq<'_>, cx: &mut TextCx, p: &TextParams<'_>, work: &mut u64) -> Option<Bitmap> {
     let mut bm = Bitmap::new(p.w, p.h, p.default_pixel)?;
@@ -1060,34 +1138,13 @@ fn text(mq: &mut Mq<'_>, cx: &mut TextCx, p: &TextParams<'_>, work: &mut u64) ->
                 )?;
                 &refined
             };
-            let (wi, hi) = (ib.w as i64, ib.h as i64);
-            if !p.transposed && (p.corner == 2 || p.corner == 3) {
-                cur_s = cur_s.saturating_add(wi.saturating_sub(1));
-            } else if p.transposed && (p.corner == 0 || p.corner == 2) {
-                cur_s = cur_s.saturating_add(hi.saturating_sub(1));
-            }
-            let s = cur_s;
-            // The corner's coordinates, and how far the top left is
-            // from them.
-            let back = |v: i64, size: i64| v.saturating_sub(size).saturating_add(1);
-            let (x, y) = match (p.transposed, p.corner) {
-                (false, 1) => (s, t),
-                (false, 3) => (back(s, wi), t),
-                (false, 0) => (s, back(t, hi)),
-                (false, _) => (back(s, wi), back(t, hi)),
-                (true, 1) => (t, s),
-                (true, 3) => (back(t, wi), s),
-                (true, 0) => (t, back(s, hi)),
-                (true, _) => (back(t, wi), back(s, hi)),
-            };
-            spend(work, area(ib.w, ib.h))?;
-            bm.compose(ib, x, y, p.op);
-            if !p.transposed && (p.corner == 0 || p.corner == 1) {
-                cur_s = cur_s.saturating_add(wi.saturating_sub(1));
-            } else if p.transposed && (p.corner == 1 || p.corner == 3) {
-                cur_s = cur_s.saturating_add(hi.saturating_sub(1));
-            }
+            draw_instance(&mut bm, ib, &mut cur_s, t, p, work)?;
             n = n.saturating_add(1);
+        }
+        // A strip ends with its OOB, the last one's too (§6.4.5 step 4c);
+        // inside an aggregate symbol the dictionary's data follows it.
+        if n >= p.instances {
+            let _ = mq.int(&mut cx.ds);
         }
     }
     Some(bm)
@@ -1119,6 +1176,37 @@ struct Retained {
     template: u8,
     gb: Vec<Cx>,
     gr: Vec<Cx>,
+}
+
+/// Which of `all`, `total` symbols, are exported (§6.5.10): runs of symbols
+/// not exported and exported in turn, the first not, each run's length from
+/// `next`. `exported` is the count the dictionary says.
+fn export_runs(
+    all: &[Rc<Bitmap>],
+    total: usize,
+    exported: usize,
+    next: &mut dyn FnMut() -> Option<usize>,
+) -> Option<Vec<Rc<Bitmap>>> {
+    let mut out = Vec::with_capacity(exported.min(total));
+    let mut index = 0usize;
+    let mut export = false;
+    let mut rounds = 0usize;
+    while index < total {
+        rounds = rounds.saturating_add(1);
+        if rounds > total.saturating_mul(2).saturating_add(2) {
+            return None;
+        }
+        let end = index.checked_add(next()?)?;
+        if end > total {
+            return None;
+        }
+        if export {
+            out.extend(all.get(index..end)?.iter().cloned());
+        }
+        index = end;
+        export = !export;
+    }
+    Some(out)
 }
 
 /// Symbol dictionary decoding (§6.5.5), arithmetic-coded: the exported
@@ -1235,30 +1323,12 @@ fn symbols(
             all.push(Rc::new(bm));
         }
     }
-    // Which symbols are exported (§6.5.10): alternating runs.
-    let mut out = Vec::with_capacity(p.exported.min(total));
-    let mut index = 0usize;
-    let mut export = false;
-    let mut rounds = 0usize;
-    while index < total {
+    let out = export_runs(&all, total, p.exported, &mut || {
         if mq.exhausted() {
             return None;
         }
-        rounds = rounds.saturating_add(1);
-        if rounds > total.saturating_mul(2).saturating_add(2) {
-            return None;
-        }
-        let run = usize::try_from(mq.int(&mut ex)?).ok()?;
-        let end = index.checked_add(run)?;
-        if end > total {
-            return None;
-        }
-        if export {
-            out.extend(all.get(index..end)?.iter().cloned());
-        }
-        index = end;
-        export = !export;
-    }
+        usize::try_from(mq.int(&mut ex)?).ok()
+    })?;
     let retained = p.retain.then_some(Retained {
         template: p.template,
         gb,
@@ -1373,6 +1443,8 @@ struct PatternDict {
 struct State {
     dicts: Vec<Dict>,
     patterns: Vec<PatternDict>,
+    /// Custom Huffman tables (type 53) by segment number.
+    tables: Vec<(u32, Rc<huffman::Table>)>,
     /// Intermediate regions (types 4, 20, 36, 40) by segment number.
     regions: Vec<(u32, Rc<Bitmap>)>,
     /// Pixels held in `regions`.
@@ -1555,9 +1627,16 @@ impl State {
                 }
                 return Some(());
             }
-            // Profiles, tables, extensions: nothing to draw. Tables only
-            // serve Huffman coding, which isn't supported yet.
-            52 | 53 | 62 => return Some(()),
+            // Custom Huffman tables (§7.4.13), kept for the segments that
+            // refer to them; one that can't be read is as if missing.
+            53 => {
+                if let Some(t) = huffman::Table::parse(body) {
+                    self.tables.push((number, Rc::new(t)));
+                }
+                return Some(());
+            }
+            // Profiles, extensions: nothing to draw.
+            52 | 62 => return Some(()),
             // Anything else.
             _ => return None,
         };
@@ -1578,19 +1657,23 @@ impl State {
     /// Symbol dictionary (§7.4.2).
     fn symbol_dictionary(&mut self, number: u32, refs: &[u32], r: &mut Rd<'_>) -> Option<()> {
         let flags = r.u16()?;
-        if flags & 1 != 0 {
-            // Huffman coding: not yet.
-            return None;
-        }
+        let huff = flags & 1 != 0;
         let used = flags & 0x100 != 0;
         let retain = flags & 0x200 != 0;
         let refagg = flags & 2 != 0;
+        // Kept contexts are the arithmetic bitmap coding's; not with
+        // Huffman coding (they would be only the refinement's).
+        if huff && (used || retain) {
+            return None;
+        }
         let template = ((flags >> 10) & 3) as u8;
         let rtemplate = ((flags >> 12) & 1) as u8;
         let mut at = [(0i16, 0i16); 4];
-        let n = if template == 0 { 4 } else { 1 };
-        for a in at.iter_mut().take(n) {
-            *a = (i16::from(r.i8()?), i16::from(r.i8()?));
+        if !huff {
+            let n = if template == 0 { 4 } else { 1 };
+            for a in at.iter_mut().take(n) {
+                *a = (i16::from(r.i8()?), i16::from(r.i8()?));
+            }
         }
         let mut rat = [(0i8, 0i8); 2];
         if refagg && rtemplate == 0 {
@@ -1601,6 +1684,38 @@ impl State {
         let exported = r.u32()? as usize;
         let new = r.u32()? as usize;
         let inputs = self.inputs(refs);
+        if huff {
+            use huffman::Ch::{Bad, Std, User};
+            // The tables, from the flags; user ones in the order of the
+            // referred-to table segments (§7.4.2.1.6).
+            let custom = self.custom_tables(refs);
+            let mut pick = huffman::Pick::new(&custom);
+            let tables = huffman::DictTables {
+                dh: pick.get(&[Std(4), Std(5), Bad, User], (flags >> 2) & 3)?,
+                dw: pick.get(&[Std(2), Std(3), Bad, User], (flags >> 4) & 3)?,
+                bmsize: pick.get(&[Std(1), User], (flags >> 6) & 1)?,
+                agginst: pick.get(&[Std(1), User], (flags >> 7) & 1)?,
+            };
+            let syms = huffman::symbols(
+                r.rest(),
+                &huffman::DictParams {
+                    refagg,
+                    rtemplate,
+                    rat,
+                    inputs: &inputs,
+                    exported,
+                    new,
+                    tables: &tables,
+                },
+                &mut self.work,
+            )?;
+            self.dicts.push(Dict {
+                number,
+                syms: Rc::new(syms),
+                retained: None,
+            });
+            return Some(());
+        }
         // The statistics of the last referred-to dictionary, if the flags
         // ask for them (§7.4.2.2).
         let start = if used {
@@ -1637,14 +1752,21 @@ impl State {
         Some(())
     }
 
-    /// Text region (§7.4.3), arithmetic-coded.
+    /// The referred-to custom tables, in order.
+    fn custom_tables(&self, refs: &[u32]) -> Vec<Rc<huffman::Table>> {
+        refs.iter()
+            .filter_map(|n| self.tables.iter().find(|t| t.0 == *n))
+            .map(|t| Rc::clone(&t.1))
+            .collect()
+    }
+
+    /// Text region (§7.4.3).
     fn text_region(&mut self, refs: &[u32], r: &mut Rd<'_>) -> Option<(Region, Bitmap)> {
         let reg = region(r)?;
         self.fits(&reg)?;
         let flags = r.u16()?;
-        if flags & 1 != 0 {
-            return None; // Huffman
-        }
+        let huff = flags & 1 != 0;
+        let huff_flags = if huff { r.u16()? } else { 0 };
         let refine = flags & 2 != 0;
         let strips = 1i64 << ((flags >> 2) & 3);
         let corner = ((flags >> 4) & 3) as u8;
@@ -1667,29 +1789,60 @@ impl State {
         if codelen > 24 {
             return None;
         }
+        let params = TextParams {
+            w: reg.w,
+            h: reg.h,
+            instances,
+            strips,
+            refine,
+            corner,
+            transposed,
+            op,
+            default_pixel,
+            ds_offset,
+            rtemplate,
+            rat,
+            syms: &syms,
+            codelen,
+        };
+        if huff {
+            use huffman::Ch::{Bad, Std, User};
+            // The tables, from the flags (§7.4.3.1.2); user ones in the
+            // order of the referred-to table segments.
+            let custom = self.custom_tables(refs);
+            // Refinement and user tables are unconfirmed (D198).
+            if (refine || !custom.is_empty()) && !huff_text_extras_enabled() {
+                return None;
+            }
+            let mut pick = huffman::Pick::new(&custom);
+            let sel = |at: u32| (huff_flags >> at) & 3;
+            let rd = [Std(14), Std(15), Bad, User];
+            let tables = huffman::TextTables {
+                fs: pick.get(&[Std(6), Std(7), Bad, User], sel(0))?,
+                ds: pick.get(&[Std(8), Std(9), Std(10), User], sel(2))?,
+                dt: pick.get(&[Std(11), Std(12), Std(13), User], sel(4))?,
+                rdw: pick.get(&rd, sel(6))?,
+                rdh: pick.get(&rd, sel(8))?,
+                rdx: pick.get(&rd, sel(10))?,
+                rdy: pick.get(&rd, sel(12))?,
+                rsize: pick.get(&[Std(1), User], (huff_flags >> 14) & 1)?,
+            };
+            let mut bits = huffman::Bits::new(r.rest());
+            let codes = huffman::symbol_codes(&mut bits, syms.len())?;
+            let mut gr = refine_cx();
+            let bm = huffman::text(
+                &mut bits,
+                &mut gr,
+                &tables,
+                &huffman::Ids::Code(&codes),
+                &params,
+                &mut self.work,
+            )?;
+            return Some((reg, bm));
+        }
         let mut tc = TextCx::new(codelen);
         let mut mq = Mq::new(r.rest());
-        let bm = text(
-            &mut mq,
-            &mut tc,
-            &TextParams {
-                w: reg.w,
-                h: reg.h,
-                instances,
-                strips,
-                refine,
-                corner,
-                transposed,
-                op,
-                default_pixel,
-                ds_offset,
-                rtemplate,
-                rat,
-                syms: &syms,
-                codelen,
-            },
-            &mut self.work,
-        )?;
+        let bm = text(&mut mq, &mut tc, &params, &mut self.work)?;
         Some((reg, bm))
     }
 

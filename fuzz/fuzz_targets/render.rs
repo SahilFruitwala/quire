@@ -165,6 +165,7 @@ fn jbig2_streams(data: &[u8]) -> Vec<Vec<u8>> {
         out.push(s);
     }
     out.extend(jbig2_feature_streams(data, &page, &region));
+    out.extend(jbig2_huffman_streams(data, &page, &region));
     out
 }
 
@@ -297,6 +298,116 @@ fn jbig2_feature_streams(data: &[u8], page: &dyn Fn(u32, u32) -> Vec<u8>, region
             s.extend(segment(2, 0, &[1], &dict(0x0100, 8, 4, false, c2)));
         }
         s.extend(segment(3, 6, &[2], &t));
+        out.push(s);
+    }
+    out
+}
+
+/// JBIG2 streams for Huffman coding (D198), the input split in two where
+/// two coded parts are needed: symbol dictionaries (standard tables, each
+/// selection of a custom table, aggregate symbols with a refinement) and
+/// text regions (standard tables B.6 to B.15, custom tables, refinement,
+/// strips, corners, transposition), table segments of several shapes
+/// (with and without an out-of-band line, narrow and wide fields) that the
+/// dictionaries and regions refer to, and a Huffman dictionary with a
+/// Huffman text region over it.
+fn jbig2_huffman_streams(data: &[u8], page: &dyn Fn(u32, u32) -> Vec<u8>, region: &dyn Fn(u32, u32, u32, u32) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let (a, b) = data.split_at(split);
+    let mut out = Vec::new();
+    // Table segments (type 53): flags (out of band, prefix and range field
+    // sizes), HTLOW, HTHIGH, then the lines from the input. Alone, then
+    // four of them as a dictionary's tables.
+    let table = |n: u8, flags: u8, low: i32, high: i32, coded: &[u8]| {
+        let mut d = vec![flags];
+        d.extend(low.to_be_bytes());
+        d.extend(high.to_be_bytes());
+        d.extend_from_slice(coded);
+        segment(n, 53, &[], &d)
+    };
+    let tables = |coded: &[u8]| {
+        let mut v = Vec::new();
+        for (i, (flags, low, high)) in [
+            (0x25u8, -5i32, 60i32),
+            (0x01, 0, 4),
+            (0x77, -1000, 1000),
+            (0x4A, i32::MIN, i32::MAX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.push(table(10 + i as u8, flags, low, high, &coded[(i * 7).min(coded.len())..]));
+        }
+        v
+    };
+    for flags in [0x25u8, 0x00, 0x7F, 0x01] {
+        let mut s = page(64, 48);
+        s.extend(table(10, flags, -20, 300, data));
+        out.push(s);
+    }
+    // Dictionaries: (flags, how many custom tables it names).
+    let dict = |flags: u16, numex: u32, new: u32, rat: bool, coded: &[u8]| {
+        let mut d = flags.to_be_bytes().to_vec();
+        if rat {
+            d.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        d.extend(numex.to_be_bytes());
+        d.extend(new.to_be_bytes());
+        d.extend_from_slice(coded);
+        d
+    };
+    let text = |flags: u16, hflags: u16, rat: bool, coded: &[u8]| {
+        let mut t = region(64, 48, 0, 0);
+        t.extend(flags.to_be_bytes());
+        t.extend(hflags.to_be_bytes());
+        if rat {
+            t.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        t.extend(24u32.to_be_bytes());
+        t.extend_from_slice(coded);
+        t
+    };
+    for (dflags, customs, rat) in [
+        (0x0001u16, 0usize, false),
+        (0x0015, 0, false),
+        (0x0003, 0, true),
+        (0x000D, 1, false),
+        (0x0031, 1, false),
+        (0x00C1, 2, false),
+        (0x00FD, 4, false),
+        (0x00FF, 4, true),
+        (0x0203, 0, true),
+    ] {
+        let mut s = page(64, 48);
+        for t in tables(b).into_iter().take(customs) {
+            s.extend(t);
+        }
+        let refs: Vec<u8> = (10..10 + customs as u8).collect();
+        s.extend(segment(1, 0, &refs, &dict(dflags, 8, 8, rat, a)));
+        s.extend(segment(2, 6, &[1], &text(0x0001, 0x0000, false, b)));
+        out.push(s);
+    }
+    // Text regions: (region flags, Huffman flags, customs, refinement AT).
+    for (flags, hflags, customs, rat) in [
+        (0x0001u16, 0x0000u16, 0usize, false),
+        (0x0001, 0x0001, 0, false),
+        (0x0001 | 0x0004, 0x0002 | 0x0008 | 0x0020, 0, false),
+        (0x0001 | 0x0002, 0x0000, 0, true),
+        (0x0001 | 0x0002 | 0x8000, 0x4000, 1, false),
+        (0x0001 | 0x0002, 0x0555 & !0x0003, 0, true),
+        (0x0001 | 0x0010 | 0x0040, 0x0000, 0, false),
+        (0x0001 | 0x0030 | 0x0C00, 0x0003, 1, false),
+        (0x0001 | 0x0002, 0x0003 | 0x000C | 0x0030, 3, true),
+        (0x0001 | 0x0002, 0x0FC0 | 0x4000, 4, true),
+    ] {
+        let mut s = page(64, 48);
+        for t in tables(a).into_iter().take(customs) {
+            s.extend(t);
+        }
+        let refs: Vec<u8> = [1u8].into_iter().chain(10..10 + customs as u8).collect();
+        let refs = &refs[..refs.len().min(4)];
+        s.extend(segment(1, 0, &[], &dict(0x0001, 8, 8, false, a)));
+        s.extend(segment(2, 6, refs, &text(flags, hflags, rat, b)));
         out.push(s);
     }
     out

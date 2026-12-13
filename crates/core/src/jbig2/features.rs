@@ -16,6 +16,8 @@
 use super::tests::{Enc, Rng, context, image, page_info, region_info, samples, segment};
 use super::*;
 
+mod hufftest;
+
 /// An encoder's context: state index, MPS.
 type Ec = (usize, u32);
 
@@ -626,6 +628,7 @@ fn dict_segment(
 
 /// One symbol placed by a text region: its number, its top left corner and,
 /// refined, the bitmap and offset.
+#[derive(Clone)]
 struct Inst {
     id: usize,
     x: i64,
@@ -1294,6 +1297,7 @@ pub(super) fn vectors() -> Vec<Vector> {
     refinement_vectors(&mut out);
     symbol_vectors(&mut out);
     halftone_vectors(&mut out);
+    hufftest::vectors(&mut out);
     out
 }
 
@@ -1525,8 +1529,10 @@ fn unsupported_features_give_no_image() {
         }
         data
     };
-    // Huffman coding in a symbol dictionary (SDHUFF, bit 0 of the flags)
-    // and in a text region (SBHUFF, after the 17-byte region information).
+    // Huffman coding is supported (D198), so the flag alone doesn't make a
+    // stream unsupported; arithmetic data read as Huffman codes is damage:
+    // SDHUFF (bit 0 of a dictionary's flags) and SBHUFF (a text region's,
+    // after the 17-byte region information) set on a stream that isn't.
     assert!(decode(&with("text-plain", 0, 1, 1), None).is_none());
     assert!(decode(&with("text-plain", 6, 18, 1), None).is_none());
     // EXTTEMPLATE (bit 4 of the generic region's flags) with typical
@@ -1547,10 +1553,12 @@ fn damaged_feature_streams_are_refused() {
     let mut rng = Rng(0x600D_F00D);
     for v in vectors() {
         let globals = v.globals.as_deref();
-        for n in (0..v.data.len()).step_by(11) {
+        // The big Huffman streams (up to 100 KB) get fewer cuts and changes.
+        let big = v.data.len() > 20_000;
+        for n in (0..v.data.len()).step_by(if big { 997 } else { 11 }) {
             let _ = decode(&v.data[..n], globals);
         }
-        for _ in 0..40 {
+        for _ in 0..if big { 10 } else { 40 } {
             let mut d = v.data.clone();
             let i = rng.next() as usize % d.len();
             d[i] = rng.next() as u8;
@@ -1665,4 +1673,53 @@ fn huge_feature_sizes_are_refused() {
         NOMINAL_REFINE_AT,
     ));
     assert!(decode(&s, None).is_none());
+}
+
+/// Huffman text regions with refinement or user tables give no image outside
+/// tests (`huff_text_extras_enabled`, D198); plain Huffman text regions with
+/// the standard tables still decode.
+#[test]
+fn huffman_text_extras_are_refused_unless_switched_on() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::HUFF_TEXT_EXTRAS.with(|c| c.set(true));
+        }
+    }
+    let all = vectors();
+    let pick = |n: &str| {
+        all.iter()
+            .find(|v| v.name == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    let refused = [
+        "huff-text-b7b9b11b14-s2-o1-refine",
+        "huff-text-custom-all",
+        "huff-both",
+    ];
+    let kept = [
+        "huff-text-corner1",
+        "huff-text-sweep-ds-b8",
+        "huff-dict-raw",
+    ];
+    for n in refused.iter().chain(&kept) {
+        let v = pick(n);
+        assert!(
+            decode(&v.data, v.globals.as_deref()).is_some(),
+            "{n} with the switch on"
+        );
+    }
+    super::HUFF_TEXT_EXTRAS.with(|c| c.set(false));
+    let _off = Off;
+    for n in refused {
+        let v = pick(n);
+        assert!(
+            decode(&v.data, v.globals.as_deref()).is_none(),
+            "{n} refused"
+        );
+    }
+    for n in kept {
+        let v = pick(n);
+        assert!(decode(&v.data, v.globals.as_deref()).is_some(), "{n} kept");
+    }
 }
