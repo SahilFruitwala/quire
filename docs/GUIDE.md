@@ -680,7 +680,7 @@ registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()`
 
 In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses Huffman coding isn't decoded yet (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions and symbol dictionaries that reuse contexts are (D197).
+Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses Huffman coding, or the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions and symbol dictionaries that reuse contexts are (D197).
 
 ### Text
 

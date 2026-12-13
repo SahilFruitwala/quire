@@ -48,7 +48,7 @@ With `RenderPool`, pass the package name so each worker loads it: `RenderPool.op
 
 ## Limits
 
-JBIG2 data that uses Huffman coding isn't decoded yet; arithmetic and MMR coded generic, refinement, text and halftone regions are.
+JBIG2 data that uses Huffman coding or the extended generic template (unconfirmed by any decoder) isn't decoded; arithmetic and MMR coded generic, refinement, text and halftone regions are.
 
 ## Licence
 

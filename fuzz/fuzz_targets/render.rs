@@ -171,7 +171,7 @@ fn jbig2_streams(data: &[u8]) -> Vec<Vec<u8>> {
 /// JBIG2 streams for the parts D197 added, the input split in two where
 /// two coded parts are needed: generic refinement regions (over the page,
 /// over an intermediate generic region, chained through an intermediate
-/// refinement region), the extended generic template, a pattern dictionary
+/// refinement region), the extended generic template (refused), a pattern dictionary
 /// and halftone regions (each template, MMR, skipping, a rotated grid,
 /// every operator, an intermediate one refined), and a symbol dictionary
 /// that starts from another's contexts (plain and with aggregation).
@@ -214,7 +214,8 @@ fn jbig2_feature_streams(data: &[u8], page: &dyn Fn(u32, u32) -> Vec<u8>, region
         }
         out.push(s);
     }
-    // The extended generic template.
+    // The extended generic template: not drawn (D197), so this only keeps
+    // its refusal under test.
     let mut d = region(60, 40, 2, 3);
     d.push(0x10);
     d.extend([0xFE, 0, 0, 0xFE, 0xFE, 0xFF, 0xFF, 0xFE, 1, 0xFE, 2, 0xFF, 0xFD, 0, 0xFC, 0, 2, 0xFE, 3, 0xFF, 0xFE, 0xFE, 0xFD, 0xFF]);

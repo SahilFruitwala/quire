@@ -1306,9 +1306,49 @@ fn pbm(bm: &Bitmap) -> Vec<u8> {
 #[test]
 fn feature_streams_decode_to_their_pictures() {
     for v in vectors() {
+        if v.name.starts_with("generic-ext") {
+            continue;
+        }
         let got = decode(&v.data, v.globals.as_deref())
             .unwrap_or_else(|| panic!("{} not decoded", v.name));
         assert_eq!((got.width, got.height), (v.want.w, v.want.h), "{}", v.name);
+        assert_eq!(got.data, samples(&v.want), "{}", v.name);
+    }
+}
+
+/// Turns the extended template on for a test, and off again after it.
+struct ExtOn;
+
+impl ExtOn {
+    fn new() -> Self {
+        super::EXT_TEMPLATE.with(|c| c.set(true));
+        ExtOn
+    }
+}
+
+impl Drop for ExtOn {
+    fn drop(&mut self) {
+        super::EXT_TEMPLATE.with(|c| c.set(false));
+    }
+}
+
+/// The extended template is not drawn (its layout is unconfirmed, see
+/// `ext_template_enabled`): its streams give no image. With the switch on
+/// they decode to their pictures, which checks the code that waits for a
+/// decoder or the text to confirm the layout, against the encoder here.
+#[test]
+fn extended_template_is_refused_unless_switched_on() {
+    let ext: Vec<Vector> = vectors()
+        .into_iter()
+        .filter(|v| v.name.starts_with("generic-ext"))
+        .collect();
+    assert_eq!(ext.len(), 2);
+    for v in &ext {
+        assert!(decode(&v.data, None).is_none(), "{} drawn", v.name);
+    }
+    let _on = ExtOn::new();
+    for v in &ext {
+        let got = decode(&v.data, None).unwrap_or_else(|| panic!("{} not decoded", v.name));
         assert_eq!(got.data, samples(&v.want), "{}", v.name);
     }
 }
@@ -1466,7 +1506,8 @@ fn retained_contexts_are_needed() {
 }
 
 /// What isn't decoded gives nothing: Huffman dictionaries and text regions,
-/// and the extended generic template.
+/// and the extended generic template (also with it switched on, with typical
+/// prediction or MMR).
 #[test]
 fn unsupported_features_give_no_image() {
     let want = vectors();
@@ -1489,7 +1530,8 @@ fn unsupported_features_give_no_image() {
     assert!(decode(&with("text-plain", 0, 1, 1), None).is_none());
     assert!(decode(&with("text-plain", 6, 18, 1), None).is_none());
     // EXTTEMPLATE (bit 4 of the generic region's flags) with typical
-    // prediction (bit 3), or MMR (bit 0).
+    // prediction (bit 3), or MMR (bit 0), with the template on.
+    let _on = ExtOn::new();
     assert!(decode(&with("generic-ext-nominal", 38, 17, 8), None).is_none());
     assert!(decode(&with("generic-ext-nominal", 38, 17, 1), None).is_none());
     // The same streams, unchanged, decode.

@@ -14,9 +14,10 @@
 //! refinement and aggregate symbols; pattern dictionaries and halftone
 //! regions, MMR- or arithmetic-coded; intermediate generic, text and
 //! halftone regions, kept for refinement regions to use instead of being
-//! drawn; the extended generic template (EXTTEMPLATE, without typical
-//! prediction). Huffman-coded dictionaries and text regions aren't decoded
-//! yet: data using them gives `None`, as data that is damaged does.
+//! drawn. Huffman-coded dictionaries and text regions aren't decoded yet,
+//! and neither is the extended generic template (EXTTEMPLATE, see
+//! `ext_template_enabled`): data using them gives `None`, as data that is
+//! damaged does.
 
 use std::rc::Rc;
 
@@ -508,6 +509,29 @@ struct GenericParams<'a> {
 /// above, which the twelve adaptive pixels leave out of the sixteen of
 /// template 0 (their nominal places are the other twelve).
 const EXT_FIXED: [(i64, i64); 4] = [(-1, 0), (-1, -1), (0, -1), (1, -1)];
+
+/// Whether the extended generic template (EXTTEMPLATE) is drawn: **never**
+/// outside the tests. Its twelve adaptive pixels and the four fixed ones
+/// are written from memory of the amendment to T.88, and no reference
+/// decoder (MuPDF, pdf.js, poppler) reads such a stream, so nothing
+/// confirms the layout and a wrong one would draw wrong pixels without
+/// notice. The code stays, with a round-trip test that turns this on
+/// (`features.rs`), for the day a decoder or the text confirms it; until
+/// then a region using it gives no image.
+#[cfg(not(test))]
+const fn ext_template_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXT_TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn ext_template_enabled() -> bool {
+    EXT_TEMPLATE.with(std::cell::Cell::get)
+}
 
 /// Contexts for a generic region with `template`.
 fn generic_cx(template: u8) -> Vec<Cx> {
@@ -1678,9 +1702,10 @@ impl State {
         let tpgdon = flags & 8 != 0;
         // EXTTEMPLATE: twelve adaptive pixels for template 0, arithmetic
         // coding only, and no typical prediction (its SLTP context isn't
-        // known).
+        // known). Refused unless `ext_template_enabled`: the layout is
+        // unconfirmed.
         let ext_flag = flags & 0x10 != 0;
-        if ext_flag && (mmr || template != 0 || tpgdon) {
+        if ext_flag && (!ext_template_enabled() || mmr || template != 0 || tpgdon) {
             return None;
         }
         let mut at = [(0i16, 0i16); 4];
