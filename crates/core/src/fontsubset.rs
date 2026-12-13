@@ -967,6 +967,7 @@ const FIRST_PRUNE: usize = 64 << 10;
 const WALK_PER_BYTE_SAVED: usize = 64;
 
 /// Work out which TrueType programs can shrink, and the replacement objects.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn plan(doc: &Document) -> Plan {
     let mut plan = Plan::default();
     let Ok(tree) = doc.page_tree() else {

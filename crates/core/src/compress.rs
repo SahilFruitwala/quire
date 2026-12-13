@@ -162,6 +162,7 @@ fn listed(objs: &[Prepared<'_>]) -> HashSet<u32> {
 /// objects can become identical once the objects they point to merge), then
 /// renumbers densely. Returns the new root and info numbers. Deterministic:
 /// the first of a set of duplicates is kept.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn dedup(
     objs: &mut Vec<Prepared<'_>>,
     root: u32,

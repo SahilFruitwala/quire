@@ -90,6 +90,7 @@ pub(crate) struct Plan {
 /// already gray, and its replacement objects are the ones to convert);
 /// `trimmed` holds D133's rewritten page streams, which are converted in
 /// their place.
+#[inline(never)] // D195: out of line, cold on a first call
 pub(crate) fn plan(
     doc: &Document,
     cleaned: &crate::clean::Plan,

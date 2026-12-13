@@ -22,7 +22,25 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNK
 rm -rf crates/wasm/pkg
 wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
   target/wasm32-unknown-unknown/wasm-release/quire_pdf_wasm.wasm
-wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+# V8 compiles a function when it is first called (D195, #267), so a feature
+# that is inlined into a function every call runs is compiled by the first
+# call. wasm-opt inlines every function that has one caller, whatever its
+# size, and undoes `#[inline(never)]`: the functions below (the save
+# options' planners, merge, the other formats, the xref rebuild, the
+# encryption code) are kept apart. Patterns match the demangled names
+# wasm-bindgen leaves in the name section; one that matches nothing is
+# silently ignored, so check with `node --trace-wasm-compilation-times`
+# that a first `open` + `save` compiles about 150 KB of function bodies.
+KEEP_APART=(
+  '*::merge::merge_with' '*::formats::open_as' '*::xref::reconstruct' '*::xref::scan'
+  '*::clean::plan' '*::fontsubset::plan' '*::recolor::plan' '*::vectors::plan'
+  '*::images::placements' '*::images::matte_plan' '*::images::finish' '*::images::recompress'
+  '*::writer::trimmed_stream' '*Document>::save_incremental' '*::compress::dedup'
+  '*::crypt::Crypt>::new' '*::encrypt::Encrypter>::new'
+)
+NO_INLINE=()
+for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
+wasm-opt "${NO_INLINE[@]}" -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/js/README.md crates/wasm/pkg/
 cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/

@@ -70,6 +70,7 @@ pub fn merge(inputs: &[MergeInput<'_>]) -> Result<Document> {
 }
 
 /// [`merge`] with options.
+#[inline(never)] // D195: out of line, cold on a first call
 pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Document> {
     let merge_opts = opts;
     let opts = inputs

@@ -258,6 +258,7 @@ fn r4(user: &str, owner: &str, p: u32, id0: &[u8], rng: &mut Drbg) -> Result<(Ve
 impl Encrypter {
     /// `id0` is the first `/ID` element the file will carry, or `None` to
     /// make a random one.
+    #[inline(never)] // D195: out of line, cold on a first call
     pub(crate) fn new(opts: &Encryption, id0: Option<Vec<u8>>) -> Result<Encrypter> {
         let mut rng = Drbg::new(opts.seed);
         let id0 = id0.unwrap_or_else(|| rng.bytes::<16>().to_vec());

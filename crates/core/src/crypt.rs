@@ -74,6 +74,7 @@ impl Crypt {
     ///
     /// `enc` must have its `/CF` sub-dictionaries resolved. `id0` is the
     /// first element of the trailer `/ID` (empty if absent).
+    #[inline(never)] // D195: out of line, cold on a first call
     pub fn new(enc: &Dict, id0: &[u8], password: Option<&str>) -> Result<Crypt> {
         let filter = enc.get(b"Filter").and_then(Object::as_name).unwrap_or(b"");
         if filter != b"Standard" {
