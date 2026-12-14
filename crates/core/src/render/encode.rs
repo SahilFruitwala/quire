@@ -152,7 +152,7 @@ pub(crate) fn png(data: &[u8], width: u32, height: u32, colour_type: u8) -> Vec<
 /// Filtered image rows above this many bytes deflate at level 3, not 6.
 const LARGE_SAMPLES: usize = 1 << 20;
 
-/// zlib data of filtered image rows for SVG and PDF output (D152). Large
+/// zlib data of filtered image rows for SVG, PDF and PNG page output (D152). Large
 /// images use level 3: on a 30 MB photograph it is 3× faster than level 6
 /// and 3% bigger.
 pub(crate) fn deflate_samples(raw: &[u8]) -> Vec<u8> {
@@ -196,7 +196,7 @@ impl Pixmap {
         ihdr.extend_from_slice(&self.height.to_be_bytes());
         ihdr.extend_from_slice(&[8, colour_type, 0, 0, 0]);
         chunk(&mut out, b"IHDR", &ihdr);
-        chunk(&mut out, b"IDAT", &crate::flate::deflate_zlib(&raw));
+        chunk(&mut out, b"IDAT", &deflate_samples(&raw));
         chunk(&mut out, b"IEND", &[]);
         out
     }
