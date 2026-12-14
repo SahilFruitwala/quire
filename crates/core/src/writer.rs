@@ -166,6 +166,11 @@ impl Document {
             .root()
             .ok_or_else(|| Error::new(ErrorKind::Xref, "trailer has no /Root"))?;
         let info = self.trailer().get(b"Info").and_then(Object::as_ref_id);
+        // A page tree that is not valid as it stands is written repaired.
+        let repair = match self.page_tree() {
+            Ok(tree) => self.page_tree_repair(&tree)?,
+            Err(_) => Default::default(),
+        };
 
         // 1. Number reachable objects breadth-first.
         let mut renum: BTreeMap<ObjId, u32> = BTreeMap::new();
@@ -173,6 +178,10 @@ impl Document {
         let mut queue: VecDeque<ObjId> = VecDeque::new();
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
+        }
+        // Kids of a new page tree root are not reached through the catalog.
+        for kid in repair.new_root_kids() {
+            self.enqueue(*kid, &mut renum, &mut order, &mut queue)?;
         }
         // The zlib level for streams compress writes (D92); `None` without it.
         let level = opts.compress.then_some(opts.compress_level);
@@ -319,6 +328,7 @@ impl Document {
                 Object::Dict(d) if id == root && d.get(b"Version").is_some() => {
                     let mut d = d.clone();
                     d.remove(b"Version");
+                    d = repair.patch(id, &d).unwrap_or(d);
                     collect_refs_dict(&d, &mut refs);
                     Prepared::Plain(Cow::Owned(Object::Dict(d)))
                 }
@@ -329,6 +339,11 @@ impl Document {
                             self.stream_contents(d)?
                         }
                         _ => None,
+                    };
+                    // And the page tree's own repairs (see `TreeRepair`).
+                    let fixed = match other {
+                        Object::Dict(d) => repair.patch(id, fixed.as_ref().unwrap_or(d)).or(fixed),
+                        _ => fixed,
                     };
                     match fixed {
                         Some(d) => {
@@ -346,6 +361,13 @@ impl Document {
                 self.enqueue(r, &mut renum, &mut order, &mut queue)?;
             }
             prepared.push(p);
+        }
+        if let Some((id, node)) = repair.new_root() {
+            let num = u32::try_from(prepared.len())
+                .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?
+                .saturating_add(1);
+            renum.insert(id, num);
+            prepared.push(Prepared::Plain(Cow::Owned(node)));
         }
         let mut new_root = renum.get(&root).copied().unwrap_or(1);
         let mut new_info = info.and_then(|i| renum.get(&i).copied());
