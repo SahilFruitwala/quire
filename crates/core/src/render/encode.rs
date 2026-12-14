@@ -63,34 +63,96 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Appends `row` filtered with PNG filter `kind` (1–4; 0 copies it).
-/// `prev` is the row above (zeros for the first), `bpp` bytes per pixel.
+/// The residual of filter `K` (0 none, 1 sub, 2 up, 3 average, 4 Paeth)
+/// for sample `x` with left `a`, above `b` and above-left `c`.
+#[inline(always)]
 #[allow(clippy::arithmetic_side_effects)] // sum of two bytes in u16
-fn filter(out: &mut Vec<u8>, kind: u8, row: &[u8], prev: &[u8], bpp: usize) {
-    out.push(kind);
-    for (i, (&x, &b)) in row.iter().zip(prev).enumerate() {
-        let (a, c) = match i.checked_sub(bpp) {
-            Some(j) => (
-                row.get(j).copied().unwrap_or(0),
-                prev.get(j).copied().unwrap_or(0),
-            ),
-            None => (0, 0),
-        };
-        let predicted = match kind {
-            1 => a,
-            2 => b,
-            3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
-            4 => paeth(a, b, c),
-            _ => 0,
-        };
-        out.push(x.wrapping_sub(predicted));
+fn residual<const K: u8>(x: u8, a: u8, b: u8, c: u8) -> u8 {
+    x.wrapping_sub(match K {
+        1 => a,
+        2 => b,
+        3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+        4 => paeth(a, b, c),
+        _ => 0,
+    })
+}
+
+/// The heuristic's score of one residual byte: its absolute value as a
+/// signed byte.
+#[inline(always)]
+fn cost(v: u8) -> u32 {
+    u32::from((v as i8).unsigned_abs())
+}
+
+/// Bytes scored at a time: bounds the `u32` sums (128 · 128 each) and
+/// keeps the residual scratch in registers or L1.
+const BLOCK: usize = 128;
+
+/// Score of filter `K` over `row`, whose left and upper-left samples
+/// are `a` and `c` and whose upper ones are `b`, all of equal length
+/// at most `BLOCK` (zip stops at the shortest, so none is bounds-checked).
+#[inline(always)]
+fn score_one<const K: u8>(
+    row: &[u8],
+    a: &[u8],
+    b: &[u8],
+    c: &[u8],
+    scratch: &mut [u8; BLOCK],
+) -> u32 {
+    let out = scratch.get_mut(..row.len()).unwrap_or_default();
+    for ((((o, &x), &a), &b), &c) in out.iter_mut().zip(row).zip(a).zip(b).zip(c) {
+        *o = residual::<K>(x, a, b, c);
     }
+    out.iter().map(|&v| cost(v)).sum()
+}
+
+/// Adds the scores of the five filters (index = filter kind) over `row`
+/// to `sums`; `a`/`b`/`c` as in `score_one`.
+#[allow(clippy::arithmetic_side_effects)] // block sums are tiny against u64
+fn score_run(sums: &mut [u64; 5], row: &[u8], a: &[u8], b: &[u8], c: &[u8]) {
+    let mut scratch = [0u8; BLOCK];
+    let n = row.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0;
+    while i < n {
+        let e = (i + BLOCK).min(n);
+        let (Some(r), Some(a), Some(b), Some(c)) =
+            (row.get(i..e), a.get(i..e), b.get(i..e), c.get(i..e))
+        else {
+            return;
+        };
+        sums[0] += r.iter().map(|&v| u64::from(cost(v))).sum::<u64>();
+        sums[1] += u64::from(score_one::<1>(r, a, b, c, &mut scratch));
+        sums[2] += u64::from(score_one::<2>(r, a, b, c, &mut scratch));
+        sums[3] += u64::from(score_one::<3>(r, a, b, c, &mut scratch));
+        sums[4] += u64::from(score_one::<4>(r, a, b, c, &mut scratch));
+        i = e;
+    }
+}
+
+/// Appends `row` filtered with `K`; `head` bytes are the first pixel,
+/// without a left or upper-left neighbour.
+fn emit_one<const K: u8>(raw: &mut Vec<u8>, row: &[u8], prev: &[u8], head: usize) {
+    let (row_head, row_tail) = row.split_at(head.min(row.len()));
+    let (prev_head, prev_tail) = prev.split_at(head.min(prev.len()));
+    raw.extend(
+        row_head
+            .iter()
+            .zip(prev_head)
+            .map(|(&x, &b)| residual::<K>(x, 0, b, 0)),
+    );
+    raw.extend(
+        row_tail
+            .iter()
+            .zip(row)
+            .zip(prev_tail.iter().zip(prev))
+            .map(|((&x, &a), (&b, &c))| residual::<K>(x, a, b, c)),
+    );
 }
 
 /// 8-bit samples, `bpp` bytes per pixel, with each row given the PNG
 /// filter (0–4) whose output has the smallest sum of absolute signed
 /// bytes and its filter byte in front: PNG's `IDAT` before compression,
-/// and PDF's `/Predictor 15` data (D152).
+/// and PDF's `/Predictor 15` data (D152). Ties keep the lower filter.
 pub(crate) fn png_rows(
     data: &[u8],
     width: usize,
@@ -102,26 +164,37 @@ pub(crate) fn png_rows(
     let mut raw = Vec::with_capacity(row_len.saturating_add(1).saturating_mul(height));
     let zeros = vec![0u8; row_len];
     let mut prev: &[u8] = &zeros;
-    let mut best = Vec::with_capacity(row_len.saturating_add(1));
-    let mut trial = Vec::with_capacity(row_len.saturating_add(1));
+    // The first pixel has no left or upper-left neighbour.
+    let head = bpp.min(row_len);
     for y in 0..height {
         let start = y.saturating_mul(stride);
         let row = data
             .get(start..start.saturating_add(row_len))
             .unwrap_or(&zeros);
-        best.clear();
-        filter(&mut best, 0, row, prev, bpp);
-        let mut best_score = score(&best);
-        for kind in 1..=4 {
-            trial.clear();
-            filter(&mut trial, kind, row, prev, bpp);
-            let s = score(&trial);
-            if s < best_score {
-                best_score = s;
-                std::mem::swap(&mut best, &mut trial);
+        let mut sums = [0u64; 5];
+        let (row_head, row_tail) = row.split_at(head);
+        let (prev_head, prev_tail) = prev.split_at(head);
+        let zero_head = zeros.get(..head).unwrap_or_default();
+        score_run(&mut sums, row_head, zero_head, prev_head, zero_head);
+        // Past the first pixel, the left sample of `row_tail[i]` is
+        // `row[i]` and the upper-left one `prev[i]`.
+        score_run(&mut sums, row_tail, row, prev_tail, prev);
+        let mut kind = 0u8;
+        let mut best = sums[0];
+        for (k, &s) in (0u8..).zip(&sums).skip(1) {
+            if s < best {
+                best = s;
+                kind = k;
             }
         }
-        raw.extend_from_slice(&best);
+        raw.push(kind);
+        match kind {
+            1 => emit_one::<1>(&mut raw, row, prev, head),
+            2 => emit_one::<2>(&mut raw, row, prev, head),
+            3 => emit_one::<3>(&mut raw, row, prev, head),
+            4 => emit_one::<4>(&mut raw, row, prev, head),
+            _ => raw.extend_from_slice(row),
+        }
         prev = row;
     }
     raw
@@ -161,15 +234,6 @@ pub(crate) fn deflate_samples(raw: &[u8]) -> Vec<u8> {
     } else {
         crate::flate::deflate_zlib(raw)
     }
-}
-
-/// Sum of the filtered bytes as signed values, the heuristic's score.
-fn score(filtered: &[u8]) -> u64 {
-    filtered
-        .iter()
-        .skip(1)
-        .map(|&v| u64::from((v as i8).unsigned_abs()))
-        .sum()
 }
 
 impl Pixmap {
@@ -269,6 +333,128 @@ mod tests {
             stride,
             format,
             data,
+        }
+    }
+
+    // The original one-filter-at-a-time implementation, kept as the
+    // reference `png_rows` must match byte for byte.
+    // Appends `row` filtered with PNG filter `kind` (1–4; 0 copies it).
+    // `prev` is the row above (zeros for the first), `bpp` bytes per pixel.
+    #[allow(clippy::arithmetic_side_effects)] // sum of two bytes in u16
+    fn reference_filter(out: &mut Vec<u8>, kind: u8, row: &[u8], prev: &[u8], bpp: usize) {
+        out.push(kind);
+        for (i, (&x, &b)) in row.iter().zip(prev).enumerate() {
+            let (a, c) = match i.checked_sub(bpp) {
+                Some(j) => (
+                    row.get(j).copied().unwrap_or(0),
+                    prev.get(j).copied().unwrap_or(0),
+                ),
+                None => (0, 0),
+            };
+            let predicted = match kind {
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => paeth(a, b, c),
+                _ => 0,
+            };
+            out.push(x.wrapping_sub(predicted));
+        }
+    }
+
+    // 8-bit samples, `bpp` bytes per pixel, with each row given the PNG
+    // filter (0–4) whose output has the smallest sum of absolute signed
+    // bytes and its filter byte in front: PNG's `IDAT` before compression,
+    // and PDF's `/Predictor 15` data (D152).
+    fn reference_png_rows(
+        data: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        bpp: usize,
+    ) -> Vec<u8> {
+        let row_len = width.saturating_mul(bpp);
+        let mut raw = Vec::with_capacity(row_len.saturating_add(1).saturating_mul(height));
+        let zeros = vec![0u8; row_len];
+        let mut prev: &[u8] = &zeros;
+        let mut best = Vec::with_capacity(row_len.saturating_add(1));
+        let mut trial = Vec::with_capacity(row_len.saturating_add(1));
+        for y in 0..height {
+            let start = y.saturating_mul(stride);
+            let row = data
+                .get(start..start.saturating_add(row_len))
+                .unwrap_or(&zeros);
+            best.clear();
+            reference_filter(&mut best, 0, row, prev, bpp);
+            let mut best_score = reference_score(&best);
+            for kind in 1..=4 {
+                trial.clear();
+                reference_filter(&mut trial, kind, row, prev, bpp);
+                let s = reference_score(&trial);
+                if s < best_score {
+                    best_score = s;
+                    std::mem::swap(&mut best, &mut trial);
+                }
+            }
+            raw.extend_from_slice(&best);
+            prev = row;
+        }
+        raw
+    }
+
+    // Sum of the filtered bytes as signed values, the heuristic's score.
+    fn reference_score(filtered: &[u8]) -> u64 {
+        filtered
+            .iter()
+            .skip(1)
+            .map(|&v| u64::from((v as i8).unsigned_abs()))
+            .sum()
+    }
+
+    /// Deterministic xorshift bytes.
+    fn noise(n: usize, mut seed: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn png_rows_matches_the_one_filter_at_a_time_reference() {
+        for bpp in 1..=4usize {
+            for width in [0usize, 1, 2, 3, 7, 64, 257, 1500] {
+                for height in [0usize, 1, 2, 5] {
+                    for pad in [0usize, 5] {
+                        let stride = width * bpp + pad;
+                        let need = stride * height;
+                        for pattern in 0..6u64 {
+                            let mut data = match pattern {
+                                0 => noise(need, 0x9E37_79B9 + bpp as u64 * 31 + width as u64),
+                                1 => vec![77; need],
+                                2 => (0..need).map(|i| (i / 3) as u8).collect(),
+                                3 => (0..need)
+                                    .map(|i| if i % 2 == 0 { 0 } else { 255 })
+                                    .collect(),
+                                // Small values: many ties between filters.
+                                4 => noise(need, 7).iter().map(|v| v % 3).collect(),
+                                // Too short: the missing rows fall back to zeros.
+                                _ => noise(need / 2, 99),
+                            };
+                            data.truncate(need);
+                            let got = png_rows(&data, width, height, stride, bpp);
+                            let want = reference_png_rows(&data, width, height, stride, bpp);
+                            assert_eq!(
+                                got, want,
+                                "bpp {bpp} width {width} height {height} pad {pad} pattern {pattern}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
