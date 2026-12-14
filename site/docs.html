@@ -165,10 +165,10 @@ pip install dist/quire_pdf-*.whl</pre><p>Pages count from 1.</p><pre tabindex="0
 <h2>Rust</h2>
 <p>Not on crates.io. The <code>[patch]</code> section is required, because Quire uses a patched JPEG decoder.</p>
 <pre tabindex="0">[dependencies]
-quire-pdf = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.34.2"</span> }
+quire-pdf = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.37.4"</span> }
 
 [patch.crates-io]
-zune-jpeg = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.34.2"</span> }</pre><p>Pages count from 0.</p><pre tabindex="0"><span class="k">use</span> quire_pdf::{Document, OpenOptions, SaveOptions};
+zune-jpeg = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.37.4"</span> }</pre><p>Pages count from 0.</p><pre tabindex="0"><span class="k">use</span> quire_pdf::{Document, OpenOptions, SaveOptions};
 
 <span class="k">let</span> <span class="k">mut</span> doc = Document::open(std::fs::read(<span class="s">"in.pdf"</span>)?, OpenOptions::default())?;
 doc.rotate_pages(&amp;[0], 90)?;
@@ -194,7 +194,7 @@ quire_free(doc);</pre><p><a href="https://github.com/SahilFruitwala/quire/blob/m
 </main>
 
 <footer>
-  <div><span>Quire 1.34.2 · MIT OR Apache-2.0</span><span><a href="./#honest">How it compares with MuPDF</a></span></div>
+  <div><span>Quire 1.37.4 · MIT OR Apache-2.0</span><span><a href="./#honest">How it compares with MuPDF</a></span></div>
 </footer>
 <script src="assets/theme.js"></script>
 </body>
