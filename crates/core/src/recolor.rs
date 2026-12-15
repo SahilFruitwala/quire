@@ -955,13 +955,13 @@ impl<'a> Recolor<'a> {
                 for k in [&b"Filter"[..], b"DecodeParms", b"DL", b"Length"] {
                     nd.remove(k);
                 }
-                Object::Stream(Stream {
+                Object::Stream(Box::new(Stream {
                     dict: nd,
                     data: StreamData::Owned {
                         bytes,
                         encoded: false,
                     },
-                })
+                }))
             }
             None => Object::Dict(nd),
         })
@@ -1071,13 +1071,13 @@ impl<'a> Recolor<'a> {
         d.insert(Name::from("BitsPerSample"), Object::Integer(8));
         self.plan.objects.insert(
             id,
-            Object::Stream(Stream {
+            Object::Stream(Box::new(Stream {
                 dict: d,
                 data: StreamData::Owned {
                     bytes: data,
                     encoded: false,
                 },
-            }),
+            })),
         );
         Some(Object::Ref(id))
     }

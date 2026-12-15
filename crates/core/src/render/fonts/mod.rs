@@ -491,13 +491,13 @@ mod tests {
 
     fn stream(d: &mut Document, bytes: Vec<u8>) -> Object {
         let id = d
-            .add(Object::Stream(Stream {
+            .add(Object::Stream(Box::new(Stream {
                 dict: Dict::new(),
                 data: StreamData::Owned {
                     bytes,
                     encoded: false,
                 },
-            }))
+            })))
             .unwrap();
         Object::Ref(id)
     }

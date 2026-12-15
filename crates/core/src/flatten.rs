@@ -553,7 +553,7 @@ impl Document {
         match (ok, ap) {
             (true, r @ Object::Ref(_)) => Ok(r),
             (_, ap) => {
-                let mut s: Stream = s;
+                let mut s = s;
                 s.dict
                     .insert(Name::from("Type"), Object::Name(Name::from("XObject")));
                 s.dict
@@ -668,13 +668,13 @@ fn minmax(a: f64, b: f64) -> (f64, f64) {
 }
 
 fn owned_stream(bytes: Vec<u8>) -> Object {
-    Object::Stream(Stream {
+    Object::Stream(Box::new(Stream {
         dict: Dict::new(),
         data: StreamData::Owned {
             bytes,
             encoded: false,
         },
-    })
+    }))
 }
 
 fn fmt(v: f64) -> String {

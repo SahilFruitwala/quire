@@ -1288,13 +1288,13 @@ mod tests {
 
         let mut d = doc();
         let id = d
-            .add(Object::Stream(Stream {
+            .add(Object::Stream(Box::new(Stream {
                 dict: Dict::new(),
                 data: StreamData::Owned {
                     bytes: cmap.to_vec(),
                     encoded: false,
                 },
-            }))
+            })))
             .unwrap();
         let f = Font::load(
             &d,

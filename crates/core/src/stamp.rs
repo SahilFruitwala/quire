@@ -161,7 +161,7 @@ impl Document {
             let m = self.add(m)?;
             s.dict.insert(Name::from("SMask"), Object::Ref(m));
         }
-        let id = self.add(Object::Stream(s))?;
+        let id = self.add(Object::Stream(Box::new(s)))?;
         self.placed_images.push(id);
         Ok(id)
     }
@@ -281,13 +281,13 @@ impl Document {
                 ad.insert(Name::from("Subtype"), Object::Name(Name::from("Form")));
                 ad.insert(Name::from("BBox"), bbox.clone());
                 ad.insert(Name::from("Resources"), Object::Dict(res));
-                let ap = self.add(Object::Stream(Stream {
+                let ap = self.add(Object::Stream(Box::new(Stream {
                     dict: ad,
                     data: StreamData::Owned {
                         bytes: crate::content::write(&draw_ops(&name, gs.as_ref(), &ctm)),
                         encoded: false,
                     },
-                }))?;
+                })))?;
                 let mut n = Dict::new();
                 n.insert(Name::from("N"), Object::Ref(ap));
                 let mut annot = Dict::new();

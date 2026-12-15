@@ -465,13 +465,13 @@ impl Document {
             res.insert(Name::from("Font"), Object::Dict(fonts));
             d.insert(Name::from("Resources"), Object::Dict(res));
         }
-        self.add(Object::Stream(Stream {
+        self.add(Object::Stream(Box::new(Stream {
             dict: d,
             data: StreamData::Owned {
                 bytes: body.into_bytes(),
                 encoded: false,
             },
-        }))
+        })))
     }
 }
 

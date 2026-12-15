@@ -993,13 +993,13 @@ impl Document {
         sd.insert(Name::from("Subtype"), name("Form"));
         sd.insert(Name::from("BBox"), nums(&rect));
         sd.insert(Name::from("Resources"), Object::Dict(res));
-        let ap = self.add(Object::Stream(Stream {
+        let ap = self.add(Object::Stream(Box::new(Stream {
             dict: sd,
             data: StreamData::Owned {
                 bytes: format!("q\n{body}Q\n").into_bytes(),
                 encoded: false,
             },
-        }))?;
+        })))?;
         let mut apd = Dict::new();
         apd.insert(Name::from("N"), Object::Ref(ap));
         d.insert(Name::from("AP"), Object::Dict(apd));

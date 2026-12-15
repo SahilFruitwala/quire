@@ -224,13 +224,13 @@ fn redact_form(
         dict.remove(k);
     }
     dict.insert(Name::from("Resources"), Object::Dict(sub.res));
-    let copy = doc.add(Object::Stream(Stream {
+    let copy = doc.add(Object::Stream(Box::new(Stream {
         dict,
         data: StreamData::Owned {
             bytes: write(&sub.ops),
             encoded: false,
         },
-    }))?;
+    })))?;
     Ok(FormOutcome::Copy(add_xobject(doc, &mut t.res, copy)))
 }
 

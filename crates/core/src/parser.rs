@@ -340,7 +340,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                     return Err(Error::syntax("'stream' after a non-dictionary", after).in_obj(id));
                 };
                 let data = self.locate_stream(id, &dict, length)?;
-                obj = Object::Stream(Stream { dict, data });
+                obj = Object::Stream(Box::new(Stream { dict, data }));
                 self.expect_endobj(id)?;
             }
             _ => {

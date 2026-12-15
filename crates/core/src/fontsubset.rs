@@ -1303,13 +1303,13 @@ pub(crate) fn plan(doc: &Document) -> Plan {
         }
         plan.objects.insert(
             prog,
-            Object::Stream(Stream {
+            Object::Stream(Box::new(Stream {
                 dict: pd,
                 data: StreamData::Owned {
                     bytes: packed,
                     encoded: true,
                 },
-            }),
+            })),
         );
     }
     plan

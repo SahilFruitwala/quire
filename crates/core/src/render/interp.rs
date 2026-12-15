@@ -2219,7 +2219,7 @@ impl Interp<'_> {
             };
             let parent = if widget { dr.as_ref() } else { None };
             let (ap, m) = match (generated, placed) {
-                (Some((s, (x, y))), _) => (Object::Stream(s), [1.0, 0.0, 0.0, 1.0, x, y]),
+                (Some((s, (x, y))), _) => (Object::Stream(Box::new(s)), [1.0, 0.0, 0.0, 1.0, x, y]),
                 (None, Some(p)) => p,
                 (None, None) => continue,
             };

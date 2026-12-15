@@ -118,13 +118,13 @@ fn display_matrix(f: &DisplayFrame) -> Matrix {
 
 /// A stream holding `ops`, Flate-encoded on save.
 fn ops_stream(doc: &mut Document, ops: &[Op]) -> Result<ObjId> {
-    doc.add(Object::Stream(Stream {
+    doc.add(Object::Stream(Box::new(Stream {
         dict: Dict::new(),
         data: StreamData::Owned {
             bytes: crate::content::write(ops),
             encoded: false,
         },
-    }))
+    })))
 }
 
 /// Apply `m` to every coordinate an annotation holds: `/Rect` and the
@@ -329,7 +329,7 @@ impl Document {
             let cm = Op::new(b"cm", m.iter().map(|v| num(*v)).collect());
             match page_form(self, &page, &frame.crop) {
                 Some(form) => {
-                    let xo = self.add(Object::Stream(form))?;
+                    let xo = self.add(Object::Stream(Box::new(form)))?;
                     let content = ops_stream(
                         self,
                         &[
@@ -470,7 +470,7 @@ pub fn impose(src: &Document, pages: Option<&[usize]>, opts: &ImposeOptions) -> 
             if let Some(g) = page.dict.get(b"Group") {
                 form.dict.insert(Name::from("Group"), g.clone());
             }
-            let xo = out.add(Object::Stream(form))?;
+            let xo = out.add(Object::Stream(Box::new(form)))?;
             let name = format!("P{}", i.saturating_add(1));
             xobjects.insert(Name::from(name.as_str()), Object::Ref(xo));
             // Cell i, reading order, origin at the sheet's bottom left.

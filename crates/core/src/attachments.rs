@@ -100,7 +100,7 @@ impl Document {
         [&b"UF"[..], b"F"]
             .iter()
             .find_map(|k| match self.get_key(ef, k) {
-                Ok(Object::Stream(s)) => Some(s),
+                Ok(Object::Stream(s)) => Some(s.as_ref()),
                 _ => None,
             })
     }
@@ -302,13 +302,13 @@ impl Document {
             sd.push_new(Name::from("Subtype"), name_obj(m));
         }
         sd.push_new(Name::from("Params"), Object::Dict(params));
-        let stream = self.add(Object::Stream(Stream {
+        let stream = self.add(Object::Stream(Box::new(Stream {
             dict: sd,
             data: StreamData::Owned {
                 bytes: data.to_vec(),
                 encoded: false,
             },
-        }))?;
+        })))?;
 
         let mut ef = Dict::new();
         ef.push_new(Name::from("F"), Object::Ref(stream));

@@ -2357,7 +2357,7 @@ impl RawPdf {
             },
             (None, None) => return Err(invalid("a new stream needs data")),
         };
-        let obj = quire_pdf::Object::Stream(quire_pdf::Stream { dict, data });
+        let obj = quire_pdf::Object::Stream(Box::new(quire_pdf::Stream { dict, data }));
         let doc = self.doc_mut()?;
         match id {
             Some(id) => {

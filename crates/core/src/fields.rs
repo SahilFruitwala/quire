@@ -703,7 +703,7 @@ impl Document {
                 }
             }
         }
-        self.add(Object::Stream(s))
+        self.add(Object::Stream(Box::new(s)))
     }
 
     /// The normal appearance streams of widget `w`.
