@@ -36,8 +36,10 @@ from ._lib import lib
 
 __all__ = [
     "Document",
+    "Drawing",
     "Pixmap",
     "PixmapView",
+    "PreparedSignature",
     "QuireError",
     "clear_fonts",
     "from_images",
@@ -292,6 +294,243 @@ class PixmapView:
             return memoryview(b"")
         buf = (ctypes.c_uint8 * self._len).from_address(self._ptr)
         return memoryview(buf)
+
+
+class Drawing:
+    """A chainable sequence of vector, text and image commands (#139, D128).
+    Apply to a page with :meth:`Document.draw`."""
+
+    __slots__ = ("_ptr",)
+
+    def __init__(self) -> None:
+        self._ptr: Any = _lib.DrawingPtr(lib.quire_drawing_new())
+
+    def close_handle(self) -> None:
+        if self._ptr:
+            lib.quire_drawing_free(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> Drawing:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close_handle()
+
+    def __del__(self) -> None:
+        if getattr(self, "_ptr", None):
+            lib.quire_drawing_free(self._ptr)
+            self._ptr = None
+
+    def _handle(self) -> Any:
+        if not self._ptr:
+            raise ValueError("drawing is closed")
+        return self._ptr
+
+    def move_to(self, x: float, y: float) -> Drawing:
+        _check(lib.quire_drawing_move_to(self._handle(), float(x), float(y)))
+        return self
+
+    def line_to(self, x: float, y: float) -> Drawing:
+        _check(lib.quire_drawing_line_to(self._handle(), float(x), float(y)))
+        return self
+
+    def curve_to(self, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> Drawing:
+        _check(lib.quire_drawing_curve_to(self._handle(), float(x1), float(y1), float(x2), float(y2), float(x3), float(y3)))
+        return self
+
+    def close(self) -> Drawing:
+        _check(lib.quire_drawing_close(self._handle()))
+        return self
+
+    def rect(self, x: float, y: float, w: float, h: float) -> Drawing:
+        _check(lib.quire_drawing_rect(self._handle(), float(x), float(y), float(w), float(h)))
+        return self
+
+    def fill(self, rule: str = "nonzero") -> Drawing:
+        if rule not in _lib.FILL_RULES:
+            raise _invalid('rule must be "nonzero" or "evenodd"')
+        _check(lib.quire_drawing_fill(self._handle(), _lib.FILL_RULES[rule]))
+        return self
+
+    def stroke(self) -> Drawing:
+        _check(lib.quire_drawing_stroke(self._handle()))
+        return self
+
+    def fill_stroke(self, rule: str = "nonzero") -> Drawing:
+        if rule not in _lib.FILL_RULES:
+            raise _invalid('rule must be "nonzero" or "evenodd"')
+        _check(lib.quire_drawing_fill_stroke(self._handle(), _lib.FILL_RULES[rule]))
+        return self
+
+    def clip(self, rule: str = "nonzero") -> Drawing:
+        if rule not in _lib.FILL_RULES:
+            raise _invalid('rule must be "nonzero" or "evenodd"')
+        _check(lib.quire_drawing_clip(self._handle(), _lib.FILL_RULES[rule]))
+        return self
+
+    def save(self) -> Drawing:
+        _check(lib.quire_drawing_save(self._handle()))
+        return self
+
+    def restore(self) -> Drawing:
+        _check(lib.quire_drawing_restore(self._handle()))
+        return self
+
+    def transform(self, matrix: Sequence[float]) -> Drawing:
+        nums = _nums(matrix, 6, "matrix")
+        m = (ctypes.c_double * 6)(*nums)
+        _check(lib.quire_drawing_transform(self._handle(), ctypes.byref(m)))
+        return self
+
+    @staticmethod
+    def _color_args(color: float | Sequence[float]) -> tuple[int, float, float, float, float]:
+        if isinstance(color, (int, float)) and not isinstance(color, bool):
+            return 1, float(color), 0.0, 0.0, 0.0
+        if isinstance(color, (list, tuple)) and len(color) in (1, 3, 4):
+            nums = _nums(color, len(color), "color")
+            padded = list(nums) + [0.0] * (4 - len(nums))
+            return len(nums), padded[0], padded[1], padded[2], padded[3]
+        raise _invalid("color must be a gray number or a sequence of 1, 3 or 4 numbers")
+
+    def fill_color(self, color: float | Sequence[float]) -> Drawing:
+        n, c0, c1, c2, c3 = self._color_args(color)
+        _check(lib.quire_drawing_fill_color(self._handle(), n, c0, c1, c2, c3))
+        return self
+
+    def stroke_color(self, color: float | Sequence[float]) -> Drawing:
+        n, c0, c1, c2, c3 = self._color_args(color)
+        _check(lib.quire_drawing_stroke_color(self._handle(), n, c0, c1, c2, c3))
+        return self
+
+    def line_width(self, width: float) -> Drawing:
+        _check(lib.quire_drawing_line_width(self._handle(), float(width)))
+        return self
+
+    def line_cap(self, cap: int) -> Drawing:
+        _check(lib.quire_drawing_line_cap(self._handle(), _u8(cap, "cap")))
+        return self
+
+    def line_join(self, join: int) -> Drawing:
+        _check(lib.quire_drawing_line_join(self._handle(), _u8(join, "join")))
+        return self
+
+    def miter_limit(self, limit: float) -> Drawing:
+        _check(lib.quire_drawing_miter_limit(self._handle(), float(limit)))
+        return self
+
+    def dash(self, pattern: Sequence[float] = (), phase: float = 0.0) -> Drawing:
+        vals = [float(x) for x in pattern]
+        arr = (ctypes.c_double * len(vals))(*vals) if vals else None
+        _check(lib.quire_drawing_dash(self._handle(), arr, len(vals), float(phase)))
+        return self
+
+    def opacity(self, fill: float, stroke: float | None = None) -> Drawing:
+        s = fill if stroke is None else stroke
+        _check(lib.quire_drawing_opacity(self._handle(), float(fill), float(s)))
+        return self
+
+    def blend_mode(self, mode: str) -> Drawing:
+        _check(lib.quire_drawing_blend_mode(self._handle(), _str(mode, "mode")))
+        return self
+
+    def image(self, data: bytes | bytearray | memoryview, rect: Sequence[float], *, fit: str = "contain") -> Drawing:
+        if fit not in _lib.IMAGE_FITS:
+            raise _invalid('fit must be "contain" or "fill"')
+        raw = bytes(data)
+        nums = _nums(rect, 4, "rect")
+        r = (ctypes.c_double * 4)(*nums)
+        _check(lib.quire_drawing_image(self._handle(), raw, len(raw), ctypes.byref(r), _lib.IMAGE_FITS[fit]))
+        return self
+
+    def text(
+        self,
+        x: float,
+        y: float,
+        text: str,
+        *,
+        font: str | int = "Helvetica",
+        size: float = 12.0,
+    ) -> Drawing:
+        if isinstance(font, int) and not isinstance(font, bool):
+            has_id, fid, std = True, _u32(font, "font"), None
+        elif isinstance(font, str):
+            has_id, fid, std = False, 0, font.encode()
+        else:
+            raise _invalid("font must be a font id from add_font or a standard font name")
+        _check(lib.quire_drawing_text(self._handle(), float(x), float(y), _str(text, "text"), has_id, fid, std, float(size)))
+        return self
+
+
+class PreparedSignature:
+    """A prepared PAdES signature waiting for signature bytes (D38)."""
+
+    __slots__ = ("_ptr",)
+
+    def __init__(self, handle: int) -> None:
+        self._ptr: Any = _lib.PreparedSigPtr(handle)
+
+    def close(self) -> None:
+        if self._ptr:
+            lib.quire_signature_free(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> PreparedSignature:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if getattr(self, "_ptr", None):
+            lib.quire_signature_free(self._ptr)
+            self._ptr = None
+
+    def _handle(self) -> Any:
+        if not self._ptr:
+            raise ValueError("prepared signature is closed")
+        return self._ptr
+
+    @property
+    def signed_attributes(self) -> bytes:
+        buf = _lib.Buffer()
+        _check(lib.quire_signature_signed_attributes(self._handle(), ctypes.byref(buf)))
+        return _take(buf)
+
+    @property
+    def digest_algorithm(self) -> str:
+        raw = lib.quire_signature_digest_algorithm(self._handle())
+        return raw.decode("utf-8") if raw else ""
+
+    @property
+    def key_type(self) -> str:
+        raw = lib.quire_signature_key_type(self._handle())
+        return raw.decode("utf-8") if raw else ""
+
+    def timestamp_request(self, signature: bytes | bytearray | memoryview) -> bytes:
+        raw = bytes(signature)
+        buf = _lib.Buffer()
+        _check(lib.quire_signature_timestamp_request(self._handle(), raw, len(raw), ctypes.byref(buf)))
+        return _take(buf)
+
+    def finish(
+        self,
+        signature: bytes | bytearray | memoryview,
+        timestamp_response: bytes | bytearray | memoryview | None = None,
+    ) -> bytes:
+        raw = bytes(signature)
+        ts = bytes(timestamp_response) if timestamp_response is not None else b""
+        buf = _lib.Buffer()
+        _check(
+            lib.quire_signature_finish(
+                self._handle(),
+                raw,
+                len(raw),
+                ts if ts else None,
+                len(ts),
+                ctypes.byref(buf),
+            )
+        )
+        return _take(buf)
 
 
 class Document:
@@ -1192,6 +1431,204 @@ class Document:
         with self._lock:
             _check(lib.quire_impose(self._handle(), arr, n, spec, ctypes.byref(o), ctypes.byref(out)))
         return Document(out.value)
+
+    # ---- Writing & Signing (Slice 4b) ----
+
+    def place_image(
+        self,
+        page: int,
+        image: bytes | bytearray | memoryview,
+        rect: Sequence[float],
+        *,
+        fit: str = "contain",
+        mode: str = "content",
+        opacity: float = 1.0,
+    ) -> None:
+        """Place a JPEG or PNG image on page ``page`` (1-based) in ``rect``
+        (``[x0, y0, x1, y1]``, displayed-page coordinates, D53)."""
+        if fit not in _lib.IMAGE_FITS:
+            raise _invalid('fit must be "contain" or "fill"')
+        if mode not in _lib.STAMP_MODES:
+            raise _invalid('mode must be "content" or "annotation"')
+        raw = bytes(image)
+        nums = _nums(rect, 4, "rect")
+        r = (ctypes.c_double * 4)(*nums)
+        with self._lock:
+            _check(
+                lib.quire_place_image(
+                    self._handle(),
+                    _u32(page, "page"),
+                    raw,
+                    len(raw),
+                    ctypes.byref(r),
+                    _lib.IMAGE_FITS[fit],
+                    _lib.STAMP_MODES[mode],
+                    float(opacity),
+                )
+            )
+
+    def add_font(self, data: bytes | bytearray | memoryview, *, index: int = 0) -> int:
+        """Embed TrueType font ``data`` (collection member ``index``) for
+        :meth:`draw_text` and :meth:`Drawing.text` (#138); returns its font id."""
+        raw = bytes(data)
+        out_id = ctypes.c_uint32()
+        with self._lock:
+            _check(lib.quire_add_font(self._handle(), raw, len(raw), _u32(index, "index"), ctypes.byref(out_id)))
+        return out_id.value
+
+    def draw_text(
+        self,
+        page: int,
+        text: str,
+        rect: Sequence[float],
+        *,
+        font: str | int = "Helvetica",
+        size: float = 12.0,
+        color: Sequence[float] = (0.0, 0.0, 0.0),
+        align: str = "left",
+        line_height: float = 1.2,
+        opacity: float = 1.0,
+    ) -> dict[str, Any]:
+        """Write ``text`` on page ``page`` (1-based) in ``rect``, wrapped
+        (#138). Returns ``{"lines", "fits", "missing"}``."""
+        if align not in _lib.ALIGNS:
+            raise _invalid('align must be "left", "center" or "right"')
+        nums = _nums(rect, 4, "rect")
+        r = (ctypes.c_double * 4)(*nums)
+        c = _nums(color, 3, "color")
+        o = _lib.DrawTextOptions()
+        lib.quire_draw_text_options_init(ctypes.byref(o))
+        if isinstance(font, int) and not isinstance(font, bool):
+            o.has_font_id = True
+            o.font_id = _u32(font, "font")
+        elif isinstance(font, str):
+            o.has_font_id = False
+            o.standard_font = font.encode()
+        else:
+            raise _invalid("font must be a font id from add_font or a standard font name")
+        o.size = float(size)
+        o.color[:] = c
+        o.align = _lib.ALIGNS[align]
+        o.line_height = float(line_height)
+        o.opacity = float(opacity)
+        layout = _lib.TextLayout()
+        with self._lock:
+            _check(
+                lib.quire_draw_text(
+                    self._handle(),
+                    _u32(page, "page"),
+                    _str(text, "text"),
+                    ctypes.byref(r),
+                    ctypes.byref(o),
+                    ctypes.byref(layout),
+                )
+            )
+        return {"lines": layout.lines, "fits": layout.fits, "missing": layout.missing}
+
+    def draw(self, page: int, drawing: Drawing, *, mode: str = "append") -> dict[str, int]:
+        """Apply ``drawing`` to page ``page`` (1-based) (#139). ``mode`` is
+        ``"append"``, ``"behind"`` or ``"replace"``. Returns ``{"missing"}``."""
+        if not isinstance(drawing, Drawing):
+            raise _invalid("drawing must be a Drawing")
+        if mode not in _lib.DRAW_MODES:
+            raise _invalid('mode must be "append", "behind" or "replace"')
+        missing = ctypes.c_uint32()
+        with self._lock:
+            _check(
+                lib.quire_draw(
+                    self._handle(),
+                    _u32(page, "page"),
+                    drawing._handle(),
+                    _lib.DRAW_MODES[mode],
+                    ctypes.byref(missing),
+                )
+            )
+        return {"missing": missing.value}
+
+    def prepare_signature(
+        self,
+        certificate: bytes | bytearray | memoryview,
+        *,
+        chain: Sequence[bytes | bytearray | memoryview] = (),
+        field: str | None = None,
+        new_field_name: str | None = None,
+        page: int = 1,
+        rect: Sequence[float] | None = None,
+        digest: str = "SHA-256",
+        time: str | datetime.datetime | None = None,
+        name: str | None = None,
+        reason: str | None = None,
+        location: str | None = None,
+        contact_info: str | None = None,
+        contents_size: int = 0,
+        timestamp: bool = False,
+    ) -> PreparedSignature:
+        """Step 1 of PAdES signing (D38): returns a :class:`PreparedSignature`."""
+        if digest not in _lib.DIGESTS:
+            raise _invalid('digest must be "SHA-256", "SHA-384" or "SHA-512"')
+        cert_raw = bytes(certificate)
+        cert_buf = ctypes.create_string_buffer(cert_raw, len(cert_raw))
+        keep: list[Any] = [cert_buf]
+        o = _lib.SignOptions()
+        lib.quire_sign_options_init(ctypes.byref(o))
+        o.field = _str(field, "field")
+        o.new_field_name = _str(new_field_name, "new_field_name")
+        o.page = _u32(page, "page")
+        if rect is not None:
+            o.has_rect = True
+            o.rect[:] = _nums(rect, 4, "rect")
+        o.certificate = ctypes.cast(cert_buf, ctypes.c_void_p)
+        o.certificate_len = len(cert_raw)
+        if chain:
+            c_items = []
+            for item in chain:
+                b = bytes(item)
+                cbuf = ctypes.create_string_buffer(b, len(b))
+                keep.append(cbuf)
+                c = _lib.CertBytes()
+                c.data = ctypes.cast(cbuf, ctypes.c_void_p)
+                c.len = len(b)
+                c_items.append(c)
+            c_arr = (_lib.CertBytes * len(c_items))(*c_items)
+            keep.append(c_arr)
+            o.chain = c_arr
+            o.chain_count = len(c_items)
+        o.digest = _lib.DIGESTS[digest]
+        o.time = _pdf_date(time, "time")
+        o.name = _str(name, "name")
+        o.reason = _str(reason, "reason")
+        o.location = _str(location, "location")
+        o.contact_info = _str(contact_info, "contact_info")
+        o.contents_size = contents_size
+        o.timestamp = timestamp
+        out = _lib.PreparedSigPtr()
+        with self._lock:
+            _check(lib.quire_prepare_signature(self._handle(), ctypes.byref(o), ctypes.byref(out)))
+        return PreparedSignature(out.value)
+
+    def sign(
+        self,
+        signer: Any,
+        certificate: bytes | bytearray | memoryview,
+        *,
+        timestamp_callback: Any | None = None,
+        **options: Any,
+    ) -> bytes:
+        """Sign the document in one call (D38): calls
+        ``signer(signed_attributes, digest_algorithm, key_type) -> bytes``
+        (and optional ``timestamp_callback(tsq_bytes) -> bytes``) and returns
+        the signed PDF bytes."""
+        if not callable(signer):
+            raise _invalid("signer must be callable")
+        if timestamp_callback is not None and not callable(timestamp_callback):
+            raise _invalid("timestamp_callback must be callable")
+        options.setdefault("timestamp", timestamp_callback is not None)
+        with self.prepare_signature(certificate, **options) as prep:
+            sig = signer(prep.signed_attributes, prep.digest_algorithm, prep.key_type)
+            ts_resp = None
+            if timestamp_callback is not None:
+                ts_resp = timestamp_callback(prep.timestamp_request(sig))
+            return prep.finish(sig, ts_resp)
 
     # ---- Saving ----
 

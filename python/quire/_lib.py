@@ -289,6 +289,11 @@ class AttachOptions(Structure):
 
 FIELD_KINDS = {"text": 0, "checkbox": 1, "radio": 2, "combo": 3, "list": 4, "button": 5, "signature": 6}
 ALIGNS = {"left": 0, "center": 1, "right": 2}
+IMAGE_FITS = {"contain": 0, "fill": 1}
+STAMP_MODES = {"content": 0, "annotation": 1}
+FILL_RULES = {"nonzero": 0, "evenodd": 1}
+DRAW_MODES = {"append": 0, "behind": 1, "replace": 2}
+DIGESTS = {"SHA-256": 0, "SHA-384": 1, "SHA-512": 2}
 BORDER_DEFAULT, BORDER_NONE, BORDER_COLOR = 0, 1, 2
 FLATTEN_NONE, FLATTEN_ALL, FLATTEN_SUBTYPES = 0, 1, 2
 
@@ -375,6 +380,53 @@ class Annotation(Structure):
 
 
 Doc = c_void_p  # QuireDoc *, opaque
+DrawingPtr = c_void_p  # QuireDrawing *, opaque
+PreparedSigPtr = c_void_p  # QuirePreparedSignature *, opaque
+
+
+class DrawTextOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("has_font_id", c_bool),
+        ("font_id", c_uint32),
+        ("standard_font", c_char_p),
+        ("size", c_double),
+        ("color", c_double * 3),
+        ("align", c_uint32),
+        ("line_height", c_double),
+        ("opacity", c_double),
+    ]
+
+
+class TextLayout(Structure):
+    _fields_ = [("lines", c_uint32), ("fits", c_bool), ("missing", c_uint32)]
+
+
+class CertBytes(Structure):
+    _fields_ = [("data", c_void_p), ("len", c_size_t)]
+
+
+class SignOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("field", c_char_p),
+        ("new_field_name", c_char_p),
+        ("page", c_uint32),
+        ("has_rect", c_bool),
+        ("rect", c_double * 4),
+        ("certificate", c_void_p),
+        ("certificate_len", c_size_t),
+        ("chain", POINTER(CertBytes)),
+        ("chain_count", c_size_t),
+        ("digest", c_uint32),
+        ("time", c_char_p),
+        ("name", c_char_p),
+        ("reason", c_char_p),
+        ("location", c_char_p),
+        ("contact_info", c_char_p),
+        ("contents_size", c_size_t),
+        ("timestamp", c_bool),
+    ]
 
 # name: (result, argument types)
 FUNCTIONS: dict[str, tuple[object, list[object]]] = {
@@ -474,6 +526,54 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
         Status,
         [POINTER(ImageInput), c_size_t, POINTER(ImagesOptions), POINTER(OpenOptions), POINTER(Doc)],
     ),
+    # Slice 4b: writing, Drawing, signing
+    "quire_place_image": (Status, [Doc, c_uint32, c_void_p, c_size_t, POINTER(c_double * 4), c_uint32, c_uint32, c_double]),
+    "quire_add_font": (Status, [Doc, c_void_p, c_size_t, c_uint32, POINTER(c_uint32)]),
+    "quire_draw_text_options_init": (None, [POINTER(DrawTextOptions)]),
+    "quire_draw_text": (
+        Status,
+        [Doc, c_uint32, c_char_p, POINTER(c_double * 4), POINTER(DrawTextOptions), POINTER(TextLayout)],
+    ),
+    "quire_drawing_new": (DrawingPtr, []),
+    "quire_drawing_free": (None, [DrawingPtr]),
+    "quire_drawing_move_to": (Status, [DrawingPtr, c_double, c_double]),
+    "quire_drawing_line_to": (Status, [DrawingPtr, c_double, c_double]),
+    "quire_drawing_curve_to": (Status, [DrawingPtr, c_double, c_double, c_double, c_double, c_double, c_double]),
+    "quire_drawing_close": (Status, [DrawingPtr]),
+    "quire_drawing_rect": (Status, [DrawingPtr, c_double, c_double, c_double, c_double]),
+    "quire_drawing_fill": (Status, [DrawingPtr, c_uint32]),
+    "quire_drawing_stroke": (Status, [DrawingPtr]),
+    "quire_drawing_fill_stroke": (Status, [DrawingPtr, c_uint32]),
+    "quire_drawing_clip": (Status, [DrawingPtr, c_uint32]),
+    "quire_drawing_save": (Status, [DrawingPtr]),
+    "quire_drawing_restore": (Status, [DrawingPtr]),
+    "quire_drawing_transform": (Status, [DrawingPtr, POINTER(c_double * 6)]),
+    "quire_drawing_fill_color": (Status, [DrawingPtr, c_uint32, c_double, c_double, c_double, c_double]),
+    "quire_drawing_stroke_color": (Status, [DrawingPtr, c_uint32, c_double, c_double, c_double, c_double]),
+    "quire_drawing_line_width": (Status, [DrawingPtr, c_double]),
+    "quire_drawing_line_cap": (Status, [DrawingPtr, c_uint8]),
+    "quire_drawing_line_join": (Status, [DrawingPtr, c_uint8]),
+    "quire_drawing_miter_limit": (Status, [DrawingPtr, c_double]),
+    "quire_drawing_dash": (Status, [DrawingPtr, POINTER(c_double), c_size_t, c_double]),
+    "quire_drawing_opacity": (Status, [DrawingPtr, c_double, c_double]),
+    "quire_drawing_blend_mode": (Status, [DrawingPtr, c_char_p]),
+    "quire_drawing_image": (Status, [DrawingPtr, c_void_p, c_size_t, POINTER(c_double * 4), c_uint32]),
+    "quire_drawing_text": (
+        Status,
+        [DrawingPtr, c_double, c_double, c_char_p, c_bool, c_uint32, c_char_p, c_double],
+    ),
+    "quire_draw": (Status, [Doc, c_uint32, DrawingPtr, c_uint32, POINTER(c_uint32)]),
+    "quire_sign_options_init": (None, [POINTER(SignOptions)]),
+    "quire_prepare_signature": (Status, [Doc, POINTER(SignOptions), POINTER(PreparedSigPtr)]),
+    "quire_signature_signed_attributes": (Status, [PreparedSigPtr, POINTER(Buffer)]),
+    "quire_signature_digest_algorithm": (c_char_p, [PreparedSigPtr]),
+    "quire_signature_key_type": (c_char_p, [PreparedSigPtr]),
+    "quire_signature_timestamp_request": (Status, [PreparedSigPtr, c_void_p, c_size_t, POINTER(Buffer)]),
+    "quire_signature_finish": (
+        Status,
+        [PreparedSigPtr, c_void_p, c_size_t, c_void_p, c_size_t, POINTER(Buffer)],
+    ),
+    "quire_signature_free": (None, [PreparedSigPtr]),
 }
 
 # ---- Loading ----
@@ -523,6 +623,8 @@ def _load() -> ctypes.CDLL:
         (MergeOptions, lib.quire_merge_options_init),
         (ImposeOptions, lib.quire_impose_options_init),
         (ImagesOptions, lib.quire_images_options_init),
+        (DrawTextOptions, lib.quire_draw_text_options_init),
+        (SignOptions, lib.quire_sign_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))
