@@ -21,19 +21,40 @@ use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Object};
 
-/// CID → Unicode maps for Adobe character collections, supplied by the
-/// caller (#125, D107): Adobe's `Adobe-Japan1-UCS2`, `Adobe-GB1-UCS2`,
-/// `Adobe-CNS1-UCS2`, `Adobe-Korea1-UCS2` and `Adobe-KR-UCS2` CMaps, as
-/// the `@sahil_fruitwala/quire-pdf-cmaps` package ships them. A composite
-/// font in one of those collections, with an Identity encoding (CID =
-/// code), uses the map for codes its `/ToUnicode` doesn't cover. Quire
-/// bundles none (they are about 1.1 MB).
+/// CID → Unicode maps for Adobe character collections (#125, D107): Adobe's
+/// `Adobe-Japan1-UCS2`, `Adobe-GB1-UCS2`, `Adobe-CNS1-UCS2`,
+/// `Adobe-Korea1-UCS2` and `Adobe-KR-UCS2` CMaps. A composite font in one of
+/// those collections, with an Identity encoding (CID = code), uses the map
+/// for codes its `/ToUnicode` doesn't cover.
+///
+/// With the `bundled-cmaps` feature (default in native builds, disabled in
+/// WASM), [`CidMaps::default`] includes all five Adobe CMaps, inflated and
+/// parsed lazily per collection on first use; caller-supplied maps added
+/// with [`CidMaps::add`] still take precedence. In WASM, callers supply them
+/// from `@sahil_fruitwala/quire-pdf-cmaps`.
 ///
 /// Cheap to clone. A map is parsed on first use, once, and shared by
 /// every clone: registering all five costs nothing for the collections a
 /// document doesn't use (parsing one takes a few milliseconds).
-#[derive(Debug, Clone, Default)]
-pub struct CidMaps(Arc<[Collection]>);
+#[derive(Debug, Clone)]
+pub struct CidMaps {
+    maps: Arc<[Collection]>,
+    #[cfg(feature = "bundled-cmaps")]
+    bundled: bool,
+}
+
+impl Default for CidMaps {
+    fn default() -> CidMaps {
+        #[cfg(feature = "bundled-cmaps")]
+        {
+            CidMaps::bundled()
+        }
+        #[cfg(not(feature = "bundled-cmaps"))]
+        {
+            CidMaps::new()
+        }
+    }
+}
 
 /// A collection name (`Adobe-Japan1`) and its map.
 type Collection = (Box<[u8]>, Arc<LazyMap>);
@@ -45,9 +66,70 @@ struct LazyMap {
     parsed: std::sync::OnceLock<Arc<ToUnicode>>,
 }
 
+#[cfg(feature = "bundled-cmaps")]
+mod bundled {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// Order must match `BUNDLED_CMAP_COLLECTIONS` in `scripts/build-fonts.py`.
+    pub(super) const ORDERINGS: [&[u8]; 5] = [b"Japan1", b"GB1", b"CNS1", b"Korea1", b"KR"];
+    static DATA: &[u8] = include_bytes!("cmaps.bin");
+    static CACHE: [OnceLock<Option<Arc<ToUnicode>>>; 5] = [const { OnceLock::new() }; 5];
+
+    pub(super) fn get(registry: &[u8], ordering: &[u8]) -> Option<Arc<ToUnicode>> {
+        if registry != b"Adobe" {
+            return None;
+        }
+        let idx = ORDERINGS.iter().position(|o| *o == ordering)?;
+        let cell = CACHE.get(idx)?;
+        cell.get_or_init(|| load_collection(idx)).clone()
+    }
+
+    fn load_collection(target: usize) -> Option<Arc<ToUnicode>> {
+        if DATA.get(..4)? != b"QCM1" {
+            return None;
+        }
+        let count = usize::from(u16::from_be_bytes(DATA.get(4..6)?.try_into().ok()?));
+        for i in 0..count {
+            let off = i.checked_mul(9)?.checked_add(6)?;
+            let entry = DATA.get(off..off.checked_add(9)?)?;
+            let idx = usize::from(*entry.first()?);
+            if idx != target {
+                continue;
+            }
+            let pos =
+                usize::try_from(u32::from_be_bytes(entry.get(1..5)?.try_into().ok()?)).ok()?;
+            let len =
+                usize::try_from(u32::from_be_bytes(entry.get(5..9)?.try_into().ok()?)).ok()?;
+            let comp = DATA.get(pos..pos.checked_add(len)?)?;
+            let (raw, end) = crate::flate::inflate_capped(comp, 2 * 1024 * 1024);
+            if end == crate::flate::End::Complete {
+                return Some(Arc::new(ToUnicode::parse(&raw)));
+            }
+            return None;
+        }
+        None
+    }
+}
+
 impl CidMaps {
+    /// An empty set of CID → Unicode maps (no bundled CMaps).
     pub fn new() -> CidMaps {
-        CidMaps::default()
+        CidMaps {
+            maps: Arc::from([]),
+            #[cfg(feature = "bundled-cmaps")]
+            bundled: false,
+        }
+    }
+
+    /// The bundled Adobe CID → Unicode CMaps (`Japan1`, `GB1`, `CNS1`,
+    /// `Korea1`, `KR`), inflated and parsed lazily per collection on first use.
+    #[cfg(feature = "bundled-cmaps")]
+    pub fn bundled() -> CidMaps {
+        CidMaps {
+            maps: Arc::from([]),
+            bundled: true,
+        }
     }
 
     /// Add a CID → Unicode CMap. Its collection comes from `/CMapName`
@@ -67,7 +149,7 @@ impl CidMaps {
                 )
             })?;
         let mut maps: Vec<_> = self
-            .0
+            .maps
             .iter()
             .filter(|(k, _)| **k != *name)
             .cloned()
@@ -77,31 +159,54 @@ impl CidMaps {
             parsed: std::sync::OnceLock::new(),
         };
         maps.push((Box::from(name), Arc::new(map)));
-        self.0 = maps.into();
+        self.maps = maps.into();
         Ok(String::from_utf8_lossy(name).into_owned())
     }
 
-    /// The collections held, such as `Adobe-Japan1`, in the order added.
+    /// The collections held, such as `Adobe-Japan1`, in the order added
+    /// (followed by any bundled collections not overridden).
     pub fn collections(&self) -> Vec<String> {
-        self.0
+        #[cfg_attr(not(feature = "bundled-cmaps"), allow(unused_mut))]
+        let mut out: Vec<String> = self
+            .maps
             .iter()
             .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
-            .collect()
+            .collect();
+        #[cfg(feature = "bundled-cmaps")]
+        if self.bundled {
+            for ordering in bundled::ORDERINGS {
+                let name = format!("Adobe-{}", String::from_utf8_lossy(ordering));
+                if !out.iter().any(|existing| existing == &name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        #[cfg(feature = "bundled-cmaps")]
+        if self.bundled {
+            return false;
+        }
+        self.maps.is_empty()
     }
 
     /// The map for `registry`-`ordering`, parsed now if it wasn't yet.
     fn get(&self, registry: &[u8], ordering: &[u8]) -> Option<Arc<ToUnicode>> {
-        let m = self.0.iter().find_map(|(k, m)| {
+        if let Some(m) = self.maps.iter().find_map(|(k, m)| {
             let rest = k.strip_prefix(registry)?.strip_prefix(b"-")?;
             (rest == ordering).then_some(m)
-        })?;
-        Some(Arc::clone(
-            m.parsed.get_or_init(|| Arc::new(ToUnicode::parse(&m.data))),
-        ))
+        }) {
+            return Some(Arc::clone(
+                m.parsed.get_or_init(|| Arc::new(ToUnicode::parse(&m.data))),
+            ));
+        }
+        #[cfg(feature = "bundled-cmaps")]
+        if self.bundled {
+            return bundled::get(registry, ordering);
+        }
+        None
     }
 }
 
@@ -984,5 +1089,50 @@ mod tests {
         for name in ["g123", "", ".notdef", "uniZZZZ", "f_bogus"] {
             assert_eq!(name_to_text(name.as_bytes()), None, "{name}");
         }
+    }
+
+    #[cfg(feature = "bundled-cmaps")]
+    #[test]
+    fn bundled_cmaps_decode_all_five_collections() {
+        let maps = CidMaps::default();
+        assert!(!maps.is_empty());
+        assert_eq!(
+            maps.collections(),
+            [
+                "Adobe-Japan1",
+                "Adobe-GB1",
+                "Adobe-CNS1",
+                "Adobe-Korea1",
+                "Adobe-KR",
+            ]
+        );
+        for ordering in [b"Japan1".as_slice(), b"GB1", b"CNS1", b"Korea1", b"KR"] {
+            let m = maps
+                .get(b"Adobe", ordering)
+                .expect("bundled collection should load");
+            assert_eq!(
+                m.get(1).as_deref(),
+                Some(" "),
+                "CID 1 should map to space in Adobe-{}",
+                String::from_utf8_lossy(ordering)
+            );
+        }
+        // Empty `CidMaps::new()` does not include bundled CMaps.
+        let empty = CidMaps::new();
+        assert!(empty.is_empty());
+        assert!(empty.get(b"Adobe", b"Japan1").is_none());
+
+        // Caller-supplied CMaps override bundled collections.
+        let mut custom = CidMaps::default();
+        custom
+            .add(
+                b"/CMapName /Adobe-Japan1-UCS2 def begincmap \
+                  1 beginbfchar <0001> <005A> endbfchar endcmap",
+            )
+            .unwrap();
+        assert_eq!(
+            custom.get(b"Adobe", b"Japan1").unwrap().get(1).as_deref(),
+            Some("Z")
+        );
     }
 }

@@ -510,6 +510,14 @@ fn cid_maps_reject_other_cmaps() {
     assert!(maps.is_empty());
 }
 
+#[cfg(feature = "bundled-cmaps")]
+#[test]
+fn bundled_cmaps_decode_cjk_with_default_open_options() {
+    // CIDs 1, 2, 3 in Adobe-Japan1-UCS2 are ' ', '!', '"'.
+    let doc = cid_doc("Japan1", None, CidMaps::default());
+    assert_eq!(text(&doc).text(), " !\"\n\n");
+}
+
 // ---------------------------------------------------------------------
 // /ActualText of structure elements (D182).
 

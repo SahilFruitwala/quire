@@ -15,10 +15,12 @@ SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
 the .debs) and fontTools (MIT, for subsetting:
 pip install fonttools==4.60.1).
 
-Re-run: python3 scripts/build-fonts.py [--latin-only] [--bundle-native]
+Re-run: python3 scripts/build-fonts.py [--latin-only] [--bundle-native] [--bundle-cmaps]
   --latin-only    skips the CJK fonts (the CMaps are small and always built)
   --bundle-native also packs the Latin/symbol fonts into
-                  crates/core/src/std14_fonts.bin for native builds (skips CJK)
+                  crates/core/src/std14_fonts.bin and the Adobe CMaps into
+                  crates/core/src/cmaps.bin for native builds (skips CJK)
+  --bundle-cmaps  only builds the Adobe CMaps and packs crates/core/src/cmaps.bin
 """
 import hashlib
 import pathlib
@@ -252,8 +254,48 @@ def bundle_native(fonts_dir):
     print(f"{dst.relative_to(ROOT)}: {len(entries)} fonts, {len(buf):,} bytes")
 
 
+# Order must match `bundled::COLLECTIONS` in crates/core/src/unicode.rs.
+BUNDLED_CMAP_COLLECTIONS = ["Japan1", "GB1", "CNS1", "Korea1", "KR"]
+
+
+def bundle_native_cmaps(cmaps_dir):
+    """Pack Adobe's five CID → Unicode CMaps into a single zlib-compressed
+    archive at crates/core/src/cmaps.bin, inflated and parsed lazily per
+    collection on first use by native builds (`bundled-cmaps` feature).
+
+    Format:
+      b"QCM1" (4 bytes)
+      u16 entry count (big-endian)
+      per entry: u8 collection_index, u32 offset, u32 compressed_len (9 bytes)
+      payloads: zlib-compressed CMap files at the given offsets
+    """
+    entries = []
+    payloads = []
+    for idx, coll in enumerate(BUNDLED_CMAP_COLLECTIONS):
+        raw = (cmaps_dir / f"Adobe-{coll}-UCS2").read_bytes()
+        comp = zlib.compress(raw, level=9)
+        entries.append((idx, len(comp)))
+        payloads.append(comp)
+    header_len = 4 + 2 + len(entries) * 9
+    buf = bytearray()
+    buf += b"QCM1"
+    buf += struct.pack(">H", len(entries))
+    offset = header_len
+    for idx, comp_len in entries:
+        buf += struct.pack(">BII", idx, offset, comp_len)
+        offset += comp_len
+    for comp in payloads:
+        buf += comp
+    dst = ROOT / "crates/core/src/cmaps.bin"
+    dst.write_bytes(buf)
+    print(f"{dst.relative_to(ROOT)}: {len(entries)} CMaps, {len(buf):,} bytes")
+
+
 def main():
     cmaps()
+    if "--bundle-cmaps" in sys.argv:
+        bundle_native_cmaps(OUT / "quire-cmaps")
+        return
     for name, (url, sha) in SOURCES.items():
         fetch(name, url, sha)
     work = pathlib.Path(tempfile.mkdtemp())
@@ -308,6 +350,7 @@ def main():
 
     if "--bundle-native" in sys.argv:
         bundle_native(OUT / "quire-fonts")
+        bundle_native_cmaps(OUT / "quire-cmaps")
 
     if "--latin-only" in sys.argv or "--bundle-native" in sys.argv:
         return
