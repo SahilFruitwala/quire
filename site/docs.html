@@ -45,9 +45,9 @@
 <tbody>
 <tr><td><code>@sahil_fruitwala/quire-pdf</code></td><td>JavaScript and TypeScript</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf">npm</a></td></tr>
 <tr><td><code>@sahil_fruitwala/quire-pdf-codecs</code></td><td>JBIG2, JPEG 2000, WebP</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs">npm</a></td></tr>
-<tr><td><code>@sahil_fruitwala/quire-pdf-fonts</code></td><td>Rendering Latin text and symbols in fonts a PDF doesn’t embed</td><td>Not on npm yet. <a href="#fonts">Build from source</a></td></tr>
-<tr><td><code>@sahil_fruitwala/quire-pdf-fonts-cjk</code></td><td>The same for Chinese, Japanese and Korean</td><td>Not on npm yet. <a href="#fonts-cjk">Build from source</a></td></tr>
-<tr><td><code>@sahil_fruitwala/quire-pdf-cmaps</code></td><td>Extracting text from CJK fonts without a Unicode map</td><td>Not on npm yet. <a href="#cmaps">Build from source</a></td></tr>
+<tr><td><code>@sahil_fruitwala/quire-pdf-fonts</code></td><td>Rendering Latin text and symbols in fonts a PDF doesn’t embed</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts">npm</a></td></tr>
+<tr><td><code>@sahil_fruitwala/quire-pdf-fonts-cjk</code></td><td>The same for Chinese, Japanese and Korean</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk">npm</a></td></tr>
+<tr><td><code>@sahil_fruitwala/quire-pdf-cmaps</code></td><td>Extracting text from CJK fonts without a Unicode map</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-cmaps">npm</a></td></tr>
 <tr><td>Python</td><td>Python 3.9+</td><td><a href="https://github.com/SahilFruitwala/quire/releases">GitHub releases</a>. Not on PyPI</td></tr>
 <tr><td>Rust crate</td><td>Rust</td><td>Git dependency. Not on crates.io</td></tr>
 <tr><td>C library</td><td>C and any C FFI</td><td>Build from source</td></tr>
@@ -111,10 +111,7 @@ registerCodecs(<span class="k">await</span> loadCodecs());               <span c
 <section class="doc" id="fonts">
 <h2>quire-pdf-fonts: Latin and symbol fonts</h2>
 <p>PDFs often use Helvetica, Times or Courier without embedding them. Without a substitute, that text is left out of a render. This package has metric-compatible fonts (Liberation, Courier Prime) and Noto symbols, under the OFL.</p>
-<p>It is not on npm yet, so build it:</p>
-<pre tabindex="0">git clone https://github.com/SahilFruitwala/quire &amp;&amp; cd quire
-python3 scripts/build-fonts.py --latin-only   <span class="c"> # needs fonttools and dpkg-deb</span>
-npm install ./target/fonts/quire-fonts      <span class="c"> # run in your project, with the full path</span></pre>
+<pre tabindex="0">npm install @sahil_fruitwala/quire-pdf-fonts</pre>
 <pre tabindex="0"><span class="k">import</span> { registerFonts } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf"</span>;
 <span class="k">import</span> { loadFonts } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf-fonts"</span>;
 
@@ -126,9 +123,7 @@ registerFonts(<span class="k">await</span> loadFonts());                    <spa
 <section class="doc" id="fonts-cjk">
 <h2>quire-pdf-fonts-cjk: CJK fonts</h2>
 <p>Noto Sans JP, KR, SC and TC, for PDFs that use a Chinese, Japanese or Korean font without embedding it. They are large, so load only what you need.</p>
-<pre tabindex="0">git clone https://github.com/SahilFruitwala/quire &amp;&amp; cd quire
-python3 scripts/build-fonts.py   <span class="c"> # needs fonttools and dpkg-deb</span>
-npm install ./target/fonts/quire-fonts-cjk      <span class="c"> # run in your project, with the full path</span></pre>
+<pre tabindex="0">npm install @sahil_fruitwala/quire-pdf-fonts-cjk</pre>
 <pre tabindex="0"><span class="k">import</span> { registerFonts } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf"</span>;
 <span class="k">import</span> { loadFonts } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf-fonts-cjk"</span>;
 
@@ -139,9 +134,7 @@ registerFonts(<span class="k">await</span> loadFonts({ slots: [<span class="s">"
 <section class="doc" id="cmaps">
 <h2>quire-pdf-cmaps: CJK text extraction</h2>
 <p>Some Japanese, Chinese and Korean PDFs carry no Unicode map for their fonts. Adobe’s CMaps let <code>pageText</code> and <code>search</code> read them. Register before opening the document.</p>
-<pre tabindex="0">git clone https://github.com/SahilFruitwala/quire &amp;&amp; cd quire
-python3 scripts/build-fonts.py   <span class="c"> # needs fonttools and dpkg-deb</span>
-npm install ./target/fonts/quire-cmaps      <span class="c"> # run in your project, with the full path</span></pre>
+<pre tabindex="0">npm install @sahil_fruitwala/quire-pdf-cmaps</pre>
 <pre tabindex="0"><span class="k">import</span> { registerCidMaps } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf"</span>;
 <span class="k">import</span> { loadCidMaps } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf-cmaps"</span>;
 
@@ -165,10 +158,10 @@ pip install dist/quire_pdf-*.whl</pre><p>Pages count from 1.</p><pre tabindex="0
 <h2>Rust</h2>
 <p>Not on crates.io. The <code>[patch]</code> section is required, because Quire uses a patched JPEG decoder.</p>
 <pre tabindex="0">[dependencies]
-quire-pdf = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.37.4"</span> }
+quire-pdf = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.39.1"</span> }
 
 [patch.crates-io]
-zune-jpeg = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.37.4"</span> }</pre><p>Pages count from 0.</p><pre tabindex="0"><span class="k">use</span> quire_pdf::{Document, OpenOptions, SaveOptions};
+zune-jpeg = { git = <span class="s">"https://github.com/SahilFruitwala/quire"</span>, tag = <span class="s">"v1.39.1"</span> }</pre><p>Pages count from 0.</p><pre tabindex="0"><span class="k">use</span> quire_pdf::{Document, OpenOptions, SaveOptions};
 
 <span class="k">let</span> <span class="k">mut</span> doc = Document::open(std::fs::read(<span class="s">"in.pdf"</span>)?, OpenOptions::default())?;
 doc.rotate_pages(&amp;[0], 90)?;
@@ -194,7 +187,7 @@ quire_free(doc);</pre><p><a href="https://github.com/SahilFruitwala/quire/blob/m
 </main>
 
 <footer>
-  <div><span>Quire 1.37.4 · MIT OR Apache-2.0</span><span><a href="./#honest">How it compares with MuPDF</a></span></div>
+  <div><span>Quire 1.39.1 · MIT OR Apache-2.0</span><span><a href="./#honest">How it compares with MuPDF</a></span></div>
 </footer>
 <script src="assets/theme.js"></script>
 </body>
