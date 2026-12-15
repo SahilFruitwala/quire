@@ -133,12 +133,12 @@
   var D = {
     typical: {
       note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
-      ops: { extract: [9.7, 3.3], split: [16.9, 5.6], merge: [53.1, 9.9] }, mem: null
+      ops: { extract: [16.4, 6.0], split: [24.0, 12.4], merge: [119.0, 26.6] }, mem: null
     },
     large: {
       note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
-      ops: { extract: [595, 107], resave: [859, 184], compress: [832, 265] },
-      mem: { extract: [1600, 281], resave: [2094, 428], compress: [2095, 431] }
+      ops: { extract: [1434, 191], resave: [5133, 458], compress: [6009, 449] },
+      mem: { extract: [963, 261], resave: [1219, 480], compress: [1285, 380] }
     }
   };
   var ds = "typical", op = "extract", raf = 0;
