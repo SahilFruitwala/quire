@@ -5,94 +5,84 @@
   var $ = function (s, c) { return (c || document).querySelector(s); };
   var $$ = function (s, c) { return Array.prototype.slice.call((c || document).querySelectorAll(s)); };
   var clamp = function (v, a, b) { return Math.min(b, Math.max(a, v)); };
-  var lerp = function (a, b, t) { return a + (b - a) * t; };
-  var ease = function (t) { return t * t * (3 - 2 * t); };
-
-  /* ---------- pinned story: eight pages, five states ---------- */
-  var N = 8, pile = $("#pile"), sheets = [];
-  for (var i = 0; i < N; i++) {
-    var s = document.createElement("div");
-    s.className = "sheet";
-    s.innerHTML = "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><b>" + (i + 1) + "</b>";
-    pile.appendChild(s); sheets.push(s);
-  }
-  var perm = [3, 0, 2, 1, 7, 4, 6, 5];
-  function state(k, i, u) {
-    var c = i - 3.5;
-    switch (k) {
-      case 0: return [i * 1.6 * u, -i * 2.6 * u, 0, 1];
-      case 1: return [c * 34 * u, Math.abs(c) * 7 * u, c * 7, 1];
-      case 2: var g = i < 4 ? -1 : 1, q = i % 4; return [g * 150 * u + (q - 1.5) * 2 * u, -q * 3.2 * u, g * -3, 1];
-      case 3: return [(perm[i] - 3.5) * 50 * u, 0, i % 2 ? 90 : 0, .78];
-      default: return [i * 1.1 * u, -i * 1.6 * u, 0, .55];
-    }
-  }
-  var story = $("#story"), stage = $("#stage"), intro = $("#intro"), beats = $$(".beat"), railBtns = $$("#rail button"), hint = $("#hint"), progress = $("#progress");
-  var current = -1;
-
-  function paint(p) {
-    var u = clamp(stage.clientWidth / 760, .55, 1.1);
-    var pos = clamp(p, 0, 1) * 4, k = Math.min(3, Math.floor(pos)), t = ease(pos - k);
-    if (reduce) { k = 0; t = 0; }
-    for (var i = 0; i < N; i++) {
-      var a = state(k, i, u), b = state(k + 1, i, u);
-      sheets[i].style.transform = "translate3d(" + lerp(a[0], b[0], t) + "px," + lerp(a[1], b[1], t) + "px,0) rotate(" + lerp(a[2], b[2], t) + "deg) scale(" + lerp(a[3], b[3], t) + ")";
-      sheets[i].style.zIndex = i;
-    }
-    var fade = reduce ? 1 : clamp(1 - p / .09, 0, 1);
-    intro.style.opacity = fade; intro.style.transform = "translateY(" + (-(1 - fade) * 36) + "px)";
-    intro.style.pointerEvents = fade < .3 ? "none" : "auto";
-    pile.style.opacity = reduce ? 1 : clamp(1 - fade * 1.15, 0, 1);
-    hint.style.opacity = p < .03 ? 1 : 0;
-    var idx = p < .09 ? 0 : Math.min(4, Math.max(1, Math.round(pos + .0001)));
-    if (reduce) idx = 0;
-    if (idx !== current) {
-      current = idx;
-      beats.forEach(function (el) { el.classList.toggle("on", +el.dataset.beat === idx); });
-      railBtns.forEach(function (b2) { if (+b2.dataset.go === idx) b2.setAttribute("aria-current", "true"); else b2.removeAttribute("aria-current"); });
-    }
-  }
-  function storyProgress() {
-    var r = story.getBoundingClientRect(), span = story.offsetHeight - stage.offsetHeight;
-    return clamp((-r.top + 48) / span, 0, 1);
-  }
-  railBtns.forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      var k = +btn.dataset.go, span = story.offsetHeight - stage.offsetHeight;
-      var target = k === 0 ? 0 : (k * .25 - .02) * span;
-      window.scrollTo({ top: story.getBoundingClientRect().top + window.scrollY - 48 + target + 2, behavior: reduce ? "auto" : "smooth" });
-    });
+  var params = new URLSearchParams(location.search);
+  var os = params.get("os") === "linux" ? "linux" : "m2";
+  $$("[data-count-m2]").forEach(function (el) {
+    el.dataset.count = os === "linux" ? el.dataset.countLinux : el.dataset.countM2;
   });
-  if (reduce) { story.style.height = "auto"; stage.style.position = "relative"; stage.style.minHeight = "640px"; }
+  $$("[data-os]").forEach(function (el) {
+    el.hidden = el.getAttribute("data-os") !== os;
+  });
 
-  /* ---------- scroll loop: story, nav progress ---------- */
+  var gathering = $("#gathering");
+  var folio = $("#folio");
+  var folioNote = $("#folio-note");
+  var notes = {
+    stack: "Merge keeps bookmarks, links, form fields and tagging.",
+    split: "Any page range becomes its own file, in milliseconds.",
+    turn: "Put pages in any order and turn them in 90° steps.",
+    squeeze: "Lossless repacking, JPEG recompression and font subsetting, on a worker pool."
+  };
+  if (gathering && folio) {
+    function setMode(mode) {
+      gathering.dataset.mode = mode;
+      $$("button", folio).forEach(function (b) {
+        var on = b.dataset.mode === mode;
+        b.setAttribute("aria-selected", String(on));
+        b.tabIndex = on ? 0 : -1;
+      });
+      if (folioNote) folioNote.textContent = notes[mode] || "";
+    }
+    folio.addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b) return;
+      setMode(b.dataset.mode);
+    });
+    folio.addEventListener("keydown", function (e) {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      var btns = $$("button", folio);
+      var i = btns.findIndex(function (b) { return b.getAttribute("aria-selected") === "true"; });
+      if (i < 0) return;
+      e.preventDefault();
+      var dir = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+      var next = btns[(i + dir + btns.length) % btns.length];
+      setMode(next.dataset.mode);
+      next.focus();
+    });
+    setMode(gathering.dataset.mode || "stack");
+  }
+
+  var progress = $("#progress");
+  var docH = 1;
+  function measure() {
+    docH = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+  }
   var ticking = false;
   function onScroll() {
-    if (ticking) return; ticking = true;
+    if (!progress) return;
+    if (ticking) return;
+    ticking = true;
     requestAnimationFrame(function () {
       ticking = false;
-      paint(storyProgress());
-      var h = document.documentElement.scrollHeight - window.innerHeight;
-      var y = window.scrollY, f = h > 0 ? clamp(y / h, 0, 1) : 0;
-      if (h - y <= 4) f = 1;
+      var y = window.scrollY, f = clamp(y / docH, 0, 1);
+      if (docH - y <= 4) f = 1;
       progress.style.transform = "scaleX(" + f + ")";
     });
   }
   window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("resize", onScroll);
-  window.addEventListener("load", onScroll);
-  if (window.ResizeObserver) new ResizeObserver(onScroll).observe(document.body);
-  paint(0); onScroll();
+  window.addEventListener("resize", function () { measure(); onScroll(); });
+  window.addEventListener("load", function () { measure(); onScroll(); });
+  measure();
+  onScroll();
 
-  /* ---------- reveal, counters, size bars ---------- */
   function countUp(el) {
     var end = parseFloat(el.dataset.count), dec = +el.dataset.dec || 0;
     var fmt = function (v) { return dec ? v.toFixed(dec) : Math.round(v).toLocaleString("en-US"); };
     if (reduce) { el.textContent = fmt(end); return; }
-    var t0 = null, dur = 1400;
+    var t0 = null, dur = 900;
     (function step(ts) {
       if (t0 === null) t0 = ts;
-      var t = clamp((ts - t0) / dur, 0, 1), e = 1 - Math.pow(1 - t, 4);
+      var t = clamp((ts - t0) / dur, 0, 1), e = 1 - Math.pow(1 - t, 3);
       el.textContent = fmt(end * e);
       if (t < 1) requestAnimationFrame(step);
     })(performance.now());
@@ -101,101 +91,200 @@
   var io = "IntersectionObserver" in window ? new IntersectionObserver(function (entries) {
     entries.forEach(function (en) {
       if (!en.isIntersecting) return;
-      var el = en.target; io.unobserve(el);
-      if (el.classList.contains("rv")) el.classList.add("in");
+      var el = en.target;
+      io.unobserve(el);
       $$("[data-count]", el).forEach(countUp);
+      if (el.hasAttribute("data-count")) countUp(el);
     });
-  }, { threshold: .18, rootMargin: "0px 0px -6% 0px" }) : null;
-  $$(".rv, .stat").forEach(function (el) { if (io) io.observe(el); else el.classList.add("in"); });
+  }, { threshold: .2 }) : null;
+  $$(".mast li, .size").forEach(function (el) { if (io) io.observe(el); });
   if (!io) $$("[data-count]").forEach(function (el) { el.textContent = el.dataset.count; });
-  var sizeBox = $("#size");
-  function fillSize() { $$(".size-fill", sizeBox).forEach(function (f) { f.style.width = f.dataset.w + "%"; }); }
-  if (io && !reduce) {
-    new IntersectionObserver(function (en, o) { if (en[0].isIntersecting) { fillSize(); o.disconnect(); } }, { threshold: .4 }).observe(sizeBox);
-  } else fillSize();
 
-  /* ---------- nav: active section ---------- */
+  var sizeBox = $("#size");
+  function fillSize() {
+    $$(".size-fill", sizeBox).forEach(function (f) {
+      f.style.transform = "scaleX(" + (Number(f.dataset.w) / 100) + ")";
+    });
+  }
+  if (sizeBox) {
+    if (io && !reduce) {
+      new IntersectionObserver(function (en, o) { if (en[0].isIntersecting) { fillSize(); o.disconnect(); } }, { threshold: .4 }).observe(sizeBox);
+    } else fillSize();
+  }
+
   var links = $$('#navlinks a[href^="#"]'), map = {};
   links.forEach(function (a) { map[a.getAttribute("href").slice(1)] = a; });
-  if ("IntersectionObserver" in window) {
+  if ("IntersectionObserver" in window && links.length) {
     var so = new IntersectionObserver(function (entries) {
       entries.forEach(function (en) {
         if (!en.isIntersecting) return;
         links.forEach(function (a) { a.removeAttribute("aria-current"); });
-        var a = map[en.target.id]; if (a) a.setAttribute("aria-current", "true");
+        var a = map[en.target.id];
+        if (a) a.setAttribute("aria-current", "true");
       });
-    }, { rootMargin: "-45% 0px -50% 0px" });
+    }, { rootMargin: "-40% 0px -50% 0px" });
     Object.keys(map).forEach(function (id) { var el = document.getElementById(id); if (el) so.observe(el); });
-    var numbers = document.getElementById("numbers"); if (numbers) so.observe(numbers);
   }
 
-  /* ---------- interactive comparison (measured values, ms and MB) ---------- */
-  var D = {
-    typical: {
-      note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
-      ops: { extract: [16.4, 6.0], split: [24.0, 12.4], merge: [119.0, 26.6] }, mem: null
+  var TIMES = {
+    m2: {
+      typical: {
+        note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
+        ops: { extract: [4.0, 1.9], split: [5.1, 3.2], merge: [28.9, 5.6] }, mem: null
+      },
+      large: {
+        note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        ops: { extract: [80, 31], resave: [81, 39], compress: [90, 75] },
+        mem: { extract: [2207, 564], resave: [2124, 563], compress: [2125, 564] }
+      }
     },
-    large: {
-      note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
-      ops: { extract: [1434, 191], resave: [5133, 458], compress: [6009, 449] },
-      mem: { extract: [963, 261], resave: [1219, 480], compress: [1285, 380] }
+    linux: {
+      typical: {
+        note: "The same 500-page document on a 2-core linux-x64 VPS, engine already running. Milliseconds are larger; the ratio is the fair comparison.",
+        ops: { extract: [15.1, 5.6], split: [22.2, 17.1], merge: [113.9, 24.7] }, mem: null
+      },
+      large: {
+        note: "The same 258 MB, 500-page scan on linux-x64, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        ops: { extract: [1565, 198], resave: [2323, 410], compress: [2444, 423] },
+        mem: { extract: [1286, 281], resave: [1281, 480], compress: [1286, 378] }
+      }
     }
   };
-  var ds = "typical", op = "extract", raf = 0;
+  var D = TIMES[os];
+  var ds = D[params.get("case")] ? params.get("case") : "typical";
+  var op = params.get("op") && D[ds].ops[params.get("op")] ? params.get("op") : "extract";
+  var view = { all: 1, good: 1, tie: 1, warn: 1 }[params.get("view")] ? params.get("view") : "all";
+  var raf = 0;
   var fm = $("#fm"), fq = $("#fq"), om = $("#om"), oq = $("#oq"), ratio = $("#ratio"), ratiotxt = $("#ratiotxt"), mem = $("#mem");
+  if (!fm) return;
   var fmt = function (n) { return n < 10 ? n.toFixed(1) : Math.round(n).toLocaleString("en-US"); };
 
-  function setPressed(group, v) { $$("button", group).forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.v === v)); }); }
+  function writeUrl() {
+    var q = new URLSearchParams();
+    if (os !== "m2") q.set("os", os);
+    if (ds !== "typical") q.set("case", ds);
+    if (op !== "extract") q.set("op", op);
+    if (view !== "all") q.set("view", view);
+    var qs = q.toString();
+    var url = location.pathname + (qs ? "?" + qs : "") + location.hash;
+    if (url !== location.pathname + location.search + location.hash) history.replaceState(null, "", url);
+  }
+
+  function applyOs() {
+    D = TIMES[os];
+    $$("[data-os]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-os") !== os;
+    });
+    $$("[data-count-m2]").forEach(function (el) {
+      var n = os === "linux" ? el.dataset.countLinux : el.dataset.countM2;
+      el.dataset.count = n;
+      var dec = +el.dataset.dec || 0, v = parseFloat(n);
+      el.textContent = dec ? v.toFixed(dec) : Math.round(v).toLocaleString("en-US");
+    });
+    setChecked($("#machine"), os);
+    setChecked($("#machine-table"), os);
+  }
+
+  function setChecked(group, v) {
+    $$("button", group).forEach(function (b) {
+      var on = b.dataset.v === v;
+      b.setAttribute("aria-checked", String(on));
+      if (b.getAttribute("role") === "radio") b.tabIndex = on ? 0 : -1;
+    });
+  }
+  function bindRadios(group, get, set) {
+    if (!group) return;
+    group.addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b || b.disabled) return;
+      set(b.dataset.v);
+    });
+    group.addEventListener("keydown", function (e) {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      var btns = $$("button", group).filter(function (b) { return !b.disabled; });
+      var i = btns.findIndex(function (b) { return b.dataset.v === get(); });
+      if (i < 0) return;
+      e.preventDefault();
+      var dir = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+      var next = btns[(i + dir + btns.length) % btns.length];
+      set(next.dataset.v);
+      next.focus();
+    });
+  }
   function refreshOps() {
     $$("#ops button").forEach(function (b) { b.disabled = !D[ds].ops[b.dataset.v]; });
     if (!D[ds].ops[op]) op = "extract";
-    setPressed($("#ops"), op);
+    setChecked($("#ops"), op);
   }
   function run() {
     cancelAnimationFrame(raf);
     var d = D[ds], pair = d.ops[op], m = pair[0], q = pair[1];
     $("#racenote").textContent = d.note;
     var share = Math.round(q / m * 100), x = m / q;
+    var setScale = function (el, v) { el.style.transform = "scaleX(" + v + ")"; };
     var final = function () {
-      fm.style.width = "100%"; fq.style.width = "100%"; om.textContent = fmt(m) + " ms"; oq.textContent = fmt(q) + " ms";
+      setScale(fm, 1); setScale(fq, 1); om.textContent = fmt(m) + " ms"; oq.textContent = fmt(q) + " ms";
     };
     ratio.textContent = x >= 1 ? x.toFixed(1) + "× faster" : (1 / x).toFixed(1) + "× slower";
-    ratiotxt.textContent = "Quire takes " + share + "% of MuPDF’s time (" + fmt(q) + " ms vs " + fmt(m) + " ms).";
+    ratiotxt.textContent = "Quire takes " + share + "% of MuPDF’s time (" + fmt(q) + " ms vs " + fmt(m) + " ms).";
     var mm = d.mem && d.mem[op];
     mem.hidden = !mm;
-    if (mm) mem.innerHTML = "Peak memory: <b>" + fmt(mm[1]) + " MB</b> for Quire against <b>" + fmt(mm[0]) + " MB</b> for MuPDF, " + (mm[0] / mm[1]).toFixed(1) + "× less.";
+    if (mm) mem.innerHTML = "Peak memory: <b>" + fmt(mm[1]) + " MB</b> for Quire against <b>" + fmt(mm[0]) + " MB</b> for MuPDF, " + (mm[0] / mm[1]).toFixed(1) + "× less.";
     if (reduce) { final(); return; }
-    fm.style.width = "0%"; fq.style.width = "0%"; om.textContent = "0 ms"; oq.textContent = "0 ms";
-    var top = Math.max(m, q), k = top / 2800, t0 = null;   // the slower engine takes 2.8 s on screen
+    setScale(fm, 0); setScale(fq, 0); om.textContent = "0 ms"; oq.textContent = "0 ms";
+    var top = Math.max(m, q), k = top / 2400, t0 = null;
     raf = requestAnimationFrame(function step(ts) {
       if (t0 === null) t0 = ts;
-      var el = (ts - t0) * k;                    // simulated ms elapsed
+      var el = (ts - t0) * k;
       var a = clamp(el / m, 0, 1), b = clamp(el / q, 0, 1);
-      fm.style.width = a * 100 + "%"; fq.style.width = b * 100 + "%";
-      om.textContent = fmt(Math.min(el, m)) + " ms"; oq.textContent = fmt(Math.min(el, q)) + " ms";
+      setScale(fm, a); setScale(fq, b);
+      om.textContent = fmt(Math.min(el, m)) + " ms"; oq.textContent = fmt(Math.min(el, q)) + " ms";
       if (a < 1 || b < 1) raf = requestAnimationFrame(step);
+      else final();
     });
   }
-  $("#dataset").addEventListener("click", function (e) { var b = e.target.closest("button"); if (!b) return; ds = b.dataset.v; setPressed(this, ds); refreshOps(); run(); });
-  $("#ops").addEventListener("click", function (e) { var b = e.target.closest("button"); if (!b || b.disabled) return; op = b.dataset.v; setPressed(this, op); run(); });
-  $("#replay").addEventListener("click", run);
-  refreshOps();
-  var raceBox = $("#race"), started = false;
-  if ("IntersectionObserver" in window && !reduce) {
-    new IntersectionObserver(function (en, o) { if (en[0].isIntersecting && !started) { started = true; run(); o.disconnect(); } }, { threshold: .5 }).observe(raceBox);
-  } else run();
 
-  /* ---------- table filter ---------- */
-  var rows = $$("#rows tr");
-  $("#filter").addEventListener("click", function (e) {
-    var b = e.target.closest("button"); if (!b) return;
-    setPressed(this, b.dataset.v);
-    var v = b.dataset.v, n = 0;
+  function rowKind(r) {
+    return r.getAttribute("data-r-" + os) || r.dataset.r;
+  }
+  function applyFilter() {
+    var rows = $$("#rows tr"), shown = 0;
     rows.forEach(function (r) {
-      var show = v === "all" || r.dataset.r === v;
-      r.classList.toggle("gone", !show);
-      r.classList.remove("pop");
-      if (show) { void r.offsetWidth; r.style.setProperty("--i", n++); r.classList.add("pop"); }
+      var show = view === "all" || rowKind(r) === view;
+      r.hidden = !show;
+      if (show) shown++;
     });
-  });
+    var empty = $("#tableempty"), wrap = $("#tablewrap");
+    if (empty) empty.hidden = shown > 0;
+    if (wrap) wrap.classList.toggle("is-empty", shown === 0);
+  }
+
+  function setOs(v) {
+    if (v !== "m2" && v !== "linux") return;
+    os = v;
+    applyOs();
+    refreshOps();
+    writeUrl();
+    run();
+    applyFilter();
+  }
+  bindRadios($("#machine"), function () { return os; }, setOs);
+  bindRadios($("#machine-table"), function () { return os; }, setOs);
+  bindRadios($("#dataset"), function () { return ds; }, function (v) { ds = v; setChecked($("#dataset"), ds); refreshOps(); writeUrl(); run(); });
+  bindRadios($("#ops"), function () { return op; }, function (v) { op = v; setChecked($("#ops"), op); writeUrl(); run(); });
+  bindRadios($("#filter"), function () { return view; }, function (v) { view = v; setChecked($("#filter"), view); applyFilter(); writeUrl(); });
+  var replay = $("#replay");
+  if (replay) replay.addEventListener("click", run);
+
+  applyOs();
+  setChecked($("#dataset"), ds);
+  refreshOps();
+  setChecked($("#filter"), view);
+  applyFilter();
+  writeUrl();
+
+  var raceBox = $("#race"), started = false;
+  if (raceBox && "IntersectionObserver" in window && !reduce) {
+    new IntersectionObserver(function (en, o) { if (en[0].isIntersecting && !started) { started = true; run(); o.disconnect(); } }, { threshold: .45 }).observe(raceBox);
+  } else run();
 })();

@@ -1,0 +1,70 @@
+# Quire
+
+> A PDF engine written in Rust. It runs in the browser as 2.6 MB of WebAssembly.
+
+Quire opens, edits, compresses, renders and reads PDF files. It is a library, not a hosted API. Install `@sahil_fruitwala/quire-pdf` from npm, or use the Python, Rust or C bindings.
+
+This Quire is not the Quire project-management app (quire.io), not the JSON-to-PDF API at quirepdf.dev, and not the UI-component gallery at quire.fyi.
+
+## Facts
+
+- Version: 1.39.4
+- Licence: MIT OR Apache-2.0
+- Language: Rust, with JavaScript/TypeScript, Python, and C bindings
+- Browser download: 2.6 MB of WebAssembly (about 0.9 MB with Brotli)
+- npm: https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf
+- Source: https://github.com/SahilFruitwala/quire
+- Site: https://quire.simplystupidapps.com/
+- Author: Sahil Fruitwala
+
+## What it does
+
+- Organize: merge, split, extract, reorder, rotate, resize, N-up. Merges keep bookmarks, links, form fields and tagging.
+- Forms and markup: create, fill and flatten fields; highlights, notes, ink, shapes, free text.
+- Sign and protect: PAdES signatures, AES encryption, redaction that removes content.
+- Compress: lossless repacking, image recompression, 1-bit scans, font subsetting, save to a target size, worker pool.
+- Render: pages to pixels, PNG, JPEG or SVG. Renderer still marked experimental.
+- Read: text in reading order, HTML or structured blocks, search.
+- Survives bad files: repairs broken xref tables, never panics, enforces size and object limits.
+
+## Packages
+
+- [@sahil_fruitwala/quire-pdf](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): the engine for Node and browsers
+- [@sahil_fruitwala/quire-pdf-codecs](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs): JBIG2, JPEG 2000, WebP
+- [@sahil_fruitwala/quire-pdf-fonts](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts): Latin and symbol substitutes
+- [@sahil_fruitwala/quire-pdf-fonts-cjk](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk): CJK substitutes
+- [@sahil_fruitwala/quire-pdf-cmaps](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-cmaps): CJK text extraction without a Unicode map
+- Python: `import quire`, wheels on GitHub releases, not on PyPI
+- Rust crate `quire-pdf`: git dependency, not on crates.io
+- C: `libquire`, build from source
+
+## Comparison with MuPDF
+
+Head-to-head, Quire 1.39.4 vs MuPDF 1.28.6, both as WebAssembly, December 2026. Two machines, same engine: Apple M2 (Node 26.13.0) and a linux-x64 VPS (Node 24.24.0). Ratios transfer; milliseconds do not. Full table with a machine control: https://quire.simplystupidapps.com/#honest
+
+- Download: 2.6 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli)
+- Start and save a first page: 12 ms vs 21 ms on M2; 50 ms vs 94 ms on linux-x64
+- Peak memory, best case: 5.6× less on M2 (203 MB vs 1,141 MB merging a 52 MB scan); 4.7× less on linux-x64 (60 MB vs 284 MB merging a 13 MB file)
+- Damaged files, valid output: 4,887 of 6,180 vs 3,886 on M2 (one oversized source skipped); 4,883 of 6,175 vs 3,883 on linux-x64 (two skipped on a 40 s timeout). No crashes.
+- Tagged merge with the tree kept: MuPDF ahead on M2 (1.29× typical); even on linux-x64 (1.00× / 0.96×). Not like-for-like — MuPDF’s graftPage drops tags.
+- Like-for-like tagged merge (both drop tags): Quire 0.52× typical on M2, 0.41× on linux-x64
+- Lossy scans: PSNR 34.1 dB on both machines after a matching box-filter resample
+- MuPDF is ahead: XPS and EPUB; fewer invalid files when recovery fails (740 vs ~996)
+- Licence: Quire MIT OR Apache-2.0; MuPDF AGPL unless commercially licensed
+
+Method notes live at https://quire.simplystupidapps.com/#method
+
+## Docs
+
+- [Overview](https://quire.simplystupidapps.com/): what Quire is, measured comparison with MuPDF
+- [Using Quire](https://quire.simplystupidapps.com/docs.html): install and common tasks for JavaScript, Python, Rust and C
+- [GitHub](https://github.com/SahilFruitwala/quire)
+- [Full API guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md)
+
+## Install
+
+```
+npm install @sahil_fruitwala/quire-pdf
+```
+
+Node: nothing to initialise. Browser: call `init()` once, then `Pdf.open`. For large files, run it in a Web Worker.
