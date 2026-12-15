@@ -4,7 +4,7 @@ use std::ffi::c_char;
 use std::ptr;
 
 use quire_pdf::formats::{self, Format};
-use quire_pdf::{Document, Limits, OpenOptions};
+use quire_pdf::{Document, ImagesOptions, Limits, OpenOptions, PageSize};
 
 use crate::{QuireDoc, QuireStatus, Result, bad, bytes, guard, opt_str, out_ptr, read_options};
 
@@ -143,6 +143,126 @@ pub unsafe extern "C" fn quire_open_with(
             Some(Format::Pdf) => Document::open(data.to_vec(), opts),
             Some(f) => formats::open_as(data, f, opts),
         }?;
+        *out = QuireDoc::new(doc, Vec::new());
+        Ok(())
+    })
+}
+
+/// One image passed to `quire_from_images`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireImageInput {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+/// Options for `quire_from_images`. Fill with `quire_images_options_init`,
+/// then set fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireImagesOptions {
+    /// `sizeof(QuireImagesOptions)`, set by `quire_images_options_init`.
+    pub struct_size: usize,
+    /// Paper width and height in points; both 0 sizes each page to its
+    /// image (D27). Default 0, 0.
+    pub page_width: f64,
+    pub page_height: f64,
+    /// Margin in points when fitting images onto a fixed page size.
+    /// Default 0.
+    pub margin: f64,
+    /// Default resolution (dpi) when an image has no resolution metadata.
+    /// Default 72.
+    pub dpi: f64,
+}
+
+impl Default for QuireImagesOptions {
+    fn default() -> Self {
+        let o = ImagesOptions::default();
+        QuireImagesOptions {
+            struct_size: size_of::<QuireImagesOptions>(),
+            page_width: 0.0,
+            page_height: 0.0,
+            margin: o.margin,
+            dpi: o.dpi,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_images_options_init(opts: *mut QuireImagesOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireImagesOptions::default();
+    }
+}
+
+/// Build a new PDF with one page per image from `images[0..count]` (JPEG,
+/// PNG, WebP, GIF, BMP, TIFF) (D27). `opts` and `open_opts` may be NULL for
+/// the defaults. On success `*out` is a new handle.
+///
+/// # Safety
+/// `images` is valid for `count` structs, each with `data` valid for `len`
+/// bytes; `opts` is NULL or filled by `quire_images_options_init`;
+/// `open_opts` is NULL or filled by `quire_open_options_init`; `out` is
+/// valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_from_images(
+    images: *const QuireImageInput,
+    count: usize,
+    opts: *const QuireImagesOptions,
+    open_opts: *const QuireOpenOptions,
+    out: *mut *mut QuireDoc,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = ptr::null_mut();
+        if count == 0 {
+            return Err(bad("no images"));
+        }
+        if images.is_null() {
+            return Err(bad("images is NULL"));
+        }
+        // SAFETY: non-null and valid for `count` structs per the contract.
+        let inputs = unsafe { std::slice::from_raw_parts(images, count) };
+        let mut slices = Vec::with_capacity(count);
+        for item in inputs {
+            // SAFETY: per the contract.
+            slices.push(unsafe { bytes(item.data, item.len) }?);
+        }
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireImagesOptions::default()) }?;
+        let page = if o.page_width == 0.0 && o.page_height == 0.0 {
+            PageSize::Image
+        } else if o.page_width > 0.0 && o.page_height > 0.0 {
+            PageSize::Fit {
+                width: o.page_width,
+                height: o.page_height,
+            }
+        } else {
+            return Err(bad(
+                "page_width and page_height are both 0, or both positive",
+            ));
+        };
+        // SAFETY: per this function's contract.
+        let open = unsafe {
+            read_options(open_opts, QuireOpenOptions::default())?
+                .engine()?
+                .0
+        };
+        let doc = quire_pdf::images_to_pdf(
+            &slices,
+            &ImagesOptions {
+                page,
+                margin: o.margin,
+                dpi: o.dpi,
+            },
+            open,
+        )?;
         *out = QuireDoc::new(doc, Vec::new());
         Ok(())
     })
