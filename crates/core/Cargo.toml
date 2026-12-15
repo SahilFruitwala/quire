@@ -35,12 +35,16 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "bundled-fonts"]
+default = ["jbig2", "jpx", "webp", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
 # 2.5 MiB bundle budget (D66, D130).
 bundled-fonts = []
+# Bundled Adobe CID -> Unicode CMaps (Japan1, GB1, CNS1, Korea1, KR;
+# BSD-3-Clause), inflated and parsed lazily per collection on first use.
+# Disabled in WASM to stay under the 2.5 MiB bundle budget (D107, D130).
+bundled-cmaps = []
 # The JBIG2 decoder (#118, D112). The WASM core leaves it out and takes it
 # from the optional codecs module instead (D68).
 jbig2 = []
