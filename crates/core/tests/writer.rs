@@ -781,3 +781,191 @@ fn contents_through_merge_has_only_streams() {
         }
     }
 }
+
+// ---- the page tree a save writes is valid ------------------------------------
+
+/// Checks the tree under `/Root /Pages` as a validator does and returns
+/// its page count: only `/Type /Page` and `/Type /Pages` kids, each node's
+/// `/Count` the number of pages beneath it.
+fn checked_tree(doc: &Document) -> i64 {
+    fn walk(doc: &Document, node: &Object, depth: u32) -> i64 {
+        assert!(depth < 16, "page tree too deep");
+        let d = doc
+            .resolve(node)
+            .unwrap()
+            .as_dict()
+            .unwrap_or_else(|| panic!("page tree entry is not a dictionary: {node:?}"));
+        match d.get(b"Type").and_then(Object::as_name) {
+            Some(b"Page") => 1,
+            Some(b"Pages") => {
+                let Some(Object::Array(kids)) = d.get(b"Kids") else {
+                    panic!("/Pages node without a /Kids array: {d:?}");
+                };
+                let n: i64 = kids.iter().map(|k| walk(doc, k, depth + 1)).sum();
+                assert_eq!(
+                    d.get(b"Count").and_then(Object::as_integer),
+                    Some(n),
+                    "{d:?}"
+                );
+                n
+            }
+            other => panic!("page tree entry of type {other:?}: {d:?}"),
+        }
+    }
+    let cat = doc.catalog().unwrap();
+    let root = cat.get(b"Pages").unwrap();
+    assert!(matches!(root, Object::Ref(_)), "{root:?}");
+    let top = doc.resolve(root).unwrap().as_dict().unwrap();
+    assert_eq!(
+        top.get(b"Type").and_then(Object::as_name),
+        Some(&b"Pages"[..])
+    );
+    walk(doc, root, 0)
+}
+
+/// Saves `data` in each form and checks the output's tree has `pages`
+/// pages (and that Quire reads the same number back).
+fn assert_valid_tree(name: &str, data: Vec<u8>, pages: i64) {
+    assert_eq!(
+        open(data.clone()).pages().unwrap().len() as i64,
+        pages,
+        "{name}: opened page count"
+    );
+    for opts in each_form() {
+        let out = open(data.clone()).save(&opts).unwrap();
+        let doc = strict(out);
+        assert_eq!(checked_tree(&doc), pages, "{name}");
+        assert_eq!(doc.pages().unwrap().len() as i64, pages, "{name}");
+    }
+}
+
+#[test]
+fn damaged_pages_node_is_written_with_a_count_and_typed_kids() {
+    // As qpdf's bad-direct-root.pdf: the /Count key is damaged and the
+    // page has no /Type.
+    assert_valid_tree(
+        "no /Count",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R] /Cou#6et 1>>",
+            "<</Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        ]),
+        1,
+    );
+    assert_valid_tree(
+        "wrong /Count, no /Type on the node",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Kids [3 0 R 4 0 R] /Count 7>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        ]),
+        2,
+    );
+}
+
+#[test]
+fn damaged_page_type_is_kept_and_relabelled() {
+    // Regression: a page whose /Type is damaged (e.g. /Pag) is counted when
+    // opening and must not be dropped on full save.
+    assert_valid_tree(
+        "damaged /Type /Pag",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Pag /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        ]),
+        2,
+    );
+    assert_valid_tree(
+        "root leaf with damaged /Type /Pag",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pag /MediaBox [0 0 100 100]>>",
+        ]),
+        1,
+    );
+    assert_valid_tree(
+        "catalog /Pages pointing to itself",
+        build(&["<</Type /Catalog /Pages 1 0 R>>"]),
+        1,
+    );
+}
+
+#[test]
+fn non_ref_and_repeated_kids_are_dropped_and_dict_kids_relabelled() {
+    let data = build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R 4 0 R 3 0 R 12 /Foo (x) 5 0 R] /Count 99>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+    ]);
+    assert_valid_tree("font and repeated kids", data, 3);
+    // A nested node: counts at every level.
+    assert_valid_tree(
+        "nested",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 6 0 R] /Count 1>>",
+            "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R 7 0 R 12] /Count 5>>",
+            "<</Type /Page /Parent 3 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Page /Parent 3 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Font>>",
+        ]),
+        4,
+    );
+}
+
+#[test]
+fn tree_without_pages_is_written_empty() {
+    // As tier-c/0000399.pdf, cut short: /Pages points at an object that
+    // is not in the file.
+    assert_valid_tree(
+        "missing /Pages object",
+        build(&["<</Type /Catalog /Pages 3 0 R /PageLayout /SinglePage>>"]),
+        0,
+    );
+    assert_valid_tree("no /Pages", build(&["<</Type /Catalog>>"]), 0);
+    assert_valid_tree(
+        "direct /Pages",
+        build(&["<</Type /Catalog /Pages <</Type /Pages /Kids [] /Count 0>>>>"]),
+        0,
+    );
+    assert_valid_tree(
+        "only non-ref kids",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [12 /Foo (x)] /Count 1>>",
+        ]),
+        0,
+    );
+}
+
+#[test]
+fn pages_root_that_is_a_page_is_wrapped() {
+    assert_valid_tree(
+        "page as root",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Page /MediaBox [0 0 100 100]>>",
+        ]),
+        1,
+    );
+}
+
+#[test]
+fn missing_kid_keeps_a_valid_tree() {
+    // The blank stand-in goes through merge's fresh tree.
+    assert_valid_tree(
+        "missing kid",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 9 0 R] /Count 5>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        ]),
+        2,
+    );
+}

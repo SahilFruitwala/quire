@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::idhash;
-use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
+use crate::object::{Dict, IdMap, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::xref::XrefEntry;
 
 /// Default for [`SaveOptions::compress_level`].
@@ -98,7 +98,7 @@ pub(crate) enum Prepared<'a> {
 }
 
 /// Input object id → output number. Ids missing from it are written `null`.
-pub(crate) type Renum = BTreeMap<ObjId, u32>;
+pub(crate) type Renum = IdMap<u32>;
 
 impl Document {
     /// Serialize the document (D15 full rewrite) into a new buffer.
@@ -166,13 +166,22 @@ impl Document {
             .root()
             .ok_or_else(|| Error::new(ErrorKind::Xref, "trailer has no /Root"))?;
         let info = self.trailer().get(b"Info").and_then(Object::as_ref_id);
+        // A page tree that is not valid as it stands is written repaired.
+        let repair = match self.page_tree() {
+            Ok(tree) => self.page_tree_repair(&tree)?,
+            Err(_) => Default::default(),
+        };
 
         // 1. Number reachable objects breadth-first.
-        let mut renum: BTreeMap<ObjId, u32> = BTreeMap::new();
+        let mut renum: Renum = Renum::default();
         let mut order: Vec<ObjId> = Vec::new();
         let mut queue: VecDeque<ObjId> = VecDeque::new();
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
+        }
+        // Kids of a new page tree root are not reached through the catalog.
+        for kid in repair.new_root_kids() {
+            self.enqueue(*kid, &mut renum, &mut order, &mut queue)?;
         }
         // The zlib level for streams compress writes (D92); `None` without it.
         let level = opts.compress.then_some(opts.compress_level);
@@ -313,12 +322,16 @@ impl Document {
                     {
                         dict.insert(Name::from("Resources"), res.clone());
                     }
+                    if let Some(patched) = repair.patch(id, &dict) {
+                        dict = patched;
+                    }
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
                 Object::Dict(d) if id == root && d.get(b"Version").is_some() => {
                     let mut d = d.clone();
                     d.remove(b"Version");
+                    d = repair.patch(id, &d).unwrap_or(d);
                     collect_refs_dict(&d, &mut refs);
                     Prepared::Plain(Cow::Owned(Object::Dict(d)))
                 }
@@ -329,6 +342,11 @@ impl Document {
                             self.stream_contents(d)?
                         }
                         _ => None,
+                    };
+                    // And the page tree's own repairs (see `TreeRepair`).
+                    let fixed = match other {
+                        Object::Dict(d) => repair.patch(id, fixed.as_ref().unwrap_or(d)).or(fixed),
+                        _ => fixed,
                     };
                     match fixed {
                         Some(d) => {
@@ -346,6 +364,13 @@ impl Document {
                 self.enqueue(r, &mut renum, &mut order, &mut queue)?;
             }
             prepared.push(p);
+        }
+        if let Some((id, node)) = repair.new_root() {
+            let num = u32::try_from(prepared.len())
+                .map_err(|_| Error::new(ErrorKind::Internal, "too many objects"))?
+                .saturating_add(1);
+            renum.insert(id, num);
+            prepared.push(Prepared::Plain(Cow::Owned(node)));
         }
         let mut new_root = renum.get(&root).copied().unwrap_or(1);
         let mut new_info = info.and_then(|i| renum.get(&i).copied());
@@ -463,7 +488,7 @@ impl Document {
         let mut trailer = Dict::new();
         for key in [&b"Root"[..], b"Info"] {
             if let Some(v) = self.trailer().get(key) {
-                trailer.insert(Name::new(key.to_vec()), v.clone());
+                trailer.insert(Name::new(key), v.clone());
             }
         }
         let first = self
@@ -789,9 +814,13 @@ fn write_obj(out: &mut Vec<u8>, o: &Object, map: Option<&Renum>) {
                 },
             };
             write_int(out, i64::from(num));
-            out.push(b' ');
-            write_int(out, i64::from(generation));
-            out.extend_from_slice(b" R");
+            if generation == 0 {
+                out.extend_from_slice(b" 0 R");
+            } else {
+                out.push(b' ');
+                write_int(out, i64::from(generation));
+                out.extend_from_slice(b" R");
+            }
         }
     }
 }
@@ -867,15 +896,37 @@ fn write_real(out: &mut Vec<u8>, r: f64) {
     }
 }
 
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const PLAIN_NAME_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0x21usize;
+    while b <= 0x7e {
+        t[b] = !matches!(
+            b as u8,
+            b'#' | b'/' | b'%' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}'
+        );
+        b += 1;
+    }
+    t
+};
+
+#[inline]
+fn is_plain_name_byte(b: u8) -> bool {
+    PLAIN_NAME_BYTE
+        .get(usize::from(b))
+        .copied()
+        .unwrap_or(false)
+}
+
 fn write_name(out: &mut Vec<u8>, n: &Name) {
+    let bytes = n.as_bytes();
     out.push(b'/');
-    for &b in n.as_bytes() {
-        let plain = (0x21..=0x7e).contains(&b)
-            && !matches!(
-                b,
-                b'#' | b'/' | b'%' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}'
-            );
-        if plain {
+    if bytes.iter().all(|&b| is_plain_name_byte(b)) {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for &b in bytes {
+        if is_plain_name_byte(b) {
             out.push(b);
         } else {
             out.extend_from_slice(&[b'#', hex_digit(b >> 4), hex_digit(b & 15)]);
@@ -1099,8 +1150,9 @@ impl<'a> Out<'a> {
 
 struct Writer<'a> {
     out: Out<'a>,
-    /// Object number → xref entry (type, field2, field3).
-    entries: BTreeMap<u32, (u8, u64, u64)>,
+    /// Object number → xref entry (type, field2, field3), indexed by object
+    /// number (`0` is unused/free).
+    entries: Vec<(u8, u64, u64)>,
     /// Encrypts each object's strings and streams (D118).
     crypt: Option<crate::encrypt::Encrypter>,
 }
@@ -1112,9 +1164,23 @@ impl<'a> Writer<'a> {
         out.cur.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
         Writer {
             out,
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
             crypt: None,
         }
+    }
+
+    fn set_entry(&mut self, num: u32, entry: (u8, u64, u64)) {
+        let idx = num as usize;
+        if idx >= self.entries.len() {
+            self.entries.resize(idx.saturating_add(1), (0, 0, 0));
+        }
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = entry;
+        }
+    }
+
+    fn last_num(&self) -> u32 {
+        u32::try_from(self.entries.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
     fn offset(&self) -> u64 {
@@ -1146,7 +1212,7 @@ impl<'a> Writer<'a> {
 
     /// [`Writer::write_indirect`] without encryption.
     fn write_plain(&mut self, num: u32, p: Prepared<'a>, map: Option<&Renum>) {
-        self.entries.insert(num, (1, self.offset(), 0));
+        self.set_entry(num, (1, self.offset(), 0));
         write_int(&mut self.out.cur, i64::from(num));
         self.out.cur.extend_from_slice(b" 0 obj\n");
         match p {
@@ -1173,38 +1239,40 @@ impl<'a> Writer<'a> {
         map: Option<&Renum>,
         best: Option<u8>,
     ) {
-        // Each object serialized once. An object too large to share a stream
-        // gets a stream of its own up to OBJSTM_MAX_LONE and is written
-        // directly beyond that; a shared stream is closed at `per` objects or
-        // OBJSTM_MAX_BYTES, so no object stream decodes past what a reader
-        // with tight limits accepts.
-        let mut chunks: Vec<Vec<(u32, Vec<u8>)>> = Vec::new();
-        let mut cur: Vec<(u32, Vec<u8>)> = Vec::new();
+        // Each object serialized once into one shared buffer. An object too
+        // large to share a stream gets a stream of its own up to
+        // OBJSTM_MAX_LONE and is written directly beyond that; a shared
+        // stream is closed at `per` objects or OBJSTM_MAX_BYTES, so no
+        // object stream decodes past what a reader with tight limits accepts.
+        let mut all_bodies: Vec<u8> = Vec::with_capacity(prepared.len().saturating_mul(64));
+        let mut chunks: Vec<Vec<(u32, usize, usize)>> = Vec::new();
+        let mut cur: Vec<(u32, usize, usize)> = Vec::new();
         let mut cur_bytes = 0usize;
         for (i, p) in prepared.into_iter().enumerate() {
             let num = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
             match p {
                 Prepared::Plain(o) => {
-                    let mut bytes = Vec::new();
-                    write_obj(&mut bytes, &o, map);
-                    bytes.push(b'\n');
-                    if bytes.len() > OBJSTM_MAX_LONE {
+                    let start = all_bodies.len();
+                    write_obj(&mut all_bodies, &o, map);
+                    all_bodies.push(b'\n');
+                    let len = all_bodies.len().saturating_sub(start);
+                    if len > OBJSTM_MAX_LONE {
+                        all_bodies.truncate(start);
                         self.write_indirect(num, Prepared::Plain(o), map);
                         continue;
                     }
-                    if bytes.len() > OBJSTM_MAX_OBJECT {
-                        chunks.push(vec![(num, bytes)]);
+                    if len > OBJSTM_MAX_OBJECT {
+                        chunks.push(vec![(num, start, len)]);
                         continue;
                     }
                     if !cur.is_empty()
-                        && (cur.len() >= per
-                            || cur_bytes.saturating_add(bytes.len()) > OBJSTM_MAX_BYTES)
+                        && (cur.len() >= per || cur_bytes.saturating_add(len) > OBJSTM_MAX_BYTES)
                     {
                         chunks.push(std::mem::take(&mut cur));
                         cur_bytes = 0;
                     }
-                    cur_bytes = cur_bytes.saturating_add(bytes.len());
-                    cur.push((num, bytes));
+                    cur_bytes = cur_bytes.saturating_add(len);
+                    cur.push((num, start, len));
                 }
                 s @ Prepared::Stream { .. } => self.write_indirect(num, s, map),
             }
@@ -1213,18 +1281,22 @@ impl<'a> Writer<'a> {
             chunks.push(cur);
         }
         let mut next = count.saturating_add(1);
+        let mut header = Vec::new();
+        let mut body = Vec::new();
         for chunk in &chunks {
             let stm = next;
             next = next.saturating_add(1);
-            let mut header = Vec::new();
-            let mut body = Vec::new();
-            for (index, (num, bytes)) in chunk.iter().enumerate() {
-                write_int(&mut header, i64::from(*num));
+            header.clear();
+            body.clear();
+            for (index, &(num, start, len)) in chunk.iter().enumerate() {
+                write_int(&mut header, i64::from(num));
                 header.push(b' ');
                 write_int(&mut header, i64::try_from(body.len()).unwrap_or(i64::MAX));
                 header.push(b' ');
-                body.extend_from_slice(bytes);
-                self.entries.insert(*num, (2, u64::from(stm), index as u64));
+                if let Some(bytes) = all_bodies.get(start..start.saturating_add(len)) {
+                    body.extend_from_slice(bytes);
+                }
+                self.set_entry(num, (2, u64::from(stm), index as u64));
             }
             let first = header.len();
             header.extend_from_slice(&body);
@@ -1255,13 +1327,7 @@ impl<'a> Writer<'a> {
     fn finish(&mut self, root: u32, info: Option<u32>, first_id: Option<Vec<u8>>, stream: bool) {
         // The /Encrypt dictionary is never encrypted itself.
         let encrypt = self.crypt.take().map(|c| {
-            let num = self
-                .entries
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
+            let num = self.last_num().saturating_add(1);
             self.write_plain(num, Prepared::Plain(Cow::Owned(Object::Dict(c.dict))), None);
             num
         });
@@ -1270,22 +1336,16 @@ impl<'a> Writer<'a> {
         let first = first_id.as_deref();
         let mut trailer = Dict::new();
         if stream {
-            let xref_num = self
-                .entries
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
+            let xref_num = self.last_num().saturating_add(1);
             let size = xref_num.saturating_add(1);
             let xref_off = self.offset();
-            self.entries.insert(xref_num, (1, xref_off, 0));
-            let mut rows = Vec::new();
+            self.set_entry(xref_num, (1, xref_off, 0));
+            let mut rows = Vec::with_capacity((size as usize).saturating_mul(7));
             for num in 0..size {
                 let (t, f2, f3) = if num == 0 {
                     (0, 0, 65535)
                 } else {
-                    self.entries.get(&num).copied().unwrap_or((0, 0, 0))
+                    self.entries.get(num as usize).copied().unwrap_or((0, 0, 0))
                 };
                 rows.push(t);
                 rows.extend_from_slice(&f2.to_be_bytes()[4..]);
@@ -1313,17 +1373,11 @@ impl<'a> Writer<'a> {
                 .cur
                 .extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
         } else {
-            let size = self
-                .entries
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
+            let size = self.last_num().saturating_add(1);
             let xref_off = self.offset();
             let mut table = format!("xref\n0 {size}\n0000000000 65535 f \n");
             for num in 1..size {
-                match self.entries.get(&num) {
+                match self.entries.get(num as usize) {
                     Some((1, off, _)) => table.push_str(&format!("{off:010} 00000 n \n")),
                     _ => table.push_str("0000000000 00000 f \n"),
                 }

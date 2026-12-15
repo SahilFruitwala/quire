@@ -5,7 +5,7 @@
 //! ignored (it is often wrong). The four inheritable attributes are resolved
 //! onto each page as the tree is walked.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::content::Rect;
 use crate::document::Document;
@@ -34,6 +34,11 @@ pub struct PageTree {
     /// The pages were found by scanning objects, not by walking the
     /// catalog's `/Pages`; a save must build a new page tree.
     pub recovered: bool,
+    /// Each walked node with the kids a written tree keeps, in order: every
+    /// walked node and every leaf counted in `pages`. A node precedes its
+    /// descendants. Entries that are non-references, missing, or repeated
+    /// are left out, so a save can write a valid tree with the same pages.
+    pub(crate) branches: Vec<(ObjId, Vec<ObjId>)>,
 }
 
 impl Document {
@@ -119,9 +124,10 @@ impl Document {
 
     fn walk_from(&self, root: ObjId) -> Result<PageTree> {
         let mut tree = PageTree::default();
-        // (node, inherited attributes from ancestors)
-        let mut stack: Vec<(ObjId, Dict)> = vec![(root, Dict::new())];
-        while let Some((id, inherited)) = stack.pop() {
+        // (node, inherited attributes from ancestors, index of its parent
+        // in `tree.branches`)
+        let mut stack: Vec<(ObjId, Dict, Option<usize>)> = vec![(root, Dict::new(), None)];
+        while let Some((id, inherited, parent)) = stack.pop() {
             if !tree.nodes.insert(id) {
                 self.warn(Warning::about(
                     WarningCode::BrokenPageTree,
@@ -155,6 +161,14 @@ impl Document {
             let ty = dict.get(b"Type").and_then(Object::as_name);
             let is_node =
                 ty == Some(b"Pages") || (ty != Some(b"Page") && dict.get(b"Kids").is_some());
+            let mut here = None;
+            if is_node {
+                here = Some(tree.branches.len());
+                tree.branches.push((id, Vec::new()));
+            }
+            if let Some(branch) = parent.and_then(|p| tree.branches.get_mut(p)) {
+                branch.1.push(id);
+            }
             if is_node {
                 let mut inh = inherited;
                 for key in INHERITABLE {
@@ -175,7 +189,7 @@ impl Document {
                 };
                 for kid in kids.iter().rev() {
                     match kid {
-                        Object::Ref(k) => stack.push((*k, inh.clone())),
+                        Object::Ref(k) => stack.push((*k, inh.clone(), here)),
                         _ => self.warn(Warning::about(
                             WarningCode::BrokenPageTree,
                             Some(id),
@@ -196,6 +210,131 @@ impl Document {
             }
         }
         Ok(tree)
+    }
+}
+
+/// Changes a save makes so the page tree it writes is valid: only page and
+/// page-tree-node kids, `/Count` equal to the pages beneath, a `/Type` on
+/// each, and a root that exists. Built by [`Document::page_tree_repair`];
+/// empty for a sound tree.
+#[derive(Debug, Default)]
+pub(crate) struct TreeRepair {
+    /// Node id → (kids, pages beneath it).
+    nodes: HashMap<ObjId, (Vec<ObjId>, usize)>,
+    /// Page leaves to stamp with `/Type /Page`.
+    leaves: HashSet<ObjId>,
+    /// A new root for a tree without a usable one: the catalog, the new
+    /// node's id and its kids.
+    root: Option<(ObjId, ObjId, Vec<ObjId>)>,
+}
+
+impl TreeRepair {
+    /// `dict` (object `id`) as the repair writes it, or `None` if unchanged.
+    pub(crate) fn patch(&self, id: ObjId, dict: &Dict) -> Option<Dict> {
+        let catalog = self.root.as_ref().is_some_and(|(cat, ..)| *cat == id);
+        if !catalog && !self.nodes.contains_key(&id) && !self.leaves.contains(&id) {
+            return None;
+        }
+        let mut out = dict.clone();
+        if let Some((kids, count)) = self.nodes.get(&id) {
+            out.insert(Name::from("Type"), Object::Name(Name::from("Pages")));
+            out.insert(
+                Name::from("Kids"),
+                Object::Array(kids.iter().map(|k| Object::Ref(*k)).collect()),
+            );
+            out.insert(Name::from("Count"), count_object(*count));
+        } else if self.leaves.contains(&id) {
+            out.insert(Name::from("Type"), Object::Name(Name::from("Page")));
+        }
+        if let Some((cat, new, _)) = &self.root
+            && *cat == id
+        {
+            out.insert(Name::from("Pages"), Object::Ref(*new));
+        }
+        (out != *dict).then_some(out)
+    }
+
+    /// The new root node and its id, if the tree had no usable one.
+    pub(crate) fn new_root(&self) -> Option<(ObjId, Object)> {
+        let (_, id, kids) = self.root.as_ref()?;
+        let mut d = Dict::new();
+        d.insert(Name::from("Type"), Object::Name(Name::from("Pages")));
+        d.insert(
+            Name::from("Kids"),
+            Object::Array(kids.iter().map(|k| Object::Ref(*k)).collect()),
+        );
+        d.insert(Name::from("Count"), count_object(kids.len()));
+        Some((*id, Object::Dict(d)))
+    }
+
+    /// Kids of the new root; they are no longer reached through the catalog.
+    pub(crate) fn new_root_kids(&self) -> &[ObjId] {
+        self.root.as_ref().map_or(&[], |(_, _, k)| k)
+    }
+}
+
+fn count_object(n: usize) -> Object {
+    Object::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+impl Document {
+    /// What a save must change for `tree` to be written as a valid page
+    /// tree (see [`TreeRepair`]). Every walked leaf is kept and labelled
+    /// `/Type /Page` (non-reference and repeated kids are already skipped
+    /// by the walk), `/Count` is the number of pages written, and a tree
+    /// with no usable root (a missing, direct or non-node `/Pages`) gets a
+    /// new one, empty unless the old root was itself a page.
+    pub(crate) fn page_tree_repair(&self, tree: &PageTree) -> Result<TreeRepair> {
+        let mut r = TreeRepair::default();
+        // Pages beneath each node. A node precedes its descendants, so
+        // going backwards counts a node's kids before it.
+        let mut count: HashMap<ObjId, usize> = HashMap::new();
+        for (id, kids) in tree.branches.iter().rev() {
+            let n = kids
+                .iter()
+                .map(|k| count.get(k).copied().unwrap_or(1))
+                .sum();
+            count.insert(*id, n);
+        }
+        for (id, kids) in &tree.branches {
+            let Some(dict) = self.get(*id)?.as_dict() else {
+                continue;
+            };
+            let n = count.get(id).copied().unwrap_or(0);
+            let sound = dict.get(b"Type").and_then(Object::as_name) == Some(b"Pages")
+                && dict.get(b"Count") == Some(&count_object(n))
+                && matches!(dict.get(b"Kids"), Some(Object::Array(a))
+                    if a.len() == kids.len()
+                        && a.iter().zip(kids).all(|(a, k)| a.as_ref_id() == Some(*k)));
+            if !sound {
+                r.nodes.insert(*id, (kids.clone(), n));
+            }
+            r.leaves
+                .extend(kids.iter().filter(|k| !count.contains_key(k)).copied());
+        }
+        let cat = self
+            .xref()
+            .root()
+            .ok_or_else(|| Error::new(ErrorKind::Xref, "trailer has no /Root"))?;
+        let pages = self.catalog()?.get(b"Pages").and_then(Object::as_ref_id);
+        if !pages.is_some_and(|p| count.contains_key(&p)) {
+            // The old root, when it is the one page.
+            let kids: Vec<ObjId> = pages
+                .filter(|p| matches!(&tree.pages[..], [only] if only.id == *p))
+                .into_iter()
+                .collect();
+            r.leaves.extend(kids.iter().copied());
+            let next = self.object_ids().iter().map(|i| i.num).max().unwrap_or(0);
+            let id = ObjId::new(next.saturating_add(1), 0);
+            r.root = Some((cat, id, kids));
+        }
+        r.leaves.retain(|id| {
+            self.get(*id)
+                .ok()
+                .and_then(Object::as_dict)
+                .is_some_and(|d| d.get(b"Type").and_then(Object::as_name) != Some(b"Page"))
+        });
+        Ok(r)
     }
 }
 
