@@ -711,3 +711,125 @@ fn struct_actual_text_survives_a_resize() {
     let d = Document::open(saved, OpenOptions::default()).unwrap();
     assert_eq!(text(&d).text(), "Hello world\n\n");
 }
+
+#[test]
+fn embedded_cmap_stream_encoding_without_tounicode() {
+    // Type 0 font whose /Encoding is an embedded CMap stream mapping
+    // 1-byte and 2-byte codes to Adobe-Japan1 CIDs, with no /ToUnicode.
+    // In Adobe-Japan1: CID 34 = 'A', CID 66 = 'a', CID 843 = 'あ' (U+3042).
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+        /CMapName /Custom-JP-H def \
+        2 begincodespacerange <00> <7F> <8140> <9FFC> endcodespacerange \
+        2 begincidchar <41> 34 <82A0> 843 endcidchar \
+        1 begincidrange <61> <63> 66 endcidrange \
+        endcmap end end";
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 12 Tf 20 150 Td <41616282A0> Tj ET"),
+        "<</Type /Font /Subtype /Type0 /BaseFont /KozMinPr6N-Regular \
+         /Encoding 6 0 R /DescendantFonts [7 0 R]>>"
+            .to_string(),
+        stream("", cmap),
+        "<</Type /Font /Subtype /CIDFontType0 /BaseFont /KozMinPr6N-Regular \
+         /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>>>>"
+            .to_string(),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    assert_eq!(text(&d).text(), "Aab\u{3042}\n\n");
+}
+
+#[test]
+fn predefined_non_ucs2_cjk_cmaps_via_cid_maps() {
+    // Register code -> CID CMaps for 90ms-RKSJ-H, GBK-EUC-H, and KSCms-UHC-H
+    // through CidMaps::add and extract text from Type 0 fonts without /ToUnicode.
+    let mut cmaps = quire_pdf::CidMaps::default();
+    let sjis_name = cmaps
+        .add_encoding(
+            b"/CMapName /90ms-RKSJ-H def \
+              2 begincodespacerange <00> <80> <8140> <9FFC> endcodespacerange \
+              2 begincidchar <41> 34 <82A0> 843 endcidchar",
+        )
+        .unwrap();
+    assert_eq!(sjis_name, "90ms-RKSJ-H");
+    let gbk_name = cmaps
+        .add_encoding(
+            b"/CMapName /GBK-EUC-H def \
+              2 begincodespacerange <00> <80> <8140> <FEFE> endcodespacerange \
+              1 begincidchar <D6D0> 4612 endcidchar",
+        )
+        .unwrap();
+    assert_eq!(gbk_name, "GBK-EUC-H");
+    let uhc_name = cmaps
+        .add_encoding(
+            b"/CMapName /KSCms-UHC-H def \
+              2 begincodespacerange <00> <80> <8141> <FEFE> endcodespacerange \
+              1 begincidchar <B0A1> 1543 endcidchar",
+        )
+        .unwrap();
+    assert_eq!(uhc_name, "KSCms-UHC-H");
+
+    let run = |enc: &str, ordering: &str, hex: &str| {
+        let objs = [
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+             /Resources <</Font <</F1 5 0 R>>>>>>"
+                .to_string(),
+            stream("", &format!("BT /F1 12 Tf 20 150 Td <{hex}> Tj ET")),
+            format!(
+                "<</Type /Font /Subtype /Type0 /BaseFont /CJK \
+                 /Encoding /{enc} /DescendantFonts [6 0 R]>>"
+            ),
+            format!(
+                "<</Type /Font /Subtype /CIDFontType0 /BaseFont /CJK \
+                 /CIDSystemInfo <</Registry (Adobe) /Ordering ({ordering}) /Supplement 0>>>>"
+            ),
+        ];
+        let opts = OpenOptions {
+            cid_maps: cmaps.clone(),
+            ..OpenOptions::default()
+        };
+        let d = Document::open(build(&objs), opts).unwrap();
+        text(&d).text()
+    };
+
+    assert_eq!(run("90ms-RKSJ-H", "Japan1", "4182A0"), "A\u{3042}\n\n");
+    assert_eq!(run("GBK-EUC-H", "GB1", "D6D0"), "\u{62FD}\n\n");
+    assert_eq!(run("KSCms-UHC-H", "Korea1", "B0A1"), "댔\n\n");
+}
+
+#[test]
+fn predefined_utf8_and_single_byte_rksj_without_external_cmaps() {
+    let build_type0 = |enc: &str, hex: &str| {
+        let objs = [
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+             /Resources <</Font <</F1 5 0 R>>>>>>"
+                .to_string(),
+            stream("", &format!("BT /F1 12 Tf 20 150 Td <{hex}> Tj ET")),
+            format!(
+                "<</Type /Font /Subtype /Type0 /BaseFont /CJK \
+                 /Encoding /{enc} /DescendantFonts [6 0 R]>>"
+            ),
+            "<</Type /Font /Subtype /CIDFontType0 /BaseFont /CJK \
+             /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>>>>"
+                .to_string(),
+        ];
+        let opts = OpenOptions {
+            cid_maps: quire_pdf::CidMaps::new(),
+            ..OpenOptions::default()
+        };
+        let d = Document::open(build(&objs), opts).unwrap();
+        text(&d).text()
+    };
+
+    // UniJIS-UTF8-H: "Hi" + "あ" (E3 81 82)
+    assert_eq!(build_type0("UniJIS-UTF8-H", "4869E38182"), "Hi\u{3042}\n\n");
+    // 90ms-RKSJ-H without external CMap: ASCII + half-width katakana 0xB1 ('ｱ' U+FF71)
+    assert_eq!(build_type0("90ms-RKSJ-H", "41B1"), "A\u{FF71}\n\n");
+}
