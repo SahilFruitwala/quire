@@ -8,10 +8,10 @@ It is not on crates.io, so depend on the repository. Quire uses a patched `zune-
 
 ```toml
 [dependencies]
-quire-pdf = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.34.2" }
+quire-pdf = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.37.4" }
 
 [patch.crates-io]
-zune-jpeg = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.34.2" }
+zune-jpeg = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.37.4" }
 ```
 
 ## Use
