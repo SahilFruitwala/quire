@@ -407,6 +407,8 @@ pub struct QuireDoc {
     inherited: Vec<Warning>,
     /// Fonts and glyphs kept between renders (D74).
     render: RenderCell,
+    /// Reusable pixel buffer backing `quire_render_page_view` (D159).
+    pixels: RefCell<Vec<u8>>,
 }
 
 /// A document's render cache, which may move to another thread with its
@@ -439,6 +441,7 @@ impl QuireDoc {
             doc,
             inherited,
             render: RenderCell::default(),
+            pixels: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -735,6 +738,24 @@ pub struct QuireSaveOptions {
     /// filled by `quire_encrypt_options_init`. Not with `incremental`.
     /// (Added in slice 3, D156.)
     pub encrypt: *const QuireEncryptOptions,
+    /// With `image_quality`: store black-and-white scans as 1-bit CCITT G4
+    /// at no more than this dpi; 0 = off (the default). (Added in slice 4.)
+    pub bilevel_dpi: u32,
+    /// With `image_quality`: pick each JPEG's quality from `min_quality` up
+    /// to `image_quality` by SSIM, in thousandths (1–1000, e.g. 955 = 0.955);
+    /// 0 = off (the default). (Added in slice 4.)
+    pub min_ssim: u16,
+    /// With `min_ssim`: lowest JPEG quality the search may pick, 1–100
+    /// (capped at `image_quality`). Default 30. (Added in slice 4.)
+    pub min_quality: u8,
+    /// With `image_quality`: offer colour images a 256-colour palette when
+    /// PSNR is at least this many tenths of a dB (e.g. 400 = 40.0 dB);
+    /// 0 = off (the default). (Added in slice 4.)
+    pub min_palette_psnr: u16,
+    /// With `compress_level`: recompress streams that are already
+    /// Flate-encoded. Default true; false keeps existing Flate streams as
+    /// they are. (Added in slice 4.)
+    pub recompress_flate: bool,
 }
 
 /// AES-256 (PDF 2.0, any Unicode password). The default.
@@ -846,12 +867,13 @@ impl QuireEncryptOptions {
 
 impl Default for QuireSaveOptions {
     fn default() -> Self {
+        let im = ImageOptions::default();
         QuireSaveOptions {
             struct_size: size_of::<QuireSaveOptions>(),
             compress_level: 0,
             classic_xref: false,
             image_quality: 0,
-            max_dpi: ImageOptions::default().max_dpi.unwrap_or(0),
+            max_dpi: im.max_dpi.unwrap_or(0),
             grayscale_images: false,
             grayscale_content: false,
             clean: false,
@@ -859,6 +881,11 @@ impl Default for QuireSaveOptions {
             incremental: false,
             trim_vectors: false,
             encrypt: ptr::null(),
+            bilevel_dpi: 0,
+            min_ssim: 0,
+            min_quality: im.min_quality,
+            min_palette_psnr: 0,
+            recompress_flate: SaveOptions::default().recompress_flate,
         }
     }
 }
@@ -885,8 +912,19 @@ impl QuireSaveOptions {
         if self.image_quality > 100 {
             return Err(bad("image_quality is 0-100"));
         }
-        if self.grayscale_images && self.image_quality == 0 {
-            return Err(bad("grayscale_images needs image_quality"));
+        if self.min_ssim > 1000 {
+            return Err(bad("min_ssim is 0-1000"));
+        }
+        if self.min_ssim > 0 && !(1..=100).contains(&self.min_quality) {
+            return Err(bad("min_quality is 1-100"));
+        }
+        if (self.grayscale_images
+            || self.bilevel_dpi > 0
+            || self.min_ssim > 0
+            || self.min_palette_psnr > 0)
+            && self.image_quality == 0
+        {
+            return Err(bad("image options need image_quality"));
         }
         if self.subset_fonts && self.compress_level == 0 {
             return Err(bad("subset_fonts needs compress_level"));
@@ -895,7 +933,10 @@ impl QuireSaveOptions {
             quality: self.image_quality,
             max_dpi: (self.max_dpi > 0).then_some(self.max_dpi),
             grayscale: self.grayscale_images,
-            ..ImageOptions::default()
+            bilevel: (self.bilevel_dpi > 0).then_some(self.bilevel_dpi),
+            min_ssim: (self.min_ssim > 0).then_some(self.min_ssim),
+            min_quality: self.min_quality,
+            min_palette_psnr: (self.min_palette_psnr > 0).then_some(self.min_palette_psnr),
         });
         Ok(SaveOptions {
             xref_stream: !self.classic_xref,
@@ -905,6 +946,7 @@ impl QuireSaveOptions {
             } else {
                 SaveOptions::default().compress_level
             },
+            recompress_flate: self.recompress_flate,
             images,
             clean: self.clean,
             grayscale_content: self.grayscale_content,
@@ -1211,6 +1253,74 @@ pub unsafe extern "C" fn quire_render_page(
             stride: p.stride,
             channels: u32::try_from(p.format.channels()).unwrap_or(4),
             pixels: QuireBuffer::from_vec(p.data),
+        };
+        Ok(())
+    })
+}
+
+/// A borrowed view of a rendered page in the document's pixel buffer (D159).
+/// Valid until the next `quire_render_page_view` call on the same document
+/// or `quire_free(doc)`. Do not free `data`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuirePixmapView {
+    /// Rows top to bottom, `stride` bytes each; borrowed from `doc`.
+    pub data: *const u8,
+    /// Byte length of `data`.
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row.
+    pub stride: usize,
+    /// Bytes per pixel: 4, 3, 1 or 2 for the `QUIRE_PIXELS_*` formats.
+    pub channels: u32,
+}
+
+/// Render page `page` into the document's reusable pixel buffer without
+/// allocating a new output buffer (D159). `*out` borrows those pixels until
+/// the next `quire_render_page_view` call on `doc` or `quire_free(doc)`.
+/// `opts` may be NULL for the defaults.
+///
+/// # Safety
+/// `doc` is a live handle; `opts` is NULL or a struct filled by
+/// `quire_render_options_init`; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_view(
+    doc: *const QuireDoc,
+    page: u32,
+    opts: *const QuireRenderOptions,
+    out: *mut QuirePixmapView,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuirePixmapView {
+            data: ptr::null(),
+            len: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+            channels: 0,
+        };
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        let mut px = d.pixels.borrow_mut();
+        let meta =
+            d.doc
+                .render_page_into(page_index(page)?, &o, &mut d.render.0.borrow_mut(), &mut px)?;
+        *out = QuirePixmapView {
+            data: if px.is_empty() {
+                ptr::null()
+            } else {
+                px.as_ptr()
+            },
+            len: px.len(),
+            width: meta.width,
+            height: meta.height,
+            stride: meta.stride,
+            channels: u32::try_from(meta.format.channels()).unwrap_or(4),
         };
         Ok(())
     })

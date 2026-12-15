@@ -3,7 +3,7 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use quire_pdf::{Document, MergeInput, MergeOptions};
+use quire_pdf::{Document, ImposeOptions, MergeInput, MergeOptions, PageBox, Rect, Resize};
 
 use crate::{
     QuireDoc, QuireStatus, Result, bad, doc_mut, doc_ref, guard, opt_str, out_ptr, page_index,
@@ -307,5 +307,185 @@ pub unsafe extern "C" fn quire_insert_pages(
         };
         let index = insert_at(&d.doc, at)?;
         d.doc.insert_pages_from(index, &s.doc, &sel)
+    })
+}
+
+/// `quire_set_page_box` box kinds (ISO 32000-1 §14.11.2).
+pub const QUIRE_BOX_MEDIA: u32 = 0;
+pub const QUIRE_BOX_CROP: u32 = 1;
+pub const QUIRE_BOX_BLEED: u32 = 2;
+pub const QUIRE_BOX_TRIM: u32 = 3;
+pub const QUIRE_BOX_ART: u32 = 4;
+
+/// Set or remove one of the five page boxes on the selected pages (`count`
+/// 1-based page numbers at `pages`, or `spec` range string) (D121). `rect`
+/// is `[x0, y0, x1, y1]` in default user space, or NULL to remove the box
+/// (not allowed for `QUIRE_BOX_MEDIA`).
+///
+/// # Safety
+/// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+/// `spec` is NULL or a NUL-terminated string; `rect` is NULL or valid for 4
+/// doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_set_page_box(
+    doc: *mut QuireDoc,
+    pages: *const u32,
+    count: usize,
+    spec: *const c_char,
+    box_kind: u32,
+    rect: *const [f64; 4],
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_mut(doc) }?;
+        // SAFETY: per this function's contract.
+        let sel = unsafe { selection(&d.doc, pages, count, spec) }?
+            .ok_or_else(|| bad("no pages selected"))?;
+        let kind = match box_kind {
+            QUIRE_BOX_MEDIA => PageBox::Media,
+            QUIRE_BOX_CROP => PageBox::Crop,
+            QUIRE_BOX_BLEED => PageBox::Bleed,
+            QUIRE_BOX_TRIM => PageBox::Trim,
+            QUIRE_BOX_ART => PageBox::Art,
+            _ => return Err(bad("box_kind is a QUIRE_BOX_* value")),
+        };
+        // SAFETY: NULL or valid for 4 doubles per the contract.
+        let rect = unsafe { rect.as_ref() }.map(|&[a, b, c, d]| Rect::new(a, b, c, d));
+        d.doc.set_page_box(&sel, kind, rect)
+    })
+}
+
+/// Resize the selected pages (`count` 1-based page numbers at `pages`, or
+/// `spec` range string) along with their content (D121): by `scale` when
+/// `scale > 0`, otherwise to `width` × `height` points as shown.
+///
+/// # Safety
+/// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+/// `spec` is NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_resize_pages(
+    doc: *mut QuireDoc,
+    pages: *const u32,
+    count: usize,
+    spec: *const c_char,
+    width: f64,
+    height: f64,
+    scale: f64,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_mut(doc) }?;
+        // SAFETY: per this function's contract.
+        let sel = unsafe { selection(&d.doc, pages, count, spec) }?
+            .ok_or_else(|| bad("no pages selected"))?;
+        let size = if scale > 0.0 {
+            if width != 0.0 || height != 0.0 {
+                return Err(bad("give width and height, or scale, not both"));
+            }
+            Resize::Scale(scale)
+        } else {
+            Resize::To(width, height)
+        };
+        d.doc.resize_pages(&sel, size)
+    })
+}
+
+/// Options for `quire_impose`. Fill with `quire_impose_options_init`, then
+/// set fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireImposeOptions {
+    /// `sizeof(QuireImposeOptions)`, set by `quire_impose_options_init`.
+    pub struct_size: usize,
+    /// Pages across each sheet, 1–16. Default 2.
+    pub cols: u32,
+    /// Pages down each sheet, 1–16. Default 1.
+    pub rows: u32,
+    /// Sheet width and height in points; both 0 fits the first page's
+    /// displayed size into every cell. Default 0, 0.
+    pub sheet_width: f64,
+    pub sheet_height: f64,
+    /// Margin around the cells, in points. Default 0.
+    pub margin: f64,
+    /// Gap between cells, in points. Default 0.
+    pub gap: f64,
+}
+
+impl Default for QuireImposeOptions {
+    fn default() -> Self {
+        let o = ImposeOptions::default();
+        QuireImposeOptions {
+            struct_size: size_of::<QuireImposeOptions>(),
+            cols: o.cols,
+            rows: o.rows,
+            sheet_width: 0.0,
+            sheet_height: 0.0,
+            margin: o.margin,
+            gap: o.gap,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_impose_options_init(opts: *mut QuireImposeOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireImposeOptions::default();
+    }
+}
+
+/// Impose the selected pages of `src` (`count` 1-based page numbers at
+/// `pages`, or `spec` range string, or every page with neither) onto N-up
+/// sheets into a new document `*out` (D121). `opts` may be NULL for the
+/// defaults (2×1, sheet fitted to the first page).
+///
+/// # Safety
+/// `src` is a live handle; `pages` is NULL or valid for `count` values;
+/// `spec` is NULL or a NUL-terminated string; `opts` is NULL or a struct
+/// filled by `quire_impose_options_init`; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_impose(
+    src: *const QuireDoc,
+    pages: *const u32,
+    count: usize,
+    spec: *const c_char,
+    opts: *const QuireImposeOptions,
+    out: *mut *mut QuireDoc,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = ptr::null_mut();
+        // SAFETY: per this function's contract.
+        let s = unsafe { doc_ref(src) }?;
+        // SAFETY: per this function's contract.
+        let sel = unsafe { selection(&s.doc, pages, count, spec) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireImposeOptions::default()) }?;
+        let sheet = if o.sheet_width == 0.0 && o.sheet_height == 0.0 {
+            None
+        } else if o.sheet_width > 0.0 && o.sheet_height > 0.0 {
+            Some((o.sheet_width, o.sheet_height))
+        } else {
+            return Err(bad(
+                "sheet_width and sheet_height are both 0, or both positive",
+            ));
+        };
+        let imp = ImposeOptions {
+            cols: o.cols,
+            rows: o.rows,
+            sheet,
+            margin: o.margin,
+            gap: o.gap,
+        };
+        let doc = quire_pdf::impose(&s.doc, sel.as_deref(), &imp)?;
+        let mut inherited = s.inherited.clone();
+        inherited.extend(s.doc.warnings());
+        *out = QuireDoc::new(doc, inherited);
+        Ok(())
     })
 }

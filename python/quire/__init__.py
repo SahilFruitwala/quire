@@ -37,8 +37,10 @@ from ._lib import lib
 __all__ = [
     "Document",
     "Pixmap",
+    "PixmapView",
     "QuireError",
     "clear_fonts",
+    "from_images",
     "merge",
     "open",
     "register_font",
@@ -247,19 +249,66 @@ class Pixmap:
     samples: bytes
 
 
+class PixmapView:
+    """A zero-copy view of a rendered page in its :class:`Document`'s pixel
+    buffer (D159). Access :attr:`data` as a :class:`memoryview`; it stays
+    valid until the next :meth:`Document.render_page_view` on that document
+    or :meth:`Document.close`, after which reading :attr:`data` raises
+    :class:`QuireError` with code ``"stale"``."""
+
+    __slots__ = ("width", "height", "stride", "channels", "format", "_doc", "_gen", "_ptr", "_len")
+
+    def __init__(
+        self,
+        doc: Document,
+        gen: int,
+        ptr: int | None,
+        length: int,
+        width: int,
+        height: int,
+        stride: int,
+        channels: int,
+        format: str,
+    ):
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.channels = channels
+        self.format = format
+        self._doc = doc
+        self._gen = gen
+        self._ptr = ptr
+        self._len = length
+
+    @property
+    def data(self) -> memoryview:
+        if not self._doc._doc or self._doc._renders != self._gen:
+            raise QuireError(
+                "stale",
+                "stale",
+                "these pixels were replaced by a later render_page_view of this Document, or it was closed",
+            )
+        if not self._ptr or self._len == 0:
+            return memoryview(b"")
+        buf = (ctypes.c_uint8 * self._len).from_address(self._ptr)
+        return memoryview(buf)
+
+
 class Document:
-    """An open document. Use :func:`open`, :meth:`create` or :func:`merge`.
+    """An open document. Use :func:`open`, :meth:`create`, :func:`merge` or
+    :func:`from_images`.
 
     Close it with :meth:`close` or a ``with`` block; it is also freed when
     garbage-collected.
     """
 
-    __slots__ = ("_doc", "_lock", "__weakref__")
+    __slots__ = ("_doc", "_lock", "_renders", "__weakref__")
 
     def __init__(self, handle: int):
         # Internal: wraps a QuireDoc * the library made.
         self._doc = _lib.Doc(handle)
         self._lock = threading.Lock()
+        self._renders = 0
 
     @classmethod
     def create(cls) -> Document:
@@ -1066,6 +1115,84 @@ class Document:
         with _locked([self, source]):
             _check(lib.quire_insert_pages(self._handle(), at, source._handle(), arr, n, spec))
 
+    def set_page_box(self, pages: Pages, box: str, rect: Sequence[float] | None) -> None:
+        """Set one of the five page boxes (``"media"``, ``"crop"``,
+        ``"bleed"``, ``"trim"`` or ``"art"``) on ``pages`` (1-based) to
+        ``rect`` (``[x0, y0, x1, y1]`` in default user space), or remove it
+        when ``rect`` is ``None`` (not allowed for ``"media"``) (D121)."""
+        if box not in _lib.BOX_KINDS:
+            raise _invalid('box must be "media", "crop", "bleed", "trim" or "art"')
+        if pages is None:
+            raise _invalid("no pages selected")
+        arr, n, spec = _selection(pages)
+        if rect is None:
+            r_ptr = None
+        else:
+            nums = _nums(rect, 4, "rect")
+            r_arr = (ctypes.c_double * 4)(*nums)
+            r_ptr = ctypes.byref(r_arr)
+        with self._lock:
+            _check(lib.quire_set_page_box(self._handle(), arr, n, spec, _lib.BOX_KINDS[box], r_ptr))
+
+    def resize_pages(
+        self,
+        pages: Pages,
+        *,
+        width: float | None = None,
+        height: float | None = None,
+        scale: float | None = None,
+    ) -> None:
+        """Resize ``pages`` (1-based) along with their content (D121): pass
+        ``scale`` (a positive factor) or both ``width`` and ``height`` in
+        points as shown."""
+        if pages is None:
+            raise _invalid("no pages selected")
+        if scale is not None:
+            if width is not None or height is not None:
+                raise _invalid("give width and height, or scale, not both")
+            if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+                raise _invalid("scale must be a positive number")
+            w, h, sc = 0.0, 0.0, float(scale)
+        else:
+            if width is None or height is None:
+                raise _invalid("give both width and height, or scale")
+            w, h, sc = float(width), float(height), 0.0
+        arr, n, spec = _selection(pages)
+        with self._lock:
+            _check(lib.quire_resize_pages(self._handle(), arr, n, spec, w, h, sc))
+
+    def impose(
+        self,
+        pages: Pages = None,
+        *,
+        cols: int = 2,
+        rows: int = 1,
+        width: float | None = None,
+        height: float | None = None,
+        margin: float = 0.0,
+        gap: float = 0.0,
+    ) -> Document:
+        """Impose ``pages`` (every page by default) onto ``cols`` × ``rows``
+        N-up sheets and return a new :class:`Document` (D121). Without
+        ``width`` and ``height``, each sheet is sized to fit the first page's
+        displayed size into every cell."""
+        if (width is None) != (height is None):
+            raise _invalid("give both width and height, or neither")
+        arr, n, spec = _selection(pages)
+        o = _lib.ImposeOptions()
+        lib.quire_impose_options_init(ctypes.byref(o))
+        o.cols = _u32(cols, "cols")
+        o.rows = _u32(rows, "rows")
+        if width is not None and height is not None:
+            o.sheet_width = float(width)
+            o.sheet_height = float(height)
+        o.margin = float(margin)
+        o.gap = float(gap)
+        out = _lib.Doc()
+        with self._lock:
+            _check(lib.quire_impose(self._handle(), arr, n, spec, ctypes.byref(o), ctypes.byref(out)))
+        return Document(out.value)
+
     # ---- Saving ----
 
     @staticmethod
@@ -1109,6 +1236,11 @@ class Document:
         incremental: bool = False,
         trim_vectors: bool = False,
         encrypt: dict | None = None,
+        bilevel: int | bool = False,
+        min_ssim: float | None = None,
+        min_quality: int = 30,
+        min_palette_psnr: float | None = None,
+        recompress_flate: bool = True,
     ) -> _lib.SaveOptions:
         o = _lib.SaveOptions()
         lib.quire_save_options_init(ctypes.byref(o))
@@ -1124,6 +1256,32 @@ class Document:
         o.trim_vectors = trim_vectors
         if encrypt is not None:
             o.encrypt = ctypes.pointer(self._encrypt_options(encrypt, keep))
+        if bilevel is False or bilevel is None or bilevel == 0:
+            o.bilevel_dpi = 0
+        elif isinstance(bilevel, bool) or not isinstance(bilevel, int) or bilevel < 0:
+            raise _invalid("bilevel must be False or a positive dpi integer")
+        else:
+            o.bilevel_dpi = _u32(bilevel, "bilevel")
+        if min_ssim is not None:
+            if isinstance(min_ssim, bool) or not isinstance(min_ssim, (int, float)) or not (0.0 < min_ssim <= 1.0):
+                raise _invalid("min_ssim must be in (0, 1]")
+            o.min_ssim = max(1, min(1000, round(min_ssim * 1000)))
+        o.min_quality = _u8(min_quality, "min_quality")
+        if min_palette_psnr is not None:
+            if (
+                isinstance(min_palette_psnr, bool)
+                or not isinstance(min_palette_psnr, (int, float))
+                or not math.isfinite(min_palette_psnr)
+                or min_palette_psnr <= 0.0
+            ):
+                raise _invalid("min_palette_psnr must be a positive number (dB)")
+            tenths = round(min_palette_psnr * 10)
+            if not 1 <= tenths <= 0xFFFF:
+                raise _invalid("min_palette_psnr is out of range")
+            o.min_palette_psnr = tenths
+        if not isinstance(recompress_flate, bool):
+            raise _invalid("recompress_flate must be a bool")
+        o.recompress_flate = recompress_flate
         return o
 
     def save(self, **options: Any) -> bytes:
@@ -1193,6 +1351,21 @@ class Document:
             _check(lib.quire_render_page(self._handle(), page, ctypes.byref(o), ctypes.byref(pm)))
         samples = _take(pm.pixels)
         return Pixmap(pm.width, pm.height, pm.stride, pm.channels, format, samples)
+
+    def render_page_view(self, page: int, **options: object) -> PixmapView:
+        """Render page ``page`` without copying the pixels out of engine
+        memory (D159): returns a :class:`PixmapView` whose ``data`` is a
+        :class:`memoryview` valid until the next ``render_page_view`` on this
+        document or :meth:`close`. Options as for :meth:`render`."""
+        kw = _render_kwargs(options)
+        fmt = kw.get("format", "rgba")
+        o = self._render_options(**kw)
+        pv = _lib.PixmapView()
+        with self._lock:
+            self._renders += 1
+            gen = self._renders
+            _check(lib.quire_render_page_view(self._handle(), page, ctypes.byref(o), ctypes.byref(pv)))
+        return PixmapView(self, gen, pv.data, pv.len, pv.width, pv.height, pv.stride, pv.channels, fmt)
 
     def render_png(self, page: int, **options: object) -> bytes:
         """Render page ``page`` as a PNG file; options as for :meth:`render`."""
@@ -1334,6 +1507,62 @@ def open(
             setattr(o, k, v)
     out = _lib.Doc()
     _check(lib.quire_open_with(data, len(data), ctypes.byref(o), ctypes.byref(out)))
+    return Document(out.value)
+
+
+def from_images(
+    images: Sequence[bytes | bytearray | memoryview | str | os.PathLike],
+    *,
+    width: float | None = None,
+    height: float | None = None,
+    margin: float = 0.0,
+    dpi: float = 72.0,
+    strict: bool = False,
+    limits: dict[str, int] | None = None,
+) -> Document:
+    """Build a new PDF with one page per image (JPEG, PNG, WebP, GIF, BMP,
+    TIFF) from bytes or paths (D27). Without ``width`` and ``height``, each
+    page is sized to its image using its metadata or ``dpi``."""
+    if not images:
+        raise _invalid("no images")
+    if (width is None) != (height is None):
+        raise _invalid("give both width and height, or neither")
+    raws: list[bytes] = []
+    bufs: list[Any] = []
+    items: list[_lib.ImageInput] = []
+    for src in images:
+        if isinstance(src, (str, os.PathLike)):
+            with builtins.open(src, "rb") as f:
+                data = f.read()
+        else:
+            data = bytes(src)
+        raws.append(data)
+        buf = ctypes.create_string_buffer(data, len(data))
+        bufs.append(buf)
+        item = _lib.ImageInput()
+        item.data = ctypes.cast(buf, ctypes.c_void_p)
+        item.len = len(data)
+        items.append(item)
+    io = _lib.ImagesOptions()
+    lib.quire_images_options_init(ctypes.byref(io))
+    if width is not None and height is not None:
+        io.page_width = float(width)
+        io.page_height = float(height)
+    io.margin = float(margin)
+    io.dpi = float(dpi)
+    oo = _lib.OpenOptions()
+    lib.quire_open_options_init(ctypes.byref(oo))
+    oo.strict = strict
+    if limits is not None:
+        _check_keys(limits, _lib.LIMITS, "limit")
+        for k, v in limits.items():
+            bits = 32 if k in ("max_nesting_depth", "max_ref_chain_depth", "max_xref_sections") else 64
+            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 1 << bits:
+                raise _invalid(f"limit {k} must be a non-negative integer below 2**{bits}")
+            setattr(oo, k, v)
+    arr = (_lib.ImageInput * len(items))(*items)
+    out = _lib.Doc()
+    _check(lib.quire_from_images(arr, len(items), ctypes.byref(io), ctypes.byref(oo), ctypes.byref(out)))
     return Document(out.value)
 
 

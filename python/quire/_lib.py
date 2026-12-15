@@ -23,6 +23,7 @@ from ctypes import (
     c_int32,
     c_size_t,
     c_uint8,
+    c_uint16,
     c_uint32,
     c_uint64,
     c_void_p,
@@ -46,6 +47,7 @@ STATUS_NAMES = {
 }
 
 PIXELS = {"rgba": 0, "rgb": 1, "gray": 2, "graya": 3}
+BOX_KINDS = {"media": 0, "crop": 1, "bleed": 2, "trim": 3, "art": 4}
 FORMATS = {"auto": 0, "pdf": 1, "cbz": 2, "cbt": 3, "image": 4}
 TEXT_FORMATS = {"text": 0, "html": 1}
 TARGET_NONE, TARGET_PAGE, TARGET_URI, TARGET_OTHER = 0, 1, 2, 3
@@ -112,6 +114,11 @@ class SaveOptions(Structure):
         ("incremental", c_bool),
         ("trim_vectors", c_bool),
         ("encrypt", POINTER(EncryptOptions)),
+        ("bilevel_dpi", c_uint32),
+        ("min_ssim", c_uint16),
+        ("min_quality", c_uint8),
+        ("min_palette_psnr", c_uint16),
+        ("recompress_flate", c_bool),
     ]
 
 
@@ -141,6 +148,43 @@ class Pixmap(Structure):
         ("height", c_uint32),
         ("stride", c_size_t),
         ("channels", c_uint32),
+    ]
+
+
+class PixmapView(Structure):
+    _fields_ = [
+        ("data", c_void_p),
+        ("len", c_size_t),
+        ("width", c_uint32),
+        ("height", c_uint32),
+        ("stride", c_size_t),
+        ("channels", c_uint32),
+    ]
+
+
+class ImposeOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("cols", c_uint32),
+        ("rows", c_uint32),
+        ("sheet_width", c_double),
+        ("sheet_height", c_double),
+        ("margin", c_double),
+        ("gap", c_double),
+    ]
+
+
+class ImageInput(Structure):
+    _fields_ = [("data", c_void_p), ("len", c_size_t)]
+
+
+class ImagesOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("page_width", c_double),
+        ("page_height", c_double),
+        ("margin", c_double),
+        ("dpi", c_double),
     ]
 
 
@@ -410,6 +454,26 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_render_page_jpeg": (Status, [Doc, c_uint32, POINTER(RenderOptions), c_uint8, POINTER(Buffer)]),
     "quire_render_page_svg": (Status, [Doc, c_uint32, c_bool, c_double, POINTER(Buffer)]),
     "quire_pages_to_pdf": (Status, [Doc, POINTER(c_uint32), c_size_t, c_bool, c_double, POINTER(Doc)]),
+    # Slice 4a
+    "quire_render_page_view": (Status, [Doc, c_uint32, POINTER(RenderOptions), POINTER(PixmapView)]),
+    "quire_set_page_box": (
+        Status,
+        [Doc, POINTER(c_uint32), c_size_t, c_char_p, c_uint32, POINTER(c_double * 4)],
+    ),
+    "quire_resize_pages": (
+        Status,
+        [Doc, POINTER(c_uint32), c_size_t, c_char_p, c_double, c_double, c_double],
+    ),
+    "quire_impose_options_init": (None, [POINTER(ImposeOptions)]),
+    "quire_impose": (
+        Status,
+        [Doc, POINTER(c_uint32), c_size_t, c_char_p, POINTER(ImposeOptions), POINTER(Doc)],
+    ),
+    "quire_images_options_init": (None, [POINTER(ImagesOptions)]),
+    "quire_from_images": (
+        Status,
+        [POINTER(ImageInput), c_size_t, POINTER(ImagesOptions), POINTER(OpenOptions), POINTER(Doc)],
+    ),
 }
 
 # ---- Loading ----
@@ -456,6 +520,9 @@ def _load() -> ctypes.CDLL:
         (OpenOptions, lib.quire_open_options_init),
         (TextOptions, lib.quire_text_options_init),
         (EncryptOptions, lib.quire_encrypt_options_init),
+        (MergeOptions, lib.quire_merge_options_init),
+        (ImposeOptions, lib.quire_impose_options_init),
+        (ImagesOptions, lib.quire_images_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))

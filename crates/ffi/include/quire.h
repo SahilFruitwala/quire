@@ -233,6 +233,17 @@
 // A single image file (a TIFF may hold several pages).
 #define QUIRE_FORMAT_IMAGE 4
 
+// `quire_set_page_box` box kinds (ISO 32000-1 §14.11.2).
+#define QUIRE_BOX_MEDIA 0
+
+#define QUIRE_BOX_CROP 1
+
+#define QUIRE_BOX_BLEED 2
+
+#define QUIRE_BOX_TRIM 3
+
+#define QUIRE_BOX_ART 4
+
 // `QuireTextOptions::format`: plain text, each line followed by a
 // newline and a blank line after each block.
 #define QUIRE_TEXT_PLAIN 0
@@ -343,6 +354,24 @@ typedef struct QuireSaveOptions {
   // filled by `quire_encrypt_options_init`. Not with `incremental`.
   // (Added in slice 3, D156.)
   const struct QuireEncryptOptions *encrypt;
+  // With `image_quality`: store black-and-white scans as 1-bit CCITT G4
+  // at no more than this dpi; 0 = off (the default). (Added in slice 4.)
+  uint32_t bilevel_dpi;
+  // With `image_quality`: pick each JPEG's quality from `min_quality` up
+  // to `image_quality` by SSIM, in thousandths (1–1000, e.g. 955 = 0.955);
+  // 0 = off (the default). (Added in slice 4.)
+  uint16_t min_ssim;
+  // With `min_ssim`: lowest JPEG quality the search may pick, 1–100
+  // (capped at `image_quality`). Default 30. (Added in slice 4.)
+  uint8_t min_quality;
+  // With `image_quality`: offer colour images a 256-colour palette when
+  // PSNR is at least this many tenths of a dB (e.g. 400 = 40.0 dB);
+  // 0 = off (the default). (Added in slice 4.)
+  uint16_t min_palette_psnr;
+  // With `compress_level`: recompress streams that are already
+  // Flate-encoded. Default true; false keeps existing Flate streams as
+  // they are. (Added in slice 4.)
+  bool recompress_flate;
 } QuireSaveOptions;
 
 // What `quire_save_to_target` did.
@@ -397,6 +426,22 @@ typedef struct QuirePixmap {
   // Bytes per pixel: 4, 3, 1 or 2 for the `QUIRE_PIXELS_*` formats.
   uint32_t channels;
 } QuirePixmap;
+
+// A borrowed view of a rendered page in the document's pixel buffer (D159).
+// Valid until the next `quire_render_page_view` call on the same document
+// or `quire_free(doc)`. Do not free `data`.
+typedef struct QuirePixmapView {
+  // Rows top to bottom, `stride` bytes each; borrowed from `doc`.
+  const uint8_t *data;
+  // Byte length of `data`.
+  size_t len;
+  uint32_t width;
+  uint32_t height;
+  // Bytes per row.
+  size_t stride;
+  // Bytes per pixel: 4, 3, 1 or 2 for the `QUIRE_PIXELS_*` formats.
+  uint32_t channels;
+} QuirePixmapView;
 
 // A markup annotation for `quire_add_annotation` and
 // `quire_update_annotation`, as the JS `AnnotationSpec`. Coordinates are
@@ -622,6 +667,29 @@ typedef struct QuireOpenOptions {
   uint64_t max_warnings_per_code;
 } QuireOpenOptions;
 
+// Options for `quire_from_images`. Fill with `quire_images_options_init`,
+// then set fields.
+typedef struct QuireImagesOptions {
+  // `sizeof(QuireImagesOptions)`, set by `quire_images_options_init`.
+  size_t struct_size;
+  // Paper width and height in points; both 0 sizes each page to its
+  // image (D27). Default 0, 0.
+  double page_width;
+  double page_height;
+  // Margin in points when fitting images onto a fixed page size.
+  // Default 0.
+  double margin;
+  // Default resolution (dpi) when an image has no resolution metadata.
+  // Default 72.
+  double dpi;
+} QuireImagesOptions;
+
+// One image passed to `quire_from_images`.
+typedef struct QuireImageInput {
+  const uint8_t *data;
+  size_t len;
+} QuireImageInput;
+
 // One input of `quire_merge_with`.
 typedef struct QuireMergeInput {
   // The document to take pages from.
@@ -653,6 +721,25 @@ typedef struct QuireMergeOptions {
   // warning is issued (D190). Default false: the tree is kept.
   bool drop_structure_tree;
 } QuireMergeOptions;
+
+// Options for `quire_impose`. Fill with `quire_impose_options_init`, then
+// set fields.
+typedef struct QuireImposeOptions {
+  // `sizeof(QuireImposeOptions)`, set by `quire_impose_options_init`.
+  size_t struct_size;
+  // Pages across each sheet, 1–16. Default 2.
+  uint32_t cols;
+  // Pages down each sheet, 1–16. Default 1.
+  uint32_t rows;
+  // Sheet width and height in points; both 0 fits the first page's
+  // displayed size into every cell. Default 0, 0.
+  double sheet_width;
+  double sheet_height;
+  // Margin around the cells, in points. Default 0.
+  double margin;
+  // Gap between cells, in points. Default 0.
+  double gap;
+} QuireImposeOptions;
 
 // Options for `quire_page_text_with` and `quire_page_text_json`. Fill
 // with `quire_text_options_init`, then set fields.
@@ -863,6 +950,19 @@ enum QuireStatus quire_render_page(const struct QuireDoc *doc,
                                    uint32_t page,
                                    const struct QuireRenderOptions *opts,
                                    struct QuirePixmap *out);
+
+// Render page `page` into the document's reusable pixel buffer without
+// allocating a new output buffer (D159). `*out` borrows those pixels until
+// the next `quire_render_page_view` call on `doc` or `quire_free(doc)`.
+// `opts` may be NULL for the defaults.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_render_options_init`; `out` is valid for writes.
+enum QuireStatus quire_render_page_view(const struct QuireDoc *doc,
+                                        uint32_t page,
+                                        const struct QuireRenderOptions *opts,
+                                        struct QuirePixmapView *out);
 
 // Render page `page` as a PNG file into `*out`. Options as for
 // `quire_render_page`.
@@ -1262,6 +1362,27 @@ enum QuireStatus quire_open_with(const uint8_t *data,
                                  const struct QuireOpenOptions *opts,
                                  struct QuireDoc **out);
 
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_images_options_init(struct QuireImagesOptions *opts);
+
+// Build a new PDF with one page per image from `images[0..count]` (JPEG,
+// PNG, WebP, GIF, BMP, TIFF) (D27). `opts` and `open_opts` may be NULL for
+// the defaults. On success `*out` is a new handle.
+//
+// # Safety
+// `images` is valid for `count` structs, each with `data` valid for `len`
+// bytes; `opts` is NULL or filled by `quire_images_options_init`;
+// `open_opts` is NULL or filled by `quire_open_options_init`; `out` is
+// valid for writes.
+enum QuireStatus quire_from_images(const struct QuireImageInput *images,
+                                   size_t count,
+                                   const struct QuireImagesOptions *opts,
+                                   const struct QuireOpenOptions *open_opts,
+                                   struct QuireDoc **out);
+
 // Merge the selected pages of `inputs[0..count]`, in order, into a new
 // document (D16); with `bookmarks`, one outline item per input (D58),
 // titled by its `title`. The inputs are unchanged; one document may be
@@ -1326,6 +1447,59 @@ enum QuireStatus quire_insert_pages(struct QuireDoc *doc,
                                     const uint32_t *pages,
                                     size_t count,
                                     const char *spec);
+
+// Set or remove one of the five page boxes on the selected pages (`count`
+// 1-based page numbers at `pages`, or `spec` range string) (D121). `rect`
+// is `[x0, y0, x1, y1]` in default user space, or NULL to remove the box
+// (not allowed for `QUIRE_BOX_MEDIA`).
+//
+// # Safety
+// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+// `spec` is NULL or a NUL-terminated string; `rect` is NULL or valid for 4
+// doubles.
+enum QuireStatus quire_set_page_box(struct QuireDoc *doc,
+                                    const uint32_t *pages,
+                                    size_t count,
+                                    const char *spec,
+                                    uint32_t box_kind,
+                                    const double (*rect)[4]);
+
+// Resize the selected pages (`count` 1-based page numbers at `pages`, or
+// `spec` range string) along with their content (D121): by `scale` when
+// `scale > 0`, otherwise to `width` × `height` points as shown.
+//
+// # Safety
+// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+// `spec` is NULL or a NUL-terminated string.
+enum QuireStatus quire_resize_pages(struct QuireDoc *doc,
+                                    const uint32_t *pages,
+                                    size_t count,
+                                    const char *spec,
+                                    double width,
+                                    double height,
+                                    double scale);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_impose_options_init(struct QuireImposeOptions *opts);
+
+// Impose the selected pages of `src` (`count` 1-based page numbers at
+// `pages`, or `spec` range string, or every page with neither) onto N-up
+// sheets into a new document `*out` (D121). `opts` may be NULL for the
+// defaults (2×1, sheet fitted to the first page).
+//
+// # Safety
+// `src` is a live handle; `pages` is NULL or valid for `count` values;
+// `spec` is NULL or a NUL-terminated string; `opts` is NULL or a struct
+// filled by `quire_impose_options_init`; `out` is valid for writes.
+enum QuireStatus quire_impose(const struct QuireDoc *src,
+                              const uint32_t *pages,
+                              size_t count,
+                              const char *spec,
+                              const struct QuireImposeOptions *opts,
+                              struct QuireDoc **out);
 
 // Fill `opts` with the defaults and its `struct_size`.
 //
