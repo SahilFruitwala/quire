@@ -1070,13 +1070,13 @@ impl Document {
     /// Replace a page's content with `ops`, as one new stream (Flate
     /// encoded on save). The old streams are left to garbage collection.
     pub fn set_page_ops(&mut self, page: ObjId, ops: &[Op]) -> Result<()> {
-        let stream = Object::Stream(Stream {
+        let stream = Object::Stream(Box::new(Stream {
             dict: Dict::new(),
             data: StreamData::Owned {
                 bytes: write(ops),
                 encoded: false,
             },
-        });
+        }));
         let mut dict = match self.get(page)? {
             Object::Dict(d) => d.clone(),
             _ => {

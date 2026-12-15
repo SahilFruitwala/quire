@@ -198,13 +198,13 @@ impl Document {
         }
         dict.insert(Name::from("Type"), Object::Name(Name::from("Metadata")));
         dict.insert(Name::from("Subtype"), Object::Name(Name::from("XML")));
-        let stream = Object::Stream(Stream {
+        let stream = Object::Stream(Box::new(Stream {
             dict,
             data: StreamData::Owned {
                 bytes: packet.into_bytes(),
                 encoded: false,
             },
-        });
+        }));
         match o.as_ref_id() {
             Some(id) => self.set(id, stream),
             None => {
@@ -735,13 +735,13 @@ mod tests {
             ..Metadata::default()
         });
         let id = doc
-            .add(Object::Stream(Stream {
+            .add(Object::Stream(Box::new(Stream {
                 dict: Dict::new(),
                 data: StreamData::Owned {
                     bytes: packet.into_bytes(),
                     encoded: false,
                 },
-            }))
+            })))
             .unwrap();
         let root = doc.xref().root().unwrap();
         let mut cat = doc.catalog().unwrap().clone();

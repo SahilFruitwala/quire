@@ -765,13 +765,13 @@ fn num(v: f64) -> String {
 }
 
 pub(crate) fn stream(dict: Dict, bytes: Vec<u8>) -> Object {
-    Object::Stream(Stream {
+    Object::Stream(Box::new(Stream {
         dict,
         data: StreamData::Owned {
             bytes,
             encoded: true,
         },
-    })
+    }))
 }
 
 pub(crate) fn page(out: &mut Document, img: Image, opts: &ImagesOptions) -> Result<(ObjId, Dict)> {
@@ -835,13 +835,13 @@ pub(crate) fn page(out: &mut Document, img: Image, opts: &ImagesOptions) -> Resu
         dict.insert(Name::from("SMask"), Object::Ref(s));
     }
     let im = out.add(stream(dict, img.data))?;
-    let contents = out.add(Object::Stream(Stream {
+    let contents = out.add(Object::Stream(Box::new(Stream {
         dict: Dict::new(),
         data: StreamData::Owned {
             bytes: content.into_bytes(),
             encoded: false,
         },
-    }))?;
+    })))?;
     let mut xobj = Dict::new();
     xobj.insert(Name::from("Im0"), Object::Ref(im));
     let mut res = Dict::new();

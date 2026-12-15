@@ -198,13 +198,13 @@ fn id_keeps_first_element_and_hashes_second() {
 fn edits_and_new_streams_are_written() {
     let mut doc = open(corpus("classic.pdf"));
     let content = doc
-        .add(Object::Stream(quire_pdf::Stream {
+        .add(Object::Stream(Box::new(quire_pdf::Stream {
             dict: quire_pdf::Dict::new(),
             data: StreamData::Owned {
                 bytes: b"BT ET".repeat(50),
                 encoded: false,
             },
-        }))
+        })))
         .unwrap();
     let root = doc.xref().root().unwrap();
     let mut cat = doc.get(root).unwrap().as_dict().unwrap().clone();

@@ -909,7 +909,7 @@ impl<'s> Copier<'s> {
                 Object::Array(c)
             }
             Object::Dict(d) => Object::Dict(self.copy_dict(d, out)?),
-            Object::Stream(s) => Object::Stream(self.copy_stream(s, out)?),
+            Object::Stream(s) => Object::Stream(Box::new(self.copy_stream(s, out)?)),
             other => other.clone(),
         })
     }

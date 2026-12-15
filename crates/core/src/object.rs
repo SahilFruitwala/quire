@@ -282,7 +282,7 @@ pub enum Object {
     String(PdfString),
     Array(Vec<Object>),
     Dict(Dict),
-    Stream(Stream),
+    Stream(Box<Stream>),
     Ref(ObjId),
 }
 
@@ -314,5 +314,23 @@ impl Object {
             Object::Ref(id) => Some(*id),
             _ => None,
         }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Object>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<Object>() == 24);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_size_stays_compact() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Object>(), 32);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<Object>(), 24);
     }
 }

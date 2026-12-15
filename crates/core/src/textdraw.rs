@@ -530,7 +530,7 @@ impl Document {
             .ok_or_else(|| Error::new(ErrorKind::Internal, "font subsetting failed"))?;
         let base = format!("{}+{}", tag(&e.order), e.name);
 
-        let file = Object::Stream(Stream {
+        let file = Object::Stream(Box::new(Stream {
             dict: Dict::of(vec![
                 ("Length1", Object::Integer(program.len() as i64)),
                 ("Filter", name("FlateDecode")),
@@ -539,7 +539,7 @@ impl Document {
                 bytes: crate::flate::deflate_zlib(&program),
                 encoded: true,
             },
-        });
+        }));
 
         let head = font.table(b"head").unwrap_or(&[]);
         let hhea = font.table(b"hhea").unwrap_or(&[]);
@@ -613,13 +613,13 @@ impl Document {
         ]);
 
         let cmap = to_unicode(&e.text);
-        let tu = Object::Stream(Stream {
+        let tu = Object::Stream(Box::new(Stream {
             dict: Dict::of(vec![("Filter", name("FlateDecode"))]),
             data: StreamData::Owned {
                 bytes: crate::flate::deflate_zlib(&cmap),
                 encoded: true,
             },
-        });
+        }));
 
         self.set(e.file, file);
         self.set(e.descriptor, Object::Dict(desc));

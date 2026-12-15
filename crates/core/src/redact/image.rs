@@ -419,7 +419,7 @@ fn icc_space(profile: &[u8], n: usize) -> Option<(Object, Stream)> {
     };
     let cs = Object::Array(vec![
         Object::Name(Name::from("ICCBased")),
-        Object::Stream(st.clone()),
+        Object::Stream(Box::new(st.clone())),
     ]);
     Some((cs, st))
 }
@@ -899,7 +899,7 @@ pub(crate) fn image_pass(
             }
             Some(Change::Draw(mut img, smask, icc)) => {
                 if let Some(p) = icc {
-                    let pid = doc.add(Object::Stream(p))?;
+                    let pid = doc.add(Object::Stream(Box::new(p)))?;
                     img.dict.insert(
                         Name::from("ColorSpace"),
                         Object::Array(vec![Object::Name(Name::from("ICCBased")), Object::Ref(pid)]),
@@ -907,16 +907,16 @@ pub(crate) fn image_pass(
                 }
                 match smask {
                     Some(Cover::Soft(sm)) => {
-                        let sid = doc.add(Object::Stream(sm))?;
+                        let sid = doc.add(Object::Stream(Box::new(sm)))?;
                         img.dict.insert(Name::from("SMask"), Object::Ref(sid));
                     }
                     Some(Cover::Stencil(sm)) => {
-                        let sid = doc.add(Object::Stream(sm))?;
+                        let sid = doc.add(Object::Stream(Box::new(sm)))?;
                         img.dict.insert(Name::from("Mask"), Object::Ref(sid));
                     }
                     None => {}
                 }
-                let id = doc.add(Object::Stream(img))?;
+                let id = doc.add(Object::Stream(Box::new(img)))?;
                 let name = add_xobject(doc, &mut t.res, id);
                 report.painted = report.painted.saturating_add(1);
                 out.push(Op::new(b"Do", vec![Object::Name(name)]));

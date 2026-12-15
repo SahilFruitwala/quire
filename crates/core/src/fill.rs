@@ -553,7 +553,7 @@ impl Document {
                 }
             }
         }
-        let ap = self.add(Object::Stream(stream))?;
+        let ap = self.add(Object::Stream(Box::new(stream)))?;
         self.update(widget, |d| {
             let mut apd = Dict::new();
             apd.insert(Name::from("N"), Object::Ref(ap));
