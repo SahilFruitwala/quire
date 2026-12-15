@@ -34,10 +34,10 @@ pub struct PageTree {
     /// The pages were found by scanning objects, not by walking the
     /// catalog's `/Pages`; a save must build a new page tree.
     pub recovered: bool,
-    /// Each walked node with the kids a written tree keeps, in order: nodes
-    /// and leaves whose `/Type` is `/Page` or missing. A node precedes its
-    /// descendants. Entries that are missing, repeated or of another type
-    /// are left out, so a save can write a valid tree.
+    /// Each walked node with the kids a written tree keeps, in order: every
+    /// walked node and every leaf counted in `pages`. A node precedes its
+    /// descendants. Entries that are non-references, missing, or repeated
+    /// are left out, so a save can write a valid tree with the same pages.
     pub(crate) branches: Vec<(ObjId, Vec<ObjId>)>,
 }
 
@@ -161,15 +161,12 @@ impl Document {
             let ty = dict.get(b"Type").and_then(Object::as_name);
             let is_node =
                 ty == Some(b"Pages") || (ty != Some(b"Page") && dict.get(b"Kids").is_some());
-            let leaf_type = ty.is_none() || ty == Some(b"Page");
             let mut here = None;
             if is_node {
                 here = Some(tree.branches.len());
                 tree.branches.push((id, Vec::new()));
             }
-            if (is_node || leaf_type)
-                && let Some(branch) = parent.and_then(|p| tree.branches.get_mut(p))
-            {
+            if let Some(branch) = parent.and_then(|p| tree.branches.get_mut(p)) {
                 branch.1.push(id);
             }
             if is_node {
@@ -248,7 +245,10 @@ impl TreeRepair {
             out.insert(Name::from("Count"), count_object(*count));
         } else if self.leaves.contains(&id) {
             out.insert(Name::from("Type"), Object::Name(Name::from("Page")));
-        } else if let Some((_, new, _)) = &self.root {
+        }
+        if let Some((cat, new, _)) = &self.root
+            && *cat == id
+        {
             out.insert(Name::from("Pages"), Object::Ref(*new));
         }
         (out != *dict).then_some(out)
@@ -279,10 +279,11 @@ fn count_object(n: usize) -> Object {
 
 impl Document {
     /// What a save must change for `tree` to be written as a valid page
-    /// tree (see [`TreeRepair`]). A kid that is not a page or node is
-    /// dropped, `/Count` is the number of pages written, and a tree with no
-    /// usable root (a missing, direct or non-node `/Pages`) gets a new
-    /// one, empty unless the old root was itself a page.
+    /// tree (see [`TreeRepair`]). Every walked leaf is kept and labelled
+    /// `/Type /Page` (non-reference and repeated kids are already skipped
+    /// by the walk), `/Count` is the number of pages written, and a tree
+    /// with no usable root (a missing, direct or non-node `/Pages`) gets a
+    /// new one, empty unless the old root was itself a page.
     pub(crate) fn page_tree_repair(&self, tree: &PageTree) -> Result<TreeRepair> {
         let mut r = TreeRepair::default();
         // Pages beneath each node. A node precedes its descendants, so
@@ -320,15 +321,6 @@ impl Document {
             // The old root, when it is the one page.
             let kids: Vec<ObjId> = pages
                 .filter(|p| matches!(&tree.pages[..], [only] if only.id == *p))
-                .filter(|p| {
-                    let ty = self.get(*p).ok().and_then(Object::as_dict);
-                    ty.is_some_and(|d| {
-                        matches!(
-                            d.get(b"Type").and_then(Object::as_name),
-                            None | Some(b"Page")
-                        )
-                    })
-                })
                 .into_iter()
                 .collect();
             r.leaves.extend(kids.iter().copied());

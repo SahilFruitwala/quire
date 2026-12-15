@@ -826,6 +826,11 @@ fn checked_tree(doc: &Document) -> i64 {
 /// Saves `data` in each form and checks the output's tree has `pages`
 /// pages (and that Quire reads the same number back).
 fn assert_valid_tree(name: &str, data: Vec<u8>, pages: i64) {
+    assert_eq!(
+        open(data.clone()).pages().unwrap().len() as i64,
+        pages,
+        "{name}: opened page count"
+    );
     for opts in each_form() {
         let out = open(data.clone()).save(&opts).unwrap();
         let doc = strict(out);
@@ -860,7 +865,36 @@ fn damaged_pages_node_is_written_with_a_count_and_typed_kids() {
 }
 
 #[test]
-fn kids_that_are_not_pages_are_dropped() {
+fn damaged_page_type_is_kept_and_relabelled() {
+    // Regression: a page whose /Type is damaged (e.g. /Pag) is counted when
+    // opening and must not be dropped on full save.
+    assert_valid_tree(
+        "damaged /Type /Pag",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+            "<</Type /Pag /Parent 2 0 R /MediaBox [0 0 100 100]>>",
+        ]),
+        2,
+    );
+    assert_valid_tree(
+        "root leaf with damaged /Type /Pag",
+        build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pag /MediaBox [0 0 100 100]>>",
+        ]),
+        1,
+    );
+    assert_valid_tree(
+        "catalog /Pages pointing to itself",
+        build(&["<</Type /Catalog /Pages 1 0 R>>"]),
+        1,
+    );
+}
+
+#[test]
+fn non_ref_and_repeated_kids_are_dropped_and_dict_kids_relabelled() {
     let data = build(&[
         "<</Type /Catalog /Pages 2 0 R>>",
         "<</Type /Pages /Kids [3 0 R 4 0 R 3 0 R 12 /Foo (x) 5 0 R] /Count 99>>",
@@ -868,20 +902,20 @@ fn kids_that_are_not_pages_are_dropped() {
         "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
         "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
     ]);
-    assert_valid_tree("font and repeated kids", data, 2);
+    assert_valid_tree("font and repeated kids", data, 3);
     // A nested node: counts at every level.
     assert_valid_tree(
         "nested",
         build(&[
             "<</Type /Catalog /Pages 2 0 R>>",
             "<</Type /Pages /Kids [3 0 R 6 0 R] /Count 1>>",
-            "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R 7 0 R] /Count 5>>",
+            "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R 7 0 R 12] /Count 5>>",
             "<</Type /Page /Parent 3 0 R /MediaBox [0 0 100 100]>>",
             "<</Type /Page /Parent 3 0 R /MediaBox [0 0 100 100]>>",
             "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]>>",
             "<</Type /Font>>",
         ]),
-        3,
+        4,
     );
 }
 
@@ -901,11 +935,10 @@ fn tree_without_pages_is_written_empty() {
         0,
     );
     assert_valid_tree(
-        "only a non-page kid",
+        "only non-ref kids",
         build(&[
             "<</Type /Catalog /Pages 2 0 R>>",
-            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
-            "<</Type /Font>>",
+            "<</Type /Pages /Kids [12 /Foo (x)] /Count 1>>",
         ]),
         0,
     );

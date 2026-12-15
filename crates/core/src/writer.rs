@@ -322,6 +322,9 @@ impl Document {
                     {
                         dict.insert(Name::from("Resources"), res.clone());
                     }
+                    if let Some(patched) = repair.patch(id, &dict) {
+                        dict = patched;
+                    }
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
