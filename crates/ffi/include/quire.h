@@ -1455,6 +1455,105 @@ enum QuireStatus quire_set_page_labels(struct QuireDoc *doc,
                                        const struct QuirePageLabelRange *ranges,
                                        size_t count);
 
+// Read indirect object `num generation` in `quire_pdf::wire` binary form
+// into `*out` (references are not followed).
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_object_wire(const struct QuireDoc *doc,
+                                   uint32_t num,
+                                   uint32_t generation,
+                                   struct QuireBuffer *out);
+
+// Read the trailer dictionary in `quire_pdf::wire` binary form into `*out`.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_trailer_wire(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Every existing object id, packed as little-endian `(u32 num, u32 gen)`
+// pairs (8 bytes per object) into `*out`.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_object_refs(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Page `page` (1-based)'s indirect object reference into `*out_num` and
+// `*out_gen`.
+//
+// # Safety
+// `doc` is a live handle; `out_num` and `out_gen` are valid for writes.
+enum QuireStatus quire_page_ref(const struct QuireDoc *doc,
+                                uint32_t page,
+                                uint32_t *out_num,
+                                uint32_t *out_gen);
+
+// Replace existing object `num generation` with the `quire_pdf::wire`
+// value at `value[0..len]`.
+//
+// # Safety
+// `doc` is a live handle; `value` is valid for `len` bytes.
+enum QuireStatus quire_set_object_wire(struct QuireDoc *doc,
+                                       uint32_t num,
+                                       uint32_t generation,
+                                       const uint8_t *value,
+                                       size_t len);
+
+// Add a new indirect object (generation 0) from the `quire_pdf::wire`
+// value at `value[0..len]`; writes its object number into `*out_num`.
+//
+// # Safety
+// `doc` is a live handle; `value` is valid for `len` bytes; `out_num` is
+// valid for writes.
+enum QuireStatus quire_add_object_wire(struct QuireDoc *doc,
+                                       const uint8_t *value,
+                                       size_t len,
+                                       uint32_t *out_num);
+
+// Read stream `num generation`'s bytes into `*out`: decoded (filters
+// undone) when `decoded` is true, else raw as stored.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_stream_data(const struct QuireDoc *doc,
+                                   uint32_t num,
+                                   uint32_t generation,
+                                   bool decoded,
+                                   struct QuireBuffer *out);
+
+// Replace (`num > 0`) or add (`num == 0`) a stream whose dictionary is
+// encoded in `quire_pdf::wire` form at `dict[0..dict_len]`. When
+// `has_data` is false, an existing stream keeps its data. When `encode`
+// is true, `data` is decoded bytes to be Flate-encoded on save (and the
+// dictionary must not set `/Filter` or `/DecodeParms`). Writes the
+// stream's object number into `*out_num`.
+//
+// # Safety
+// `doc` is a live handle; `dict` is valid for `dict_len` bytes; when
+// `has_data` is true, `data` is valid for `data_len` bytes; `out_num` is
+// valid for writes.
+enum QuireStatus quire_set_stream_wire(struct QuireDoc *doc,
+                                       uint32_t num,
+                                       uint32_t generation,
+                                       const uint8_t *dict,
+                                       size_t dict_len,
+                                       const uint8_t *data,
+                                       size_t data_len,
+                                       bool has_data,
+                                       bool encode,
+                                       uint32_t *out_num);
+
+// Set or remove (`len == 0`) a caller-owned trailer entry: `"Root"`
+// (reference), `"Info"` (reference) or `"ID"` (array of two strings).
+//
+// # Safety
+// `doc` is a live handle; `key` is a NUL-terminated UTF-8 string; `value`
+// is NULL (when `len == 0`) or valid for `len` bytes.
+enum QuireStatus quire_set_trailer_entry(struct QuireDoc *doc,
+                                         const char *key,
+                                         const uint8_t *value,
+                                         size_t len);
+
 // Fill `opts` with the defaults (the engine's limits included) and its
 // `struct_size`.
 //

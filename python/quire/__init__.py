@@ -27,16 +27,22 @@ import datetime
 import json
 import math
 import os
+import struct
 import threading
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence, Union
 
-from . import _lib
+from . import _lib, _wire
 from ._lib import lib
+from ._wire import PdfName, PdfRef, PdfStream, PdfString
 
 __all__ = [
     "Document",
     "Drawing",
+    "PdfName",
+    "PdfRef",
+    "PdfStream",
+    "PdfString",
     "Pixmap",
     "PixmapView",
     "PreparedSignature",
@@ -1629,6 +1635,112 @@ class Document:
             if timestamp_callback is not None:
                 ts_resp = timestamp_callback(prep.timestamp_request(sig))
             return prep.finish(sig, ts_resp)
+
+    # ---- Low-level object API (D143) ----
+
+    @staticmethod
+    def _unpack_ref(ref: PdfRef | tuple[int, int] | int) -> tuple[int, int]:
+        if isinstance(ref, PdfRef):
+            return _u32(ref.num, "num"), _u32(ref.generation, "generation")
+        if isinstance(ref, tuple) and len(ref) == 2:
+            return _u32(ref[0], "num"), _u32(ref[1], "generation")
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            return _u32(ref, "num"), 0
+        raise _invalid("ref must be a PdfRef, (num, gen) tuple or object number")
+
+    def object(self, ref: PdfRef | tuple[int, int] | int) -> Any:
+        """Read indirect object ``ref`` without following references (D143)."""
+        num, gen = self._unpack_ref(ref)
+        raw = self._buffer(lib.quire_object_wire, num, gen)
+        return _wire.decode(raw)
+
+    @property
+    def trailer(self) -> dict[str, Any]:
+        """The trailer dictionary (D143)."""
+        raw = self._buffer(lib.quire_trailer_wire)
+        return _wire.decode(raw)
+
+    @property
+    def object_refs(self) -> list[PdfRef]:
+        """Every existing indirect object reference in the document (D143)."""
+        raw = self._buffer(lib.quire_object_refs)
+        return [PdfRef(n, g) for n, g in struct.iter_unpack("<II", raw)]
+
+    def page_ref(self, page: int) -> PdfRef:
+        """Page ``page`` (1-based)'s indirect object reference (D143)."""
+        num, gen = ctypes.c_uint32(), ctypes.c_uint32()
+        with self._lock:
+            _check(lib.quire_page_ref(self._handle(), _u32(page, "page"), ctypes.byref(num), ctypes.byref(gen)))
+        return PdfRef(num.value, gen.value)
+
+    def set_object(self, ref: PdfRef | tuple[int, int] | int, value: Any) -> None:
+        """Replace existing indirect object ``ref`` with ``value`` (D143)."""
+        num, gen = self._unpack_ref(ref)
+        encoded = _wire.encode(value)
+        with self._lock:
+            _check(lib.quire_set_object_wire(self._handle(), num, gen, encoded, len(encoded)))
+
+    def add_object(self, value: Any) -> PdfRef:
+        """Add a new indirect object (generation 0) and return its :class:`PdfRef` (D143)."""
+        encoded = _wire.encode(value)
+        out_num = ctypes.c_uint32()
+        with self._lock:
+            _check(lib.quire_add_object_wire(self._handle(), encoded, len(encoded), ctypes.byref(out_num)))
+        return PdfRef(out_num.value, 0)
+
+    def stream_data(self, ref: PdfRef | tuple[int, int] | int, *, decoded: bool = True) -> bytes:
+        """Stream ``ref``'s bytes: decoded (filters undone) by default, or
+        raw when ``decoded=False`` (D143)."""
+        num, gen = self._unpack_ref(ref)
+        return self._buffer(lib.quire_stream_data, num, gen, bool(decoded))
+
+    def set_stream(
+        self,
+        ref: PdfRef | tuple[int, int] | int | None,
+        dict: dict[str, Any],
+        data: bytes | bytearray | memoryview | None = None,
+        *,
+        encode: bool = False,
+    ) -> PdfRef:
+        """Replace an existing stream (``ref`` given) or add a new stream
+        (``ref=None``) (D143). Returns its :class:`PdfRef`."""
+        if not isinstance(dict, builtins.dict):
+            raise _invalid("dict must be a dict")
+        num, gen = (0, 0) if ref is None else self._unpack_ref(ref)
+        d_wire = _wire.encode(dict)
+        has_data = data is not None
+        raw = bytes(data) if has_data else b""
+        out_num = ctypes.c_uint32()
+        with self._lock:
+            _check(
+                lib.quire_set_stream_wire(
+                    self._handle(),
+                    num,
+                    gen,
+                    d_wire,
+                    len(d_wire),
+                    raw if has_data else None,
+                    len(raw),
+                    has_data,
+                    bool(encode),
+                    ctypes.byref(out_num),
+                )
+            )
+        return PdfRef(out_num.value, gen if ref is not None else 0)
+
+    def set_trailer_entry(self, key: str, value: Any | None) -> None:
+        """Set or remove (``value=None``) a caller-owned trailer entry:
+        ``"Root"``, ``"Info"`` or ``"ID"`` (D143)."""
+        encoded = b"" if value is None else _wire.encode(value)
+        with self._lock:
+            _check(
+                lib.quire_set_trailer_entry(
+                    self._handle(),
+                    _str(key, "key"),
+                    encoded if encoded else None,
+                    len(encoded),
+                )
+            )
 
     # ---- Saving ----
 

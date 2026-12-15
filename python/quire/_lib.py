@@ -574,6 +574,19 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
         [PreparedSigPtr, c_void_p, c_size_t, c_void_p, c_size_t, POINTER(Buffer)],
     ),
     "quire_signature_free": (None, [PreparedSigPtr]),
+    # Slice 4c: low-level object API (D143)
+    "quire_object_wire": (Status, [Doc, c_uint32, c_uint32, POINTER(Buffer)]),
+    "quire_trailer_wire": (Status, [Doc, POINTER(Buffer)]),
+    "quire_object_refs": (Status, [Doc, POINTER(Buffer)]),
+    "quire_page_ref": (Status, [Doc, c_uint32, POINTER(c_uint32), POINTER(c_uint32)]),
+    "quire_set_object_wire": (Status, [Doc, c_uint32, c_uint32, c_void_p, c_size_t]),
+    "quire_add_object_wire": (Status, [Doc, c_void_p, c_size_t, POINTER(c_uint32)]),
+    "quire_stream_data": (Status, [Doc, c_uint32, c_uint32, c_bool, POINTER(Buffer)]),
+    "quire_set_stream_wire": (
+        Status,
+        [Doc, c_uint32, c_uint32, c_void_p, c_size_t, c_void_p, c_size_t, c_bool, c_bool, POINTER(c_uint32)],
+    ),
+    "quire_set_trailer_entry": (Status, [Doc, c_char_p, c_void_p, c_size_t]),
 }
 
 # ---- Loading ----
