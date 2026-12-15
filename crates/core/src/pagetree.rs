@@ -223,6 +223,9 @@ pub(crate) struct TreeRepair {
     nodes: HashMap<ObjId, (Vec<ObjId>, usize)>,
     /// Page leaves to stamp with `/Type /Page`.
     leaves: HashSet<ObjId>,
+    /// Page leaves whose effective `/MediaBox` is missing or unusable, to
+    /// receive US Letter (`[0 0 612 792]`).
+    media_boxes: HashSet<ObjId>,
     /// A new root for a tree without a usable one: the catalog, the new
     /// node's id and its kids.
     root: Option<(ObjId, ObjId, Vec<ObjId>)>,
@@ -232,7 +235,11 @@ impl TreeRepair {
     /// `dict` (object `id`) as the repair writes it, or `None` if unchanged.
     pub(crate) fn patch(&self, id: ObjId, dict: &Dict) -> Option<Dict> {
         let catalog = self.root.as_ref().is_some_and(|(cat, ..)| *cat == id);
-        if !catalog && !self.nodes.contains_key(&id) && !self.leaves.contains(&id) {
+        if !catalog
+            && !self.nodes.contains_key(&id)
+            && !self.leaves.contains(&id)
+            && !self.media_boxes.contains(&id)
+        {
             return None;
         }
         let mut out = dict.clone();
@@ -245,6 +252,12 @@ impl TreeRepair {
             out.insert(Name::from("Count"), count_object(*count));
         } else if self.leaves.contains(&id) {
             out.insert(Name::from("Type"), Object::Name(Name::from("Page")));
+        }
+        if self.media_boxes.contains(&id) {
+            out.insert(
+                Name::from("MediaBox"),
+                Object::Array([0, 0, 612, 792].map(Object::Integer).to_vec()),
+            );
         }
         if let Some((cat, new, _)) = &self.root
             && *cat == id
@@ -334,6 +347,11 @@ impl Document {
                 .and_then(Object::as_dict)
                 .is_some_and(|d| d.get(b"Type").and_then(Object::as_name) != Some(b"Page"))
         });
+        for page in &tree.pages {
+            if page_box(self, page, b"MediaBox").is_none() {
+                r.media_boxes.insert(page.id);
+            }
+        }
         Ok(r)
     }
 }
