@@ -39,7 +39,9 @@ mod forms;
 mod nav;
 mod open;
 mod pages;
+mod sign;
 mod text;
+mod write;
 
 pub use annots::*;
 pub use attach::*;
@@ -47,7 +49,9 @@ pub use forms::*;
 pub use nav::*;
 pub use open::*;
 pub use pages::*;
+pub use sign::*;
 pub use text::*;
+pub use write::*;
 
 type Result<T> = std::result::Result<T, Error>;
 

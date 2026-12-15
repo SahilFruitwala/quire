@@ -501,3 +501,4 @@ fn render_cache_survives_between_renders() {
 mod slice2;
 mod slice3;
 mod slice4;
+mod slice4b;

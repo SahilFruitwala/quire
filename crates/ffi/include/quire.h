@@ -244,6 +244,13 @@
 
 #define QUIRE_BOX_ART 4
 
+// `QuireSignOptions::digest` values.
+#define QUIRE_DIGEST_SHA256 0
+
+#define QUIRE_DIGEST_SHA384 1
+
+#define QUIRE_DIGEST_SHA512 2
+
 // `QuireTextOptions::format`: plain text, each line followed by a
 // newline and a blank line after each block.
 #define QUIRE_TEXT_PLAIN 0
@@ -251,6 +258,29 @@
 // An HTML fragment with each block, line and styled span placed as on
 // the page (#127).
 #define QUIRE_TEXT_HTML 1
+
+// `quire_place_image` and `quire_drawing_image` fit modes.
+#define QUIRE_IMAGE_FIT_CONTAIN 0
+
+#define QUIRE_IMAGE_FIT_FILL 1
+
+// `quire_place_image` placement modes.
+#define QUIRE_STAMP_MODE_CONTENT 0
+
+#define QUIRE_STAMP_MODE_ANNOTATION 1
+
+// `quire_drawing_fill`, `quire_drawing_fill_stroke`, `quire_drawing_clip`
+// winding rules.
+#define QUIRE_FILL_NONZERO 0
+
+#define QUIRE_FILL_EVENODD 1
+
+// `quire_draw` modes.
+#define QUIRE_DRAW_MODE_APPEND 0
+
+#define QUIRE_DRAW_MODE_BEHIND 1
+
+#define QUIRE_DRAW_MODE_REPLACE 2
 
 // The result of a call. `QUIRE_STATUS_OK` (0) is success; the others name
 // the engine's error kinds (`ErrorKind`).
@@ -276,6 +306,15 @@ typedef enum QuireStatus {
 
 // An open document. Opaque to C.
 typedef struct QuireDoc QuireDoc;
+
+// A sequence of vector, text and image drawing commands (#139). Create
+// with `quire_drawing_new`, populate with `quire_drawing_*`, apply to a
+// page with `quire_draw`, and release with `quire_drawing_free`.
+typedef struct QuireDrawing QuireDrawing;
+
+// A prepared signature waiting for its signature bytes (D38). Opaque to C.
+// Release with `quire_signature_free`.
+typedef struct QuirePreparedSignature QuirePreparedSignature;
 
 // Bytes owned by the engine. Release with `quire_buffer_free`.
 typedef struct QuireBuffer {
@@ -741,6 +780,48 @@ typedef struct QuireImposeOptions {
   double gap;
 } QuireImposeOptions;
 
+// One DER or PEM certificate in `QuireSignOptions::chain`.
+typedef struct QuireCertBytes {
+  const uint8_t *data;
+  size_t len;
+} QuireCertBytes;
+
+// Options for `quire_prepare_signature`. Fill with
+// `quire_sign_options_init`, then set fields.
+typedef struct QuireSignOptions {
+  // `sizeof(QuireSignOptions)`, set by `quire_sign_options_init`.
+  size_t struct_size;
+  // Existing empty signature field name, or NULL to add a new field.
+  const char *field;
+  // Name for a new field; NULL defaults to the first free `SignatureN`.
+  const char *new_field_name;
+  // 1-based page for a new field's widget. Default 1.
+  uint32_t page;
+  // When true, draw a visible widget at `rect` (`[x0, y0, x1, y1]`);
+  // when false, the signature is invisible. Default false.
+  bool has_rect;
+  double rect[4];
+  // Signer's certificate (DER or PEM).
+  const uint8_t *certificate;
+  size_t certificate_len;
+  // Intermediate certificates to embed (DER or PEM), signer first-up.
+  const struct QuireCertBytes *chain;
+  size_t chain_count;
+  // A `QUIRE_DIGEST_*` value. Default `QUIRE_DIGEST_SHA256`.
+  uint32_t digest;
+  // Signing time as a PDF date (`D:YYYYMMDDHHmmSSZ`), or NULL.
+  const char *time;
+  // `/Name`; NULL defaults to the certificate's common name.
+  const char *name;
+  const char *reason;
+  const char *location;
+  const char *contact_info;
+  // Bytes reserved for the CMS blob; 0 estimates automatically.
+  size_t contents_size;
+  // Reserve room for an RFC 3161 timestamp token. Default false.
+  bool timestamp;
+} QuireSignOptions;
+
 // Options for `quire_page_text_with` and `quire_page_text_json`. Fill
 // with `quire_text_options_init`, then set fields.
 typedef struct QuireTextOptions {
@@ -761,6 +842,38 @@ typedef struct QuireTextOptions {
   // `QUIRE_TEXT_PLAIN`.
   uint32_t format;
 } QuireTextOptions;
+
+// Options for `quire_draw_text`. Fill with `quire_draw_text_options_init`,
+// then set fields.
+typedef struct QuireDrawTextOptions {
+  // `sizeof(QuireDrawTextOptions)`, set by `quire_draw_text_options_init`.
+  size_t struct_size;
+  // When true, use `font_id` from `quire_add_font`; otherwise use
+  // `standard_font` (NULL = `"Helvetica"`).
+  bool has_font_id;
+  uint32_t font_id;
+  const char *standard_font;
+  // Font size in points. Default 12.
+  double size;
+  // Fill colour, RGB 0–1. Default black `[0, 0, 0]`.
+  double color[3];
+  // A `QUIRE_ALIGN_*` value. Default `QUIRE_ALIGN_LEFT`.
+  uint32_t align;
+  // Baseline-to-baseline distance as a multiple of `size`. Default 1.2.
+  double line_height;
+  // Opacity 0–1. Default 1.0.
+  double opacity;
+} QuireDrawTextOptions;
+
+// What `quire_draw_text` drew.
+typedef struct QuireTextLayout {
+  // Lines drawn.
+  uint32_t lines;
+  // False when lines that did not fit the box's height were left out.
+  bool fits;
+  // Drawn characters the font had no glyph for.
+  uint32_t missing;
+} QuireTextLayout;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1505,6 +1618,77 @@ enum QuireStatus quire_impose(const struct QuireDoc *src,
 //
 // # Safety
 // `opts` is NULL or valid for writes.
+void quire_sign_options_init(struct QuireSignOptions *opts);
+
+// Step 1 of signing (D38): prepare an incremental signature update and
+// return a `QuirePreparedSignature` handle in `*out`. Release `*out` with
+// `quire_signature_free`.
+//
+// # Safety
+// `doc` is a live handle; `opts` is filled by `quire_sign_options_init`
+// with valid pointers; `out` is valid for writes.
+enum QuireStatus quire_prepare_signature(struct QuireDoc *doc,
+                                         const struct QuireSignOptions *opts,
+                                         struct QuirePreparedSignature **out);
+
+// The DER-encoded signed attributes for the caller to sign, into `*out`.
+//
+// # Safety
+// `sig` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_signature_signed_attributes(const struct QuirePreparedSignature *sig,
+                                                   struct QuireBuffer *out);
+
+// The digest algorithm name (`"SHA-256"`, `"SHA-384"`, `"SHA-512"`), or
+// NULL if `sig` is NULL. Valid while `sig` is live.
+//
+// # Safety
+// `sig` is NULL or a live handle.
+const char *quire_signature_digest_algorithm(const struct QuirePreparedSignature *sig);
+
+// The signer key type name (e.g. `"RSA"`, `"ECDSA"`), or NULL if `sig` is
+// NULL. Valid while `sig` is live.
+//
+// # Safety
+// `sig` is NULL or a live handle.
+const char *quire_signature_key_type(const struct QuirePreparedSignature *sig);
+
+// Build an RFC 3161 timestamp request for `signature[0..signature_len]`
+// into `*out`.
+//
+// # Safety
+// `sig` is a live handle; `signature` is valid for `signature_len` bytes;
+// `out` is valid for writes.
+enum QuireStatus quire_signature_timestamp_request(struct QuirePreparedSignature *sig,
+                                                   const uint8_t *signature,
+                                                   size_t signature_len,
+                                                   struct QuireBuffer *out);
+
+// Step 2 of signing: embed `signature` (and optional RFC 3161
+// `timestamp_response`, NULL/0 for none) and write the signed PDF bytes
+// into `*out`. Usable once per `QuirePreparedSignature`; still free `sig`
+// with `quire_signature_free`.
+//
+// # Safety
+// `sig` is a live handle; `signature` is valid for `signature_len` bytes;
+// `timestamp_response` is NULL (when `timestamp_response_len == 0`) or
+// valid for `timestamp_response_len` bytes; `out` is valid for writes.
+enum QuireStatus quire_signature_finish(struct QuirePreparedSignature *sig,
+                                        const uint8_t *signature,
+                                        size_t signature_len,
+                                        const uint8_t *timestamp_response,
+                                        size_t timestamp_response_len,
+                                        struct QuireBuffer *out);
+
+// Free a `QuirePreparedSignature`. NULL is a no-op.
+//
+// # Safety
+// `sig` is NULL or a live handle from `quire_prepare_signature`, freed once.
+void quire_signature_free(struct QuirePreparedSignature *sig);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
 void quire_text_options_init(struct QuireTextOptions *opts);
 
 // Page `page`'s text (#126) with options, as plain text or HTML, UTF-8
@@ -1551,6 +1735,225 @@ enum QuireStatus quire_search(const struct QuireDoc *doc,
                               uint32_t page,
                               bool case_sensitive,
                               struct QuireBuffer *out);
+
+// Place a JPEG or PNG image on page `page` (1-based) in `rect`
+// (`[x0, y0, x1, y1]`, displayed-page coordinates, D53). `fit` is a
+// `QUIRE_IMAGE_FIT_*` value, `mode` is a `QUIRE_STAMP_MODE_*` value, and
+// `opacity` is 0–1.
+//
+// # Safety
+// `doc` is a live handle; `image` is valid for `len` bytes; `rect` is
+// valid for 4 doubles.
+enum QuireStatus quire_place_image(struct QuireDoc *doc,
+                                   uint32_t page,
+                                   const uint8_t *image,
+                                   size_t len,
+                                   const double (*rect)[4],
+                                   uint32_t fit,
+                                   uint32_t mode,
+                                   double opacity);
+
+// Embed a TrueType font (collection member `index`) for `quire_draw_text`
+// and `quire_drawing_text` (#138); writes its font id into `*out_id`.
+//
+// # Safety
+// `doc` is a live handle; `data` is valid for `len` bytes; `out_id` is
+// valid for writes.
+enum QuireStatus quire_add_font(struct QuireDoc *doc,
+                                const uint8_t *data,
+                                size_t len,
+                                uint32_t index,
+                                uint32_t *out_id);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_draw_text_options_init(struct QuireDrawTextOptions *opts);
+
+// Write UTF-8 `text` on page `page` (1-based) in `rect` (`[x0, y0, x1, y1]`,
+// displayed-page coordinates), wrapped (#138). `opts` may be NULL for the
+// defaults (12 pt Helvetica, black, left-aligned). `*out` may be NULL.
+//
+// # Safety
+// `doc` is a live handle; `text` is a NUL-terminated UTF-8 string; `rect`
+// is valid for 4 doubles; `opts` is NULL or filled by
+// `quire_draw_text_options_init`; `out` is NULL or valid for writes.
+enum QuireStatus quire_draw_text(struct QuireDoc *doc,
+                                 uint32_t page,
+                                 const char *text,
+                                 const double (*rect)[4],
+                                 const struct QuireDrawTextOptions *opts,
+                                 struct QuireTextLayout *out);
+
+// Create an empty `QuireDrawing`. Release with `quire_drawing_free`.
+struct QuireDrawing *quire_drawing_new(void);
+
+// Free a `QuireDrawing`. NULL is a no-op.
+//
+// # Safety
+// `drawing` is NULL or a live handle from `quire_drawing_new`, freed once.
+void quire_drawing_free(struct QuireDrawing *drawing);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_move_to(struct QuireDrawing *drawing, double x, double y);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_line_to(struct QuireDrawing *drawing, double x, double y);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_curve_to(struct QuireDrawing *drawing,
+                                        double x1,
+                                        double y1,
+                                        double x2,
+                                        double y2,
+                                        double x3,
+                                        double y3);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_close(struct QuireDrawing *drawing);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_rect(struct QuireDrawing *drawing,
+                                    double x,
+                                    double y,
+                                    double w,
+                                    double h);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_fill(struct QuireDrawing *drawing, uint32_t rule);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_stroke(struct QuireDrawing *drawing);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_fill_stroke(struct QuireDrawing *drawing, uint32_t rule);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_clip(struct QuireDrawing *drawing, uint32_t rule);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_save(struct QuireDrawing *drawing);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_restore(struct QuireDrawing *drawing);
+
+// Concatenate a 6-element affine matrix `[a, b, c, d, e, f]`.
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `matrix` is valid for 6 doubles.
+enum QuireStatus quire_drawing_transform(struct QuireDrawing *drawing, const double (*matrix)[6]);
+
+// Set the fill colour: `components` is 1 (gray `c0`), 3 (RGB `c0,c1,c2`)
+// or 4 (CMYK `c0,c1,c2,c3`).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_fill_color(struct QuireDrawing *drawing,
+                                          uint32_t components,
+                                          double c0,
+                                          double c1,
+                                          double c2,
+                                          double c3);
+
+// Set the stroke colour: `components` is 1 (gray), 3 (RGB) or 4 (CMYK).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_stroke_color(struct QuireDrawing *drawing,
+                                            uint32_t components,
+                                            double c0,
+                                            double c1,
+                                            double c2,
+                                            double c3);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_line_width(struct QuireDrawing *drawing, double width);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_line_cap(struct QuireDrawing *drawing, uint8_t cap);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_line_join(struct QuireDrawing *drawing, uint8_t join);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_miter_limit(struct QuireDrawing *drawing, double limit);
+
+// Set the dash pattern (`pattern[0..count]` and `phase`; `count == 0`
+// restores solid lines).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `pattern` is NULL (when
+// `count == 0`) or valid for `count` doubles.
+enum QuireStatus quire_drawing_dash(struct QuireDrawing *drawing,
+                                    const double *pattern,
+                                    size_t count,
+                                    double phase);
+
+// # Safety
+// `drawing` is a live `QuireDrawing` handle.
+enum QuireStatus quire_drawing_opacity(struct QuireDrawing *drawing, double fill, double stroke);
+
+// Set the PDF blend mode name (e.g. `"Normal"`, `"Multiply"`).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `mode` is a NUL-terminated
+// UTF-8 string.
+enum QuireStatus quire_drawing_blend_mode(struct QuireDrawing *drawing, const char *mode);
+
+// Draw a JPEG or PNG image into `rect` (`[x0, y0, x1, y1]`) with `fit`
+// (`QUIRE_IMAGE_FIT_*`).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `data` is valid for `len`
+// bytes; `rect` is valid for 4 doubles.
+enum QuireStatus quire_drawing_image(struct QuireDrawing *drawing,
+                                     const uint8_t *data,
+                                     size_t len,
+                                     const double (*rect)[4],
+                                     uint32_t fit);
+
+// Draw a single line of text at `(x, y)` with either an embedded `font_id`
+// (`has_font_id == true`) or a `standard_font` name (NULL = `"Helvetica"`).
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `text` is a NUL-terminated
+// UTF-8 string; `standard_font` is NULL or a NUL-terminated UTF-8 string.
+enum QuireStatus quire_drawing_text(struct QuireDrawing *drawing,
+                                    double x,
+                                    double y,
+                                    const char *text,
+                                    bool has_font_id,
+                                    uint32_t font_id,
+                                    const char *standard_font,
+                                    double size);
+
+// Apply `drawing` to page `page` (1-based) using `mode` (`QUIRE_DRAW_MODE_*`)
+// (#139). Writes the count of missing glyphs to `*out_missing` (may be NULL).
+//
+// # Safety
+// `doc` and `drawing` are live handles; `out_missing` is NULL or valid for
+// writes.
+enum QuireStatus quire_draw(struct QuireDoc *doc,
+                            uint32_t page,
+                            const struct QuireDrawing *drawing,
+                            uint32_t mode,
+                            uint32_t *out_missing);
 
 #ifdef __cplusplus
 }  // extern "C"
