@@ -969,3 +969,113 @@ fn missing_kid_keeps_a_valid_tree() {
         2,
     );
 }
+
+#[test]
+fn damaged_or_missing_mediabox_gets_us_letter_fallback_on_save() {
+    let letter = Object::Array([0, 0, 612, 792].map(Object::Integer).to_vec());
+    let cases = [
+        ("missing", "", ""),
+        ("non-array name", "", "/MediaBox /Bad"),
+        ("non-array integer", "", "/MediaBox 42"),
+        ("too few numbers", "", "/MediaBox [0 0 100]"),
+        ("too many numbers", "", "/MediaBox [0 0 100 100 5]"),
+        ("non-number element", "", "/MediaBox [0 0 100 /x]"),
+        ("zero area", "", "/MediaBox [0 0 0 100]"),
+        ("dangling indirect box", "", "/MediaBox 99 0 R"),
+        (
+            "dangling indirect element",
+            "",
+            "/MediaBox [0 0 99 0 R 100]",
+        ),
+        ("inherited non-array", "/MediaBox /Bad", ""),
+        ("inherited malformed array", "/MediaBox [0 0 100]", ""),
+        (
+            "direct damaged shadows valid parent",
+            "/MediaBox [0 0 300 400]",
+            "/MediaBox /Bad",
+        ),
+    ];
+    let has_qpdf = std::process::Command::new("qpdf")
+        .arg("--version")
+        .output()
+        .is_ok();
+    for (name, parent_extra, page_extra) in cases {
+        let data = build(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            &format!("<</Type /Pages /Kids [3 0 R] /Count 1 {parent_extra}>>"),
+            &format!("<</Type /Page /Parent 2 0 R /Resources <<>> {page_extra}>>"),
+        ]);
+        // Full save (plain + compress) and merge must all write a valid /MediaBox.
+        for (mode, out) in [
+            (
+                "save",
+                open(data.clone()).save(&SaveOptions::default()).unwrap(),
+            ),
+            (
+                "compress",
+                open(data.clone())
+                    .save(&SaveOptions {
+                        compress: true,
+                        ..SaveOptions::default()
+                    })
+                    .unwrap(),
+            ),
+            (
+                "merge",
+                quire_pdf::merge(&[quire_pdf::MergeInput {
+                    doc: &open(data.clone()),
+                    pages: None,
+                }])
+                .unwrap()
+                .save(&SaveOptions::default())
+                .unwrap(),
+            ),
+        ] {
+            let doc = strict(out.clone());
+            let pages = doc.pages().unwrap();
+            assert_eq!(pages.len(), 1, "{name} ({mode})");
+            assert_eq!(
+                pages[0].dict.get(b"MediaBox"),
+                Some(&letter),
+                "{name} ({mode})"
+            );
+            if has_qpdf {
+                let p = std::env::temp_dir()
+                    .join(format!("quire-mediabox-{}.pdf", name.replace(' ', "-")));
+                std::fs::write(&p, &out).unwrap();
+                let r = std::process::Command::new("qpdf")
+                    .args(["--check", p.to_str().unwrap()])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&p);
+                assert!(
+                    r.status.success(),
+                    "{name} ({mode}): qpdf status {:?}\nstdout:\n{}\nstderr:\n{}",
+                    r.status,
+                    String::from_utf8_lossy(&r.stdout),
+                    String::from_utf8_lossy(&r.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn valid_inherited_mediabox_is_preserved_without_duplicating() {
+    let data = build(&[
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+    ]);
+    let out = open(data).save(&SaveOptions::default()).unwrap();
+    let doc = strict(out);
+    let pages = doc.pages().unwrap();
+    assert_eq!(pages.len(), 1);
+    let raw_page = doc.get(pages[0].id).unwrap().as_dict().unwrap();
+    assert!(
+        raw_page.get(b"MediaBox").is_none(),
+        "valid inherited /MediaBox should not be duplicated onto the page leaf"
+    );
+    let info = doc.page_info(0).unwrap();
+    assert_eq!((info.width, info.height), (300.0, 400.0));
+}

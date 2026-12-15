@@ -811,11 +811,11 @@ impl<'s> Copier<'s> {
         }
         // The page tree says this is a page, whatever a damaged /Type says.
         d.insert(Name::from("Type"), Object::Name(Name::from("Page")));
-        if d.get(b"MediaBox").is_none() {
+        if crate::redact::page_box(self.src, page, b"MediaBox").is_none() {
             out.warn(Warning::about(
                 WarningCode::MissingMediaBox,
                 Some(page.id),
-                "page has no /MediaBox; using US Letter",
+                "page has no valid /MediaBox; using US Letter",
             ))?;
             d.insert(
                 Name::from("MediaBox"),

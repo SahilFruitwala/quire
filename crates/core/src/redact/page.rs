@@ -429,14 +429,11 @@ pub(crate) fn page_box(doc: &Document, page: &Page, key: &[u8]) -> Option<Rect> 
     let Ok(Object::Array(a)) = doc.resolve(page.dict.get(key)?) else {
         return None;
     };
-    let v: Vec<f64> = a
-        .iter()
-        .filter_map(|o| doc.resolve(o).ok().and_then(crate::content::number))
-        .collect();
-    match (a.len(), v.as_slice()) {
-        (4, [x0, y0, x1, y1]) => Some(Rect::new(*x0, *y0, *x1, *y1)).filter(has_area),
-        _ => None,
-    }
+    let [a0, a1, a2, a3] = a.as_slice() else {
+        return None;
+    };
+    let num = |o| doc.resolve(o).ok().and_then(crate::content::number);
+    Some(Rect::new(num(a0)?, num(a1)?, num(a2)?, num(a3)?)).filter(has_area)
 }
 
 /// The frame displayed-page coordinates are measured in: the visible
