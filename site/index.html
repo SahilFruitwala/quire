@@ -3,31 +3,52 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Quire</title>
-<meta name="description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.6 MB of WebAssembly. See how version 1.39.4 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
+<title>Quire — a PDF engine in 2.6 MB of WebAssembly</title>
+<meta name="description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0. Measured against MuPDF 1.28.6 on Apple M2.">
+<meta name="author" content="Sahil Fruitwala">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<link rel="canonical" href="https://quire.simplystupidapps.com/">
+<link rel="alternate" type="text/plain" title="LLM facts" href="https://quire.simplystupidapps.com/llms.txt">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3ead8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16120e" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Quire">
-<meta property="og:description" content="Quire is a PDF engine written in Rust that runs in the browser as 2.6 MB of WebAssembly. See how version 1.39.4 compares with MuPDF 1.28.6 on measured speed, size and memory, and how to use it.">
+<meta property="og:site_name" content="Quire">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://quire.simplystupidapps.com/">
+<meta property="og:title" content="Quire — a PDF engine in 2.6 MB of WebAssembly">
+<meta property="og:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0. Measured against MuPDF 1.28.6 on Apple M2.">
+<meta property="og:image" content="https://quire.simplystupidapps.com/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="720">
+<meta property="og:image:alt" content="Quire, a PDF engine that fits in the tab, with a gathering of paper sheets.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Quire — a PDF engine in 2.6 MB of WebAssembly">
+<meta name="twitter:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0.">
+<meta name="twitter:image" content="https://quire.simplystupidapps.com/og.jpg">
+<meta name="twitter:image:alt" content="Quire, a PDF engine that fits in the tab, with a gathering of paper sheets.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="license" href="https://github.com/SahilFruitwala/quire/blob/master/LICENSE-MIT">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;0,6..72,700;1,6..72,400&display=swap">
 <script>(function(){try{var t=localStorage.getItem("quire-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}})();</script>
 <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
-<nav>
+<a class="skip" href="#main">Skip to content</a>
+<header class="masthead">
+<nav aria-label="Primary">
   <div>
-    <strong>Quire</strong>
+    <strong class="mark" translate="no">Quire</strong>
     <div class="nav-right">
     <ul id="navlinks">
-      <li><a href="#what">Overview</a></li>
-      <li><a href="#faster">Performance</a></li>
-      <li><a href="#honest">Versus MuPDF</a></li>
-      <li><a href="#next">What’s next</a></li>
+      <li><a href="#faster">Numbers</a></li>
+      <li><a href="#honest">Compare</a></li>
       <li><a href="#packages">Packages</a></li>
       <li><a href="docs.html">Docs</a></li>
+      <li><a href="https://github.com/SahilFruitwala/quire">GitHub</a></li>
     </ul>
     <button class="theme" id="theme" type="button" data-mode="auto" aria-label="Theme: match system. Switch to light." title="Theme: match system">
       <svg data-i="auto" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17" /><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></svg>
@@ -38,44 +59,67 @@
   </div>
   <div class="progress" id="progress" aria-hidden="true"></div>
 </nav>
+</header>
 
-<main>
-  <!-- PINNED STORY -->
-  <section class="story" id="story" aria-label="Quire at a glance">
-    <div class="stage" id="stage">
-      <div class="intro" id="intro">
-        <h1>PDFs,<br>rebuilt from scratch.</h1>
-        <p class="lede">A PDF engine written in Rust. It runs in the browser as 2.6&nbsp;MB of WebAssembly.</p>
-        <div class="cta">
-          <a class="btn primary" href="docs.html">Get started</a>
-          <a class="btn ghost" href="#faster">See the numbers</a>
-        </div>
+<main id="main">
+  <section class="wrap hero" aria-label="Introduction">
+    <div>
+      <h1>A PDF engine that fits in the tab.</h1>
+      <p class="lede"><span translate="no">Quire</span> is a PDF engine written in Rust, from the spec. It runs in the browser as 2.6&nbsp;MB of WebAssembly.</p>
+      <div class="cta">
+        <a class="btn" href="docs.html">Install</a>
+        <a class="btn ghost" href="#faster">Compare with MuPDF</a>
       </div>
-      <div class="pile" id="pile" aria-hidden="true"></div>
-      <div class="beat" data-beat="1"><h2>Merge.</h2><p>Bookmarks, links, form fields and tagging come along.</p></div>
-      <div class="beat" data-beat="2"><h2>Split.</h2><p>Any page range becomes its own file, in milliseconds.</p></div>
-      <div class="beat" data-beat="3"><h2>Reorder and rotate.</h2><p>Put pages in any order and turn them in 90° steps.</p></div>
-      <div class="beat" data-beat="4"><h2>Compress.</h2><p>Lossless repacking, JPEG recompression and font subsetting, on a worker pool.</p></div>
-      <div class="rail" id="rail" role="group" aria-label="Jump to a step">
-        <button data-go="0">Overview</button><button data-go="1">Merge</button><button data-go="2">Split</button><button data-go="3">Organize</button><button data-go="4">Compress</button>
+    </div>
+    <div class="stage">
+      <div class="gathering" id="gathering" data-mode="stack" aria-hidden="true">
+        <article class="leaf">
+          <header><span translate="no">Quire</span><span>1</span></header>
+          <h3>Merge</h3>
+          <p>Bookmarks, links, form fields and tagging come along.</p>
+          <div class="lines"></div>
+        </article>
+        <article class="leaf">
+          <header><span translate="no">Quire</span><span>2</span></header>
+          <h3>Split</h3>
+          <p>Any page range becomes its own file, in milliseconds.</p>
+          <div class="lines"></div>
+        </article>
+        <article class="leaf">
+          <header><span translate="no">Quire</span><span>3</span></header>
+          <h3>Turn</h3>
+          <p>Put pages in any order and turn them in 90° steps.</p>
+          <div class="lines"></div>
+        </article>
+        <article class="leaf">
+          <header><span translate="no">Quire</span><span>4</span></header>
+          <h3>Squeeze</h3>
+          <p>Lossless repacking, JPEG recompression and font subsetting.</p>
+          <div class="lines"></div>
+        </article>
       </div>
-      <div class="hint" id="hint">Scroll</div>
+      <div class="folio" id="folio" role="tablist" aria-label="Show an operation">
+        <button type="button" role="tab" aria-selected="true" data-mode="stack">Merge</button>
+        <button type="button" role="tab" aria-selected="false" tabindex="-1" data-mode="split">Split</button>
+        <button type="button" role="tab" aria-selected="false" tabindex="-1" data-mode="turn">Organize</button>
+        <button type="button" role="tab" aria-selected="false" tabindex="-1" data-mode="squeeze">Compress</button>
+      </div>
+      <p class="folio-note" id="folio-note">Merge keeps bookmarks, links, form fields and tagging.</p>
     </div>
   </section>
 
-  <!-- WHAT -->
-  <section class="band alt" id="what">
+  <section class="band" id="what">
     <div class="wrap">
-      <p class="kicker rv">What is Quire</p>
-      <h2 class="rv" style="--i:1">One engine for everything you do to a PDF file.</h2>
-      <p class="lede rv" style="--i:2">Merge, fill, sign, compress, render and read. Written from the PDF spec, with no borrowed PDF engine inside.</p>
+      <p class="kicker">What it is</p>
+      <h2>One engine for everything you do to a PDF.</h2>
+      <p class="lede">Merge, fill, sign, compress, render and read. Written from the PDF spec, with no borrowed PDF engine inside. Not the Quire project-management app, and not a hosted JSON-to-PDF API.</p>
       <div class="split">
-        <div class="rv">
-          <h3>Small, and built to survive bad files.</h3>
+        <div>
+          <h3>Small, and built to survive bad files</h3>
           <p>Real-world PDFs are messy. Quire repairs broken cross-reference tables, tolerates sloppy syntax and reports what it fixed as warnings instead of throwing. It never panics on any input, and it enforces limits on file size, object count and decompressed data so a hostile file can’t take the tab down.</p>
           <p style="margin-top:14px">Every dependency is permissively licensed and checked in CI. The code was written without reading any copyleft PDF engine’s source.</p>
         </div>
-<pre class="rv" style="--i:1"><span class="c">// npm install @sahil_fruitwala/quire-pdf</span>
+<pre><span class="c">// npm install @sahil_fruitwala/quire-pdf</span>
 <span class="c">// open, edit, save</span>
 <span class="k">using</span> pdf = Pdf.open(bytes);
 pdf.rotate(<span class="s">"1-3"</span>, 90);
@@ -88,90 +132,86 @@ pdf.deletePages([5]);
 <span class="c">// big jobs on a worker pool</span>
 <span class="k">await</span> pdf.saveAsync({ images: <span class="k">true</span> });</pre>
       </div>
-      <div class="grid">
-        <div class="tile rv" style="--i:0"><h3>Organize</h3><p>Merge, split, extract, reorder, rotate, resize and N-up. Merging keeps bookmarks, links, form fields and tagging.</p></div>
-        <div class="tile rv" style="--i:1"><h3>Forms and markup</h3><p>Create, fill and flatten fields, and add highlights, notes, ink, shapes and free text.</p></div>
-        <div class="tile rv" style="--i:2"><h3>Sign and protect</h3><p>PAdES signatures with optional timestamps, AES encryption, and redaction that removes the content underneath.</p></div>
-        <div class="tile rv" style="--i:3"><h3>Compress</h3><p>Lossless repacking, image recompression, 1-bit scans, font subsetting and saving to a target size, on a worker pool for big files.</p></div>
-        <div class="tile rv" style="--i:4"><h3>Render</h3><p>Pages to pixels, PNG, JPEG or SVG, with its own renderer. Still marked experimental.</p></div>
-        <div class="tile rv" style="--i:5"><h3>Read</h3><p>Text in reading order, as plain text, HTML or structured blocks, with search.</p></div>
+      <div class="jobs">
+        <article><h3>Organize</h3><p>Merge, split, extract, reorder, rotate, resize and N-up. Merging keeps bookmarks, links, form fields and tagging.</p></article>
+        <article><h3>Forms and Markup</h3><p>Create, fill and flatten fields, and add highlights, notes, ink, shapes and free text.</p></article>
+        <article><h3>Sign and Protect</h3><p>PAdES signatures with optional timestamps, AES encryption, and redaction that removes the content underneath.</p></article>
+        <article><h3>Compress</h3><p>Lossless repacking, image recompression, 1-bit scans, font subsetting and saving to a target size, on a worker pool for big files.</p></article>
+        <article><h3>Render</h3><p>Pages to pixels, PNG, JPEG or SVG, with its own renderer. Still marked experimental.</p></article>
+        <article><h3>Read</h3><p>Text in reading order, as plain text, HTML or structured blocks, with search.</p></article>
       </div>
     </div>
   </section>
 
-  <!-- NUMBERS -->
   <section class="band" id="numbers">
     <div class="wrap">
-      <p class="kicker rv">By the numbers</p>
-      <h2 class="rv" style="--i:1">Lighter where it counts on the web.</h2>
-
+      <p class="kicker">By the numbers</p>
+      <h2>Lighter where it counts on the web.</h2>
+      <ul class="mast">
+        <li><b><span data-count="12" data-dec="0">12</span>&nbsp;ms</b><span>To start and save a first page</span><small>MuPDF takes 21&nbsp;ms on the same Apple M2 machine. Quire loads in 7.0&nbsp;ms against 15.9; the first operation is 5.3&nbsp;ms against 4.8.</small></li>
+        <li><b><span data-count="5.6" data-dec="1">5.6</span>×</b><span>Less memory, at best</span><small>203&nbsp;MB against 1,141&nbsp;MB merging a 52&nbsp;MB scan. MuPDF ran out of memory merging files over 200&nbsp;MB; Quire finished them.</small></li>
+        <li><b><span data-count="4887" data-dec="0">4,887</span></b><span>Valid files from 6,180 damaged ones</span><small>3,886 for MuPDF. No crashes. One oversized source was skipped.</small></li>
+        <li><b><span data-count="4.7" data-dec="1">4.7</span>×</b><span>Faster image compression with workers</span><small>500-page scan: 21.6&nbsp;s on one thread, 4.6&nbsp;s on 8 workers, with identical output.</small></li>
+      </ul>
       <div class="size" id="size" aria-label="Download size, drawn to scale">
-        <div class="size-row"><span>Quire</span><div class="size-bar"><div class="size-fill q short" data-w="25"><span>2.6 MB</span></div></div></div>
-        <div class="size-row"><span>MuPDF</span><div class="size-bar"><div class="size-fill m" data-w="100">10.4 MB</div></div></div>
-        <p class="size-note">WebAssembly download, drawn to scale: about 4× smaller, or 0.9 MB against 3.6 MB with Brotli. MuPDF’s figure includes fonts and image decoders that Quire ships as optional packages.</p>
-      </div>
-
-      <div class="stats">
-        <div class="stat rv" style="--i:0"><b><span data-count="49" data-dec="0">49</span> ms</b><span>To start and save a first page</span><small>MuPDF takes 96 ms. Quire loads faster (33 ms against 83); the first operation is close (15.8 ms against 13.4).</small></div>
-        <div class="stat rv" style="--i:1"><b><span data-count="5.7" data-dec="1">5.7</span>×</b><span>Less memory, at best</span><small>50 MB against 284 MB merging a 13 MB document (169 MB against 851 MB on a 52 MB scan).</small></div>
-        <div class="stat rv" style="--i:2"><b><span data-count="4833" data-dec="0">4,833</span></b><span>Valid files from 6,105 damaged ones</span><small>3,830 for MuPDF.</small></div>
-        <div class="stat rv" style="--i:3"><b><span data-count="1.8" data-dec="1">1.8</span>×</b><span>Faster image compression with workers</span><small>500-page scan: 79.6 s on one thread, 44.8 s on 8 workers, with identical output.</small></div>
+        <div class="size-row"><span translate="no">Quire</span><div class="size-bar"><div class="size-fill q" data-w="25"></div></div><span class="size-amt">2.6&nbsp;MB</span></div>
+        <div class="size-row"><span translate="no">MuPDF</span><div class="size-bar"><div class="size-fill m" data-w="100"></div></div><span class="size-amt">10.4&nbsp;MB</span></div>
+        <p class="size-note">WebAssembly download, drawn to scale: about 4× smaller, or 0.9&nbsp;MB against 3.6&nbsp;MB with Brotli. MuPDF’s figure includes fonts and image decoders that Quire ships as optional packages.</p>
       </div>
     </div>
   </section>
 
-  <!-- PERFORMANCE -->
-  <section class="band alt" id="faster">
+  <section class="band" id="faster">
     <div class="wrap">
-      <p class="kicker rv">Performance</p>
-      <h2 class="rv" style="--i:1">Where the time goes, side by side.</h2>
-      <p class="lede rv" style="--i:2">Quire 1.39.4 and MuPDF 1.28.6 on the same files, on an Apple M2. Linux numbers from the VPS are still to come. Pick a case and replay it.</p>
+      <p class="kicker">Performance</p>
+      <h2>Where the time goes, side by side.</h2>
+      <p class="lede"><span translate="no">Quire</span> 1.39.4 and <span translate="no">MuPDF</span> 1.28.6 on the same files, on an Apple M2. Linux numbers from the VPS are still to come. Pick a case and replay it.</p>
 
-      <div class="ctl rv">
-        <div class="seg" id="dataset" role="group" aria-label="File type">
-          <button aria-pressed="true" data-v="typical">500-page document</button>
-          <button aria-pressed="false" data-v="large">258 MB scan</button>
+      <div class="ctl">
+        <div class="seg" id="dataset" role="radiogroup" aria-label="File type">
+          <button type="button" role="radio" aria-checked="true" data-v="typical">500-page document</button>
+          <button type="button" role="radio" aria-checked="false" data-v="large">258 MB scan</button>
         </div>
-        <div class="seg" id="ops" role="group" aria-label="Operation">
-          <button aria-pressed="true" data-v="extract">Extract pages</button>
-          <button aria-pressed="false" data-v="split">Split</button>
-          <button aria-pressed="false" data-v="merge">Merge</button>
-          <button aria-pressed="false" data-v="resave">Resave</button>
-          <button aria-pressed="false" data-v="compress">Compress</button>
+        <div class="seg" id="ops" role="radiogroup" aria-label="Operation">
+          <button type="button" role="radio" aria-checked="true" data-v="extract">Extract Pages</button>
+          <button type="button" role="radio" aria-checked="false" data-v="split">Split</button>
+          <button type="button" role="radio" aria-checked="false" data-v="merge">Merge</button>
+          <button type="button" role="radio" aria-checked="false" data-v="resave">Resave</button>
+          <button type="button" role="radio" aria-checked="false" data-v="compress">Compress</button>
         </div>
       </div>
 
-      <div class="race rv" id="race">
+      <div class="race" id="race">
         <div class="race-head">
           <p id="racenote"></p>
-          <button class="btn primary" id="replay" type="button">Replay</button>
+          <button class="btn" id="replay" type="button">Replay</button>
         </div>
-        <div class="lane-row"><span>MuPDF</span><div class="lane-track"><div class="lane-fill m" id="fm"></div></div><output id="om">0 ms</output></div>
-        <div class="lane-row"><span>Quire</span><div class="lane-track"><div class="lane-fill q" id="fq"></div></div><output id="oq">0 ms</output></div>
-        <div class="verdict"><b id="ratio">–</b><span id="ratiotxt"></span></div>
+        <div class="lane-row"><span translate="no">MuPDF</span><div class="lane-track"><div class="lane-fill m" id="fm"></div></div><output id="om">0 ms</output></div>
+        <div class="lane-row"><span translate="no">Quire</span><div class="lane-track"><div class="lane-fill q" id="fq"></div></div><output id="oq">0 ms</output></div>
+        <div class="verdict" aria-live="polite"><b id="ratio">–</b><span id="ratiotxt"></span></div>
         <div class="mem" id="mem" hidden></div>
       </div>
-      <p class="size-note" style="margin-top:14px">The replay runs the measured times at slowed speed. Nothing is simulated beyond that.</p>
+      <p class="size-note" style="margin-top:16px">The replay runs the measured times at slowed speed. Nothing is simulated beyond that.</p>
     </div>
   </section>
 
-  <!-- HONEST -->
   <section class="band" id="honest">
     <div class="wrap">
-      <p class="kicker rv">Quire vs MuPDF</p>
-      <h2 class="rv" style="--i:1">Where it wins today, and where it doesn’t yet.</h2>
-      <p class="lede rv" style="--i:2">Quire 1.39.4 against MuPDF 1.28.6, mostly on 1,287 real and test PDFs, measured on Apple M2. Linux VPS results are pending. Like-for-like rows are called out.</p>
+      <p class="kicker">Quire vs MuPDF</p>
+      <h2>Where it wins today, and where it doesn’t yet.</h2>
+      <p class="lede"><span translate="no">Quire</span> 1.39.4 against <span translate="no">MuPDF</span> 1.28.6, mostly on 1,287 real and test PDFs, measured on Apple M2. Linux VPS results are pending. Like-for-like rows are called out.</p>
 
-      <div class="ctl rv">
-        <div class="seg" id="filter" role="group" aria-label="Filter results">
-          <button aria-pressed="true" data-v="all">All</button>
-          <button aria-pressed="false" data-v="good">Quire ahead</button>
-          <button aria-pressed="false" data-v="tie">Even</button>
-          <button aria-pressed="false" data-v="warn">MuPDF ahead</button>
+      <div class="ctl">
+        <div class="seg" id="filter" role="radiogroup" aria-label="Filter results">
+          <button type="button" role="radio" aria-checked="true" data-v="all">All</button>
+          <button type="button" role="radio" aria-checked="false" data-v="good">Quire ahead</button>
+          <button type="button" role="radio" aria-checked="false" data-v="tie">Even</button>
+          <button type="button" role="radio" aria-checked="false" data-v="warn">MuPDF ahead</button>
         </div>
       </div>
-      <div class="table-wrap rv">
+      <div class="table-wrap" id="tablewrap">
         <table>
+          <caption>Head-to-head results. Typical is the geometric mean of per-file ratios; total compares summed time.</caption>
           <thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead>
           <tbody id="rows">
             <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.6 MB and 12 ms, against 10.4 MB and 21 ms.</p></td></tr>
@@ -195,51 +235,50 @@ pdf.deletePages([5]);
             <tr data-r="good"><td>Licence</td><td><span class="tag good">Quire ahead</span></td><td><p>Quire is MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence.</p></td></tr>
           </tbody>
         </table>
+        <p class="empty" id="tableempty" hidden>No rows in this filter.</p>
       </div>
     </div>
   </section>
 
-  <!-- PACKAGES -->
   <section class="band" id="packages">
     <div class="wrap">
-      <p class="kicker rv">Packages</p>
-      <h2 class="rv" style="--i:1">Take only what you need.</h2>
-      <p class="lede rv" style="--i:2">The npm packages are published under <code>@sahil_fruitwala/</code>. Extras are separate so the main download stays small.</p>
-      <div class="grid">
-        <div class="tile rv" style="--i:0"><h3>quire-pdf</h3><p>The engine for Node and browsers. Start here.</p><p class="pkg-status">On npm · <a href="docs.html#install">How to use</a></p></div>
-        <div class="tile rv" style="--i:1"><h3>quire-pdf-codecs</h3><p>Adds JBIG2, JPEG 2000 and WebP images.</p><p class="pkg-status">On npm · <a href="docs.html#codecs">How to use</a></p></div>
-        <div class="tile rv" style="--i:2"><h3>quire-pdf-fonts</h3><p>Latin and symbol substitutes for rendering.</p><p class="pkg-status">On npm · <a href="docs.html#fonts">How to use</a></p></div>
-        <div class="tile rv" style="--i:3"><h3>quire-pdf-fonts-cjk</h3><p>Chinese, Japanese and Korean substitutes.</p><p class="pkg-status">On npm · <a href="docs.html#fonts-cjk">How to use</a></p></div>
-        <div class="tile rv" style="--i:4"><h3>quire-pdf-cmaps</h3><p>Text extraction from CJK fonts with no Unicode map.</p><p class="pkg-status">On npm · <a href="docs.html#cmaps">How to use</a></p></div>
-        <div class="tile rv" style="--i:5"><h3>Python</h3><p><code>import quire</code>, Python 3.9 and newer.</p><p class="pkg-status">Wheels, not on PyPI · <a href="docs.html#python">How to use</a></p></div>
-        <div class="tile rv" style="--i:6"><h3>Rust</h3><p>The <code>quire-pdf</code> crate everything else is built on.</p><p class="pkg-status">Git dependency · <a href="docs.html#rust">How to use</a></p></div>
-        <div class="tile rv" style="--i:7"><h3>C</h3><p><code>libquire</code> and one header.</p><p class="pkg-status">Build from source · <a href="docs.html#c">How to use</a></p></div>
-      </div>
+      <p class="kicker">Packages</p>
+      <h2>Take only what you need.</h2>
+      <p class="lede">The npm packages are published under <code>@sahil_fruitwala/</code>. Extras are separate so the main download stays small.</p>
+      <ul class="pkgs">
+        <li><h3>quire-pdf</h3><p>The engine for Node and browsers. Start here.</p><p class="pkg-status">On npm · <a href="docs.html#install">How to use</a></p></li>
+        <li><h3>quire-pdf-codecs</h3><p>Adds JBIG2, JPEG 2000 and WebP images.</p><p class="pkg-status">On npm · <a href="docs.html#codecs">How to use</a></p></li>
+        <li><h3>quire-pdf-fonts</h3><p>Latin and symbol substitutes for rendering.</p><p class="pkg-status">On npm · <a href="docs.html#fonts">How to use</a></p></li>
+        <li><h3>quire-pdf-fonts-cjk</h3><p>Chinese, Japanese and Korean substitutes.</p><p class="pkg-status">On npm · <a href="docs.html#fonts-cjk">How to use</a></p></li>
+        <li><h3>quire-pdf-cmaps</h3><p>Text extraction from CJK fonts with no Unicode map.</p><p class="pkg-status">On npm · <a href="docs.html#cmaps">How to use</a></p></li>
+        <li><h3>Python</h3><p><code>import quire</code>, Python 3.9 and newer.</p><p class="pkg-status">Wheels, not on PyPI · <a href="docs.html#python">How to use</a></p></li>
+        <li><h3>Rust</h3><p>The <code>quire-pdf</code> crate everything else is built on.</p><p class="pkg-status">Git dependency · <a href="docs.html#rust">How to use</a></p></li>
+        <li><h3>C</h3><p><code>libquire</code> and one header.</p><p class="pkg-status">Build from source · <a href="docs.html#c">How to use</a></p></li>
+      </ul>
     </div>
   </section>
 
-  <!-- NEXT -->
-  <section class="band alt" id="next">
+  <section class="band" id="next">
     <div class="wrap">
-      <p class="kicker rv">What’s next</p>
-      <h2 class="rv" style="--i:1">The gaps worth closing.</h2>
-      <p class="lede rv" style="--i:2">Taken from these benchmarks and the project’s decision log. No dates are promised.</p>
+      <p class="kicker">What’s next</p>
+      <h2>The gaps worth closing.</h2>
+      <p class="lede">Taken from these benchmarks and the project’s decision log. No dates are promised.</p>
       <div class="road">
-        <div class="lane rv" style="--i:0">
-          <h3><span class="dot a"></span>Speed</h3>
+        <div class="lane">
+          <h3>Speed</h3>
           <ul>
             <li><b>Deep tagged-merge outliers</b>Keeping the tag structure is still slower than MuPDF on Apple M2 (1.29× typical, 1.40× total). Like-for-like with tags dropped, Quire is 0.52×. A handful of very deep structure trees dominate the keep-tree row. Linux VPS numbers are pending.</li>
           </ul>
         </div>
-        <div class="lane rv" style="--i:1">
-          <h3><span class="dot b"></span>Correctness</h3>
+        <div class="lane">
+          <h3>Correctness</h3>
           <ul>
             <li><b>Text extraction</b>Right-to-left reading order, and replacement text stored in the tag structure.</li>
             <li><b>Damaged files</b>Fail cleanly instead of writing an invalid file.</li>
           </ul>
         </div>
-        <div class="lane rv" style="--i:2">
-          <h3><span class="dot c"></span>Features</h3>
+        <div class="lane">
+          <h3>Features</h3>
           <ul>
             <li><b>CFF fonts</b>Subsetting and writing text with PostScript-outline fonts, beyond TrueType.</li>
             <li><b>Complex scripts</b>Shaping for Arabic, Indic and Thai when writing text.</li>
@@ -249,13 +288,35 @@ pdf.deletePages([5]);
     </div>
   </section>
 
-  <!-- METHOD -->
-  <section class="band">
-    <div class="wrap tight">
-      <p class="kicker rv">How we measured</p>
-      <h3 class="rv" style="font-size:32px;letter-spacing:-.03em;max-width:24ch;--i:1">What was run, and on what.</h3>
-      <ul class="notes rv" style="--i:2">
-            <li>Quire 1.39.4 and MuPDF 1.28.6, both as WebAssembly in Node 26.13.0 on Apple M2 (MacBook Air, darwin-arm64). These numbers stand until a Linux VPS sweep. Redaction and write-overlay figures are carried forward from the 1.39.1 linux-x64 run. Not measured in a browser. MuPDF was used only as a black box (the official npm package). Native C vs native Rust was not mixed in.</li>
+  <section class="band" id="faq">
+    <div class="wrap">
+      <p class="kicker">Questions</p>
+      <h2>What people ask about Quire.</h2>
+      <div class="faq">
+        <dl>
+          <dt>What is Quire?</dt>
+          <dd><span translate="no">Quire</span> is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6&nbsp;MB of WebAssembly, and from Python, Rust and C. It is MIT or Apache-2.0 licensed.</dd>
+          <dt>Is this the Quire project-management app, or Quire PDF?</dt>
+          <dd>No. This Quire is a PDF library. It is not the Quire project-management app, and it is not the hosted JSON-to-PDF API at quirepdf.dev.</dd>
+          <dt>How do I install it?</dt>
+          <dd>From npm: <code>npm install @sahil_fruitwala/quire-pdf</code>. Python wheels and a C library are on GitHub releases. The Rust crate is a git dependency. See <a href="docs.html">Using Quire</a>.</dd>
+          <dt>How does it compare with MuPDF?</dt>
+          <dd>On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6&nbsp;MB against 10.4&nbsp;MB, start-and-save is 12&nbsp;ms against 21&nbsp;ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree, on XPS and EPUB, and on writing fewer invalid files when recovery fails. <a href="#honest">Full table</a>. Linux VPS numbers are pending.</dd>
+          <dt>Does it run in the browser?</dt>
+          <dd>Yes. Call <code>init()</code> once, then open and save PDFs in the tab or in a Web Worker. The engine is a 2.6&nbsp;MB WebAssembly module.</dd>
+          <dt>What licence is it?</dt>
+          <dd>MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence.</dd>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="method">
+    <div class="wrap">
+      <p class="kicker">How we measured</p>
+      <h2>What was run, and on what.</h2>
+      <ul class="notes">
+        <li>Quire 1.39.4 and MuPDF 1.28.6, both as WebAssembly in Node 26.13.0 on Apple M2 (MacBook Air, darwin-arm64). These numbers stand until a Linux VPS sweep. Redaction and write-overlay figures are carried forward from the 1.39.1 linux-x64 run. Not measured in a browser. MuPDF was used only as a black box (the official npm package). Native C vs native Rust was not mixed in.</li>
         <li>Real files: 1,000 PDFs from the SafeDocs CC-MAIN-2021-31 web crawl plus generated and third-party tests (1,287 PDFs). Ratios marked “typical” are the geometric mean of per-file ratios; “total” compares summed time.</li>
         <li>Large files are generated: scans and photos of 13 to 258 MB. Each operation ran in its own process, median of three. Memory is peak resident size above the starting point.</li>
         <li>The 500-page document is generated text. Each operation is the median of ten runs.</li>
@@ -269,9 +330,133 @@ pdf.deletePages([5]);
   </section>
 </main>
 
-<footer class="band alt">
-  <div><span>Quire 1.39.4 compared with MuPDF 1.28.6</span><span>Apple M2, Node 26, December 2026 · Linux VPS results pending</span></div>
+<footer class="colophon">
+  <div>
+    <span><strong translate="no">Quire</strong> 1.39.4 compared with <span translate="no">MuPDF</span> 1.28.6</span>
+    <span>Apple M2, Node 26, December 2026 · Linux VPS results pending</span>
+  </div>
 </footer>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://quire.simplystupidapps.com/#website",
+      "url": "https://quire.simplystupidapps.com/",
+      "name": "Quire",
+      "description": "A PDF engine written in Rust that runs in the browser as 2.6 MB of WebAssembly.",
+      "inLanguage": "en",
+      "publisher": { "@id": "https://quire.simplystupidapps.com/#author" }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://quire.simplystupidapps.com/#webpage",
+      "url": "https://quire.simplystupidapps.com/",
+      "name": "Quire — a PDF engine in 2.6 MB of WebAssembly",
+      "isPartOf": { "@id": "https://quire.simplystupidapps.com/#website" },
+      "about": { "@id": "https://quire.simplystupidapps.com/#software" },
+      "primaryImageOfPage": { "@id": "https://quire.simplystupidapps.com/#og" },
+      "inLanguage": "en"
+    },
+    {
+      "@type": "ImageObject",
+      "@id": "https://quire.simplystupidapps.com/#og",
+      "url": "https://quire.simplystupidapps.com/og.jpg",
+      "width": 1280,
+      "height": 720
+    },
+    {
+      "@type": "Person",
+      "@id": "https://quire.simplystupidapps.com/#author",
+      "name": "Sahil Fruitwala",
+      "url": "https://github.com/SahilFruitwala",
+      "sameAs": [
+        "https://github.com/SahilFruitwala",
+        "https://www.linkedin.com/in/sahilfruitwala"
+      ]
+    },
+    {
+      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "@id": "https://quire.simplystupidapps.com/#software",
+      "name": "Quire",
+      "alternateName": ["quire-pdf", "@sahil_fruitwala/quire-pdf"],
+      "description": "A PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6 MB of WebAssembly, and from Python, Rust and C. Not the Quire project-management app, and not a hosted JSON-to-PDF API.",
+      "url": "https://quire.simplystupidapps.com/",
+      "image": "https://quire.simplystupidapps.com/og.jpg",
+      "codeRepository": "https://github.com/SahilFruitwala/quire",
+      "downloadUrl": "https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf",
+      "programmingLanguage": ["Rust", "JavaScript", "Python", "C"],
+      "runtimePlatform": ["WebAssembly", "Node.js"],
+      "softwareVersion": "1.39.4",
+      "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+      "isAccessibleForFree": true,
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Web, Linux, macOS, Windows",
+      "author": { "@id": "https://quire.simplystupidapps.com/#author" },
+      "sameAs": [
+        "https://github.com/SahilFruitwala/quire",
+        "https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://quire.simplystupidapps.com/#faq",
+      "url": "https://quire.simplystupidapps.com/#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is Quire?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Quire is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6 MB of WebAssembly, and from Python, Rust and C. It is MIT or Apache-2.0 licensed."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is this the Quire project-management app, or Quire PDF?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. This Quire is a PDF library. It is not the Quire project-management app, and it is not the hosted JSON-to-PDF API at quirepdf.dev."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install it?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "From npm: npm install @sahil_fruitwala/quire-pdf. Python wheels and a C library are on GitHub releases. The Rust crate is a git dependency. See Using Quire."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does it compare with MuPDF?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6 MB against 10.4 MB, start-and-save is 12 ms against 21 ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree, on XPS and EPUB, and on writing fewer invalid files when recovery fails. Linux VPS numbers are pending."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does it run in the browser?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Call init() once, then open and save PDFs in the tab or in a Web Worker. The engine is a 2.6 MB WebAssembly module."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What licence is it?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
 <script src="assets/theme.js"></script>
 <script src="assets/app.js"></script>
 </body>

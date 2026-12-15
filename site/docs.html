@@ -3,20 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Quire docs</title>
-<meta name="description" content="How to install and use Quire, the PDF engine, from JavaScript, Python, Rust and C.">
+<title>Using Quire — install, merge, compress, fill, render</title>
+<meta name="description" content="Install Quire from npm, then merge, compress, fill, render and read PDFs in Node, the browser, Python, Rust or C. ESM, TypeScript types, WebAssembly SIMD.">
+<meta name="author" content="Sahil Fruitwala">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<link rel="canonical" href="https://quire.simplystupidapps.com/docs.html">
+<link rel="alternate" type="text/plain" title="LLM facts" href="https://quire.simplystupidapps.com/llms.txt">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3ead8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16120e" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Quire">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://quire.simplystupidapps.com/docs.html">
+<meta property="og:title" content="Using Quire — install, merge, compress, fill, render">
+<meta property="og:description" content="Install Quire from npm, then merge, compress, fill, render and read PDFs in Node, the browser, Python, Rust or C.">
+<meta property="og:image" content="https://quire.simplystupidapps.com/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="720">
+<meta property="og:image:alt" content="Quire, a PDF engine that fits in the tab, with a gathering of paper sheets.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Using Quire — install, merge, compress, fill, render">
+<meta name="twitter:description" content="Install Quire from npm, then merge, compress, fill, render and read PDFs in Node, the browser, Python, Rust or C.">
+<meta name="twitter:image" content="https://quire.simplystupidapps.com/og.jpg">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="license" href="https://github.com/SahilFruitwala/quire/blob/master/LICENSE-MIT">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;0,6..72,700;1,6..72,400&display=swap">
 <script>(function(){try{var t=localStorage.getItem("quire-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}})();</script>
 <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
-<nav>
+<a class="skip" href="#main">Skip to content</a>
+<header class="masthead">
+<nav aria-label="Primary">
   <div>
-    <a class="home" href="./"><strong>Quire</strong></a>
+    <a class="home" href="./"><strong translate="no">Quire</strong></a>
     <div class="nav-right">
     <ul>
       <li><a href="./">Overview</a></li>
@@ -31,12 +55,25 @@
     </div>
   </div>
 </nav>
+</header>
 
-<main class="docs">
+<main class="docs" id="main">
 <header>
 <h1>Using Quire</h1>
 <p class="lede">Install it, then merge, compress, fill, render and read PDFs.</p>
-<ul class="toc"><li><a href="#packages">Packages</a></li><li><a href="#install">quire-pdf</a></li><li><a href="#tasks">Common tasks</a></li><li><a href="#errors">Errors</a></li><li><a href="#codecs">codecs</a></li><li><a href="#fonts">fonts</a></li><li><a href="#fonts-cjk">fonts-cjk</a></li><li><a href="#cmaps">cmaps</a></li><li><a href="#python">Python</a></li><li><a href="#rust">Rust</a></li><li><a href="#c">C</a></li></ul>
+<ol class="toc">
+  <li><a href="#packages">Packages</a></li>
+  <li><a href="#install">quire-pdf</a></li>
+  <li><a href="#tasks">Common Tasks</a></li>
+  <li><a href="#errors">Errors</a></li>
+  <li><a href="#codecs">Codecs</a></li>
+  <li><a href="#fonts">Fonts</a></li>
+  <li><a href="#fonts-cjk">Fonts-CJK</a></li>
+  <li><a href="#cmaps">CMaps</a></li>
+  <li><a href="#python">Python</a></li>
+  <li><a href="#rust">Rust</a></li>
+  <li><a href="#c">C</a></li>
+</ol>
 </header>
 <section class="doc" id="packages">
 <h2>Packages</h2>
@@ -54,7 +91,7 @@
 </tbody></table></div>
 </section>
 <section class="doc" id="install">
-<h2>quire-pdf: the main package</h2>
+<h2>quire-pdf: The Main Package</h2>
 <pre tabindex="0">npm install @sahil_fruitwala/quire-pdf</pre>
 <p>ESM only, with TypeScript types. Needs WebAssembly SIMD: every current browser, and Node 16.4 or newer.</p>
 <h3>Node</h3>
@@ -76,7 +113,7 @@ pdf.rotate([1], 90);
 <span class="k">const</span> blob = new Blob([pdf.save({ compress: true })], { type: <span class="s">"application/pdf"</span> });</pre>
 </section>
 <section class="doc" id="tasks">
-<h2>Common tasks</h2>
+<h2>Common Tasks</h2>
 <p><b>Page numbers:</b> <code>rotate</code>, <code>deletePages</code>, <code>reorder</code> and <code>merge</code> selections count from 1. Rendering, text, drawing, redaction and annotations count from 0.</p>
 <h3>Merge and split</h3><pre tabindex="0"><span class="k">using</span> merged = Pdf.merge([a, { pdf: b, pages: <span class="s">"2-4,9"</span> }], { bookmarks: true });
 <span class="k">using</span> part = Pdf.merge([{ pdf, pages: <span class="s">"5-8"</span> }]);  <span class="c"> // extract pages 5-8</span></pre><h3>Compress</h3><pre tabindex="0">pdf.save({ compress: true });                                   <span class="c"> // lossless</span>
@@ -186,9 +223,69 @@ quire_free(doc);</pre><p><a href="https://github.com/SahilFruitwala/quire/blob/m
 </section>
 </main>
 
-<footer>
-  <div><span>Quire 1.39.4 · MIT OR Apache-2.0</span><span><a href="./#honest">How it compares with MuPDF</a></span></div>
+<footer class="colophon">
+  <div>
+    <span><strong translate="no">Quire</strong> 1.39.4 · MIT OR Apache-2.0</span>
+    <span><a href="./#honest">How It Compares with MuPDF</a></span>
+  </div>
 </footer>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "Quire", "item": "https://quire.simplystupidapps.com/" },
+        { "@type": "ListItem", "position": 2, "name": "Using Quire", "item": "https://quire.simplystupidapps.com/docs.html" }
+      ]
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://quire.simplystupidapps.com/docs.html#article",
+      "headline": "Using Quire",
+      "name": "Using Quire",
+      "description": "Install it, then merge, compress, fill, render and read PDFs.",
+      "url": "https://quire.simplystupidapps.com/docs.html",
+      "image": "https://quire.simplystupidapps.com/og.jpg",
+      "inLanguage": "en",
+      "author": {
+        "@type": "Person",
+        "name": "Sahil Fruitwala",
+        "url": "https://github.com/SahilFruitwala"
+      },
+      "about": {
+        "@type": "SoftwareSourceCode",
+        "name": "Quire",
+        "codeRepository": "https://github.com/SahilFruitwala/quire",
+        "softwareVersion": "1.39.4"
+      }
+    },
+    {
+      "@type": "HowTo",
+      "name": "Install Quire in Node.js",
+      "description": "Install the Quire PDF engine from npm and rotate, then save a file.",
+      "totalTime": "PT2M",
+      "tool": {
+        "@type": "HowToTool",
+        "name": "@sahil_fruitwala/quire-pdf"
+      },
+      "step": [
+        {
+          "@type": "HowToStep",
+          "name": "Install the package",
+          "text": "npm install @sahil_fruitwala/quire-pdf"
+        },
+        {
+          "@type": "HowToStep",
+          "name": "Open, edit and save",
+          "text": "Pdf.open the file bytes, call rotate or other edits, then pdf.save({ compress: true }). In Node there is nothing to initialise. In the browser, call init() once first."
+        }
+      ]
+    }
+  ]
+}
+</script>
 <script src="assets/theme.js"></script>
 </body>
 </html>
