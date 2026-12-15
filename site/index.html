@@ -165,7 +165,7 @@ pdf.deletePages([5]);
     <div class="wrap">
       <p class="kicker">Performance</p>
       <h2>Where the time goes, side by side.</h2>
-      <p class="lede"><span translate="no">Quire</span> 1.39.4 and <span translate="no">MuPDF</span> 1.28.6 on the same files, on an Apple M2. Linux numbers from the VPS are still to come. Pick a case and replay it.</p>
+      <p class="lede"><span translate="no">Quire</span> 1.39.4 and <span translate="no">MuPDF</span> 1.28.6 on the same files, on an Apple M2. linux-x64 VPS ratios are in the table. Pick a case and replay it.</p>
 
       <div class="ctl">
         <div class="seg" id="dataset" role="radiogroup" aria-label="File type">
@@ -199,7 +199,7 @@ pdf.deletePages([5]);
     <div class="wrap">
       <p class="kicker">Quire vs MuPDF</p>
       <h2>Where it wins today, and where it doesn’t yet.</h2>
-      <p class="lede"><span translate="no">Quire</span> 1.39.4 against <span translate="no">MuPDF</span> 1.28.6, mostly on 1,287 real and test PDFs, measured on Apple M2. Linux VPS results are pending. Like-for-like rows are called out.</p>
+      <p class="lede"><span translate="no">Quire</span> 1.39.4 against <span translate="no">MuPDF</span> 1.28.6, mostly on 1,287 real and test PDFs. Replay times are Apple M2; linux-x64 VPS ratios are noted where they differ. Like-for-like rows are called out.</p>
 
       <div class="ctl">
         <div class="seg" id="filter" role="radiogroup" aria-label="Filter results">
@@ -217,7 +217,7 @@ pdf.deletePages([5]);
             <tr data-r="good"><td>Start-up and download</td><td><span class="tag good">Quire ahead</span></td><td><p>2.6 MB and 12 ms, against 10.4 MB and 21 ms.</p></td></tr>
             <tr data-r="good"><td>Large documents</td><td><span class="tag good">Quire ahead</span></td><td><p>On scans and photos of 13 to 258 MB, Quire takes 0.23 to 1.00× MuPDF’s time and up to 5.6× less peak memory. MuPDF ran out of WebAssembly memory merging and splitting the two files over 200 MB; Quire finished them.</p></td></tr>
             <tr data-r="good"><td>Merging untagged files</td><td><span class="tag good">Quire ahead</span></td><td><p>865 files, each merged with itself: Quire takes 0.49× MuPDF’s time on the typical file and 0.39× in total.</p></td></tr>
-            <tr data-r="warn"><td>Merging tagged files, tree kept</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>The other 382 files carry accessibility tags. Quire copies the tag structure; MuPDF’s <code>graftPage</code> drops it. With the extra work, Quire takes 1.29× MuPDF’s time on the typical file and 1.40× in total. Not like-for-like. These are Apple M2 figures; on linux-x64 at 1.39.1 this row was 0.98× / 0.93×.</p></td></tr>
+            <tr data-r="warn"><td>Merging tagged files, tree kept</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>The other 382 files carry accessibility tags. Quire copies the tag structure; MuPDF’s <code>graftPage</code> drops it. With the extra work, Quire takes 1.29× MuPDF’s time on the typical file and 1.40× in total on Apple M2. Not like-for-like. On linux-x64 with the same engine the row is 1.00× typical and 0.96× total (even).</p></td></tr>
             <tr data-r="good"><td>Merging tagged files, like for like</td><td><span class="tag good">Quire ahead</span></td><td><p>Same 382 files with Quire’s <code>dropStructureTree</code>, so both drop tags: 0.52× on the typical file and 0.47× in total.</p></td></tr>
             <tr data-r="good"><td>Text extraction</td><td><span class="tag good">Quire ahead</span></td><td><p>0.45× MuPDF’s time on the typical file (pages 1 to 10 of 1,251 files), with Adobe’s CID maps registered. The two find 99.2% / 98.7% of the same words. 20 files stay under 90% recall.</p></td></tr>
             <tr data-r="good"><td>Rendering thumbnails</td><td><span class="tag good">Quire ahead</span></td><td><p>Pages 1 to 3 at 0.25×, codecs registered, on 1,242 files both can draw: Quire takes 0.54× MuPDF’s time on the typical file and 0.72× in total. Substitute fonts were not registered; MuPDF has them built in.</p></td></tr>
@@ -267,7 +267,7 @@ pdf.deletePages([5]);
         <div class="lane">
           <h3>Speed</h3>
           <ul>
-            <li><b>Deep tagged-merge outliers</b>Keeping the tag structure is still slower than MuPDF on Apple M2 (1.29× typical, 1.40× total). Like-for-like with tags dropped, Quire is 0.52×. A handful of very deep structure trees dominate the keep-tree row. Linux VPS numbers are pending.</li>
+            <li><b>Deep tagged-merge outliers</b>Keeping the tag structure is still slower than MuPDF on Apple M2 (1.29× typical, 1.40× total). On linux-x64 it is even (1.00× typical, 0.96× total). Like-for-like with tags dropped, Quire is 0.52× on M2 and 0.41× on linux-x64. A handful of very deep structure trees dominate the keep-tree row on M2.</li>
           </ul>
         </div>
         <div class="lane">
@@ -301,7 +301,7 @@ pdf.deletePages([5]);
           <dt>How do I install it?</dt>
           <dd>From npm: <code>npm install @sahil_fruitwala/quire-pdf</code>. Python wheels and a C library are on GitHub releases. The Rust crate is a git dependency. See <a href="docs.html">Using Quire</a>.</dd>
           <dt>How does it compare with MuPDF?</dt>
-          <dd>On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6&nbsp;MB against 10.4&nbsp;MB, start-and-save is 12&nbsp;ms against 21&nbsp;ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree, on XPS and EPUB, and on writing fewer invalid files when recovery fails. <a href="#honest">Full table</a>. Linux VPS numbers are pending.</dd>
+          <dd>On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6&nbsp;MB against 10.4&nbsp;MB, start-and-save is 12&nbsp;ms against 21&nbsp;ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree (M2 only; linux-x64 is even), on XPS and EPUB, and on writing fewer invalid files when recovery fails. <a href="#honest">Full table</a>.</dd>
           <dt>Does it run in the browser?</dt>
           <dd>Yes. Call <code>init()</code> once, then open and save PDFs in the tab or in a Web Worker. The engine is a 2.6&nbsp;MB WebAssembly module.</dd>
           <dt>What licence is it?</dt>
@@ -316,7 +316,7 @@ pdf.deletePages([5]);
       <p class="kicker">How we measured</p>
       <h2>What was run, and on what.</h2>
       <ul class="notes">
-        <li>Quire 1.39.4 and MuPDF 1.28.6, both as WebAssembly in Node 26.13.0 on Apple M2 (MacBook Air, darwin-arm64). These numbers stand until a Linux VPS sweep. Redaction and write-overlay figures are carried forward from the 1.39.1 linux-x64 run. Not measured in a browser. MuPDF was used only as a black box (the official npm package). Native C vs native Rust was not mixed in.</li>
+        <li>Quire 1.39.4 and MuPDF 1.28.6, both as WebAssembly. Headline replay times are Node 26.13.0 on Apple M2 (MacBook Air, darwin-arm64). The same engine was re-run on linux-x64 (2-core Haswell VPS, Node 24.24.0): tagged keep-tree 1.00× typical / 0.96× total; damaged files 4,883 valid of 6,175 against 3,883, with two large sources skipped on a 40&nbsp;s timeout (<code>0000333.pdf</code>, <code>0000849.pdf</code>); scan-100 and scan-500 PSNR both 34.1&nbsp;dB. Redaction and write-overlay figures are carried forward from the 1.39.1 linux-x64 run. Not measured in a browser. MuPDF was used only as a black box (the official npm package). Native C vs native Rust was not mixed in.</li>
         <li>Real files: 1,000 PDFs from the SafeDocs CC-MAIN-2021-31 web crawl plus generated and third-party tests (1,287 PDFs). Ratios marked “typical” are the geometric mean of per-file ratios; “total” compares summed time.</li>
         <li>Large files are generated: scans and photos of 13 to 258 MB. Each operation ran in its own process, median of three. Memory is peak resident size above the starting point.</li>
         <li>The 500-page document is generated text. Each operation is the median of ten runs.</li>
@@ -333,7 +333,7 @@ pdf.deletePages([5]);
 <footer class="colophon">
   <div>
     <span><strong translate="no">Quire</strong> 1.39.4 compared with <span translate="no">MuPDF</span> 1.28.6</span>
-    <span>Apple M2, Node 26, December 2026 · Linux VPS results pending</span>
+    <span>Apple M2, Node 26 · linux-x64 VPS, Node 24 · December 2026</span>
   </div>
 </footer>
 <script type="application/ld+json">
@@ -433,7 +433,7 @@ pdf.deletePages([5]);
           "name": "How does it compare with MuPDF?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6 MB against 10.4 MB, start-and-save is 12 ms against 21 ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree, on XPS and EPUB, and on writing fewer invalid files when recovery fails. Linux VPS numbers are pending."
+            "text": "On Apple M2, Quire 1.39.4 against MuPDF 1.28.6 (both WebAssembly): Quire’s download is 2.6 MB against 10.4 MB, start-and-save is 12 ms against 21 ms, and it wrote valid output from 4,887 of 6,180 damaged files against 3,886. MuPDF is ahead on merging tagged files when Quire keeps the tag tree (M2 only; linux-x64 is even), on XPS and EPUB, and on writing fewer invalid files when recovery fails."
           }
         },
         {

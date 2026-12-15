@@ -40,7 +40,7 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 
 ## Comparison with MuPDF
 
-Head-to-head, Quire 1.39.4 vs MuPDF 1.28.6, both as WebAssembly in Node 26.13.0 on Apple M2, December 2026. Linux VPS numbers are pending. Full table: https://quire.simplystupidapps.com/#honest
+Head-to-head, Quire 1.39.4 vs MuPDF 1.28.6, both as WebAssembly in Node 26.13.0 on Apple M2, December 2026. linux-x64 VPS (Node 24) was also run: tagged keep-tree is even there (1.00× / 0.96×); scan PSNR matches at 34.1 dB. Full table: https://quire.simplystupidapps.com/#honest
 
 - Download: 2.6 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli)
 - Start and save a first page: 12 ms vs 21 ms
