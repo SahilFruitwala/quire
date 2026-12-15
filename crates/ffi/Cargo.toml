@@ -14,9 +14,10 @@ name = "quire"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-# Native builds take every decoder (JBIG2, JPEG 2000, WebP): the WASM
-# split into a codecs module (D68) is about download size only.
-quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp"] }
+# Native builds take every decoder and the bundled standard-14 substitute
+# fonts: the WASM split into separate packages (D66, D68) is about download
+# size only.
+quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp", "bundled-fonts"] }
 # The seed for encrypted saves (D118, D156): the OS random source.
 getrandom = "0.3"
 
