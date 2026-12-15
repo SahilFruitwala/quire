@@ -63,6 +63,12 @@ pub struct Document {
     /// `cells[i]`. A sorted list and a binary search, not a map: no map
     /// code or collect sort in the WASM, and a cheaper lookup (D104).
     slots: Vec<u32>,
+    /// When `slots` is contiguous (`slots[i] == base + i`), `cell` indexes
+    /// directly instead of binary-searching.
+    dense_base: Option<u32>,
+    /// True when every in-use xref entry has generation 0 (nearly all PDFs),
+    /// letting `check_generation` skip the xref `BTreeMap` lookup.
+    all_gen_zero: bool,
     cells: Vec<OnceCell<Object>>,
     /// Objects currently being loaded (cycle detection).
     in_progress: RefCell<BTreeSet<u32>>,
@@ -358,6 +364,15 @@ impl Document {
     fn build(data: Arc<Vec<u8>>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
         // The xref's keys come out in order.
         let slots: Vec<u32> = xref.entries.keys().copied().collect();
+        let dense_base = slots.first().copied().filter(|&first| {
+            slots.last().copied().is_some_and(|last| {
+                last.saturating_sub(first) as usize == slots.len().saturating_sub(1)
+            })
+        });
+        let all_gen_zero = xref
+            .entries
+            .values()
+            .all(|e| !matches!(e, XrefEntry::InUse { generation, .. } if *generation != 0));
         let cells = std::iter::repeat_with(OnceCell::new)
             .take(slots.len())
             .collect();
@@ -376,6 +391,8 @@ impl Document {
             limits: opts.limits.clone(),
             diag: RefCell::new(diag),
             slots,
+            dense_base,
+            all_gen_zero,
             cells,
             in_progress: RefCell::new(BTreeSet::new()),
             expanded: RefCell::new(BTreeSet::new()),
@@ -451,6 +468,8 @@ impl Document {
             strict: opts.strict,
             limits: opts.limits,
             slots: Vec::new(),
+            dense_base: None,
+            all_gen_zero: true,
             cells: Vec::new(),
             in_progress: RefCell::new(BTreeSet::new()),
             expanded: RefCell::new(BTreeSet::new()),
@@ -823,8 +842,12 @@ impl Document {
     }
 
     /// The cache cell of object `num`, if the xref has it.
+    #[inline]
     fn cell(&self, num: u32) -> Option<&OnceCell<Object>> {
-        let i = self.slots.binary_search(&num).ok()?;
+        let i = match self.dense_base {
+            Some(base) => num.checked_sub(base)? as usize,
+            None => self.slots.binary_search(&num).ok()?,
+        };
         self.cells.get(i)
     }
 
@@ -842,6 +865,30 @@ impl Document {
                     .insert(Name::from("Root"), Object::Dict(cat));
             }
         }
+    }
+
+    /// Replace (or create) an object in the overlay without resetting caches.
+    /// Only for populating a fresh document that has no populated caches yet.
+    pub(crate) fn set_raw(&mut self, id: ObjId, obj: Object) {
+        if id.num >= self.next_num {
+            self.next_num = id.num.saturating_add(1);
+        }
+        self.overlay.insert(id.num, obj);
+    }
+
+    /// Add a new object without resetting caches (for a fresh document under
+    /// construction, e.g. merge).
+    pub(crate) fn add_raw(&mut self, obj: Object) -> Result<ObjId> {
+        let num = self.next_num;
+        if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
+            return Err(Error::limit(
+                LimitKind::ObjectCount,
+                "no object numbers left",
+            ));
+        }
+        self.next_num = num.saturating_add(1);
+        self.overlay.insert(num, obj);
+        Ok(ObjId::new(num, 0))
     }
 
     /// Replace (or create) an object in the overlay.
@@ -928,7 +975,11 @@ impl Document {
         !self.strict && e.code.is_none() && matches!(e.kind, ErrorKind::Syntax | ErrorKind::Xref)
     }
 
+    #[inline]
     fn check_generation(&self, id: ObjId) -> Result<()> {
+        if id.generation == 0 && self.all_gen_zero {
+            return Ok(());
+        }
         let expected = match self.xref.get(id.num) {
             Some(XrefEntry::InUse { generation, .. }) => generation,
             Some(XrefEntry::Compressed { .. }) => 0,

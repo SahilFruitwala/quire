@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::document::{Document, OpenOptions};
 use crate::error::{Result, Warning, WarningCode};
-use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
+use crate::object::{Dict, IdMap, IdSet, Name, ObjId, Object, Stream, StreamData};
 use crate::pagetree::Page;
 
 /// Maximum kids per node of the output page tree.
@@ -86,7 +86,7 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
     let mut leaves: Vec<(ObjId, Dict)> = Vec::new();
     let mut max_version: Option<Vec<u8>> = None;
     let mut oc: Option<Dict> = None;
-    let mut shared: Vec<(&Document, BTreeMap<ObjId, ObjId>)> = Vec::new();
+    let mut shared: Vec<(&Document, IdMap<ObjId>)> = Vec::new();
     let mut outline_tops: Vec<nav::TopItem> = Vec::new();
     let mut dests: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
     let mut acro = form::Acc::default();
@@ -116,6 +116,7 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
                 .collect::<Result<_>>()?,
         };
         let mut copier = Copier::new(src, &tree.nodes);
+        copier.raw_out = true;
         copier.names = nav::named_dests(src);
         // Objects (fonts, images, content) already copied from this same
         // document by an earlier input are reused, not written twice.
@@ -125,7 +126,7 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         // New ids first so links between selected pages can be remapped.
         let mut page_ids = Vec::with_capacity(selected.len());
         for page in &selected {
-            let id = out.add(Object::Null)?;
+            let id = out.add_raw(Object::Null)?;
             copier.page_map.entry(page.id).or_insert(id);
             page_ids.push(id);
         }
@@ -220,15 +221,15 @@ pub fn merge_with(inputs: &[MergeInput<'_>], opts: &MergeOptions) -> Result<Docu
         }
         // Annotations belong to one page (/P), and form fields to one copy,
         // so each copy gets its own.
-        let mut streams: BTreeMap<ObjId, ObjId> = BTreeMap::new();
+        let mut streams: IdMap<ObjId> = IdMap::default();
         streams.extend(
             copier
                 .map
                 .iter()
                 .filter(|(old, _)| {
-                    !is_annotation(src.get(**old))
+                    !copier.struct_elems.contains(old)
                         && !copier.fields.contains(old)
-                        && !copier.struct_elems.contains(old)
+                        && !is_annotation(src.get(**old))
                 })
                 .map(|(o, n)| (*o, *n)),
         );
@@ -737,9 +738,9 @@ pub(crate) struct Copier<'s> {
     /// Every page-tree node of the source (never followed).
     tree_nodes: &'s BTreeSet<ObjId>,
     /// Selected source page → its (first) copy.
-    pub(crate) page_map: BTreeMap<ObjId, ObjId>,
+    pub(crate) page_map: IdMap<ObjId>,
     /// Source object → output object, for everything else.
-    pub(crate) map: BTreeMap<ObjId, ObjId>,
+    pub(crate) map: IdMap<ObjId>,
     /// Allocated but not yet filled.
     queue: VecDeque<(ObjId, ObjId)>,
     pub(crate) dropped_links: usize,
@@ -748,26 +749,32 @@ pub(crate) struct Copier<'s> {
     pub(crate) names: BTreeMap<Vec<u8>, Vec<Object>>,
     /// Source objects written with a different value (links whose
     /// destination was made explicit).
-    overrides: BTreeMap<ObjId, Object>,
+    overrides: IdMap<Object>,
     /// The source has an `/AcroForm`: widgets are kept (D25).
     keep_widgets: bool,
     /// Pruned form fields: references to them become null.
-    blocked: BTreeSet<ObjId>,
+    blocked: IdSet,
     /// Kept form fields (copied once per input, never shared).
-    fields: BTreeSet<ObjId>,
+    fields: IdSet,
     /// Structure elements of the source (copied per input, never shared).
-    struct_elems: BTreeSet<ObjId>,
+    struct_elems: IdSet,
     /// New `/StructParent` keys for annotations (D34).
-    struct_parent: BTreeMap<ObjId, i64>,
+    struct_parent: IdMap<i64>,
     /// Source annotation → its first copy, for those of a page selected
     /// twice: the copy the structure tree refers to (D160).
-    pub(crate) first_copies: BTreeMap<ObjId, ObjId>,
+    pub(crate) first_copies: IdMap<ObjId>,
     /// New keys for XObjects' `/StructParent(s)`; `None` for an untagged
     /// source (and outside merge), whose keys are dropped.
     pub(crate) xkeys: Option<structure::XKeys>,
     /// The source's structure index (D139): its elements not in
     /// `struct_elems` were skipped by the pruner, and are dropped.
     struct_index: Option<std::sync::Arc<structure::Index>>,
+    /// When true, every newly allocated source object is recorded in
+    /// `struct_elems` so it is not shared with later inputs of the same doc.
+    pub(super) tracking_struct: bool,
+    /// When true, `out` is a fresh document with no populated caches, so
+    /// `add_raw`/`set_raw` can skip cache resets.
+    pub(super) raw_out: bool,
 }
 
 impl<'s> Copier<'s> {
@@ -775,21 +782,23 @@ impl<'s> Copier<'s> {
         Copier {
             src,
             tree_nodes,
-            page_map: BTreeMap::new(),
-            map: BTreeMap::new(),
+            page_map: IdMap::default(),
+            map: IdMap::default(),
             queue: VecDeque::new(),
             dropped_links: 0,
             dropped_widgets: 0,
             names: BTreeMap::new(),
-            overrides: BTreeMap::new(),
+            overrides: IdMap::default(),
             keep_widgets: false,
-            blocked: BTreeSet::new(),
-            fields: BTreeSet::new(),
-            struct_elems: BTreeSet::new(),
-            struct_parent: BTreeMap::new(),
-            first_copies: BTreeMap::new(),
+            blocked: IdSet::default(),
+            fields: IdSet::default(),
+            struct_elems: IdSet::default(),
+            struct_parent: IdMap::default(),
+            first_copies: IdMap::default(),
             xkeys: None,
             struct_index: None,
+            tracking_struct: false,
+            raw_out: false,
         }
     }
 
@@ -960,8 +969,15 @@ impl<'s> Copier<'s> {
         if matches!(self.src.get(id)?, Object::Null) {
             return Ok(Object::Null);
         }
-        let new = out.add(Object::Null)?;
+        let new = if self.raw_out {
+            out.add_raw(Object::Null)?
+        } else {
+            out.add(Object::Null)?
+        };
         self.map.insert(id, new);
+        if self.tracking_struct {
+            self.struct_elems.insert(id);
+        }
         self.queue.push_back((id, new));
         Ok(Object::Ref(new))
     }
@@ -1037,7 +1053,11 @@ impl<'s> Copier<'s> {
                 self.rekey_xobject(&mut st.dict);
             }
             let copied = self.copy(&obj, out)?;
-            out.set(new, copied);
+            if self.raw_out {
+                out.set_raw(new, copied);
+            } else {
+                out.set(new, copied);
+            }
         }
         Ok(())
     }

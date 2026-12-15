@@ -1,6 +1,8 @@
 //! The PDF object model (D13).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 /// Identity of an indirect object: object number and generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,30 +17,118 @@ impl ObjId {
     }
 }
 
-/// A PDF name, stored as its decoded bytes (no leading `/`, `#xx` resolved).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Name(Box<[u8]>);
+/// Fast multiplicative hasher for [`ObjId`] keys.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
 
-impl Name {
-    pub fn new(bytes: impl Into<Box<[u8]>>) -> Self {
-        Name(bytes.into())
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
     }
 
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+pub(crate) type IdMap<V> = HashMap<ObjId, V, BuildHasherDefault<IdHasher>>;
+pub(crate) type IdSet = HashSet<ObjId, BuildHasherDefault<IdHasher>>;
+
+#[cfg(target_pointer_width = "64")]
+const NAME_INLINE_CAP: usize = 22;
+#[cfg(not(target_pointer_width = "64"))]
+const NAME_INLINE_CAP: usize = 14;
+
+#[derive(Clone)]
+enum NameInner {
+    Inline {
+        len: u8,
+        bytes: [u8; NAME_INLINE_CAP],
+    },
+    Heap(Box<[u8]>),
+}
+
+/// A PDF name, stored as its decoded bytes (no leading `/`, `#xx` resolved).
+/// Short names (up to 22 bytes on 64-bit, 14 on 32-bit) live inline with no
+/// heap allocation.
+#[derive(Clone)]
+pub struct Name(NameInner);
+
+impl Name {
+    pub fn new(bytes: impl AsRef<[u8]>) -> Self {
+        let b = bytes.as_ref();
+        if let Ok(len) = u8::try_from(b.len())
+            && b.len() <= NAME_INLINE_CAP
+        {
+            let mut buf = [0u8; NAME_INLINE_CAP];
+            if let Some(dst) = buf.get_mut(..b.len()) {
+                dst.copy_from_slice(b);
+            }
+            Name(NameInner::Inline { len, bytes: buf })
+        } else {
+            Name(NameInner::Heap(b.into()))
+        }
+    }
+
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            NameInner::Inline { len, bytes } => bytes.get(..usize::from(*len)).unwrap_or_default(),
+            NameInner::Heap(b) => b,
+        }
+    }
+}
+
+impl PartialEq for Name {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl Hash for Name {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
     }
 }
 
 impl fmt::Debug for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "/{}", String::from_utf8_lossy(&self.0))
+        write!(f, "/{}", String::from_utf8_lossy(self.as_bytes()))
     }
 }
 
 impl From<&str> for Name {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn from(s: &str) -> Self {
-        Name(s.as_bytes().into())
+        Name::new(s.as_bytes())
     }
 }
 

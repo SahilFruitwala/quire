@@ -470,7 +470,7 @@ impl Document {
     }
 
     pub(crate) fn select_state(&mut self, f: &Located, state: &str, need: &mut bool) {
-        let v = Object::Name(Name::new(state.as_bytes().to_vec()));
+        let v = Object::Name(Name::new(state.as_bytes()));
         self.update(f.id, |d| {
             d.insert(Name::from("V"), v.clone());
         });
@@ -488,10 +488,7 @@ impl Document {
                 "Off"
             };
             self.update(*w, |d| {
-                d.insert(
-                    Name::from("AS"),
-                    Object::Name(Name::new(as_.as_bytes().to_vec())),
-                );
+                d.insert(Name::from("AS"), Object::Name(Name::new(as_.as_bytes())));
             });
         }
     }
@@ -1063,7 +1060,7 @@ impl Document {
         body.push_str("Q\nEMC\n");
 
         let mut fonts = Dict::new();
-        fonts.insert(Name::new(da.font.as_bytes().to_vec()), font_ref);
+        fonts.insert(Name::new(da.font.as_bytes()), font_ref);
         let mut res = Dict::new();
         res.insert(Name::from("Font"), Object::Dict(fonts));
         let mut sd = Dict::new();

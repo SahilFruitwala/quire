@@ -42,10 +42,10 @@ impl Bits {
     fn put(&mut self, v: u32, len: u32) {
         self.buf |= u64::from(v) << self.n;
         self.n = self.n.wrapping_add(len);
-        while self.n >= 8 {
-            self.out.push(self.buf as u8);
-            self.buf >>= 8;
-            self.n = self.n.wrapping_sub(8);
+        if self.n >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.n = self.n.wrapping_sub(32);
         }
     }
 
@@ -56,6 +56,11 @@ impl Bits {
     }
 
     fn flush(&mut self) {
+        while self.n >= 8 {
+            self.out.push(self.buf as u8);
+            self.buf >>= 8;
+            self.n = self.n.wrapping_sub(8);
+        }
         if self.n > 0 {
             self.out.push(self.buf as u8);
         }
@@ -77,13 +82,54 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Fast common-prefix length of `a` and `b` up to `max` bytes, comparing
+/// 8 bytes at a time.
+#[inline]
+fn match_len(a: &[u8], b: &[u8], max: usize) -> usize {
+    let limit = max.min(a.len()).min(b.len());
+    let a = a.get(..limit).unwrap_or_default();
+    let b = b.get(..limit).unwrap_or_default();
+    let mut len = 0usize;
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        let diff = u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            let tz = (diff.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let tz = (diff.leading_zeros() >> 3) as usize;
+            return len.wrapping_add(tz);
+        }
+        len = len.wrapping_add(8);
+    }
+    let tail = a
+        .get(len..)
+        .unwrap_or_default()
+        .iter()
+        .zip(b.get(len..).unwrap_or_default())
+        .take_while(|(x, y)| x == y)
+        .count();
+    len.wrapping_add(tail)
+}
+
+/// Reusable scratch tables for [`tokenize`], avoiding per-stream allocations.
+#[derive(Default)]
+struct Scratch {
+    head: Vec<u16>,
+    prev: Vec<u16>,
+    toks: Vec<Token>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
 struct Matcher<'a> {
     data: &'a [u8],
     bits: u32,
     /// Most recent position + 1 for each hash (0 = none).
-    head: Vec<u16>,
+    head: &'a mut [u16],
     /// Previous position + 1 with the same hash.
-    prev: Vec<u16>,
+    prev: &'a mut [u16],
 }
 
 impl Matcher<'_> {
@@ -95,8 +141,8 @@ impl Matcher<'_> {
     }
 
     #[inline]
-    fn insert(&mut self, i: usize) {
-        if let Some(h) = self.hash(i)
+    fn insert_at(&mut self, i: usize, h: Option<usize>) {
+        if let Some(h) = h
             && let (Some(slot), Some(p)) = (self.head.get_mut(h), self.prev.get_mut(i))
         {
             *p = *slot;
@@ -104,9 +150,16 @@ impl Matcher<'_> {
         }
     }
 
-    /// Longest earlier match for position `i` (inserted already excluded).
-    fn longest(&self, i: usize) -> (usize, usize) {
-        let Some(h) = self.hash(i) else {
+    #[inline]
+    fn insert(&mut self, i: usize) {
+        let h = self.hash(i);
+        self.insert_at(i, h);
+    }
+
+    /// Longest earlier match for position `i` with precomputed hash `h`
+    /// (inserted already excluded).
+    fn longest_at(&self, i: usize, h: Option<usize>) -> (usize, usize) {
+        let Some(h) = h else {
             return (0, 0);
         };
         let rest = self.data.get(i..).unwrap_or_default();
@@ -114,22 +167,19 @@ impl Matcher<'_> {
         let mut best = (0usize, 0usize);
         let mut cand = usize::from(self.head.get(h).copied().unwrap_or(0));
         let mut chain = MAX_CHAIN;
+        let mut probe = rest.first().copied();
         while cand > 0 && chain > 0 {
             let p = cand.wrapping_sub(1);
             let prior = self.data.get(p..).unwrap_or_default();
             // Quick reject on the byte that would extend the best match.
-            if prior.get(best.0) == rest.get(best.0) {
-                let len = prior
-                    .iter()
-                    .zip(rest)
-                    .take(max)
-                    .take_while(|(x, y)| x == y)
-                    .count();
+            if prior.get(best.0).copied() == probe {
+                let len = match_len(prior, rest, max);
                 if len > best.0 {
                     best = (len, i.wrapping_sub(p));
                     if len == max {
                         break;
                     }
+                    probe = rest.get(len).copied();
                 }
             }
             cand = usize::from(self.prev.get(p).copied().unwrap_or(0));
@@ -146,30 +196,44 @@ struct Token {
     dist: u16,
 }
 
-fn tokenize(data: &[u8]) -> Vec<Token> {
+fn tokenize_into(data: &[u8], scratch: &mut Scratch) {
     let n = data.len();
     let bits = (usize::BITS.wrapping_sub(n.leading_zeros())).clamp(8, 14);
+    let table_len = 1usize << bits;
+    if scratch.head.len() < table_len {
+        scratch.head.resize(table_len, 0);
+    }
+    if let Some(h) = scratch.head.get_mut(..table_len) {
+        h.fill(0);
+    }
+    if scratch.prev.len() < n {
+        scratch.prev.resize(n, 0);
+    }
+    scratch.toks.clear();
     let mut m = Matcher {
         data,
         bits,
-        head: vec![0; 1usize << bits],
-        prev: vec![0; n],
+        head: scratch.head.get_mut(..table_len).unwrap_or_default(),
+        prev: scratch.prev.get_mut(..n).unwrap_or_default(),
     };
     let lit = |i: usize| Token {
         len_or_lit: u16::from(data.get(i).copied().unwrap_or(0)),
         dist: 0,
     };
-    let mut toks = Vec::with_capacity((n / 3).saturating_add(8));
+    let toks = &mut scratch.toks;
     let mut i = 0usize;
     while i < n {
-        let (mut len, mut dist) = m.longest(i);
-        m.insert(i);
+        let h = m.hash(i);
+        let (mut len, mut dist) = m.longest_at(i, h);
+        m.insert_at(i, h);
         if len > 0 && len < LAZY_BELOW {
-            let (len2, dist2) = m.longest(i.wrapping_add(1));
+            let next = i.wrapping_add(1);
+            let h2 = m.hash(next);
+            let (len2, dist2) = m.longest_at(next, h2);
             if len2 > len {
                 toks.push(lit(i));
-                i = i.wrapping_add(1);
-                m.insert(i);
+                i = next;
+                m.insert_at(i, h2);
                 (len, dist) = (len2, dist2);
             }
         }
@@ -187,21 +251,72 @@ fn tokenize(data: &[u8]) -> Vec<Token> {
             i = i.wrapping_add(len);
         }
     }
-    toks
 }
+
+// Compile-time O(1) lookup tables for RFC 1951 length and distance codes.
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const LEN_IDX: [u8; 259] = {
+    let mut t = [0u8; 259];
+    let mut len = 3usize;
+    let mut code = 0usize;
+    while len <= 258 {
+        while code + 1 < LEN_BASE.len() && LEN_BASE[code + 1] as usize <= len {
+            code += 1;
+        }
+        t[len] = code as u8;
+        len += 1;
+    }
+    t
+};
+
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const DIST_IDX_LOW: [u8; 513] = {
+    let mut t = [0u8; 513];
+    let mut d = 1usize;
+    let mut code = 0usize;
+    while d <= 512 {
+        while code + 1 < DIST_BASE.len() && DIST_BASE[code + 1] as usize <= d {
+            code += 1;
+        }
+        t[d] = code as u8;
+        d += 1;
+    }
+    t
+};
+
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const DIST_IDX_HIGH: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut k = 0usize;
+    let mut code = 0usize;
+    while k < 256 {
+        let d = (k << 7) + 1;
+        while code + 1 < DIST_BASE.len() && DIST_BASE[code + 1] as usize <= d {
+            code += 1;
+        }
+        t[k] = code as u8;
+        k += 1;
+    }
+    t
+};
 
 #[inline]
 fn len_index(len: usize) -> usize {
-    LEN_BASE
-        .partition_point(|&b| usize::from(b) <= len)
-        .saturating_sub(1)
+    usize::from(LEN_IDX.get(len).copied().unwrap_or(28))
 }
 
 #[inline]
 fn dist_index(dist: usize) -> usize {
-    DIST_BASE
-        .partition_point(|&b| usize::from(b) <= dist)
-        .saturating_sub(1)
+    if dist <= 512 {
+        usize::from(DIST_IDX_LOW.get(dist).copied().unwrap_or(0))
+    } else {
+        usize::from(
+            DIST_IDX_HIGH
+                .get(dist.saturating_sub(1) >> 7)
+                .copied()
+                .unwrap_or(29),
+        )
+    }
 }
 
 /// Huffman code lengths for `freq`, limited to `limit` bits.
@@ -621,11 +736,24 @@ impl DynTables {
 pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
     let n = data.len().min(MAX_INPUT);
     let data = data.get(..n).unwrap_or_default();
-    let toks = tokenize(data);
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            tokenize_into(data, &mut scratch);
+            finish_deflate(data, &scratch.toks)
+        }
+        Err(_) => {
+            let mut scratch = Scratch::default();
+            tokenize_into(data, &mut scratch);
+            finish_deflate(data, &scratch.toks)
+        }
+    })
+}
 
-    let mut lit_freq = vec![0u32; 286];
-    let mut dist_freq = vec![0u32; 30];
-    for t in &toks {
+fn finish_deflate(data: &[u8], toks: &[Token]) -> Vec<u8> {
+    let n = data.len();
+    let mut lit_freq = [0u32; 286];
+    let mut dist_freq = [0u32; 30];
+    for t in toks {
         let s = if t.dist == 0 {
             usize::from(t.len_or_lit)
         } else {
@@ -666,12 +794,12 @@ pub fn deflate_zlib(data: &[u8]) -> Vec<u8> {
         w.out.extend_from_slice(&[0x78, 0x9C]);
         if fixed_bits <= dyn_bits {
             w.put(0b011, 3); // BFINAL, fixed Huffman
-            emit_tokens(&mut w, &toks, &FIXED_LL, &FIXED_LC, &FIXED_DL, &FIXED_DC);
+            emit_tokens(&mut w, toks, &FIXED_LL, &FIXED_LC, &FIXED_DL, &FIXED_DC);
         } else {
             w.put(0b101, 3); // BFINAL, dynamic Huffman
             tables.write(&mut w);
             let (lc, dc) = (canonical(&ll), canonical(&dl));
-            emit_tokens(&mut w, &toks, &ll, &lc, &dl, &dc);
+            emit_tokens(&mut w, toks, &ll, &lc, &dl, &dc);
         }
         w.flush();
     }

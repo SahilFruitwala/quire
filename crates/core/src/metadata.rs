@@ -147,7 +147,7 @@ impl Document {
                     } else {
                         text_string(v)
                     };
-                    info.insert(Name::new(key.as_bytes().to_vec()), obj);
+                    info.insert(Name::new(key.as_bytes()), obj);
                 }
             }
         }
