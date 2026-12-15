@@ -262,30 +262,57 @@ pub fn deflate_zlib_best(input: &[u8]) -> Vec<u8> {
 /// [`deflate_zlib_best`] at miniz `level` (clamped to 1–9) instead of 9:
 /// what compress writes at its chosen level (D22, D92).
 pub fn deflate_zlib_at(input: &[u8], level: u8) -> Vec<u8> {
+    let mut unlimited = usize::MAX;
+    deflate_zlib_at_budgeted(input, level, &mut unlimited)
+        .unwrap_or_else(|| deflate_zlib_level(input, level.clamp(1, 9)))
+}
+
+/// Like [`deflate_zlib_at`], but skips compression (returning `None`) if the
+/// non-run bytes that miniz would have to compress exceed `*budget`.
+/// When it runs, `*budget` is decremented by that non-run byte count.
+pub(crate) fn deflate_zlib_at_budgeted(
+    input: &[u8],
+    level: u8,
+    budget: &mut usize,
+) -> Option<Vec<u8>> {
     let level = level.clamp(1, 9);
     if input.len() >= RUN_MIN {
         let runs = find_runs(input);
+        let run_bytes: usize = runs
+            .iter()
+            .map(|&(s, e)| e.saturating_sub(s))
+            .fold(0, usize::saturating_add);
+        let work = input.len().saturating_sub(run_bytes);
+        if work > *budget {
+            return None;
+        }
+        *budget = budget.saturating_sub(work);
         if !runs.is_empty()
             && let Some(z) = deflate_spliced(input, level, &runs)
         {
-            return z;
+            return Some(z);
         }
+        return Some(deflate_zlib_level(input, level));
     }
+    if input.len() > *budget {
+        return None;
+    }
+    *budget = budget.saturating_sub(input.len());
     // The small-input encoder alone is cheaper than miniz's table reset
     // below `TINY_INPUT`, and loses 0.07% there; above `BOTH_INPUT` it wins
     // on 1 stream in 12 by a few bytes, for as much time as miniz takes
     // (D183). Between them, the smaller of the two, as before.
     if input.len() < TINY_INPUT {
-        return crate::deflate_small::deflate_zlib(input);
+        return Some(crate::deflate_small::deflate_zlib(input));
     }
     let best = deflate_zlib_level(input, level);
     if input.len() <= BOTH_INPUT {
         let small = crate::deflate_small::deflate_zlib(input);
         if small.len() < best.len() {
-            return small;
+            return Some(small);
         }
     }
-    best
+    Some(best)
 }
 
 /// Inputs shorter than this are encoded by [`crate::deflate_small`] alone
