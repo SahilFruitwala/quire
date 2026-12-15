@@ -225,6 +225,7 @@ impl Document {
             .unwrap_or_default();
         page_ids.sort_unstable();
         let mut prepared: Vec<Prepared> = Vec::new();
+        let mut flate_budget = crate::compress::FlateBudget::for_document(self.data().len());
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
                 .objects
@@ -271,9 +272,12 @@ impl Document {
                             // original as written here, dictionary and all,
                             // not only its data as read (D137).
                             let plain = match whole {
-                                true => {
-                                    Some(self.prepare_stream(s, level, opts.recompress_flate)?)
-                                }
+                                true => Some(self.prepare_stream(
+                                    s,
+                                    level,
+                                    opts.recompress_flate,
+                                    &mut flate_budget,
+                                )?),
                                 false => None,
                             };
                             // Dictionary included: a lookup table or
@@ -299,7 +303,12 @@ impl Document {
                         (None, Some((content, true))) => trimmed_stream(s, content, level),
                         (None, Some((content, false))) => {
                             let trimmed = trimmed_stream(s, content, level);
-                            let plain = self.prepare_stream(s, level, opts.recompress_flate)?;
+                            let plain = self.prepare_stream(
+                                s,
+                                level,
+                                opts.recompress_flate,
+                                &mut flate_budget,
+                            )?;
                             // Dictionaries included: the rewrite adds a
                             // /Filter a small stream stored plain lacks.
                             let size = |d: &Dict, n: usize| {
@@ -313,7 +322,9 @@ impl Document {
                                 plain
                             }
                         }
-                        (None, None) => self.prepare_stream(s, level, opts.recompress_flate)?,
+                        (None, None) => {
+                            self.prepare_stream(s, level, opts.recompress_flate, &mut flate_budget)?
+                        }
                     };
                     if let Some(res) = recolored
                         .resources
@@ -469,7 +480,12 @@ impl Document {
                 .extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
             match obj {
                 Object::Stream(st) => {
-                    let (dict, bytes) = self.prepare_stream(st, None, false)?;
+                    let (dict, bytes) = self.prepare_stream(
+                        st,
+                        None,
+                        false,
+                        &mut crate::compress::FlateBudget::none(),
+                    )?;
                     write_dict(&mut out.cur, &dict);
                     out.cur.extend_from_slice(b"\nstream\n");
                     out.data(bytes);
@@ -627,6 +643,7 @@ impl Document {
         s: &'a Stream,
         compress: Option<u8>,
         flate: bool,
+        budget: &mut crate::compress::FlateBudget,
     ) -> Result<(Dict, Cow<'a, [u8]>)> {
         let mut dict = s.dict.clone();
         let data = match &s.data {
@@ -654,6 +671,7 @@ impl Document {
                     cap,
                     level,
                     flate,
+                    budget,
                 )
             }
             _ => Cow::Borrowed(self.raw(s)?),
