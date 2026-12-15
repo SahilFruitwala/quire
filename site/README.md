@@ -35,6 +35,6 @@ The only external request is Newsreader and IBM Plex from Google Fonts. Without 
 ## Notes
 
 - The theme toggle (auto, light, dark) stores the choice in `localStorage` under `quire-theme`.
-- Numbers come from the private `quire-bench` harness: Quire 1.39.4 against MuPDF 1.28.6 (official npm package, used as a black box) on Apple M2, Node 26.13.0, plus a linux-x64 VPS sweep on Node 24.24.0, December 2026. Replay times on the page are M2. The page lists the method. When updating them, change `index.html` and the `D` object in `assets/app.js` together, and the version in `docs.html`.
+- Numbers come from the private `quire-bench` harness: Quire 1.39.4 against MuPDF 1.28.6 (official npm package, used as a black box) on Apple M2, Node 26.13.0, and a linux-x64 VPS, Node 24.24.0, December 2026. The page’s machine control (`?os=linux`) switches replay times and the table rows that change. Default is M2. When updating them, change `index.html` and the `TIMES` object in `assets/app.js` together, and the version in `docs.html`.
 - Canonical origin is `https://quire.simplystupidapps.com/`. Titles, Open Graph, JSON-LD, `sitemap.xml` and `llms.txt` all use it. If the domain changes, replace that origin in `index.html`, `docs.html`, `sitemap.xml`, `robots.txt` and `llms.txt`.
 - `llms.txt` is the answer-engine file: short facts, disambiguation from other products named Quire, and links to docs. Keep its numbers in step with `index.html`.

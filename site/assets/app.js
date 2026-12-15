@@ -5,6 +5,14 @@
   var $ = function (s, c) { return (c || document).querySelector(s); };
   var $$ = function (s, c) { return Array.prototype.slice.call((c || document).querySelectorAll(s)); };
   var clamp = function (v, a, b) { return Math.min(b, Math.max(a, v)); };
+  var params = new URLSearchParams(location.search);
+  var os = params.get("os") === "linux" ? "linux" : "m2";
+  $$("[data-count-m2]").forEach(function (el) {
+    el.dataset.count = os === "linux" ? el.dataset.countLinux : el.dataset.countM2;
+  });
+  $$("[data-os]").forEach(function (el) {
+    el.hidden = el.getAttribute("data-os") !== os;
+  });
 
   var gathering = $("#gathering");
   var folio = $("#folio");
@@ -118,18 +126,31 @@
     Object.keys(map).forEach(function (id) { var el = document.getElementById(id); if (el) so.observe(el); });
   }
 
-  var D = {
-    typical: {
-      note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
-      ops: { extract: [4.0, 1.9], split: [5.1, 3.2], merge: [28.9, 5.6] }, mem: null
+  var TIMES = {
+    m2: {
+      typical: {
+        note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
+        ops: { extract: [4.0, 1.9], split: [5.1, 3.2], merge: [28.9, 5.6] }, mem: null
+      },
+      large: {
+        note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        ops: { extract: [80, 31], resave: [81, 39], compress: [90, 75] },
+        mem: { extract: [2207, 564], resave: [2124, 563], compress: [2125, 564] }
+      }
     },
-    large: {
-      note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
-      ops: { extract: [80, 31], resave: [81, 39], compress: [90, 75] },
-      mem: { extract: [2207, 564], resave: [2124, 563], compress: [2125, 564] }
+    linux: {
+      typical: {
+        note: "The same 500-page document on a 2-core linux-x64 VPS, engine already running. Milliseconds are larger; the ratio is the fair comparison.",
+        ops: { extract: [15.1, 5.6], split: [22.2, 17.1], merge: [113.9, 24.7] }, mem: null
+      },
+      large: {
+        note: "The same 258 MB, 500-page scan on linux-x64, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        ops: { extract: [1565, 198], resave: [2323, 410], compress: [2444, 423] },
+        mem: { extract: [1286, 281], resave: [1281, 480], compress: [1286, 378] }
+      }
     }
   };
-  var params = new URLSearchParams(location.search);
+  var D = TIMES[os];
   var ds = D[params.get("case")] ? params.get("case") : "typical";
   var op = params.get("op") && D[ds].ops[params.get("op")] ? params.get("op") : "extract";
   var view = { all: 1, good: 1, tie: 1, warn: 1 }[params.get("view")] ? params.get("view") : "all";
@@ -140,12 +161,28 @@
 
   function writeUrl() {
     var q = new URLSearchParams();
+    if (os !== "m2") q.set("os", os);
     if (ds !== "typical") q.set("case", ds);
     if (op !== "extract") q.set("op", op);
     if (view !== "all") q.set("view", view);
     var qs = q.toString();
     var url = location.pathname + (qs ? "?" + qs : "") + location.hash;
     if (url !== location.pathname + location.search + location.hash) history.replaceState(null, "", url);
+  }
+
+  function applyOs() {
+    D = TIMES[os];
+    $$("[data-os]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-os") !== os;
+    });
+    $$("[data-count-m2]").forEach(function (el) {
+      var n = os === "linux" ? el.dataset.countLinux : el.dataset.countM2;
+      el.dataset.count = n;
+      var dec = +el.dataset.dec || 0, v = parseFloat(n);
+      el.textContent = dec ? v.toFixed(dec) : Math.round(v).toLocaleString("en-US");
+    });
+    setChecked($("#machine"), os);
+    setChecked($("#machine-table"), os);
   }
 
   function setChecked(group, v) {
@@ -207,10 +244,13 @@
     });
   }
 
+  function rowKind(r) {
+    return r.getAttribute("data-r-" + os) || r.dataset.r;
+  }
   function applyFilter() {
-    var rows = $$("#rows tr"), n = 0, shown = 0;
+    var rows = $$("#rows tr"), shown = 0;
     rows.forEach(function (r) {
-      var show = view === "all" || r.dataset.r === view;
+      var show = view === "all" || rowKind(r) === view;
       r.hidden = !show;
       if (show) shown++;
     });
@@ -219,12 +259,24 @@
     if (wrap) wrap.classList.toggle("is-empty", shown === 0);
   }
 
+  function setOs(v) {
+    if (v !== "m2" && v !== "linux") return;
+    os = v;
+    applyOs();
+    refreshOps();
+    writeUrl();
+    run();
+    applyFilter();
+  }
+  bindRadios($("#machine"), function () { return os; }, setOs);
+  bindRadios($("#machine-table"), function () { return os; }, setOs);
   bindRadios($("#dataset"), function () { return ds; }, function (v) { ds = v; setChecked($("#dataset"), ds); refreshOps(); writeUrl(); run(); });
   bindRadios($("#ops"), function () { return op; }, function (v) { op = v; setChecked($("#ops"), op); writeUrl(); run(); });
   bindRadios($("#filter"), function () { return view; }, function (v) { view = v; setChecked($("#filter"), view); applyFilter(); writeUrl(); });
   var replay = $("#replay");
   if (replay) replay.addEventListener("click", run);
 
+  applyOs();
   setChecked($("#dataset"), ds);
   refreshOps();
   setChecked($("#filter"), view);

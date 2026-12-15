@@ -104,6 +104,7 @@ h1 { font-size: clamp(44px, 7vw, 84px); line-height: 1.02; font-weight: 600; }
 h2 { font-size: clamp(32px, 4.4vw, 52px); line-height: 1.08; }
 h3 { font-size: 22px; line-height: 1.2; }
 p { margin: 0; color: var(--ink-2); text-wrap: pretty; }
+[hidden] { display: none !important; }
 .lede { font-family: var(--serif); font-size: clamp(20px, 2.2vw, 26px); line-height: 1.35; font-weight: 400; color: var(--ink-2); max-width: 34ch; margin-top: 18px; }
 .kicker { font-size: 13px; font-weight: 500; color: var(--mark); margin: 0 0 12px; }
 code { font-family: var(--mono); font-size: .88em; overflow-wrap: anywhere; }
