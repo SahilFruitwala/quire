@@ -15,15 +15,19 @@ SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
 the .debs) and fontTools (MIT, for subsetting:
 pip install fonttools==4.60.1).
 
-Re-run: python3 scripts/build-fonts.py [--latin-only]  (skips the CJK fonts;
-the CMaps are small and always built)
+Re-run: python3 scripts/build-fonts.py [--latin-only] [--bundle-native]
+  --latin-only    skips the CJK fonts (the CMaps are small and always built)
+  --bundle-native also packs the Latin/symbol fonts into
+                  crates/core/src/std14_fonts.bin for native builds (skips CJK)
 """
 import hashlib
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CACHE = ROOT / "target/fonts-cache"
@@ -198,6 +202,56 @@ def cmaps():
     print(f"{out.relative_to(ROOT)}: {len(maps)} CMaps, {total:,} bytes")
 
 
+# Slot order matches SLOTS[0..14] in crates/core/src/render/fonts/substitute.rs.
+NATIVE_SLOTS = [
+    ("sans", ["LiberationSans-Regular.ttf"]),
+    ("sans-bold", ["LiberationSans-Bold.ttf"]),
+    ("sans-italic", ["LiberationSans-Italic.ttf"]),
+    ("sans-bolditalic", ["LiberationSans-BoldItalic.ttf"]),
+    ("serif", ["LiberationSerif-Regular.ttf"]),
+    ("serif-bold", ["LiberationSerif-Bold.ttf"]),
+    ("serif-italic", ["LiberationSerif-Italic.ttf"]),
+    ("serif-bolditalic", ["LiberationSerif-BoldItalic.ttf"]),
+    ("mono", ["CourierPrime-Regular.otf", "LiberationMono-Regular.ttf"]),
+    ("mono-bold", ["CourierPrime-Bold.otf", "LiberationMono-Bold.ttf"]),
+    ("mono-italic", ["CourierPrime-Italic.otf", "LiberationMono-Italic.ttf"]),
+    ("mono-bolditalic", ["CourierPrime-BoldItalic.otf", "LiberationMono-BoldItalic.ttf"]),
+    ("symbol", ["NotoSansMath-Regular.subset.ttf", "NotoSansSymbols-Regular.subset.ttf"]),
+    ("dingbats", ["NotoSansSymbols2-Regular.subset.ttf"]),
+]
+
+
+def bundle_native(fonts_dir):
+    """Pack the 14 standard-font slots into crates/core/src/std14_fonts.bin.
+
+    Format:
+      b"QFT1" | count: u16 BE | count * (slot_idx: u8, offset: u32 BE, len: u32 BE) | payloads
+    Each font is zlib-compressed independently at level 9 so native builds can
+    inflate only the slot(s) a document actually uses.
+    """
+    entries = []
+    payloads = []
+    for slot_idx, (_, files) in enumerate(NATIVE_SLOTS):
+        for fname in files:
+            raw = (fonts_dir / fname).read_bytes()
+            comp = zlib.compress(raw, level=9)
+            entries.append((slot_idx, len(comp)))
+            payloads.append(comp)
+    header_len = 4 + 2 + len(entries) * 9
+    buf = bytearray()
+    buf += b"QFT1"
+    buf += struct.pack(">H", len(entries))
+    offset = header_len
+    for slot_idx, comp_len in entries:
+        buf += struct.pack(">BII", slot_idx, offset, comp_len)
+        offset += comp_len
+    for comp in payloads:
+        buf += comp
+    dst = ROOT / "crates/core/src/std14_fonts.bin"
+    dst.write_bytes(buf)
+    print(f"{dst.relative_to(ROOT)}: {len(entries)} fonts, {len(buf):,} bytes")
+
+
 def main():
     cmaps()
     for name, (url, sha) in SOURCES.items():
@@ -252,7 +306,10 @@ def main():
         ]
     package("quire-fonts", "latin", latin, "\n".join(notes))
 
-    if "--latin-only" in sys.argv:
+    if "--bundle-native" in sys.argv:
+        bundle_native(OUT / "quire-fonts")
+
+    if "--latin-only" in sys.argv or "--bundle-native" in sys.argv:
         return
     cjk = [fetch(n, u, h) for n, (u, h) in CJK_SOURCES.items()]
     notes = [

@@ -359,7 +359,7 @@ unsafe fn read_options<T: Copy>(p: *const T, defaults: T) -> Result<T> {
 /// Always one set, cloned for each render: a render cache is keyed on the
 /// set's identity (D74), so a fresh empty set per render would empty every
 /// handle's cache.
-static FONTS: LazyLock<Mutex<FontSet>> = LazyLock::new(|| Mutex::new(FontSet::new()));
+static FONTS: LazyLock<Mutex<FontSet>> = LazyLock::new(|| Mutex::new(FontSet::default()));
 
 fn fonts() -> FontSet {
     FONTS.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -367,8 +367,8 @@ fn fonts() -> FontSet {
 
 /// Register a substitute font (`.ttf`, `.otf`, `.pfb` or `.pfa` bytes) for
 /// slot `slot` (`sans`, `serif-bold`, `symbol`, `cjk-japanese`, ...), used
-/// by every later render in the process. Without one, text in fonts that
-/// aren't embedded is not drawn. The bytes are copied.
+/// by every later render in the process ahead of the bundled standard-14
+/// fallback fonts. The bytes are copied.
 ///
 /// # Safety
 /// `slot` is a NUL-terminated string; `data` is valid for `len` bytes.

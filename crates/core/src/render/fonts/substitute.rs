@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+#[cfg(feature = "bundled-fonts")]
+use std::sync::OnceLock;
 
 use super::{cff, truetype, type1};
 use crate::document::Document;
@@ -281,17 +283,132 @@ impl Face {
 
 /// Fonts to draw text whose font isn't embedded (#116), by [`FontSlot`].
 /// Cheap to clone; clones share the parsed fonts.
-#[derive(Clone, Default)]
+///
+/// [`FontSet::default`] includes the bundled OFL-1.1 standard-14 substitute
+/// fonts when the `bundled-fonts` feature is enabled (the default for native
+/// builds; off in WASM). [`FontSet::new`] is always empty.
+#[derive(Clone)]
 pub struct FontSet {
     faces: Arc<HashMap<FontSlot, Vec<Arc<Face>>>>,
+    /// Fall back to the bundled standard-14 fonts after any user-added faces.
+    bundled: bool,
     /// Changes on every `add` (a `RenderCache` keeps fonts resolved with
-    /// these substitutes, D74). 0 for an empty set.
+    /// these substitutes, D74). 0 until a user face is added.
     stamp: u64,
 }
 
+impl Default for FontSet {
+    fn default() -> FontSet {
+        #[cfg(feature = "bundled-fonts")]
+        {
+            FontSet::bundled()
+        }
+        #[cfg(not(feature = "bundled-fonts"))]
+        {
+            FontSet::new()
+        }
+    }
+}
+
+#[cfg(feature = "bundled-fonts")]
+mod bundled {
+    use super::*;
+
+    const BUNDLED_COUNT: usize = 14;
+    static DATA: &[u8] = include_bytes!("../../std14_fonts.bin");
+    static CACHE: [OnceLock<Vec<Arc<Face>>>; BUNDLED_COUNT] =
+        [const { OnceLock::new() }; BUNDLED_COUNT];
+
+    pub(super) fn slot_index(slot: FontSlot) -> Option<usize> {
+        SLOTS
+            .iter()
+            .take(BUNDLED_COUNT)
+            .position(|(s, _)| *s == slot)
+    }
+
+    pub(super) fn slots() -> impl Iterator<Item = FontSlot> {
+        SLOTS.iter().take(BUNDLED_COUNT).map(|(s, _)| *s)
+    }
+
+    pub(super) fn faces(slot: FontSlot) -> &'static [Arc<Face>] {
+        let Some(idx) = slot_index(slot) else {
+            return &[];
+        };
+        let Some(cell) = CACHE.get(idx) else {
+            return &[];
+        };
+        cell.get_or_init(|| load_slot(idx)).as_slice()
+    }
+
+    fn load_slot(target: usize) -> Vec<Arc<Face>> {
+        let Some(magic) = DATA.get(..4) else {
+            return Vec::new();
+        };
+        if magic != b"QFT1" {
+            return Vec::new();
+        }
+        let Some(count) = u16_at(DATA, 4).map(usize::from) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Some(off) = i.checked_mul(9).and_then(|n| n.checked_add(6)) else {
+                break;
+            };
+            let Some(entry) = DATA.get(off..off.saturating_add(9)) else {
+                break;
+            };
+            let Some(&slot_byte) = entry.first() else {
+                break;
+            };
+            if usize::from(slot_byte) != target {
+                continue;
+            }
+            let Ok(pos_bytes) = entry.get(1..5).unwrap_or_default().try_into() else {
+                continue;
+            };
+            let Ok(len_bytes) = entry.get(5..9).unwrap_or_default().try_into() else {
+                continue;
+            };
+            let pos = u32::from_be_bytes(pos_bytes) as usize;
+            let len = u32::from_be_bytes(len_bytes) as usize;
+            let Some(end) = pos.checked_add(len) else {
+                continue;
+            };
+            let Some(comp) = DATA.get(pos..end) else {
+                continue;
+            };
+            let (raw, status) = crate::flate::inflate_capped(comp, 16 * 1024 * 1024);
+            if matches!(status, crate::flate::End::Complete)
+                && let Some(face) = Face::parse(&raw)
+            {
+                out.push(Arc::new(face));
+            }
+        }
+        out
+    }
+}
+
 impl FontSet {
+    /// An empty font set, with no bundled fallbacks.
     pub fn new() -> FontSet {
-        FontSet::default()
+        FontSet {
+            faces: Arc::default(),
+            bundled: false,
+            stamp: 0,
+        }
+    }
+
+    /// The bundled OFL-1.1 standard-14 substitute fonts (Liberation
+    /// Sans/Serif/Mono, Courier Prime, and Noto Math/Symbols/Symbols 2),
+    /// inflated lazily per slot on first use.
+    #[cfg(feature = "bundled-fonts")]
+    pub fn bundled() -> FontSet {
+        FontSet {
+            faces: Arc::default(),
+            bundled: true,
+            stamp: 0,
+        }
     }
 
     /// Add a font to a slot: OpenType (`.ttf` or `.otf`; not a
@@ -314,13 +431,12 @@ impl FontSet {
     }
 
     /// The address of the shared fonts: sets that share them are one set.
-    /// Every empty set is the same set, 0: each `FontSet::default()` has
-    /// its own allocation, so a caller making fresh `RenderOptions` for
-    /// each render would otherwise empty its `RenderCache` whenever the
-    /// allocator didn't happen to reuse the last one's address.
+    /// Every empty set is 0 and every unmodified bundled set is 1, so a
+    /// caller making fresh `RenderOptions` for each render keeps its
+    /// `RenderCache` (D179).
     pub(crate) fn identity(&self) -> usize {
         if self.faces.is_empty() {
-            0
+            usize::from(self.bundled)
         } else {
             Arc::as_ptr(&self.faces) as usize
         }
@@ -331,14 +447,22 @@ impl FontSet {
         self.stamp
     }
 
-    /// Whether no font has been added.
+    /// Whether no font has been added and bundled fallbacks are off.
     pub fn is_empty(&self) -> bool {
-        self.faces.is_empty()
+        !self.bundled && self.faces.is_empty()
     }
 
     /// The slots holding at least one font, in order.
     pub fn slots(&self) -> Vec<FontSlot> {
         let mut v: Vec<FontSlot> = self.faces.keys().copied().collect();
+        #[cfg(feature = "bundled-fonts")]
+        if self.bundled {
+            for s in bundled::slots() {
+                if !v.contains(&s) {
+                    v.push(s);
+                }
+            }
+        }
         crate::sortkey::sort_by(&mut v, |a, b| a < b);
         v
     }
@@ -346,12 +470,23 @@ impl FontSet {
     fn get(&self, slot: FontSlot) -> &[Arc<Face>] {
         self.faces.get(&slot).map_or(&[], Vec::as_slice)
     }
+
+    fn slot_count(&self, slot: FontSlot) -> usize {
+        let user = self.get(slot).len();
+        #[cfg(feature = "bundled-fonts")]
+        if self.bundled && bundled::slot_index(slot).is_some() {
+            return user.saturating_add(1);
+        }
+        user
+    }
 }
 
 impl PartialEq for FontSet {
-    /// Two sets are equal when they share the same fonts.
+    /// Two sets are equal when they share the same fonts and bundled flag.
     fn eq(&self, other: &FontSet) -> bool {
-        Arc::ptr_eq(&self.faces, &other.faces)
+        self.bundled == other.bundled
+            && ((self.faces.is_empty() && other.faces.is_empty())
+                || Arc::ptr_eq(&self.faces, &other.faces))
     }
 }
 
@@ -361,7 +496,7 @@ impl fmt::Debug for FontSet {
             .entries(
                 self.slots()
                     .into_iter()
-                    .map(|s| (s.name(), self.get(s).len())),
+                    .map(|s| (s.name(), self.slot_count(s))),
             )
             .finish()
     }
@@ -471,9 +606,30 @@ pub(crate) fn wanted(
     }
 }
 
+/// Ordered fallback steps for one non-embedded font: user-registered faces
+/// first, then (when enabled) bundled slots inflated lazily on first glyph
+/// lookup.
+#[derive(Debug, Default)]
+pub(crate) struct Chain {
+    steps: Vec<ChainStep>,
+}
+
+#[derive(Debug)]
+enum ChainStep {
+    User(Arc<Face>),
+    #[cfg(feature = "bundled-fonts")]
+    Bundled(FontSlot),
+}
+
+impl Chain {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
+
 /// The faces to try for a font, best first: the wanted slot, the
 /// family's regular face, sans, symbols, then CJK.
-pub(crate) fn chain(set: &FontSet, w: Wanted) -> Vec<Arc<Face>> {
+pub(crate) fn chain(set: &FontSet, w: Wanted) -> Chain {
     use FontSlot as S;
     let regular = match w.slot {
         S::Serif | S::SerifBold | S::SerifItalic | S::SerifBoldItalic => S::Serif,
@@ -491,15 +647,21 @@ pub(crate) fn chain(set: &FontSet, w: Wanted) -> Vec<Arc<Face>> {
     order.extend([regular, S::Sans, S::Serif, S::Symbol, S::Dingbats]);
     order.extend(CJK);
     let mut seen = Vec::new();
-    let mut out: Vec<Arc<Face>> = Vec::new();
+    let mut steps = Vec::new();
     for s in order {
         if seen.contains(&s) {
             continue;
         }
         seen.push(s);
-        out.extend(set.get(s).iter().cloned());
+        for f in set.get(s) {
+            steps.push(ChainStep::User(f.clone()));
+        }
+        #[cfg(feature = "bundled-fonts")]
+        if set.bundled && bundled::slot_index(s).is_some() {
+            steps.push(ChainStep::Bundled(s));
+        }
     }
-    out
+    Chain { steps }
 }
 
 /// Standard Unicode for the private-use values the Adobe Glyph List gives
@@ -527,8 +689,14 @@ fn standard_for(u: u32) -> Option<u32> {
 
 /// A glyph found in a chain: its outline in 1000-unit glyph space and its
 /// advance width there.
-pub(crate) fn find(chain: &[Arc<Face>], u: u32) -> Option<(Path, Option<f64>)> {
-    let in_chain = |u: u32| chain.iter().find_map(|f| f.draw(u));
+pub(crate) fn find(chain: &Chain, u: u32) -> Option<(Path, Option<f64>)> {
+    let in_chain = |u: u32| {
+        chain.steps.iter().find_map(|step| match step {
+            ChainStep::User(f) => f.draw(u),
+            #[cfg(feature = "bundled-fonts")]
+            ChainStep::Bundled(s) => bundled::faces(*s).iter().find_map(|f| f.draw(u)),
+        })
+    };
     in_chain(u).or_else(|| in_chain(standard_for(u)?))
 }
 
@@ -537,12 +705,65 @@ mod tests {
     use super::*;
 
     /// Fresh `RenderOptions` for each render keep the `RenderCache` (D179):
-    /// two empty sets, each with its own allocation, are one set.
+    /// two empty sets or two default sets are one set.
     #[test]
-    fn empty_sets_are_one_set() {
-        let (a, b) = (FontSet::new(), FontSet::default());
+    fn empty_and_default_sets_are_one_set() {
+        let (a, b) = (FontSet::new(), FontSet::new());
         assert_eq!(a.identity(), b.identity());
         assert_eq!(a.stamp(), b.stamp());
+        let (c, d) = (FontSet::default(), FontSet::default());
+        assert_eq!(c.identity(), d.identity());
+        assert_eq!(c.stamp(), d.stamp());
+        #[cfg(feature = "bundled-fonts")]
+        assert_ne!(a.identity(), c.identity());
+    }
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn bundled_standard_14_slots_load() {
+        let set = FontSet::bundled();
+        assert!(!set.is_empty());
+        assert_eq!(set.slots().len(), 14);
+        for slot in [
+            FontSlot::Sans,
+            FontSlot::SansBold,
+            FontSlot::SansItalic,
+            FontSlot::SansBoldItalic,
+            FontSlot::Serif,
+            FontSlot::SerifBold,
+            FontSlot::SerifItalic,
+            FontSlot::SerifBoldItalic,
+            FontSlot::Mono,
+            FontSlot::MonoBold,
+            FontSlot::MonoItalic,
+            FontSlot::MonoBoldItalic,
+        ] {
+            let ch = chain(
+                &set,
+                Wanted {
+                    slot,
+                    symbolic: false,
+                },
+            );
+            assert!(find(&ch, u32::from('A')).is_some(), "slot {:?}", slot);
+        }
+        // Symbol (Greek Omega) and ZapfDingbats (heavy check mark U+2714).
+        let sym = chain(
+            &set,
+            Wanted {
+                slot: FontSlot::Symbol,
+                symbolic: true,
+            },
+        );
+        assert!(find(&sym, 0x03A9).is_some());
+        let ding = chain(
+            &set,
+            Wanted {
+                slot: FontSlot::Dingbats,
+                symbolic: true,
+            },
+        );
+        assert!(find(&ding, 0x2714).is_some());
     }
 
     #[test]

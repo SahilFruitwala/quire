@@ -14,7 +14,6 @@ mod type1;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub use substitute::{FontSet, FontSlot};
 
@@ -63,7 +62,7 @@ pub(crate) struct RenderFont {
     program: Program,
     map: Map,
     /// Substitute faces, best first, when the program is missing (#116).
-    sub: Vec<Arc<substitute::Face>>,
+    sub: substitute::Chain,
     /// The substitute is found by code, not by glyph name.
     sub_by_code: bool,
     cache: RefCell<HashMap<u32, Option<Rc<Path>>>>,
@@ -252,7 +251,7 @@ impl RenderFont {
             type3: None,
             program: Program::None,
             map: Map::Cid { to_gid: None },
-            sub: Vec::new(),
+            sub: substitute::Chain::default(),
             sub_by_code: false,
             cache: RefCell::new(HashMap::new()),
         };

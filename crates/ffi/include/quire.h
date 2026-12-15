@@ -702,8 +702,8 @@ void quire_buffer_free(struct QuireBuffer *buf);
 
 // Register a substitute font (`.ttf`, `.otf`, `.pfb` or `.pfa` bytes) for
 // slot `slot` (`sans`, `serif-bold`, `symbol`, `cjk-japanese`, ...), used
-// by every later render in the process. Without one, text in fonts that
-// aren't embedded is not drawn. The bytes are copied.
+// by every later render in the process ahead of the bundled standard-14
+// fallback fonts. The bytes are copied.
 //
 // # Safety
 // `slot` is a NUL-terminated string; `data` is valid for `len` bytes.

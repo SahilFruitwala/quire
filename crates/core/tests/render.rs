@@ -311,13 +311,15 @@ fn type3_glyphs_and_render_modes() {
 
 #[test]
 fn text_clip_with_undrawable_font_clips_to_nothing() {
-    // Helvetica isn't embedded (fallback fonts are #116): its clip is empty,
+    // With no substitute fonts, Helvetica is undrawable: its clip is empty,
     // so the box after ET must not show.
+    let mut o = RenderOptions::default();
+    o.fonts = quire_pdf::FontSet::new();
     let d = type3_doc("BT /H 30 Tf 7 Tr 10 10 Td (Hello) Tj ET 0 g 0 0 100 50 re f");
-    assert_eq!(ink(&render(&d)), 0);
+    assert_eq!(ink(&d.render_page(0, &o).unwrap()), 0);
     // Without a clipping mode the box shows.
     let d = type3_doc("BT /H 30 Tf 10 10 Td (Hello) Tj ET 0 g 0 0 100 50 re f");
-    assert_eq!(ink(&render(&d)), 5000);
+    assert_eq!(ink(&d.render_page(0, &o).unwrap()), 5000);
 }
 
 // ---- substitute fonts (#116) -----------------------------------------------
@@ -340,8 +342,13 @@ fn corpus_truetype() -> Vec<u8> {
 fn substitute_fonts_draw_text_that_isnt_embedded() {
     let content = "0 g BT /H 30 Tf 5 15 Td (Hi) Tj ET";
     let d = type3_doc(content);
-    // Nothing registered: not drawn.
-    assert_eq!(ink(&render(&d)), 0);
+    // Empty FontSet: not drawn.
+    let mut empty = RenderOptions::default();
+    empty.fonts = quire_pdf::FontSet::new();
+    assert_eq!(ink(&d.render_page(0, &empty).unwrap()), 0);
+    // Default RenderOptions (bundled standard-14 fonts): drawn out of the box.
+    #[cfg(feature = "bundled-fonts")]
+    assert!(ink(&render(&d)) > 50, "{} dark pixels", ink(&render(&d)));
     let mut fonts = quire_pdf::FontSet::new();
     fonts
         .add(quire_pdf::FontSlot::Sans, &corpus_truetype())
@@ -1402,6 +1409,7 @@ fn render_cache_follows_fonts_and_edits() {
     let mut d = type3_doc("0 g BT /H 30 Tf 5 15 Td (Hi) Tj ET");
     let mut cache = quire_pdf::RenderCache::new();
     let mut o = RenderOptions::default();
+    o.fonts = quire_pdf::FontSet::new();
     // Nothing registered: the font can't be drawn, and the cache holds it so.
     assert_eq!(ink(&d.render_page_with(0, &o, &mut cache).unwrap()), 0);
     // Registering a substitute must not leave the undrawable font cached.
@@ -1971,7 +1979,14 @@ fn generated_buttons_and_no_rotate() {
     let p = render(&d);
     assert_eq!(px(&p, 12, 12), [0, 0, 255, 255]);
     assert_eq!(px(&p, 50, 12), [0, 255, 0, 255]);
-    // The radio's background is round: its centre is filled, its corner not.
+    // The radio's background is round: its ring is red, its corner white;
+    // with bundled dingbats, its centre holds the black radio dot.
+    #[cfg(feature = "bundled-fonts")]
+    {
+        assert_eq!(px(&p, 80, 25), [0, 0, 0, 255]);
+        assert_eq!(px(&p, 80, 17), [255, 0, 0, 255]);
+    }
+    #[cfg(not(feature = "bundled-fonts"))]
     assert_eq!(px(&p, 80, 25), [255, 0, 0, 255]);
     assert_eq!(px(&p, 71, 11), [255, 255, 255, 255]);
 

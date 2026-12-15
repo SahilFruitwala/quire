@@ -151,12 +151,21 @@ def test_render_draws_embedded_text():
         assert min(pm.samples) < 128, "text is drawn"
 
 
-def test_font_registration_is_checked():
+def test_render_draws_standard_14_by_default(classic):
+    # classic.pdf uses non-embedded Helvetica: drawn by default via bundled
+    # standard-14 substitute fonts without calling register_font().
+    pm = classic.render(1, dpi=36, format="gray")
+    assert min(pm.samples) < 128, "standard-14 text is drawn by default"
+
+
+def test_font_registration_is_checked(classic):
     with pytest.raises(quire.QuireError):
         quire.register_font("no-such-slot", b"1234")
     with pytest.raises(quire.QuireError):
         quire.register_font("sans", b"")
     quire.clear_fonts()
+    pm = classic.render(1, dpi=36, format="gray")
+    assert min(pm.samples) == 255, "clear_fonts disables bundled fallbacks"
 
 
 def test_merge_keeps_inputs_and_warnings(classic):

@@ -256,6 +256,7 @@ fn older_option_structs_keep_defaults() {
 
 #[test]
 fn render_pixels_and_png() {
+    let _fonts = fonts_lock();
     let doc = open(&fixture("classic.pdf"), None);
     let mut opts = QuireRenderOptions::default();
     // SAFETY: a writable struct.
@@ -275,7 +276,20 @@ fn render_pixels_and_png() {
     assert_eq!((pm.width, pm.height, pm.channels), (306, 396, 3));
     assert_eq!(pm.pixels.len, pm.stride * pm.height as usize);
     let px = take(pm.pixels);
-    assert!(px.iter().all(|&b| b == 255), "no fonts registered: blank");
+    assert!(
+        px.iter().any(|&b| b < 200),
+        "bundled standard-14 fonts draw non-embedded Helvetica by default"
+    );
+
+    // Clearing fonts explicitly disables bundled fallbacks.
+    quire_clear_fonts();
+    pm.pixels = QuireBuffer::EMPTY;
+    // SAFETY: live handle, options and out pointer.
+    let s = unsafe { quire_render_page(doc, 1, &raw const opts, &raw mut pm) };
+    assert_eq!(s, QuireStatus::Ok);
+    let blank = take(pm.pixels);
+    assert!(blank.iter().all(|&b| b == 255), "cleared fonts: blank");
+    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = FontSet::default();
 
     opts.format = 9;
     let mut png = QuireBuffer::EMPTY;
@@ -344,6 +358,7 @@ fn font_registration_is_checked() {
     let s = unsafe { quire_register_font(c"sans".as_ptr(), ptr::null(), 0) };
     assert_ne!(s, QuireStatus::Ok);
     quire_clear_fonts();
+    *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = FontSet::default();
 }
 
 #[test]
