@@ -39,6 +39,7 @@ use crate::object::{Dict, Object};
 #[derive(Debug, Clone)]
 pub struct CidMaps {
     maps: Arc<[Collection]>,
+    encodings: Arc<[EncodingCMap]>,
     #[cfg(feature = "bundled-cmaps")]
     bundled: bool,
 }
@@ -59,11 +60,22 @@ impl Default for CidMaps {
 /// A collection name (`Adobe-Japan1`) and its map.
 type Collection = (Box<[u8]>, Arc<LazyMap>);
 
+/// A code → CID CMap name (`90ms-RKSJ-H`, `GBK-EUC-H`, `KSCms-UHC-H`, ...)
+/// and its lazily parsed CMap (#268).
+type EncodingCMap = (Box<[u8]>, Arc<LazyEncoding>);
+
 /// A CMap program, parsed when first needed.
 #[derive(Debug)]
 struct LazyMap {
     data: Box<[u8]>,
     parsed: std::sync::OnceLock<Arc<ToUnicode>>,
+}
+
+/// A code → CID CMap program, parsed when first needed (#268).
+#[derive(Debug)]
+struct LazyEncoding {
+    data: Box<[u8]>,
+    parsed: std::sync::OnceLock<crate::font::CMap>,
 }
 
 #[cfg(feature = "bundled-cmaps")]
@@ -117,6 +129,7 @@ impl CidMaps {
     pub fn new() -> CidMaps {
         CidMaps {
             maps: Arc::from([]),
+            encodings: Arc::from([]),
             #[cfg(feature = "bundled-cmaps")]
             bundled: false,
         }
@@ -128,6 +141,7 @@ impl CidMaps {
     pub fn bundled() -> CidMaps {
         CidMaps {
             maps: Arc::from([]),
+            encodings: Arc::from([]),
             bundled: true,
         }
     }
@@ -163,6 +177,36 @@ impl CidMaps {
         Ok(String::from_utf8_lossy(name).into_owned())
     }
 
+    /// Add a code → CID encoding CMap (such as `90ms-RKSJ-H`, `GBK-EUC-H`,
+    /// `KSCms-UHC-H`; #268). Its name comes from `/CMapName`, which is
+    /// returned; a later map with the same name replaces the earlier one.
+    pub fn add_encoding(&mut self, data: &[u8]) -> Result<String> {
+        let has = |k: &[u8]| data.windows(k.len()).any(|w| w == k);
+        let raw_name = cmap_name(data)
+            .filter(|n| {
+                !n.is_empty() && (has(b"endcidrange") || has(b"endcidchar") || has(b"usecmap"))
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidArgument,
+                    "not a code to CID CMap (/CMapName with cidchar/cidrange/usecmap)",
+                )
+            })?;
+        let mut encs: Vec<_> = self
+            .encodings
+            .iter()
+            .filter(|(k, _)| **k != *raw_name)
+            .cloned()
+            .collect();
+        let enc = LazyEncoding {
+            data: data.into(),
+            parsed: std::sync::OnceLock::new(),
+        };
+        encs.push((Box::from(raw_name), Arc::new(enc)));
+        self.encodings = encs.into();
+        Ok(String::from_utf8_lossy(raw_name).into_owned())
+    }
+
     /// The collections held, such as `Adobe-Japan1`, in the order added
     /// (followed by any bundled collections not overridden).
     pub fn collections(&self) -> Vec<String> {
@@ -189,7 +233,26 @@ impl CidMaps {
         if self.bundled {
             return false;
         }
-        self.maps.is_empty()
+        self.maps.is_empty() && self.encodings.is_empty()
+    }
+
+    /// A registered code → CID CMap by `/CMapName` (such as `90ms-RKSJ-H`,
+    /// `GBK-EUC-H`, `KSCms-UHC-H`; #268), parsed lazily on first use.
+    pub(crate) fn get_encoding(&self, name: &[u8]) -> Option<crate::font::CMap> {
+        let enc = self
+            .encodings
+            .iter()
+            .find_map(|(k, m)| (k.as_ref() == name).then_some(m))?;
+        Some(
+            enc.parsed
+                .get_or_init(|| {
+                    crate::font::CMap::parse_with(&enc.data, |base| {
+                        self.get_encoding(base)
+                            .unwrap_or_else(|| crate::font::CMap::predefined(base))
+                    })
+                })
+                .clone(),
+        )
     }
 
     /// The map for `registry`-`ordering`, parsed now if it wasn't yet.
@@ -400,8 +463,16 @@ struct Maps {
     by_name: Option<Box<[Option<Box<str>>]>>,
     /// Type 0 with a `Uni…-UCS2-`/`-UTF16-` CMap: codes are UTF-16.
     ucs2: bool,
-    /// Type 0 in an Adobe collection with an Identity encoding: the
-    /// caller's CID → Unicode map for it (D107).
+    /// Type 0 with a `Uni…-UTF8-` CMap: codes are UTF-8 (#268).
+    utf8: bool,
+    /// Type 0 with a predefined variable-length CJK encoding where 1-byte
+    /// ASCII codes (and Shift-JIS half-width katakana when `sjis_halfwidth`
+    /// is set) map directly (#268).
+    ascii_single_byte: bool,
+    sjis_halfwidth: bool,
+    /// Type 0 in an Adobe collection with an Identity, embedded CMap stream,
+    /// or registered code → CID encoding: the CID → Unicode map for it
+    /// (D107, #268).
     collection: Option<Arc<ToUnicode>>,
     /// Last resort: code → glyph in the embedded TrueType program, and the
     /// glyph's text from its `cmap`/`post` tables.
@@ -467,8 +538,10 @@ impl GlyphText {
 }
 
 impl TextMap {
-    /// The map for a font dictionary. `simple` is false for Type 0.
-    pub(crate) fn load(doc: &Document, font: &Dict, simple: bool) -> TextMap {
+    /// The map for a font dictionary. `simple` is false for Type 0;
+    /// `has_cid_cmap` is true when a Type 0 font has an Identity, embedded
+    /// CMap stream, or registered code → CID CMap (#268).
+    pub(crate) fn load(doc: &Document, font: &Dict, simple: bool, has_cid_cmap: bool) -> TextMap {
         let to_unicode = match font.get(b"ToUnicode") {
             Some(Object::Ref(id)) => match doc.get(*id) {
                 Ok(Object::Name(n)) if n.as_bytes().starts_with(b"Identity-") => {
@@ -491,20 +564,48 @@ impl TextMap {
                         .iter()
                         .any(|s| e.ends_with(s))
             });
+        let utf8 = !simple
+            && encoding.is_some_and(|e| {
+                e.starts_with(b"Uni") && (e.ends_with(b"-UTF8-H") || e.ends_with(b"-UTF8-V"))
+            });
+        let base = encoding.and_then(|e| e.strip_suffix(b"-H").or_else(|| e.strip_suffix(b"-V")));
+        let sjis_halfwidth = !simple && base.is_some_and(|b| b.ends_with(b"-RKSJ") || b == b"RKSJ");
+        let ascii_single_byte = !simple
+            && (sjis_halfwidth
+                || base.is_some_and(|b| {
+                    matches!(
+                        b,
+                        b"GBK-EUC"
+                            | b"GB-EUC"
+                            | b"GBpc-EUC"
+                            | b"GBK2K"
+                            | b"B5pc"
+                            | b"ETen-B5"
+                            | b"ETenms-B5"
+                            | b"HKscs-B5"
+                            | b"KSCms-UHC"
+                            | b"KSCms-UHC-HW"
+                            | b"KSC-EUC"
+                            | b"KSCpc-EUC"
+                            | b"EUC"
+                    )
+                }));
         let collection = if simple || doc.cid_maps().is_empty() {
             None
         } else {
-            collection_map(doc, font, encoding)
+            collection_map(doc, font, encoding, has_cid_cmap)
         };
         let useful_to_unicode = to_unicode.as_ref().is_some_and(|t| !t.is_empty());
         let glyphs = if useful_to_unicode || collection.is_some() {
             None
         } else {
-            glyph_source(doc, font, simple, encoding, by_name.is_some())
+            glyph_source(doc, font, simple, encoding, has_cid_cmap, by_name.is_some())
         };
         if to_unicode.is_none()
             && by_name.is_none()
             && !ucs2
+            && !utf8
+            && !ascii_single_byte
             && collection.is_none()
             && glyphs.is_none()
         {
@@ -514,14 +615,18 @@ impl TextMap {
             to_unicode,
             by_name,
             ucs2,
+            utf8,
+            ascii_single_byte,
+            sjis_halfwidth,
             collection,
             glyphs,
         })))
     }
 
-    /// The text `code` shows, if known. An empty `/ToUnicode` value counts
+    /// The text `code` (of `len` bytes, mapped to `cid` by the font's CMap
+    /// when composite) shows, if known. An empty `/ToUnicode` value counts
     /// as unknown, so the encoding gets a chance.
-    pub(crate) fn get(&self, code: u32) -> Option<String> {
+    pub(crate) fn get_with_cid(&self, code: u32, len: usize, cid: Option<u32>) -> Option<String> {
         let maps = self.0.as_deref()?;
         if let Some(t) = maps.to_unicode.as_ref().and_then(|m| m.get(code))
             && !t.is_empty()
@@ -540,21 +645,46 @@ impl TextMap {
         if maps.ucs2 {
             return u16::try_from(code).ok().map(|u| utf16_text(&[u]));
         }
-        if let Some(t) = maps.collection.as_ref().and_then(|m| m.get(code))
+        if maps.utf8 && (1..=4).contains(&len) {
+            let bytes = code.to_be_bytes();
+            let slice = bytes.get(4usize.saturating_sub(len)..)?;
+            if let Ok(s) = std::str::from_utf8(slice) {
+                return Some(s.to_owned());
+            }
+        }
+        let cid_key = cid.unwrap_or(code);
+        if (cid.is_none() || cid_key != 0 || code == 0)
+            && let Some(t) = maps.collection.as_ref().and_then(|m| m.get(cid_key))
             && !t.is_empty()
         {
             return Some(t);
         }
-        let (to, text) = maps.glyphs.as_ref()?;
-        let gid = match to {
-            ToGlyph::Identity => u16::try_from(code).ok()?,
-            ToGlyph::Cids(m) => *m.get(i)?,
-            ToGlyph::Codes(m) => *m.get(i)?,
-        };
-        (gid != 0)
-            .then(|| text.get(gid))
-            .flatten()
-            .map(str::to_owned)
+        if let Some((to, text)) = maps.glyphs.as_ref() {
+            let ci = usize::try_from(cid_key).ok()?;
+            let gid = match to {
+                ToGlyph::Identity => u16::try_from(cid_key).ok()?,
+                ToGlyph::Cids(m) => *m.get(ci)?,
+                ToGlyph::Codes(m) => *m.get(i)?,
+            };
+            if gid != 0
+                && let Some(t) = text.get(gid)
+            {
+                return Some(t.to_owned());
+            }
+        }
+        if maps.ascii_single_byte && len == 1 {
+            if let Ok(b @ 0x20..=0x7E) = u8::try_from(code) {
+                return Some(char::from(b).to_string());
+            }
+            if maps.sjis_halfwidth
+                && let Ok(b @ 0xA1..=0xDF) = u8::try_from(code)
+                && let Some(ch) =
+                    char::from_u32(0xFF61u32.saturating_add(u32::from(b.saturating_sub(0xA1))))
+            {
+                return Some(ch.to_string());
+            }
+        }
+        None
     }
 }
 
@@ -567,10 +697,15 @@ fn descendant<'a>(doc: &'a Document, font: &'a Dict) -> Option<&'a Dict> {
 }
 
 /// The caller's CID → Unicode map for a Type 0 font with an Identity
-/// encoding (CID = code) whose descendant names an Adobe collection in
-/// `/CIDSystemInfo`.
-fn collection_map(doc: &Document, font: &Dict, encoding: Option<&[u8]>) -> Option<Arc<ToUnicode>> {
-    if !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
+/// encoding, an embedded CMap stream, or a registered code → CID CMap whose
+/// descendant names an Adobe collection in `/CIDSystemInfo`.
+fn collection_map(
+    doc: &Document,
+    font: &Dict,
+    encoding: Option<&[u8]>,
+    has_cid_cmap: bool,
+) -> Option<Arc<ToUnicode>> {
+    if !has_cid_cmap && !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
         return None;
     }
     let desc_font = descendant(doc, font)?;
@@ -586,14 +721,15 @@ fn collection_map(doc: &Document, font: &Dict, encoding: Option<&[u8]>) -> Optio
 }
 
 /// Where codes of a font without a useful `/ToUnicode` can be looked up in
-/// its embedded TrueType program: Type 0 fonts with an Identity encoding
-/// and a CIDFontType2 descendant, and simple TrueType fonts whose encoding
-/// gave no glyph names.
+/// its embedded TrueType program: Type 0 fonts with an Identity or CID CMap
+/// encoding and a CIDFontType2 descendant, and simple TrueType fonts whose
+/// encoding gave no glyph names.
 fn glyph_source(
     doc: &Document,
     font: &Dict,
     simple: bool,
     encoding: Option<&[u8]>,
+    has_cid_cmap: bool,
     has_names: bool,
 ) -> Option<(ToGlyph, Arc<GlyphText>)> {
     let desc_of = |d: &Dict| -> Option<Dict> {
@@ -614,7 +750,7 @@ fn glyph_source(
         let codes = text.symbolic_codes.clone();
         return Some((ToGlyph::Codes(codes), text));
     }
-    if !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
+    if !has_cid_cmap && !matches!(encoding, Some(b"Identity-H" | b"Identity-V")) {
         return None;
     }
     let desc_font = descendant(doc, font)?;

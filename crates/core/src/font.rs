@@ -133,10 +133,89 @@ impl CMap {
     /// CID = code.
     pub fn predefined(name: &[u8]) -> CMap {
         let vertical = name.ends_with(b"-V");
-        let mut m = CMap::identity(vertical);
         let base = name
             .strip_suffix(b"-H")
             .or_else(|| name.strip_suffix(b"-V"));
+        // Predefined variable-length CJK and UTF-8 CMaps (#268): give them
+        // their real codespace ranges so mixed 1- and 2-byte (or 1..4-byte)
+        // strings segment into the right character codes.
+        if let Some(b) = base {
+            if b.starts_with(b"Uni") && b.ends_with(b"-UTF8") {
+                return CMap {
+                    codespace: vec![
+                        (vec![0x00], vec![0x7f]),
+                        (vec![0xc2, 0x80], vec![0xdf, 0xbf]),
+                        (vec![0xe0, 0x80, 0x80], vec![0xef, 0xbf, 0xbf]),
+                        (vec![0xf0, 0x80, 0x80, 0x80], vec![0xf4, 0xbf, 0xbf, 0xbf]),
+                    ],
+                    ranges: Vec::new(),
+                    identity: false,
+                    vertical,
+                };
+            }
+            if b.ends_with(b"-RKSJ") || b == b"RKSJ" {
+                return CMap {
+                    codespace: vec![
+                        (vec![0x00], vec![0x80]),
+                        (vec![0xa0], vec![0xdf]),
+                        (vec![0xfd], vec![0xff]),
+                        (vec![0x81, 0x40], vec![0x9f, 0xfc]),
+                        (vec![0xe0, 0x40], vec![0xfc, 0xfc]),
+                    ],
+                    ranges: Vec::new(),
+                    identity: false,
+                    vertical,
+                };
+            }
+            if matches!(
+                b,
+                b"GBK-EUC"
+                    | b"GB-EUC"
+                    | b"GBpc-EUC"
+                    | b"GBK2K"
+                    | b"B5pc"
+                    | b"ETen-B5"
+                    | b"ETenms-B5"
+                    | b"HKscs-B5"
+            ) {
+                return CMap {
+                    codespace: vec![
+                        (vec![0x00], vec![0x80]),
+                        (vec![0x81, 0x40], vec![0xfe, 0xfe]),
+                    ],
+                    ranges: Vec::new(),
+                    identity: false,
+                    vertical,
+                };
+            }
+            if matches!(
+                b,
+                b"KSCms-UHC" | b"KSCms-UHC-HW" | b"KSC-EUC" | b"KSCpc-EUC"
+            ) {
+                return CMap {
+                    codespace: vec![
+                        (vec![0x00], vec![0x80]),
+                        (vec![0x81, 0x41], vec![0xfe, 0xfe]),
+                    ],
+                    ranges: Vec::new(),
+                    identity: false,
+                    vertical,
+                };
+            }
+            if b == b"EUC" {
+                return CMap {
+                    codespace: vec![
+                        (vec![0x00], vec![0x80]),
+                        (vec![0x8e, 0xa1], vec![0x8e, 0xdf]),
+                        (vec![0xa1, 0xa1], vec![0xfe, 0xfe]),
+                    ],
+                    ranges: Vec::new(),
+                    identity: false,
+                    vertical,
+                };
+            }
+        }
+        let mut m = CMap::identity(vertical);
         let ascii: &[(u32, u32, u32)] = match base {
             Some(b"UniJIS-UCS2") => &[(0x20, 0x5b, 1), (0x5c, 0x5c, 97), (0x5d, 0x7e, 62)],
             Some(b"UniJIS-UTF16") => &[
@@ -160,9 +239,17 @@ impl CMap {
         m
     }
 
-    /// Parse an embedded CMap program (§9.7.5). `usecmap` of Identity is
-    /// honoured; other parents are ignored.
+    /// Parse an embedded CMap program (§9.7.5).
     pub fn parse(data: &[u8]) -> CMap {
+        Self::parse_with(data, CMap::predefined)
+    }
+
+    /// Parse a CMap program (§9.7.5), resolving `usecmap` parents with
+    /// `resolve_parent`.
+    pub(crate) fn parse_with<F>(data: &[u8], resolve_parent: F) -> CMap
+    where
+        F: Fn(&[u8]) -> CMap,
+    {
         let mut m = CMap::default();
         let bytes = |o: &Object| match o {
             Object::String(s) => Some(s.bytes.clone()),
@@ -211,12 +298,25 @@ impl CMap {
                     }
                 }
                 b"usecmap" => {
-                    if let [Object::Name(n)] = args
-                        && n.as_bytes().starts_with(b"Identity-")
-                    {
-                        m.identity = true;
+                    if let [Object::Name(n)] = args {
+                        let parent = if n.as_bytes() == b"Identity-H" {
+                            CMap::identity(false)
+                        } else if n.as_bytes() == b"Identity-V" {
+                            CMap::identity(true)
+                        } else {
+                            resolve_parent(n.as_bytes())
+                        };
                         if m.codespace.is_empty() {
-                            m.codespace.push((vec![0, 0], vec![0xff, 0xff]));
+                            m.codespace = parent.codespace;
+                        }
+                        if parent.identity {
+                            m.identity = true;
+                        }
+                        // Prepend parent ranges so child entries override them.
+                        if !parent.ranges.is_empty() {
+                            let mut combined = parent.ranges;
+                            combined.append(&mut m.ranges);
+                            m.ranges = combined;
                         }
                     }
                 }
@@ -229,6 +329,11 @@ impl CMap {
             m.codespace.push((vec![0; len], vec![0xff; len]));
         }
         m
+    }
+
+    /// Whether this CMap has explicit code → CID mappings (or is Identity).
+    pub(crate) fn has_cid_mappings(&self) -> bool {
+        self.identity || !self.ranges.is_empty()
     }
 
     /// Length of the code at the start of `s` (§9.7.6.2): the shortest
@@ -532,7 +637,8 @@ impl Font {
             Some(b"Type3") => Self::load_type3(doc, dict),
             _ => Self::load_simple(doc, dict),
         };
-        f.text = crate::unicode::TextMap::load(doc, dict, subtype != Some(b"Type0"));
+        let has_cid_cmap = f.cid.as_ref().is_some_and(|c| c.cmap.has_cid_mappings());
+        f.text = crate::unicode::TextMap::load(doc, dict, subtype != Some(b"Type0"), has_cid_cmap);
         (f.name, f.style) = name_and_style(doc, dict, subtype);
         f
     }
@@ -543,7 +649,16 @@ impl Font {
     /// [`crate::CidMaps`] or the embedded TrueType `cmap`. `None` when none
     /// says; several characters for ligatures.
     pub fn unicode(&self, code: u32) -> Option<String> {
-        self.text.get(code)
+        let len = if self.cid.is_some() { 2 } else { 1 };
+        self.unicode_len(code, len)
+    }
+
+    /// [`Font::unicode`] with the character code's byte length `len` (1–4),
+    /// used when an embedded or variable-length CMap distinguishes 1- and
+    /// 2-byte codes (#268).
+    pub fn unicode_len(&self, code: u32, len: usize) -> Option<String> {
+        let cid = self.cid.as_ref().map(|c| c.cmap.cid(code, len));
+        self.text.get_with_cid(code, len, cid)
     }
 
     /// Stand-in for a font that can't be read or isn't set: Helvetica
@@ -726,14 +841,22 @@ impl Font {
                 b"Identity-H" => CMap::identity(false),
                 b"Identity-V" => CMap::identity(true),
                 other => {
-                    // Predefined CMap not bundled yet (#125).
-                    f.approximate = true;
-                    CMap::predefined(other)
+                    if let Some(m) = doc.cid_maps().get_encoding(other) {
+                        m
+                    } else {
+                        // Predefined CMap not bundled yet (#125, #268).
+                        f.approximate = true;
+                        CMap::predefined(other)
+                    }
                 }
             },
             Some(Ok(Object::Stream(s))) => match doc.decoded(s) {
                 Ok(data) => {
-                    let mut m = CMap::parse(&data);
+                    let mut m = CMap::parse_with(&data, |base| {
+                        doc.cid_maps()
+                            .get_encoding(base)
+                            .unwrap_or_else(|| CMap::predefined(base))
+                    });
                     if let Some(Object::Integer(1)) = s.dict.get(b"WMode") {
                         m.vertical = true;
                     }
@@ -1365,15 +1488,18 @@ mod tests {
             ],
             [92, 99, 94, 100]
         );
-        // Half-width and other CMaps aren't covered.
-        for n in [
-            "UniJIS-UCS2-HW-H",
-            "UniJIS2004-UTF16-H",
-            "GBK-EUC-H",
-            "UniCNS-UTF8-H",
-        ] {
+        // Half-width and other UCS2/UTF16 variants still fall back to identity.
+        for n in ["UniJIS-UCS2-HW-H", "UniJIS2004-UTF16-H"] {
             assert_eq!(CMap::predefined(n.as_bytes()).cid(0x61, 2), 0x61, "{n}");
         }
+        // Variable-length CJK and UTF-8 CMaps use their real codespace ranges.
+        assert_eq!(CMap::predefined(b"GBK-EUC-H").code_len(b"A"), 1);
+        assert_eq!(CMap::predefined(b"GBK-EUC-H").code_len(b"\xD6\xD0"), 2);
+        assert_eq!(CMap::predefined(b"UniCNS-UTF8-H").code_len(b"A"), 1);
+        assert_eq!(
+            CMap::predefined(b"UniCNS-UTF8-H").code_len("\u{3042}".as_bytes()),
+            3
+        );
         // Widths come from `/W` by CID.
         let d = doc();
         let f = Font::load(

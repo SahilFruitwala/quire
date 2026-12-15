@@ -575,7 +575,7 @@ impl Collector {
         let font_id = self.font_id(font);
         let page = Rect::new(0.0, 0.0, self.width, self.height);
         for g in v.glyphs {
-            let text = clean(char_text(font, g.code));
+            let text = clean(char_text(font, g.code, g.source.len));
             if text.is_empty() {
                 continue;
             }
@@ -692,8 +692,8 @@ impl Collector {
 /// The text a code shows: the font's Unicode mapping, else for a simple or
 /// Type 3 font a printable ASCII code as itself (what generators that give
 /// glyphs private names usually mean), else U+FFFD.
-fn char_text(font: &Font, code: u32) -> String {
-    if let Some(t) = font.unicode(code) {
+fn char_text(font: &Font, code: u32, len: usize) -> String {
+    if let Some(t) = font.unicode_len(code, len) {
         return t;
     }
     match u8::try_from(code) {
