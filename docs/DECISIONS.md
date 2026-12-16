@@ -3078,3 +3078,9 @@ Decided 2026-12-15. Amends D181. Clean-room: MuPDF was used as a black box (time
   - Geomean vs MuPDF: **1.122× → 0.882×** (0.786× of 1.37.3).
   - Worst tagged files (WASM): `0000376.pdf` 2,423.8 → 1,377.1 ms (0.57×), `0000174.pdf` 562.6 → 289.3 ms (0.51×), `0000406.pdf` 335.6 → 210.0 ms (0.63×).
 - **Size:** `quire_bg.wasm` is 2,603,194 bytes (under the 2,621,440-byte / 2.5 MiB budget); `quire_codecs_bg.wasm` is 451,257 bytes. All workspace Rust tests and 100 WASM binding tests (including the <200 KB cold-start compile check) pass.
+
+## D201 — Package licence: Quire Attribution License
+Decided 2026-12-16. Amends D180.
+- **Licence:** replace dual `MIT OR Apache-2.0` with the Quire Attribution License (`LICENSE`). Use, modify and distribute freely; keep the copyright notice (give credit) unless Sahil Fruitwala has given prior permission to omit it. SPDX: `LicenseRef-Quire-Attribution`.
+- **Why:** the intent is unrestricted use with credit by default, and a clear path to waive credit when permission is granted. Dual MIT/Apache no longer matches that.
+- **Packaging:** npm uses `SEE LICENSE IN LICENSE`; Cargo and the wheel use `LicenseRef-Quire-Attribution`. Build scripts ship `LICENSE` (not `LICENSE-MIT` / `LICENSE-APACHE`). Contributions are under the same terms (`CONTRIBUTING.md`). Dependency allowlist (`deny.toml`, clean-room) is unchanged.

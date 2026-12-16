@@ -52,4 +52,4 @@ JBIG2 data that uses the extended generic template, or Huffman-coded text region
 
 ## Licence
 
-MIT OR Apache-2.0. Third-party notices ship in the package.
+Quire Attribution License (see `LICENSE`). Third-party notices ship in the package.

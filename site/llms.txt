@@ -9,7 +9,7 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 ## Facts
 
 - Version: 1.39.4
-- Licence: MIT OR Apache-2.0
+- Licence: Quire Attribution License (credit required unless waived)
 - Language: Rust, with JavaScript/TypeScript, Python, and C bindings
 - Browser download: 2.6 MB of WebAssembly (about 0.9 MB with Brotli)
 - npm: https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf
@@ -50,7 +50,7 @@ Head-to-head, Quire 1.39.4 vs MuPDF 1.28.6, both as WebAssembly, December 2026. 
 - Like-for-like tagged merge (both drop tags): Quire 0.52× typical on M2, 0.41× on linux-x64
 - Lossy scans: PSNR 34.1 dB on both machines after a matching box-filter resample
 - MuPDF is ahead: XPS and EPUB; fewer invalid files when recovery fails (740 vs ~996)
-- Licence: Quire MIT OR Apache-2.0; MuPDF AGPL unless commercially licensed
+- Licence: Quire Attribution License; MuPDF AGPL unless commercially licensed
 
 Method notes live at https://quire.simplystupidapps.com/#method
 

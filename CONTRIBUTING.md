@@ -4,7 +4,7 @@ Thanks for helping. Bug reports, fixes, tests and documentation are all welcome.
 
 ## Licence of contributions
 
-Quire is licensed under MIT OR Apache-2.0 (see [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE)). Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Quire, as defined in the Apache-2.0 licence, is dual licensed the same way, without any additional terms or conditions. There is no CLA.
+Quire is licensed under the Quire Attribution License (see [`LICENSE`](LICENSE)). Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Quire is licensed the same way, without any additional terms or conditions. There is no CLA.
 
 ## The clean-room rule (read this first)
 

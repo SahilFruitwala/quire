@@ -100,4 +100,4 @@ Calls release the GIL, so separate documents can be processed in parallel thread
 
 ## Licence
 
-MIT OR Apache-2.0.
+Quire Attribution License (see the repository [`LICENSE`](../LICENSE)).

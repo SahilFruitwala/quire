@@ -57,4 +57,4 @@ More runnable programs are in [`examples/`](examples).
 
 ## Licence
 
-MIT OR Apache-2.0.
+Quire Attribution License (see [`LICENSE`](../../LICENSE)).

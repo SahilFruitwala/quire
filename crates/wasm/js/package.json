@@ -1,6 +1,6 @@
 {
   "name": "@sahil_fruitwala/quire-pdf",
-  "license": "MIT OR Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "version": "1.39.5",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
   "publishConfig": { "access": "public", "provenance": true },
@@ -11,5 +11,5 @@
     ".": { "types": "./api.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_bg.wasm": "./quire_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_bg.wasm", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
+  "files": ["*.js", "*.d.ts", "quire_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

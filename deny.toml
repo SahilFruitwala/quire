@@ -23,7 +23,7 @@ allow = [
 ]
 
 [licenses.private]
-# Our own crates are MIT OR Apache-2.0 but unpublished to crates.io (publish = false).
+# Our own crates use LicenseRef-Quire-Attribution and are unpublished (publish = false).
 ignore = true
 
 [bans]

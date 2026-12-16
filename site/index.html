@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Quire — a PDF engine in 2.6 MB of WebAssembly</title>
-<meta name="description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
+<meta name="description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. Free to use with credit. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
 <meta name="author" content="Sahil Fruitwala">
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 <link rel="canonical" href="https://quire.simplystupidapps.com/">
@@ -17,7 +17,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://quire.simplystupidapps.com/">
 <meta property="og:title" content="Quire — a PDF engine in 2.6 MB of WebAssembly">
-<meta property="og:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
+<meta property="og:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. Free to use with credit. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
 <meta property="og:image" content="https://quire.simplystupidapps.com/og.jpg">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1280">
@@ -25,11 +25,11 @@
 <meta property="og:image:alt" content="Quire, a PDF engine that fits in the tab, with a gathering of paper sheets.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Quire — a PDF engine in 2.6 MB of WebAssembly">
-<meta name="twitter:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. MIT or Apache-2.0. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
+<meta name="twitter:description" content="Quire is a Rust PDF engine for Node and the browser. Version 1.39.4 is 2.6 MB of WebAssembly. Free to use with credit. Measured against MuPDF 1.28.6 on Apple M2 and linux-x64.">
 <meta name="twitter:image" content="https://quire.simplystupidapps.com/og.jpg">
 <meta name="twitter:image:alt" content="Quire, a PDF engine that fits in the tab, with a gathering of paper sheets.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="license" href="https://github.com/SahilFruitwala/quire/blob/master/LICENSE-MIT">
+<link rel="license" href="https://github.com/SahilFruitwala/quire/blob/master/LICENSE">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;0,6..72,700;1,6..72,400&display=swap">
@@ -240,7 +240,7 @@ pdf.deletePages([5]);
             <tr data-r="good" data-r-m2="good" data-r-linux="good"><td>Opening real files</td><td><span class="tag good">Quire ahead</span></td><td><p data-os="m2">1,247 of 1,287 opened by both, 6 only by Quire, 1 only by MuPDF (<code>/AESV1</code> crypt filter).</p><p data-os="linux" hidden>1,248 of 1,284 opened by both, 4 only by Quire, none only by MuPDF. The extra MuPDF-only file on M2 is an <code>/AESV1</code> crypt-filter test that was not in this VPS corpus.</p></td></tr>
             <tr data-r="warn"><td>Other formats</td><td><span class="tag warn">MuPDF ahead</span></td><td><p>MuPDF also opens XPS and EPUB. Quire opens PDF, CBZ, CBT and images. Out of scope for replacing MuPDF as a PDF library.</p></td></tr>
             <tr data-r="tie"><td>Native C vs native Rust</td><td><span class="tag tie">Not measured</span></td><td><p>This page is WASM against WASM, the published npm packages. Mixing a native <code>mutool</code> binary with these numbers would be a different comparison.</p></td></tr>
-            <tr data-r="good"><td>Licence</td><td><span class="tag good">Quire ahead</span></td><td><p>Quire is MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence.</p></td></tr>
+            <tr data-r="good"><td>Licence</td><td><span class="tag good">Quire ahead</span></td><td><p>Quire is free to use with credit (unless waived). MuPDF is AGPL unless you buy a commercial licence.</p></td></tr>
           </tbody>
         </table>
         <p class="empty" id="tableempty" hidden>No rows in this filter.</p>
@@ -303,7 +303,7 @@ pdf.deletePages([5]);
       <div class="faq">
         <dl>
           <dt>What is Quire?</dt>
-          <dd><span translate="no">Quire</span> is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6&nbsp;MB of WebAssembly, and from Python, Rust and C. It is MIT or Apache-2.0 licensed.</dd>
+          <dd><span translate="no">Quire</span> is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6&nbsp;MB of WebAssembly, and from Python, Rust and C. It is free to use with credit unless that requirement is waived.</dd>
           <dt>Is this the Quire project-management app, or Quire PDF?</dt>
           <dd>No. This Quire is a PDF library. It is not the Quire project-management app, and it is not the hosted JSON-to-PDF API at quirepdf.dev.</dd>
           <dt>How do I install it?</dt>
@@ -313,7 +313,7 @@ pdf.deletePages([5]);
           <dt>Does it run in the browser?</dt>
           <dd>Yes. Call <code>init()</code> once, then open and save PDFs in the tab or in a Web Worker. The engine is a 2.6&nbsp;MB WebAssembly module.</dd>
           <dt>What licence is it?</dt>
-          <dd>MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence.</dd>
+          <dd>Free to use with credit (unless waived). MuPDF is AGPL unless you buy a commercial licence.</dd>
         </dl>
       </div>
     </div>
@@ -398,7 +398,7 @@ pdf.deletePages([5]);
       "programmingLanguage": ["Rust", "JavaScript", "Python", "C"],
       "runtimePlatform": ["WebAssembly", "Node.js"],
       "softwareVersion": "1.39.4",
-      "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+      "license": "https://github.com/SahilFruitwala/quire/blob/master/LICENSE",
       "isAccessibleForFree": true,
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Web, Linux, macOS, Windows",
@@ -418,7 +418,7 @@ pdf.deletePages([5]);
           "name": "What is Quire?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Quire is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6 MB of WebAssembly, and from Python, Rust and C. It is MIT or Apache-2.0 licensed."
+            "text": "Quire is a PDF engine written in Rust. It opens, edits, compresses, renders and reads PDF files in Node, in the browser as 2.6 MB of WebAssembly, and from Python, Rust and C. It is free to use with credit unless that requirement is waived."
           }
         },
         {
@@ -458,7 +458,7 @@ pdf.deletePages([5]);
           "name": "What licence is it?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "MIT or Apache-2.0. MuPDF is AGPL unless you buy a commercial licence."
+            "text": "Free to use with credit (unless waived). MuPDF is AGPL unless you buy a commercial licence."
           }
         }
       ]
