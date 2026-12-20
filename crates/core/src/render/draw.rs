@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::blend::{Blend, Memo, composite, lerp};
+use super::blend::{Blend, Memo, composite, lerp, unit};
 use super::gamut::GroupSpace;
 use super::path::{P, Path, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill, fill_window};
@@ -171,7 +171,7 @@ impl Clip {
                     _ => c,
                 }
             }
-            Clip::Mask(m) => f32::from(m.at(x, y)) / 255.0,
+            Clip::Mask(m) => unit(m.at(x, y)),
         }
     }
 }
@@ -215,6 +215,16 @@ impl<'a> MaskRow<'a> {
             x1: if in_rows { r.x1 } else { r.x0 },
             outside: m.outside,
         }
+    }
+
+    /// The row's values from pixel `x` to where it ends, when `x` is in it.
+    fn from(&self, x: i32) -> Option<&'a [u8]> {
+        if x < self.x0 || x >= self.x1 {
+            return None;
+        }
+        let dx = usize::try_from(i64::from(x).saturating_sub(i64::from(self.x0))).ok()?;
+        let len = usize::try_from(i64::from(self.x1).saturating_sub(i64::from(x))).ok()?;
+        self.row.get(dx..dx.saturating_add(len))
     }
 
     /// [`Mask::at`] on this row.
@@ -261,7 +271,7 @@ impl<'a> RowClip<'a> {
                     _ => c,
                 }
             }
-            RowClip::Mask(m) => f32::from(m.at(x)) / 255.0,
+            RowClip::Mask(m) => unit(m.at(x)),
         }
     }
 }
@@ -401,6 +411,7 @@ impl Ink {
         };
         let px_all = dst.as_chunks_mut::<4>().0;
         let n = px_all.len().min(cov.len());
+        let mut last: Option<((u32, u32), [u8; 4])> = None;
         let mut i = 0usize;
         while i < n {
             let (Some(px), Some(&c)) = (px_all.get_mut(i), cov.get(i)) else {
@@ -415,6 +426,45 @@ impl Ink {
                 let j = i.saturating_add(run);
                 if let Some(px) = px_all.get_mut(i..j) {
                     px.fill(self.solid);
+                }
+                i = j;
+                continue;
+            }
+            // Fully covered pixels under one value of a mask take one
+            // blend factor: worked out once for the run (D203).
+            if c == 255
+                && let Some(RowClip::Mask(mr)) = &row_clip
+                && let Some(under) =
+                    mr.from(x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX)))
+                && let Some(&m) = under.first()
+            {
+                let room = n.saturating_sub(i);
+                let run = under
+                    .iter()
+                    .zip(cov.get(i..).unwrap_or_default())
+                    .take(room)
+                    .position(|(&mv, &cv)| mv != m || cv != 255)
+                    .unwrap_or(room.min(under.len()).min(cov.len().saturating_sub(i)));
+                let j = i.saturating_add(run);
+                let a = f32::from(c) * scale * unit(m);
+                if a > 0.0
+                    && let Some(px) = px_all.get_mut(i..j)
+                {
+                    if a >= 1.0 {
+                        px.fill(self.solid);
+                    } else {
+                        let mut seen: Option<([u8; 4], [u8; 4])> = None;
+                        for p in px {
+                            match seen {
+                                Some((from, to)) if from == *p => *p = to,
+                                _ => {
+                                    let from = *p;
+                                    self.mix(p, a);
+                                    seen = Some((from, *p));
+                                }
+                            }
+                        }
+                    }
                 }
                 i = j;
                 continue;
@@ -445,15 +495,32 @@ impl Ink {
                 px.copy_from_slice(&self.solid);
                 continue;
             }
-            let inv = 1.0 - a;
-            for (d, s) in px
-                .iter_mut()
-                .zip(self.src.iter().chain(std::iter::once(&1.0f32)))
-            {
-                let v = s * a * 255.0 + f32::from(*d) * inv;
-                *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+            // A run of the same backdrop under the same coverage (a flat
+            // fill through a flat mask) blends to the same bytes (D203).
+            let key = (u32::from_le_bytes(*px), a.to_bits());
+            match last {
+                Some((k, out)) if k == key => *px = out,
+                _ => {
+                    self.mix(px, a);
+                    last = Some((key, *px));
+                }
             }
         }
+    }
+
+    /// Blend the ink at coverage `a` (below 1) onto premultiplied `px`.
+    #[inline]
+    fn mix(&self, px: &mut [u8; 4], a: f32) {
+        let inv = 1.0 - a;
+        // `as u8` saturates, so no clamp is needed first.
+        let one = |s: f32, d: u8| (s * a * 255.0 + f32::from(d) * inv + 0.5) as u8;
+        let [r, g, b, al] = *px;
+        *px = [
+            one(self.src[0], r),
+            one(self.src[1], g),
+            one(self.src[2], b),
+            one(1.0, al),
+        ];
     }
 }
 
@@ -725,7 +792,7 @@ impl DrawDevice {
                 if isolated {
                     match space {
                         Some(sp) => self.memo.composite_in(d, *s, k, blend, sp),
-                        None => composite(d, *s, k, blend),
+                        None => self.memo.composite(d, *s, k, blend),
                     }
                 } else if k >= 1.0 {
                     *d = *s;
@@ -791,6 +858,7 @@ impl DrawDevice {
             return;
         }
         let (peak_f, opacity) = (f32::from(peak), alpha * f32::from(peak) / 255.0);
+        let mut prev: Option<((u32, u32, u32), [u8; 4])> = None;
         for y in rect.y0..rect.y1 {
             let Some(span) = span(y) else {
                 continue;
@@ -816,19 +884,35 @@ impl DrawDevice {
                     Some(m) => opacity * f32::from(m.at(x, y)) / 255.0,
                     None => opacity,
                 };
-                // The element's colour, opaque.
-                let un = |v: u8| {
-                    let up = u32::from(v)
-                        .saturating_mul(255)
-                        .saturating_add(u32::from(a) / 2);
-                    up.checked_div(u32::from(a)).unwrap_or(0).min(255) as u8
+                let backdrop = back.and_then(|b| b.get(i)).copied().unwrap_or([0; 4]);
+                // What the element makes of the backdrop is a function of
+                // the two pixels and the opacity, and a run of one element
+                // over one backdrop is most of a knockout layer (D203).
+                let key = (
+                    u32::from_le_bytes(*s),
+                    u32::from_le_bytes(backdrop),
+                    q.to_bits(),
+                );
+                let e = match prev {
+                    Some((k, e)) if k == key => e,
+                    _ => {
+                        // The element's colour, opaque.
+                        let un = |v: u8| {
+                            let up = u32::from(v)
+                                .saturating_mul(255)
+                                .saturating_add(u32::from(a) / 2);
+                            up.checked_div(u32::from(a)).unwrap_or(0).min(255) as u8
+                        };
+                        let px = [un(s[0]), un(s[1]), un(s[2]), 255];
+                        let mut e = backdrop;
+                        match space {
+                            Some(sp) => self.memo.composite_in(&mut e, px, q, blend, sp),
+                            None => composite(&mut e, px, q, blend),
+                        }
+                        prev = Some((key, e));
+                        e
+                    }
                 };
-                let px = [un(s[0]), un(s[1]), un(s[2]), 255];
-                let mut e = back.and_then(|b| b.get(i)).copied().unwrap_or([0; 4]);
-                match space {
-                    Some(sp) => self.memo.composite_in(&mut e, px, q, blend, sp),
-                    None => composite(&mut e, px, q, blend),
-                }
                 if a >= peak {
                     *d = e;
                 } else {
@@ -2667,6 +2751,30 @@ pub fn unpremultiply(data: &mut [u8]) {
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    /// An ink's blend of one pixel is what it was before D203, with the
+    /// clamp, over every backdrop byte and many coverages.
+    #[test]
+    fn ink_mixes_as_it_did() {
+        for colour in [[1.0, 0.0, 0.5], [0.2, 0.9, 0.0], [0.0; 3]] {
+            let ink = Ink::new(colour, 0.7).unwrap();
+            for d in 0..=255u8 {
+                for a in [0.001f32, 0.1, 0.3333, 0.5, 0.7, 0.9, 0.99999994] {
+                    let mut px = [d, 255 - d, d / 2, d];
+                    let want: Vec<u8> = px
+                        .iter()
+                        .zip(ink.src.iter().chain(std::iter::once(&1.0f32)))
+                        .map(|(d, s)| {
+                            let v = s * a * 255.0 + f32::from(*d) * (1.0 - a);
+                            (v + 0.5).clamp(0.0, 255.0) as u8
+                        })
+                        .collect();
+                    ink.mix(&mut px, a);
+                    assert_eq!(px.to_vec(), want, "{colour:?} {d} {a}");
+                }
+            }
+        }
+    }
 
     /// Rectangles with float noise from a transform still take the
     /// rectangle path; real quadrilaterals don't (#174 profiling).

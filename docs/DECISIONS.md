@@ -3116,3 +3116,37 @@ Decided 2026-12-20. Amends D99. Clean-room: MuPDF was used as a black box (timed
 - **Tests:** `tests/text.rs` (`a_font_is_read_once_for_every_page_and_string_that_uses_it`: a font shared by two pages and two direct dictionaries used by several strings; `an_edited_font_is_read_again`: an edit drops the kept font), `sortkey.rs` and the `dedupe` test above.
 - **Size:** `quire_bg.wasm` 2,602,481 → 2,612,342 bytes (+9,861), 9,098 under the budget. The operator type, the table and the merge sort are most of it.
 - **Not done:** the per-glyph `String` and the `Raw` records (about 170 bytes, moved a dozen times per page) are now the cost: 13% of `text-500` is `memcpy`. A page's text is still built from a `Vec<Raw>` through six passes; fusing them would be next. `Font::glyphs` for Type 0 fonts scans `/W` linearly for each glyph.
+
+## D203 — Rendering: a table for `v / 255`, runs under one soft-mask value, runs through one knockout pixel
+Decided 2026-12-20. Amends D78, D158 and D196. Clean-room: MuPDF was timed as a black box; the profiles are of Quire only (callgrind and wall time, native release; then WASM against MuPDF.js 1.28.6).
+- **Why:** the comparison of Quire, quire-engine and MuPDF.js 1.28.6 on 387 files found two generated fixtures slow against MuPDF: `transparency-smask-tr.pdf` (4 fills under Luminosity soft masks, 2.8–3.7× MuPDF at 72 and 150 dpi) and `transparency-knockout.pdf` (7 groups, 2.0–2.3×). The first plan items (1.1–1.4 of `docs/research/render-speed-plan.md`, D160, D162) and lazy soft masks were already in, so the cost was somewhere else. Callgrind at 150 dpi:
+  - **Knockout** (73 million instructions): 185,000 calls of `blend::composite`, 141 instructions each, from `knock_layer` and `composite_layer`: seven `f32` divisions by 255 and three clamps for each pixel, and `knock_layer` also three integer divisions to take the element's colour out of premultiplication. Most pixels of a layer are a run of one element over one backdrop colour, so nearly every call repeated the one before it.
+  - **Soft mask** (33 million): `Ink::row` (56%), blending each of a fill's pixels under the mask one at a time: a division by 255 for the mask value, a compare, four channels through an iterator, three clamps. The mask's own luminosity pass (`draw_soft_mask`, 20%) ran the float formula on every pixel of a group that is two flat rectangles.
+- **Changes** (output unchanged, see below):
+  - `blend::unit(v)`: a 256-entry `f32` table of `v / 255.0`, const-evaluated, so every value is the one the division gives (`unit_is_the_division` compares all 256 bit for bit). Used by `composite`, `Clip::at` and the mask rows.
+  - `composite`: the table instead of seven divisions, and no `.clamp(0.0, 255.0)` before `as u8` (the cast saturates, and a NaN is 0 either way, so the result is the same for every input; `composite_matches_the_division_and_clamp_version` runs 60,000 random pixels, all 16 blend modes, `k` of 0, 1, ½, a byte over 255 and noise, against the old function kept in the test).
+  - `Memo::composite`: the previous call's key `(backdrop, source, k)` and result, as the memo for `composite_in` (D189) already does, for `composite_layer`'s isolated case without a colour space. `knock_layer` remembers `(element pixel, backdrop pixel, opacity)` → what the element makes of the backdrop, so a run costs one pixel's work.
+  - `Ink::row`: under a soft mask (`RowClip::Mask`), a run of fully covered pixels under one mask value takes one blend factor (`from` finds the run in the mask row and the coverage row), is filled with the ink's solid colour where the factor is 1, skipped where it is 0, and otherwise blended with a one-entry memo of `(backdrop → result)`; the per-pixel path keeps the same memo. `Ink::mix` has the four channels unrolled, without the clamp. `ink_mixes_as_it_did` checks it against the old iterator over all 256 backdrop bytes, three colours and seven coverages.
+  - `draw_soft_mask`: a pixel equal to the one before gets its level without the float formula (a mask is mostly runs), and the same unclamped cast.
+- **Not changed:** the arithmetic. Every float operation is still done in the same order on the same values, or its result is reused for the same inputs, so output is the same bytes.
+- **Measured** (native release, `render_bench`, median of 300 after open; and callgrind instructions of `render_page`):
+
+  | | before | after |
+  |---|---|---|
+  | `smask-tr` 150 dpi | 2.01 ms, 33.4 M instr | 0.86 ms, 16.4 M |
+  | `smask-tr` 72 dpi | 0.56 ms, 9.8 M | 0.32 ms, 5.9 M |
+  | `knockout` 150 dpi | 7.37 ms, 73.4 M | 2.56 ms, 39.5 M |
+  | `knockout` 72 dpi | 1.67 ms, 18.0 M | 0.58 ms, 10.3 M |
+
+  (Callgrind counts each iteration of a `rep stos` as an instruction, so the memset of a layer's buffer looks larger than it is in time.) In WASM (Node 22, one process, interleaved, medians of 21, MuPDF.js 1.28.6 `toPixmap` of pages 1–3 against Quire `renderPageView`, including open), time in ms and Quire ÷ MuPDF:
+
+  | | MuPDF | before | after |
+  |---|---|---|---|
+  | `smask-tr` 72 dpi | 0.6 | 1.7 (2.80×) | 0.9 (**1.42×**) |
+  | `smask-tr` 150 dpi | 1.3 | 4.7 (3.72×) | 1.6 (**1.30×**) |
+  | `knockout` 72 dpi | 1.7 | 3.4 (2.00×) | 1.5 (**0.87×**) |
+  | `knockout` 150 dpi | 5.0 | 11.4 (2.29×) | 5.0 (**1.00×**) |
+
+  Noise is about ±10% at these sizes. The fixed cost of opening the document is a good part of the 72 dpi rows (0.5 ms of Quire's 0.9).
+- **Identical output** (`ident.mjs`: hashes of the pixels of pages 1–3 at 72 dpi, base build against this one, on all 387 files of the comparison corpus, and again at 150 and 100 dpi on 386 files of under 8 MB): 387 of 387 the same, and 386 of 386 at each of 150 and 100 dpi (pages 1–2).
+- **Not done:** `smask-tr` is still 1.3–1.4×. What is left is drawing the soft-mask group once for each mask (the four masks here are one form with four transfer functions, drawn four times; the group's pixels could be shared between masks and the transfer applied to them), the 256-point evaluation of a PostScript `/TR` for each mask (11% at 72 dpi), and the page's open time. A `composite_layer` that works a whole run at once (not pixel by pixel) would help large non-isolated groups the memo doesn't.

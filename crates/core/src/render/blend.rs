@@ -4,6 +4,27 @@
 
 use super::gamut::GroupSpace;
 
+/// `v / 255.0` for every byte `v`: the very values the division gives, from
+/// a table (D203).
+const UNIT: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+        {
+            t[i] = i as f32 / 255.0;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// `f32::from(v) / 255.0`.
+#[allow(clippy::indexing_slicing)] // 256 entries, indexed by a byte
+pub(crate) fn unit(v: u8) -> f32 {
+    UNIT[usize::from(v)]
+}
+
 /// A blend mode (`/BM`, §11.3.5). `Compatible` reads as `Normal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Blend {
@@ -184,13 +205,16 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 /// `αo = αs + αb − αs·αb`,
 /// `co = (1 − αb)·cs + (1 − αs)·cb + αs·αb·B(Cb, Cs)` (premultiplied `c`).
 pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
-    let a_s = f32::from(src[3]) / 255.0 * k;
+    // `unit(v)` is `f32::from(v) / 255.0`, and `as u8` saturates, so the
+    // arithmetic is what it was with a division and a clamp, without them
+    // (D203).
+    let a_s = unit(src[3]) * k;
     if a_s <= 0.0 {
         return;
     }
-    let a_b = f32::from(dst[3]) / 255.0;
-    let pre_s = [src[0], src[1], src[2]].map(|v| f32::from(v) / 255.0 * k);
-    let pre_b = [dst[0], dst[1], dst[2]].map(|v| f32::from(v) / 255.0);
+    let a_b = unit(dst[3]);
+    let pre_s = [src[0], src[1], src[2]].map(|v| unit(v) * k);
+    let pre_b = [dst[0], dst[1], dst[2]].map(unit);
     let mixed = if bm == Blend::Normal || a_b <= 0.0 {
         pre_s.map(|v| v * a_b)
     } else {
@@ -200,16 +224,13 @@ pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
         bm.apply(cb, cs).map(|v| v.clamp(0.0, 1.0) * a_s * a_b)
     };
     let a_o = a_s + a_b - a_s * a_b;
-    for i in 0..3 {
-        let (Some(d), Some(s), Some(b), Some(m)) =
-            (dst.get_mut(i), pre_s.get(i), pre_b.get(i), mixed.get(i))
-        else {
-            continue;
-        };
-        let v = (1.0 - a_b) * s + (1.0 - a_s) * b + m;
-        *d = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    }
-    dst[3] = (a_o * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let one = |s: f32, b: f32, m: f32| ((1.0 - a_b) * s + (1.0 - a_s) * b + m) * 255.0 + 0.5;
+    *dst = [
+        one(pre_s[0], pre_b[0], mixed[0]) as u8,
+        one(pre_s[1], pre_b[1], mixed[1]) as u8,
+        one(pre_s[2], pre_b[2], mixed[2]) as u8,
+        (a_o * 255.0 + 0.5) as u8,
+    ];
 }
 
 /// [`composite`] in the colour space `space` of the group below (§11.3.4,
@@ -323,6 +344,8 @@ pub(crate) struct Memo {
     epoch: u32,
     /// The previous call's key and result.
     last: Option<([u32; 3], [u8; 4])>,
+    /// The previous [`Memo::composite`] call's key and result.
+    plain: Option<([u32; 3], [u8; 4])>,
 }
 
 impl Memo {
@@ -332,11 +355,30 @@ impl Memo {
     /// everything held goes. Bumping the epoch drops the table in O(1).
     pub(crate) fn begin(&mut self) {
         self.last = None;
+        self.plain = None;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Wrapped after 2³² passes: old slots would match again.
             self.slots.clear();
             self.epoch = 1;
+        }
+    }
+
+    /// [`composite`] with the same arguments, remembered between calls
+    /// within a pass: a run of one backdrop under one source gives one
+    /// result (D203).
+    pub(crate) fn composite(&mut self, dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
+        let key = [
+            u32::from_le_bytes(*dst),
+            u32::from_le_bytes(src),
+            k.to_bits(),
+        ];
+        match &self.plain {
+            Some((last, out)) if *last == key => *dst = *out,
+            _ => {
+                composite(dst, src, k, bm);
+                self.plain = Some((key, *dst));
+            }
         }
     }
 
@@ -635,5 +677,112 @@ mod tests {
         let mut want = [10, 20, 30, 255];
         composite_in(&mut want, [0, 0, 0, 255], 1.0, Blend::Multiply, &space);
         assert_eq!(d, want);
+    }
+
+    /// [`composite`] as it was before D203: a division per channel and a
+    /// clamp before each cast.
+    fn composite_reference(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
+        let a_s = f32::from(src[3]) / 255.0 * k;
+        if a_s <= 0.0 {
+            return;
+        }
+        let a_b = f32::from(dst[3]) / 255.0;
+        let pre_s = [src[0], src[1], src[2]].map(|v| f32::from(v) / 255.0 * k);
+        let pre_b = [dst[0], dst[1], dst[2]].map(|v| f32::from(v) / 255.0);
+        let mixed = if bm == Blend::Normal || a_b <= 0.0 {
+            pre_s.map(|v| v * a_b)
+        } else {
+            let cs = pre_s.map(|v| (v / a_s).clamp(0.0, 1.0));
+            let cb = pre_b.map(|v| (v / a_b).clamp(0.0, 1.0));
+            bm.apply(cb, cs).map(|v| v.clamp(0.0, 1.0) * a_s * a_b)
+        };
+        let a_o = a_s + a_b - a_s * a_b;
+        for i in 0..3 {
+            let v = (1.0 - a_b) * pre_s[i] + (1.0 - a_s) * pre_b[i] + mixed[i];
+            dst[i] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        dst[3] = (a_o * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+
+    #[test]
+    fn unit_is_the_division() {
+        for v in 0..=255u8 {
+            assert_eq!(unit(v).to_bits(), (f32::from(v) / 255.0).to_bits());
+        }
+    }
+
+    #[test]
+    fn composite_matches_the_division_and_clamp_version() {
+        let modes = [
+            Blend::Normal,
+            Blend::Multiply,
+            Blend::Screen,
+            Blend::Overlay,
+            Blend::Darken,
+            Blend::Lighten,
+            Blend::ColorDodge,
+            Blend::ColorBurn,
+            Blend::HardLight,
+            Blend::SoftLight,
+            Blend::Difference,
+            Blend::Exclusion,
+            Blend::Hue,
+            Blend::Saturation,
+            Blend::Color,
+            Blend::Luminosity,
+        ];
+        // A small deterministic generator; the pixels mix extremes with
+        // arbitrary bytes, and `k` runs over 0, 1, the edges and noise.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let byte = |r: u64| match r % 5 {
+            0 => 0,
+            1 => 255,
+            _ => (r >> 8) as u8,
+        };
+        let mut memo = Memo::default();
+        for round in 0..60_000u32 {
+            let r = next();
+            let bm = modes[(r >> 40) as usize % modes.len()];
+            let (a_s, a_b) = (byte(next()), byte(next()));
+            // Premultiplied: a colour never exceeds its alpha.
+            let src = [
+                byte(next()).min(a_s),
+                byte(next()).min(a_s),
+                byte(next()).min(a_s),
+                a_s,
+            ];
+            let dst = [
+                byte(next()).min(a_b),
+                byte(next()).min(a_b),
+                byte(next()).min(a_b),
+                a_b,
+            ];
+            let k = match next() % 6 {
+                0 => 0.0,
+                1 => 1.0,
+                2 => 0.5,
+                3 => f32::from(byte(next())) / 255.0,
+                _ => (next() >> 11) as f32 / (1u64 << 53) as f32,
+            };
+            let (mut want, mut got, mut memoed) = (dst, dst, dst);
+            composite_reference(&mut want, src, k, bm);
+            composite(&mut got, src, k, bm);
+            assert_eq!(got, want, "{bm:?} {dst:?} {src:?} {k}");
+            // The memoed call, with repeats so that runs hit.
+            if round % 16 == 0 {
+                memo.begin();
+            }
+            memo.composite(&mut memoed, src, k, bm);
+            assert_eq!(memoed, want);
+            let mut again = dst;
+            memo.composite(&mut again, src, k, bm);
+            assert_eq!(again, want);
+        }
     }
 }
