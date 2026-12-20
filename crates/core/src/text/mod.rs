@@ -269,13 +269,10 @@ impl Document {
         };
         walk_page_lenient(self, &page, &mut |v| c.visit(self, v))?;
         let Collector { fonts, raws, .. } = c;
-        let mut raws = raws;
-        if opts.dedupe {
-            raws = dedupe(raws);
-        }
+        let keep = opts.dedupe.then(|| dedupe_flags(&raws));
         // Lines of nothing but spaces carry no text (and mustn't be
         // merged into the gaps of others).
-        let lines: Vec<Line> = build_lines(raws)
+        let lines: Vec<Line> = build_lines(raws, keep)
             .into_iter()
             .filter(|l| !l.chars.iter().all(Raw::is_space))
             .collect();
@@ -835,8 +832,10 @@ impl CellGrid {
 /// earlier one with the same text and size, written the same way along:
 /// text with a negative font size runs backwards over what was drawn
 /// before it, and only by chance on a letter that is the same (D204).
+/// Which characters stay: [`build_lines`] leaves out the others as it
+/// makes lines, so the characters aren't gathered into a list again (D208).
 #[inline(never)]
-fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
+fn dedupe_flags(raws: &[Raw]) -> Vec<bool> {
     // Characters bucketed by 4 pt cell (x cell × 2^22 + y cell); each
     // character looks at the earlier kept ones in its 3 × 3 cells. A kept
     // character goes into the table when it's reached, so the table only
@@ -894,10 +893,7 @@ fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
             grid.insert(cx.saturating_mul(ROW).saturating_add(cy), i);
         }
     }
-    raws.into_iter()
-        .zip(keep)
-        .filter_map(|(r, k)| k.then_some(r))
-        .collect()
+    keep
 }
 
 // ---------------------------------------------------------------------
@@ -918,7 +914,8 @@ struct Line {
 }
 
 impl Line {
-    fn new(r: Raw) -> Line {
+    /// A line that starts with `r`, not yet holding it.
+    fn head(r: &Raw) -> Line {
         let (start, end) = r.span();
         Line {
             dir: r.dir,
@@ -928,16 +925,21 @@ impl Line {
             start,
             end,
             seq: r.seq,
-            chars: vec![r],
+            chars: Vec::new(),
         }
     }
 
-    fn push(&mut self, r: Raw) {
+    /// Take `r` into the line's measures, not yet into its characters.
+    fn note(&mut self, r: &Raw) {
         let (s, e) = r.span();
         self.start = self.start.min(s);
         self.end = self.end.max(e);
         self.size = self.size.max(r.size);
         self.seq = self.seq.min(r.seq);
+    }
+
+    fn push(&mut self, r: Raw) {
+        self.note(&r);
         self.chars.push(r);
     }
 
@@ -966,27 +968,47 @@ fn same_dir(a: (f64, f64), b: (f64, f64)) -> bool {
 /// a tenth of a size after the previous character's start. A forward gap
 /// of any width is a tab stop or a table cell on the same line.
 #[inline(never)]
-fn build_lines(raws: Vec<Raw>) -> Vec<Line> {
-    let mut lines: Vec<Line> = Vec::new();
-    for r in raws {
-        if let Some(l) = lines.last_mut() {
+fn build_lines(raws: Vec<Raw>, keep: Option<Vec<bool>>) -> Vec<Line> {
+    let kept = |i: usize| {
+        keep.as_ref()
+            .is_none_or(|k| k.get(i).copied().unwrap_or(false))
+    };
+    // Lines are runs of the characters that stay: find where each ends
+    // from the characters alone, then fill each with exactly its own (D208).
+    let mut heads: Vec<(Line, usize)> = Vec::new();
+    let mut prev = f64::INFINITY;
+    for (_, r) in raws.iter().enumerate().filter(|(i, _)| kept(*i)) {
+        let (s, _) = r.span();
+        if let Some((l, n)) = heads.last_mut() {
             let size = l.size.max(r.size);
-            let (s, _) = r.span();
-            let prev = l.chars.last().map_or(f64::INFINITY, |p| p.span().0);
             // Accents sit above or below the letters they mark.
-            let reach = if accent(&r).is_some() { 1.0 } else { 0.5 };
+            let reach = if accent(r).is_some() { 1.0 } else { 0.5 };
             if same_dir(l.dir, r.dir)
                 && l.vertical == r.vertical
                 && (r.base() - l.base).abs() < reach * size
                 && (s >= l.end - 0.5 * size || s >= prev + 0.1 * size)
             {
-                l.push(r);
+                l.note(r);
+                *n = n.saturating_add(1);
+                prev = s;
                 continue;
             }
         }
-        lines.push(Line::new(r));
+        heads.push((Line::head(r), 1));
+        prev = s;
     }
-    lines
+    let mut chars = raws
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, r)| kept(i).then_some(r));
+    heads
+        .into_iter()
+        .map(|(mut l, n)| {
+            l.chars.reserve_exact(n);
+            l.chars.extend(chars.by_ref().take(n));
+            l
+        })
+        .collect()
 }
 
 /// Join pieces of one baseline drawn out of order: lines of the same
@@ -1177,20 +1199,30 @@ fn attach_accents(line: &mut Line) {
     }
 }
 
-/// Insert synthetic spaces into a line where two characters are further
-/// apart than [`SPACE_GAP`] of their size. Horizontal gaps are measured
-/// between boxes. Vertical ones are measured from where the first glyph's
-/// advance ends to the second's origin: a vertical box spans the font's
-/// ascent to descent, which can be well short of the advance (`/W2`,
-/// `/DW2`), and the difference isn't a space.
+/// The characters of a line, in reading-order input (D208): each glyph's
+/// characters ([`split_chars`]), with a synthetic space between two
+/// characters that are further apart than [`SPACE_GAP`] of their size.
+/// Horizontal gaps are measured between boxes. Vertical ones are measured
+/// from where the first glyph's advance ends to the second's origin: a
+/// vertical box spans the font's ascent to descent, which can be well
+/// short of the advance (`/W2`, `/DW2`), and the difference isn't a space.
+/// `glyph[i]` is the glyph character `i` came from, a space counting as
+/// one.
 #[inline(never)]
-fn add_spaces(line: &mut Line) {
+fn line_chars(line: &Line, keep_ligatures: bool) -> (Vec<TextChar>, Vec<usize>) {
     let n = normal(line.dir);
-    let mut out: Vec<Raw> = Vec::with_capacity(line.chars.len());
-    for r in std::mem::take(&mut line.chars) {
-        if let Some(prev) = out.last()
-            && !prev.is_space()
-            && !r.is_space()
+    let mut chars: Vec<TextChar> = Vec::with_capacity(line.chars.len());
+    // The glyph each character came from: a glyph whose text is several
+    // characters (a ligature, or a whole word in one glyph) already holds
+    // them in reading order.
+    let mut glyph: Vec<usize> = Vec::with_capacity(line.chars.len());
+    let mut prev: Option<(&Raw, bool)> = None;
+    let mut g = 0usize;
+    for r in &line.chars {
+        let space = r.is_space();
+        if let Some((prev, prev_space)) = prev
+            && !prev_space
+            && !space
         {
             let (end, start) = if prev.vertical && r.vertical {
                 (dot(prev.next, line.dir), dot(r.origin, line.dir))
@@ -1206,20 +1238,26 @@ fn add_spaces(line: &mut Line) {
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
                         (lo.min(v), hi.max(v))
                     });
-                let mut sp = prev.clone();
-                sp.text = " ".into();
-                sp.quad = frame_quad(line.dir, (end, start), across);
-                sp.origin = {
-                    let (d, b) = (line.dir, prev.base());
-                    (end * d.0 + b * n.0, end * d.1 + b * n.1)
-                };
-                sp.synthetic = true;
-                out.push(sp);
+                let b = prev.base();
+                chars.push(TextChar {
+                    c: ' ',
+                    quad: frame_quad(line.dir, (end, start), across),
+                    origin: (end * line.dir.0 + b * n.0, end * line.dir.1 + b * n.1),
+                    size: prev.size,
+                    font: prev.font,
+                    colour: prev.colour,
+                    synthetic: true,
+                });
+                glyph.resize(chars.len(), g);
+                g = g.saturating_add(1);
             }
         }
-        out.push(r);
+        split_chars(r, keep_ligatures, &mut chars);
+        glyph.resize(chars.len(), g);
+        g = g.saturating_add(1);
+        prev = Some((r, space));
     }
-    line.chars = out;
+    (chars, glyph)
 }
 
 // ---------------------------------------------------------------------
@@ -1437,16 +1475,7 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
     let mut block_box: Vec<(f64, f64)> = Vec::new();
     for mut l in sorted(b.lines, |l| l.base) {
         attach_accents(&mut l);
-        add_spaces(&mut l);
-        let mut chars: Vec<TextChar> = Vec::with_capacity(l.chars.len());
-        // The glyph each character came from: a glyph whose text is several
-        // characters (a ligature, or a whole word in one glyph) already
-        // holds them in reading order.
-        let mut glyph: Vec<usize> = Vec::with_capacity(l.chars.len());
-        for (g, r) in l.chars.into_iter().enumerate() {
-            split_chars(r, opts.ligatures, &mut chars);
-            glyph.resize(chars.len(), g);
-        }
+        let (mut chars, glyph) = line_chars(&l, opts.ligatures);
         if !l.vertical {
             reading_order(&mut chars, &glyph);
         }
@@ -1515,7 +1544,7 @@ fn ligature(c: char) -> Option<&'static str> {
 /// in equal parts along the direction. A combining mark shares the quad of
 /// the character before it.
 #[inline(never)]
-fn split_chars(r: Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
+fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
     let mut it = r.text.chars();
     if let (Some(c), None) = (it.next(), it.next())
         && (keep_ligatures || ligature(c).is_none())
@@ -1799,6 +1828,15 @@ mod dedupe_tests {
             .collect()
     }
 
+    /// The characters that stay, as `dedupe` returned them before D208.
+    fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
+        let keep = dedupe_flags(&raws);
+        raws.into_iter()
+            .zip(keep)
+            .filter_map(|(r, k)| k.then_some(r))
+            .collect()
+    }
+
     fn raw(text: &str, x: f64, y: f64, size: f64, seq: usize) -> Raw {
         Raw {
             text: text.into(),
@@ -1868,5 +1906,204 @@ mod dedupe_tests {
         ]);
         let seqs: Vec<usize> = kept.iter().map(|r| r.seq).collect();
         assert_eq!(seqs, [0, 1]);
+    }
+}
+
+/// The lines and characters as they were made before D208, as the
+/// reference for the passes that were fused.
+#[cfg(test)]
+mod fusion_tests {
+    use super::*;
+
+    fn raw(text: &str, x: f64, y: f64, size: f64, seq: usize) -> Raw {
+        Raw {
+            text: text.into(),
+            quad: frame_quad((1.0, 0.0), (x, x + size * 0.5), (y - size, y)),
+            origin: (x, y),
+            next: (x + size * 0.5, y),
+            dir: (1.0, 0.0),
+            size,
+            font: seq % 3,
+            colour: (seq % 5) as u32,
+            vertical: false,
+            seq,
+            synthetic: false,
+            stands_in: false,
+        }
+    }
+
+    /// `build_lines` before D208: a line grown a character at a time.
+    fn build_lines_pushing(raws: Vec<Raw>) -> Vec<Line> {
+        let new = |r: Raw| {
+            let mut l = Line::head(&r);
+            l.chars.push(r);
+            l
+        };
+        let mut lines: Vec<Line> = Vec::new();
+        for r in raws {
+            if let Some(l) = lines.last_mut() {
+                let size = l.size.max(r.size);
+                let (s, _) = r.span();
+                let prev = l.chars.last().map_or(f64::INFINITY, |p| p.span().0);
+                let reach = if accent(&r).is_some() { 1.0 } else { 0.5 };
+                if same_dir(l.dir, r.dir)
+                    && l.vertical == r.vertical
+                    && (r.base() - l.base).abs() < reach * size
+                    && (s >= l.end - 0.5 * size || s >= prev + 0.1 * size)
+                {
+                    l.push(r);
+                    continue;
+                }
+            }
+            lines.push(new(r));
+        }
+        lines
+    }
+
+    /// `add_spaces` and `split_chars` before D208: the line's characters
+    /// with spaces between them, then each one split.
+    fn spaced_then_split(line: &Line, ligatures: bool) -> (Vec<TextChar>, Vec<usize>) {
+        let n = normal(line.dir);
+        let mut out: Vec<Raw> = Vec::new();
+        for r in line.chars.iter().cloned() {
+            if let Some(prev) = out.last()
+                && !prev.is_space()
+                && !r.is_space()
+            {
+                let (end, start) = if prev.vertical && r.vertical {
+                    (dot(prev.next, line.dir), dot(r.origin, line.dir))
+                } else {
+                    (prev.span().1, r.span().0)
+                };
+                let size = prev.size.max(r.size);
+                if start - end > SPACE_GAP * size || prev.stands_in || r.stands_in {
+                    let across = prev
+                        .quad
+                        .iter()
+                        .map(|p| dot(*p, n))
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                            (lo.min(v), hi.max(v))
+                        });
+                    let mut sp = prev.clone();
+                    sp.text = " ".into();
+                    sp.quad = frame_quad(line.dir, (end, start), across);
+                    sp.origin = {
+                        let (d, b) = (line.dir, prev.base());
+                        (end * d.0 + b * n.0, end * d.1 + b * n.1)
+                    };
+                    sp.synthetic = true;
+                    out.push(sp);
+                }
+            }
+            out.push(r);
+        }
+        let mut chars = Vec::new();
+        let mut glyph = Vec::new();
+        for (g, r) in out.iter().enumerate() {
+            split_chars(r, ligatures, &mut chars);
+            glyph.resize(chars.len(), g);
+        }
+        (chars, glyph)
+    }
+
+    fn random_raws(seed: u32, n: usize) -> Vec<Raw> {
+        let mut x = seed;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let texts = [
+            "a", "b", " ", "ab", "\u{FB01}", "\u{0303}", "~", "\u{FEE1}", "é",
+        ];
+        let mut pen = 0.0f64;
+        let mut base = 100.0f64;
+        (0..n)
+            .map(|i| {
+                let size = [8.0, 10.0, 12.0][(next() % 3) as usize];
+                match next() % 9 {
+                    0 => pen += size * 3.0,
+                    1 => {
+                        base += size * 1.5;
+                        pen = 0.0;
+                    }
+                    2 => pen -= size,
+                    _ => {}
+                }
+                let text = texts[(next() % 9) as usize];
+                let mut r = raw(text, pen, base + f64::from(next() % 3) * 0.2, size, i);
+                pen += size * 0.5;
+                match next() % 12 {
+                    0 => r.stands_in = true,
+                    1 => r.dir = (0.0, 1.0),
+                    2 => r.vertical = true,
+                    _ => {}
+                }
+                r
+            })
+            .collect()
+    }
+
+    fn same_lines(a: &[Line], b: &[Line]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(p, q)| {
+                p.dir == q.dir
+                    && p.vertical == q.vertical
+                    && p.base.to_bits() == q.base.to_bits()
+                    && p.size.to_bits() == q.size.to_bits()
+                    && p.start.to_bits() == q.start.to_bits()
+                    && p.end.to_bits() == q.end.to_bits()
+                    && p.seq == q.seq
+                    && p.chars.len() == q.chars.len()
+                    && p.chars.iter().zip(&q.chars).all(|(u, v)| u.seq == v.seq)
+            })
+    }
+
+    /// Lines made from the characters that stay are the lines made from
+    /// the list of them, with exactly the room they need.
+    #[test]
+    fn lines_made_without_the_list_are_the_lines_of_it() {
+        for (seed, n) in [(1u32, 0usize), (7, 1), (99, 40), (12345, 600), (777, 3000)] {
+            let raws = random_raws(seed, n);
+            let keep = dedupe_flags(&raws);
+            let list: Vec<Raw> = raws
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(r, _)| r.clone())
+                .collect();
+            let want = build_lines_pushing(list);
+            let got = build_lines(raws.clone(), Some(keep));
+            assert!(same_lines(&got, &want), "seed {seed}");
+            assert!(got.iter().all(|l| l.chars.capacity() == l.chars.len()));
+            // Without `dedupe`, all of them.
+            let all = build_lines_pushing(raws.clone());
+            assert!(same_lines(&build_lines(raws, None), &all), "seed {seed}");
+        }
+    }
+
+    /// Spaces and split characters made in one pass are the ones the two
+    /// passes made, with the glyph of each.
+    #[test]
+    fn characters_made_in_one_pass_are_those_of_two() {
+        let (mut spaces, mut lines) = (0usize, 0usize);
+        for (seed, n) in [(3u32, 1usize), (5, 30), (11, 400), (2024, 2500)] {
+            let raws = random_raws(seed, n);
+            for line in build_lines_pushing(raws) {
+                lines += 1;
+                for ligatures in [true, false] {
+                    let (want, want_glyph) = spaced_then_split(&line, ligatures);
+                    let (got, got_glyph) = line_chars(&line, ligatures);
+                    assert_eq!(got, want, "seed {seed}");
+                    assert_eq!(got_glyph, want_glyph, "seed {seed}");
+                    spaces += got.iter().filter(|c| c.synthetic).count();
+                }
+            }
+        }
+        assert!(
+            lines > 100 && spaces > 100,
+            "{lines} lines, {spaces} spaces"
+        );
     }
 }

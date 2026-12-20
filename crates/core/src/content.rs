@@ -161,46 +161,137 @@ pub fn parse(data: &[u8]) -> Vec<Op> {
 
 /// [`parse`], keeping the lexer's warnings in `diag`.
 pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
-    let mut lx = Lexer::new(data);
+    let mut stream = OpStream::new(data, diag);
     let mut ops = Vec::new();
-    let mut operands: Vec<Object> = Vec::new();
-    loop {
-        let start = lx.pos();
-        let Ok(tok) = lx.next_token(diag) else {
-            // Only strict diagnostics fail; ours never are. Stop safely.
-            break;
-        };
-        match tok {
-            Token::Eof => break,
-            Token::Keyword(b"BI") => {
-                if !operands.is_empty() {
-                    ops.push(Op::new(b"", take_operands(&mut operands)));
-                }
-                ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag)));
-            }
-            Token::Keyword(k) => match keyword_value(k) {
-                Some(v) => operands.push(v),
-                None => ops.push(Op::new(k, take_operands(&mut operands))),
-            },
-            // Stray closers have no operand meaning: keep them as operators
-            // so the bytes survive a round trip.
-            Token::ArrayClose => ops.push(Op::new(b"]", take_operands(&mut operands))),
-            Token::DictClose => ops.push(Op::new(b">>", take_operands(&mut operands))),
-            other => match operand(&mut lx, other, diag, 0) {
-                Some(v) => operands.push(v),
-                None => {
-                    // Unterminated array or dict at end of data.
-                    if lx.pos() == start {
-                        break;
-                    }
-                }
-            },
-        }
-    }
-    if !operands.is_empty() {
-        ops.push(Op::new(b"", operands));
+    while let Some(op) = stream.next_owned() {
+        ops.push(op);
     }
     ops
+}
+
+/// What [`OpStream::step`] found: an operator, its operands in
+/// `OpStream::operands`, or an inline image.
+enum Step<'a> {
+    Operator(&'a [u8]),
+    Inline(InlineImage),
+}
+
+/// A content stream's operations one at a time, as [`parse`] makes them,
+/// without the list of them: a walk that visits each once needs no more
+/// than one, and its operands' room is reused (D208).
+struct OpStream<'a, 'd> {
+    lx: Lexer<'a>,
+    diag: &'d mut Diagnostics,
+    operands: Vec<Object>,
+    /// The inline image after operands left over before its `BI`.
+    queued: Option<InlineImage>,
+    done: bool,
+    /// The operation [`OpStream::next_ref`] lends.
+    cur: Op,
+}
+
+impl<'a, 'd> OpStream<'a, 'd> {
+    fn new(data: &'a [u8], diag: &'d mut Diagnostics) -> OpStream<'a, 'd> {
+        OpStream {
+            lx: Lexer::new(data),
+            diag,
+            operands: Vec::new(),
+            queued: None,
+            done: false,
+            cur: Op::new(b"", Vec::new()),
+        }
+    }
+
+    /// The next operator, or inline image, leaving an operator's operands
+    /// in `self.operands`.
+    fn step(&mut self) -> Option<Step<'a>> {
+        if let Some(i) = self.queued.take() {
+            return Some(Step::Inline(i));
+        }
+        while !self.done {
+            let start = self.lx.pos();
+            // Only strict diagnostics fail; ours never are. Stop safely.
+            let Ok(tok) = self.lx.next_token(self.diag) else {
+                break;
+            };
+            match tok {
+                Token::Eof => break,
+                Token::Keyword(b"BI") => {
+                    let image = parse_inline_image(&mut self.lx, self.diag);
+                    if self.operands.is_empty() {
+                        return Some(Step::Inline(image));
+                    }
+                    self.queued = Some(image);
+                    return Some(Step::Operator(b""));
+                }
+                Token::Keyword(k) => match keyword_value(k) {
+                    Some(v) => self.operands.push(v),
+                    None => return Some(Step::Operator(k)),
+                },
+                // Stray closers have no operand meaning: keep them as
+                // operators so the bytes survive a round trip.
+                Token::ArrayClose => return Some(Step::Operator(b"]")),
+                Token::DictClose => return Some(Step::Operator(b">>")),
+                other => match operand(&mut self.lx, other, self.diag, 0) {
+                    Some(v) => self.operands.push(v),
+                    None => {
+                        // Unterminated array or dict at end of data.
+                        if self.lx.pos() == start {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        self.done = true;
+        if self.operands.is_empty() {
+            None
+        } else {
+            Some(Step::Operator(b""))
+        }
+    }
+
+    /// The next operation, owning its operands (an exactly sized `Vec`).
+    fn next_owned(&mut self) -> Option<Op> {
+        Some(match self.step()? {
+            Step::Operator(k) => Op::new(k, take_operands(&mut self.operands)),
+            Step::Inline(i) => Op::InlineImage(i),
+        })
+    }
+
+    /// The next operation, lent until the next call.
+    fn next_ref(&mut self) -> Option<&Op> {
+        match self.step()? {
+            Step::Operator(k) => {
+                if let Op::Op { operator, operands } = &mut self.cur {
+                    *operator = k.into();
+                    operands.clear();
+                    operands.append(&mut self.operands);
+                } else {
+                    self.cur = Op::new(k, take_operands(&mut self.operands));
+                }
+            }
+            Step::Inline(i) => self.cur = Op::InlineImage(i),
+        }
+        Some(&self.cur)
+    }
+}
+
+/// A source of operations for [`Walk`]: a list, or a stream.
+trait OpSource {
+    fn next_op(&mut self) -> Option<&Op>;
+}
+
+impl OpSource for std::slice::Iter<'_, Op> {
+    fn next_op(&mut self) -> Option<&Op> {
+        self.next()
+    }
+}
+
+impl OpSource for OpStream<'_, '_> {
+    fn next_op(&mut self) -> Option<&Op> {
+        self.next_ref()
+    }
 }
 
 /// The operands so far as an exactly sized `Vec`, leaving `operands` empty
@@ -1231,8 +1322,8 @@ pub struct Visit<'a> {
 /// Fails if the page's content can't be decoded; a form whose content
 /// can't be decoded is skipped (its `Do` is still visited).
 pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
-    let ops = doc.page_ops(page)?;
-    walk_parsed(doc, page, &ops, visit);
+    let content = doc.page_content(page)?;
+    walk_content(doc, page, &content, visit);
     Ok(())
 }
 
@@ -1244,15 +1335,16 @@ pub fn walk_page_lenient(
     page: &Page,
     visit: &mut dyn FnMut(&Visit<'_>),
 ) -> Result<()> {
-    let ops = match doc.page_ops(page) {
-        Ok(ops) => ops,
-        Err(_) => parse(&doc.page_content_lenient(page)?),
+    let content = match doc.page_content(page) {
+        Ok(c) => c,
+        Err(_) => doc.page_content_lenient(page)?,
     };
-    walk_parsed(doc, page, &ops, visit);
+    walk_content(doc, page, &content, visit);
     Ok(())
 }
 
-fn walk_parsed(doc: &Document, page: &Page, ops: &[Op], visit: &mut dyn FnMut(&Visit<'_>)) {
+/// Walk a page's content as it is parsed (D208).
+fn walk_content(doc: &Document, page: &Page, content: &[u8], visit: &mut dyn FnMut(&Visit<'_>)) {
     let res = doc.resolved_dict(page.dict.get(b"Resources"));
     let mut w = Walk {
         doc,
@@ -1261,7 +1353,9 @@ fn walk_parsed(doc: &Document, page: &Page, ops: &[Op], visit: &mut dyn FnMut(&V
         fallback: None,
         direct: HashMap::new(),
     };
-    w.ops(ops, res, GraphicsState::default(), None, 0, visit);
+    let mut diag = Diagnostics::new(false, 0);
+    let mut stream = OpStream::new(content, &mut diag);
+    w.ops(&mut stream, res, GraphicsState::default(), None, 0, visit);
 }
 
 /// Like [`walk_page`], for any content stream: `ops` run under `res`
@@ -1281,7 +1375,7 @@ pub fn walk_ops(
         fallback: None,
         direct: HashMap::new(),
     };
-    w.ops(ops, res, start, None, 0, visit);
+    w.ops(&mut ops.iter(), res, start, None, 0, visit);
 }
 
 struct Walk<'d> {
@@ -1349,7 +1443,7 @@ impl Walk<'_> {
 
     fn ops(
         &mut self,
-        ops: &[Op],
+        ops: &mut dyn OpSource,
         res: Option<&Dict>,
         start: GraphicsState,
         form: Option<ObjId>,
@@ -1361,8 +1455,10 @@ impl Walk<'_> {
         let xobjects = doc.resource_dict(res, b"XObject");
         let gstates = doc.resource_dict(res, b"ExtGState");
         let fonts = doc.resource_dict(res, b"Font");
-        for (index, op) in ops.iter().enumerate() {
+        let mut index = 0usize;
+        while let Some(op) = ops.next_op() {
             let location = Location { form, depth, index };
+            index = index.saturating_add(1);
             if matches!(op.operator(), b"Tj" | b"TJ") {
                 // Showing moves only the text matrix, so the state the
                 // operation started under is the current one with that
@@ -1446,10 +1542,11 @@ impl Walk<'_> {
                         self.active.remove(id);
                         continue;
                     };
-                    let form_ops = parse(&content);
+                    let mut diag = Diagnostics::new(false, 0);
+                    let mut form_ops = OpStream::new(&content, &mut diag);
                     let own = doc.resolved_dict(s.dict.get(b"Resources"));
                     self.ops(
-                        &form_ops,
+                        &mut form_ops,
                         own.or(res),
                         inner,
                         Some(*id),
@@ -1470,6 +1567,70 @@ mod tests {
 
     fn ops_of(src: &[u8]) -> Vec<Op> {
         parse(src)
+    }
+
+    /// `parse_with` as it was before D208: every operation into a list.
+    fn parse_listing(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
+        let mut lx = Lexer::new(data);
+        let mut ops = Vec::new();
+        let mut operands: Vec<Object> = Vec::new();
+        loop {
+            let start = lx.pos();
+            let Ok(tok) = lx.next_token(diag) else { break };
+            match tok {
+                Token::Eof => break,
+                Token::Keyword(b"BI") => {
+                    if !operands.is_empty() {
+                        ops.push(Op::new(b"", take_operands(&mut operands)));
+                    }
+                    ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag)));
+                }
+                Token::Keyword(k) => match keyword_value(k) {
+                    Some(v) => operands.push(v),
+                    None => ops.push(Op::new(k, take_operands(&mut operands))),
+                },
+                Token::ArrayClose => ops.push(Op::new(b"]", take_operands(&mut operands))),
+                Token::DictClose => ops.push(Op::new(b">>", take_operands(&mut operands))),
+                other => match operand(&mut lx, other, diag, 0) {
+                    Some(v) => operands.push(v),
+                    None => {
+                        if lx.pos() == start {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        if !operands.is_empty() {
+            ops.push(Op::new(b"", operands));
+        }
+        ops
+    }
+
+    /// The stream, lent one operation at a time, and the list `parse`
+    /// returns, are the list the parser made before D208, on content with
+    /// inline images, stray closers, unterminated operands, operands left
+    /// over, and cut off at every byte (D208).
+    #[test]
+    fn a_stream_of_operations_is_the_list() {
+        let whole: &[u8] = b"q 1 0 0 1 10 20 cm /F1 12 Tf [(A) -120 (B)] TJ Q \
+            1 2 BI /W 2 /H 1 /BPC 8 /CS /G ID \x01\x02 EI 0 g ] >> 3 4 \
+            << /K [1 2 (x)] >> BDC (s) ' true false null 5 6 BI ID EI [1 2 \
+            (open";
+        for n in 0..=whole.len() {
+            let data = &whole[..n];
+            let want = parse_listing(data, &mut Diagnostics::new(false, 0));
+            assert_eq!(parse(data), want, "{n}");
+            let mut diag = Diagnostics::new(false, 0);
+            let mut s = OpStream::new(data, &mut diag);
+            let mut lent = Vec::new();
+            while let Some(op) = s.next_ref() {
+                lent.push(op.clone());
+            }
+            assert_eq!(lent, want, "{n}");
+            assert!(s.next_ref().is_none() && s.next_owned().is_none());
+        }
+        assert!(parse(whole).len() > 10, "{}", parse(whole).len());
     }
 
     #[test]
