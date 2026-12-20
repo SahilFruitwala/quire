@@ -5,7 +5,7 @@
 //! gentlest that fits. The input is parsed once; each try is a save.
 
 use crate::error::{Error, ErrorKind};
-use crate::{Document, ImageOptions, Result, SaveOptions};
+use crate::{Document, ImageOptions, Result, SaveOptions, SaveReport};
 
 /// One lossy step of [`TARGET_LADDER`]: the image settings, and whether
 /// vector precision is trimmed (D133).
@@ -80,6 +80,8 @@ pub struct TargetResult {
     pub step: usize,
     /// How many saves were made.
     pub tries: usize,
+    /// What the save `bytes` came from wrote (D212), not the last try's.
+    pub report: SaveReport,
 }
 
 /// The save options of `step` (0 lossless, `n` is `TARGET_LADDER[n - 1]`).
@@ -107,18 +109,23 @@ pub fn target_step_options(base: &SaveOptions, step: usize, grayscale: bool) -> 
 pub(crate) fn fit(
     target: u64,
     grayscale: bool,
-    mut save: impl FnMut(usize) -> Result<Vec<u8>>,
+    mut save: impl FnMut(usize) -> Result<(Vec<u8>, SaveReport)>,
 ) -> Result<TargetResult> {
     let fits = |b: &[u8]| u64::try_from(b.len()).is_ok_and(|n| n <= target);
     let mut tries = 0usize;
-    let mut smallest: Option<(usize, Vec<u8>)> = None;
-    let keep_smallest = |smallest: &mut Option<(usize, Vec<u8>)>, step: usize, bytes: Vec<u8>| {
-        if smallest.as_ref().is_none_or(|(_, b)| bytes.len() < b.len()) {
-            *smallest = Some((step, bytes));
-        }
-    };
+    type Kept = (usize, Vec<u8>, SaveReport);
+    let mut smallest: Option<Kept> = None;
+    let keep_smallest =
+        |smallest: &mut Option<Kept>, step: usize, bytes: Vec<u8>, r: SaveReport| {
+            if smallest
+                .as_ref()
+                .is_none_or(|(_, b, _)| bytes.len() < b.len())
+            {
+                *smallest = Some((step, bytes, r));
+            }
+        };
     if !grayscale {
-        let b = save(0)?;
+        let (b, report) = save(0)?;
         tries = tries.saturating_add(1);
         if fits(&b) {
             return Ok(TargetResult {
@@ -126,27 +133,28 @@ pub(crate) fn fit(
                 fit: true,
                 step: 0,
                 tries,
+                report,
             });
         }
-        keep_smallest(&mut smallest, 0, b);
+        keep_smallest(&mut smallest, 0, b, report);
     }
     let (mut lo, mut hi) = (1usize, TARGET_LADDER.len());
-    let mut best: Option<(usize, Vec<u8>)> = None;
+    let mut best: Option<Kept> = None;
     while lo <= hi {
         let mid = lo.saturating_add(hi) / 2;
-        let b = save(mid)?;
+        let (b, report) = save(mid)?;
         tries = tries.saturating_add(1);
         if fits(&b) {
-            best = Some((mid, b));
+            best = Some((mid, b, report));
             hi = mid.saturating_sub(1);
         } else {
-            keep_smallest(&mut smallest, mid, b);
+            keep_smallest(&mut smallest, mid, b, report);
             lo = mid.saturating_add(1);
         }
     }
-    let (step, bytes, fit) = match (best, smallest) {
-        (Some((s, b)), _) => (s, b, true),
-        (None, Some((s, b))) => (s, b, false),
+    let (step, bytes, report, fit) = match (best, smallest) {
+        (Some((s, b, r)), _) => (s, b, r, true),
+        (None, Some((s, b, r))) => (s, b, r, false),
         (None, None) => return Err(Error::new(ErrorKind::InvalidArgument, "no step was tried")),
     };
     Ok(TargetResult {
@@ -154,6 +162,7 @@ pub(crate) fn fit(
         fit,
         step,
         tries,
+        report,
     })
 }
 
@@ -171,7 +180,8 @@ impl Document {
             ));
         }
         fit(opts.target, opts.grayscale, |step| {
-            self.save(&target_step_options(&opts.save, step, opts.grayscale))
+            let bytes = self.save(&target_step_options(&opts.save, step, opts.grayscale))?;
+            Ok((bytes, self.last_save_report().unwrap_or_default()))
         })
     }
 }
@@ -191,7 +201,7 @@ mod tests {
         let mut tried = Vec::new();
         let r = fit(target, grayscale, |s| {
             tried.push(s);
-            Ok(vec![0u8; sizes[s]])
+            Ok((vec![0u8; sizes[s]], SaveReport::default()))
         })
         .unwrap();
         (r, tried)
@@ -233,6 +243,32 @@ mod tests {
         // Not monotone: the smallest output wins, wherever it was.
         let (r, _) = run(100, false, [1000, 900, 900, 150, 900, 900]);
         assert_eq!((r.step, r.fit, r.bytes.len()), (3, false, 150));
+    }
+
+    #[test]
+    fn the_report_is_the_chosen_tries() {
+        // Each try's report names its step; sizes are not monotone, so the
+        // chosen try is neither the last nor always the same kind.
+        let sized = |target: u64, sizes: [usize; 6]| {
+            fit(target, false, |s| {
+                let r = SaveReport {
+                    images_jpeg: s,
+                    ..SaveReport::default()
+                };
+                Ok((vec![0u8; sizes[s]], r))
+            })
+            .unwrap()
+        };
+        // Fits at 3 (tried first after 0), then 1 and 2 do not: the last
+        // try is step 2, the report is step 3's.
+        let r = sized(400, [1000, 900, 800, 400, 300, 200]);
+        assert_eq!((r.step, r.fit, r.report.images_jpeg), (3, true, 3));
+        // Nothing fits: the smallest, which is not the last try.
+        let r = sized(100, [1000, 900, 900, 150, 900, 900]);
+        assert_eq!((r.step, r.fit, r.report.images_jpeg), (3, false, 3));
+        // The first try fits.
+        let r = sized(1000, [1000, 900, 800, 400, 300, 200]);
+        assert_eq!((r.step, r.report.images_jpeg), (0, 0));
     }
 
     #[test]

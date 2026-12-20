@@ -695,6 +695,12 @@ export class Pdf implements Disposable {
    */
   saveTo(sink: { begin?(total: number): void; write(chunk: Uint8Array): void }, opts?: SaveOptions): number;
   /**
+   * What the most recent successful `save`, `saveTo` or `saveAsync` of this
+   * Pdf wrote (D212). `null` before any save; a save that throws leaves it
+   * as it was. `saveToTarget` gives the chosen try's as `report`.
+   */
+  readonly lastSaveReport: SaveReport | null;
+  /**
    * Like `save`, but the lossy image work (`images`) runs on a pool of Web
    * Workers (worker_threads in Node). Resolves to the same bytes as
    * `save(opts)`. `workers` defaults to the core count (at most 8); with 1,
@@ -828,17 +834,41 @@ export interface MergeOptions {
   dropStructureTree?: boolean;
 }
 
-/** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. */
+/**
+ * What a save wrote (D212): the counts a "what did compress do" summary
+ * needs. They describe the output only; no save writes anything different
+ * because of them.
+ */
+export interface SaveReport {
+  /** Images the lossy pass looked at: those drawn on a page, when `images` is set. 0 without `images`. */
+  imagesConsidered: number;
+  /** Images written as JPEG by the lossy pass (re-encoded, or resampled and re-encoded). */
+  imagesJpeg: number;
+  /** Images written over a palette (`/Indexed`) they did not have: flat graphics stored with few colours. */
+  imagesPalette: number;
+  /** Images the lossy pass wrote as Flate without a new palette: resampled or converted to gray, with no loss beyond that. */
+  imagesLossless: number;
+  /** Images written as 1-bit CCITT G4 (`images.bilevel`): scans converted to black and white. */
+  imagesBilevel: number;
+  /** Embedded font programs written to the output. With `compress`, duplicates that are merged still count each. */
+  fontsEmbedded: number;
+  /** Of `fontsEmbedded`, the programs rewritten with only the glyphs the document draws (`subsetFonts`). */
+  fontsSubset: number;
+  /** Page content streams written with their numbers trimmed (`trimVectors`, D133). Not streams `clean` or `grayscaleContent` rewrote. */
+  streamsTrimmed: number;
+}
+
+/** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. `report` is what the save wrote. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean },
-): { bytes: Uint8Array; warnings: Warning[] };
+): { bytes: Uint8Array; report: SaveReport; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
   opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
-): Promise<{ bytes: Uint8Array; warnings: Warning[] }>;
+): Promise<{ bytes: Uint8Array; report: SaveReport; warnings: Warning[] }>;
 
 /** Options for a save to a target size (D141), used by every try. */
 export interface TargetOptions {
@@ -863,6 +893,8 @@ export interface TargetResult {
   step: number;
   /** Saves made. */
   tries: number;
+  /** What the save that made `bytes` wrote (the chosen try's, not the last try's). */
+  report: SaveReport;
 }
 
 /** One lossy step of a save to a target size. */

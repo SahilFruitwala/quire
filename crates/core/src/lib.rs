@@ -104,7 +104,7 @@ pub use target::{TARGET_LADDER, TargetOptions, TargetResult, TargetStep, target_
 pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
 pub use textdraw::{DrawFont, DrawTextLayout, DrawTextOptions, FontId, TextAlign};
 pub use unicode::CidMaps;
-pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, Sink};
+pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, SaveReport, Sink};
 pub use xref::{Xref, XrefEntry};
 
 /// Engine version string.
