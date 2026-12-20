@@ -850,7 +850,7 @@ export interface SaveReport {
   imagesLossless: number;
   /** Images written as 1-bit CCITT G4 (`images.bilevel`): scans converted to black and white. */
   imagesBilevel: number;
-  /** Embedded font programs written to the output. With `compress`, duplicates that are merged still count each. */
+  /** Embedded font programs written to the output. With `compress`, duplicates that are merged count once. */
   fontsEmbedded: number;
   /** Of `fontsEmbedded`, the programs rewritten with only the glyphs the document draws (`subsetFonts`). */
   fontsSubset: number;

@@ -629,3 +629,55 @@ fn a_target_result_carries_the_report_of_the_save_it_kept() {
         .unwrap();
     assert!(r.step >= 1 && r.report.images_considered == 2, "{r:?}");
 }
+
+#[test]
+fn duplicate_font_programs_merged_by_compress_count_once() {
+    // Two fonts, each with its own copy of the same program.
+    let program = b"not parsed: a save without subsetting copies it".to_vec();
+    let file = |p: &[u8]| {
+        let mut o = format!("<< /Length {} >>\nstream\n", p.len()).into_bytes();
+        o.extend_from_slice(p);
+        o.extend_from_slice(b"\nendstream");
+        o
+    };
+    let desc = |f: usize, ff: usize| {
+        format!(
+            "<< /Type /FontDescriptor /FontName /F{f} /Flags 32 /FontBBox [0 0 1000 1000] \
+             /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 {ff} 0 R >>"
+        )
+        .into_bytes()
+    };
+    let font = |f: usize, d: usize| {
+        format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /F{f} /FirstChar 65 /LastChar 65 \
+             /Widths [600] /FontDescriptor {d} 0 R >>"
+        )
+        .into_bytes()
+    };
+    let content = b"BT /A 12 Tf 10 10 Td (A) Tj /B 12 Tf (A) Tj ET";
+    let objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+           /Resources << /Font << /A 5 0 R /B 6 0 R >> >> >>"
+            .to_vec(),
+        file(content),
+        font(1, 7),
+        font(2, 8),
+        desc(1, 9),
+        desc(2, 10),
+        file(&program),
+        file(&program),
+    ];
+    let doc = open(assemble(&objs));
+    assert_eq!(report(&doc, &SaveOptions::default()).fonts_embedded, 2);
+    let r = report(
+        &doc,
+        &SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        },
+    );
+    assert_eq!(r.fonts_embedded, 1, "{r:?}");
+    assert_eq!(r.fonts_subset, 0);
+}

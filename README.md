@@ -2,7 +2,7 @@
 
 A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScript as WebAssembly. It parses, edits, signs, compresses and renders PDFs in Node and in the browser, with no native dependencies and no copyleft code anywhere in the tree.
 
-- **Small:** the WASM binary stays under a hard 2.5 MiB gate (`scripts/build-wasm.sh` fails above it).
+- **Small:** the WASM binary stays under a hard 2.6 MiB gate (`scripts/build-wasm.sh` fails above it).
 - **Safe on hostile input:** every parse runs under resource limits, malformed files produce typed errors or warnings, and the engine is fuzzed.
 - **Permissive-only:** the dependency tree is gated to permissive licences (`cargo deny`), and the engine is written clean-room (`docs/CLEAN_ROOM.md`).
 - **Needs WebAssembly SIMD:** every current browser has it (Chrome and Firefox since 2021, Safari since 16.4), as does Node since 16.4; older ones can't load the package (D158).
@@ -171,7 +171,7 @@ Errors raise `quire.QuireError` with the JS API's `code`. Calls release the GIL,
 cargo test                      # unit tests
 cargo clippy --workspace -- -D warnings
 cargo deny check                # license / ban / advisory gate
-./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.5 MiB
+./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.6 MiB
 ./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
 ./scripts/python-test.sh        # Python package tests (needs pytest)
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb); the Publish fonts workflow publishes them

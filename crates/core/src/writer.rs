@@ -108,7 +108,7 @@ pub struct SaveReport {
     /// Images written as 1-bit CCITT G4.
     pub images_bilevel: usize,
     /// Embedded font programs (`/FontFile`, `/FontFile2`, `/FontFile3`)
-    /// written. Programs `compress` merges as duplicates count each.
+    /// written. Programs `compress` merges as duplicates count once.
     pub fonts_embedded: usize,
     /// Of `fonts_embedded`, the programs written as a subset (D41).
     pub fonts_subset: usize,
@@ -479,6 +479,10 @@ impl Document {
         let mut new_info = info.and_then(|i| renum.get(&i).copied());
         // Dedup compares objects by their output form, so compress
         // renumbers up front; a plain save renumbers while writing.
+        let mut written_programs: Option<(
+            std::collections::BTreeSet<u32>,
+            std::collections::BTreeSet<u32>,
+        )> = None;
         let map = if opts.compress {
             for p in &mut prepared {
                 match p {
@@ -486,7 +490,24 @@ impl Document {
                     Prepared::Stream { dict, .. } => remap_dict(dict, &renum),
                 }
             }
-            (new_root, new_info) = crate::compress::dedup(&mut prepared, new_root, new_info);
+            let table;
+            (new_root, new_info, table) =
+                crate::compress::dedup_mapped(&mut prepared, new_root, new_info);
+            // Programs merged as duplicates are written, and counted, once.
+            let out = |id: &ObjId| {
+                renum
+                    .get(id)
+                    .and_then(|n| table.get(*n as usize).copied())
+                    .filter(|n| *n != 0)
+            };
+            written_programs = Some((
+                programs.keys().filter_map(out).collect(),
+                subset
+                    .iter()
+                    .filter(|i| programs.contains_key(i))
+                    .filter_map(out)
+                    .collect(),
+            ));
             None
         } else {
             Some(&renum)
@@ -517,8 +538,13 @@ impl Document {
         }
         w.finish(new_root, new_info, first_id, opts.xref_stream);
         let n = w.out.emit(sink)?;
-        report.fonts_embedded = programs.len();
-        report.fonts_subset = subset.iter().filter(|i| programs.contains_key(i)).count();
+        if let Some((all, sub)) = written_programs {
+            report.fonts_embedded = all.len();
+            report.fonts_subset = sub.len();
+        } else {
+            report.fonts_embedded = programs.len();
+            report.fonts_subset = subset.iter().filter(|i| programs.contains_key(i)).count();
+        }
         self.last_save.replace(Some(report));
         Ok(n)
     }
