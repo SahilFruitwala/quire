@@ -319,7 +319,7 @@ impl Mask {
 }
 
 /// How many bytes from the start of `s` are `v`, found eight at a time.
-fn run_of(s: &[u8], v: u8) -> usize {
+pub(super) fn run_of(s: &[u8], v: u8) -> usize {
     run_pairs(s, v, s, v)
 }
 

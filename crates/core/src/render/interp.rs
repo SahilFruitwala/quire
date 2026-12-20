@@ -2127,13 +2127,13 @@ impl Interp<'_> {
         match &tr {
             None => data.extend_from_slice(&levels.data),
             Some(_) => {
-                let mut last = (0u8, through(0));
-                data.extend(levels.data.iter().map(|&v| {
-                    if v != last.0 {
-                        last = (v, through(v));
-                    }
-                    last.1
-                }));
+                let mut i = 0;
+                while let Some(rest) = levels.data.get(i..).filter(|r| !r.is_empty()) {
+                    let v = rest.first().copied().unwrap_or_default();
+                    let run = super::draw::run_of(rest, v);
+                    data.resize(data.len().saturating_add(run), through(v));
+                    i = i.saturating_add(run);
+                }
             }
         }
         let u = |v: i32| u32::try_from(v).unwrap_or(0);

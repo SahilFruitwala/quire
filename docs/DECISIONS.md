@@ -3204,3 +3204,21 @@ Decided 2026-12-20. Amends D203. Clean-room: MuPDF was not read; the profiles ar
   A shared, loaded machine: the times are relative, and the instruction counts are the steadier figure.
 - **Identical output:** hashes of the pixels of pages 1–3 at scales 0.5, 1 and 2.0833 of the 50 PDFs in the repository, base build against this one: 233 of 233 the same.
 - **Tests:** `soft_masks_sharing_a_group_draw_as_if_each_drew_its_own` (four fills through masks of one group, with and without `/TR`, `/TR` of two kinds, and a direct `/TR` dictionary, against the same page with a copy of the group for each mask, at scales 1 and 2.3; the first fails on the commit before this one); `soft_masks_with_one_transfer_function_object_share_its_levels` (one `/TR` object for masks of two groups, against three copies of it); `runs_are_counted_as_a_scan_counts_them` (`run_of` and `run_pairs` against a byte scan for every length and every end of the run).
+
+## D208 — Rendering: a dense coverage row works out only the cells an edge touches; `/TR` applied to a soft mask's levels a run at a time
+Decided 2026-12-20. Amends D203 and D207. Clean-room: MuPDF was not read; the profiles are of Quire only (callgrind and wall time, native release).
+- **Why:** after D207, `transparency-smask-tr` at 150 dpi (12.3 million instructions) was 36% in the rasteriser's `fill_with`. Its rectangles are narrower than 128 pixels (the group's two halves are 104), so they take the dense walk (`dense_row`), which added every cell of a row to the running sum and worked out its coverage (`abs`, `min`, a multiply, an add, a cast): about 10 instructions for each cell, nearly all of them cells no edge touches. The pass that put `/TR` through a mask's levels was 7%, a lookup and a compare for each pixel.
+- **Changes** (output unchanged, see below):
+  - **`dense_row`** keeps the coverage of the last cell worked out and works out a new one only where the cell holds something (`!= 0.0`). A cell that holds 0 adds 0 to the sum, so its coverage is the previous cell's, whatever the rule, for a sum that is 0, negative zero, past 1 or 2, NaN or infinite. The same for every narrow fill: glyphs, thin rules, small shapes.
+  - **`/TR` through the levels a run at a time** (`run_of`, D207): a run of one level is one lookup and one `resize`.
+- **Not changed:** every value worked out, and its arithmetic.
+- **Measured** (native release, `render_bench`, median of 400 after open; callgrind instructions of the whole run, open included), against the commit before D207:
+
+  | | before D207 | D207 | this |
+  |---|---|---|---|
+  | `smask-tr` 150 dpi | 0.85 ms, 16.35 M instr | 0.68 ms, 12.33 M | 0.59 ms, 10.70 M |
+  | `smask-tr` 72 dpi | 0.30 ms, 5.90 M | 0.24 ms, 4.49 M | 0.20 ms, 3.85 M |
+
+  A shared, loaded machine: the times are relative.
+- **Identical output:** hashes of the pixels of pages 1–3 at scales 0.5, 1 and 2.0833 of the 50 PDFs in the repository and a generated 60-page text file, base build against this one: 242 of 242 the same.
+- **Tests:** `dense_row_skips_empty_cells_exactly` (the old function kept as the reference, over 400 random rows of mostly empty cells with ±0, sums that return to 0, past 1 and 2, NaN and infinities, both rules).
