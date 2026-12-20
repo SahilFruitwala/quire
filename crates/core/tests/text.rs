@@ -8,7 +8,8 @@
 )]
 
 use quire_pdf::{
-    CidMaps, Dict, Document, ErrorKind, Name, Object, OpenOptions, TextOptions, TextPage,
+    CidMaps, Dict, Document, ErrorKind, Name, Object, OpenOptions, SearchOptions, TextOptions,
+    TextPage,
 };
 
 fn build(bodies: &[String]) -> Vec<u8> {
@@ -905,4 +906,53 @@ fn an_edited_font_is_read_again() {
     d.set(id, Object::Dict(font));
     assert_eq!(d.page_text(0, &o).unwrap().text(), "DBD\n\n");
     assert_eq!(d.page_text(1, &o).unwrap().text(), "D B\nDD\n\n");
+}
+
+#[test]
+fn content_in_an_unknown_filter_ends_the_page_with_a_warning() {
+    // Content that can't be decoded is no reason to fail a read: what comes
+    // before it is the page's text, and the page says what happened (D204).
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents [4 0 R 6 0 R 7 0 R] \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td (Before) Tj ET"),
+        HELVETICA.to_string(),
+        stream("/Filter /XXXDecode", "BT /F1 10 Tf 20 100 Td (Lost) Tj ET"),
+        stream("", "BT /F1 10 Tf 20 50 Td (After) Tj ET"),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let t = text(&d);
+    assert_eq!(lines(&t), ["Before"]);
+    assert!(
+        d.warnings()
+            .iter()
+            .any(|w| w.code.as_str() == "unreadable-object" && w.obj.is_some_and(|o| o.num == 6))
+    );
+    assert!(!t.search("Before", &SearchOptions::default()).is_empty());
+    // Only content that is the whole page's: nothing to read, still no error.
+    let only = vec![
+        objs[0].clone(),
+        objs[1].clone(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R>>".to_string(),
+        stream("/Filter /XXXDecode", "abc"),
+    ];
+    let d = Document::open(build(&only), OpenOptions::default()).unwrap();
+    assert!(text(&d).lines().next().is_none());
+}
+
+#[test]
+fn text_with_a_negative_font_size_is_not_taken_for_a_copy() {
+    // Negative size runs the string backwards over what came before; a
+    // letter of it that lands on the same letter is not drawn twice.
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 20 100 Td (oooooooo) Tj /F1 -10 Tf (oooooooo) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    let all: String = lines(&t).concat();
+    assert_eq!(all.matches('o').count(), 16, "{:?}", lines(&t));
 }

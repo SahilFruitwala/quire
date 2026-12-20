@@ -2,7 +2,7 @@
 //!
 //! A page's text as characters with quads, font, size and colour, grouped
 //! into lines and blocks in reading order. Built on the content walk
-//! ([`walk_page`]), glyph geometry (D47) and the Unicode mapping (#125):
+//! ([`walk_page_lenient`]), glyph geometry (D47) and the Unicode mapping (#125):
 //!
 //! 1. **Characters.** Every shown glyph, in content order, mapped to
 //!    Unicode (U+FFFD when the font doesn't say). Marked content with
@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use crate::content::{Rect, Visit, concat, walk_page};
+use crate::content::{Rect, Visit, concat, walk_page_lenient};
 use crate::document::Document;
 use crate::error::Result;
 use crate::font::{Font, FontStyle};
@@ -267,7 +267,7 @@ impl Document {
             structs: actual::page_actual(self, &page),
             used: Vec::new(),
         };
-        walk_page(self, &page, &mut |v| c.visit(self, v))?;
+        walk_page_lenient(self, &page, &mut |v| c.visit(self, v))?;
         let Collector { fonts, raws, .. } = c;
         let mut raws = raws;
         if opts.dedupe {
@@ -832,7 +832,9 @@ impl CellGrid {
 }
 
 /// Drop characters drawn again within an eighth of their size of an
-/// earlier one with the same text and size.
+/// earlier one with the same text and size, written the same way along:
+/// text with a negative font size runs backwards over what was drawn
+/// before it, and only by chance on a letter that is the same (D204).
 #[inline(never)]
 fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
     // Characters bucketed by 4 pt cell (x cell × 2^22 + y cell); each
@@ -873,6 +875,7 @@ fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
                         let j = (at as usize).saturating_sub(1);
                         if let Some(o) = raws.get(j)
                             && o.text == r.text
+                            && dot(o.dir, r.dir) > 0.0
                             && (o.origin.0 - r.origin.0).abs() <= tol
                             && (o.origin.1 - r.origin.1).abs() <= tol
                             && (o.size - r.size).abs() <= r.size * 0.1
@@ -1782,6 +1785,7 @@ mod dedupe_tests {
                             j < i
                                 && keep[j]
                                 && raws[j].text == r.text
+                                && dot(raws[j].dir, r.dir) > 0.0
                                 && (raws[j].origin.0 - r.origin.0).abs() <= tol
                                 && (raws[j].origin.1 - r.origin.1).abs() <= tol
                                 && (raws[j].size - r.size).abs() <= r.size * 0.1
@@ -1837,7 +1841,11 @@ mod dedupe_tests {
                         _ => (base + jitter, f64::from(next() % 3) * 4.0 + jitter),
                     };
                     let size = [8.0, 9.0, 12.0][(next() % 3) as usize];
-                    raw(texts[(next() % 5) as usize], px, py, size, i)
+                    let mut r = raw(texts[(next() % 5) as usize], px, py, size, i);
+                    if next() % 4 == 0 {
+                        r.dir = (-1.0, 0.0);
+                    }
+                    r
                 })
                 .collect();
             let want: Vec<usize> = dedupe_sorted(raws.clone()).iter().map(|r| r.seq).collect();
@@ -1847,5 +1855,18 @@ mod dedupe_tests {
                 assert!(got.len() < n, "some characters are copies");
             }
         }
+    }
+
+    #[test]
+    fn a_character_the_other_way_along_is_not_a_copy() {
+        let mut back = raw("o", 10.0, 10.0, 10.0, 1);
+        back.dir = (-1.0, 0.0);
+        let kept = dedupe(vec![
+            raw("o", 10.0, 10.0, 10.0, 0),
+            back,
+            raw("o", 10.5, 10.0, 10.0, 2),
+        ]);
+        let seqs: Vec<usize> = kept.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, [0, 1]);
     }
 }

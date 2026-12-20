@@ -1118,6 +1118,43 @@ impl Document {
         Ok(out)
     }
 
+    /// The page's content streams as far as they can be read, for reading
+    /// a page rather than rewriting it: a stream that can't be decoded (a
+    /// filter this build doesn't have, say) ends the content there, with a
+    /// warning, as drawing does. In strict mode the warning is an error.
+    pub(crate) fn page_content_lenient(&self, page: &Page) -> Result<Vec<u8>> {
+        let streams: Vec<Object> = match page.dict.get(b"Contents").map(|c| self.resolve(c)) {
+            Some(Ok(Object::Array(a))) => a.clone(),
+            Some(Ok(o @ Object::Stream(_))) => vec![o.clone()],
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for s in &streams {
+            let Ok(Object::Stream(st)) = self.resolve(s) else {
+                continue;
+            };
+            match self.decoded(st) {
+                Ok(bytes) => {
+                    out.extend_from_slice(&bytes);
+                    out.push(b'\n');
+                }
+                Err(e) => {
+                    let id = match s {
+                        Object::Ref(id) => Some(*id),
+                        _ => None,
+                    };
+                    self.warn(crate::error::Warning::about(
+                        crate::error::WarningCode::UnreadableObject,
+                        id,
+                        format!("page content stops at a stream that can't be decoded: {e}"),
+                    ))?;
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// A page's content parsed into operations.
     pub fn page_ops(&self, page: &Page) -> Result<Vec<Op>> {
         Ok(parse(&self.page_content(page)?))
@@ -1195,6 +1232,27 @@ pub struct Visit<'a> {
 /// can't be decoded is skipped (its `Do` is still visited).
 pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
     let ops = doc.page_ops(page)?;
+    walk_parsed(doc, page, &ops, visit);
+    Ok(())
+}
+
+/// Like [`walk_page`], for reading text: content that can't be decoded
+/// ends the page there with a warning instead of failing (D204). Not for
+/// rewriting, which must not drop content it couldn't read.
+pub fn walk_page_lenient(
+    doc: &Document,
+    page: &Page,
+    visit: &mut dyn FnMut(&Visit<'_>),
+) -> Result<()> {
+    let ops = match doc.page_ops(page) {
+        Ok(ops) => ops,
+        Err(_) => parse(&doc.page_content_lenient(page)?),
+    };
+    walk_parsed(doc, page, &ops, visit);
+    Ok(())
+}
+
+fn walk_parsed(doc: &Document, page: &Page, ops: &[Op], visit: &mut dyn FnMut(&Visit<'_>)) {
     let res = doc.resolved_dict(page.dict.get(b"Resources"));
     let mut w = Walk {
         doc,
@@ -1203,8 +1261,7 @@ pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>))
         fallback: None,
         direct: HashMap::new(),
     };
-    w.ops(&ops, res, GraphicsState::default(), None, 0, visit);
-    Ok(())
+    w.ops(ops, res, GraphicsState::default(), None, 0, visit);
 }
 
 /// Like [`walk_page`], for any content stream: `ops` run under `res`
