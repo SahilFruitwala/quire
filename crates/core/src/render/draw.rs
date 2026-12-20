@@ -318,6 +318,27 @@ impl Mask {
     }
 }
 
+/// How many bytes from the start of `s` are `v`, found eight at a time.
+fn run_of(s: &[u8], v: u8) -> usize {
+    run_pairs(s, v, s, v)
+}
+
+/// How many bytes from the start of `a` are `x` while those of `b` are `y`
+/// (as many as `a` has, `b` having at least as many).
+fn run_pairs(a: &[u8], x: u8, b: &[u8], y: u8) -> usize {
+    let (px, py) = (u64::from_ne_bytes([x; 8]), u64::from_ne_bytes([y; 8]));
+    let mut n = 0usize;
+    for (&ca, &cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        if u64::from_ne_bytes(ca) != px || u64::from_ne_bytes(cb) != py {
+            break;
+        }
+        n = n.saturating_add(8);
+    }
+    let tail = a.get(n..).unwrap_or_default().iter();
+    let tail = tail.zip(b.get(n..).unwrap_or_default());
+    n.saturating_add(tail.take_while(|&(&p, &q)| p == x && q == y).count())
+}
+
 /// A colour and constant alpha ready to blend coverage rows with.
 struct Ink {
     src: [f32; 3],
@@ -419,10 +440,7 @@ impl Ink {
             };
             if c == 255 && i >= solid_span.0 && i < solid_span.1 {
                 let end = solid_span.1.min(n);
-                let run = cov
-                    .get(i..end)
-                    .and_then(|r| r.iter().position(|&v| v != 255))
-                    .unwrap_or(end.saturating_sub(i));
+                let run = cov.get(i..end).map_or(0, |r| run_of(r, 255));
                 let j = i.saturating_add(run);
                 if let Some(px) = px_all.get_mut(i..j) {
                     px.fill(self.solid);
@@ -439,12 +457,9 @@ impl Ink {
                 && let Some(&m) = under.first()
             {
                 let room = n.saturating_sub(i);
-                let run = under
-                    .iter()
-                    .zip(cov.get(i..).unwrap_or_default())
-                    .take(room)
-                    .position(|(&mv, &cv)| mv != m || cv != 255)
-                    .unwrap_or(room.min(under.len()).min(cov.len().saturating_sub(i)));
+                let from = cov.get(i..).unwrap_or_default();
+                let n = room.min(under.len()).min(from.len());
+                let run = run_pairs(under.get(..n).unwrap_or_default(), m, from, 255);
                 let j = i.saturating_add(run);
                 let a = f32::from(c) * scale * unit(m);
                 if a > 0.0
@@ -2751,6 +2766,35 @@ pub fn unpremultiply(data: &mut [u8]) {
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    /// `run_of` and `run_pairs` count what a byte-by-byte scan counts, for
+    /// every length, every place the run can end and unequal lengths (D207).
+    #[test]
+    fn runs_are_counted_as_a_scan_counts_them() {
+        let scan = |a: &[u8], x: u8, b: &[u8], y: u8| {
+            a.iter()
+                .zip(b)
+                .position(|(&p, &q)| p != x || q != y)
+                .unwrap_or(a.len().min(b.len()))
+        };
+        for len in 0..40usize {
+            for end in 0..=len {
+                let mut a = vec![7u8; len];
+                let mut b = vec![255u8; len + 3];
+                if end < len {
+                    a[end] = 8;
+                }
+                assert_eq!(run_of(&a, 7), scan(&a, 7, &a, 7), "{len} {end}");
+                assert_eq!(run_pairs(&a, 7, &b, 255), scan(&a, 7, &b, 255));
+                if end < len {
+                    a[end] = 7;
+                    b[end] = 0;
+                    assert_eq!(run_pairs(&a, 7, &b, 255), end, "{len} {end}");
+                }
+                assert_eq!(run_pairs(&a, 7, &b[..len], 254), 0, "{len}");
+            }
+        }
+    }
 
     /// An ink's blend of one pixel is what it was before D203, with the
     /// clamp, over every backdrop byte and many coverages.
