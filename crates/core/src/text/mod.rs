@@ -574,6 +574,7 @@ impl Collector {
         let colour = rgb(if stroke { &st.stroke } else { &st.fill });
         let font_id = self.font_id(font);
         let page = Rect::new(0.0, 0.0, self.width, self.height);
+        self.raws.reserve(v.glyphs.len());
         for g in v.glyphs {
             let text = clean(char_text(font, g.code, g.source.len));
             if text.is_empty() {
@@ -765,52 +766,129 @@ fn rgb(c: &crate::content::Colour) -> u32 {
 // ---------------------------------------------------------------------
 // Step 2: fake bold.
 
+/// Characters bucketed by 4 pt cell: an open-addressing table from a cell
+/// to the newest character in it, and each character's older neighbour in
+/// the same cell (D202).
+struct CellGrid {
+    /// `(cell key, newest character + 1)`, 0 for an empty slot.
+    slots: Vec<(i64, u32)>,
+    mask: usize,
+    /// Per character: the one before it in its cell, +1 (0 for none).
+    older: Vec<u32>,
+}
+
+impl CellGrid {
+    fn new(n: usize) -> CellGrid {
+        let size = n.saturating_mul(2).max(8).next_power_of_two();
+        CellGrid {
+            slots: vec![(0, 0); size],
+            mask: size.saturating_sub(1),
+            older: vec![0; n],
+        }
+    }
+
+    fn slot(&self, key: i64) -> usize {
+        // Fibonacci hashing: the top bits of a multiplicative product.
+        let h = (key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+        (h as usize) & self.mask
+    }
+
+    /// The newest character in cell `key`, +1 (0 for none).
+    fn head(&self, key: i64) -> u32 {
+        let mut i = self.slot(key);
+        loop {
+            match self.slots.get(i) {
+                Some(&(k, h)) if h != 0 => {
+                    if k == key {
+                        return h;
+                    }
+                    i = i.wrapping_add(1) & self.mask;
+                }
+                _ => return 0,
+            }
+        }
+    }
+
+    /// Add character `idx` to cell `key`.
+    fn insert(&mut self, key: i64, idx: usize) {
+        let mut i = self.slot(key);
+        let me = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+        loop {
+            match self.slots.get_mut(i) {
+                Some(slot) if slot.1 != 0 && slot.0 != key => {
+                    i = i.wrapping_add(1) & self.mask;
+                }
+                Some(slot) => {
+                    if let Some(o) = self.older.get_mut(idx) {
+                        *o = slot.1;
+                    }
+                    *slot = (key, me);
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+}
+
 /// Drop characters drawn again within an eighth of their size of an
 /// earlier one with the same text and size.
 #[inline(never)]
 fn dedupe(raws: Vec<Raw>) -> Vec<Raw> {
-    // Characters bucketed by 4 pt cell, as one sorted key per character
-    // (x cell × 2^22 + y cell, exact in an f64); each character looks at
-    // the earlier kept ones in its 3 × 3 cells.
+    // Characters bucketed by 4 pt cell (x cell × 2^22 + y cell); each
+    // character looks at the earlier kept ones in its 3 × 3 cells. A kept
+    // character goes into the table when it's reached, so the table only
+    // holds earlier ones and nothing is sorted (D202).
     const CELL: f64 = 4.0;
-    const ROW: f64 = 4_194_304.0;
-    let cell = |v: f64| (v / CELL).floor().clamp(-1e6, 1e6);
-    let keys: Vec<f64> = raws
-        .iter()
-        .map(|r| cell(r.origin.0) * ROW + cell(r.origin.1))
-        .collect();
-    let order = order_of(&keys);
-    let sorted_keys: Vec<f64> = order
-        .iter()
-        .map(|i| keys.get(*i).copied().unwrap_or(0.0))
-        .collect();
+    const ROW: i64 = 4_194_304;
+    let cell = |v: f64| (v / CELL).floor().clamp(-1e6, 1e6) as i64;
+    let mut grid = CellGrid::new(raws.len());
     let mut keep = vec![false; raws.len()];
     for (i, r) in raws.iter().enumerate() {
+        // A position that isn't a number matches nothing, and nothing
+        // matches it.
+        if r.origin.0.is_nan() || r.origin.1.is_nan() {
+            if let Some(k) = keep.get_mut(i) {
+                *k = true;
+            }
+            continue;
+        }
         let tol = (r.size * 0.125).min(CELL);
         let (cx, cy) = (cell(r.origin.0), cell(r.origin.1));
-        let dup = !r.is_space()
-            && [-1.0, 0.0, 1.0].iter().any(|dx| {
-                let lo = (cx + dx) * ROW + cy - 1.0;
-                let start = sorted_keys.partition_point(|k| *k < lo);
-                sorted_keys
-                    .get(start..)
-                    .unwrap_or_default()
-                    .iter()
-                    .zip(order.get(start..).unwrap_or_default())
-                    .take_while(|(k, _)| **k <= lo + 2.0)
-                    .any(|(_, &j)| {
-                        j < i
-                            && keep.get(j) == Some(&true)
-                            && raws.get(j).is_some_and(|o| {
-                                o.text == r.text
-                                    && (o.origin.0 - r.origin.0).abs() <= tol
-                                    && (o.origin.1 - r.origin.1).abs() <= tol
-                                    && (o.size - r.size).abs() <= r.size * 0.1
-                            })
-                    })
+        let space = r.is_space();
+        // Only cells the tolerance reaches can hold a copy; the margin
+        // covers the rounding of the differences compared below, so this
+        // finds everything the 3 × 3 cells around the character would.
+        let reach = |v: f64| {
+            let m = tol * 1.001 + if v.is_finite() { v.abs() * 1e-12 } else { 0.0 } + 1e-9;
+            (cell(v - m), cell(v + m))
+        };
+        let ((x0, x1), (y0, y1)) = (reach(r.origin.0), reach(r.origin.1));
+        let dup = !space
+            && (x0..=x1).any(|gx| {
+                (y0..=y1).any(|gy| {
+                    let key = gx.saturating_mul(ROW).saturating_add(gy);
+                    let mut at = grid.head(key);
+                    while at != 0 {
+                        let j = (at as usize).saturating_sub(1);
+                        if let Some(o) = raws.get(j)
+                            && o.text == r.text
+                            && (o.origin.0 - r.origin.0).abs() <= tol
+                            && (o.origin.1 - r.origin.1).abs() <= tol
+                            && (o.size - r.size).abs() <= r.size * 0.1
+                        {
+                            return true;
+                        }
+                        at = grid.older.get(j).copied().unwrap_or(0);
+                    }
+                    false
+                })
             });
         if let Some(k) = keep.get_mut(i) {
             *k = !dup;
+        }
+        if !dup && !space {
+            grid.insert(cx.saturating_mul(ROW).saturating_add(cy), i);
         }
     }
     raws.into_iter()
@@ -1671,4 +1749,103 @@ impl TextPage {
 fn spans(chars: &[TextChar]) -> impl Iterator<Item = &[TextChar]> {
     chars
         .chunk_by(|a, b| a.font == b.font && (a.size - b.size).abs() < 0.01 && a.colour == b.colour)
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    /// The sort-based version `dedupe` replaced (D202), as the reference.
+    fn dedupe_sorted(raws: Vec<Raw>) -> Vec<Raw> {
+        const CELL: f64 = 4.0;
+        const ROW: f64 = 4_194_304.0;
+        let cell = |v: f64| (v / CELL).floor().clamp(-1e6, 1e6);
+        let keys: Vec<f64> = raws
+            .iter()
+            .map(|r| cell(r.origin.0) * ROW + cell(r.origin.1))
+            .collect();
+        let order = order_of(&keys);
+        let sorted_keys: Vec<f64> = order.iter().map(|i| keys[*i]).collect();
+        let mut keep = vec![false; raws.len()];
+        for (i, r) in raws.iter().enumerate() {
+            let tol = (r.size * 0.125).min(CELL);
+            let (cx, cy) = (cell(r.origin.0), cell(r.origin.1));
+            let dup = !r.is_space()
+                && [-1.0, 0.0, 1.0].iter().any(|dx| {
+                    let lo = (cx + dx) * ROW + cy - 1.0;
+                    let start = sorted_keys.partition_point(|k| *k < lo);
+                    sorted_keys[start..]
+                        .iter()
+                        .zip(&order[start..])
+                        .take_while(|(k, _)| **k <= lo + 2.0)
+                        .any(|(_, &j)| {
+                            j < i
+                                && keep[j]
+                                && raws[j].text == r.text
+                                && (raws[j].origin.0 - r.origin.0).abs() <= tol
+                                && (raws[j].origin.1 - r.origin.1).abs() <= tol
+                                && (raws[j].size - r.size).abs() <= r.size * 0.1
+                        })
+                });
+            keep[i] = !dup;
+        }
+        raws.into_iter()
+            .zip(keep)
+            .filter_map(|(r, k)| k.then_some(r))
+            .collect()
+    }
+
+    fn raw(text: &str, x: f64, y: f64, size: f64, seq: usize) -> Raw {
+        Raw {
+            text: text.into(),
+            quad: [(x, y); 4],
+            origin: (x, y),
+            next: (x, y),
+            dir: (1.0, 0.0),
+            size,
+            font: 0,
+            colour: 0,
+            vertical: false,
+            seq,
+            synthetic: false,
+            stands_in: false,
+        }
+    }
+
+    #[test]
+    fn dedupe_matches_the_sorted_version() {
+        let mut x: u32 = 0x2468_ace1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let texts = ["a", "b", " ", "ab", "é"];
+        for n in [0usize, 1, 2, 50, 700, 3000] {
+            let raws: Vec<Raw> = (0..n)
+                .map(|i| {
+                    // A few clusters, so neighbours and copies are common,
+                    // including positions on cell borders and far away.
+                    let base = f64::from(next() % 12) * 4.0;
+                    let jitter = f64::from(next() % 5) * 0.3 - 0.6;
+                    let (px, py) = match next() % 40 {
+                        0 => (f64::NAN, base),
+                        1 => (base, f64::NAN),
+                        2 => (f64::INFINITY, base),
+                        3 => (1e9, -1e9),
+                        _ => (base + jitter, f64::from(next() % 3) * 4.0 + jitter),
+                    };
+                    let size = [8.0, 9.0, 12.0][(next() % 3) as usize];
+                    raw(texts[(next() % 5) as usize], px, py, size, i)
+                })
+                .collect();
+            let want: Vec<usize> = dedupe_sorted(raws.clone()).iter().map(|r| r.seq).collect();
+            let got: Vec<usize> = dedupe(raws).iter().map(|r| r.seq).collect();
+            assert_eq!(got, want, "n = {n}");
+            if n >= 700 {
+                assert!(got.len() < n, "some characters are copies");
+            }
+        }
+    }
 }

@@ -439,7 +439,15 @@ impl ToUnicode {
             let first = self
                 .units
                 .get(start..start.checked_add(usize::from(len))?)?;
-            return Some(utf16_text(&step(first, code.saturating_sub(base))));
+            let n = code.saturating_sub(base);
+            // A short value (nearly every one) is stepped on the stack.
+            let mut units = [0u16; 4];
+            if let Some(dst) = units.get_mut(..first.len()) {
+                dst.copy_from_slice(first);
+                step_last(dst, n);
+                return Some(utf16_text(dst));
+            }
+            return Some(utf16_text(&step(first, n)));
         }
         if self.identity {
             return u16::try_from(code).ok().map(|u| utf16_text(&[u]));
@@ -1102,17 +1110,23 @@ fn units_of(b: &[u8]) -> Vec<u16> {
 /// `first` with its last code unit advanced by `n` (a `bfrange` step).
 fn step(first: &[u16], n: u32) -> Vec<u16> {
     let mut v = first.to_vec();
-    if let Some(last) = v.last_mut() {
+    step_last(&mut v, n);
+    v
+}
+
+fn step_last(units: &mut [u16], n: u32) {
+    if let Some(last) = units.last_mut() {
         *last = last.wrapping_add(u16::try_from(n & 0xFFFF).unwrap_or(0));
     }
-    v
 }
 
 /// Decode UTF-16, replacing unpaired surrogates with U+FFFD.
 fn utf16_text(units: &[u16]) -> String {
-    char::decode_utf16(units.iter().copied())
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    let mut s = String::with_capacity(units.len().saturating_mul(3));
+    s.extend(
+        char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+    s
 }
 
 fn be(b: &[u8]) -> u32 {

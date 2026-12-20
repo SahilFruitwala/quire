@@ -1125,8 +1125,14 @@ pub fn show(font: &Font, tracker: &mut crate::content::StateTracker, op: &Op) ->
     if !shows_text(op) {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for piece in pieces(op) {
+    let pieces = pieces(op);
+    // Room for a glyph per byte shown, so `out` doesn't grow by doubling.
+    let shown = pieces.iter().fold(0usize, |n, p| match p {
+        Piece::Text(_, b) => n.saturating_add(b.len()),
+        Piece::Adjust(_) => n,
+    });
+    let mut out = Vec::with_capacity(shown);
+    for piece in pieces {
         let st = tracker.state();
         let t = &st.text;
         let (size, th) = (t.size, t.horizontal_scale);

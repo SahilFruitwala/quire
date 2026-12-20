@@ -3084,3 +3084,35 @@ Decided 2026-12-16. Amends D180.
 - **Licence:** replace dual `MIT OR Apache-2.0` with the Quire Attribution License (`LICENSE`). Use, modify and distribute freely; keep the copyright notice (give credit) unless Sahil Fruitwala has given prior permission to omit it. SPDX: `LicenseRef-Quire-Attribution`.
 - **Why:** the intent is unrestricted use with credit by default, and a clear path to waive credit when permission is granted. Dual MIT/Apache no longer matches that.
 - **Packaging:** npm uses `SEE LICENSE IN LICENSE`; Cargo and the wheel use `LicenseRef-Quire-Attribution`. Build scripts ship `LICENSE` (not `LICENSE-MIT` / `LICENSE-APACHE`). Contributions are under the same terms (`CONTRIBUTING.md`). Dependency allowlist (`deny.toml`, clean-room) is unchanged.
+
+## D202 — Text extraction: fonts kept across pages and strings, no sort in `dedupe`, a merge sort, inline operators
+Decided 2026-12-20. Amends D99. Clean-room: MuPDF was used as a black box (timed against, in one process), not read; the profiles are of Quire only (callgrind, native release).
+- **Why:** a comparison of Quire, quire-engine and MuPDF.js 1.28.6 on 387 files found text extraction and search 1.5–1.7× MuPDF's time on large text documents (`text-500.pdf` and `text-500-zip.pdf`, 500 generated pages of about 3,300 characters; tier-C `0000054` and `0000123`; the TeX paper `GeoTopo` 1.3×), where quire-engine took 0.5–0.7×. Callgrind on `text-500` (8.9 billion instructions) showed:
+  - **24% in `Font::load`**, and the `Collector` keeps fonts per page only: `Walk::font` cached a font by object for one `walk_page`, so a font was read again for each page, and a *direct* font dictionary (what Quire's own `drawText` writes, and some generators) was read again for each string (`Tj`), 3,300 times a page. 14% of that was `encoding_text` making 256 boxed strings.
+  - 5.7% dropping, and a copy for each string of the whole `Font` (a 2 KB width table and the CID metrics), because the walk returned `Font` by value.
+  - **26% in `dedupe`** (fake-bold removal): a heapsort (`sortkey::order_of`) of every character by cell, then three binary searches for each character.
+  - 6% in `GraphicsState::clone`, once per string, for the state the operation starts under.
+  - About 30% in `malloc`/`free`, a good part from the content parser (two allocations for each operation, the operator's `Box<[u8]>` and its operands, which the parser grew one reallocation at a time).
+- **Changes** (output identical; see below):
+  - **Fonts are shared and kept** (`content.rs`, `document.rs`): `Walk` hands out `Arc<Font>` (`Visit::font` is still `&Font`); a font given by reference is also kept in the document (`Document::walk_font`, at most 512, cleared by every edit with the page tree and `/ToUnicode` maps); a direct dictionary in a resource dictionary is loaded once per walk, keyed by its address, which is stable for as long as the walk runs. A dictionary from an ExtGState `/Font` entry is a temporary and is loaded each time, as before.
+  - **No copy of the state per string** (`Walk::ops`): `Tj` and `TJ` move only the text matrix, so the visit is given the current state with the matrix put back for the call; `'` and `"` still copy.
+  - **`dedupe` without a sort** (`text/mod.rs`): the characters go into a table of 4 pt cells (open addressing, a chain per cell, only kept characters, in content order); a character looks only in the cells its tolerance reaches (usually one or two, with a margin larger than the rounding of the comparisons), not in a 3 × 3 block. It finds the same earlier character as before: the test `dedupe_matches_the_sorted_version` keeps the old sorting version as the reference and compares them on 6,000 characters with ties, copies, borders of cells, NaN and infinite positions. Characters with a NaN position match nothing, as before.
+  - **`order_of` is a merge sort** (`sortkey.rs`): insertion-sorted runs of 12, then merges that are skipped when two halves are in order. The same result (ties by index make it unique, checked by `order_of_matches_a_reference_sort`: NaN, both zeros, infinities, sorted and reversed input), 2–4× fewer instructions on a page; it is still one instantiation for every caller (D99).
+  - **Operators are inline** (`content.rs`): `Op::Op { operator }` is an `Operator` that derefs to `[u8]` and keeps up to 7 bytes inline (every real operator is 1–3), so an operation is one allocation. The parser hands each operation its operands in an exactly sized `Vec` instead of `mem::take`, which left an empty one to grow from zero.
+  - Smaller: `/ToUnicode` range values are stepped on the stack (`ToUnicode::get`), the glyph boxes of a string are reserved up front.
+- **Tried and dropped:** a small inline string for `Raw::text` with a lookup that appends to a buffer (the allocation per glyph went, but the checks of an inline string's UTF-8 cost more: 4.95 → 5.12 billion instructions on `text-500`); copying plain runs of a literal string at once in the lexer (1.95 → 1.92 on `0000123`, within noise).
+- **Measured** (WASM, Node 22, linux-x64, one process, interleaved, medians of 9, MuPDF.js 1.28.6 `toStructuredText().asText()` against Quire `pageText`, all pages, including open). Time in ms, with Quire ÷ MuPDF:
+
+  | File | MuPDF | before | after |
+  |---|---|---|---|
+  | `text-500.pdf` | 527 | 856 (1.62×) | 492 (**0.93×**) |
+  | `text-500-zip.pdf` | 582 | 938 (1.61×) | 514 (**0.88×**) |
+  | tier-C `0000054` | 131 | 210 (1.60×) | 110 (**0.84×**) |
+  | tier-C `0000123` | 177 | 258 (1.46×) | 175 (**0.99×**) |
+  | `GeoTopo-komprimiert.pdf` | 196 | 243 (1.24×) | 131 (**0.67×**) |
+
+  `search` (every page, "the") moves the same way: 1.46× → 0.90× on `text-500`, 1.62× → 0.85× on `0000054`, 1.54× → 1.04× on `0000123`. Native instructions (callgrind, all pages): `text-500` 8.89 → 4.82 billion, `0000123` 2.38 → 1.91, `0000054` 1.20 → 1.18. Noise is about ±5% in this container, so `0000123` is at, not under, MuPDF.
+- **Identical output** (`ident.mjs`, hashes of the plain text of every page and of the pixels of pages 1–3 at 72 dpi, base build against this one, on all 387 files of the comparison corpus, and of `search("the")`): 387 of 387 the same.
+- **Tests:** `tests/text.rs` (`a_font_is_read_once_for_every_page_and_string_that_uses_it`: a font shared by two pages and two direct dictionaries used by several strings; `an_edited_font_is_read_again`: an edit drops the kept font), `sortkey.rs` and the `dedupe` test above.
+- **Size:** `quire_bg.wasm` 2,602,481 → 2,612,342 bytes (+9,861), 9,098 under the budget. The operator type, the table and the merge sort are most of it.
+- **Not done:** the per-glyph `String` and the `Raw` records (about 170 bytes, moved a dozen times per page) are now the cost: 13% of `text-500` is `memcpy`. A page's text is still built from a `Vec<Raw>` through six passes; fusing them would be next. `Font::glyphs` for Type 0 fonts scans `/W` linearly for each glyph.
