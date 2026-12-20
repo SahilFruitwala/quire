@@ -949,6 +949,15 @@ export interface RenderOptions {
    * of the whole page has there, so tiles fit together without seams.
    */
   region?: [number, number, number, number];
+  /**
+   * The most memory, in bytes, a render may use for its pixels and the
+   * offscreen layers of groups and masks; default 268435456 (256 MiB). A
+   * render that needs more is refused with an `invalid-argument` error. A
+   * page of 4000 × 4000 points at 150 dpi (a `/UserUnit` of 10 on a
+   * 400-point page) is 8334 pixels square, 278 MB as RGBA, so it needs
+   * more than the default. At most 4294967295.
+   */
+  maxBytes?: number;
 }
 
 export interface RenderImageOptions extends RenderOptions {

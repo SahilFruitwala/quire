@@ -326,7 +326,9 @@ function renderArgs(page, opts, usage) {
     }
     region = r;
   }
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region)];
+  const maxBytes = opts.maxBytes;
+  if (maxBytes !== undefined && !(Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= 0xffffffff)) throw invalid("maxBytes must be a whole number of bytes, 1–4294967295");
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
 }
 
 /** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
@@ -1496,7 +1498,7 @@ export class Pdf {
   /** Renders into this Pdf's pixel buffer in engine memory (D159). */
   #render(page, opts, name) {
     const r = this.#live();
-    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region? }`);
+    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes? }`);
     this.#renders++;
     const [at, len, w, h, ch] = call(() => r.renderPage(...a));
     return { at, len, width: w, height: h, stride: w * ch, format: a[5] };
@@ -1512,7 +1514,7 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes? }");
     const type = opts.type ?? "png";
     if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
     const quality = opts.quality ?? 85;
@@ -2076,7 +2078,7 @@ async function runJobs(jobs, n) {
   }
 }
 
-const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region"];
+const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "maxBytes"];
 const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
 
 /** A QuireError from its fields, as a worker sends them. */
