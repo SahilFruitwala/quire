@@ -3220,6 +3220,14 @@ Decided 2026-12-20. Amends D203 and D207. Clean-room: MuPDF was not read; the pr
   | `smask-tr` 72 dpi | 0.30 ms, 5.90 M | 0.24 ms, 4.49 M | 0.20 ms, 3.85 M |
 
   A shared, loaded machine: the times are relative.
+- **Measured in WASM** (Node 24, one process, medians of 301 of open and render, `renderPageView` against MuPDF.js 1.28.6 `toPixmap`, run one after the other in the same container; the page of `transparency-smask-tr.pdf`), time in ms and Quire ÷ MuPDF:
+
+  | | MuPDF | before D207 | after D208 |
+  |---|---|---|---|
+  | 72 dpi | 0.32 | 0.54 (1.7×) | 0.30 (**0.94×**) |
+  | 150 dpi | 0.87 | 1.47 (1.7×) | 0.91 (**1.04×**) |
+
+  The WASM bundle is 2,620,477 bytes before D207, 2,624,394 with it, and 2,625,041 with D208 and D209 together.
 - **Identical output:** hashes of the pixels of pages 1–3 at scales 0.5, 1 and 2.0833 of the 50 PDFs in the repository and a generated 60-page text file, base build against this one: 242 of 242 the same.
 - **Tests:** `dense_row_skips_empty_cells_exactly` (the old function kept as the reference, over 400 random rows of mostly empty cells with ±0, sums that return to 0, past 1 and 2, NaN and infinities, both rules).
 
