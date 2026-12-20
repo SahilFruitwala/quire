@@ -1744,7 +1744,9 @@ fn within_budget(
 }
 
 /// An image's palette as an outcome (D137), or `None` when its colours
-/// can't be cut to 256 within `max_mse` per sample.
+/// can't be cut to 256 within `max_mse` per sample. The indices are
+/// deflated at level 9 with long runs written apart (D211): at level 6
+/// miniz can write indices dominated by one value at 3 times that size.
 fn palette_outcome(
     px: &[u8],
     w: usize,
@@ -1767,7 +1769,7 @@ fn palette_outcome(
             .collect();
         let rows = sample.len().checked_div(row)?;
         let r = crate::palette::reduce(&sample, w, rows, comps, max_mse)?;
-        let len = crate::flate::deflate_zlib(&r.indices)
+        let len = crate::flate::deflate_zlib_best(&r.indices)
             .len()
             .saturating_add(r.lookup.len());
         if len as f64 * (h as f64 / rows as f64) > below * PALETTE_SAMPLE_MARGIN {
@@ -1775,7 +1777,7 @@ fn palette_outcome(
         }
     }
     let r = crate::palette::reduce(px, w, h, comps, max_mse)?;
-    let data = crate::flate::deflate_zlib(&r.indices);
+    let data = crate::flate::deflate_zlib_best(&r.indices);
     ((data.len().saturating_add(r.lookup.len()) as f64) < below).then_some(Outcome::Indexed {
         w,
         h,

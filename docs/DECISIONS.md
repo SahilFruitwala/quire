@@ -3270,3 +3270,42 @@ Decided 2026-12-20. Takes one of D147's follow-ups ("the colour pass's own use o
   The JPEG and Flate copies of the three scans already gave 41–62 KB before this change: D135's detection accepts all three, and the gap was only the filter.
 - **Not run:** the corpus gates (tier A/B and C through `run.mjs`): the corpus is not in this container. Tier C has unfiltered and ASCII85-wrapped images (D147's diagnosis), so it is the check to run before release.
 - **Tests:** `unfiltered_and_wrapped_samples_are_recompressed` (unfiltered, ASCIIHex, ASCIIHex + Flate photos: halved to 150 dpi as JPEG, a quarter of the Flate size, render within 6); `unfiltered_line_art_is_not_turned_into_jpeg` (flat bars stay exact); `bilevel_takes_unfiltered_and_wrapped_scans` (unfiltered and ASCIIHex gray scans to 1-bit G4, a tenth of the samples, render within 2). The first and third fail before the change, and the second fails when the Flate size is replaced by the stored one. D147's test no longer asserts that the colour pass leaves unfiltered samples alone.
+
+## D211 — Palettes: indices deflated at level 9 with long runs written apart
+Decided 2026-12-20. Amends D137. Uses D183's `flate::deflate_zlib_best` (level 9, long runs spliced) and changes nothing in `flate.rs`.
+- **Why:** a palette image's Flate data was about 3 times larger than it needs to be when most of its indices are one value (flat charts, screenshots, logos: a white background). D137 encoded the indices with `flate::deflate_zlib`, miniz level 6, which compresses that kind of data badly (levels 4 to 6 give 6,021, 6,029 and 6,396 bytes on the chart, level 7 jumps to 2,780; the cause was not investigated further). Found on a 900×500 chart with 188 colours (450,000 indices, 326,037 of them one value): 6,989 bytes, against 2,505 at level 9, while another zlib at its level 6 gave 2,954. The same defect makes the sampled-band estimate too pessimistic (D137's "Speed"), so some palettes are not made at all: in the regression test below the old encoder estimates 8,344 bytes against a limit of 6,883 and the image stays RGB, though its full indices deflate to 2,083.
+- **Change:** `images::palette_outcome` deflates with `deflate_zlib_best` in both places, the sampled band of 16 rows every 8th that decides whether a full palette is tried and the final encode, so the estimate and the result use the same encoder. Nothing else: the worker job (`run_image_job`) runs the same function, so its bytes still equal a plain save's, and the wire format (`QJ5`) and the output dictionary are unchanged. The other `deflate_zlib` calls in `images.rs` (D210's Flate-size estimate, and the Flate outcome of the lossy pass) are not touched.
+- **Candidates** (native release, miniz_oxide, best of 5; the index bytes of each image after the palette cut, which for the chart and the screenshot are 8 bits per index):
+
+  | encoder | chart 900×500 | screenshot 2000×1500 | logo 200×100 |
+  |---|---|---|---|
+  | `deflate_zlib` (D137) | 6,989 B, 1.9 ms | 135,304 B, 24.8 ms | 435 B, 0.05 ms |
+  | `deflate_zlib_at` 6 | 6,396 B, 1.9 ms | 135,167 B, 25.1 ms | 406 B, 0.06 ms |
+  | `deflate_zlib_at` 7 | 2,780 B, 1.5 ms | 134,282 B, 36.4 ms | 401 B, 0.08 ms |
+  | `deflate_zlib_at` 8 | 2,627 B, 1.4 ms | 131,295 B, 59.0 ms | 399 B, 0.11 ms |
+  | `deflate_zlib_at` 9 = `deflate_zlib_best` | **2,505 B, 1.3 ms** | **128,351 B, 82.8 ms** | **391 B, 0.13 ms** |
+  | level 9 without D183's splice | 2,590 B, 1.4 ms | 128,463 B, 82.9 ms | 391 B, 0.13 ms |
+
+  Level 9 is the smallest everywhere and, where the data is run-dominated, also the fastest (the runs are not given to miniz). On noisy, screenshot-like data it costs about 3.3 times level 6's time (+58 ms per 3 megapixels) for 5% less data. "Level 9 only for large inputs" would not help: the large input is where it is slow, and small ones (`deflate_zlib_best` already hands inputs under 512 bytes to the small-input encoder) are where it costs nothing. Levels 7 and 8 get most of the chart's gain but give up part of the screenshot's, and are not cheaper by enough to take.
+- **Measured, whole palette pass** (`ImageOptions { min_palette_psnr: 360 }`, one save, best of 5, includes the colour cut):
+
+  | image | before | after |
+  |---|---|---|
+  | chart 900×500 (188 colours), image data | 6,989 B, 8.2 ms | 2,505 B, 7.6 ms |
+  | screenshot 2000×1500 (flat panels, anti-aliased text strokes, 8 bits), image data | 135,304 B, 75 ms | 128,351 B, 137 ms |
+  | logo 200×100 (circle, bars), image data | 435 B, 0.27 ms | 391 B, 0.33 ms |
+  | chart as a whole file, compress with palettes (balanced) | 10 KB | 6 KB |
+
+  No image grew. The screenshot is the cost: the deflate of a large palette image takes about three times as long, and compress with palettes on a document of many such images will take correspondingly longer; palettes that photos and scans lose are still rejected on the sample, an eighth of the cost.
+- **PNG predictors on the indices, measured only, not adopted.** D137 had rejected them untried ("indices are labels"). Measured now with a PNG row filter chosen per row by the smallest sum of absolute signed bytes (the `png_rows` rule, rewritten in the scratch measurement because that function is private) and then `deflate_zlib_best`:
+
+  | | no filter | adaptive filter | Up only |
+  |---|---|---|---|
+  | chart | 2,505 B | 2,737 B | 2,788 B |
+  | screenshot | 128,351 B | 141,356 B | 153,891 B |
+  | logo | 391 B | 671 B | 667 B |
+
+  Larger on all three, and they would need `/DecodeParms` and a worker-format change. Not worth it; the cause was the encoder, not the data.
+- **Seen, not changed:** the Flate-size estimate for unfiltered samples (D210, `deflate_zlib` at about line 759) and the Flate outcome of the lossy pass (about line 1625) use the same level-6 encoder, so flat, run-dominated images are estimated and written larger than level 9 would. The first only moves D23's line-art guard and keep rules; a follow-up could measure both.
+- **Tests:** `palette_data_of_a_flat_chart_is_deflated_hard` in `tests/images.rs`: a 900×500 staircase of solid bars on white with a 20-swatch legend becomes `/Indexed` at 8 bits with exact pixels and a stream under 1,900 bytes (1,670 now). With the old encoder the test fails: the sampled band is estimated too large and the image stays DeviceRGB (the full-image indices would be 2,083 bytes at level 6). The other palette tests, which include workers giving a plain save's bytes, are unchanged.
+- **Not run:** the corpus gates (tier A/B and C through `run.mjs`) and the size of the WASM build (`scripts/build-wasm.sh` fails its size gate on the machine used already), and `check:perf`. Tier C's time with palettes (D137: balanced 1.23 times without) will go up on files with large palette images and should be rerun before release.

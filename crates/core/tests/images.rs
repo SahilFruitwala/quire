@@ -1833,6 +1833,55 @@ fn palette_makes_line_art_indexed_exactly_and_only_when_smaller() {
 }
 
 #[test]
+fn palette_data_of_a_flat_chart_is_deflated_hard() {
+    // D211: a staircase of solid bars on white and a legend of 20 swatches
+    // (more than 16 colours, so 8 bits per index). Most indices are the
+    // white background, which miniz level 6 deflates worse than level 9
+    // with the runs written apart: the indices take 1,670 bytes at level 9
+    // and 2,083 at level 6, and the band the palette is first judged on
+    // (D137) is far worse at level 6, so with it the image stays RGB.
+    let (w, h) = (900usize, 500usize);
+    let bars = [
+        [220, 60, 50],
+        [50, 110, 200],
+        [240, 180, 30],
+        [60, 160, 90],
+        [140, 80, 170],
+        [30, 150, 160],
+        [200, 100, 20],
+        [90, 90, 90],
+    ];
+    let mut px = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = (x.saturating_sub(60)) / 100;
+            let top = 440usize.saturating_sub(40 * bar + 60);
+            let c = if (60..60 + 100 * bars.len()).contains(&x)
+                && x % 100 < 70
+                && (top..440).contains(&y)
+            {
+                bars[bar]
+            } else if (20..40).contains(&y) && (20..420).contains(&x) {
+                // A legend: 20 swatches in different shades.
+                let g = 60 + 9 * ((x - 20) / 20) as u8;
+                [g, 255 - g, g / 2]
+            } else {
+                [255, 255, 255]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 900 /Height 500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&px), 450.0, 250.0, false);
+    let (_, doc) = save_lossy(input, palette(400));
+    let (bpc, _, got) = indexed_pixels(&doc);
+    assert_eq!(bpc, 8, "more than 16 colours");
+    assert_eq!(got, px, "exact");
+    let (_, s) = raw_stream(&doc);
+    assert!(s.len() < 1900, "{} bytes", s.len());
+}
+
+#[test]
 fn palette_works_for_cmyk_and_on_workers() {
     // CMYK line art becomes Indexed over DeviceCMYK, exactly; the chart
     // JPEG over DeviceRGB. Workers give the same bytes.
