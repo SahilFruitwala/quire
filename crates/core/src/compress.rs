@@ -196,12 +196,24 @@ fn listed(objs: &[Prepared<'_>]) -> HashSet<u32> {
 /// objects can become identical once the objects they point to merge), then
 /// renumbers densely. Returns the new root and info numbers. Deterministic:
 /// the first of a set of duplicates is kept.
-#[inline(never)] // D195: out of line, cold on a first call
+#[cfg(test)]
 pub(crate) fn dedup(
     objs: &mut Vec<Prepared<'_>>,
     root: u32,
     info: Option<u32>,
 ) -> (u32, Option<u32>) {
+    let (root, info, _) = dedup_mapped(objs, root, info);
+    (root, info)
+}
+
+/// [`dedup`], also returning where each input number went: `table[num]` is
+/// its output number (0 for none). Lets a caller count what survived (D213).
+#[inline(never)] // D195: out of line, cold on a first call
+pub(crate) fn dedup_mapped(
+    objs: &mut Vec<Prepared<'_>>,
+    root: u32,
+    info: Option<u32>,
+) -> (u32, Option<u32>, Vec<u32>) {
     let n = objs.len();
     // alias[num] = the number `num` now stands for (index 0 unused).
     let mut alias: Vec<u32> = (0..=u32::try_from(n).unwrap_or(u32::MAX)).collect();
@@ -276,7 +288,10 @@ pub(crate) fn dedup(
         }
     }
     *objs = kept;
-    (map(root), info.map(map))
+    let table = (0..=u32::try_from(n).unwrap_or(u32::MAX))
+        .map(map)
+        .collect();
+    (map(root), info.map(map), table)
 }
 
 /// Comparison key: the serialized dictionary or object, plus a digest of the

@@ -104,7 +104,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       # Build only (D144): tests run before the PR, with scripts/ci-local.sh.
-      - name: Build WASM package (includes the 2.5 MiB size gate)
+      - name: Build WASM package (includes the 2.6 MiB size gate)
         run: scripts/build-wasm.sh
       - name: npm pack
         run: |

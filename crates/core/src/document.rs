@@ -125,6 +125,8 @@ pub struct Document {
     /// value on creation and on every edit, so caches kept outside it (a
     /// `RenderCache`, D74) can tell when they are stale.
     stamp: u64,
+    /// What the most recent successful save wrote (D212).
+    pub(crate) last_save: RefCell<Option<crate::writer::SaveReport>>,
 }
 
 /// A value no earlier call returned (D74).
@@ -423,6 +425,7 @@ impl Document {
             fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
+            last_save: RefCell::new(None),
         }
     }
 
@@ -501,6 +504,7 @@ impl Document {
             fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
+            last_save: RefCell::new(None),
         };
         let mut cat = Dict::new();
         cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
@@ -512,6 +516,12 @@ impl Document {
         doc.overlay.insert(1, Object::Dict(cat));
         doc.overlay.insert(2, Object::Dict(pages));
         doc
+    }
+
+    /// What the most recent successful save of this document wrote (D212):
+    /// `None` before any save. A save that fails leaves it as it was.
+    pub fn last_save_report(&self) -> Option<crate::writer::SaveReport> {
+        self.last_save.borrow().clone()
     }
 
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).

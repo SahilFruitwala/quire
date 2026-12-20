@@ -90,6 +90,64 @@ impl Default for SaveOptions {
     }
 }
 
+/// What a save wrote (D212), counted while the objects were prepared. It
+/// describes the output only: no save writes anything different because of
+/// it. Read it after a save with [`Document::last_save_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveReport {
+    /// Image streams the lossy pass looked at: those drawn on a page, with
+    /// `images` set. 0 without it.
+    pub images_considered: usize,
+    /// Images written as JPEG (`/DCTDecode`) by the lossy pass.
+    pub images_jpeg: usize,
+    /// Images written over an `/Indexed` palette they did not have.
+    pub images_palette: usize,
+    /// Images written as Flate (resampled, gray, or a palette kept as it
+    /// was) by the lossy pass: no JPEG, palette or 1-bit.
+    pub images_lossless: usize,
+    /// Images written as 1-bit CCITT G4.
+    pub images_bilevel: usize,
+    /// Embedded font programs (`/FontFile`, `/FontFile2`, `/FontFile3`)
+    /// written. Programs `compress` merges as duplicates count once.
+    pub fonts_embedded: usize,
+    /// Of `fonts_embedded`, the programs written as a subset (D41).
+    pub fonts_subset: usize,
+    /// Content streams written as D133's trimmed version.
+    pub streams_trimmed: usize,
+}
+
+/// How the lossy pass changed an image, by the dictionary it wrote and the
+/// one it replaces (D212).
+fn image_kind(doc: &Document, written: &Dict, source: &Dict) -> ImageKind {
+    let filter = match written.get(b"Filter") {
+        Some(Object::Name(n)) => Some(n.as_bytes()),
+        Some(Object::Array(a)) => a.last().and_then(Object::as_name),
+        _ => None,
+    };
+    match filter {
+        Some(b"DCTDecode") => return ImageKind::Jpeg,
+        Some(b"CCITTFaxDecode") => return ImageKind::Bilevel,
+        _ => {}
+    }
+    let is_indexed = |d: &Dict| {
+        let cs = d.get(b"ColorSpace").and_then(|o| doc.resolve(o).ok());
+        matches!(cs, Some(Object::Array(a)) if matches!(a.first().and_then(Object::as_name), Some(b"Indexed" | b"I")))
+    };
+    if is_indexed(written) && !is_indexed(source) {
+        ImageKind::Palette
+    } else {
+        ImageKind::Lossless
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageKind {
+    Jpeg,
+    Palette,
+    Lossless,
+    Bilevel,
+}
+
 /// An object ready to write. References keep their input numbers and are
 /// renumbered while serializing, so objects need not be cloned.
 pub(crate) enum Prepared<'a> {
@@ -145,7 +203,9 @@ impl Document {
                     "an incremental save cannot compress, recompress images, trim vectors, clean or convert content to gray",
                 ));
             }
-            return self.save_incremental(sink);
+            let n = self.save_incremental(sink)?;
+            self.last_save.replace(Some(SaveReport::default()));
+            return Ok(n);
         }
         // Pages recovered by scanning, and blank stand-ins for missing page
         // objects, are not reachable through the catalog's `/Pages`; writing
@@ -159,7 +219,10 @@ impl Document {
                 doc: self,
                 pages: None,
             };
-            return crate::merge::merge(&[input])?.save_to(opts, sink);
+            let merged = crate::merge::merge(&[input])?;
+            let n = merged.save_to(opts, sink)?;
+            self.last_save.replace(merged.last_save_report());
+            return Ok(n);
         }
         let root = self
             .xref()
@@ -225,6 +288,10 @@ impl Document {
             .unwrap_or_default();
         page_ids.sort_unstable();
         let mut prepared: Vec<Prepared> = Vec::new();
+        let mut report = SaveReport::default();
+        // Font programs seen from a descriptor, and those the plan replaced.
+        let mut programs: IdMap<()> = IdMap::default();
+        let mut subset: Vec<ObjId> = Vec::new();
         let mut flate_budget = crate::compress::FlateBudget::for_document(self.data().len());
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
@@ -238,8 +305,23 @@ impl Document {
                 None => self.get(id)?,
             };
             let mut refs = Vec::new();
+            if let Object::Dict(d) = obj {
+                for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3"] {
+                    if let Some(Object::Ref(r)) = d.get(key)
+                        && matches!(self.get(*r), Ok(Object::Stream(_)))
+                    {
+                        programs.insert(*r, ());
+                    }
+                }
+            }
             let p = match obj {
                 Object::Stream(s) => {
+                    if opts.images.is_some() && placements.contains_key(&id) {
+                        report.images_considered = report.images_considered.saturating_add(1);
+                    }
+                    if fonts.objects.contains_key(&id) {
+                        subset.push(id);
+                    }
                     let lossy = match (&opts.images, placements.get(&id), images) {
                         // Settled with its mask's /Matte (D147).
                         (Some(_), Some(_), _) if mattes.results.contains_key(&id) => {
@@ -293,7 +375,16 @@ impl Document {
                                 {
                                     plain
                                 }
-                                _ => (dict, Cow::Owned(data)),
+                                _ => {
+                                    let n = match image_kind(self, &dict, &s.dict) {
+                                        ImageKind::Jpeg => &mut report.images_jpeg,
+                                        ImageKind::Palette => &mut report.images_palette,
+                                        ImageKind::Lossless => &mut report.images_lossless,
+                                        ImageKind::Bilevel => &mut report.images_bilevel,
+                                    };
+                                    *n = n.saturating_add(1);
+                                    (dict, Cow::Owned(data))
+                                }
                             }
                         }
                         // Kept only when smaller encoded too: the input may
@@ -317,6 +408,7 @@ impl Document {
                                 b.len().saturating_add(n)
                             };
                             if size(&trimmed.0, trimmed.1.len()) < size(&plain.0, plain.1.len()) {
+                                report.streams_trimmed = report.streams_trimmed.saturating_add(1);
                                 trimmed
                             } else {
                                 plain
@@ -387,6 +479,10 @@ impl Document {
         let mut new_info = info.and_then(|i| renum.get(&i).copied());
         // Dedup compares objects by their output form, so compress
         // renumbers up front; a plain save renumbers while writing.
+        let mut written_programs: Option<(
+            std::collections::BTreeSet<u32>,
+            std::collections::BTreeSet<u32>,
+        )> = None;
         let map = if opts.compress {
             for p in &mut prepared {
                 match p {
@@ -394,7 +490,24 @@ impl Document {
                     Prepared::Stream { dict, .. } => remap_dict(dict, &renum),
                 }
             }
-            (new_root, new_info) = crate::compress::dedup(&mut prepared, new_root, new_info);
+            let table;
+            (new_root, new_info, table) =
+                crate::compress::dedup_mapped(&mut prepared, new_root, new_info);
+            // Programs merged as duplicates are written, and counted, once.
+            let out = |id: &ObjId| {
+                renum
+                    .get(id)
+                    .and_then(|n| table.get(*n as usize).copied())
+                    .filter(|n| *n != 0)
+            };
+            written_programs = Some((
+                programs.keys().filter_map(out).collect(),
+                subset
+                    .iter()
+                    .filter(|i| programs.contains_key(i))
+                    .filter_map(out)
+                    .collect(),
+            ));
             None
         } else {
             Some(&renum)
@@ -424,7 +537,16 @@ impl Document {
             }
         }
         w.finish(new_root, new_info, first_id, opts.xref_stream);
-        w.out.emit(sink)
+        let n = w.out.emit(sink)?;
+        if let Some((all, sub)) = written_programs {
+            report.fonts_embedded = all.len();
+            report.fonts_subset = sub.len();
+        } else {
+            report.fonts_embedded = programs.len();
+            report.fonts_subset = subset.iter().filter(|i| programs.contains_key(i)).count();
+        }
+        self.last_save.replace(Some(report));
+        Ok(n)
     }
 
     /// Original bytes plus changed and new objects (D29).

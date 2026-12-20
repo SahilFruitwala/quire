@@ -810,9 +810,8 @@ fn grayscale_converts_ycck_decoded_rgb_indexed_and_unfiltered_images() {
         let (d, got) = gray_samples(&doc);
         assert!(is_device_gray(&d), "{extra}: {d:?}");
         assert!(mean_diff(&got, &want) < 4.0, "{extra}");
-        // The colour pass leaves them alone.
-        let (_, doc) = save_lossy(file, ImageOptions::default());
-        assert_eq!(decode_stream(&doc).1, data, "{extra}");
+        // The colour pass takes them too since D210: see
+        // `unfiltered_and_wrapped_samples_are_recompressed`.
     }
 }
 
@@ -1834,6 +1833,96 @@ fn palette_makes_line_art_indexed_exactly_and_only_when_smaller() {
 }
 
 #[test]
+fn palette_data_of_a_flat_chart_is_deflated_hard() {
+    // D211: a staircase of solid bars on white and a legend of 20 swatches
+    // (more than 16 colours, so 8 bits per index). Most indices are the
+    // white background, which miniz level 6 deflates worse than level 9
+    // with the runs written apart: the indices take 1,670 bytes at level 9
+    // and 2,083 at level 6, and the band the palette is first judged on
+    // (D137) is far worse at level 6, so with it the image stays RGB.
+    let (w, h) = (900usize, 500usize);
+    let bars = [
+        [220, 60, 50],
+        [50, 110, 200],
+        [240, 180, 30],
+        [60, 160, 90],
+        [140, 80, 170],
+        [30, 150, 160],
+        [200, 100, 20],
+        [90, 90, 90],
+    ];
+    let mut px = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = (x.saturating_sub(60)) / 100;
+            let top = 440usize.saturating_sub(40 * bar + 60);
+            let c = if (60..60 + 100 * bars.len()).contains(&x)
+                && x % 100 < 70
+                && (top..440).contains(&y)
+            {
+                bars[bar]
+            } else if (20..40).contains(&y) && (20..420).contains(&x) {
+                // A legend: 20 swatches in different shades.
+                let g = 60 + 9 * ((x - 20) / 20) as u8;
+                [g, 255 - g, g / 2]
+            } else {
+                [255, 255, 255]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 900 /Height 500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&px), 450.0, 250.0, false);
+    let (_, doc) = save_lossy(input, palette(400));
+    let (bpc, _, got) = indexed_pixels(&doc);
+    assert_eq!(bpc, 8, "more than 16 colours");
+    assert_eq!(got, px, "exact");
+    let (_, s) = raw_stream(&doc);
+    assert!(s.len() < 1900, "{} bytes", s.len());
+}
+
+#[test]
+fn gray_flate_of_a_flat_chart_is_deflated_hard() {
+    // D214: an image the lossy pass writes as new Flate (here, converted to
+    // gray) is deflated as hard as compress can. Flat bars on white take
+    // 1,641 bytes at level 9 and 6,124 at level 6.
+    let (w, h) = (900usize, 500usize);
+    let mut px = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = x / 100;
+            let top = 440usize.saturating_sub(40 * bar + 60);
+            let c = if x % 100 < 70 && (top..440).contains(&y) {
+                [(30 * bar) as u8, 200 - (20 * bar) as u8, 90]
+            } else {
+                [255, 255, 255]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 900 /Height 500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&px), 450.0, 250.0, false);
+    let (_, doc) = save_lossy(
+        input,
+        ImageOptions {
+            grayscale: true,
+            min_palette_psnr: None,
+            ..ImageOptions::default()
+        },
+    );
+    let (d, s) = raw_stream(&doc);
+    assert_eq!(
+        d.get(b"ColorSpace").and_then(Object::as_name),
+        Some(&b"DeviceGray"[..])
+    );
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"FlateDecode"[..])
+    );
+    assert!(s.len() < 2500, "{} bytes", s.len());
+}
+
+#[test]
 fn palette_works_for_cmyk_and_on_workers() {
     // CMYK line art becomes Indexed over DeviceCMYK, exactly; the chart
     // JPEG over DeviceRGB. Workers give the same bytes.
@@ -2046,4 +2135,82 @@ fn save_to_target_keeps_the_gentlest_step_that_fits() {
         })
         .is_err()
     );
+}
+
+/// Hex digits of `data`, with the end-of-data marker.
+fn ascii_hex(data: &[u8]) -> Vec<u8> {
+    let mut hex: Vec<u8> = data
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect();
+    hex.push(b'>');
+    hex
+}
+
+/// Samples stored unfiltered or behind general filters other than plain
+/// Flate go through the colour pass like Flate samples (D210).
+#[test]
+fn unfiltered_and_wrapped_samples_are_recompressed() {
+    let px = photo(600, 400, 3);
+    let base = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    for (extra, data) in [
+        ("", px.clone()),
+        ("/Filter /ASCIIHexDecode", ascii_hex(&px)),
+        (
+            "/Filter [/ASCIIHexDecode /FlateDecode]",
+            ascii_hex(&flate(&px)),
+        ),
+    ] {
+        // 600 px over 2 in: 300 dpi, so 150 dpi halves it.
+        let input = pdf(&format!("{base} {extra}"), &data, 144.0, 96.0, false);
+        let before = render_gray(&Document::open(input.clone(), OpenOptions::default()).unwrap());
+        let (len, doc) = save_lossy(input, ImageOptions::default());
+        let (w, h, filter, _) = image_of(&doc);
+        assert_eq!(
+            (w, h, filter.as_slice()),
+            (300, 200, &b"DCTDecode"[..]),
+            "{extra}"
+        );
+        assert!(len * 4 < flate(&px).len(), "{extra}: {len}");
+        let diff = mean_diff(&before, &render_gray(&doc));
+        assert!(diff < 6.0, "{extra}: {diff}");
+    }
+}
+
+/// Unfiltered line art stays exact: its stored size says nothing, so it is
+/// judged by how well it deflates (D210).
+#[test]
+fn unfiltered_line_art_is_not_turned_into_jpeg() {
+    // Flat bars, as in a chart.
+    let px: Vec<u8> = (0..600 * 400 * 3)
+        .map(|i| match ((i / 3) % 600) / 75 {
+            0 | 4 => 255,
+            k => (k * 60 + (i % 3) * 20) as u8,
+        })
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let (_, doc) = save_lossy(pdf(dict, &px, 144.0, 96.0, false), ImageOptions::default());
+    let (w, _, filter, _) = image_of(&doc);
+    assert_ne!(filter, b"DCTDecode");
+    assert_eq!(w, 600);
+    assert_eq!(decode_stream(&doc).1, px);
+}
+
+/// An unfiltered gray scan becomes 1-bit G4, as a Flate one does (D210).
+#[test]
+fn bilevel_takes_unfiltered_and_wrapped_scans() {
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    for (filter, data) in [
+        ("null", gray.clone()),
+        ("/ASCIIHexDecode", ascii_hex(&gray)),
+    ] {
+        let input = scan_pdf("/DeviceGray", &data, filter, 216.0);
+        let before = render_gray(&Document::open(input.clone(), OpenOptions::default()).unwrap());
+        let (len, doc) = save_lossy(input, bilevel(300));
+        let (d, _) = decode_stream(&doc);
+        assert!(is_g4_1bit(&d), "{filter}: {d:?}");
+        assert!(len * 10 < gray.len(), "{filter}: {len}");
+        let diff = mean_diff(&before, &render_gray(&doc));
+        assert!(diff < 2.0, "{filter}: {diff}");
+    }
 }

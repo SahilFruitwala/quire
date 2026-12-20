@@ -2082,6 +2082,24 @@ impl RawPdf {
         s
     }
 
+    /// What the most recent successful save wrote (D212), as eight counts in
+    /// the order of `SaveReport`'s fields, or nothing before any save.
+    #[wasm_bindgen(js_name = lastSaveReport)]
+    pub fn last_save_report(&self) -> Option<Vec<u32>> {
+        let r = self.doc.last_save_report()?;
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        Some(vec![
+            n(r.images_considered),
+            n(r.images_jpeg),
+            n(r.images_palette),
+            n(r.images_lossless),
+            n(r.images_bilevel),
+            n(r.fonts_embedded),
+            n(r.fonts_subset),
+            n(r.streams_trimmed),
+        ])
+    }
+
     /// The lossy image work of a save with these image options, as jobs
     /// to run anywhere with [`run_image_job`] (#54).
     #[allow(clippy::too_many_arguments)]

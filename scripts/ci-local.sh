@@ -140,7 +140,7 @@ job_wasm() {
   setup_node
   qpdf --version | head -1 && wasm-opt --version && echo "node $(node --version)"
 
-  step "wasm: build (2.5 MiB size gate)"
+  step "wasm: build (2.6 MiB size gate)"
   scripts/build-wasm.sh
   step "wasm: smoke"
   node scripts/smoke.mjs

@@ -47,7 +47,7 @@ cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/
 
 size=$(wc -c < crates/wasm/pkg/quire_bg.wasm | tr -d ' ')
 echo "quire_bg.wasm: $size bytes"
-if [ "$size" -gt 2621440 ]; then echo "WASM exceeds 2.5 MiB budget (D6, D130)" >&2; exit 1; fi
+if [ "$size" -gt 2726297 ]; then echo "WASM exceeds 2.6 MiB budget (D6, D130, D213)" >&2; exit 1; fi
 
 # The optional codecs module (D68, D112) into crates/codecs/pkg.
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \

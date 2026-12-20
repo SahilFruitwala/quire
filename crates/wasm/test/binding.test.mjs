@@ -1907,3 +1907,89 @@ test("saveToTarget keeps the gentlest step that fits (D141)", async () => {
   throwsCode(() => pdf.saveToTarget(1000, { images: true }), "invalid-argument");
   throwsCode(() => pdf.saveToTarget(1000, { grayscale: 1 }), "invalid-argument");
 });
+
+test("lastSaveReport and the report on every compress result say what the save wrote (D212)", async () => {
+  const zero = { imagesConsidered: 0, imagesJpeg: 0, imagesPalette: 0, imagesLossless: 0, imagesBilevel: 0, fontsEmbedded: 0, fontsSubset: 0, streamsTrimmed: 0 };
+  const { bytes } = imagesToPdf([photoPng(1200, 800)], { dpi: 300 });
+  using pdf = Pdf.open(bytes);
+  // Null before a save; a save that throws leaves it null.
+  assert.equal(pdf.lastSaveReport, null);
+  throwsCode(() => pdf.save({ incremental: true, compress: true }), "invalid-argument");
+  assert.equal(pdf.lastSaveReport, null);
+  pdf.save();
+  assert.deepEqual(pdf.lastSaveReport, zero);
+  // The photo is considered and written as a JPEG.
+  const lossy = pdf.save({ compress: true, images: true });
+  const jpeg = { ...zero, imagesConsidered: 1, imagesJpeg: 1 };
+  assert.deepEqual(pdf.lastSaveReport, jpeg);
+  // A failing save keeps the report of the one before.
+  throwsCode(() => pdf.save({ incremental: true, compress: true }), "invalid-argument");
+  assert.deepEqual(pdf.lastSaveReport, jpeg);
+  // saveTo and saveAsync record it too, the same for the same options.
+  pdf.save();
+  pdf.saveTo({ write() {} }, { compress: true, images: true });
+  assert.deepEqual(pdf.lastSaveReport, jpeg);
+  pdf.save();
+  const viaWorkers = await pdf.saveAsync({ compress: true, images: true, workers: 2 });
+  assert.deepEqual(viaWorkers, lossy);
+  assert.deepEqual(pdf.lastSaveReport, jpeg);
+  // The result is a copy: changing it changes nothing.
+  pdf.lastSaveReport.imagesJpeg = 99;
+  assert.deepEqual(pdf.lastSaveReport, jpeg);
+  // One-shot compress, sync and async.
+  assert.deepEqual(compress(bytes).report, zero);
+  assert.deepEqual(compress(bytes, { images: true }).report, jpeg);
+  assert.deepEqual((await compressAsync(bytes, { images: true, workers: 2 })).report, jpeg);
+  // Fonts and trimmed streams.
+  const fonts = compress(corpus("fonts-truetype-simple.pdf"), { subsetFonts: true }).report;
+  assert.ok(fonts.fontsEmbedded >= 1 && fonts.fontsSubset >= 1 && fonts.fontsSubset <= fonts.fontsEmbedded, JSON.stringify(fonts));
+  assert.equal(compress(corpus("fonts-truetype-simple.pdf")).report.fontsSubset, 0);
+  assert.equal(compress(corpus("fonts-truetype-acroform.pdf"), { subsetFonts: true }).report.fontsSubset, 0);
+  let body = "";
+  for (let i = 0; i < 50; i++) body += `${(i * 1.234567).toFixed(6)} ${(i * 2.345678).toFixed(6)} 10.123456 10.654321 re\n`;
+  body += "f\n";
+  const vectors = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R>>",
+    `<</Length ${body.length}>>\nstream\n${body}\nendstream`,
+  ]);
+  assert.equal(compress(vectors, { trimVectors: true }).report.streamsTrimmed, 1);
+  assert.equal(compress(vectors).report.streamsTrimmed, 0);
+});
+
+test("saveToTarget and compressToTarget carry the report of the save they kept (D212)", async () => {
+  const { bytes } = imagesToPdf([photoPng(1200, 800)], { dpi: 300 });
+  using pdf = Pdf.open(bytes);
+  const ladder = targetLadder();
+  const lossless = pdf.save({ compress: true });
+  // Lossless: no image work.
+  let r = pdf.saveToTarget(lossless.length);
+  assert.equal(r.step, 0);
+  assert.equal(r.report.imagesConsidered, 0);
+  assert.deepEqual(pdf.lastSaveReport, r.report);
+  // A lossy step: the report is that step's own save, not the last try's.
+  const target = Math.floor(lossless.length / 3);
+  r = pdf.saveToTarget(target);
+  assert.ok(r.fit && r.step >= 1);
+  const s = ladder[r.step - 1];
+  pdf.save({ compress: true, images: { ...s.images, grayscale: false }, trimVectors: s.trimVectors });
+  assert.deepEqual(r.report, pdf.lastSaveReport);
+  assert.deepEqual([r.report.imagesConsidered, r.report.imagesJpeg], [1, 1]);
+  // Nothing fits: the smallest output's report.
+  r = pdf.saveToTarget(100);
+  assert.equal(r.step, 5);
+  const last = ladder[4];
+  pdf.save({ compress: true, images: { ...last.images, grayscale: false }, trimVectors: last.trimVectors });
+  assert.deepEqual(r.report, pdf.lastSaveReport);
+  // Async, and the one-shot functions.
+  const sync = pdf.saveToTarget(target);
+  const viaWorkers = await pdf.saveToTargetAsync(target, { workers: 2 });
+  assert.deepEqual(viaWorkers.report, sync.report);
+  assert.deepEqual(compressToTarget(bytes, target).report, sync.report);
+  assert.deepEqual((await compressToTargetAsync(bytes, target, { workers: 2 })).report, sync.report);
+  // Grayscale skips lossless: step 1 is gray Flate or JPEG, and counted.
+  r = pdf.saveToTarget(lossless.length, { grayscale: true });
+  assert.equal(r.step, 1);
+  assert.equal(r.report.imagesConsidered, 1);
+});

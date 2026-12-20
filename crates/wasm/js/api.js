@@ -570,6 +570,11 @@ export class Drawing {
   }
 }
 
+/** A `SaveReport` from the engine's eight counts, in field order (D212). */
+function saveReport([imagesConsidered, imagesJpeg, imagesPalette, imagesLossless, imagesBilevel, fontsEmbedded, fontsSubset, streamsTrimmed]) {
+  return { imagesConsidered, imagesJpeg, imagesPalette, imagesLossless, imagesBilevel, fontsEmbedded, fontsSubset, streamsTrimmed };
+}
+
 export class Pdf {
   #raw;
   /** Renders so far: a `renderPageView` result is valid while unchanged. */
@@ -1630,6 +1635,17 @@ export class Pdf {
   get warnings() { const r = this.#live(); return JSON.parse(r.warningsJson()); }
 
   /**
+   * What the most recent successful `save`, `saveTo` or `saveAsync` of this
+   * Pdf wrote (D212): counts of images re-encoded, fonts and trimmed
+   * streams. `null` before any save; a save that throws leaves it as it was.
+   */
+  get lastSaveReport() {
+    const r = this.#live();
+    const a = r.lastSaveReport();
+    return a ? saveReport(a) : null;
+  }
+
+  /**
    * Serialise to a fresh Uint8Array. The engine reports the exact size
    * first, so the result is allocated once and filled in place (#53).
    */
@@ -1704,9 +1720,10 @@ export class Pdf {
    * Save with the gentlest compress settings whose output fits `target`
    * bytes (#109, D141): lossless compress, then lossy steps from gentle to
    * strong (see `targetLadder()`), bisected, at most four saves of this
-   * document. Returns `{ bytes, fit, step, tries }`: the gentlest
+   * document. Returns `{ bytes, fit, step, tries, report }`: the gentlest
    * output that fits, or the smallest when none does (`fit` false); `step`
-   * 0 is lossless, `n` is `targetLadder()[n - 1]`. Options: `grayscale`
+   * 0 is lossless, `n` is `targetLadder()[n - 1]`; `report` is what that
+   * output's save wrote (`lastSaveReport`, D212). Options: `grayscale`
    * (every try converts images to gray, and lossless is skipped), and
    * `xref`, `subsetFonts`, `trimVectors`, `level`, `recompressFlate` and
    * `encrypt` for every try.
@@ -1714,7 +1731,10 @@ export class Pdf {
   saveToTarget(target, opts) {
     this.#live();
     const plan = targetPlan(target, opts, TARGET_KEYS);
-    return drive(fitSteps(target, plan.grayscale), (step) => this.save(plan.options(step)));
+    return drive(fitSteps(target, plan.grayscale), (step) => {
+      const bytes = this.save(plan.options(step));
+      return { bytes, report: this.lastSaveReport };
+    });
   }
 
   /** `saveToTarget` whose image work runs on a worker pool, as `saveAsync` (option `workers`). */
@@ -1722,7 +1742,10 @@ export class Pdf {
     this.#live();
     const { workers, ...rest } = opts ?? {};
     const plan = targetPlan(target, rest, TARGET_KEYS);
-    return driveAsync(fitSteps(target, plan.grayscale), (step) => this.saveAsync({ ...plan.options(step), workers }));
+    return driveAsync(fitSteps(target, plan.grayscale), async (step) => {
+      const bytes = await this.saveAsync({ ...plan.options(step), workers });
+      return { bytes, report: this.lastSaveReport };
+    });
   }
 
   // ---- Object API (#142, D143). Values are copies; see objects.js. ----
@@ -1865,7 +1888,8 @@ export function merge(inputs, opts) {
  * Options are open options plus `xref`, `images`, `subsetFonts`,
  * `trimVectors`, `level` (zlib level 1-9, default 6; D92) and
  * `recompressFlate` (default true; false keeps Flate streams as they are,
- * D93).
+ * D93). Returns `{ bytes, report, warnings }`; `report` is what the save
+ * wrote (D212).
  */
 export function compress(data, opts) {
   guard();
@@ -1875,7 +1899,8 @@ export function compress(data, opts) {
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
-    return { bytes: pdf.save(saveOpts), warnings: pdf.warnings };
+    const bytes = pdf.save(saveOpts);
+    return { bytes, report: pdf.lastSaveReport, warnings: pdf.warnings };
   } finally {
     pdf.free();
   }
@@ -1893,7 +1918,8 @@ export async function compressAsync(data, opts) {
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
-    return { bytes: await pdf.saveAsync({ ...saveOpts, workers }), warnings: pdf.warnings };
+    const bytes = await pdf.saveAsync({ ...saveOpts, workers });
+    return { bytes, report: pdf.lastSaveReport, warnings: pdf.warnings };
   } finally {
     pdf.free();
   }
@@ -1935,29 +1961,29 @@ function targetPlan(target, opts, keys) {
 }
 
 /**
- * The search, as a generator: yields the step to try, receives its bytes,
- * returns the result. Lossless (step 0) first unless `grayscale`, then the
- * lossy steps bisected. Mirrors the core's `target::fit`.
+ * The search, as a generator: yields the step to try, receives its
+ * `{ bytes, report }`, returns the result. Lossless (step 0) first unless
+ * `grayscale`, then the lossy steps bisected. Mirrors the core's `target::fit`.
  */
 function* fitSteps(target, grayscale) {
   let tries = 0, smallest, best;
-  const keep = (step, bytes) => { if (!smallest || bytes.length < smallest.bytes.length) smallest = { step, bytes }; };
+  const keep = (step, { bytes, report }) => { if (!smallest || bytes.length < smallest.bytes.length) smallest = { step, bytes, report }; };
   if (!grayscale) {
-    const bytes = yield 0;
+    const saved = yield 0;
     tries++;
-    if (bytes.length <= target) return { bytes, fit: true, step: 0, tries };
-    keep(0, bytes);
+    if (saved.bytes.length <= target) return { bytes: saved.bytes, fit: true, step: 0, tries, report: saved.report };
+    keep(0, saved);
   }
   let lo = 1, hi = targetLadder().length;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const bytes = yield mid;
+    const saved = yield mid;
     tries++;
-    if (bytes.length <= target) { best = { step: mid, bytes }; hi = mid - 1; }
-    else { keep(mid, bytes); lo = mid + 1; }
+    if (saved.bytes.length <= target) { best = { step: mid, bytes: saved.bytes, report: saved.report }; hi = mid - 1; }
+    else { keep(mid, saved); lo = mid + 1; }
   }
-  const { step, bytes } = best ?? smallest;
-  return { bytes, fit: !!best, step, tries };
+  const { step, bytes, report } = best ?? smallest;
+  return { bytes, fit: !!best, step, tries, report };
 }
 
 function drive(gen, save) {
@@ -1974,7 +2000,7 @@ async function driveAsync(gen, save) {
 
 /**
  * One-shot `saveToTarget`: open, save to fit `target` bytes, free.
- * Returns `{ bytes, fit, step, tries, warnings }`. Options are open
+ * Returns `{ bytes, fit, step, tries, report, warnings }`. Options are open
  * options plus `saveToTarget`'s.
  */
 export function compressToTarget(data, target, opts) {
