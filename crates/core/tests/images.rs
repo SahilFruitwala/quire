@@ -1882,6 +1882,47 @@ fn palette_data_of_a_flat_chart_is_deflated_hard() {
 }
 
 #[test]
+fn gray_flate_of_a_flat_chart_is_deflated_hard() {
+    // D214: an image the lossy pass writes as new Flate (here, converted to
+    // gray) is deflated as hard as compress can. Flat bars on white take
+    // 1,641 bytes at level 9 and 6,124 at level 6.
+    let (w, h) = (900usize, 500usize);
+    let mut px = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = x / 100;
+            let top = 440usize.saturating_sub(40 * bar + 60);
+            let c = if x % 100 < 70 && (top..440).contains(&y) {
+                [(30 * bar) as u8, 200 - (20 * bar) as u8, 90]
+            } else {
+                [255, 255, 255]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 900 /Height 500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let input = pdf(dict, &flate(&px), 450.0, 250.0, false);
+    let (_, doc) = save_lossy(
+        input,
+        ImageOptions {
+            grayscale: true,
+            min_palette_psnr: None,
+            ..ImageOptions::default()
+        },
+    );
+    let (d, s) = raw_stream(&doc);
+    assert_eq!(
+        d.get(b"ColorSpace").and_then(Object::as_name),
+        Some(&b"DeviceGray"[..])
+    );
+    assert_eq!(
+        d.get(b"Filter").and_then(Object::as_name),
+        Some(&b"FlateDecode"[..])
+    );
+    assert!(s.len() < 2500, "{} bytes", s.len());
+}
+
+#[test]
 fn palette_works_for_cmyk_and_on_workers() {
     // CMYK line art becomes Indexed over DeviceCMYK, exactly; the chart
     // JPEG over DeviceRGB. Workers give the same bytes.

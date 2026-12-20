@@ -1622,7 +1622,7 @@ fn run_inner(job: &Job) -> Option<Outcome> {
     let flate = |px: &[u8]| Outcome::Flate {
         w,
         h,
-        data: crate::flate::deflate_zlib(px),
+        data: crate::flate::deflate_zlib_best(px),
     };
     if p.lossless {
         return Some(flate(pixels));

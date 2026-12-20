@@ -3332,3 +3332,11 @@ Decided 2026-12-20. Reporting only: no save writes a different byte because of i
 - **Why:** the binary had grown past 2.5 MiB before D210–D212 (2,626,672 bytes, binaryen 133), and the owner accepted the larger size for the features. D212 counted two identical programs merged into one as two, so the report did not match the file.
 - **Not changed:** every byte of output; only the report's font counts with `compress` and the size gate.
 - **Tests:** `save_report.rs::duplicate_font_programs_merged_by_compress_count_once`: two fonts with identical program streams count 2 on a plain save and 1 with `compress`.
+
+## D214 — New Flate images deflated at the best level
+
+- **What:** an image the lossy pass writes as new Flate (`Outcome::Flate`: converted to gray, resampled, or `lossless`) is deflated with `flate::deflate_zlib_best` instead of level 6, as D211 did for palette indices. The D210 estimate of an unfiltered image's size stays at level 6: it stands in for what a plain save writes at the default `compress_level`.
+- **Why:** flat graphics deflate far better at level 9. Scratch measurements with `grayscale`: a flat chart 8,080 to 3,606 bytes; the same chart unfiltered 7,126 to 3,707 (it had become a JPEG, now it stays exact and smaller); a screenshot 136,223 to 129,100. A 25 MB scan grew 291 bytes (229,545 to 229,836).
+- **Cost:** time on large images converted to gray: 45 to 92 ms on the screenshot, 105 to 132 ms on a scan. Photos and scans that become JPEG or 1-bit are unchanged.
+- **Tests:** `images.rs::gray_flate_of_a_flat_chart_is_deflated_hard`: 1,641 bytes, 6,124 without the change.
+- **Not run:** corpus gates and `check:perf`.
