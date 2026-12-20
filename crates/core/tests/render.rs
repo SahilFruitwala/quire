@@ -2954,6 +2954,110 @@ fn soft_mask_transfer_functions() {
     }
 }
 
+/// Four fills through soft masks that draw one group the same way and
+/// differ in `/BC` or `/TR` (D207): with the group, the matrix and the area
+/// the same, the group is drawn once and each mask applies its own `/TR` to
+/// the levels. `groups` gives each mask's group object (5–8 are copies of
+/// one group, 9 and 10 two transfer functions).
+fn shared_group_doc(groups: [u32; 4]) -> Document {
+    let [g0, g1, g2, g3] = groups.map(|g| format!("{g} 0 R"));
+    let group = |_: u32| {
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceGray>>",
+            "0.1 g 0 0 25 50 re f 0.4 g 25 0 25 50 re f 0.7 g 50 0 25 50 re f 1 g 75 0 25 50 re f \
+             0.55 g 10.3 5.2 30.7 20.1 re f 0.3 g 60.5 30.25 20.5 10.5 re f",
+        )
+    };
+    let extra = [
+        group(5),
+        group(6),
+        group(7),
+        group(8),
+        stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1]",
+            "{ 0.5 gt { 1 } { 0 } ifelse }",
+        ),
+        "<</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 2>>".to_string(),
+    ];
+    let res = format!(
+        "/Resources <</ExtGState <<\
+         /A <</SMask <</S /Luminosity /G {g0} /TR 9 0 R>>>> \
+         /B <</SMask <</S /Luminosity /G {g1} /TR 10 0 R>>>> \
+         /C <</SMask <</S /Luminosity /G {g2}>>>> \
+         /D <</SMask <</S /Luminosity /G {g3} /TR <</FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1>> >>>> \
+         >>>>"
+    );
+    doc(
+        &res,
+        "/A gs 1 0 0 rg 0 0 100 50 re f /B gs 0 0 1 rg 0 0 100 50 re f \
+         /C gs 0 0.6 0 rg 0 0 100 50 re f /D gs 0.9 0.9 0 rg 0 0 100 50 re f \
+         /A gs 0.3 0.3 0.3 rg 7.3 3.1 80.2 41.9 re f /B gs 1 0 1 rg 7.3 3.1 80.2 41.9 re f",
+        &extra,
+    )
+}
+
+#[test]
+fn soft_masks_sharing_a_group_draw_as_if_each_drew_its_own() {
+    for scale in [1.0, 2.3] {
+        let mut opts = RenderOptions::default();
+        opts.scale = scale;
+        let shared = shared_group_doc([5, 5, 5, 5])
+            .render_page(0, &opts)
+            .unwrap();
+        let own = shared_group_doc([5, 6, 7, 8])
+            .render_page(0, &opts)
+            .unwrap();
+        assert_eq!(shared.data, own.data, "scale {scale}");
+        // Not a blank page, and the transfer functions were told apart:
+        // the same four fills through one function don't look alike.
+        let white = shared.data.iter().filter(|&&v| v == 255).count();
+        assert!(white < shared.data.len() / 2, "scale {scale}");
+        let mut seen: Vec<[u8; 4]> = (0..4)
+            .map(|i| px(&shared, (i * 25 + 12) as u32 * scale as u32, 40))
+            .collect();
+        seen.dedup();
+        assert!(seen.len() > 2, "scale {scale}: {seen:?}");
+    }
+}
+
+#[test]
+fn soft_masks_with_one_transfer_function_object_share_its_levels() {
+    // One `/TR` object used by masks of two different groups and the
+    // objects given twice: the same pixels as three separate functions.
+    let build = |tr: [&str; 3]| {
+        let g = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceGray>>",
+            "0.2 g 0 0 50 50 re f 0.8 g 50 0 50 50 re f",
+        );
+        let h = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group <</S /Transparency /CS /DeviceGray>>",
+            "0.6 g 0 0 50 50 re f 0.1 g 50 0 50 50 re f",
+        );
+        let f = || {
+            stream(
+                "/FunctionType 4 /Domain [0 1] /Range [0 1]",
+                "{ dup 0.5 gt { pop 1 } { 2 mul } ifelse }",
+            )
+        };
+        let extra = [g, h, f(), f(), f()];
+        let res = format!(
+            "/Resources <</ExtGState <</A <</SMask <</S /Luminosity /G 5 0 R /TR {}>>>> \
+             /B <</SMask <</S /Luminosity /G 6 0 R /TR {}>>>> \
+             /C <</SMask <</S /Luminosity /G 5 0 R /TR {}>>>>>>>>",
+            tr[0], tr[1], tr[2]
+        );
+        render(&doc(
+            &res,
+            "/A gs 1 0 0 rg 0 0 100 50 re f /B gs 0 0 1 rg 0 0 100 50 re f /C gs 0 1 0 rg 0 0 100 50 re f",
+            &extra,
+        ))
+    };
+    let one = build(["7 0 R", "7 0 R", "7 0 R"]);
+    let three = build(["7 0 R", "8 0 R", "9 0 R"]);
+    assert_eq!(one.data, three.data);
+    assert_ne!(px(&one, 25, 25), [255, 255, 255, 255]);
+}
+
 /// The graphics state's transfer functions (`/TR`, `/TR2`) are not applied
 /// (D196): they are an output device's adjustment, and MuPDF ignores them.
 #[test]

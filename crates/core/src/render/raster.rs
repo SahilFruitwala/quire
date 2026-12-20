@@ -269,9 +269,16 @@ fn dense_row(rule: FillRule, row: &[f64], cov: &mut [u8]) -> bool {
     fn walk(row: &[f64], cov: &mut [u8], level: impl Fn(f64) -> u8) -> bool {
         let mut sum = 0.0f64;
         let mut any = false;
+        // Coverage of the running sum (0 for a sum of 0). A cell no edge
+        // touched adds 0, so the sum, and the coverage with it, are the
+        // previous cell's: only the cells an edge touches are worked out
+        // (D208).
+        let mut v = 0u8;
         for (c, a) in cov.iter_mut().zip(row) {
-            sum += *a;
-            let v = level(sum);
+            if *a != 0.0 {
+                sum += *a;
+                v = level(sum);
+            }
             any |= v != 0;
             *c = v;
         }
@@ -624,6 +631,64 @@ mod tests {
 
     fn square(x: f64, y: f64, s: f64) -> Vec<P> {
         vec![(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
+    }
+
+    /// `dense_row` before D208: every cell added and worked out.
+    fn dense_row_every_cell(rule: FillRule, row: &[f64], cov: &mut [u8]) -> bool {
+        let (mut sum, mut any) = (0.0f64, false);
+        for (c, a) in cov.iter_mut().zip(row) {
+            sum += *a;
+            let v = coverage(rule, sum);
+            any |= v != 0;
+            *c = v;
+        }
+        any
+    }
+
+    /// Working out only the cells an edge touches gives every cell's
+    /// coverage, over rows of mostly empty cells, with negative zeros,
+    /// sums that return to 0, past 1 and 2, and NaN and infinity (D208).
+    #[test]
+    fn dense_row_skips_empty_cells_exactly() {
+        let mut x: u32 = 0x1357_9bdf;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e-300,
+            -1e-300,
+            0.3,
+            0.7,
+        ];
+        for round in 0..400 {
+            let n = (next() % 150) as usize + 1;
+            let row: Vec<f64> = (0..n)
+                .map(|_| match next() % 8 {
+                    0 => specials[(next() as usize) % specials.len()],
+                    1 => f64::from(next() % 2000) / 1000.0 - 1.0,
+                    _ => 0.0,
+                })
+                .collect();
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let (mut got, mut want) = (vec![9u8; n], vec![7u8; n]);
+                let a = dense_row(rule, &row, &mut got);
+                let b = dense_row_every_cell(rule, &row, &mut want);
+                assert_eq!((a, &got), (b, &want), "round {round} {row:?}");
+            }
+        }
     }
 
     /// Buffers kept from an earlier fill (wider, other rule, other

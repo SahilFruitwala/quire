@@ -318,6 +318,27 @@ impl Mask {
     }
 }
 
+/// How many bytes from the start of `s` are `v`, found eight at a time.
+pub(super) fn run_of(s: &[u8], v: u8) -> usize {
+    run_pairs(s, v, s, v)
+}
+
+/// How many bytes from the start of `a` are `x` while those of `b` are `y`
+/// (as many as `a` has, `b` having at least as many).
+fn run_pairs(a: &[u8], x: u8, b: &[u8], y: u8) -> usize {
+    let (px, py) = (u64::from_ne_bytes([x; 8]), u64::from_ne_bytes([y; 8]));
+    let mut n = 0usize;
+    for (&ca, &cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        if u64::from_ne_bytes(ca) != px || u64::from_ne_bytes(cb) != py {
+            break;
+        }
+        n = n.saturating_add(8);
+    }
+    let tail = a.get(n..).unwrap_or_default().iter();
+    let tail = tail.zip(b.get(n..).unwrap_or_default());
+    n.saturating_add(tail.take_while(|&(&p, &q)| p == x && q == y).count())
+}
+
 /// A colour and constant alpha ready to blend coverage rows with.
 struct Ink {
     src: [f32; 3],
@@ -419,10 +440,7 @@ impl Ink {
             };
             if c == 255 && i >= solid_span.0 && i < solid_span.1 {
                 let end = solid_span.1.min(n);
-                let run = cov
-                    .get(i..end)
-                    .and_then(|r| r.iter().position(|&v| v != 255))
-                    .unwrap_or(end.saturating_sub(i));
+                let run = cov.get(i..end).map_or(0, |r| run_of(r, 255));
                 let j = i.saturating_add(run);
                 if let Some(px) = px_all.get_mut(i..j) {
                     px.fill(self.solid);
@@ -439,12 +457,9 @@ impl Ink {
                 && let Some(&m) = under.first()
             {
                 let room = n.saturating_sub(i);
-                let run = under
-                    .iter()
-                    .zip(cov.get(i..).unwrap_or_default())
-                    .take(room)
-                    .position(|(&mv, &cv)| mv != m || cv != 255)
-                    .unwrap_or(room.min(under.len()).min(cov.len().saturating_sub(i)));
+                let from = cov.get(i..).unwrap_or_default();
+                let n = room.min(under.len()).min(from.len());
+                let run = run_pairs(under.get(..n).unwrap_or_default(), m, from, 255);
                 let j = i.saturating_add(run);
                 let a = f32::from(c) * scale * unit(m);
                 if a > 0.0
@@ -2522,6 +2537,101 @@ impl DrawDevice {
     }
 
     /// Intersect the clip with device-space polygons.
+    /// A clip that is one axis-aligned rectangle with other subpaths well
+    /// inside it (a hole punched in a rectangle, Skia's link clips): the
+    /// rectangle stays a rectangle and only a small window around the
+    /// holes becomes a mask, whose value beyond it is 1. Only when the
+    /// clip below is nothing or a plain rectangle. Returns whether it
+    /// pushed the clip.
+    fn clip_rect_with_holes(&mut self, polys: &[Vec<P>], rule: FillRule) -> bool {
+        if polys.len() < 2 {
+            return false;
+        }
+        let area = self.area();
+        for (i, poly) in polys.iter().enumerate() {
+            let Some(outer) = as_rect(std::slice::from_ref(poly)) else {
+                continue;
+            };
+            let others: Vec<Vec<P>> = polys
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, p)| p.clone())
+                .collect();
+            // The new rectangle: this one within the clip below.
+            let r = match self.clip() {
+                None => outer,
+                Some(Clip::Rect {
+                    r: p, base: None, ..
+                }) => [
+                    outer[0].max(p[0]),
+                    outer[1].max(p[1]),
+                    outer[2].min(p[2]),
+                    outer[3].min(p[3]),
+                ],
+                Some(_) => return false,
+            };
+            if !(r[2] > r[0] && r[3] > r[1]) {
+                return false;
+            }
+            // The pixels the holes touch, and one more for anti-aliasing.
+            let hb = bounds(&others, area);
+            let w = IRect::new(
+                hb.x0.saturating_sub(1),
+                hb.y0.saturating_sub(1),
+                hb.x1.saturating_add(1),
+                hb.y1.saturating_add(1),
+            )
+            .intersect(&self.win);
+            // Every pixel of the window must lie wholly inside the
+            // rectangle, where its coverage is 1 and the mask is the
+            // whole story.
+            let inside = |a: i32, lo: f64, hi: f64, b: i32| {
+                f64::from(a) >= lo.ceil() && f64::from(b) <= hi.floor()
+            };
+            if hb.is_empty()
+                || w.is_empty()
+                || !inside(w.x0, r[0], r[2], w.x1)
+                || !inside(w.y0, r[1], r[3], w.y1)
+            {
+                continue;
+            }
+            let reach = bounds(polys, area);
+            // Worth it only when the window is a good deal smaller.
+            if w.width().saturating_mul(w.height()).saturating_mul(2)
+                > reach.width().saturating_mul(reach.height())
+            {
+                continue;
+            }
+            let mut data = vec![0u8; w.width().saturating_mul(w.height())];
+            let ww = w.width();
+            fill_window(polys, rule, reach, w, &mut |y, x0, cov, _| {
+                let row =
+                    usize::try_from(i64::from(y).saturating_sub(i64::from(w.y0))).unwrap_or(0);
+                let col =
+                    usize::try_from(i64::from(x0).saturating_sub(i64::from(w.x0))).unwrap_or(0);
+                let start = row.saturating_mul(ww).saturating_add(col);
+                if let Some(dst) = data.get_mut(start..start.saturating_add(cov.len())) {
+                    dst.copy_from_slice(cov);
+                }
+            });
+            let pix = bounds(&[vec![(r[0], r[1]), (r[2], r[3])]], area);
+            self.clips.push(Some(Clip::Rect {
+                r,
+                pix,
+                base: Some(Rc::new(Mask {
+                    rect: w,
+                    data,
+                    outside: 255,
+                    reach: w,
+                })),
+            }));
+            self.refresh_clip();
+            return true;
+        }
+        false
+    }
+
     fn clip_polys(&mut self, mut polys: Vec<Vec<P>>, rule: FillRule) -> Result<()> {
         // A subpath of one or two points encloses nothing (its edges, if
         // any, cancel). Dropped, a rectangle followed by a stray `m` still
@@ -2552,6 +2662,9 @@ impl DrawDevice {
             self.refresh_clip();
             return Ok(());
         }
+        if self.clip_rect_with_holes(&polys, rule) {
+            return Ok(());
+        }
         let reach = bounds(&polys, self.area());
         // Values are kept only in the window.
         let rect = reach.intersect(&self.win);
@@ -2570,12 +2683,16 @@ impl DrawDevice {
             let Some(dst) = data.get_mut(start..start.saturating_add(cov.len())) else {
                 return;
             };
+            // The clip below, along this row: worked out once, so a plain
+            // rectangle costs nothing for the pixels well inside it.
+            if prev.is_none() {
+                dst.copy_from_slice(cov);
+                return;
+            }
+            let below = RowClip::new(prev, y);
             for (i, (d, c)) in dst.iter_mut().zip(cov).enumerate() {
                 let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                *d = match &prev {
-                    Some(m) => (f32::from(*c) * m.at(x, y) + 0.5) as u8,
-                    None => *c,
-                };
+                *d = (f32::from(*c) * below.at(x) + 0.5) as u8;
             }
         });
         self.mask_bytes = self.mask_bytes.saturating_add(size);
@@ -2752,6 +2869,35 @@ pub fn unpremultiply(data: &mut [u8]) {
 mod tests {
     use super::*;
 
+    /// `run_of` and `run_pairs` count what a byte-by-byte scan counts, for
+    /// every length, every place the run can end and unequal lengths (D207).
+    #[test]
+    fn runs_are_counted_as_a_scan_counts_them() {
+        let scan = |a: &[u8], x: u8, b: &[u8], y: u8| {
+            a.iter()
+                .zip(b)
+                .position(|(&p, &q)| p != x || q != y)
+                .unwrap_or(a.len().min(b.len()))
+        };
+        for len in 0..40usize {
+            for end in 0..=len {
+                let mut a = vec![7u8; len];
+                let mut b = vec![255u8; len + 3];
+                if end < len {
+                    a[end] = 8;
+                }
+                assert_eq!(run_of(&a, 7), scan(&a, 7, &a, 7), "{len} {end}");
+                assert_eq!(run_pairs(&a, 7, &b, 255), scan(&a, 7, &b, 255));
+                if end < len {
+                    a[end] = 7;
+                    b[end] = 0;
+                    assert_eq!(run_pairs(&a, 7, &b, 255), end, "{len} {end}");
+                }
+                assert_eq!(run_pairs(&a, 7, &b[..len], 254), 0, "{len}");
+            }
+        }
+    }
+
     /// An ink's blend of one pixel is what it was before D203, with the
     /// clamp, over every backdrop byte and many coverages.
     #[test]
@@ -2811,6 +2957,37 @@ mod tests {
         .unwrap();
         assert!(matches!(d.clip(), Some(Clip::Rect { base: None, .. })));
         assert_eq!(d.mask_bytes, 0);
+    }
+
+    /// A rectangle with a small hole in it (Skia's link clips) stays a
+    /// rectangle with a small mask around the hole, and gives the coverage
+    /// of the whole shape: 0 in the hole, a part where its edge cuts a
+    /// pixel, 1 elsewhere in the rectangle, 0 outside it.
+    #[test]
+    fn a_rectangle_with_a_hole_gets_a_small_mask() {
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut d = DrawDevice::new(100, 100, id, [1.0; 4], usize::MAX).unwrap();
+        let outer = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![(x1, y0), (x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+        };
+        // The clip below: a plain rectangle.
+        d.clip_polys(vec![outer(5.0, 5.0, 95.0, 95.0)], FillRule::EvenOdd)
+            .unwrap();
+        d.clip_polys(
+            vec![outer(5.0, 5.0, 95.0, 95.0), outer(40.5, 40.0, 50.0, 50.0)],
+            FillRule::EvenOdd,
+        )
+        .unwrap();
+        let Some(Clip::Rect { base: Some(m), .. }) = d.clip() else {
+            panic!("not a rectangle with a mask: {:?}", d.clip());
+        };
+        assert!(m.data.len() < 400, "{} bytes", m.data.len());
+        assert_eq!(d.mask_bytes, 0);
+        let c = d.clip().unwrap();
+        assert!(c.at(45, 45) < 0.01);
+        assert!((c.at(40, 45) - 0.5).abs() < 0.01, "{}", c.at(40, 45));
+        assert!(c.at(39, 45) > 0.99 && c.at(10, 10) > 0.99 && c.at(90, 90) > 0.99);
+        assert!(c.at(2, 2) < 0.01 && c.at(97, 50) < 0.01);
     }
 
     /// A small deterministic generator.

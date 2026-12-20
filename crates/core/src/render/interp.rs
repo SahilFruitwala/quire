@@ -217,9 +217,73 @@ fn same_mask(a: Option<&Rc<Soft>>, b: Option<&Rc<Soft>>) -> bool {
 
 /// Soft masks drawn, by mask dictionary and CTM (#121): documents set the
 /// same one again and again, and use few. A list keeps the WASM small.
-type MaskCache = Vec<((ObjId, [u64; 6]), Option<Rc<Soft>>)>;
+type MaskCache = Vec<(MaskKey, Option<Rc<Soft>>)>;
+/// The mask's object, its CTM, and for a mask given directly (not as an
+/// object) the dictionary: the same group with another `/TR` or `/BC` is
+/// another mask (D207).
+type MaskKey = (ObjId, [u64; 6], Option<Object>);
 /// Soft masks kept at once; the list empties when full.
 const MAX_CACHED_MASKS: usize = 32;
+
+/// What drawing a soft mask works from, kept so that another mask with the
+/// same group, matrix and area, or the same `/TR`, doesn't repeat it (D207).
+#[derive(Default)]
+struct Planes {
+    /// The levels a group draws to before `/TR`, by everything that decides
+    /// them: the group, the matrices, the area, the backdrop and the forms
+    /// being run.
+    levels: Vec<(LevelKey, Rc<Levels>)>,
+    /// Transfer functions, by object.
+    trs: Vec<(ObjId, Rc<RefCell<Transfer>>)>,
+}
+
+/// Planes kept at once, and the largest worth keeping, in pixels.
+const MAX_PLANES: usize = 4;
+const MAX_PLANE: usize = 1 << 20;
+
+#[derive(PartialEq)]
+struct LevelKey {
+    group: ObjId,
+    ctm: [u64; 6],
+    base: [u64; 6],
+    area: [i32; 4],
+    window: [i32; 4],
+    luminosity: bool,
+    background: [u64; 4],
+    depth: usize,
+    active: Vec<ObjId>,
+}
+
+/// A group's levels over `width × height` pixels, before `/TR`.
+struct Levels {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+/// A soft mask's transfer function `/TR` over the 256 levels, worked out
+/// for a level when it is first met: a mask is mostly a few levels.
+struct Transfer {
+    f: Function,
+    table: [u16; 256],
+}
+
+impl Transfer {
+    fn level(&mut self, v: u8) -> u8 {
+        let t = self.table.get(usize::from(v)).copied().unwrap_or(u16::MAX);
+        if let Ok(t) = u8::try_from(t) {
+            return t;
+        }
+        let mut out = Vec::new();
+        self.f.eval(&[f64::from(v) / 255.0], &mut out);
+        let y = out.first().copied().unwrap_or(f64::from(v) / 255.0);
+        let y = (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        if let Some(t) = self.table.get_mut(usize::from(v)) {
+            *t = u16::from(y);
+        }
+        y
+    }
+}
 
 /// A device that draws nothing and keeps the shape of the fills and
 /// stencil masks painted onto it, in page space (D185).
@@ -352,6 +416,7 @@ pub(crate) fn run_page(
         sub_fonts,
         codecs,
         masks: Vec::new(),
+        planes: Planes::default(),
         soft: None,
         oc: OptionalContent::of(doc).map(Rc::new),
         hidden: 0,
@@ -517,6 +582,8 @@ struct Interp<'a> {
     codecs: &'a crate::codecs::Codecs,
     /// Soft masks set so far (#121).
     masks: MaskCache,
+    /// What soft masks share (D207).
+    planes: Planes,
     /// The soft mask the device masks with now.
     soft: Option<Rc<Soft>>,
     /// The document's optional content (D95); `None` shows everything.
@@ -1495,6 +1562,7 @@ impl Interp<'_> {
                 sub_fonts: self.sub_fonts,
                 codecs: self.codecs,
                 masks: Vec::new(),
+                planes: Planes::default(),
                 soft: None,
                 oc: self.oc.clone(),
                 hidden: 0,
@@ -1612,6 +1680,7 @@ impl Interp<'_> {
                         sub_fonts: self.sub_fonts,
                         codecs: self.codecs,
                         masks: Vec::new(),
+                        planes: Planes::default(),
                         soft: None,
                         oc: self.oc.clone(),
                         hidden: 0,
@@ -1703,12 +1772,18 @@ impl Interp<'_> {
     fn soft_mask(&mut self, sm: &Object, ctm: &Matrix, depth: usize) -> Option<Rc<Soft>> {
         let d = dict_of(self.doc, Some(sm))?;
         let g = d.get(b"G")?;
-        let key = sm
-            .as_ref_id()
-            .or_else(|| g.as_ref_id())
-            .map(|id| (id, ctm.map(f64::to_bits)));
+        let key = sm.as_ref_id().or_else(|| g.as_ref_id()).map(|id| {
+            (
+                id,
+                ctm.map(f64::to_bits),
+                sm.as_ref_id().map_or_else(|| Some(sm.clone()), |_| None),
+            )
+        });
         let clip = self.dev.device_area();
-        if let Some((_, m)) = key.and_then(|k| self.masks.iter().find(|(c, _)| *c == k)) {
+        if let Some((_, m)) = key
+            .as_ref()
+            .and_then(|k| self.masks.iter().find(|(c, _)| c == k))
+        {
             if let (Some(s), Some(c)) = (m, clip) {
                 s.reach.set(Some(s.reach.get().map_or(c, |r| join(r, c))));
             }
@@ -1836,6 +1911,25 @@ impl Interp<'_> {
         true
     }
 
+    /// The transfer function `o`, as one table for every use of an object.
+    fn transfer(&mut self, o: &Object) -> Option<Rc<RefCell<Transfer>>> {
+        let id = o.as_ref_id();
+        if let Some((_, t)) = id.and_then(|id| self.planes.trs.iter().find(|(c, _)| *c == id)) {
+            return Some(Rc::clone(t));
+        }
+        let t = Rc::new(RefCell::new(Transfer {
+            f: Function::parse(self.doc, o)?,
+            table: [u16::MAX; 256],
+        }));
+        if let Some(id) = id {
+            if self.planes.trs.len() >= MAX_PLANES * 4 {
+                self.planes.trs.clear();
+            }
+            self.planes.trs.push((id, Rc::clone(&t)));
+        }
+        Some(t)
+    }
+
     /// Draw soft mask `d`'s group `g` into a canvas of its own: over the
     /// backdrop colour `/BC` for a luminosity mask, over nothing for an
     /// alpha mask; then take each pixel's luminosity or alpha, through the
@@ -1871,37 +1965,26 @@ impl Interp<'_> {
             _ if luminosity => [0.0, 0.0, 0.0, 1.0],
             _ => [0.0; 4],
         };
-        // The transfer function as a table over the 256 levels.
+        // The transfer function, worked out for the levels the mask has.
         let tr = d
             .get(b"TR")
             .filter(|o| {
                 doc.resolve(o).ok().and_then(Object::as_name) != Some(b"Identity".as_slice())
             })
-            .and_then(|o| Function::parse(doc, o));
-        let mut out = Vec::new();
-        let table: Vec<u8> = (0..=255u8)
-            .map(|v| match &tr {
-                Some(f) => {
-                    f.eval(&[f64::from(v) / 255.0], &mut out);
-                    let y = out.first().copied().unwrap_or(f64::from(v) / 255.0);
-                    (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                }
-                None => v,
-            })
-            .collect();
-        let level = |px: [u8; 4]| {
-            let v = if luminosity {
+            .and_then(|o| self.transfer(o));
+        let through = |v: u8| tr.as_ref().map_or(v, |t| t.borrow_mut().level(v));
+        let raw_level = |px: [u8; 4]| {
+            if luminosity {
                 // Opaque over the backdrop, so premultiplied is straight.
                 let [r, g, b, _] = px.map(f32::from);
                 (0.3 * r + 0.59 * g + 0.11 * b + 0.5) as u8
             } else {
                 px[3]
-            };
-            table.get(usize::from(v)).copied().unwrap_or(v)
+            }
         };
         // The group draws nothing outside its BBox, so there the mask is
         // the backdrop's level: draw only the BBox (D89).
-        let outside = level(DrawDevice::backdrop(background));
+        let outside = through(raw_level(DrawDevice::backdrop(background)));
         // The clip can only narrow while the mask is in force, so the mask
         // is needed only inside it: draw just that area. Asked for `want`,
         // draw that, though the clip now may be narrower: it is kept for
@@ -1957,54 +2040,109 @@ impl Interp<'_> {
                     .with_outside(outside),
             );
         }
-        let mut sub = DrawDevice::with_window(
-            page,
-            win,
-            shifted,
-            background,
-            self.dev.spare_bytes(),
-            Vec::new(),
-        )
-        .ok()?;
-        {
-            let mut it = Interp {
-                doc,
-                dev: &mut sub,
-                active: self.active.clone(),
-                fonts: std::mem::take(&mut self.fonts),
-                sub_fonts: self.sub_fonts,
-                codecs: self.codecs,
-                masks: Vec::new(),
-                soft: None,
-                oc: self.oc.clone(),
-                hidden: 0,
-                marked: Vec::new(),
-                knockouts: 0,
-            };
-            let r = it.form(g, None, &GState::new(*ctm), depth);
-            self.fonts = std::mem::take(&mut it.fonts);
-            r.ok()?;
-        }
-        let mut data = Vec::new();
-        data.try_reserve_exact(sub.data.len() / 4).ok()?;
-        // A mask is mostly runs of one pixel: its level is worked out once
-        // per run (D203).
-        let mut prev: Option<([u8; 4], u8)> = None;
-        data.extend(sub.data.as_chunks::<4>().0.iter().map(|px| match prev {
-            Some((p, v)) if p == *px => v,
-            _ => {
-                let v = level(*px);
-                prev = Some((*px, v));
-                v
+        // The group's levels: the same group drawn the same way before is
+        // not drawn again, whatever its `/TR` (D207).
+        let bits = |m: &Matrix| m.map(f64::to_bits);
+        let key = g.as_ref_id().map(|group| {
+            let mut active: Vec<ObjId> = self.active.iter().copied().collect();
+            active.sort_unstable();
+            LevelKey {
+                group,
+                ctm: bits(ctm),
+                base: bits(&shifted),
+                area: [i(x0), i(y0), i(mw), i(mh)],
+                window: [win.x0, win.y0, win.x1, win.y1],
+                luminosity,
+                background: background.map(f64::to_bits),
+                depth,
+                active,
             }
-        }));
+        });
+        let hit = key.as_ref().and_then(|k| {
+            let (_, l) = self.planes.levels.iter().find(|(c, _)| c == k)?;
+            Some(Rc::clone(l))
+        });
+        let levels = match hit {
+            Some(l) => l,
+            None => {
+                let mut sub = DrawDevice::with_window(
+                    page,
+                    win,
+                    shifted,
+                    background,
+                    self.dev.spare_bytes(),
+                    Vec::new(),
+                )
+                .ok()?;
+                {
+                    let mut it = Interp {
+                        doc,
+                        dev: &mut sub,
+                        active: self.active.clone(),
+                        fonts: std::mem::take(&mut self.fonts),
+                        sub_fonts: self.sub_fonts,
+                        codecs: self.codecs,
+                        masks: Vec::new(),
+                        planes: Planes::default(),
+                        soft: None,
+                        oc: self.oc.clone(),
+                        hidden: 0,
+                        marked: Vec::new(),
+                        knockouts: 0,
+                    };
+                    let r = it.form(g, None, &GState::new(*ctm), depth);
+                    self.fonts = std::mem::take(&mut it.fonts);
+                    r.ok()?;
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(sub.data.len() / 4).ok()?;
+                // A mask is mostly runs of one pixel: its level is worked
+                // out once per run (D203).
+                let px = sub.data.as_chunks::<4>().0;
+                let mut i = 0;
+                while let Some(rest) = px.get(i..).filter(|r| !r.is_empty()) {
+                    let p = rest.first().copied().unwrap_or_default();
+                    let run = rest.iter().position(|q| *q != p).unwrap_or(rest.len());
+                    data.resize(data.len().saturating_add(run), raw_level(p));
+                    i = i.saturating_add(run);
+                }
+                let l = Rc::new(Levels {
+                    width: sub.width,
+                    height: sub.height,
+                    data,
+                });
+                if let Some(k) = key
+                    && l.data.len() <= MAX_PLANE
+                {
+                    if self.planes.levels.len() >= MAX_PLANES {
+                        self.planes.levels.remove(0);
+                    }
+                    self.planes.levels.push((k, Rc::clone(&l)));
+                }
+                l
+            }
+        };
+        let mut data = Vec::new();
+        data.try_reserve_exact(levels.data.len()).ok()?;
+        match &tr {
+            None => data.extend_from_slice(&levels.data),
+            Some(_) => {
+                let mut i = 0;
+                while let Some(rest) = levels.data.get(i..).filter(|r| !r.is_empty()) {
+                    let v = rest.first().copied().unwrap_or_default();
+                    let run = super::draw::run_of(rest, v);
+                    data.resize(data.len().saturating_add(run), through(v));
+                    i = i.saturating_add(run);
+                }
+            }
+        }
         let u = |v: i32| u32::try_from(v).unwrap_or(0);
         Some(
             Mask::new(
                 x0.saturating_add(u(win.x0)),
                 y0.saturating_add(u(win.y0)),
-                sub.width,
-                sub.height,
+                levels.width,
+                levels.height,
                 data,
             )
             .with_reach(x0, y0, mw, mh)

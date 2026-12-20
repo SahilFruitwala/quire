@@ -3183,3 +3183,71 @@ Decided 2026-12-20. Clean-room: MuPDF was run as a black box on the files named;
   - **What would change it:** a faster Flate setting for object streams (a different output size, not done), or not keeping annotations and structure (features MuPDF's graft doesn't have). Neither is a speed-up of the same output.
 - **`xref-compressed-in-compressed.pdf` (29 pages, MuPDF 30).** A test file from qpdf's suite, damaged on purpose: its `/Kids` array lists page object 13 twice (where object 53 should be), and an xref entry points into an object stream that is itself inside one. Quire reads the page tree depth-first with a set of visited nodes (`pagetree.rs`, `walk_from`), so the second `13 0 R` is skipped with a `broken-page-tree` warning ("page tree node reached twice; skipped") and 29 pages are read, "Potato 0" to "Potato 26", then 28 and 29. MuPDF's 30 are the same pages plus page 7 shown again as page 28 and an empty page 15 (its repair of the xref). Neither shows "Potato 27", whose page object is no longer in the tree. Showing a repeated page again would give 30, as MuPDF and qpdf do (qpdf copies the page object), but every save, split and reorder in Quire assumes each page object occurs once (D56: an order must be a permutation), so it needs the page copied when the document is opened, not a list with a repeat. That changes how pages are identified everywhere; not done.
 - **Zero-size text, `VerticalText.pdf`, `PatternTextInsideText.pdf`:** see D204. In none of them is what Quire reads wrong.
+
+## D207 — Rendering: a soft mask's group drawn once for each way it is drawn, `/TR` worked out for the levels a mask has, eight bytes at a time through runs; direct soft-mask dictionaries are told apart by their contents
+Decided 2026-12-20. Amends D203. Clean-room: MuPDF was not read; the profiles are of Quire only (callgrind and wall time, native release).
+- **Why:** D203 left `transparency-smask-tr` at 1.3–1.4× MuPDF and named three costs: the group drawn again for each mask, the 256-point `/TR` for each mask, and the work per pixel. Callgrind at 150 dpi (16.4 million instructions) put 14% in the pass that turns the group's pixels into levels (13 instructions a pixel), 4% in two loops that find the end of a run of full coverage, and 27% and 39% in the fill's coverage and the blend, which are D203's and are not touched.
+- **Changes** (output unchanged, see below):
+  - **Levels kept by what decides them** (`Planes::levels`): the levels a group draws to (before `/TR`) are kept for the last four masks of at most 1 Mpixel, by the group object, the CTM, the device matrix and area, the window, luminosity or alpha, `/BC`, the depth and the forms being run. Another mask with every one of those the same takes the levels and its own `/TR`; nothing is drawn. The key is the whole of what the drawing reads, compared bit for bit, so a hit is the pixels the drawing would have made.
+  - **`/TR` as a table filled as levels are met** (`Transfer`): the 256-point evaluation of a PostScript or exponential function for every mask was the same for one function and wasted on a mask of two levels. The first use of a level evaluates it, with the old formula; a `/TR` that is an object is kept by object (`Planes::trs`), so masks that share one share its table.
+  - **Eight bytes at a time** (`run_of`, `run_pairs`): the end of a run of coverage 255, and of a run of coverage 255 under one mask value, are found by comparing eight bytes at once, then the tail one by one. The group's pixels become levels a run at a time (a run of equal pixels is found and its level written with `resize`), where it was a `map` with a memo that LLVM could not unroll.
+  - **Fix: two direct soft-mask dictionaries with one `/G` were one mask.** The cache of masks (D162's, `MaskCache`) was keyed by the soft mask's object, or the group's when the mask is written directly in the ExtGState, and by the CTM: so `/S1 << /SMask << /S /Luminosity /G 5 0 R /TR … >> >>` and `/S2 << /SMask << /S /Luminosity /G 5 0 R /BC … >> >>` used the first one's mask for both. A direct mask is now keyed by its dictionary (compared as a value), which includes `/TR`, `/BC` and `/S`. Output changes only for such pages, to what the two dictionaries say (`soft_masks_sharing_a_group_draw_as_if_each_drew_its_own` fails without it, on the commit before this one).
+- **What does not share:** `transparency-smask-tr`'s four masks are one form drawn under four CTMs, 100 points apart. At 72 dpi that is 100 pixels; at 150 dpi 208.33, so the edges of the group's rectangles fall on different fractions of a pixel and the four masks have different anti-aliased edges. Their pixels are not a shift of one another, and at 72 dpi a shift is not exact in general either (`x + 100 − 99` and `x + 200 − 199` round differently for most `x`), so the mask is not shared across CTMs. D203's remark that the four masks could share one drawing was wrong for this file; the gain here is from the work per pixel.
+- **Not changed:** the arithmetic of the group, the levels (`0.3 r + 0.59 g + 0.11 b`, the same cast) and the transfer (the same expression), and everything else of D203.
+- **Measured** (native release, `render_bench`, median of 400 after open; callgrind instructions of the whole run, open included):
+
+  | | before | after |
+  |---|---|---|
+  | `smask-tr` 150 dpi | 0.85 ms, 16.35 M instr | 0.68 ms, 12.33 M |
+  | `smask-tr` 72 dpi | 0.31 ms, 5.90 M | 0.24 ms, 4.49 M |
+
+  A shared, loaded machine: the times are relative, and the instruction counts are the steadier figure.
+- **Identical output:** hashes of the pixels of pages 1–3 at scales 0.5, 1 and 2.0833 of the 50 PDFs in the repository, base build against this one: 233 of 233 the same.
+- **Tests:** `soft_masks_sharing_a_group_draw_as_if_each_drew_its_own` (four fills through masks of one group, with and without `/TR`, `/TR` of two kinds, and a direct `/TR` dictionary, against the same page with a copy of the group for each mask, at scales 1 and 2.3; the first fails on the commit before this one); `soft_masks_with_one_transfer_function_object_share_its_levels` (one `/TR` object for masks of two groups, against three copies of it); `runs_are_counted_as_a_scan_counts_them` (`run_of` and `run_pairs` against a byte scan for every length and every end of the run).
+
+## D208 — Rendering: a dense coverage row works out only the cells an edge touches; `/TR` applied to a soft mask's levels a run at a time
+Decided 2026-12-20. Amends D203 and D207. Clean-room: MuPDF was not read; the profiles are of Quire only (callgrind and wall time, native release).
+- **Why:** after D207, `transparency-smask-tr` at 150 dpi (12.3 million instructions) was 36% in the rasteriser's `fill_with`. Its rectangles are narrower than 128 pixels (the group's two halves are 104), so they take the dense walk (`dense_row`), which added every cell of a row to the running sum and worked out its coverage (`abs`, `min`, a multiply, an add, a cast): about 10 instructions for each cell, nearly all of them cells no edge touches. The pass that put `/TR` through a mask's levels was 7%, a lookup and a compare for each pixel.
+- **Changes** (output unchanged, see below):
+  - **`dense_row`** keeps the coverage of the last cell worked out and works out a new one only where the cell holds something (`!= 0.0`). A cell that holds 0 adds 0 to the sum, so its coverage is the previous cell's, whatever the rule, for a sum that is 0, negative zero, past 1 or 2, NaN or infinite. The same for every narrow fill: glyphs, thin rules, small shapes.
+  - **`/TR` through the levels a run at a time** (`run_of`, D207): a run of one level is one lookup and one `resize`.
+- **Not changed:** every value worked out, and its arithmetic.
+- **Measured** (native release, `render_bench`, median of 400 after open; callgrind instructions of the whole run, open included), against the commit before D207:
+
+  | | before D207 | D207 | this |
+  |---|---|---|---|
+  | `smask-tr` 150 dpi | 0.85 ms, 16.35 M instr | 0.68 ms, 12.33 M | 0.59 ms, 10.70 M |
+  | `smask-tr` 72 dpi | 0.30 ms, 5.90 M | 0.24 ms, 4.49 M | 0.20 ms, 3.85 M |
+
+  A shared, loaded machine: the times are relative.
+- **Measured in WASM** (Node 24, one process, medians of 301 of open and render, `renderPageView` against MuPDF.js 1.28.6 `toPixmap`, run one after the other in the same container; the page of `transparency-smask-tr.pdf`), time in ms and Quire ÷ MuPDF:
+
+  | | MuPDF | before D207 | after D208 |
+  |---|---|---|---|
+  | 72 dpi | 0.32 | 0.54 (1.7×) | 0.30 (**0.94×**) |
+  | 150 dpi | 0.87 | 1.47 (1.7×) | 0.91 (**1.04×**) |
+
+  The WASM bundle is 2,620,477 bytes before D207, 2,624,394 with it, and 2,625,041 with D208 and D209 together.
+- **Identical output:** hashes of the pixels of pages 1–3 at scales 0.5, 1 and 2.0833 of the 50 PDFs in the repository and a generated 60-page text file, base build against this one: 242 of 242 the same.
+- **Tests:** `dense_row_skips_empty_cells_exactly` (the old function kept as the reference, over 400 random rows of mostly empty cells with ±0, sums that return to 0, past 1 and 2, NaN and infinities, both rules).
+
+## D209 — Text extraction: the content walked as it is parsed, lines made from the characters that stay, spaces and characters made in one pass
+Decided 2026-12-20. Amends D202. Clean-room: MuPDF was timed as a black box (one process, interleaved where noted), not read; the profiles are of Quire only (callgrind, native release).
+- **Why:** D202 left tier-C `0000123` at 0.99× MuPDF and named the next cost: a page's text built from a `Vec<Raw>` (about 170 bytes a glyph, moved a dozen times) through several passes. Callgrind on a 60-page text file (`text-60`, the first 60 pages of the generated `text-500`; 1.47 billion instructions) put 16% in `memcpy` (callgrind counts each byte of a `rep movsb` as an instruction, so the share of time is smaller), from the characters of a page being copied by `dedupe`'s collect, grown a doubling at a time in each line (`build_lines`), and rebuilt with their spaces by `add_spaces`, which also cloned a glyph (and its `String`) for every space it added; and malloc and free for each operation's operands.
+- **Changes** (output unchanged, see below):
+  - **The content is walked as it is parsed** (`content.rs`, `OpStream`): `parse` is the same parser as a stream of operations (`parse_with` collects it), and the walks (`walk_page`, `walk_page_lenient`, and a form's content inside them) take each operation as it is read and lend it, keeping one operation's operand room for the next. The list of every operation of a page, and an allocation for each one's operands, are gone. `walk_ops`, which is given a list, takes it through the same walk (`OpSource`).
+  - **`dedupe` says which characters stay** (`dedupe_flags`) and `build_lines` leaves the others out as it makes lines: no list of the survivors is built.
+  - **Lines are made in two steps** (`build_lines`): where each line ends is found from the characters' spans alone (a line's measures, `Line::note`, and nothing else), then each line takes exactly its characters in one allocation of exactly their number, where it grew from 1 to 4, 8, 16… and copied them each time.
+  - **Spaces and characters in one pass** (`line_chars`): the synthetic space between two characters is made directly as the character it becomes, without cloning the glyph before it and without a second list of glyphs (`add_spaces` is gone); `split_chars` takes the glyph by reference. Whether a character is a space is worked out once, not once as the second of a pair and once as the first of the next.
+- **Not changed:** `Raw`, `dedupe`'s test, the order of anything, and every number worked out.
+- **Measured** (callgrind instructions of `text_page` on `text-60`, all pages, native: 1,469 → 1,411 M with the walk, → 1,290 M with the rest, −12%; WASM, Node 24, one process, medians of 11, `Pdf.open` then `pageText` of every page, `text-500.pdf`, base against this build; MuPDF.js 1.28.6 `toStructuredText().asText()` the same way, run after in the same container):
+
+  | | MuPDF | before | after |
+  |---|---|---|---|
+  | `text-500.pdf` | 466 ms | 345 ms (0.74×) | 279 ms (**0.60×**) |
+
+  Native wall time (median of 7, `text_page` on `text-500`): 283 → 261 ms. The container is shared: the times are relative, and changes under about 10% are noise.
+- **Not measured:** tier-C `0000123` (the D202 target) is not in this container (the tier-C corpus is a 1 GB download), so it is not known whether it is clearly under 1× now. What is known: it is a real-world file with several fonts and a different mix of operations, and the cost removed here is per operation and per character, which it has.
+- **Identical output:** hashes of every page's `to_json(true)` (every character's quad, origin, size, font, colour) and plain text, with and without `dedupe`, of the 50 PDFs in the repository and the generated text file, base build against this one: 94 of 94 the same.
+- **Tests:** `a_stream_of_operations_is_the_list` (the old parser kept as the reference; the list `parse` returns and the stream lent one operation at a time, on content with inline images, stray closers, operands left over, nested and unterminated operands, cut at every byte); `lines_made_without_the_list_are_the_lines_of_it` (the old `build_lines` kept; random characters in lines, accents, other directions, vertical, with and without `dedupe`; capacity exactly the length); `characters_made_in_one_pass_are_those_of_two` (the old `add_spaces` and `split_chars` kept; spaces, ligatures, combining marks, Arabic forms, `stands_in`, vertical; characters and glyph indexes equal).
+- **Not done:** the `String` for each glyph (`Raw::text`, 485,000 allocations in `text-60`), and the quad, origin and next of a glyph worked out in `font::show` with a text matrix that is re-concatenated for each glyph (its translation only changes, but reusing the linear part would change the sign of a zero in some inputs, so output could differ).
