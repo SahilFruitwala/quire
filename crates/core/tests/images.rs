@@ -810,9 +810,8 @@ fn grayscale_converts_ycck_decoded_rgb_indexed_and_unfiltered_images() {
         let (d, got) = gray_samples(&doc);
         assert!(is_device_gray(&d), "{extra}: {d:?}");
         assert!(mean_diff(&got, &want) < 4.0, "{extra}");
-        // The colour pass leaves them alone.
-        let (_, doc) = save_lossy(file, ImageOptions::default());
-        assert_eq!(decode_stream(&doc).1, data, "{extra}");
+        // The colour pass takes them too since D210: see
+        // `unfiltered_and_wrapped_samples_are_recompressed`.
     }
 }
 
@@ -2046,4 +2045,82 @@ fn save_to_target_keeps_the_gentlest_step_that_fits() {
         })
         .is_err()
     );
+}
+
+/// Hex digits of `data`, with the end-of-data marker.
+fn ascii_hex(data: &[u8]) -> Vec<u8> {
+    let mut hex: Vec<u8> = data
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect();
+    hex.push(b'>');
+    hex
+}
+
+/// Samples stored unfiltered or behind general filters other than plain
+/// Flate go through the colour pass like Flate samples (D210).
+#[test]
+fn unfiltered_and_wrapped_samples_are_recompressed() {
+    let px = photo(600, 400, 3);
+    let base = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    for (extra, data) in [
+        ("", px.clone()),
+        ("/Filter /ASCIIHexDecode", ascii_hex(&px)),
+        (
+            "/Filter [/ASCIIHexDecode /FlateDecode]",
+            ascii_hex(&flate(&px)),
+        ),
+    ] {
+        // 600 px over 2 in: 300 dpi, so 150 dpi halves it.
+        let input = pdf(&format!("{base} {extra}"), &data, 144.0, 96.0, false);
+        let before = render_gray(&Document::open(input.clone(), OpenOptions::default()).unwrap());
+        let (len, doc) = save_lossy(input, ImageOptions::default());
+        let (w, h, filter, _) = image_of(&doc);
+        assert_eq!(
+            (w, h, filter.as_slice()),
+            (300, 200, &b"DCTDecode"[..]),
+            "{extra}"
+        );
+        assert!(len * 4 < flate(&px).len(), "{extra}: {len}");
+        let diff = mean_diff(&before, &render_gray(&doc));
+        assert!(diff < 6.0, "{extra}: {diff}");
+    }
+}
+
+/// Unfiltered line art stays exact: its stored size says nothing, so it is
+/// judged by how well it deflates (D210).
+#[test]
+fn unfiltered_line_art_is_not_turned_into_jpeg() {
+    // Flat bars, as in a chart.
+    let px: Vec<u8> = (0..600 * 400 * 3)
+        .map(|i| match ((i / 3) % 600) / 75 {
+            0 | 4 => 255,
+            k => (k * 60 + (i % 3) * 20) as u8,
+        })
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let (_, doc) = save_lossy(pdf(dict, &px, 144.0, 96.0, false), ImageOptions::default());
+    let (w, _, filter, _) = image_of(&doc);
+    assert_ne!(filter, b"DCTDecode");
+    assert_eq!(w, 600);
+    assert_eq!(decode_stream(&doc).1, px);
+}
+
+/// An unfiltered gray scan becomes 1-bit G4, as a Flate one does (D210).
+#[test]
+fn bilevel_takes_unfiltered_and_wrapped_scans() {
+    let gray = scan(SCAN_W, SCAN_H, 1, 10, [0; 3]);
+    for (filter, data) in [
+        ("null", gray.clone()),
+        ("/ASCIIHexDecode", ascii_hex(&gray)),
+    ] {
+        let input = scan_pdf("/DeviceGray", &data, filter, 216.0);
+        let before = render_gray(&Document::open(input.clone(), OpenOptions::default()).unwrap());
+        let (len, doc) = save_lossy(input, bilevel(300));
+        let (d, _) = decode_stream(&doc);
+        assert!(is_g4_1bit(&d), "{filter}: {d:?}");
+        assert!(len * 10 < gray.len(), "{filter}: {len}");
+        let diff = mean_diff(&before, &render_gray(&doc));
+        assert!(diff < 2.0, "{filter}: {diff}");
+    }
 }

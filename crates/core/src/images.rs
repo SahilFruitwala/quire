@@ -664,14 +664,16 @@ pub(crate) fn prepare(
         None if gray => wrapped_jpeg(doc, d, raw, comps),
         _ => None,
     };
-    // ...and samples stored unfiltered or behind other general filters,
-    // read as Flate's are.
+    // ...and samples stored unfiltered or behind other general filters
+    // are read as Flate's are (D147 for gray, D210 for the colour and
+    // 1-bit passes).
+    let plain_flate = matches!(single_filter(d), Some(b"FlateDecode" | b"Fl"));
     let filter: &[u8] = match wrapped {
         Some(_) => b"DCTDecode",
         None => match single_filter(d) {
-            Some(f) if gray && general_filter(f) => b"FlateDecode",
+            Some(f) if general_filter(f) => b"FlateDecode",
             Some(f) => f,
-            None if gray && general_filters(doc, d) => b"FlateDecode",
+            None if general_filters(doc, d) => b"FlateDecode",
             None => return None,
         },
     };
@@ -746,9 +748,25 @@ pub(crate) fn prepare(
                 Some(_) => (w.checked_mul(bpc)?.checked_add(7)? / 8).checked_mul(h)?,
                 None => samples,
             };
+            // Unfiltered, ASCII-wrapped or LZW samples: their stored size
+            // says nothing about how well they compress, and lossless
+            // compress would write them as Flate anyway. Judge them by
+            // their Flate size, for line art and for what a new encoding
+            // must beat (D210). Gray conversion keeps D147's rule.
+            let stored = match gray || plain_flate {
+                true => raw.len(),
+                false => {
+                    let len = crate::flate::deflate_zlib(&data).len();
+                    px.keep_below = px.keep_below.min(len as f64);
+                    if let Some(sc) = px.scan.as_mut() {
+                        sc.keep_below = sc.keep_below.min(len as f64 * (1.0 - MIN_JPEG_SAVING));
+                    }
+                    len
+                }
+            };
             // Line art stays exact: kept, or with `gray` converted
             // losslessly at its own size.
-            let line_art = (raw.len() as f64) < MIN_FLATE_RATIO * unpacked as f64;
+            let line_art = (stored as f64) < MIN_FLATE_RATIO * unpacked as f64;
             if line_art && !gray {
                 if px.psnr > 0 && ix.is_none() {
                     // An exact palette or 1-bit (D135, D137), at its size.
