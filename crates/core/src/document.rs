@@ -29,6 +29,9 @@ use crate::pagetree::PageTree;
 use crate::parser::Parser;
 use crate::xref::{self, Xref, XrefEntry};
 
+/// Fonts kept between content walks (D202).
+const WALK_FONTS: usize = 512;
+
 /// Immutable; not mutable global state.
 static NULL: Object = Object::Null;
 
@@ -92,6 +95,10 @@ pub struct Document {
     /// Parsed `/ToUnicode` streams by object (#125); cleared with the page
     /// tree on every mutation.
     to_unicode: RefCell<BTreeMap<ObjId, Arc<crate::unicode::ToUnicode>>>,
+    /// Fonts loaded by content walks (text extraction, redaction) by font
+    /// object, so a font is read once per document, not once per page
+    /// (D202); cleared with the page tree on every mutation.
+    walk_fonts: RefCell<BTreeMap<ObjId, Arc<crate::font::Font>>>,
     /// Glyph → text of embedded TrueType programs, by font file (#125).
     glyph_text: RefCell<BTreeMap<ObjId, Arc<crate::unicode::GlyphText>>>,
     /// From [`OpenOptions::cid_maps`].
@@ -405,6 +412,7 @@ impl Document {
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
+            walk_fonts: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps.clone(),
             codecs: opts.codecs.clone(),
@@ -482,6 +490,7 @@ impl Document {
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
+            walk_fonts: RefCell::default(),
             glyph_text: RefCell::default(),
             cid_maps: opts.cid_maps,
             codecs: opts.codecs,
@@ -510,6 +519,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
+        self.walk_fonts.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
@@ -896,6 +906,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
+        self.walk_fonts.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
@@ -913,6 +924,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
+        self.walk_fonts.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
@@ -945,6 +957,7 @@ impl Document {
         self.page_tree = OnceCell::new();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
+        self.walk_fonts.get_mut().clear();
         self.glyph_text.get_mut().clear();
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
@@ -1178,6 +1191,21 @@ impl Document {
         let parsed = Arc::new(crate::unicode::ToUnicode::parse(&self.decoded(s).ok()?));
         self.to_unicode.borrow_mut().insert(id, Arc::clone(&parsed));
         Some(parsed)
+    }
+
+    /// The font a content walk loaded for object `id`, kept for the next
+    /// page (D202).
+    pub(crate) fn walk_font(&self, id: ObjId) -> Option<Arc<crate::font::Font>> {
+        self.walk_fonts.borrow().get(&id).cloned()
+    }
+
+    /// Keep `font` for later walks; at most [`WALK_FONTS`] of them.
+    pub(crate) fn keep_walk_font(&self, id: ObjId, font: &Arc<crate::font::Font>) {
+        let mut m = self.walk_fonts.borrow_mut();
+        if m.len() >= WALK_FONTS {
+            m.clear();
+        }
+        m.insert(id, Arc::clone(font));
     }
 
     /// The caller's CID → Unicode maps (#125, D107).

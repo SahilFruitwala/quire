@@ -6,42 +6,63 @@
 
 /// Indices of `keys` in ascending order, ties by index.
 ///
-/// A heapsort of our own: the standard sorts are several KB of WASM per
-/// element type, this is a few hundred bytes. O(n log n), and the index
-/// tie-break makes it stable.
+/// A stable merge sort of our own over (key, index) pairs (D202): the
+/// standard sorts are several KB of WASM per element type, this is a few
+/// hundred bytes. O(n log n), at most 2n extra pairs, and each merge is
+/// skipped when its two halves are already in order, so text in reading
+/// order (nearly sorted) costs little. It replaced a heapsort: the same
+/// order (the index tie-break makes it unique), about 4× fewer
+/// instructions on a page of 5,000 characters.
 pub(crate) fn order_of(keys: &[f64]) -> Vec<usize> {
-    let mut v: Vec<(f64, usize)> = keys.iter().copied().zip(0..).collect();
-    let less = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_lt();
-    let sift = |v: &mut [(f64, usize)], mut root: usize, end: usize| {
-        loop {
-            let child = root.saturating_mul(2).saturating_add(1);
-            let right = child.saturating_add(1);
-            let (Some(c), Some(r)) = (v.get(child), v.get(root)) else {
-                break;
-            };
-            if child >= end {
-                break;
+    /// Pairs sorted by insertion before merging.
+    const RUN: usize = 12;
+    fn less(a: &(f64, usize), b: &(f64, usize)) -> bool {
+        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_lt()
+    }
+    let mut src: Vec<(f64, usize)> = keys.iter().copied().zip(0..).collect();
+    for run in src.chunks_mut(RUN) {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 {
+                let prev = j.saturating_sub(1);
+                match (run.get(prev), run.get(j)) {
+                    (Some(a), Some(b)) if less(b, a) => run.swap(prev, j),
+                    _ => break,
+                }
+                j = prev;
             }
-            let (c, at) = match v.get(right) {
-                Some(rc) if right < end && less(c, rc) => (*rc, right),
-                _ => (*c, child),
-            };
-            if !less(r, &c) {
-                break;
-            }
-            v.swap(root, at);
-            root = at;
         }
-    };
-    let n = v.len();
-    for start in (0..n / 2).rev() {
-        sift(&mut v, start, n);
     }
-    for end in (1..n).rev() {
-        v.swap(0, end);
-        sift(&mut v, 0, end);
+    let n = src.len();
+    let mut dst: Vec<(f64, usize)> = Vec::with_capacity(n);
+    let mut width = RUN;
+    while width < n {
+        dst.clear();
+        for pair in src.chunks(width.saturating_mul(2)) {
+            let (l, r) = pair.split_at(width.min(pair.len()));
+            if let (Some(a), Some(b)) = (l.last(), r.first())
+                && less(b, a)
+            {
+                let (mut i, mut j) = (0usize, 0usize);
+                while let (Some(a), Some(b)) = (l.get(i), r.get(j)) {
+                    if less(b, a) {
+                        dst.push(*b);
+                        j = j.saturating_add(1);
+                    } else {
+                        dst.push(*a);
+                        i = i.saturating_add(1);
+                    }
+                }
+                dst.extend_from_slice(l.get(i..).unwrap_or_default());
+                dst.extend_from_slice(r.get(j..).unwrap_or_default());
+            } else {
+                dst.extend_from_slice(pair);
+            }
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width = width.saturating_mul(2);
     }
-    v.into_iter().map(|(_, i)| i).collect()
+    src.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Indices `0..n` in the order `less` gives, ties by index (so stable).
@@ -101,6 +122,41 @@ pub(crate) fn sort_by<T>(v: &mut Vec<T>, less: impl Fn(&T, &T) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_of_matches_a_reference_sort() {
+        let mut x: u32 = 0x1234_5678;
+        for n in [0usize, 1, 2, 3, 11, 12, 13, 24, 25, 100, 1000, 4097] {
+            let keys: Vec<f64> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    // Many ties, both zeros, a NaN and infinities.
+                    match x % 40 {
+                        0 => f64::NAN,
+                        1 => -0.0,
+                        2 => 0.0,
+                        3 => f64::INFINITY,
+                        4 => f64::NEG_INFINITY,
+                        v => f64::from(v) - 20.0,
+                    }
+                })
+                .collect();
+            let mut want: Vec<usize> = (0..n).collect();
+            want.sort_by(|a, b| keys[*a].total_cmp(&keys[*b]).then(a.cmp(b)));
+            assert_eq!(order_of(&keys), want, "n = {n}");
+            // Already sorted, and reversed.
+            let mut up = keys.clone();
+            up.sort_by(f64::total_cmp);
+            let want: Vec<usize> = (0..n).collect();
+            assert_eq!(order_of(&up), want);
+            let down: Vec<f64> = up.iter().rev().copied().collect();
+            let mut want: Vec<usize> = (0..n).collect();
+            want.sort_by(|a, b| down[*a].total_cmp(&down[*b]).then(a.cmp(b)));
+            assert_eq!(order_of(&down), want);
+        }
+    }
 
     #[test]
     fn sort_by_is_stable_and_sorted() {

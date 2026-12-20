@@ -1876,6 +1876,7 @@ impl RawPdf {
         transparent: bool,
         annotations: bool,
         region: Vec<u32>,
+        max_bytes: Option<u32>,
     ) -> Result<Vec<u32>, JsValue> {
         let o = render_options(
             scale,
@@ -1887,6 +1888,7 @@ impl RawPdf {
             transparent,
             annotations,
             &region,
+            max_bytes,
         )?;
         let mut px = self.pixels.borrow_mut();
         let l = self
@@ -1919,6 +1921,7 @@ impl RawPdf {
         transparent: bool,
         annotations: bool,
         region: Vec<u32>,
+        max_bytes: Option<u32>,
         kind: String,
         quality: u8,
     ) -> Result<Vec<u8>, JsValue> {
@@ -1938,6 +1941,7 @@ impl RawPdf {
             transparent,
             annotations,
             &region,
+            max_bytes,
         )?;
         // Drawn in the document's pixel buffer, which is handed back after
         // encoding, so the canvas is allocated once across renders.
@@ -3007,6 +3011,7 @@ fn render_options(
     transparent: bool,
     annotations: bool,
     region: &[u32],
+    max_bytes: Option<u32>,
 ) -> Result<RenderOptions, JsValue> {
     let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
     let mut o = RenderOptions::default();
@@ -3033,6 +3038,9 @@ fn render_options(
         [x, y, w, h] => Some([*x, *y, *w, *h]),
         _ => return Err(bad("region is [x, y, width, height]")),
     };
+    if let Some(m) = max_bytes {
+        o.max_bytes = m as usize;
+    }
     o.fonts = FONTS.with(|f| f.borrow().clone());
     o.codecs = codecs();
     Ok(o)

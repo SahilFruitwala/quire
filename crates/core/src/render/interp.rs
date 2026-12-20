@@ -1893,7 +1893,7 @@ impl Interp<'_> {
             let v = if luminosity {
                 // Opaque over the backdrop, so premultiplied is straight.
                 let [r, g, b, _] = px.map(f32::from);
-                (0.3 * r + 0.59 * g + 0.11 * b + 0.5).clamp(0.0, 255.0) as u8
+                (0.3 * r + 0.59 * g + 0.11 * b + 0.5) as u8
             } else {
                 px[3]
             };
@@ -1987,7 +1987,17 @@ impl Interp<'_> {
         }
         let mut data = Vec::new();
         data.try_reserve_exact(sub.data.len() / 4).ok()?;
-        data.extend(sub.data.as_chunks::<4>().0.iter().map(|px| level(*px)));
+        // A mask is mostly runs of one pixel: its level is worked out once
+        // per run (D203).
+        let mut prev: Option<([u8; 4], u8)> = None;
+        data.extend(sub.data.as_chunks::<4>().0.iter().map(|px| match prev {
+            Some((p, v)) if p == *px => v,
+            _ => {
+                let v = level(*px);
+                prev = Some((*px, v));
+                v
+            }
+        }));
         let u = |v: i32| u32::try_from(v).unwrap_or(0);
         Some(
             Mask::new(

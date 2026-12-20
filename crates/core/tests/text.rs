@@ -7,7 +7,10 @@
     clippy::float_cmp
 )]
 
-use quire_pdf::{CidMaps, Document, ErrorKind, OpenOptions, TextOptions, TextPage};
+use quire_pdf::{
+    CidMaps, Dict, Document, ErrorKind, Name, Object, OpenOptions, SearchOptions, TextOptions,
+    TextPage,
+};
 
 fn build(bodies: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -832,4 +835,124 @@ fn predefined_utf8_and_single_byte_rksj_without_external_cmaps() {
     assert_eq!(build_type0("UniJIS-UTF8-H", "4869E38182"), "Hi\u{3042}\n\n");
     // 90ms-RKSJ-H without external CMap: ASCII + half-width katakana 0xB1 ('ｱ' U+FF71)
     assert_eq!(build_type0("90ms-RKSJ-H", "41B1"), "A\u{FF71}\n\n");
+}
+
+/// Two pages that show text with the same font object, and a direct font
+/// dictionary on a third (D202).
+fn shared_font_doc() -> Document {
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 6 0 R \
+         /Resources <</Font <</F1 9 0 R>>>>>>"
+            .to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 7 0 R \
+         /Resources <</Font <</F1 9 0 R>>>>>>"
+            .to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 8 0 R \
+         /Resources <</Font <</F1 <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> \
+         /F2 <</Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+         /Encoding <</Differences [65 /B]>>>>>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td (ABA) Tj ET"),
+        stream(
+            "",
+            "BT /F1 10 Tf 20 150 Td [(A) -300 (B)] TJ 0 -14 Td (AA) Tj ET",
+        ),
+        stream(
+            "",
+            "BT /F1 10 Tf 20 150 Td (AB) Tj /F2 10 Tf 0 -14 Td (AB) Tj /F1 10 Tf (AB) Tj ET",
+        ),
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding <</Differences [65 /C]>>>>"
+            .to_string(),
+    ];
+    Document::open(build(&objs), OpenOptions::default()).unwrap()
+}
+
+#[test]
+fn a_font_is_read_once_for_every_page_and_string_that_uses_it() {
+    let d = shared_font_doc();
+    let o = TextOptions::default();
+    let page = |i| d.page_text(i, &o).unwrap().text();
+    // Page 0 loads font 9; page 1 takes it from the document.
+    assert_eq!(page(0), "CBC\n\n");
+    assert_eq!(page(1), "C B\nCC\n\n");
+    assert_eq!(page(0), "CBC\n\n");
+    // Direct dictionaries, one per name, loaded once for the page and each
+    // used by several strings: F1 (plain) and F2 (A drawn as B).
+    assert_eq!(page(2), "AB\nBBAB\n\n");
+}
+
+#[test]
+fn an_edited_font_is_read_again() {
+    let mut d = shared_font_doc();
+    let o = TextOptions::default();
+    assert_eq!(d.page_text(0, &o).unwrap().text(), "CBC\n\n");
+    let id = quire_pdf::ObjId {
+        num: 9,
+        generation: 0,
+    };
+    let name = |n: &str| Object::Name(Name::from(n));
+    let mut diff = Dict::new();
+    diff.insert(
+        Name::from("Differences"),
+        Object::Array(vec![Object::Integer(65), name("D")]),
+    );
+    let mut font = Dict::new();
+    font.insert(Name::from("Type"), name("Font"));
+    font.insert(Name::from("Subtype"), name("Type1"));
+    font.insert(Name::from("BaseFont"), name("Helvetica"));
+    font.insert(Name::from("Encoding"), Object::Dict(diff));
+    d.set(id, Object::Dict(font));
+    assert_eq!(d.page_text(0, &o).unwrap().text(), "DBD\n\n");
+    assert_eq!(d.page_text(1, &o).unwrap().text(), "D B\nDD\n\n");
+}
+
+#[test]
+fn content_in_an_unknown_filter_ends_the_page_with_a_warning() {
+    // Content that can't be decoded is no reason to fail a read: what comes
+    // before it is the page's text, and the page says what happened (D204).
+    let objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents [4 0 R 6 0 R 7 0 R] \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", "BT /F1 10 Tf 20 150 Td (Before) Tj ET"),
+        HELVETICA.to_string(),
+        stream("/Filter /XXXDecode", "BT /F1 10 Tf 20 100 Td (Lost) Tj ET"),
+        stream("", "BT /F1 10 Tf 20 50 Td (After) Tj ET"),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    let t = text(&d);
+    assert_eq!(lines(&t), ["Before"]);
+    assert!(
+        d.warnings()
+            .iter()
+            .any(|w| w.code.as_str() == "unreadable-object" && w.obj.is_some_and(|o| o.num == 6))
+    );
+    assert!(!t.search("Before", &SearchOptions::default()).is_empty());
+    // Only content that is the whole page's: nothing to read, still no error.
+    let only = vec![
+        objs[0].clone(),
+        objs[1].clone(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R>>".to_string(),
+        stream("/Filter /XXXDecode", "abc"),
+    ];
+    let d = Document::open(build(&only), OpenOptions::default()).unwrap();
+    assert!(text(&d).lines().next().is_none());
+}
+
+#[test]
+fn text_with_a_negative_font_size_is_not_taken_for_a_copy() {
+    // Negative size runs the string backwards over what came before; a
+    // letter of it that lands on the same letter is not drawn twice.
+    let d = doc(
+        "",
+        "BT /F1 10 Tf 20 100 Td (oooooooo) Tj /F1 -10 Tf (oooooooo) Tj ET",
+        &[],
+    );
+    let t = text(&d);
+    let all: String = lines(&t).concat();
+    assert_eq!(all.matches('o').count(), 16, "{:?}", lines(&t));
 }

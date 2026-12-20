@@ -900,6 +900,26 @@ test("region renders exactly that part of the page (plan 3.2)", () => {
   }
 });
 
+test("maxBytes sets the memory limit of a render (D205)", () => {
+  // A 100-point page with /UserUnit 10 is 1000 points square: at 72 dpi
+  // that is 4,000,000 bytes of RGBA.
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /UserUnit 10 /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  assert.throws(() => pdf.renderPage(0, { maxBytes: 1_000_000 }), { code: "invalid-argument" });
+  assert.throws(() => pdf.renderPageImage(0, { maxBytes: 1_000_000 }), { code: "invalid-argument" });
+  const p = pdf.renderPage(0, { maxBytes: 8_000_000 });
+  assert.deepEqual([p.width, p.height, p.data.length], [1000, 1000, 4_000_000]);
+  assert.equal(pdf.renderPageView(0, { maxBytes: 8_000_000 }).width, 1000);
+  assert.equal(pdf.renderPageImage(0, { maxBytes: 8_000_000 }).width, 1000);
+  for (const maxBytes of [0, -1, 1.5, 2 ** 32, "1000", null]) {
+    assert.throws(() => pdf.renderPage(0, { maxBytes }), { code: "invalid-argument" }, String(maxBytes));
+  }
+});
+
 test("renderPageView reads pixels in engine memory until the next render (D159)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

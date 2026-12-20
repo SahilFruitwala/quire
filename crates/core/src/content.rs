@@ -12,6 +12,7 @@
 //! runs it over a page, recursing into form XObjects.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
@@ -35,11 +36,58 @@ pub enum Op {
     /// Operands followed by an operator such as `cm` or `Tj`. The operator
     /// is empty for operands left over at the end of the stream.
     Op {
-        operator: Box<[u8]>,
+        operator: Operator,
         operands: Vec<Object>,
     },
     /// `BI <dict> ID <data> EI`.
     InlineImage(InlineImage),
+}
+
+/// An operator's bytes: kept inline when short (every real operator is
+/// one to three bytes), so an operation costs one allocation, not two
+/// (D202).
+#[derive(Clone)]
+pub struct Operator(OperatorBytes);
+
+#[derive(Clone)]
+enum OperatorBytes {
+    Inline(u8, [u8; 7]),
+    Heap(Box<[u8]>),
+}
+
+impl From<&[u8]> for Operator {
+    fn from(b: &[u8]) -> Operator {
+        let mut inline = [0u8; 7];
+        match (inline.get_mut(..b.len()), u8::try_from(b.len())) {
+            (Some(dst), Ok(n)) => {
+                dst.copy_from_slice(b);
+                Operator(OperatorBytes::Inline(n, inline))
+            }
+            _ => Operator(OperatorBytes::Heap(b.into())),
+        }
+    }
+}
+
+impl std::ops::Deref for Operator {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            OperatorBytes::Inline(n, b) => b.get(..usize::from(*n)).unwrap_or_default(),
+            OperatorBytes::Heap(b) => b,
+        }
+    }
+}
+
+impl PartialEq for Operator {
+    fn eq(&self, other: &Operator) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(self))
+    }
 }
 
 /// An inline image: its dictionary as written (abbreviated keys kept) and
@@ -126,18 +174,18 @@ pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
             Token::Eof => break,
             Token::Keyword(b"BI") => {
                 if !operands.is_empty() {
-                    ops.push(Op::new(b"", std::mem::take(&mut operands)));
+                    ops.push(Op::new(b"", take_operands(&mut operands)));
                 }
                 ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag)));
             }
             Token::Keyword(k) => match keyword_value(k) {
                 Some(v) => operands.push(v),
-                None => ops.push(Op::new(k, std::mem::take(&mut operands))),
+                None => ops.push(Op::new(k, take_operands(&mut operands))),
             },
             // Stray closers have no operand meaning: keep them as operators
             // so the bytes survive a round trip.
-            Token::ArrayClose => ops.push(Op::new(b"]", std::mem::take(&mut operands))),
-            Token::DictClose => ops.push(Op::new(b">>", std::mem::take(&mut operands))),
+            Token::ArrayClose => ops.push(Op::new(b"]", take_operands(&mut operands))),
+            Token::DictClose => ops.push(Op::new(b">>", take_operands(&mut operands))),
             other => match operand(&mut lx, other, diag, 0) {
                 Some(v) => operands.push(v),
                 None => {
@@ -153,6 +201,14 @@ pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
         ops.push(Op::new(b"", operands));
     }
     ops
+}
+
+/// The operands so far as an exactly sized `Vec`, leaving `operands` empty
+/// but with its room, so the next operation's operands don't grow one
+/// reallocation at a time (D202). `mem::take` would leave no room.
+#[allow(clippy::drain_collect)]
+fn take_operands(operands: &mut Vec<Object>) -> Vec<Object> {
+    operands.drain(..).collect()
 }
 
 fn keyword_value(k: &[u8]) -> Option<Object> {
@@ -1062,6 +1118,43 @@ impl Document {
         Ok(out)
     }
 
+    /// The page's content streams as far as they can be read, for reading
+    /// a page rather than rewriting it: a stream that can't be decoded (a
+    /// filter this build doesn't have, say) ends the content there, with a
+    /// warning, as drawing does. In strict mode the warning is an error.
+    pub(crate) fn page_content_lenient(&self, page: &Page) -> Result<Vec<u8>> {
+        let streams: Vec<Object> = match page.dict.get(b"Contents").map(|c| self.resolve(c)) {
+            Some(Ok(Object::Array(a))) => a.clone(),
+            Some(Ok(o @ Object::Stream(_))) => vec![o.clone()],
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for s in &streams {
+            let Ok(Object::Stream(st)) = self.resolve(s) else {
+                continue;
+            };
+            match self.decoded(st) {
+                Ok(bytes) => {
+                    out.extend_from_slice(&bytes);
+                    out.push(b'\n');
+                }
+                Err(e) => {
+                    let id = match s {
+                        Object::Ref(id) => Some(*id),
+                        _ => None,
+                    };
+                    self.warn(crate::error::Warning::about(
+                        crate::error::WarningCode::UnreadableObject,
+                        id,
+                        format!("page content stops at a stream that can't be decoded: {e}"),
+                    ))?;
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// A page's content parsed into operations.
     pub fn page_ops(&self, page: &Page) -> Result<Vec<Op>> {
         Ok(parse(&self.page_content(page)?))
@@ -1139,14 +1232,36 @@ pub struct Visit<'a> {
 /// can't be decoded is skipped (its `Do` is still visited).
 pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
     let ops = doc.page_ops(page)?;
+    walk_parsed(doc, page, &ops, visit);
+    Ok(())
+}
+
+/// Like [`walk_page`], for reading text: content that can't be decoded
+/// ends the page there with a warning instead of failing (D204). Not for
+/// rewriting, which must not drop content it couldn't read.
+pub fn walk_page_lenient(
+    doc: &Document,
+    page: &Page,
+    visit: &mut dyn FnMut(&Visit<'_>),
+) -> Result<()> {
+    let ops = match doc.page_ops(page) {
+        Ok(ops) => ops,
+        Err(_) => parse(&doc.page_content_lenient(page)?),
+    };
+    walk_parsed(doc, page, &ops, visit);
+    Ok(())
+}
+
+fn walk_parsed(doc: &Document, page: &Page, ops: &[Op], visit: &mut dyn FnMut(&Visit<'_>)) {
     let res = doc.resolved_dict(page.dict.get(b"Resources"));
     let mut w = Walk {
         doc,
         active: HashSet::new(),
         fonts: HashMap::new(),
+        fallback: None,
+        direct: HashMap::new(),
     };
-    w.ops(&ops, res, GraphicsState::default(), None, 0, visit);
-    Ok(())
+    w.ops(ops, res, GraphicsState::default(), None, 0, visit);
 }
 
 /// Like [`walk_page`], for any content stream: `ops` run under `res`
@@ -1163,6 +1278,8 @@ pub fn walk_ops(
         doc,
         active: HashSet::new(),
         fonts: HashMap::new(),
+        fallback: None,
+        direct: HashMap::new(),
     };
     w.ops(ops, res, start, None, 0, visit);
 }
@@ -1171,32 +1288,61 @@ struct Walk<'d> {
     doc: &'d Document,
     active: HashSet<ObjId>,
     /// Fonts by object; direct font dictionaries are loaded each time.
-    fonts: HashMap<ObjId, Font>,
+    /// Shared (not cloned) by every operation that shows text with one,
+    /// and kept in the document for the next page (D202).
+    fonts: HashMap<ObjId, Arc<Font>>,
+    fallback: Option<Arc<Font>>,
+    /// Direct font dictionaries, by address (D202).
+    direct: HashMap<usize, Arc<Font>>,
 }
 
 impl Walk<'_> {
     /// The font for `name`; [`Font::fallback`] when it's missing or
     /// unreadable, so shown text always gets boxes.
-    fn font(&mut self, fonts: Option<&Dict>, text: &TextState) -> Font {
+    fn font(&mut self, fonts: Option<&Dict>, text: &TextState) -> Arc<Font> {
         let named = || {
             fonts
                 .zip(text.font.as_ref())
                 .and_then(|(f, n)| f.get(n.as_bytes()))
         };
         let Some(o) = text.font_object.as_ref().or_else(named) else {
-            return Font::fallback();
-        };
-        if let Object::Ref(id) = o
-            && let Some(f) = self.fonts.get(id)
-        {
-            return f.clone();
-        }
-        let f = match self.doc.resolved_dict(Some(o)) {
-            Some(d) => Font::load(self.doc, d),
-            None => Font::fallback(),
+            return Arc::clone(
+                self.fallback
+                    .get_or_insert_with(|| Arc::new(Font::fallback())),
+            );
         };
         if let Object::Ref(id) = o {
-            self.fonts.insert(*id, f.clone());
+            if let Some(f) = self.fonts.get(id) {
+                return Arc::clone(f);
+            }
+            if let Some(f) = self.doc.walk_font(*id) {
+                self.fonts.insert(*id, Arc::clone(&f));
+                return f;
+            }
+        }
+        // A direct font dictionary in a resource dictionary lives in the
+        // document for the whole walk, so its address names it: it's
+        // loaded once per walk, not once per operation (D202). One in a
+        // graphics-state `/Font` entry is a temporary and is loaded each
+        // time.
+        let direct = match (o, text.font_object.as_ref()) {
+            (Object::Dict(_), None) => Some(std::ptr::from_ref(o) as usize),
+            _ => None,
+        };
+        if let Some(a) = direct
+            && let Some(f) = self.direct.get(&a)
+        {
+            return Arc::clone(f);
+        }
+        let f = Arc::new(match self.doc.resolved_dict(Some(o)) {
+            Some(d) => Font::load(self.doc, d),
+            None => Font::fallback(),
+        });
+        if let Object::Ref(id) = o {
+            self.fonts.insert(*id, Arc::clone(&f));
+            self.doc.keep_walk_font(*id, &f);
+        } else if let Some(a) = direct {
+            self.direct.insert(a, Arc::clone(&f));
         }
         f
     }
@@ -1217,6 +1363,27 @@ impl Walk<'_> {
         let fonts = doc.resource_dict(res, b"Font");
         for (index, op) in ops.iter().enumerate() {
             let location = Location { form, depth, index };
+            if matches!(op.operator(), b"Tj" | b"TJ") {
+                // Showing moves only the text matrix, so the state the
+                // operation started under is the current one with that
+                // matrix put back for the visit: no copy of the whole
+                // state per string (D202).
+                let font = self.font(fonts, &t.state().text);
+                let start = t.state().text.matrix;
+                let glyphs = crate::font::show(&font, &mut t, op);
+                let end = std::mem::replace(&mut t.state_mut().text.matrix, start);
+                visit(&Visit {
+                    op,
+                    state: t.state(),
+                    location,
+                    glyphs: &glyphs,
+                    font: Some(&font),
+                    path: None,
+                    resources: res,
+                });
+                t.state_mut().text.matrix = end;
+                continue;
+            }
             if crate::font::shows_text(op) {
                 let before = t.state().clone();
                 // `'` and `"` move to the next line before showing; the
