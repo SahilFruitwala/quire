@@ -3341,6 +3341,27 @@ Decided 2026-12-20. Reporting only: no save writes a different byte because of i
 - **Tests:** `images.rs::gray_flate_of_a_flat_chart_is_deflated_hard`: 1,641 bytes, 6,124 without the change.
 - **Not run:** corpus gates and `check:perf`.
 
+## D215 — Compress: JPEGs written with optimised Huffman tables
+Decided 2026-12-21. Amends D23.
+- **Why:** the lossy pass wrote baseline JPEGs with the standard Huffman tables, so its JPEGs were 1.2–1.9× the size of the same preset's through mozjpeg (FileMite's MuPDF path, black box: photo-detail light 383 against 265 KB). Optimised tables change no coefficient: the decoded samples are the same and only the entropy coding shrinks.
+- **Change:** `images::encode_jpeg_packed`, used for the JPEG the colour pass writes. Optimised tables for all; RGB and CMYK are progressive in 2 scans per component (DC, then AC 1–63), gray stays baseline. Baseline colour with optimised tables is written as one scan per component, which the renderer's decoder (zune-jpeg 0.5, D90) reads as zeros for 4:2:0 images, with no error; the encoder's default 4 scans are about 10% larger than 2. `encode_jpeg` is unchanged, so rendered JPEGs, redaction and stamps are as before.
+- **Search:** `by_ssim_then` searches with the plain encoding and writes the packed one at the quality found; both decode to the same samples (tested), so quality and SSIM are those of a search with the packed one.
+- **Measured** (11 images, bytes at equal luma SSIM against Annex K baseline, geometric mean): 0.854 at 0.93, 0.882 at 0.955, 0.841 at 0.975; 0.852 at fixed quality 75. Encode 1.43×, progressive decode 0–30% slower.
+- **Tables weighed and rejected:** CustomMsSsim (−10 to −20% on photo-derived images, +8% on a noisy gradient, +13% on CMYK), ImageMagick/Robidoux (+30% on noisy images), PsnrHvs, KSC. A table also changes what `quality` means, and the gray `coarser` rule assumes the standard one. Annex K stays.
+- **Found, not fixed:** zune-jpeg reads a baseline 4:2:0 JPEG written in several scans as zeros; nothing Quire writes reaches it, but such a third-party JPEG in a PDF would draw green.
+- **FileMite presets** (1.40.0 against this build): photo −33 to −36%, photo-detail −5 to −13%, photos-mixed −2 to −12%, photo-cmyk −5 to −7%, JPEG scan light −6%; output SSIM unchanged.
+- **Tests:** `packed_jpegs_decode_to_the_same_samples_and_are_smaller`, `ssim_search_writes_the_packed_jpeg_at_the_quality_it_found`.
+- **Not run:** corpus gates, `check:perf`.
+
+## D216 — Compress: line art sharper than max_dpi is resampled
+Decided 2026-12-21. Amends D23, D134, D137; D135 unchanged.
+- **Why:** D23's line-art guard (Flate data under 15% of the samples) kept such images at full size, so the result depended on how the source was deflated. A 300 dpi gray scan stored as tight Flate became a full-size 224-colour palette of 1.66 MB under FileMite's light preset (`maxDpi` 200), while the same pixels in weak Flate became a 373 KB JPEG at 200 dpi. A flat raster chart at 226 dpi stayed 1700×1100 under `maxDpi` 100.
+- **Change:** `prepare` doesn't take an image as line art when `target_size` resamples it (sharper than `max_dpi` × `RESAMPLE_ABOVE`). It is resampled like any other image and goes through the normal choice (JPEG by SSIM, palette at `min_palette_psnr`, 1-bit), each only when smaller than what it replaces. Line art at or below that is byte for byte unchanged; with `max_dpi` unset nothing changes. Gray conversion follows the same rule; Indexed images above `max_dpi` are resampled through the colour pass.
+- **Measured** (FileMite presets): tight-Flate scan light 1,625 → 350 KB (SSIM 1.0 → 0.982, the same as the weak-Flate copy); chart-raster balanced 16.3 → 14.1 KB, strong 16.3 → 8.0 KB (SSIM 0.996, 0.989).
+- **Cost:** a resampled flat chart can be larger than its exact full-size palette (a synthetic 720×480 chart of thin dashes: 2,008 bytes exact against 6,963 resampled, input 9,443), since blended edges add colours. No fallback to the exact palette was added. Without `min_ssim` or palettes, resampled line art may become a JPEG at `quality`.
+- **Tests:** `line_art_above_max_dpi_is_resampled_whatever_its_flate_level`, `flat_colour_line_art_above_max_dpi_is_resampled`, `line_art_at_or_below_max_dpi_is_unchanged`, `grayscale_resamples_line_art_above_max_dpi`; three fail without the change. Four existing tests that drew line art at 300–500 dpi under the default 150 now draw it at 150.
+- **Not run:** corpus gates (tier C has Flate line art above 150 dpi: the check before release), `check:perf`.
+
 ## D217 — Redaction: the font of text that is gone leaves the file (security)
 Decided 2026-12-21. Found comparing redaction with MuPDF (black box, D7): redacting every line of a page left the embedded font program and its `/ToUnicode`, which lists the characters of the removed text, in the saved file; MuPDF's output had neither (8,019 → 645 bytes; Quire now writes 633).
 - **The leak:** a show with every glyph removed was left as `[-8836] TJ`, so the `Tf` that chose its font stayed and the page's `/Resources /Font` still named it. The writer keeps what is reachable, so the font program and `/ToUnicode` stayed, and `save({ clean })` and `subsetFonts` don't drop a font a page names.

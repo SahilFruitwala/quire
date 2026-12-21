@@ -587,7 +587,9 @@ fn grayscale_keeps_line_art_lossless_and_unresampled() {
         .flat_map(|i| colours[((i % w) / 150 + (i / w) / 200) % 4])
         .collect();
     let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
-    let (_, doc) = save_lossy(pdf(dict, &flate(&px), 144.0, 96.0, false), gray());
+    // Drawn at 150 dpi, the default `max_dpi` (sharper line art is
+    // resampled, D216).
+    let (_, doc) = save_lossy(pdf(dict, &flate(&px), 288.0, 192.0, false), gray());
     let (d, got) = gray_samples(&doc);
     assert!(is_device_gray(&d));
     assert_eq!(
@@ -1813,8 +1815,9 @@ fn palette_makes_line_art_indexed_exactly_and_only_when_smaller() {
         })
         .collect();
     let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
-    // 500 px over 1 in: drawn at 500 dpi, yet line art isn't resampled.
-    let input = pdf(dict, &flate(&px), 72.0, 43.2, false);
+    // 500 px over 3.33 in: drawn at 150 dpi, so not resampled (line art
+    // sharper than `max_dpi` is, D216).
+    let input = pdf(dict, &flate(&px), 240.0, 144.0, false);
     let (lossy_len, doc) = save_lossy(input.clone(), ImageOptions::default());
     assert_eq!(image_of(&doc).3, w * h * 3, "kept");
     let (len, doc) = save_lossy(input, palette(400));
@@ -1826,7 +1829,7 @@ fn palette_makes_line_art_indexed_exactly_and_only_when_smaller() {
     // Indexed line art is left as it is.
     let ix: Vec<u8> = (0..w * h).map(|i| ((i % w) / 100) as u8).collect();
     let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace [/Indexed /DeviceRGB 4 <ffffffc81e1e1e1ec8000000fadc00>] /BitsPerComponent 8 /Filter /FlateDecode";
-    let input = pdf(dict, &flate(&ix), 72.0, 43.2, false);
+    let input = pdf(dict, &flate(&ix), 240.0, 144.0, false);
     let (a, _) = save_lossy(input.clone(), palette(400));
     let (b, _) = save_lossy(input, ImageOptions::default());
     assert_eq!(a, b);
@@ -1937,7 +1940,7 @@ fn palette_works_for_cmyk_and_on_workers() {
     let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode";
     let cases = [
         (
-            pdf(dict, &flate(&cmyk), 72.0, 43.2, false),
+            pdf(dict, &flate(&cmyk), 240.0, 144.0, false),
             &b"DeviceCMYK"[..],
             2,
         ),
@@ -2189,7 +2192,8 @@ fn unfiltered_line_art_is_not_turned_into_jpeg() {
         })
         .collect();
     let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8";
-    let (_, doc) = save_lossy(pdf(dict, &px, 144.0, 96.0, false), ImageOptions::default());
+    // Drawn at 150 dpi, the default `max_dpi`: not resampled (D216).
+    let (_, doc) = save_lossy(pdf(dict, &px, 288.0, 192.0, false), ImageOptions::default());
     let (w, _, filter, _) = image_of(&doc);
     assert_ne!(filter, b"DCTDecode");
     assert_eq!(w, 600);
@@ -2213,4 +2217,213 @@ fn bilevel_takes_unfiltered_and_wrapped_scans() {
         let diff = mean_diff(&before, &render_gray(&doc));
         assert!(diff < 2.0, "{filter}: {diff}");
     }
+}
+
+/// Bytes of a save with the lossy pass `opts`.
+fn save_bytes(bytes: Vec<u8>, opts: ImageOptions) -> Vec<u8> {
+    Document::open(bytes, OpenOptions::default())
+        .unwrap()
+        .save(&SaveOptions {
+            images: Some(opts),
+            ..SaveOptions::default()
+        })
+        .unwrap()
+}
+
+/// A gray page scan: paper, soft dark strokes like lines of text, and
+/// sensor noise on `1 / sparse` of the samples.
+fn gray_page(w: usize, h: usize, sparse: usize) -> Vec<u8> {
+    let ink = |x: usize, y: usize| -> f64 {
+        // Lines of "text" every 24 rows, strokes 3 to 5 columns wide.
+        if y % 24 < 12 && y >= 36 && (x / 4 + y / 24) % 3 != 2 && x >= 36 && x < w - 36 {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let mut seed = 0x2545_F491u32;
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            // A 3-column blur makes the stroke edges soft.
+            let c = (ink(x.saturating_sub(1), y) + ink(x, y) + ink(x + 1, y)) / 3.0;
+            let mut v = 244.0 - c * 219.0;
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let r = (seed >> 8) as usize;
+            if r % sparse == 0 {
+                v += if (r / sparse) % 2 == 0 { 2.0 } else { -2.0 };
+            }
+            v.round() as u8
+        })
+        .collect()
+}
+
+const LIGHT: ImageOptions = ImageOptions {
+    quality: 92,
+    max_dpi: Some(200),
+    grayscale: false,
+    bilevel: None,
+    min_ssim: Some(975),
+    min_quality: 60,
+    min_palette_psnr: Some(450),
+};
+
+/// D216: whether an image counts as line art (D23's guard) no longer decides
+/// what happens to its resolution. A gray scan stored as tight Flate, 14%
+/// of its samples here, was kept at full size as an exact palette, while the
+/// same pixels stored with weak Flate (stored blocks, 100%) became a JPEG at
+/// `max_dpi`.
+#[test]
+fn line_art_above_max_dpi_is_resampled_whatever_its_flate_level() {
+    let (w, h) = (900usize, 600usize);
+    let px = gray_page(w, h, 8);
+    let tight = miniz_oxide::deflate::compress_to_vec_zlib(&px, 9);
+    let loose = miniz_oxide::deflate::compress_to_vec_zlib(&px, 0);
+    assert!(
+        tight.len() * 100 < px.len() * 15,
+        "line art: {}",
+        tight.len()
+    );
+    assert!(loose.len() * 100 > px.len() * 15, "not: {}", loose.len());
+    let dict = "<< /Type /XObject /Subtype /Image /Width 900 /Height 600 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+    // 900 px over 3 in: 300 dpi, `max_dpi` 200.
+    let (mut lens, mut docs) = (Vec::new(), Vec::new());
+    for data in [&tight, &loose] {
+        let (len, doc) = save_lossy(pdf(dict, data, 216.0, 144.0, false), LIGHT);
+        let (iw, ih, filter, _) = image_of(&doc);
+        assert_eq!((iw, ih, filter.as_slice()), (600, 400, &b"DCTDecode"[..]));
+        lens.push(len);
+        docs.push(doc);
+    }
+    // The same pixels at the same size, whatever the input's Flate level.
+    assert!(lens[0].abs_diff(lens[1]) * 20 < lens[1], "{lens:?}");
+    assert!(lens[0] * 4 < tight.len(), "{lens:?} vs {}", tight.len());
+    let before = render_gray(
+        &Document::open(
+            pdf(dict, &tight, 216.0, 144.0, false),
+            OpenOptions::default(),
+        )
+        .unwrap(),
+    );
+    let diff = mean_diff(&before, &render_gray(&docs[0]));
+    assert!(diff < 6.0, "{diff}");
+}
+
+/// D216: flat-colour line art drawn at 226 dpi with `max_dpi` 100, the
+/// "strong" setting of a PDF compressor, shrinks to 100 dpi.
+#[test]
+fn flat_colour_line_art_above_max_dpi_is_resampled() {
+    let px = chart(720, 480);
+    let data = flate(&px);
+    assert!(data.len() * 100 < px.len() * 15, "line art: {}", data.len());
+    // 720 px over 229.4 pt: 226 dpi.
+    let input = pdf(CHART_FLATE, &data, 229.4, 152.9, false);
+    let strong = ImageOptions {
+        quality: 75,
+        max_dpi: Some(100),
+        grayscale: false,
+        bilevel: None,
+        min_ssim: Some(930),
+        min_quality: 35,
+        min_palette_psnr: Some(360),
+    };
+    let (len, doc) = save_lossy(input.clone(), strong.clone());
+    let (len_full, full) = save_lossy(
+        input.clone(),
+        ImageOptions {
+            max_dpi: None,
+            ..strong
+        },
+    );
+    assert_eq!(indexed_pixels(&full).2, px, "exact at its own size");
+    // 100 dpi over 229.4 pt is 318.6 px, 212.4 high.
+    let (bpc, base, got) = indexed_pixels(&doc);
+    assert_eq!((image_of(&doc).0, image_of(&doc).1), (319, 212));
+    assert_eq!((bpc, base.as_name()), (8, Some(&b"DeviceRGB"[..])));
+    assert_eq!(got.len(), 319 * 212 * 3);
+    assert!(len < input.len(), "{len} vs {}", input.len());
+    let before = render_gray(&Document::open(input, OpenOptions::default()).unwrap());
+    let diff = mean_diff(&before, &render_gray(&doc));
+    assert!(diff < 6.0, "{diff}");
+}
+
+const CHART_FLATE: &str = "<< /Type /XObject /Subtype /Image /Width 720 /Height 480 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+
+/// D216: line art at or below `max_dpi` (up to the 1.25 that resampling
+/// waits for) is as it was: an exact palette or kept, and byte for byte what
+/// a save without `max_dpi` writes.
+#[test]
+fn line_art_at_or_below_max_dpi_is_unchanged() {
+    let (w, h) = (500usize, 300usize);
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            match (x / 50 + y / 60) % 5 {
+                0 => [255, 255, 255],
+                1 => [200, 30, 30],
+                2 => [30, 30, 200],
+                3 => [0, 0, 0],
+                _ => [250, 220, 0],
+            }
+        })
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 500 /Height 300 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    // 500 px over 240 pt is 150 dpi; over 200 pt, 180 dpi (1.2 times
+    // `max_dpi`, under the 1.25 resampling waits for); over 300 pt, 120.
+    for width in [240.0, 200.0, 300.0] {
+        let input = pdf(dict, &flate(&px), width, width * 0.6, false);
+        for psnr in [None, Some(400)] {
+            let opts = ImageOptions {
+                min_palette_psnr: psnr,
+                ..ImageOptions::default()
+            };
+            let at_max = save_bytes(input.clone(), opts.clone());
+            let any = save_bytes(
+                input.clone(),
+                ImageOptions {
+                    max_dpi: None,
+                    ..opts
+                },
+            );
+            assert!(at_max == any, "{width} pt, {psnr:?}");
+            let doc = Document::open(at_max, OpenOptions::default()).unwrap();
+            assert_eq!(image_of(&doc).0, 500);
+        }
+    }
+}
+
+/// D216 with `grayscale`: colour line art sharper than `max_dpi` is
+/// resampled as gray like any image, where D134 kept it exact at full size.
+#[test]
+fn grayscale_resamples_line_art_above_max_dpi() {
+    let (w, h) = (600usize, 400usize);
+    let colours = [
+        [200u8, 30, 30],
+        [20, 160, 40],
+        [255, 255, 255],
+        [10, 10, 200],
+    ];
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| colours[((i % w) / 150 + (i / w) / 200) % 4])
+        .collect();
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    // 600 px over 2 in: 300 dpi, `max_dpi` 150.
+    let input = pdf(dict, &flate(&px), 144.0, 96.0, false);
+    let (len, doc) = save_lossy(input.clone(), gray());
+    let (d, got) = gray_samples(&doc);
+    assert!(is_device_gray(&d));
+    assert_eq!(got.len(), 300 * 200, "resampled");
+    let (len_full, _) = save_lossy(
+        input.clone(),
+        ImageOptions {
+            max_dpi: None,
+            ..gray()
+        },
+    );
+    assert!(len < len_full, "{len} vs {len_full}");
+    let before = render_gray(&Document::open(input, OpenOptions::default()).unwrap());
+    let diff = mean_diff(&before, &render_gray(&doc));
+    assert!(diff < 6.0, "{diff}");
 }
