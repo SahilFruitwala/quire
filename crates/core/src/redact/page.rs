@@ -84,6 +84,7 @@ fn redact_stream(
     rep: &mut Redaction,
 ) -> Result<bool> {
     let mut changed = false;
+    let glyphs_before = rep.text.glyphs;
     if let Some((ops, r)) = text_pass(doc, t, rects) {
         t.ops = ops;
         rep.add_text(r);
@@ -168,7 +169,9 @@ fn redact_stream(
             .collect();
     }
     if changed {
-        t.drop_unused(doc);
+        // Text removed here or in a form that shares these resources: the
+        // fonts it drew with may be unused now (D217).
+        t.prune_resources(doc, rep.text.glyphs > glyphs_before);
     }
     Ok(changed)
 }
@@ -218,6 +221,12 @@ fn redact_form(
     active.remove(&id);
     if !changed? {
         return Ok(FormOutcome::Unchanged);
+    }
+    // The copy's resources start as a copy of the stream's when the form
+    // has none of its own, and then still list the fonts that stream drew
+    // with and a redaction removed (D217): keep the ones the copy uses.
+    if s.dict.get(b"Resources").is_none() {
+        sub.prune_resources(doc, true);
     }
     let mut dict = s.dict.clone();
     for k in [&b"Filter"[..], b"DecodeParms", b"Length", b"DL"] {

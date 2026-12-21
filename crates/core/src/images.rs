@@ -765,8 +765,11 @@ pub(crate) fn prepare(
                 }
             };
             // Line art stays exact: kept, or with `gray` converted
-            // losslessly at its own size.
-            let line_art = (stored as f64) < MIN_FLATE_RATIO * unpacked as f64;
+            // losslessly at its own size. Unless it is sharper than
+            // `max_dpi` by more than [`RESAMPLE_ABOVE`] (D216): then it is
+            // resampled like any image, and what comes of the new pixels
+            // has to beat what it replaces as usual.
+            let line_art = (stored as f64) < MIN_FLATE_RATIO * unpacked as f64 && !resized;
             if line_art && !gray {
                 if px.psnr > 0 && ix.is_none() {
                     // An exact palette or 1-bit (D135, D137), at its size.
@@ -1638,9 +1641,17 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         let at = |q| encode_gray_jpeg(pixels, w, h, q, table.map(|t| coarser(&t, q)).as_ref());
         by_ssim(p, pixels, w, h, 1, &at)?
     } else {
-        by_ssim(p, pixels, w, h, comps, &|q| {
-            encode_jpeg(pixels, w, h, comps, q)
-        })?
+        // The search encodes the plain way, which is cheaper and decodes to
+        // the same samples; only the quality it finds is written packed.
+        by_ssim_then(
+            p,
+            pixels,
+            w,
+            h,
+            comps,
+            &|q| encode_jpeg(pixels, w, h, comps, q),
+            Some(&|q| encode_jpeg_packed(pixels, w, h, comps, q)),
+        )?
     };
     if gray
         && resized
@@ -2483,8 +2494,26 @@ fn by_ssim(
     comps: usize,
     encode: &dyn Fn(u8) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
+    by_ssim_then(p, px, w, h, comps, encode, None)
+}
+
+/// [`by_ssim`] where the search is made with `probe` and the JPEG returned
+/// is `write`'s at the quality found (`None`: the probe's own). A `write`
+/// that stores the same coefficients as `probe` (D215) decodes to the same
+/// samples, so the quality and SSIM are what searching with `write` would
+/// have found, with cheaper encodes and decodes.
+fn by_ssim_then(
+    p: &Pixels,
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    probe: &dyn Fn(u8) -> Option<Vec<u8>>,
+    write: Option<&dyn Fn(u8) -> Option<Vec<u8>>>,
+) -> Option<Vec<u8>> {
+    let written = |q: u8| write.map_or_else(|| probe(q), |w| w(q));
     if p.ssim == 0 {
-        return encode(p.quality);
+        return written(p.quality);
     }
     let target = f64::from(p.ssim) / 1000.0;
     let reference = gray_of(px, comps);
@@ -2492,18 +2521,20 @@ fn by_ssim(
     let mut best = None;
     while hi.saturating_sub(lo) > SSIM_STEP {
         let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-        let data = encode(mid)?;
+        let data = probe(mid)?;
         let got = decoded_gray(&data, w, h, comps).map_or(0.0, |g| ssim(&reference, &g, w, h));
         if got >= target {
             hi = mid;
-            best = Some(data);
+            best = Some((mid, data));
         } else {
             lo = mid.saturating_add(1);
         }
     }
     match best {
-        Some(data) => Some(data),
-        None => encode(p.quality),
+        // The probe's own JPEG is the one written.
+        Some((_, data)) if write.is_none() => Some(data),
+        Some((q, _)) => written(q),
+        None => written(p.quality),
     }
 }
 
@@ -2709,6 +2740,43 @@ pub(crate) fn encode_jpeg(
     }
     let mut out = Vec::new();
     let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    match comps {
+        1 => enc.encode_image(JpegSamples::<1>(px, w16, h16)),
+        3 => enc.encode_image(JpegSamples::<3>(px, w16, h16)),
+        _ => {
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+            enc.encode_image(JpegSamples::<4>(px, w16, h16))
+        }
+    }
+    .ok()?;
+    Some(out)
+}
+
+/// [`encode_jpeg`]'s coefficients written smaller (D215): optimised Huffman
+/// tables, and for colour, progressive in two scans per component (the DC
+/// coefficients, then the other 63). A decoder gives the same samples as it
+/// does for [`encode_jpeg`]'s data at the same quality, so that is what a
+/// quality search can use. Colour is progressive because the encoder
+/// writes optimised tables of a baseline image as one scan per component,
+/// which the renderer's decoder reads as zeros for 4:2:0 images. The
+/// encoder's default of four scans is larger than two.
+pub(crate) fn encode_jpeg_packed(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    if !matches!(comps, 1 | 3 | 4) || px.len() < w.checked_mul(h)?.checked_mul(comps)? {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    enc.set_optimized_huffman_tables(true);
+    if comps > 1 {
+        enc.set_progressive_scans(2);
+    }
     match comps {
         1 => enc.encode_image(JpegSamples::<1>(px, w16, h16)),
         3 => enc.encode_image(JpegSamples::<3>(px, w16, h16)),
@@ -3232,6 +3300,92 @@ mod tests {
         // Too little data, or an unsupported component count: none.
         assert_eq!(encode_jpeg(&[0; 5], 2, 3, 1, 90), None);
         assert_eq!(encode_jpeg(&[0; 8], 2, 2, 2, 90), None);
+    }
+
+    #[test]
+    fn packed_jpegs_decode_to_the_same_samples_and_are_smaller() {
+        // D215. The renderer's decoder reads a baseline 4:2:0 image with
+        // optimised tables as zeros, so colour is written progressive; for
+        // every kind and size the samples must still be the plain
+        // encoding's.
+        let mut seed = 0x9E37_79B9u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            i32::from((seed >> 24) as u8 % 17) - 8
+        };
+        let mut total = (0usize, 0usize);
+        for (w, h) in [(1, 1), (7, 3), (16, 16), (33, 9), (97, 61), (160, 120)] {
+            for comps in [1, 3, 4] {
+                for quality in [30, 75, 95] {
+                    let px: Vec<u8> = (0..w * h * comps)
+                        .map(|i| {
+                            let (x, y, c) = (i / comps % w, i / comps / w, i % comps);
+                            let v = 40 * c as i32 + (x * 3 + y * 2) as i32 % 200 + noise();
+                            v.clamp(0, 255) as u8
+                        })
+                        .collect();
+                    let plain = encode_jpeg(&px, w, h, comps, quality).unwrap();
+                    let packed = encode_jpeg_packed(&px, w, h, comps, quality).unwrap();
+                    let want = decode_jpeg(&plain, w, h, comps).unwrap();
+                    let got = decode_jpeg(&packed, w, h, comps).unwrap();
+                    assert!(
+                        got == want,
+                        "{comps} components, {w}×{h}, quality {quality}"
+                    );
+                    if w * h >= 16 * 16 {
+                        total = (total.0 + plain.len(), total.1 + packed.len());
+                    }
+                }
+            }
+        }
+        assert!(
+            (total.1 as f64) < 0.95 * total.0 as f64,
+            "{} against {}",
+            total.1,
+            total.0
+        );
+        // The same refusals as `encode_jpeg`.
+        assert_eq!(encode_jpeg_packed(&[0; 5], 2, 3, 1, 90), None);
+        assert_eq!(encode_jpeg_packed(&[0; 8], 2, 2, 2, 90), None);
+    }
+
+    #[test]
+    fn ssim_search_writes_the_packed_jpeg_at_the_quality_it_found() {
+        let (w, h) = (96, 64);
+        let px: Vec<u8> = (0..w * h * 3)
+            .map(|i| {
+                (128.0 + 60.0 * ((i / 3 % w) as f64 * 0.1).sin() + ((i * 7919) % 9) as f64) as u8
+            })
+            .collect();
+        let p = Pixels {
+            w,
+            h,
+            comps: 3,
+            tw: w,
+            th: h,
+            quality: 90,
+            min_quality: 20,
+            ssim: 950,
+            ..pixels()
+        };
+        let plain = |q| encode_jpeg(&px, w, h, 3, q);
+        let packed = |q| encode_jpeg_packed(&px, w, h, 3, q);
+        let out = by_ssim_then(&p, &px, w, h, 3, &plain, Some(&packed)).unwrap();
+        // The quality is the one searching with the plain encoding finds.
+        let q = (20..=90)
+            .find(|&q| packed(q).as_ref() == Some(&out))
+            .unwrap();
+        let by_plain = by_ssim(&p, &px, w, h, 3, &plain).unwrap();
+        assert_eq!(plain(q), Some(by_plain));
+        assert!(q < 90);
+        // Without a target, one write at `quality`.
+        let fixed = Pixels { ssim: 0, ..p };
+        assert_eq!(
+            by_ssim_then(&fixed, &px, w, h, 3, &plain, Some(&packed)),
+            packed(90)
+        );
     }
 
     #[test]
