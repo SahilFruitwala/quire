@@ -3507,3 +3507,20 @@ Decided 2026-12-22. Reported: a blank page at 1600 px takes about 4.6 ms and ren
 - **Output:** byte-identical; tests compare the shortcuts with the general paths, and page hashes are unchanged.
 - **Measured** (native, warm, 4-vCPU VM, noisy): text page −35% at 800 px, −15% at 1600 px; blank and image pages unchanged.
 - **Not done:** caching decoded images between renders; a cheaper integer blend, which would change bytes.
+## D227 — Compress: resampled line art falls back to its exact palette
+Decided 2026-12-22. Amends D216. Resampling Flate line art above `max_dpi` blends edges into new colours, so a thin-dash 720×480 chart came out at 6,963 bytes resampled against 2,008 as its exact full-size palette (input 9,443).
+- **Change:** when `target_size` resamples Flate line art and `min_palette_psnr` is set, the job also tries the exact full-size palette, as the at-or-below path does, and keeps it when smaller. The keep rules are unchanged: the result must still be smaller than `keep_below`.
+- **Cost:** one extra palette try per resampled line-art image, bounded by the existing early exit on every 8th band.
+- **Tests:** `resampled_line_art_is_never_larger_than_its_exact_palette` (fails before). `flat_colour_line_art_above_max_dpi_is_resampled` now uses a soft-edged image with more than 256 colours, since the thin-dash chart is now kept as its exact palette by design.
+- **Not done:** gray conversion (`grayscale`) has no full-size fallback.
+
+## D228 — Compress: TrueType subset renumbering rejected for size
+Decided 2026-12-22. Reported while moving FileMite from MuPDF: a subset TrueType font kept original glyph IDs, so it was larger than a renumbered one. A working renumbering (packed CIDFontType2 programs with a new `CIDToGIDMap`; simple fonts keeping glyph `c` at slot `c`; `cmap` and `post` rewritten) saved about 0.85–1 KB per fixture (simple 12.3 → 11.5 KB, type0 9.4 → 8.5 KB, differences 9.6 → 8.6 KB) but cost about 18 KB of WASM, which every user downloads. D41's ID-keeping subset stays. Most of what remains in a subset is `name` and the hinting tables, a cheaper target if this is revisited. CFF subsetting is not done either.
+
+## D229 — `placeImage` and `imageInfo` take every format `fromImages` reads
+Decided 2026-12-22. Amends D220. `placeImage` accepted only JPEG and PNG, while `fromImages` already decodes BMP, GIF, TIFF and WebP.
+- **Change:** `place_image` (and image stamps through `fitted_image`) reads BMP, GIF, TIFF (first page) and WebP with D145's decoders, the same `read_all` as `images_to_pdf`. They are written as Flate with an alpha `/SMask`; JPEG passes through and PNG is as before. WebP needs a WebP decoder: built in natively, the codecs module in WASM.
+- **`image_info`:** reports `bmp`/`gif`/`tiff`/`webp` and decodes those formats to read their size; JPEG and PNG are still header-only. New `image_info_with(data, &Codecs)`.
+- **API:** `ImageFormat` gains `Bmp`, `Gif`, `Tiff` and `Webp`; an exhaustive downstream `match` must add them. The JS format string gains the same values.
+- **Tests:** `place_image.rs` (GIF with transparency, TIFF, sizes of GIF/TIFF/multi-page TIFF/BMP/WebP), both failing before; a JS binding test. A truncated GIF is now broken input rather than `Unsupported`.
+- **Not done:** C FFI and Python.

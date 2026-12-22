@@ -189,17 +189,21 @@ pub fn detect_format(bytes: &[u8]) -> String {
     quire_pdf::formats::detect(bytes).as_str().to_owned()
 }
 
-/// A JPEG's or PNG's `[width, height, is PNG, orientation]`, as drawn
-/// (D220).
+/// An image's `[width, height, format, orientation]`, as drawn (D220);
+/// format 0 JPEG, 1 PNG, 2 BMP, 3 GIF, 4 TIFF, 5 WebP (D229).
 #[wasm_bindgen(js_name = imageInfo)]
 pub fn image_info(bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
-    let i = quire_pdf::image_info(bytes).map_err(js_err)?;
-    Ok(vec![
-        i.width,
-        i.height,
-        u32::from(i.format == quire_pdf::ImageFormat::Png),
-        u32::from(i.orientation),
-    ])
+    use quire_pdf::ImageFormat as F;
+    let i = quire_pdf::image_info_with(bytes, &codecs()).map_err(js_err)?;
+    let format = match i.format {
+        F::Jpeg => 0,
+        F::Png => 1,
+        F::Bmp => 2,
+        F::Gif => 3,
+        F::Tiff => 4,
+        F::Webp => 5,
+    };
+    Ok(vec![i.width, i.height, format, u32::from(i.orientation)])
 }
 
 /// Returns true if `bytes` start with a PDF header.

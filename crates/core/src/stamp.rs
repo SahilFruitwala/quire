@@ -9,7 +9,7 @@
 //! appearance draws it.
 
 use crate::content::{Matrix, Op, Rect, closers, concat};
-use crate::create::{read, stream};
+use crate::create::{read_first, stream};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
@@ -174,7 +174,7 @@ impl Document {
         rect: Rect,
         fit: ImageFit,
     ) -> Result<(ObjId, Rect, u8)> {
-        let img = read(image, self.limits().max_stream_decoded)?;
+        let img = read_first(image, self.limits().max_stream_decoded, self.codecs())?;
 
         // The displayed box the picture fills.
         let mut r = rect;
@@ -196,7 +196,7 @@ impl Document {
         Ok((im, r, img.orient))
     }
 
-    /// Place a JPEG or PNG image on page `index` (0-based) in `rect`
+    /// Place an image (JPEG, PNG, BMP, GIF, TIFF or WebP, D229) on page `index` (0-based) in `rect`
     /// (displayed-page coordinates, see [`Document::redact`]). Returns the
     /// annotation's object for [`StampMode::Annotation`], else `None`.
     pub fn place_image(

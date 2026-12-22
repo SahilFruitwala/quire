@@ -481,9 +481,12 @@ fn image_info_refuses_what_placing_refuses() {
     for bad in [&p[..60], &p[..20], &j[..30], &j[..2], &p[..8]] {
         assert_eq!(image_info(bad).unwrap_err().kind, ErrorKind::Syntax);
     }
-    for other in [&b""[..], b"GIF89a\x01\0\x01\0", b"%PDF-1.7\n", b"\xFF"] {
+    for other in [&b""[..], b"%PDF-1.7\n", b"\xFF"] {
         assert_eq!(image_info(other).unwrap_err().kind, ErrorKind::Unsupported);
     }
+    // D229: a GIF is read, so a truncated one is broken, not unsupported.
+    let e = image_info(b"GIF89a\x01\0\x01\0").unwrap_err();
+    assert_ne!(e.kind, ErrorKind::Unsupported);
     // A palette PNG without its palette.
     let p = png(5, 4, 3, 1, &pixels(20, 1), false, &[]);
     assert!(image_info(&p).is_err());
