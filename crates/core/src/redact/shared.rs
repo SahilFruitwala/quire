@@ -13,6 +13,11 @@
 //! - in any other resources dictionary in the file, an entry that points at
 //!   an object the page no longer uses.
 //!
+//! Form fields are drawn with fonts `/AcroForm /DR` names (D225). A font
+//! entry there also stays while a `/DA` anywhere names it, and goes only if
+//! it points at an object the page no longer uses. With a `/DS` or `/RV` rich
+//! text style anywhere, whose fonts are not read, they all stay.
+//!
 //! A pattern is named by content that paints with it, not by one that only
 //! selects it, and its own content counts only then.
 //!
@@ -102,6 +107,10 @@ struct Scan<'a> {
     /// Something couldn't be read and no dictionary can be pinned on it:
     /// nothing is removed.
     failed: bool,
+    /// The font names the `/DA` strings in the file set, in order.
+    appearance_fonts: Vec<Vec<u8>>,
+    /// Some dictionary has a rich text style.
+    styled: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -113,6 +122,8 @@ impl<'a> Scan<'a> {
             seen: Vec::new(),
             sided: Vec::new(),
             failed: false,
+            appearance_fonts: Vec::new(),
+            styled: false,
         }
     }
 
@@ -585,9 +596,38 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// Note the default appearances and rich text styles in `o`, without
+    /// following references: each object is looked at on its own.
+    fn styles(&mut self, o: &Object) {
+        let dict = match o {
+            Object::Array(a) => return a.iter().for_each(|o| self.styles(o)),
+            Object::Dict(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => return,
+        };
+        let doc = self.doc;
+        for (key, value) in dict.iter() {
+            // Resources are named at will, `DA` too: only text counts.
+            match (key.as_bytes(), doc.resolve(value).ok()) {
+                (b"DA", Some(Object::String(da))) => {
+                    for op in parse(&da.bytes) {
+                        if op.operator() == b"Tf"
+                            && let Some(Object::Name(n)) = op.operands().first()
+                        {
+                            add(&mut self.appearance_fonts, n.as_bytes().to_vec());
+                        }
+                    }
+                }
+                (b"DS" | b"RV", Some(Object::String(_))) => self.styled = true,
+                (b"RV", Some(Object::Stream(_))) => self.styled = true,
+                _ => self.styles(value),
+            }
+        }
+    }
+
     /// Go through what the file keeps, from the trailer and the pages, by
-    /// dictionaries alone (no content is read): returns those objects, and
-    /// makes targets of the entries of their resources dictionaries that
+    /// dictionaries alone (no content is read): returns those objects, notes
+    /// their [`Scan::styles`], and makes targets of the entries of their resources dictionaries that
     /// point at one of `removed`.
     fn reach(&mut self, tree: &PageTree, removed: &[ObjId]) -> Parents {
         let doc = self.doc;
@@ -604,6 +644,7 @@ impl<'a> Scan<'a> {
             let Ok(o) = doc.get(id) else {
                 continue;
             };
+            self.styles(o);
             let dict = match o {
                 Object::Dict(d) => d,
                 Object::Stream(s) => &s.dict,
@@ -653,9 +694,10 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Form fields are drawn with fonts `/AcroForm /DR` names, which no
-    /// content may name yet: it keeps them all.
-    fn field_fonts(&mut self) {
+    /// The `/AcroForm /DR` fonts that stay whether or not content names them
+    /// (D225): those a `/DA` sets, which fields may not have drawn with yet,
+    /// and those the redaction has nothing to do with.
+    fn field_fonts(&mut self, removed: &[ObjId]) {
         let Some(root) = self.doc.trailer().get(b"Root").and_then(Object::as_ref_id) else {
             return;
         };
@@ -668,8 +710,23 @@ impl<'a> Scan<'a> {
         };
         if let Some(form) = self.sub(&catalog, b"AcroForm")
             && let Some(dr) = self.sub(&form, b"DR")
+            && let Some(fonts) = self.sub(&dr, b"Font")
         {
-            self.need(&dr, b"Font", None);
+            for (name, value) in fonts.dict.iter() {
+                let name = name.as_bytes();
+                if self.styled
+                    || self
+                        .appearance_fonts
+                        .binary_search_by(|n| n.as_slice().cmp(name))
+                        .is_ok()
+                    || self
+                        .held(value)
+                        .iter()
+                        .all(|id| removed.binary_search(id).is_err())
+                {
+                    self.need(&dr, b"Font", Some(name));
+                }
+            }
         }
     }
 }
@@ -784,7 +841,7 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
         if scan.shared.is_empty() {
             return Ok(());
         }
-        scan.field_fonts();
+        scan.field_fonts(&removed);
         let parents = parents(&tree);
         scan.templates(&tree, &parents);
         // From the redacted page on: it needs what is its own, and redacting

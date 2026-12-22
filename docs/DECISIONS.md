@@ -3444,3 +3444,12 @@ Decided 2026-12-22. Amends D116, D222, D223. `/P0 scn` stayed after the path or 
 - **Not done:** a soft-mask group painting with a pattern inherited at the `gs`; a tiling pattern with no `/Resources` still keeps the page's fonts and property lists (D217's borrowing rule).
 - **Tests:** `crates/core/tests/redact.rs`, 8 (6 fail without the change).
 - **Size:** core WASM 2,702,621 → 2,708,747 bytes.
+
+## D225 — Redaction: an unused `/AcroForm /DR` font of redacted text leaves the file (security)
+Decided 2026-12-22. Amends D222, D223, which kept every `/DR` font, so the font and `/ToUnicode` of redacted text stayed when page resources were `/DR` or `/DR` listed the same font.
+- **Kept:** fonts any `/DA` names (fields, widgets, FreeText annotations, `/AcroForm`), fonts remaining content names, and fonts the redaction did not stop the page using. `/DR` fonts unrelated to the redaction are never removed.
+- **Rich text:** any `/DS` or `/RV` keeps all `/DR` fonts; their styles are not parsed.
+- **Intended exception:** a font a `/DA` names stays with its program and `/ToUnicode`, even if the redacted text used it: the field needs it.
+- **Not done:** font dictionaries written inline in `/DR /Font` are kept (no object number to match).
+- **Tests:** `crates/core/tests/redact.rs`, 3 new, 1 updated to give its font a `/DA`.
+- **Size:** core WASM 2,708,747 → 2,710,710 bytes.

@@ -1387,7 +1387,9 @@ fn form_field_fonts_stay_in_the_shared_resources() {
     let (f1, _) = p.fonts();
     let res = p.add(format!("<< /Font << /F1 {f1} 0 R >> >>"));
     let a = page_of(&mut p, &format!("/Resources {res} 0 R"), TWO_LINES);
-    p.catalog(&format!("/AcroForm << /Fields [] /DR {res} 0 R >>"));
+    p.catalog(&format!(
+        "/AcroForm << /Fields [] /DR {res} 0 R /DA (/F1 0 Tf 0 g) >>"
+    ));
     let mut doc = open(p.finish(&[a]));
     doc.redact(0, &[ALL]).unwrap();
     assert!(leaks(&save(&doc), b"nothing").font_program);
@@ -1864,5 +1866,86 @@ fn a_shading_pattern_painted_only_in_the_box_leaves_the_file() {
         let mut doc = open(p.finish(&[page]));
         doc.redact(0, &[CORNER]).unwrap();
         assert_eq!(everything(&doc).contains("SECRETSHADE"), kept, "{body}");
+    }
+}
+
+/// Redact `TOPSECRET` in `/F1`, which the page draws with from resources that
+/// `/AcroForm /DR` shares (`shared`) or lists too, with `form` entries in
+/// `/AcroForm`: whether the font's program and `/ToUnicode` were saved.
+fn field_font_saved(shared: bool, form: &dyn Fn(&mut Pdf) -> String) -> bool {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let dr = p.add(format!(
+        "<< /Font << /F1 {f1} 0 R /Helv << /Type /Font /Subtype /Type1 \
+         /BaseFont /Helvetica /Marker (UNRELATED) >> >> >>"
+    ));
+    let res = if shared {
+        format!("/Resources {dr} 0 R")
+    } else {
+        format!("/Resources << /Font << /F1 {f1} 0 R >> >>")
+    };
+    let extra = form(&mut p);
+    let page = page_of(&mut p, &res, "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET");
+    p.catalog(&format!("/AcroForm << /DR {dr} 0 R {extra} >>"));
+    let mut doc = open(p.finish(&[page]));
+    assert_eq!(doc.redact(0, &[LINE1]).unwrap().text.glyphs, 9);
+    let saved = save(&doc);
+    // A font the redaction has nothing to do with stays.
+    assert!(everything(&doc).contains("UNRELATED"), "shared {shared}");
+    let l = leaks(&saved, b"nothing");
+    assert_eq!(l.font_program, l.to_unicode, "{l:?}");
+    l.font_program
+}
+
+#[test]
+fn a_form_resources_font_no_field_uses_leaves_the_file() {
+    for shared in [true, false] {
+        for da in ["", "/DA (/Helv 0 Tf 0 g)"] {
+            let form = |_: &mut Pdf| format!("/Fields [] {da}");
+            assert!(!field_font_saved(shared, &form), "shared {shared} {da}");
+        }
+    }
+}
+
+#[test]
+fn a_form_resources_font_a_default_appearance_sets_stays() {
+    for shared in [true, false] {
+        // The form's own, and a field's, a child's and an inline widget's.
+        let form = |_: &mut Pdf| "/Fields [] /DA (/F1 0 Tf 0 g)".to_string();
+        assert!(field_font_saved(shared, &form), "form {shared}");
+        for place in 0..3 {
+            let form = |p: &mut Pdf| {
+                let da = "/DA (0 g /F1 12 Tf)";
+                let field = match place {
+                    0 => p.add(format!("<< /FT /Tx /T (a) {da} >>")),
+                    // The child inherits its parent's.
+                    1 => {
+                        let parent = p.reserve();
+                        let kid = p.add(format!("<< /Parent {parent} 0 R /T (k) >>"));
+                        p.put(
+                            parent,
+                            format!("<< /FT /Tx /T (a) {da} /Kids [{kid} 0 R] >>"),
+                        );
+                        parent
+                    }
+                    _ => p.add(format!(
+                        "<< /FT /Tx /T (a) /Kids [<< /Type /Annot /Subtype /Widget {da} >>] >>"
+                    )),
+                };
+                format!("/Fields [{field} 0 R]")
+            };
+            assert!(field_font_saved(shared, &form), "{shared} {place}");
+        }
+    }
+}
+
+#[test]
+fn rich_text_keeps_every_form_resources_font() {
+    for style in ["/RV (<body>x</body>)", "/DS (font: 12pt F1)"] {
+        let form = |p: &mut Pdf| {
+            let field = p.add(format!("<< /FT /Tx /T (a) {style} >>"));
+            format!("/Fields [{field} 0 R]")
+        };
+        assert!(field_font_saved(false, &form), "{style}");
     }
 }
