@@ -44,6 +44,15 @@ Quire's `docs/DECISIONS.md`).
   arithmetic wraps and saturates exactly as the scalar code, so the samples
   are byte-identical. `lib.rs` lets the feature lift `forbid(unsafe_code)`
   (the loads and stores are unsafe), as `x86` and `neon` do.
+- `src/mcu.rs`, multi-scan sequential images (Quire D230): a baseline
+  image written as one scan per component (what jpeg-encoder writes with
+  optimised Huffman tables) is decoded in rows of the scan component's
+  8×8 blocks (`scan_rows`), and each row is stored at `row * 8` lines of
+  that component. Upstream stopped after `mcu_y` rows and stored each at an
+  MCU row's offset, so with vertical subsampling (4:2:0) the luma scan was
+  cut short, the chroma scans were never read, and the image came out
+  green with no error. Without vertical subsampling the arithmetic is
+  unchanged. Tested in `crates/core/tests/jpeg_multiscan.rs`.
 - Removed from the published crate: `Cargo.lock`, `Cargo.toml.orig`,
   `.cargo_vcs_info.json`.
 
@@ -55,5 +64,5 @@ the same code as upstream.
 Copy the new release over `src/`, then reapply the changes above. They are
 small and kept apart: `scaled.rs`, the two fields, the XMP segment sort,
 one branch in `inner_decode_mcu_width`, and the two `wasm.rs` files with
-their `wasm_simd` hooks. Quire's `render::image` tests
+their `wasm_simd` hooks, and the multi-scan row count (D230). Quire's `render::image` tests
 (`scaled_jpeg_decoding`) check the result against full decodes.

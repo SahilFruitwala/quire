@@ -3486,3 +3486,24 @@ Decided 2026-12-22. Amends D217, D224, D226.
 - **Soft masks (correctness):** a `gs` that sets a soft mask counts as painting with the current colours (the group paints with the state at that point), so a pattern selected before it stays.
 - **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
 - **Size:** core WASM 2,714,040 → 2,717,077 bytes (D235 and D236 together).
+## D230 — JPEG: baseline images written one scan per component
+Decided 2026-12-22. jpeg-encoder with optimised Huffman tables, among others, writes a baseline 4:2:0 image as three non-interleaved scans. Vendored zune-jpeg 0.5.15 decoded it as all zeros (green), with no error even in strict mode, because a one-component scan was read in MCU rows (`mcu_y`) rather than in rows of that component's blocks. Luma (v = 2) has twice as many, so its scan was cut short and the chroma scans never read. libjpeg and PIL decode it.
+- **Change:** the vendored copy counts a one-component scan's rows as `ceil(h·v / 8·v_max)` and stores row `r` at `r·8` lines. When v = 1 nothing changes. Recorded in `vendor/zune-jpeg/QUIRE.md`.
+- **Tests:** `tests/jpeg_multiscan.rs` compares 4:2:0, 4:2:2, 4:4:4 and gray multi-scan files with their single-scan encodes (within 2 levels); 4:2:0 failed before (off by 255).
+- **Size:** about +0.2 KB WASM.
+
+## D231 — A `Tf` font that isn't there
+Decided 2026-12-22. When `Tf` names a font that `/Resources /Font` lacks, or that resolves to something without a `/Subtype` (not a font dictionary), Quire drew nothing; other renderers fall back to a default font.
+- **Change:** Quire now uses a non-embedded Helvetica (`Font::missing_font_dict`: Type1, StandardEncoding, its standard-14 substitute) for both rendering and text extraction, so the page shows and extracts the same text. Extraction marks the font `approximate`, since its metrics are a guess. Text shown with no `Tf` at all keeps the boxes-only stand-in. In WASM it draws once the Helvetica substitute is registered, as any non-embedded Helvetica.
+- **Test:** `tests/render.rs::missing_font_resource_draws_helvetica` (no `/Font`, a missing object, a non-font dictionary): ink where "Page 1" is and the text extracted. Fails before.
+
+## D232 — DeviceCMYK stays on pdf.js's polynomial
+Decided 2026-12-22. Reported while moving FileMite from MuPDF: cyan 100% renders (0,185,242), about 20 levels more saturated than MuPDF's (0,172,238). That is D71's documented choice (pdf.js's fitted `DeviceCmykCS` polynomial, Apache-2.0), not an unprincipled approximation, and it matches its reference exactly, so it is kept. MuPDF most likely uses an ICC CMYK profile. The CC0 `CGATS001Compat-v2-micro.icc` route D71 lists as "for later" would bring cyan to about (0,174,239) for a few KB; revisit it as a deliberate change, together with D146's gray and the D188 gamut projection, with a snapshot update.
+
+## D233 — Sparse pages: what the time goes on
+Decided 2026-12-22. Reported: a blank page at 1600 px takes about 4.6 ms and render time scales with pixel count on near-empty pages.
+- **Blank pages:** Quire does one pass over the canvas, the background memset. At 1600 px (13 MB RGBA) that costs about what a plain JS `fill` of the same buffer does (4.7 ms on the test VM), because the buffer no longer fits in cache. It is the floor for producing the image.
+- **Text pages:** profiling (callgrind) showed glyph blending, SipHash on glyph-cache keys, and a user-space outline transform per glyph that only stroke, pattern and clip modes use. Changes: opaque unclipped glyph rows take a shortcut through `Ink::row` (same arithmetic); outlines are transformed only when needed; glyph and outline caches use a multiplicative hasher (lookup-only maps, so no order changes); `to_jpeg` encodes packed RGB/Gray rows without copying and skips the composite for opaque pixels.
+- **Output:** byte-identical; tests compare the shortcuts with the general paths, and page hashes are unchanged.
+- **Measured** (native, warm, 4-vCPU VM, noisy): text page −35% at 800 px, −15% at 1600 px; blank and image pages unchanged.
+- **Not done:** caching decoded images between renders; a cheaper integer blend, which would change bytes.

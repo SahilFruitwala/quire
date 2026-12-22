@@ -6,7 +6,6 @@
 //! no allocation; only other shapes rasterise a mask, which later clips
 //! share rather than copy.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::blend::{Blend, Memo, composite, lerp, unit};
@@ -397,6 +396,31 @@ impl Ink {
         let Some(dst) = data.get_mut(start..end) else {
             return;
         };
+        let scale = self.alpha / 255.0;
+        if clip.is_none() && self.alpha >= 1.0 {
+            // Opaque ink, no clip (most text, D233): the loop below with
+            // every per-pixel test that can't apply taken out. The same
+            // arithmetic, so the same bytes.
+            let mut last: Option<((u32, u32), [u8; 4])> = None;
+            for (px, &c) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov) {
+                match c {
+                    0 => {}
+                    255 => *px = self.solid,
+                    _ => {
+                        let a = f32::from(c) * scale;
+                        let key = (u32::from_le_bytes(*px), a.to_bits());
+                        match last {
+                            Some((k, out)) if k == key => *px = out,
+                            _ => {
+                                self.mix(px, a);
+                                last = Some((key, *px));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // A plain rectangular clip covers its inside whole pixels fully: work
         // out the row's share once and skip the per-pixel lookup there.
         let rect = match clip {
@@ -410,7 +434,6 @@ impl Ink {
             }
             _ => None,
         };
-        let scale = self.alpha / 255.0;
         // Other clips (a mask, or a rectangle within one): their row once.
         let row_clip = match (clip, rect) {
             (Some(c), None) => Some(RowClip::new(Some(c), y)),
@@ -552,7 +575,7 @@ type GlyphKey = (usize, [u64; 4], u8, u8);
 /// Rasterised glyphs (D72), kept between renders in a `RenderCache` (D74).
 #[derive(Default)]
 pub(crate) struct GlyphCache {
-    map: HashMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
+    map: super::FastMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
     bytes: usize,
 }
 
@@ -2918,6 +2941,34 @@ mod tests {
                     ink.mix(&mut px, a);
                     assert_eq!(px.to_vec(), want, "{colour:?} {d} {a}");
                 }
+            }
+        }
+    }
+
+    /// D233: an opaque ink with no clip (the shortcut) blends a coverage
+    /// row as the general loop does, which a clip rectangle around the
+    /// whole canvas takes: same bytes for every coverage over varied
+    /// backdrops.
+    #[test]
+    fn unclipped_ink_rows_match_the_general_loop() {
+        let cov: Vec<u8> = (0..=255u8)
+            .chain([0, 0, 255, 255, 255, 128, 128, 128, 7, 0, 255])
+            .collect();
+        let w = cov.len() + 4;
+        let backdrop: Vec<u8> = (0..w * 4 * 3).map(|i| (i * 53 % 256) as u8).collect();
+        let whole = Clip::Rect {
+            r: [-10.0, -10.0, 1e6, 1e6],
+            pix: IRect::new(-10, -10, 1_000_000, 1_000_000),
+            base: None,
+        };
+        for colour in [[1.0, 0.0, 0.5], [0.2, 0.9, 0.0], [0.0; 3], [1.0; 3]] {
+            let ink = Ink::new(colour, 1.0).unwrap();
+            for y in 0..3 {
+                let (mut fast, mut general) = (backdrop.clone(), backdrop.clone());
+                ink.row(&mut fast, w, (0, 0), None, y, 2, &cov);
+                ink.row(&mut general, w, (0, 0), Some(&whole), y, 2, &cov);
+                assert_eq!(fast, general, "{colour:?} row {y}");
+                assert_ne!(fast, backdrop);
             }
         }
     }

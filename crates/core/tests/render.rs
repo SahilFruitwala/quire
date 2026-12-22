@@ -3149,3 +3149,37 @@ fn a_region_of_a_knockout_or_mixing_page_is_that_part_of_the_page() {
         }
     }
 }
+
+/// D231: a `Tf` naming a font that isn't in `/Resources /Font` draws (and
+/// extracts) as Helvetica instead of drawing nothing.
+#[test]
+fn missing_font_resource_draws_helvetica() {
+    let content = "BT /F1 12 Tf 10 20 Td (Page 1) Tj ET";
+    for page in [
+        "/Resources <<>>",
+        "/Resources <</Font <</F1 7 0 R>>>>",
+        "/Resources <</Font <</F1 5 0 R>>>>",
+    ] {
+        let d = doc(page, content, &["<</Foo 1>>".to_string()]);
+        let p = render(&d);
+        // The text sits in x 10..50, y (from the top) 21..40 of 100×50.
+        let mut inked = 0;
+        for y in 0..50 {
+            for x in 0..100 {
+                if px(&p, x, y)[0] < 128 {
+                    assert!(
+                        (8..60).contains(&x) && (15..45).contains(&y),
+                        "{page}: ink at {x},{y}"
+                    );
+                    inked += 1;
+                }
+            }
+        }
+        assert!(inked > 20, "{page}: only {inked} dark pixels");
+        let text = d
+            .page_text(0, &quire_pdf::TextOptions::default())
+            .unwrap()
+            .text();
+        assert!(text.contains("Page 1"), "{page}: extracted {text:?}");
+    }
+}

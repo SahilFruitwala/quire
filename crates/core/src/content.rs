@@ -1351,6 +1351,7 @@ fn walk_content(doc: &Document, page: &Page, content: &[u8], visit: &mut dyn FnM
         active: HashSet::new(),
         fonts: HashMap::new(),
         fallback: None,
+        missing: None,
         direct: HashMap::new(),
     };
     let mut diag = Diagnostics::new(false, 0);
@@ -1373,6 +1374,7 @@ pub fn walk_ops(
         active: HashSet::new(),
         fonts: HashMap::new(),
         fallback: None,
+        missing: None,
         direct: HashMap::new(),
     };
     w.ops(&mut ops.iter(), res, start, None, 0, visit);
@@ -1386,6 +1388,8 @@ struct Walk<'d> {
     /// and kept in the document for the next page (D202).
     fonts: HashMap<ObjId, Arc<Font>>,
     fallback: Option<Arc<Font>>,
+    /// Helvetica for a missing `Tf` font (D231).
+    missing: Option<Arc<Font>>,
     /// Direct font dictionaries, by address (D202).
     direct: HashMap<usize, Arc<Font>>,
 }
@@ -1393,6 +1397,17 @@ struct Walk<'d> {
 impl Walk<'_> {
     /// The font for `name`; [`Font::fallback`] when it's missing or
     /// unreadable, so shown text always gets boxes.
+    /// Helvetica, for a `Tf` whose font is missing or isn't a font (D231).
+    fn missing(&mut self) -> Arc<Font> {
+        let doc = self.doc;
+        Arc::clone(self.missing.get_or_insert_with(|| {
+            let mut f = Font::load(doc, &Font::missing_font_dict());
+            // The real font is unknown: its metrics are a guess.
+            f.approximate = true;
+            Arc::new(f)
+        }))
+    }
+
     fn font(&mut self, fonts: Option<&Dict>, text: &TextState) -> Arc<Font> {
         let named = || {
             fonts
@@ -1400,6 +1415,11 @@ impl Walk<'_> {
                 .and_then(|(f, n)| f.get(n.as_bytes()))
         };
         let Some(o) = text.font_object.as_ref().or_else(named) else {
+            // `Tf` named a font that isn't there: Helvetica, as rendering
+            // draws it (D231). No `Tf` at all keeps the boxes-only stand-in.
+            if text.font.is_some() {
+                return self.missing();
+            }
             return Arc::clone(
                 self.fallback
                     .get_or_insert_with(|| Arc::new(Font::fallback())),
@@ -1428,10 +1448,10 @@ impl Walk<'_> {
         {
             return Arc::clone(f);
         }
-        let f = Arc::new(match self.doc.resolved_dict(Some(o)) {
-            Some(d) => Font::load(self.doc, d),
-            None => Font::fallback(),
-        });
+        let f = match self.doc.resolved_dict(Some(o)) {
+            Some(d) if Font::is_font_dict(d) => Arc::new(Font::load(self.doc, d)),
+            _ => self.missing(),
+        };
         if let Object::Ref(id) = o {
             self.fonts.insert(*id, Arc::clone(&f));
             self.doc.keep_walk_font(*id, &f);
