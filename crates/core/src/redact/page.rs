@@ -37,8 +37,9 @@ impl Default for RedactOptions {
     }
 }
 
-/// What [`redact_page`] did.
+/// What [`redact_page`] did. More counts may be added.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Redaction {
     pub text: TextRedaction,
     pub images: ImageRedaction,
@@ -51,6 +52,15 @@ pub struct Redaction {
     pub annotations: usize,
     /// Form fields removed with their widgets.
     pub fields: usize,
+    /// Objects that couldn't be read (undecodable content, a broken
+    /// reference, nesting too deep) while deciding what of the removed
+    /// content's resources may leave the file (D234).
+    pub unreadable: usize,
+    /// Resource entries kept only because content that couldn't be read
+    /// might use them: each may hold a removed original, such as a font
+    /// of redacted text or the unredacted image (D234). Zero when nothing
+    /// was left behind for that reason.
+    pub kept_unreadable: usize,
 }
 
 impl Redaction {
@@ -187,7 +197,7 @@ fn redact_stream(
         // fonts it drew with may be unused now (D217).
         let text_gone = rep.text.glyphs > glyphs_before || removed.spans > spans_before;
         t.drop_unseen_patterns(doc, depth == 0);
-        t.prune_resources(doc, text_gone);
+        t.prune_resources(doc, text_gone, &mut removed.unread);
     }
     Ok(changed)
 }
@@ -269,7 +279,7 @@ fn redact_form(
     // has none of its own, and then still list the fonts that stream drew
     // with and a redaction removed (D217): keep the ones the copy uses.
     if s.dict.get(b"Resources").is_none() {
-        sub.prune_resources(doc, true);
+        sub.prune_resources(doc, true, &mut removed.unread);
     }
     let mut dict = s.dict.clone();
     for k in [&b"Filter"[..], b"DecodeParms", b"Length", b"DL"] {
@@ -497,8 +507,10 @@ pub fn redact_page(
     rep.fields = fields;
     tags::finish(doc, page.id, &removed)?;
     if changed || annots > 0 {
-        shared::prune(doc, used)?;
+        shared::prune(doc, used, &mut removed.unread)?;
     }
+    rep.unreadable = removed.unread.objects.len();
+    rep.kept_unreadable = removed.unread.kept;
     Ok(rep)
 }
 

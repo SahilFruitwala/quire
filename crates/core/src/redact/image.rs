@@ -784,12 +784,12 @@ pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<
     let report = image_pass(doc, &mut t, rects, &mut removed)?;
     if report != ImageRedaction::default() {
         t.drop_unseen_patterns(doc, true);
-        t.prune_resources(doc, removed.spans > 0);
+        t.prune_resources(doc, removed.spans > 0, &mut removed.unread);
         let used = super::shared::used(doc, page.id)?;
         doc.set_page_ops(page.id, &t.ops)?;
         set_resources(doc, page.id, t.res)?;
         super::tags::finish(doc, page.id, &removed)?;
-        super::shared::prune(doc, used)?;
+        super::shared::prune(doc, used, &mut removed.unread)?;
     }
     Ok(report)
 }

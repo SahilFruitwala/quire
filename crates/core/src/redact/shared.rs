@@ -24,7 +24,7 @@
 //! (D226), so what only an unused font draws goes with it.
 //!
 //! When some content that could use a dictionary can't be read, it keeps
-//! everything.
+//! everything. That is counted in [`Unread`] (D234), for the report.
 
 use std::collections::HashMap;
 
@@ -73,10 +73,37 @@ struct At<'a> {
 }
 
 /// A category dictionary with entries that may go: each one's name, and
-/// whether content that remains needs it.
+/// whether content that remains needs it ([`NEEDED`]) or content that
+/// couldn't be read might ([`BLIND`]).
 struct Shared {
     loc: Loc,
-    entries: Vec<(Vec<u8>, bool)>,
+    entries: Vec<(Vec<u8>, u8)>,
+}
+
+const NEEDED: u8 = 1;
+const BLIND: u8 = 2;
+
+/// What redaction couldn't read while deciding what to keep (D234): the
+/// objects, and how many entries naming removed originals stayed because
+/// of them.
+#[derive(Debug, Default)]
+pub(crate) struct Unread {
+    /// Sorted.
+    pub(crate) objects: Vec<ObjId>,
+    pub(crate) kept: usize,
+}
+
+impl Unread {
+    pub(crate) fn object(&mut self, id: ObjId) {
+        add(&mut self.objects, id);
+    }
+
+    fn merge(&mut self, other: Unread) {
+        for id in other.objects {
+            self.object(id);
+        }
+        self.kept = self.kept.saturating_add(other.kept);
+    }
 }
 
 /// What [`used`] notes about the redacted page.
@@ -113,6 +140,8 @@ struct Scan<'a> {
     appearance_fonts: Vec<Vec<u8>>,
     /// Some dictionary has a rich text style.
     styled: bool,
+    /// What couldn't be read.
+    unread: Unread,
 }
 
 impl<'a> Scan<'a> {
@@ -126,6 +155,7 @@ impl<'a> Scan<'a> {
             failed: false,
             appearance_fonts: Vec::new(),
             styled: false,
+            unread: Unread::default(),
         }
     }
 
@@ -139,6 +169,7 @@ impl<'a> Scan<'a> {
                 Err(_) => break,
             }
         }
+        self.unread.object(id);
         self.failed = true;
         (id, &Object::Null)
     }
@@ -201,8 +232,8 @@ impl<'a> Scan<'a> {
     }
 
     /// Content needs `name` (`None`: any name) from the `category`
-    /// dictionary of `res`.
-    fn need(&mut self, res: &At<'a>, category: &[u8], name: Option<&[u8]>) {
+    /// dictionary of `res`; `blind`: content that couldn't be read might.
+    fn need(&mut self, res: &At<'a>, category: &[u8], name: Option<&[u8]>, blind: bool) {
         let Some(d) = self.sub(res, category) else {
             return;
         };
@@ -219,8 +250,11 @@ impl<'a> Scan<'a> {
             return;
         };
         if let Some(s) = self.shared.get_mut(i) {
+            let flag = if blind { BLIND } else { NEEDED };
             for (entry, needed) in &mut s.entries {
-                *needed |= name.is_none_or(|n| n == entry.as_slice());
+                if name.is_none_or(|n| n == entry.as_slice()) {
+                    *needed |= flag;
+                }
             }
         }
     }
@@ -248,7 +282,7 @@ impl<'a> Scan<'a> {
         if let Some(s) = self.shared.get_mut(i) {
             for name in names {
                 if s.entries.iter().all(|e| e.0 != name) {
-                    s.entries.push((name, false));
+                    s.entries.push((name, 0));
                 }
             }
         }
@@ -280,7 +314,7 @@ impl<'a> Scan<'a> {
 
     /// Read content whose names resolve against `scope`, on a page with
     /// resources `page`. `data` is `None` when it can't be decoded: it then
-    /// needs everything in scope, and may draw any form there.
+    /// may need everything in scope, and draw any form there.
     fn content(
         &mut self,
         data: Option<Vec<u8>>,
@@ -288,10 +322,6 @@ impl<'a> Scan<'a> {
         page: Option<&At<'a>>,
         depth: usize,
     ) {
-        if depth > MAX_FORM_DEPTH {
-            self.failed = true;
-            return;
-        }
         let mut drawn: Vec<Vec<u8>> = Vec::new();
         let mut painted: Vec<Vec<u8>> = Vec::new();
         let mut fonts: Vec<Vec<u8>> = Vec::new();
@@ -324,7 +354,7 @@ impl<'a> Scan<'a> {
                     continue;
                 };
                 for res in scope {
-                    self.need(res, category, Some(n.as_bytes()));
+                    self.need(res, category, Some(n.as_bytes()), false);
                 }
                 let named = if category == CATEGORIES[0] {
                     &mut drawn
@@ -340,7 +370,7 @@ impl<'a> Scan<'a> {
         } else {
             for res in scope {
                 for category in CATEGORIES {
-                    self.need(res, category, None);
+                    self.need(res, category, None, true);
                 }
                 self.names(res, b"XObject", &mut drawn);
                 self.names(res, b"Font", &mut fonts);
@@ -350,7 +380,7 @@ impl<'a> Scan<'a> {
         // be read, and counts when all the page holds is being listed.
         if !readable || self.listing.as_ref().is_some_and(|l| l.listed) {
             for res in scope {
-                self.need(res, CATEGORIES[4], None);
+                self.need(res, CATEGORIES[4], None, !readable);
                 self.names(res, CATEGORIES[4], &mut painted);
             }
         }
@@ -459,11 +489,25 @@ impl<'a> Scan<'a> {
         if !add(&mut self.seen, key) {
             return;
         }
+        if depth > MAX_FORM_DEPTH {
+            self.unread.object(id);
+            self.failed = true;
+            return;
+        }
         if let Some(own) = &own {
             self.list(own);
         }
-        let data = self.doc.decoded(s).ok();
+        let data = self.read(id, s);
         self.content(data, &scope, page, depth);
+    }
+
+    /// The decoded data of stream `id`, noting it when it can't be read.
+    fn read(&mut self, id: ObjId, s: &Stream) -> Option<Vec<u8>> {
+        let data = self.doc.decoded(s).ok();
+        if data.is_none() {
+            self.unread.object(id);
+        }
+        data
     }
 
     /// The content the graphics states of `res` hold, whether or not one is
@@ -548,6 +592,9 @@ impl<'a> Scan<'a> {
             self.list(res);
         }
         let data = self.doc.page_content(page).ok();
+        if data.is_none() {
+            self.unread.object(page.id);
+        }
         self.content(data, res.as_slice(), res.as_ref(), 0);
         let doc = self.doc;
         let get = |o: &'a Object| doc.resolve(o).ok();
@@ -752,7 +799,7 @@ impl<'a> Scan<'a> {
                         .iter()
                         .all(|id| removed.binary_search(id).is_err())
                 {
-                    self.need(&dr, b"Font", Some(name));
+                    self.need(&dr, b"Font", Some(name), false);
                 }
             }
             self.glyphs(&dr, &set, std::slice::from_ref(&dr), None, 0);
@@ -810,6 +857,7 @@ fn walk(doc: &Document, page: ObjId, listed: bool) -> Result<Used> {
     if let Some(p) = tree.pages.iter().find(|p| p.id == page) {
         scan.page(p, &parents(&tree));
     }
+    let unread = std::mem::take(&mut scan.unread);
     let (locs, objects, patterns) = scan
         .listing
         .map(|l| (l.locs, l.objects, l.patterns))
@@ -819,26 +867,32 @@ fn walk(doc: &Document, page: ObjId, listed: bool) -> Result<Used> {
         locs,
         objects,
         patterns,
+        unread,
     })
 }
 
 /// What [`used`] found: the page, the shareable dictionaries, the objects
-/// and the `/Pattern` dictionaries, each list in order.
+/// and the `/Pattern` dictionaries, each list in order, and what it
+/// couldn't read.
 pub(super) struct Used {
     page: ObjId,
     locs: Vec<Loc>,
     objects: Vec<ObjId>,
     patterns: Vec<Loc>,
+    unread: Unread,
 }
 
 /// Remove the entries that name originals of the redacted page and that no
 /// page, template, appearance, icon, form, pattern, soft mask or glyph that
 /// remains needs. `before` is what [`used`] found before the rewrite.
-pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
+/// What couldn't be read on the way is added to `unread`.
+pub(super) fn prune(doc: &mut Document, before: Used, unread: &mut Unread) -> Result<()> {
     let redacted = before.page;
+    unread.merge(before.unread);
     // The objects the page used and no longer does.
     let mut removed = before.objects;
-    let after = walk(doc, redacted, false)?;
+    let mut after = walk(doc, redacted, false)?;
+    unread.merge(std::mem::take(&mut after.unread));
     removed.retain(|id| after.objects.binary_search(id).is_err());
     if removed.is_empty() && before.locs.is_empty() && after.patterns.is_empty() {
         return Ok(());
@@ -868,6 +922,7 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
         }
         // No entry to remove: no content needs reading.
         if scan.shared.is_empty() {
+            unread.merge(scan.unread);
             return Ok(());
         }
         scan.field_fonts(&removed);
@@ -879,18 +934,35 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
         let first = first.unwrap_or(0);
         for page in tree.pages.iter().cycle().skip(first).take(tree.pages.len()) {
             // Stop once every entry is needed.
-            if scan.failed || scan.shared.iter().all(|s| s.entries.iter().all(|e| e.1)) {
+            let needed = |s: &Shared| s.entries.iter().all(|e| e.1 & NEEDED != 0);
+            if scan.failed || scan.shared.iter().all(needed) {
                 break;
             }
             scan.page(page, &parents);
         }
-        if scan.failed {
+        // Entries that stay only because something couldn't be read.
+        let failed = scan.failed;
+        let kept = scan
+            .shared
+            .iter()
+            .flat_map(|s| &s.entries)
+            .filter(|e| {
+                if failed {
+                    e.1 & NEEDED == 0
+                } else {
+                    e.1 == BLIND
+                }
+            })
+            .count();
+        unread.merge(std::mem::take(&mut scan.unread));
+        unread.kept = unread.kept.saturating_add(kept);
+        if failed {
             return Ok(());
         }
         scan.shared
     };
     for Shared { loc, entries } in shared {
-        if entries.iter().all(|e| e.1) {
+        if entries.iter().all(|e| e.1 != 0) {
             continue;
         }
         let (id, path) = loc;
@@ -910,7 +982,7 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
             dict.retain(|n| {
                 entries
                     .iter()
-                    .all(|(e, needed)| *needed || e.as_slice() != n.as_bytes())
+                    .all(|(e, needed)| *needed != 0 || e.as_slice() != n.as_bytes())
             });
             doc.set(id, object);
         }

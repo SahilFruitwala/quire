@@ -2078,3 +2078,74 @@ fn a_type_3_font_set_without_a_name_in_the_content_keeps_its_image() {
     doc.redact(0, &[CORNER]).unwrap();
     assert!(everything(&doc).contains("SECRETPX"));
 }
+
+// ---- What redaction couldn't read is reported (D234) ----
+
+#[test]
+fn a_form_that_cant_be_read_is_reported_with_the_fonts_it_keeps() {
+    for broken in [false, true] {
+        // Drawn before the text, so the page's `Tf` goes either way.
+        let mut p = Pdf::new();
+        let (f1, f2) = p.fonts();
+        let filter = if broken { "/Filter /NoSuchDecode" } else { "" };
+        let form = p.stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 400 100] {filter}"),
+            b"BT /F2 20 Tf 50 30 Td (keepme) Tj ET",
+        );
+        let page = p.page(
+            &format!("/Font << /F1 {f1} 0 R /F2 {f2} 0 R >> /XObject << /Fm1 {form} 0 R >>"),
+            "q /Fm1 Do Q BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET",
+        );
+        let mut doc = open(p.finish(&[page]));
+        let r = doc.redact(0, &[LINE1]).unwrap();
+        let l = leaks(&save(&doc), b"nothing");
+        assert_eq!(l.font_program, broken, "{l:?}");
+        // The form, and `/F1` and `/F2`, which only it might still use.
+        let want = if broken { (1, 2) } else { (0, 0) };
+        assert_eq!((r.unreadable, r.kept_unreadable), want, "{r:?}");
+    }
+}
+
+#[test]
+fn another_page_that_cant_be_read_is_reported_with_the_original_it_keeps() {
+    for broken in [false, true] {
+        let mut p = Pdf::new();
+        let im = marked_image(&mut p, "SECRETPX");
+        p.tree = format!("/Resources << /XObject << /Im {im} 0 R >> >>");
+        let a = page_of(&mut p, "", DRAW_IM);
+        let filter = if broken { "/Filter /NoSuchDecode" } else { "" };
+        let c = p.stream(filter, b"0 0 9 9 re f");
+        let b = p.add(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents {c} 0 R >>"
+        ));
+        let mut doc = open(p.finish(&[a, b]));
+        let r = doc.redact(0, &[Rect::new(0.0, 0.0, 400.0, 400.0)]).unwrap();
+        let saved = everything(&doc).contains("SECRETPX");
+        // Page 2 might draw `/Im`: the original stays, and that is said.
+        assert_eq!(saved, broken);
+        let want = if broken { (1, 1) } else { (0, 0) };
+        assert_eq!((r.unreadable, r.kept_unreadable), want, "{r:?}");
+    }
+}
+
+#[test]
+fn a_type_3_glyph_that_cant_be_read_keeps_the_fonts_it_might_set() {
+    // Without resources of its own it uses the page's: it might set `/F1`.
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let proc = p.stream("/Filter /NoSuchDecode", b"1000 0 d0 BT /F1 1 Tf (a) Tj ET");
+    let t3 = p.add(format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {proc} 0 R >> \
+         /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>"
+    ));
+    let page = p.page(
+        &format!("/Font << /F1 {f1} 0 R /T3 {t3} 0 R >>"),
+        "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET BT /T3 20 Tf 50 50 Td (a) Tj ET",
+    );
+    let mut doc = open(p.finish(&[page]));
+    let r = doc.redact(0, &[LINE1]).unwrap();
+    let l = leaks(&save(&doc), b"nothing");
+    assert!(l.font_program, "{l:?}");
+    assert!(r.unreadable >= 1 && r.kept_unreadable >= 1, "{r:?}");
+}

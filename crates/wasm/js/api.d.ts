@@ -1048,6 +1048,19 @@ export interface RedactionReport {
   forms: { copied: number; removed: number };
   annotations: number;
   fields: number;
+  /**
+   * Objects that couldn't be read (undecodable content, a broken reference,
+   * nesting too deep) while deciding which resources of the removed content
+   * may leave the file.
+   */
+  unreadable: number;
+  /**
+   * Resource entries kept only because content that couldn't be read might
+   * use them. Each may hold a removed original (a font of redacted text, the
+   * unredacted image): when this is not 0, the saved file may still contain
+   * some of what was redacted.
+   */
+  keptUnreadable: number;
 }
 
 export type AnnotationSpec = AnnotationCommon & (

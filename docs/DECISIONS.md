@@ -3461,3 +3461,13 @@ Decided 2026-12-22. Amends D217, D222, D223. Every listed Type 3 font counted as
 - **Also fixes:** a font set only through `gs` keeps what its glyphs draw on a rewritten page.
 - **Tests:** `crates/core/tests/redact.rs`, 4 (all fail without the change).
 - **Size:** core WASM 2,710,710 → 2,712,340 bytes.
+
+## D234 — Redaction: what it couldn't read is reported
+Decided 2026-12-22. Amends D217, D222, D223. When content that might use a resource couldn't be read, redaction kept the resource without saying so.
+- **Report:** `Redaction::unreadable` counts the distinct objects that couldn't be read while deciding what may leave the file (undecodable content, a broken or looping reference, nesting too deep). `Redaction::kept_unreadable` counts the resource entries kept only because such content might use them, in the page's or a form copy's own resources (D217) and in other dictionaries (D222/D223). If it is not 0, the saved file may still hold some of what was redacted.
+- **JS / C / Python:** `unreadable` and `keptUnreadable` in the report JSON and in `api.d.ts`.
+- **API:** `Redaction` is now `#[non_exhaustive]`, as `merge`, `render` and `outline` types already are, so counts can be added later without a breaking change. The single-pass reports (`TextRedaction`, `ImageRedaction`, `LineArtRedaction`) are unchanged and don't carry the counts.
+- **Also fixed:** a Type 3 glyph procedure without resources that can't be decoded keeps the fonts and property lists it might use, and is counted. It used to be read as empty.
+- **Limits:** `kept_unreadable` counts resource entries, not objects. A `Tf` inside content the walk itself can't finish marks its font as used, so that font isn't counted.
+- **Tests:** `crates/core/tests/redact.rs`, 3; one JS binding test; FFI and Python check the keys.
+- **Size:** core WASM 2,712,340 → 2,714,040 bytes.

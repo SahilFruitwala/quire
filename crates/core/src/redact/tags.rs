@@ -37,6 +37,8 @@ pub(crate) struct Removed {
     pub(crate) replaced: HashMap<ObjId, Option<ObjId>>,
     /// Property lists that lost a key.
     pub(crate) spans: usize,
+    /// What couldn't be read while pruning resources (D234).
+    pub(crate) unread: super::shared::Unread,
 }
 
 impl Removed {

@@ -850,7 +850,7 @@ pub unsafe extern "C" fn quire_redact(
         let s = format!(
             "{{\"text\":{{\"glyphs\":{},\"markedContent\":{}}},\"images\":{{\"painted\":{},\"removed\":{}}},\
              \"lineArt\":{{\"paths\":{},\"shadings\":{}}},\"forms\":{{\"copied\":{},\"removed\":{}}},\
-             \"annotations\":{},\"fields\":{}}}",
+             \"annotations\":{},\"fields\":{},\"unreadable\":{},\"keptUnreadable\":{}}}",
             r.text.glyphs,
             r.text.marked_content,
             r.images.painted,
@@ -860,7 +860,9 @@ pub unsafe extern "C" fn quire_redact(
             r.forms_copied,
             r.forms_removed,
             r.annotations,
-            r.fields
+            r.fields,
+            r.unreadable,
+            r.kept_unreadable
         );
         *out = QuireBuffer::from_vec(s.into_bytes());
         Ok(())

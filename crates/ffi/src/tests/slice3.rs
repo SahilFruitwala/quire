@@ -759,6 +759,10 @@ fn redaction() {
     // SAFETY: as above.
     let r = string(|b| unsafe { quire_redact(doc, 2, all.as_ptr(), 1, red.as_ptr(), false, b) });
     assert!(r.contains("\"annotations\":"), "{r}");
+    assert!(
+        r.ends_with(",\"unreadable\":0,\"keptUnreadable\":0}"),
+        "{r}"
+    );
     // SAFETY: as above.
     string(|b| unsafe { quire_redact(doc, 3, all.as_ptr(), 1, ptr::null(), true, b) });
     let mut buf = QuireBuffer::EMPTY;

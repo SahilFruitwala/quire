@@ -141,6 +141,7 @@ def test_redact(classic):
     before = classic.text(1)
     r = classic.redact(1, [[0, 0, 10000, 10000]])
     assert isinstance(r, dict)
+    assert (r["unreadable"], r["keptUnreadable"]) == (0, 0)
     assert classic.text(1).strip() == "" != before.strip()
 
 

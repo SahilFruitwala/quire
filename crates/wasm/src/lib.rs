@@ -1194,7 +1194,7 @@ impl RawPdf {
         Ok(format!(
             "{{\"text\":{{\"glyphs\":{},\"markedContent\":{}}},\"images\":{{\"painted\":{},\"removed\":{}}},\
              \"lineArt\":{{\"paths\":{},\"shadings\":{}}},\"forms\":{{\"copied\":{},\"removed\":{}}},\
-             \"annotations\":{},\"fields\":{}}}",
+             \"annotations\":{},\"fields\":{},\"unreadable\":{},\"keptUnreadable\":{}}}",
             r.text.glyphs,
             r.text.marked_content,
             r.images.painted,
@@ -1204,7 +1204,9 @@ impl RawPdf {
             r.forms_copied,
             r.forms_removed,
             r.annotations,
-            r.fields
+            r.fields,
+            r.unreadable,
+            r.kept_unreadable
         ))
     }
 

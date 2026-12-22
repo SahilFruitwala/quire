@@ -2070,3 +2070,25 @@ test("redact drops the structure text and thumbnail of what it removed (D218)", 
   assert.doesNotMatch(out, /ALT-secret|THUMBPIX|\/Thumb/);
   assert.match(out, /ALT-public/);
 });
+
+test("redact reports what it couldn't read and kept for it (D234)", () => {
+  // Page 2 shares page 1's resources and its content can't be decoded: it
+  // might draw the image page 1 drew, so the original stays and is counted.
+  const draw = "q 200 0 0 200 0 0 cm /Im Do Q";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] /Resources <</XObject <</Im 7 0 R>>>>>>",
+    "<</Type /Page /Parent 2 0 R /Contents 5 0 R>>",
+    "<</Type /Page /Parent 2 0 R /Contents 6 0 R>>",
+    `<</Length ${draw.length}>>\nstream\n${draw}\nendstream`,
+    "<</Filter /NoSuchDecode /Length 12>>\nstream\n0 0 9 9 re f\nendstream",
+    "<</Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 8>>\nstream\nSECRETPX\nendstream",
+  ]);
+  using pdf = Pdf.open(input);
+  const r = pdf.redact(0, [[0, 0, 200, 200]]);
+  assert.equal(r.unreadable, 1);
+  assert.equal(r.keptUnreadable, 1);
+  using clean = Pdf.open(corpus("classic.pdf"));
+  const c = clean.redact(0, [[0, 0, 10000, 10000]]);
+  assert.deepEqual([c.unreadable, c.keptUnreadable], [0, 0]);
+});
