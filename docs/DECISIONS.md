@@ -3419,3 +3419,18 @@ Decided 2026-12-22. Amends D116, D217, D218. A redacted page gets its own `/Reso
 - **Tests:** `crates/core/tests/redact.rs`, 10 (7 fail without the change).
 - **Size:** core WASM 2,678,183 → 2,696,154 bytes (+18.0 KB).
 - **Not run:** the redaction corpus gate.
+
+## D223 — Redaction: no resources dictionary keeps naming a removed original (security)
+Decided 2026-12-22. Amends D116, D222. D222 cleaned only the dictionaries the redacted page used. Another page's own `/Resources` listing the image without drawing it, or a `/Pages` dictionary the page overrides, still got the original saved.
+- **Removed originals:** what the page's content and appearances drew or named before the rewrite and don't after.
+- **Which entries:** in any resources dictionary the file keeps, an `/XObject`, `/Properties`, `/Font`, `/Shading`, `/Pattern` or `/ExtGState` entry pointing at one (directly, or through a state's `/Font` or `/SMask /G`, or a pattern's `/Shading`), unless remaining content names it. Other entries in those dictionaries stay.
+- **Fast path:** a pass over the kept objects' dictionaries finds them; content is read only when there are some (or a D222 dictionary).
+- **Shading:** shared and inherited `/Shading` entries are pruned as D116 does on the page (`sh`).
+- **Users:** also template pages (`/Names /Templates`, `/Pages`) and widget `/MK` icons. A form nothing draws is not a user.
+- **Kept:** `/AcroForm /DR` fonts all stay, so fonts of redacted text stay when page resources and `/DR` are one dictionary. Every listed Type 3 font's glyphs count as users, as in D217.
+- **Not reported:** undecodable content keeps originals silently; a count in `Redaction` would change public API (a public struct, not `non_exhaustive`).
+- **Not done:** direct copies of a property list in other dictionaries; other font objects sharing a removed program; images a remaining tiling pattern draws (including one on the redacted page); widgets on no page.
+- **Cost:** quadratic when many pages list every removed image: redacting 500 such pages in turn takes 9.6 s (0.7 s when each page lists only its own).
+- **Tests:** `crates/core/tests/redact.rs`, 8 (all fail without the change).
+- **Size:** core WASM 2,696,154 → 2,702,621 bytes (+6.3 KB).
+- **Not run:** the redaction corpus gate.

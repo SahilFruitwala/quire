@@ -16,9 +16,9 @@
 //! Line art (#97) is in [`line_art`]: paths and shadings whose bounds
 //! touch a rect are removed.
 //!
-//! A dictionary of resources that other objects still use loses the
-//! originals the redacted page no longer draws, unless another of its users
-//! needs them ([`shared`], D222).
+//! Resources dictionaries elsewhere in the file that still name what was
+//! removed lose those entries, unless content that remains needs them
+//! ([`shared`], D222, D223).
 //!
 //! [`redact_page`] (#98) runs all three over the page and the form
 //! XObjects a rect touches (as copies), removes touching annotations,

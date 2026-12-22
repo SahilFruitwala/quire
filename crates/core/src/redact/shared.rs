@@ -1,24 +1,40 @@
-//! Originals that a redacted page's old resources still name (D222).
+//! Originals that resources dictionaries still name (D222, D223).
 //!
 //! A redaction gives the page (or a copied form) resources of its own,
-//! without what it removed. The dictionary they came from may still be in
-//! use: by the `/Pages` node the page inherited it from, by another page or
-//! by a form. The writer saves what is reachable, so the original image,
-//! form, font or property list stayed in the file. Here each `/XObject`,
-//! `/Properties` and `/Font` dictionary the redacted page used, and that is
-//! still referred to, loses the entries no remaining content names. When
-//! some content that could use it can't be read, it keeps them all.
+//! without what it removed. Other dictionaries may still name the
+//! originals: the `/Pages` node the page inherited from, another page, a
+//! form. The writer saves what is reachable, so the original image, form,
+//! font, shading or property list stayed in the file. Two kinds of entry go,
+//! each only when no remaining content names it:
+//!
+//! - every entry of an `/XObject`, `/Properties`, `/Font` or `/Shading`
+//!   dictionary that the redacted page used and that is still in the file;
+//! - in any other resources dictionary in the file, an entry that points at
+//!   an object the page no longer uses.
+//!
+//! When some content that could use a dictionary can't be read, it keeps
+//! everything.
 
 use std::collections::HashMap;
 
 use crate::content::{MAX_FORM_DEPTH, parse};
 use crate::document::Document;
 use crate::error::Result;
+use crate::merge::nav::name_tree;
 use crate::object::{Dict, ObjId, Object, Stream};
 use crate::pagetree::{Page, PageTree};
 
-/// The resource categories pruned.
-const CATEGORIES: [&[u8]; 3] = [b"XObject", b"Properties", b"Font"];
+/// The resource categories that can hold an original. The first
+/// [`PRUNED`] are those redaction prunes on the page's own resources.
+const CATEGORIES: [&[u8]; 6] = [
+    b"XObject",
+    b"Properties",
+    b"Font",
+    b"Shading",
+    b"Pattern",
+    b"ExtGState",
+];
+const PRUNED: usize = 4;
 
 /// Where a dictionary is: the indirect object that holds it, and the keys
 /// from there to it, each ended by a NUL, which no name holds (none: the
@@ -44,11 +60,20 @@ struct At<'a> {
     dict: &'a Dict,
 }
 
-/// A category dictionary the redacted page used: each entry's name, and
+/// A category dictionary with entries that may go: each one's name, and
 /// whether content that remains needs it.
 struct Shared {
     loc: Loc,
     entries: Vec<(Vec<u8>, bool)>,
+}
+
+/// What [`used`] notes about the redacted page.
+struct Listing {
+    page: ObjId,
+    /// The category dictionaries it uses that others could refer to.
+    locs: Vec<Loc>,
+    /// The objects its content draws or names, and its annotations draw.
+    objects: Vec<ObjId>,
 }
 
 /// Reads what content names, following what it draws.
@@ -56,10 +81,10 @@ struct Scan<'a> {
     doc: &'a Document,
     /// Sorted by `loc`.
     shared: Vec<Shared>,
-    /// When set, only the page and the category dictionaries it uses are
-    /// being listed: patterns, soft masks and Type 3 fonts, which
-    /// redaction leaves as they are, are not looked into.
-    listing: Option<(ObjId, Vec<Loc>)>,
+    /// When set, only what the redacted page uses is being listed:
+    /// patterns, soft masks and Type 3 fonts, which redaction leaves as
+    /// they are, are not looked into.
+    listing: Option<Listing>,
     /// Streams read: the object, the first resources its names resolve
     /// against and the page's.
     seen: Vec<(ObjId, Option<Loc>, Option<Loc>)>,
@@ -123,12 +148,51 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// The objects a resources entry points at: its value, and the font,
+    /// soft-mask group or shading a graphics state or pattern holds.
+    fn held(&mut self, value: &'a Object) -> Vec<ObjId> {
+        let mut out = Vec::new();
+        let value = match value {
+            Object::Ref(r) => {
+                let (id, o) = self.follow(*r);
+                out.push(id);
+                o
+            }
+            o => o,
+        };
+        if let Object::Dict(d) = value {
+            let font = match d.get(b"Font") {
+                Some(Object::Array(a)) => a.first(),
+                _ => None,
+            };
+            let doc = self.doc;
+            let group = d
+                .get(b"SMask")
+                .and_then(|m| doc.resolve(m).ok())
+                .and_then(Object::as_dict)
+                .and_then(|m| m.get(b"G"));
+            for o in [font, group, d.get(b"Shading")].into_iter().flatten() {
+                out.extend(o.as_ref_id());
+            }
+        }
+        out
+    }
+
     /// Content needs `name` (`None`: any name) from the `category`
     /// dictionary of `res`.
     fn need(&mut self, res: &At<'a>, category: &[u8], name: Option<&[u8]>) {
         let Some(d) = self.sub(res, category) else {
             return;
         };
+        if self.listing.is_some() {
+            for (entry, value) in d.dict.iter() {
+                if name.is_none_or(|n| n == entry.as_bytes()) {
+                    for id in self.held(value) {
+                        self.uses(id);
+                    }
+                }
+            }
+        }
         let Ok(i) = self.shared.binary_search_by(|s| s.loc.cmp(&d.loc)) else {
             return;
         };
@@ -139,21 +203,50 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// When listing: the redacted page uses object `id`.
+    fn uses(&mut self, id: ObjId) {
+        if let Some(listing) = &mut self.listing {
+            add(&mut listing.objects, id);
+        }
+    }
+
+    /// The entries `names` of the dictionary at `loc` may go.
+    fn target(&mut self, loc: Loc, names: Vec<Vec<u8>>) {
+        if names.is_empty() {
+            return;
+        }
+        let i = match self.shared.binary_search_by(|s| s.loc.cmp(&loc)) {
+            Ok(i) => i,
+            Err(i) => {
+                let entries = Vec::new();
+                self.shared.insert(i, Shared { loc, entries });
+                i
+            }
+        };
+        if let Some(s) = self.shared.get_mut(i) {
+            for name in names {
+                if s.entries.iter().all(|e| e.0 != name) {
+                    s.entries.push((name, false));
+                }
+            }
+        }
+    }
+
     /// Note the dictionaries of `res` that something besides the redacted
     /// page could refer to. A dictionary written inside the page or inside a
     /// stream is that object's alone.
     fn list(&mut self, res: &At<'a>) {
-        let Some(page) = self.listing.as_ref().map(|l| l.0) else {
+        let Some(page) = self.listing.as_ref().map(|l| l.page) else {
             return;
         };
-        for category in CATEGORIES {
+        for category in CATEGORIES.iter().take(PRUNED) {
             let Some(d) = self.sub(res, category) else {
                 continue;
             };
             let own = !d.loc.1.is_empty()
                 && (d.loc.0 == page || matches!(self.doc.get(d.loc.0), Ok(Object::Stream(_))));
-            if !own && let Some((_, locs)) = &mut self.listing {
-                add(locs, d.loc);
+            if !own && let Some(listing) = &mut self.listing {
+                add(&mut listing.locs, d.loc);
             }
         }
     }
@@ -175,11 +268,15 @@ impl<'a> Scan<'a> {
         let mut drawn: Vec<Vec<u8>> = Vec::new();
         if let Some(data) = data {
             for op in parse(&data) {
-                // `BDC` and `DP` name their list after the tag.
+                // `BDC` and `DP` name their list after the tag, `scn` its
+                // pattern after the components.
                 let (category, at) = match op.operator() {
                     b"Do" => (CATEGORIES[0], 0),
                     b"BDC" | b"DP" => (CATEGORIES[1], 1),
                     b"Tf" => (CATEGORIES[2], 0),
+                    b"sh" => (CATEGORIES[3], 0),
+                    b"scn" | b"SCN" => (CATEGORIES[4], op.operands().len().saturating_sub(1)),
+                    b"gs" => (CATEGORIES[5], 0),
                     _ => continue,
                 };
                 let Some(Object::Name(n)) = op.operands().get(at) else {
@@ -375,25 +472,128 @@ impl<'a> Scan<'a> {
             return;
         };
         for annot in annots {
-            let Some(ap) = get(annot)
-                .and_then(Object::as_dict)
-                .and_then(|a| a.get(b"AP"))
-                .and_then(get)
-                .and_then(Object::as_dict)
-            else {
+            let Some(annot) = get(annot).and_then(Object::as_dict) else {
                 continue;
             };
-            for (_, entry) in ap.iter() {
-                // A stream, or a dictionary of one per state.
-                let states: Vec<&Object> = match get(entry) {
-                    Some(Object::Dict(d)) => d.iter().map(|(_, o)| o).collect(),
-                    _ => vec![entry],
-                };
-                for o in states {
-                    if let Some((id, s)) = self.stream(o) {
-                        self.form(id, s, res.as_slice(), res.as_ref(), 1);
-                    }
+            let dict = |key: &[u8]| annot.get(key).and_then(get).and_then(Object::as_dict);
+            // A button's icons, and the appearances: each a stream, or a
+            // dictionary of one per state.
+            let mut streams: Vec<&Object> = dict(b"MK")
+                .into_iter()
+                .flat_map(|mk| [&b"I"[..], b"RI", b"IX"].map(|k| mk.get(k)))
+                .flatten()
+                .collect();
+            for (_, entry) in dict(b"AP").into_iter().flat_map(Dict::iter) {
+                match get(entry) {
+                    Some(Object::Dict(d)) => streams.extend(d.iter().map(|(_, o)| o)),
+                    _ => streams.push(entry),
                 }
+            }
+            for o in streams {
+                if let Some((id, s)) = self.stream(o) {
+                    self.uses(id);
+                    self.form(id, s, res.as_slice(), res.as_ref(), 1);
+                }
+            }
+        }
+    }
+
+    /// Read the template pages: pages named in the catalog that aren't in
+    /// the page tree, but that a viewer can add to it (§12.7.7).
+    fn templates(&mut self, tree: &PageTree, parents: &Parents) {
+        let doc = self.doc;
+        let Some(names) = doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"Names"))
+            .and_then(|n| doc.resolve(n).ok())
+            .and_then(Object::as_dict)
+        else {
+            return;
+        };
+        for key in [&b"Pages"[..], b"Templates"] {
+            let Some(root) = names.get(key) else {
+                continue;
+            };
+            for (_, page) in name_tree(doc, root) {
+                let Some(id) = page.as_ref_id() else {
+                    continue;
+                };
+                if tree.pages.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                if let (id, Object::Dict(dict)) = self.follow(id) {
+                    let dict = dict.clone();
+                    self.page(&Page { id, dict }, parents);
+                }
+            }
+        }
+    }
+
+    /// Go through what the file keeps, from the trailer and the pages, by
+    /// dictionaries alone (no content is read): returns those objects, and
+    /// makes targets of the entries of their resources dictionaries that
+    /// point at one of `removed`.
+    fn reach(&mut self, tree: &PageTree, removed: &[ObjId]) -> Parents {
+        let doc = self.doc;
+        let mut seen = Parents::new();
+        let mut stack: Vec<ObjId> = tree.pages.iter().map(|p| p.id).collect();
+        for (_, o) in doc.trailer().iter() {
+            refs(o, &mut stack);
+        }
+        while let Some(id) = stack.pop() {
+            if seen.insert(id, None).is_some() {
+                continue;
+            }
+            // What can't be read isn't written either.
+            let Ok(o) = doc.get(id) else {
+                continue;
+            };
+            let dict = match o {
+                Object::Dict(d) => d,
+                Object::Stream(s) => &s.dict,
+                o => {
+                    refs(o, &mut stack);
+                    continue;
+                }
+            };
+            let loc = (id, Vec::new());
+            self.look(&At { loc, dict }, removed, &mut stack);
+        }
+        seen
+    }
+
+    /// One dictionary of [`Scan::reach`]: its references, and the resources
+    /// it or a dictionary inside it holds.
+    fn look(&mut self, at: &At<'a>, removed: &[ObjId], stack: &mut Vec<ObjId>) {
+        for (key, value) in at.dict.iter() {
+            let key = key.as_bytes();
+            if !removed.is_empty()
+                && matches!(key, b"Resources" | b"DR")
+                && let Some(res) = self.sub(at, key)
+            {
+                for category in CATEGORIES {
+                    let Some(d) = self.sub(&res, category) else {
+                        continue;
+                    };
+                    let mut names = Vec::new();
+                    for (name, value) in d.dict.iter() {
+                        let held = self.held(value);
+                        if held.iter().any(|id| removed.binary_search(id).is_ok()) {
+                            names.push(name.as_bytes().to_vec());
+                        }
+                    }
+                    self.target(d.loc, names);
+                }
+            }
+            match value {
+                Object::Dict(dict) => {
+                    let mut loc = at.loc.clone();
+                    loc.1.extend_from_slice(key);
+                    loc.1.push(0);
+                    self.look(&At { loc, dict }, removed, stack);
+                }
+                value => refs(value, stack),
             }
         }
     }
@@ -430,6 +630,16 @@ fn parents(tree: &PageTree) -> Parents {
         .collect()
 }
 
+/// Every reference in a value.
+fn refs(o: &Object, out: &mut Vec<ObjId>) {
+    match o {
+        Object::Ref(r) => out.push(*r),
+        Object::Array(a) => a.iter().for_each(|o| refs(o, out)),
+        Object::Dict(d) => d.iter().for_each(|(_, o)| refs(o, out)),
+        _ => {}
+    }
+}
+
 /// The keys of a [`Loc`].
 fn keys(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.strip_suffix(&[0])
@@ -437,87 +647,81 @@ fn keys(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .flat_map(|p| p.split(|b| *b == 0))
 }
 
-/// The category dictionaries page `page` uses, itself or through the forms
-/// and appearances it draws, that could be shared. Call it before the page
-/// is rewritten, and give the result to [`prune`] after.
+/// What page `page` uses, itself or through the forms and appearances it
+/// draws: call it before the page is rewritten, and give the result to
+/// [`prune`] after.
 pub(super) fn used(doc: &Document, page: ObjId) -> Result<Used> {
     let tree = doc.page_tree()?;
-    let Some(p) = tree.pages.iter().find(|p| p.id == page) else {
-        return Ok(Used {
-            page,
-            locs: Vec::new(),
-        });
-    };
     let _op = doc.operation();
     let mut scan = Scan::new(doc);
-    scan.listing = Some((page, Vec::new()));
-    scan.page(p, &parents(&tree));
-    let locs = scan.listing.map(|l| l.1).unwrap_or_default();
-    Ok(Used { page, locs })
+    scan.listing = Some(Listing {
+        page,
+        locs: Vec::new(),
+        objects: Vec::new(),
+    });
+    if let Some(p) = tree.pages.iter().find(|p| p.id == page) {
+        scan.page(p, &parents(&tree));
+    }
+    let (locs, objects) = scan
+        .listing
+        .map(|l| (l.locs, l.objects))
+        .unwrap_or_default();
+    Ok(Used {
+        page,
+        locs,
+        objects,
+    })
 }
 
-/// What [`used`] found: the page, and the dictionaries in order.
+/// What [`used`] found: the page, the dictionaries and the objects, each
+/// list in order.
 pub(super) struct Used {
     page: ObjId,
     locs: Vec<Loc>,
+    objects: Vec<ObjId>,
 }
 
-/// Whether any object refers to one that holds a dictionary of `locs`. One
-/// that only the redacted page used is referred to no longer, and leaves
-/// the file without the other pages being read.
-fn referred(doc: &Document, locs: &[Loc]) -> bool {
-    fn to(o: &Object, locs: &[Loc]) -> bool {
-        match o {
-            Object::Ref(r) => locs.binary_search_by_key(r, |l| l.0).is_ok(),
-            Object::Array(a) => a.iter().any(|o| to(o, locs)),
-            Object::Dict(d) => d.iter().any(|(_, o)| to(o, locs)),
-            Object::Stream(s) => s.dict.iter().any(|(_, o)| to(o, locs)),
-            _ => false,
-        }
-    }
-    let _op = doc.operation();
-    doc.object_ids()
-        .into_iter()
-        .any(|id| doc.get(id).map_or(true, |o| to(o, locs)))
-}
-
-/// Remove from each dictionary of `used` that is still referred to the
-/// entries that no page, appearance, form, pattern, soft mask or glyph
-/// that remains names.
-pub(super) fn prune(doc: &mut Document, used: Used) -> Result<()> {
-    let Used {
-        page: redacted,
-        locs,
-    } = used;
-    if locs.is_empty() || !referred(doc, &locs) {
+/// Remove the entries that name originals of the redacted page and that no
+/// page, template, appearance, icon, form, pattern, soft mask or glyph that
+/// remains needs. `before` is what [`used`] found before the rewrite.
+pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
+    let redacted = before.page;
+    // The objects the page used and no longer does.
+    let mut removed = before.objects;
+    let after = used(doc, redacted)?;
+    removed.retain(|id| after.objects.binary_search(id).is_err());
+    if removed.is_empty() && before.locs.is_empty() {
         return Ok(());
     }
     let tree = doc.page_tree()?;
     let shared = {
         let _op = doc.operation();
         let mut scan = Scan::new(doc);
-        for loc in locs {
+        let reached = scan.reach(&tree, &removed);
+        // A dictionary only the redacted page used has left the file.
+        for loc in before.locs {
+            if !reached.contains_key(&loc.0) {
+                continue;
+            }
             let (id, path) = &loc;
-            let mut dict = match doc.get(*id)? {
-                Object::Dict(d) => Some(d),
-                Object::Stream(s) => Some(&s.dict),
-                _ => None,
-            };
+            let mut dict = doc.get(*id)?.as_dict();
             for key in keys(path) {
                 dict = dict.and_then(|d| d.get(key)).and_then(Object::as_dict);
             }
-            let entries: Vec<(Vec<u8>, bool)> = dict
+            let names = dict
                 .into_iter()
                 .flat_map(Dict::iter)
-                .map(|(n, _)| (n.as_bytes().to_vec(), false))
+                .map(|(n, _)| n.as_bytes().to_vec())
                 .collect();
-            if !entries.is_empty() {
-                // In the order of `locs`, which is sorted.
-                scan.shared.push(Shared { loc, entries });
-            }
+            scan.target(loc, names);
+        }
+        // No entry to remove: no content needs reading.
+        if scan.shared.is_empty() {
+            return Ok(());
         }
         scan.field_fonts();
         let parents = parents(&tree);
+        scan.templates(&tree, &parents);
         // From the page after the redacted one, so redacting page after
         // page finds the next user of a shared entry at once.
         let next = tree.pages.iter().position(|p| p.id == redacted);
@@ -555,7 +759,7 @@ pub(super) fn prune(doc: &mut Document, used: Used) -> Result<()> {
             dict.retain(|n| {
                 entries
                     .iter()
-                    .any(|(e, needed)| *needed && e.as_slice() == n.as_bytes())
+                    .all(|(e, needed)| *needed || e.as_slice() != n.as_bytes())
             });
             doc.set(id, object);
         }

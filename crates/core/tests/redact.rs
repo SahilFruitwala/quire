@@ -1423,3 +1423,250 @@ fn content_that_cant_be_read_keeps_the_shared_resources() {
         assert!(kept, "in a form: {in_form}");
     }
 }
+
+// ---- Originals named by dictionaries the page never used (D223) ----
+
+/// How many entries page `page`'s own `/Resources /XObject` has.
+fn xobject_count(doc: &Document, page: usize) -> usize {
+    let pages = doc.pages().unwrap();
+    let res = doc.get_key(&pages[page].dict, b"Resources").unwrap();
+    let res = res.as_dict().unwrap();
+    doc.get_key(res, b"XObject")
+        .ok()
+        .and_then(Object::as_dict)
+        .map_or(0, |d| d.len())
+}
+
+/// Page 1 draws an image, a form with text and F1 text, inside a span with a
+/// named property list. Page 2's own resources, and the page tree's (which
+/// both pages override), name them all without using any.
+fn originals_named_elsewhere() -> Vec<u8> {
+    let mut p = Pdf::new();
+    let (f1, f2) = p.fonts();
+    let im = marked_image(&mut p, "SECRETPX");
+    let list = p.add("<< /ActualText (SECRETALT) >>");
+    let form = p.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] \
+             /Resources << /Font << /F1 {f1} 0 R >> >>"
+        ),
+        b"BT /F1 20 Tf 50 30 Td (TOPSECRET) Tj ET",
+    );
+    let all = format!(
+        "/Resources << /XObject << /Im {im} 0 R /Fm {form} 0 R >> \
+         /Properties << /MC0 {list} 0 R >> /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >>"
+    );
+    p.tree = all.clone();
+    let a = page_of(
+        &mut p,
+        &all,
+        &format!("/Span /MC0 BDC {DRAW_IM} /Fm Do BT /F1 20 Tf 50 340 Td (alpha) Tj ET EMC"),
+    );
+    let b = page_of(&mut p, &all, "BT /F2 20 Tf 50 340 Td (other) Tj ET");
+    p.finish(&[a, b])
+}
+
+#[test]
+fn dictionaries_the_page_never_used_lose_what_was_removed() {
+    let mut doc = open(originals_named_elsewhere());
+    let before = pixels(&doc, 1, ALL);
+    doc.redact(0, &[ALL]).unwrap();
+    let all = everything(&doc);
+    assert!(!all.contains("SECRETPX"), "original image saved");
+    assert!(!all.contains("SECRETALT"), "property list saved");
+    let l = leaks(&save(&doc), b"SECRETPX");
+    assert!(!l.font_program && !l.to_unicode && !l.secret, "{l:?}");
+    let re = open(save(&doc));
+    assert_eq!(pixels(&re, 1, ALL), before);
+    assert_eq!(xobject_count(&re, 1), 0);
+}
+
+#[test]
+fn a_single_pass_cleans_dictionaries_the_page_never_used() {
+    let mut doc = open(originals_named_elsewhere());
+    let page = doc.pages().unwrap()[0].clone();
+    quire_pdf::redact::redact_images(&mut doc, &page, &[ALL]).unwrap();
+    assert!(
+        !everything(&doc).contains("SECRETPX"),
+        "original image saved"
+    );
+}
+
+#[test]
+fn only_entries_for_removed_originals_nothing_draws_go() {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let other = marked_image(&mut p, "OTHERPIX");
+    let own = |names: &str| format!("/Resources << /XObject << {names} >> >>");
+    let a = page_of(&mut p, &own(&format!("/Im {im} 0 R")), DRAW_IM);
+    let b = page_of(&mut p, &own(&format!("/Im {im} 0 R")), DRAW_IM);
+    let listed = own(&format!("/Im {im} 0 R /Other {other} 0 R"));
+    let c = page_of(&mut p, &listed, "0 0 10 10 re f");
+    let mut doc = open(p.finish(&[a, b, c]));
+    let before = pixels(&doc, 1, ALL);
+    doc.redact(0, &[ALL]).unwrap();
+    let re = open(save(&doc));
+    // Page 2 draws the image, so it and the file keep it; page 3 only lists
+    // it, and keeps the unrelated image it doesn't draw either.
+    assert_eq!(pixels(&re, 1, ALL), before);
+    assert_eq!((xobject_count(&re, 1), xobject_count(&re, 2)), (1, 1));
+    assert!(everything(&doc).contains("OTHERPIX"));
+}
+
+#[test]
+fn forms_patterns_and_appearances_that_only_name_an_original_are_cleaned() {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let res = format!("/Resources << /XObject << /Im {im} 0 R >> >>");
+    let form = format!("/Type /XObject /Subtype /Form /BBox [0 0 400 400] {res}");
+    let fm = p.stream(&form, b"0 0 9 9 re f");
+    let appearance = p.stream(&form, b"0 0 9 9 re f");
+    let pattern = p.stream(
+        &format!(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] \
+             /XStep 9 /YStep 9 {res}"
+        ),
+        b"0 0 3 3 re f",
+    );
+    let a = page_of(&mut p, &res, DRAW_IM);
+    let b = page_of(
+        &mut p,
+        &format!(
+            "/Resources << /XObject << /Fm {fm} 0 R >> /Pattern << /P0 {pattern} 0 R >> >> \
+             /Annots [<< /Type /Annot /Subtype /Stamp /Rect [0 0 9 9] \
+             /AP << /N {appearance} 0 R >> >>]"
+        ),
+        "/Fm Do /Pattern cs /P0 scn 0 0 9 9 re f",
+    );
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[ALL]).unwrap();
+    assert!(
+        !everything(&doc).contains("SECRETPX"),
+        "original image saved"
+    );
+}
+
+#[test]
+fn unused_states_and_patterns_holding_an_original_lose_it() {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let shading = p.add(
+        "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] /Name (ShadeMarker) \
+         /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>",
+    );
+    let a = page_of(
+        &mut p,
+        &format!("/Resources << /Font << /F1 {f1} 0 R >> /Shading << /Sh {shading} 0 R >> >>"),
+        "q 0 0 50 50 re W n /Sh sh Q BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET",
+    );
+    let b = page_of(
+        &mut p,
+        &format!(
+            "/Resources << /ExtGState << /G0 << /Font [{f1} 0 R 10] >> >> \
+             /Pattern << /P0 << /PatternType 2 /Shading {shading} 0 R >> >> \
+             /Shading << /Other {shading} 0 R >> >>"
+        ),
+        "0 0 10 10 re f",
+    );
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[ALL]).unwrap();
+    assert!(!everything(&doc).contains("ShadeMarker"), "shading saved");
+    let l = leaks(&save(&doc), b"nothing");
+    assert!(!l.font_program && !l.to_unicode, "{l:?}");
+}
+
+#[test]
+fn a_shared_shading_goes_unless_another_page_paints_it() {
+    let paint = "q 0 0 100 100 re W n /Sh sh Q";
+    for (second, stays) in [("0 0 10 10 re f", false), (paint, true)] {
+        let mut p = Pdf::new();
+        p.tree = "/Resources << /Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceGray \
+                  /Coords [0 0 100 0] /Name (ShadeMarker) \
+                  /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >> >>"
+            .to_string();
+        let a = page_of(&mut p, "", paint);
+        let b = page_of(&mut p, "", second);
+        let mut doc = open(p.finish(&[a, b]));
+        let before = pixels(&doc, 1, ALL);
+        doc.redact(0, &[ALL]).unwrap();
+        assert_eq!(everything(&doc).contains("ShadeMarker"), stays, "{second}");
+        assert_eq!(pixels(&open(save(&doc)), 1, ALL), before);
+    }
+}
+
+/// Template pages aren't in the page tree, but a viewer can add them to it.
+#[test]
+fn template_pages_count_as_users_and_are_cleaned() {
+    for tree in ["Templates", "Pages"] {
+        for draws in [true, false] {
+            let mut p = Pdf::new();
+            let im = marked_image(&mut p, "SECRETPX");
+            let res = p.add(format!("<< /XObject << /Im {im} 0 R >> >>"));
+            let resources = format!("/Resources {res} 0 R");
+            let a = page_of(&mut p, &resources, DRAW_IM);
+            let body = if draws { DRAW_IM } else { "0 0 9 9 re f" };
+            // Its own dictionary when it only names the image.
+            let own = if draws {
+                resources.clone()
+            } else {
+                format!("/Resources << /XObject << /Im {im} 0 R >> >>")
+            };
+            let c = p.stream("", body.as_bytes());
+            let template = p.add(format!(
+                "<< /Type /Template /MediaBox [0 0 400 400] /Contents {c} 0 R {own} >>"
+            ));
+            p.catalog(&format!(
+                "/Names << /{tree} << /Names [(t) {template} 0 R] >> >>"
+            ));
+            let mut doc = open(p.finish(&[a]));
+            doc.redact(0, &[ALL]).unwrap();
+            assert_eq!(
+                everything(&doc).contains("SECRETPX"),
+                draws,
+                "{tree}, draws: {draws}"
+            );
+        }
+    }
+}
+
+#[test]
+fn widget_icons_count_as_users_and_are_cleaned() {
+    let mut p = Pdf::new();
+    let drawn = ["ICONDOWN", "ICONROLL", "ICONMAIN"];
+    let images: Vec<usize> = drawn.iter().map(|m| marked_image(&mut p, m)).collect();
+    let named = marked_image(&mut p, "SECRETPX");
+    let xobjects = format!(
+        "/XObject << /I0 {} 0 R /I1 {} 0 R /I2 {} 0 R /Im {named} 0 R >>",
+        images[0], images[1], images[2]
+    );
+    p.tree = format!("/Resources << {xobjects} >>");
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 400]";
+    // Bare icons draw with the page's resources.
+    let icons: Vec<usize> = (0..3)
+        .map(|i| p.stream(form, format!("/I{i} Do").as_bytes()))
+        .collect();
+    // One with its own resources names an image without drawing it.
+    let listing = p.stream(
+        &format!("{form} /Resources << /XObject << /Im {named} 0 R >> >>"),
+        b"0 0 9 9 re f",
+    );
+    let a = page_of(&mut p, "", "/I0 Do /I1 Do /I2 Do /Im Do");
+    let widget =
+        |mk: String| format!("<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /MK << {mk} >> >>");
+    let annots = format!(
+        "/Annots [{} {}]",
+        widget(format!(
+            "/I {} 0 R /RI {} 0 R /IX {} 0 R",
+            icons[2], icons[1], icons[0]
+        )),
+        widget(format!("/I {listing} 0 R"))
+    );
+    let b = page_of(&mut p, &annots, "0 0 9 9 re f");
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[ALL]).unwrap();
+    let all = everything(&doc);
+    for marker in drawn {
+        assert!(all.contains(marker), "{marker} went");
+    }
+    assert!(!all.contains("SECRETPX"), "original image saved");
+}
