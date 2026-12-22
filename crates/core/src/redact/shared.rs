@@ -117,6 +117,8 @@ struct Listing {
     patterns: Vec<Loc>,
     /// Count every pattern its resources list, painted with or not.
     listed: bool,
+    /// Its content names a property list.
+    lists: bool,
 }
 
 /// Reads what content names, following what it draws.
@@ -201,8 +203,10 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The objects a resources entry points at: its value, and the font,
-    /// soft-mask group or shading a graphics state or pattern holds.
+    /// The objects a resources entry points at: its value, the font,
+    /// soft-mask group or shading a graphics state or pattern holds, and a
+    /// font's program and `/ToUnicode`, which another font object may
+    /// share (D235).
     fn held(&mut self, value: &'a Object) -> Vec<ObjId> {
         let mut out = Vec::new();
         let value = match value {
@@ -227,6 +231,10 @@ impl<'a> Scan<'a> {
             for o in [font, group, d.get(b"Shading")].into_iter().flatten() {
                 out.extend(o.as_ref_id());
             }
+            font_files(doc, d, &mut out);
+            if let Some(Ok(Object::Dict(f))) = font.map(|f| doc.resolve(f)) {
+                font_files(doc, f, &mut out);
+            }
         }
         out
     }
@@ -237,7 +245,8 @@ impl<'a> Scan<'a> {
         let Some(d) = self.sub(res, category) else {
             return;
         };
-        if self.listing.is_some() {
+        if let Some(listing) = &mut self.listing {
+            listing.lists |= category == CATEGORIES[1] && name.is_some();
             for (entry, value) in d.dict.iter() {
                 if name.is_none_or(|n| n == entry.as_bytes()) {
                     for id in self.held(value) {
@@ -698,8 +707,10 @@ impl<'a> Scan<'a> {
     /// Go through what the file keeps, from the trailer and the pages, by
     /// dictionaries alone (no content is read): returns those objects, notes
     /// their [`Scan::styles`], and makes targets of the entries of their
-    /// resources dictionaries that point at one of `removed`.
-    fn reach(&mut self, tree: &PageTree, removed: &[ObjId]) -> Parents {
+    /// resources dictionaries that point at one of `removed`, and with
+    /// `lists`, of the property lists written in them (D235): such a list
+    /// may be a copy of one the redaction took text keys from.
+    fn reach(&mut self, tree: &PageTree, removed: &[ObjId], lists: bool) -> Parents {
         let doc = self.doc;
         let mut seen = Parents::new();
         let mut stack: Vec<ObjId> = tree.pages.iter().map(|p| p.id).collect();
@@ -724,17 +735,17 @@ impl<'a> Scan<'a> {
                 }
             };
             let loc = (id, Vec::new());
-            self.look(&At { loc, dict }, removed, &mut stack);
+            self.look(&At { loc, dict }, removed, lists, &mut stack);
         }
         seen
     }
 
     /// One dictionary of [`Scan::reach`]: its references, and the resources
     /// it or a dictionary inside it holds.
-    fn look(&mut self, at: &At<'a>, removed: &[ObjId], stack: &mut Vec<ObjId>) {
+    fn look(&mut self, at: &At<'a>, removed: &[ObjId], lists: bool, stack: &mut Vec<ObjId>) {
         for (key, value) in at.dict.iter() {
             let key = key.as_bytes();
-            if !removed.is_empty()
+            if (lists || !removed.is_empty())
                 && matches!(key, b"Resources" | b"DR")
                 && let Some(res) = self.sub(at, key)
             {
@@ -743,9 +754,12 @@ impl<'a> Scan<'a> {
                         continue;
                     };
                     let mut names = Vec::new();
+                    let inline = lists && category == CATEGORIES[1];
                     for (name, value) in d.dict.iter() {
                         let held = self.held(value);
-                        if held.iter().any(|id| removed.binary_search(id).is_ok()) {
+                        if (inline && matches!(value, Object::Dict(_)))
+                            || held.iter().any(|id| removed.binary_search(id).is_ok())
+                        {
                             names.push(name.as_bytes().to_vec());
                         }
                     }
@@ -757,7 +771,7 @@ impl<'a> Scan<'a> {
                     let mut loc = at.loc.clone();
                     loc.1.extend_from_slice(key);
                     loc.1.push(0);
-                    self.look(&At { loc, dict }, removed, stack);
+                    self.look(&At { loc, dict }, removed, lists, stack);
                 }
                 value => refs(value, stack),
             }
@@ -818,6 +832,29 @@ fn parents(tree: &PageTree) -> Parents {
         .collect()
 }
 
+/// The program (`/FontFile`, `/FontFile2`, `/FontFile3`) and `/ToUnicode`
+/// streams of `font`, and of its descendant.
+fn font_files<'a>(doc: &'a Document, font: &'a Dict, out: &mut Vec<ObjId>) {
+    fn get<'a>(doc: &'a Document, d: &'a Dict, k: &[u8]) -> Option<&'a Object> {
+        d.get(k).and_then(|o| doc.resolve(o).ok())
+    }
+    let child = match get(doc, font, b"DescendantFonts") {
+        Some(Object::Array(a)) => a.first().and_then(|o| doc.resolve(o).ok()),
+        _ => None,
+    };
+    for f in [Some(font), child.and_then(Object::as_dict)]
+        .into_iter()
+        .flatten()
+    {
+        out.extend(f.get(b"ToUnicode").and_then(Object::as_ref_id));
+        if let Some(Object::Dict(desc)) = get(doc, f, b"FontDescriptor") {
+            for k in [&b"FontFile"[..], b"FontFile2", b"FontFile3"] {
+                out.extend(desc.get(k).and_then(Object::as_ref_id));
+            }
+        }
+    }
+}
+
 /// Every reference in a value.
 fn refs(o: &Object, out: &mut Vec<ObjId>) {
     match o {
@@ -853,20 +890,22 @@ fn walk(doc: &Document, page: ObjId, listed: bool) -> Result<Used> {
         objects: Vec::new(),
         patterns: Vec::new(),
         listed,
+        lists: false,
     });
     if let Some(p) = tree.pages.iter().find(|p| p.id == page) {
         scan.page(p, &parents(&tree));
     }
     let unread = std::mem::take(&mut scan.unread);
-    let (locs, objects, patterns) = scan
+    let (locs, objects, patterns, lists) = scan
         .listing
-        .map(|l| (l.locs, l.objects, l.patterns))
+        .map(|l| (l.locs, l.objects, l.patterns, l.lists))
         .unwrap_or_default();
     Ok(Used {
         page,
         locs,
         objects,
         patterns,
+        lists,
         unread,
     })
 }
@@ -879,6 +918,8 @@ pub(super) struct Used {
     locs: Vec<Loc>,
     objects: Vec<ObjId>,
     patterns: Vec<Loc>,
+    /// It named a property list.
+    lists: bool,
     unread: Unread,
 }
 
@@ -894,14 +935,15 @@ pub(super) fn prune(doc: &mut Document, before: Used, unread: &mut Unread) -> Re
     let mut after = walk(doc, redacted, false)?;
     unread.merge(std::mem::take(&mut after.unread));
     removed.retain(|id| after.objects.binary_search(id).is_err());
-    if removed.is_empty() && before.locs.is_empty() && after.patterns.is_empty() {
+    let lists = before.lists;
+    if !lists && removed.is_empty() && before.locs.is_empty() && after.patterns.is_empty() {
         return Ok(());
     }
     let tree = doc.page_tree()?;
     let shared = {
         let _op = doc.operation();
         let mut scan = Scan::new(doc);
-        let reached = scan.reach(&tree, &removed);
+        let reached = scan.reach(&tree, &removed, lists);
         // A dictionary only the redacted page used has left the file.
         // The page's new patterns go too when nothing paints with them.
         for loc in before.locs.into_iter().chain(after.patterns) {

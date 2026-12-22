@@ -3471,3 +3471,10 @@ Decided 2026-12-22. Amends D217, D222, D223. When content that might use a resou
 - **Limits:** `kept_unreadable` counts resource entries, not objects. A `Tf` inside content the walk itself can't finish marks its font as used, so that font isn't counted.
 - **Tests:** `crates/core/tests/redact.rs`, 3; one JS binding test; FFI and Python check the keys.
 - **Size:** core WASM 2,712,340 → 2,714,040 bytes.
+
+## D235 — Redaction: direct copies of removed fonts and property lists leave the file (security)
+Decided 2026-12-22. Amends D222, D223, D225.
+- **Shared programs:** a `/FontFile`, `/FontFile2`, `/FontFile3` or `/ToUnicode` stream (also of a descendant font) that the redacted page no longer uses stays only while a font holding it is used: named by remaining content (`Tf`, a `gs` font) or by a `/DA`. Other font entries that hold it, by reference or inline, leave every resources dictionary and `/AcroForm /DR`, with D223's conservative rules. This includes inline `/DR` fonts (D225's not-done).
+- **Inline property lists:** when the redacted page's content named a property list, an inline entry in any `/Properties` dictionary the file keeps goes if nothing names it, file-wide. Entries by reference are unaffected.
+- **Kept:** a font a `/DA` names keeps its program (D225).
+- **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).

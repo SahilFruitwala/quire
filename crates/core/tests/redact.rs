@@ -2149,3 +2149,118 @@ fn a_type_3_glyph_that_cant_be_read_keeps_the_fonts_it_might_set() {
     assert!(l.font_program, "{l:?}");
     assert!(r.unreadable >= 1 && r.kept_unreadable >= 1, "{r:?}");
 }
+
+// ---- Direct copies: shared font programs, inline lists (D235) ----
+
+/// A second font object with `/F1`'s descriptor and `/ToUnicode` (see
+/// [`Pdf::fonts`]: program, `/ToUnicode`, descriptor, font).
+fn sibling_font(f1: usize, marker: &str) -> String {
+    let widths = vec!["600"; 95].join(" ");
+    format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+DejaVuSans /Marker ({marker}) \
+         /FirstChar 32 /LastChar 126 /Widths [{widths}] /FontDescriptor {} 0 R \
+         /Encoding /WinAnsiEncoding /ToUnicode {} 0 R >>",
+        f1 - 1,
+        f1 - 2
+    )
+}
+
+#[test]
+fn another_font_sharing_a_redacted_fonts_program_goes_unless_used() {
+    for (by_ref, used) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut p = Pdf::new();
+        let (f1, _) = p.fonts();
+        let sibling = sibling_font(f1, "SIBLING");
+        let sibling = if by_ref {
+            format!("{} 0 R", p.add(sibling))
+        } else {
+            sibling
+        };
+        let a = p.page(
+            &format!("/Font << /F1 {f1} 0 R >>"),
+            "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET",
+        );
+        let body = if used {
+            "BT /F9 20 Tf 50 340 Td (alpha) Tj ET"
+        } else {
+            "0 0 9 9 re f"
+        };
+        let b = p.page(&format!("/Font << /F9 {sibling} >>"), body);
+        let mut doc = open(p.finish(&[a, b]));
+        doc.redact(0, &[LINE1]).unwrap();
+        let l = leaks(&save(&doc), b"SIBLING");
+        let case = format!("by ref {by_ref}, used {used}: {l:?}");
+        assert_eq!(
+            (l.font_program, l.to_unicode, l.marker),
+            (used, used, used),
+            "{case}"
+        );
+        if used {
+            assert_eq!(text(&open(save(&doc)), 1).trim(), "alpha");
+        }
+    }
+}
+
+#[test]
+fn a_form_resources_font_sharing_a_redacted_program_goes_unless_set() {
+    for (inline, da) in [(true, ""), (false, ""), (true, "/DA (/Fx 0 Tf 0 g)")] {
+        let mut p = Pdf::new();
+        let (f1, _) = p.fonts();
+        let fx = sibling_font(f1, "SIBLING");
+        let fx = if inline {
+            fx
+        } else {
+            format!("{} 0 R", p.add(fx))
+        };
+        let page = p.page(
+            &format!("/Font << /F1 {f1} 0 R >>"),
+            "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET",
+        );
+        p.catalog(&format!(
+            "/AcroForm << /Fields [] /DR << /Font << /Fx {fx} /Helv << /Type /Font \
+             /Subtype /Type1 /BaseFont /Helvetica /Marker (UNRELATED) >> >> >> {da} >>"
+        ));
+        let mut doc = open(p.finish(&[page]));
+        doc.redact(0, &[LINE1]).unwrap();
+        let saved = save(&doc);
+        let l = leaks(&saved, b"SIBLING");
+        let kept = !da.is_empty();
+        assert_eq!(
+            (l.font_program, l.marker),
+            (kept, kept),
+            "{inline} {da}: {l:?}"
+        );
+        assert!(everything(&doc).contains("UNRELATED"));
+    }
+}
+
+#[test]
+fn an_inline_copy_of_a_redacted_property_list_goes_unless_named() {
+    for named in [false, true] {
+        let mut p = Pdf::new();
+        let (f1, _) = p.fonts();
+        let list = "<< /ActualText (SECRETALT) >>";
+        let a = p.page(
+            &format!("/Font << /F1 {f1} 0 R >> /Properties << /P1 {list} >>"),
+            "/Span /P1 BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC",
+        );
+        let body = if named {
+            "/Span /P1 BDC 0 0 9 9 re f EMC"
+        } else {
+            "0 0 9 9 re f"
+        };
+        // Another page holds a copy, and the page tree one more.
+        p.tree = format!("/Resources << /Properties << /Q {list} >> >>");
+        let b = page_of(
+            &mut p,
+            &format!("/Resources << /Properties << /P1 {list} >> >>"),
+            body,
+        );
+        let mut doc = open(p.finish(&[a, b]));
+        doc.redact(0, &[LINE1]).unwrap();
+        let all = everything(&doc);
+        assert_eq!(all.contains("SECRETALT"), named, "named {named}");
+        // The page tree's copy goes either way.
+        assert!(!all.contains("/Q <<"), "named {named}");
+    }
+}
