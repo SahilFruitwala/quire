@@ -287,7 +287,7 @@ fn is_true(doc: &Document, o: Option<&Object>) -> bool {
 /// For each operation, whether it selects a pattern that no painting
 /// operation can see: the colour is replaced, or restored by `Q`, or the
 /// stream ends, before anything paints with it. A form drawn meanwhile may
-/// paint with it. `res` are the resources the stream's names resolve
+/// paint with it, and so may a soft mask's group a `gs` sets. `res` are the resources the stream's names resolve
 /// against; `page` says it starts from the default graphics state, not from
 /// that of whatever draws it.
 pub(super) fn unseen_patterns(doc: &Document, ops: &[Op], res: &[&Dict], page: bool) -> Vec<bool> {
@@ -353,9 +353,19 @@ pub(super) fn unseen_patterns(doc: &Document, ops: &[Op], res: &[&Dict], page: b
                     continue;
                 }
                 b"gs" => {
-                    now.any_glyph |=
-                        entries(doc, res, b"ExtGState", operand).any(|g| g.get(b"Font").is_some());
-                    continue;
+                    let mut mask = false;
+                    for g in entries(doc, res, b"ExtGState", operand) {
+                        now.any_glyph |= g.get(b"Font").is_some();
+                        // A soft mask's group is painted with the colours
+                        // current here (D236).
+                        mask |= g
+                            .get(b"SMask")
+                            .is_some_and(|m| m.as_name() != Some(b"None"));
+                    }
+                    if !mask {
+                        continue;
+                    }
+                    (true, true)
                 }
                 b"f" | b"F" | b"f*" => (true, false),
                 b"S" | b"s" => (false, true),

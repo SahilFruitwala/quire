@@ -132,10 +132,12 @@ impl Target {
     /// (D217): a font whose text was all redacted would keep its program
     /// and `/ToUnicode`, which list the removed characters, in the file.
     /// And the `/Properties` lists no `BDC` or `DP` names, which may spell
-    /// out removed text (D218). These are kept when any doubt remains: a
-    /// form that can't be read, or a pattern or soft-mask group with no
-    /// resources of its own, might use this stream's. A form or glyph that
-    /// can't be read is noted in `unread`, with the entries it keeps (D234).
+    /// out removed text (D218). Glyphs, painted tiling patterns, soft-mask
+    /// groups and the forms they draw, without resources of their own, are
+    /// read for what they name (D236). These are kept when any doubt
+    /// remains: such content that can't be read, or is nested too deep,
+    /// might use any of this stream's; it is noted in `unread`, with the
+    /// entries it keeps (D234).
     pub(crate) fn prune_resources(
         &mut self,
         doc: &Document,
@@ -148,9 +150,8 @@ impl Target {
         let mut used: Vec<Vec<u8>> = Vec::new();
         let mut used_fonts: Vec<Vec<u8>> = Vec::new();
         let mut used_lists: Vec<Vec<u8>> = Vec::new();
-        // Kept anyway: no text went, or something not walked may use them.
-        let sure = text_gone && !self.borrows_resources(doc);
-        let mut unsure = !sure;
+        // The patterns painted with (D236).
+        let mut painted: Vec<Vec<u8>> = Vec::new();
         // An inheriting form or glyph that couldn't be read.
         let mut blind: Vec<crate::object::ObjId> = Vec::new();
         // The fonts that stay: set by a `Tf` or a graphics state, or kept
@@ -158,14 +159,17 @@ impl Target {
         let mut kept: Vec<Object> = Vec::new();
         self.walk(doc, &mut |v| {
             let op = v.op.operator();
-            if !matches!(op, b"Do" | b"sh" | b"Tf" | b"BDC" | b"DP") {
-                return;
-            }
+            // `BDC` and `DP` name their list after the tag, `scn` its
+            // pattern after the components.
+            let at = match op {
+                b"Do" | b"sh" | b"Tf" => 0,
+                b"BDC" | b"DP" => 1,
+                b"sc" | b"scn" | b"SC" | b"SCN" => v.op.operands().len().saturating_sub(1),
+                _ => return,
+            };
             let inherits = v.location.form.is_none_or(|id| {
                 matches!(doc.get(id), Ok(Object::Stream(s)) if s.dict.get(b"Resources").is_none())
             });
-            // `BDC` and `DP` name their list after the tag.
-            let at = usize::from(matches!(op, b"BDC" | b"DP"));
             let Some(Object::Name(n)) = v.op.operands().get(at) else {
                 return;
             };
@@ -179,12 +183,13 @@ impl Target {
                 let list = match op {
                     b"Tf" => &mut used_fonts,
                     b"BDC" | b"DP" => &mut used_lists,
-                    _ => &mut used,
+                    b"Do" | b"sh" => &mut used,
+                    _ => &mut painted,
                 };
                 list.push(n.as_bytes().to_vec());
             }
             // A form that inherits these resources but isn't walked.
-            if inherits && op == b"Do" && !unsure {
+            if inherits && op == b"Do" && text_gone {
                 let entry = v
                     .resources
                     .and_then(|r| r.get(b"XObject"))
@@ -198,79 +203,135 @@ impl Target {
                     && (v.location.depth >= crate::content::MAX_FORM_DEPTH
                         || doc.decoded(s).is_err())
                 {
-                    unsure = true;
                     blind.extend(entry.and_then(Object::as_ref_id));
                 }
             }
         });
-        if unsure {
-            let own = self.sub(doc, b"Font").unwrap_or_default();
-            kept.extend(own.iter().map(|(_, f)| f.clone()));
-        }
         for (_, g) in self.sub(doc, b"ExtGState").unwrap_or_default().iter() {
             let state = doc.resolve(g).ok().and_then(Object::as_dict);
             if let Some(Object::Array(font)) = state.and_then(|g| g.get(b"Font")) {
                 kept.extend(font.first().cloned());
             }
         }
-        // Type 3 glyph procedures without resources of their own use these
-        // too (§9.6.5): what they draw counts as used, and the fonts they
-        // set stay in turn.
-        let mut next = 0;
-        while let Some(font) = kept.get(next).cloned() {
-            next = next.saturating_add(1);
-            let Some(f) = doc.resolve(&font).ok().and_then(Object::as_dict) else {
-                continue;
-            };
-            if f.get(b"Subtype").and_then(Object::as_name) != Some(b"Type3")
-                || f.get(b"Resources").is_some()
+        let xobjects = self.sub(doc, b"XObject").unwrap_or_default();
+        let patterns = self.sub(doc, b"Pattern").unwrap_or_default();
+        let bare = |o: &Object| matches!(doc.resolve(o), Ok(Object::Stream(s)) if s.dict.get(b"Resources").is_none());
+        // Content without resources of its own that uses these, and isn't
+        // walked (§7.8.3): Type 3 glyph procedures (§9.6.5), tiling
+        // patterns painted with (D236), soft-mask groups (§11.6.5.2), and
+        // the forms without any they draw. What it names counts as used,
+        // and the fonts it sets stay in turn. With `depth`.
+        let mut streams: Vec<(Object, usize)> = Vec::new();
+        for (_, g) in self.sub(doc, b"ExtGState").unwrap_or_default().iter() {
+            let mask = doc
+                .resolve(g)
+                .ok()
+                .and_then(Object::as_dict)
+                .and_then(|g| g.get(b"SMask"));
+            let group = mask
+                .and_then(|m| doc.resolve(m).ok())
+                .and_then(Object::as_dict);
+            if let Some(group) = group.and_then(|m| m.get(b"G"))
+                && bare(group)
             {
+                streams.push((group.clone(), 0));
+            }
+        }
+        let (mut next_font, mut next_paint) = (0, 0);
+        // When in doubt every font stays, and every glyph is read.
+        let mut all = false;
+        let mut seen: Vec<crate::object::ObjId> = Vec::new();
+        loop {
+            if !all && (!text_gone || !blind.is_empty()) {
+                all = true;
+                let own = self.sub(doc, b"Font").unwrap_or_default();
+                kept.extend(own.iter().map(|(_, f)| f.clone()));
                 continue;
             }
-            let Some(procs) = f
-                .get(b"CharProcs")
-                .and_then(|o| doc.resolve(o).ok())
-                .and_then(Object::as_dict)
-            else {
+            if let Some(name) = painted.get(next_paint) {
+                next_paint = next_paint.saturating_add(1);
+                if let Some(p) = patterns.get(name)
+                    && bare(p)
+                {
+                    streams.push((p.clone(), 0));
+                }
+                continue;
+            }
+            if let Some(font) = kept.get(next_font) {
+                next_font = next_font.saturating_add(1);
+                let f = doc.resolve(font).ok().and_then(Object::as_dict);
+                if let Some(f) = f
+                    && f.get(b"Subtype").and_then(Object::as_name) == Some(b"Type3")
+                    && f.get(b"Resources").is_none()
+                    && let Some(procs) = f
+                        .get(b"CharProcs")
+                        .and_then(|o| doc.resolve(o).ok())
+                        .and_then(Object::as_dict)
+                {
+                    streams.extend(procs.iter().map(|(_, g)| (g.clone(), 0)));
+                }
+                continue;
+            }
+            let Some((g, depth)) = streams.pop() else {
+                break;
+            };
+            if let Some(id) = g.as_ref_id() {
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+            }
+            let Ok(Object::Stream(s)) = doc.resolve(&g) else {
                 continue;
             };
-            for (_, g) in procs.iter() {
-                let Ok(Object::Stream(s)) = doc.resolve(g) else {
-                    continue;
-                };
-                let Ok(data) = doc.decoded(s) else {
-                    // It may use any of these.
-                    blind.extend(g.as_ref_id());
-                    continue;
-                };
-                for op in crate::content::parse(&data) {
-                    let (list, at) = match op.operator() {
-                        b"Tf" => (&mut used_fonts, 0),
-                        b"Do" | b"sh" => (&mut used, 0),
-                        b"BDC" | b"DP" => (&mut used_lists, 1),
-                        _ => continue,
-                    };
-                    if let Some(Object::Name(n)) = op.operands().get(at) {
-                        list.push(n.as_bytes().to_vec());
-                        if op.operator() == b"Tf"
-                            && let Some(font) = font_of(doc, &self.res, n.as_bytes())
-                            && !kept.contains(font)
-                        {
-                            kept.push(font.clone());
-                        }
+            let data = doc.decoded(s).ok();
+            let Some(data) = data.filter(|_| depth < crate::content::MAX_FORM_DEPTH) else {
+                // It may use any of these.
+                blind.extend(g.as_ref_id());
+                continue;
+            };
+            for op in crate::content::parse(&data) {
+                let operator = op.operator();
+                let (list, at) = match operator {
+                    b"Tf" => (&mut used_fonts, 0),
+                    b"Do" | b"sh" => (&mut used, 0),
+                    b"BDC" | b"DP" => (&mut used_lists, 1),
+                    b"sc" | b"scn" | b"SC" | b"SCN" => {
+                        (&mut painted, op.operands().len().saturating_sub(1))
                     }
+                    _ => continue,
+                };
+                let Some(Object::Name(n)) = op.operands().get(at) else {
+                    continue;
+                };
+                list.push(n.as_bytes().to_vec());
+                if operator == b"Tf"
+                    && let Some(font) = font_of(doc, &self.res, n.as_bytes())
+                    && !kept.contains(font)
+                {
+                    kept.push(font.clone());
+                }
+                // A form without resources uses these too (D236).
+                if operator == b"Do"
+                    && let Some(x) = xobjects.get(n.as_bytes())
+                    && let Ok(Object::Stream(form)) = doc.resolve(x)
+                    && form.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Form")
+                    && bare(x)
+                {
+                    streams.push((x.clone(), depth.saturating_add(1)));
                 }
             }
         }
+        // Kept anyway: no text went, or something couldn't be read.
+        let unsure = !text_gone || !blind.is_empty();
         for id in &blind {
             unread.object(*id);
         }
         for key in [&b"XObject"[..], b"Shading", b"Font", b"Properties"] {
-            let unsure = unsure || !blind.is_empty();
             let list = match key {
                 b"Font" | b"Properties" if unsure => {
                     // Kept only because something couldn't be read.
-                    if sure {
+                    if text_gone {
                         let d = self.sub(doc, key).unwrap_or_default();
                         let list = if key == b"Font" {
                             &used_fonts
@@ -297,27 +358,6 @@ impl Target {
                 self.res.insert(Name::new(key), Object::Dict(d));
             }
         }
-    }
-
-    /// Whether something that isn't walked might use these resources
-    /// without having its own: a tiling pattern or a soft mask's group with
-    /// no `/Resources` (§7.8.3, §8.7.3.3, §11.6.5.2).
-    fn borrows_resources(&self, doc: &Document) -> bool {
-        let bare = |o: &Object| matches!(doc.resolve(o), Ok(Object::Stream(s)) if s.dict.get(b"Resources").is_none());
-        let patterns = self.sub(doc, b"Pattern").unwrap_or_default();
-        if patterns.iter().any(|(_, p)| bare(p)) {
-            return true;
-        }
-        let dict = |o: &Object| doc.resolve(o).ok().and_then(Object::as_dict).cloned();
-        self.sub(doc, b"ExtGState")
-            .unwrap_or_default()
-            .iter()
-            .any(|(_, g)| {
-                dict(g)
-                    .and_then(|g| g.get(b"SMask").and_then(dict))
-                    .and_then(|m| m.get(b"G").map(bare))
-                    .unwrap_or(false)
-            })
     }
 }
 

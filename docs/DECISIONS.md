@@ -3478,3 +3478,11 @@ Decided 2026-12-22. Amends D222, D223, D225.
 - **Inline property lists:** when the redacted page's content named a property list, an inline entry in any `/Properties` dictionary the file keeps goes if nothing names it, file-wide. Entries by reference are unaffected.
 - **Kept:** a font a `/DA` names keeps its program (D225).
 - **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
+
+## D236 — Redaction: content without resources is read, not trusted
+Decided 2026-12-22. Amends D217, D224, D226.
+- **Patterns and masks:** pruning the page's or a form copy's own resources no longer keeps every font and property list because a tiling pattern or soft-mask group has no `/Resources`. Tiling patterns still painted with, soft-mask groups and the forms without resources they draw are read like Type 3 glyphs, and what they name stays. Everything stays only when such content can't be read or is too deep (counted, D234). With the old rule, a pattern still painted also kept a property list holding the removed text's `/ActualText`.
+- **Glyphs:** a glyph procedure, pattern or group that draws a form without `/Resources` has that form followed in the page's own pruning, as shared pruning (D222) does, with a depth limit and a seen list.
+- **Soft masks (correctness):** a `gs` that sets a soft mask counts as painting with the current colours (the group paints with the state at that point), so a pattern selected before it stays.
+- **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
+- **Size:** core WASM 2,714,040 → 2,717,077 bytes (D235 and D236 together).

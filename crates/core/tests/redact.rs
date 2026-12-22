@@ -2264,3 +2264,101 @@ fn an_inline_copy_of_a_redacted_property_list_goes_unless_named() {
         assert!(!all.contains("/Q <<"), "named {named}");
     }
 }
+
+// ---- Leftover conservative keeps (D236) ----
+
+#[test]
+fn a_bare_pattern_no_longer_painted_does_not_keep_the_pages_fonts() {
+    for painted_outside in [false, true] {
+        let mut p = Pdf::new();
+        let (f1, _) = p.fonts();
+        let pat = p.stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20",
+            b"BT /F1 4 Tf 2 2 Td (x) Tj ET",
+        );
+        // Painted only under the redacted line, unless also outside.
+        let outside = if painted_outside {
+            "0 0 400 20 re f"
+        } else {
+            ""
+        };
+        let page = p.page(
+            &format!(
+                "/Font << /F1 {f1} 0 R >> /Pattern << /P1 {pat} 0 R >> \
+                 /Properties << /L1 << /ActualText (SECRETALT) >> >>"
+            ),
+            &format!(
+                "/Pattern cs /P1 scn 50 330 100 30 re f {outside} \
+                 /Span /L1 BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC"
+            ),
+        );
+        // Another page's resources can't be read: nothing is pruned outside
+        // the page's own copy.
+        let broken = p.reserve();
+        p.put(broken, format!("{broken} 0 R"));
+        let other = page_of(&mut p, &format!("/Resources {broken} 0 R"), "0 0 9 9 re f");
+        let mut doc = open(p.finish(&[page, other]));
+        doc.redact(0, &[LINE1]).unwrap();
+        let saved = save(&doc);
+        let l = leaks(&saved, b"SECRETALT");
+        // A pattern still painted with uses the page's font.
+        assert_eq!(l.font_program, painted_outside, "{l:?}");
+        assert!(!l.marker, "{l:?}");
+    }
+}
+
+#[test]
+fn a_form_a_type_3_glyph_draws_keeps_the_fonts_it_uses() {
+    // Neither the glyph nor the form has resources: both use the page's.
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let form = p.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]",
+        b"BT /F1 500 Tf 0 0 Td (alpha) Tj ET",
+    );
+    let proc = p.stream("", b"1000 0 d0 /Fm Do");
+    let t3 = p.add(format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {proc} 0 R >> \
+         /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>"
+    ));
+    let page = p.page(
+        &format!("/Font << /F1 {f1} 0 R /T3 {t3} 0 R >> /XObject << /Fm {form} 0 R >>"),
+        "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET BT /T3 20 Tf 50 50 Td (a) Tj ET",
+    );
+    let mut doc = open(p.finish(&[page]));
+    let below = Rect::new(0.0, 300.0, 400.0, 400.0);
+    let before = pixels(&doc, 0, below);
+    doc.redact(0, &[LINE1]).unwrap();
+    let re = open(save(&doc));
+    let l = leaks(&save(&doc), b"nothing");
+    assert!(l.font_program && l.to_unicode, "{l:?}");
+    assert_eq!(pixels(&re, 0, below), before);
+}
+
+#[test]
+fn a_soft_mask_painting_with_the_pattern_current_at_gs_keeps_it() {
+    for mask in [true, false] {
+        let mut p = Pdf::new();
+        let pat = tiling(&mut p);
+        let group = p.stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] \
+             /Group << /S /Transparency /CS /DeviceGray >>",
+            b"0 0 400 400 re f",
+        );
+        let smask = if mask {
+            format!("<< /S /Luminosity /G {group} 0 R >>")
+        } else {
+            "/None".to_string()
+        };
+        let page = p.page(
+            &format!("/Pattern << /P0 {pat} 0 R >> /ExtGState << /GS0 << /SMask {smask} >> >>"),
+            "0 0 9 9 re f /Pattern cs /P0 scn /GS0 gs 0 g 250 150 40 40 re f",
+        );
+        let mut doc = open(p.finish(&[page]));
+        doc.redact(0, &[CORNER]).unwrap();
+        let after = content(&doc, 0);
+        assert_eq!(after.contains("/P0 scn"), mask, "{after}");
+        assert_eq!(everything(&doc).contains("PATSECRET"), mask);
+    }
+}
