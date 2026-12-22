@@ -2311,16 +2311,9 @@ fn line_art_above_max_dpi_is_resampled_whatever_its_flate_level() {
     assert!(diff < 6.0, "{diff}");
 }
 
-/// D216: flat-colour line art drawn at 226 dpi with `max_dpi` 100, the
-/// "strong" setting of a PDF compressor, shrinks to 100 dpi.
-#[test]
-fn flat_colour_line_art_above_max_dpi_is_resampled() {
-    let px = chart(720, 480);
-    let data = flate(&px);
-    assert!(data.len() * 100 < px.len() * 15, "line art: {}", data.len());
-    // 720 px over 229.4 pt: 226 dpi.
-    let input = pdf(CHART_FLATE, &data, 229.4, 152.9, false);
-    let strong = ImageOptions {
+/// `max_dpi` 100 and the rest of the "strong" setting of a PDF compressor.
+fn strong() -> ImageOptions {
+    ImageOptions {
         quality: 75,
         max_dpi: Some(100),
         grayscale: false,
@@ -2328,25 +2321,75 @@ fn flat_colour_line_art_above_max_dpi_is_resampled() {
         min_ssim: Some(930),
         min_quality: 35,
         min_palette_psnr: Some(360),
-    };
-    let (len, doc) = save_lossy(input.clone(), strong.clone());
+    }
+}
+
+/// Flat colour blocks with soft (anti-aliased) edges, `w × h`: more than
+/// 256 colours, so no exact palette.
+fn blocks(w: usize, h: usize) -> Vec<u8> {
+    let colours: [[u8; 3]; 5] = [
+        [255, 255, 255],
+        [200, 30, 30],
+        [30, 30, 200],
+        [0, 0, 0],
+        [250, 220, 0],
+    ];
+    (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let a = colours[(x / 50 + y / 60) % 5];
+            let b = colours[(x / 50 + y / 60 + 1) % 5];
+            // The last 6 columns of each block fade towards the next.
+            let t = (x % 50).saturating_sub(44) as u32 * 40 + (y % 60) as u32 / 4;
+            let mix = |i: usize| ((u32::from(a[i]) * (255 - t) + u32::from(b[i]) * t) / 255) as u8;
+            [mix(0), mix(1), mix(2)]
+        })
+        .collect()
+}
+
+/// D216: flat-colour line art drawn at 226 dpi with `max_dpi` 100 shrinks
+/// to 100 dpi when that is smaller than its exact palette (D227).
+#[test]
+fn flat_colour_line_art_above_max_dpi_is_resampled() {
+    let px = blocks(720, 480);
+    let data = flate(&px);
+    assert!(data.len() * 100 < px.len() * 15, "line art: {}", data.len());
+    // 720 px over 229.4 pt: 226 dpi.
+    let input = pdf(CHART_FLATE, &data, 229.4, 152.9, false);
+    let (len, doc) = save_lossy(input.clone(), strong());
     let (len_full, full) = save_lossy(
         input.clone(),
         ImageOptions {
             max_dpi: None,
-            ..strong
+            ..strong()
         },
     );
-    assert_eq!(indexed_pixels(&full).2, px, "exact at its own size");
     // 100 dpi over 229.4 pt is 318.6 px, 212.4 high.
-    let (bpc, base, got) = indexed_pixels(&doc);
     assert_eq!((image_of(&doc).0, image_of(&doc).1), (319, 212));
-    assert_eq!((bpc, base.as_name()), (8, Some(&b"DeviceRGB"[..])));
-    assert_eq!(got.len(), 319 * 212 * 3);
-    assert!(len < input.len(), "{len} vs {}", input.len());
+    assert_eq!((image_of(&full).0, image_of(&full).1), (720, 480));
+    assert!(len < len_full, "{len} vs {len_full}");
     let before = render_gray(&Document::open(input, OpenOptions::default()).unwrap());
     let diff = mean_diff(&before, &render_gray(&doc));
     assert!(diff < 6.0, "{diff}");
+}
+
+/// D227: a chart of thin dashes resampled gains colours at blended edges
+/// and comes out larger than its exact full-size palette; that is kept.
+#[test]
+fn resampled_line_art_is_never_larger_than_its_exact_palette() {
+    let px = chart(720, 480);
+    let input = pdf(CHART_FLATE, &flate(&px), 229.4, 152.9, false);
+    let (len, doc) = save_lossy(input.clone(), strong());
+    let (len_full, _) = save_lossy(
+        input,
+        ImageOptions {
+            max_dpi: None,
+            ..strong()
+        },
+    );
+    assert!(len <= len_full, "{len} vs {len_full}");
+    assert_eq!((image_of(&doc).0, image_of(&doc).1), (720, 480));
+    assert_eq!(indexed_pixels(&doc).2, px, "exact");
 }
 
 const CHART_FLATE: &str = "<< /Type /XObject /Subtype /Image /Width 720 /Height 480 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";

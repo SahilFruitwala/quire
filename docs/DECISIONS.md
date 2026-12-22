@@ -3507,3 +3507,9 @@ Decided 2026-12-22. Reported: a blank page at 1600 px takes about 4.6 ms and ren
 - **Output:** byte-identical; tests compare the shortcuts with the general paths, and page hashes are unchanged.
 - **Measured** (native, warm, 4-vCPU VM, noisy): text page −35% at 800 px, −15% at 1600 px; blank and image pages unchanged.
 - **Not done:** caching decoded images between renders; a cheaper integer blend, which would change bytes.
+## D227 — Compress: resampled line art falls back to its exact palette
+Decided 2026-12-22. Amends D216. Resampling Flate line art above `max_dpi` blends edges into new colours, so a thin-dash 720×480 chart came out at 6,963 bytes resampled against 2,008 as its exact full-size palette (input 9,443).
+- **Change:** when `target_size` resamples Flate line art and `min_palette_psnr` is set, the job also tries the exact full-size palette, as the at-or-below path does, and keeps it when smaller. The keep rules are unchanged: the result must still be smaller than `keep_below`.
+- **Cost:** one extra palette try per resampled line-art image, bounded by the existing early exit on every 8th band.
+- **Tests:** `resampled_line_art_is_never_larger_than_its_exact_palette` (fails before). `flat_colour_line_art_above_max_dpi_is_resampled` now uses a soft-edged image with more than 256 colours, since the thin-dash chart is now kept as its exact palette by design.
+- **Not done:** gray conversion (`grayscale`) has no full-size fallback.
