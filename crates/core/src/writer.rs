@@ -65,6 +65,12 @@ pub struct SaveOptions {
     /// costs a walk of every content stream and pays off mostly after a
     /// split or extraction, where fonts keep glyphs no page draws.
     pub subset_fonts: bool,
+    /// Leave out editor data and previews that nothing on a page shows
+    /// (D219): `/PieceInfo` of the catalog and pages, `/Thumb` of pages,
+    /// and `/Metadata`, `/PieceInfo`, `/Alternates` and `/OPI` of image and
+    /// form XObjects. Off by default. Cannot be combined with
+    /// `incremental`.
+    pub strip_hidden: bool,
     /// Encrypt the output with the standard security handler (D118).
     /// `None` (the default) writes it unencrypted, also when the input was
     /// encrypted. Cannot be combined with `incremental`.
@@ -85,6 +91,7 @@ impl Default for SaveOptions {
             grayscale_content: false,
             incremental: false,
             subset_fonts: false,
+            strip_hidden: false,
             encrypt: None,
         }
     }
@@ -115,6 +122,11 @@ pub struct SaveReport {
     /// Content streams written as D133's trimmed version.
     pub streams_trimmed: usize,
 }
+
+/// What [`SaveOptions::strip_hidden`] takes from image and form XObjects:
+/// XMP about the image, an editor's private data, other versions of it and
+/// prepress proxies (§8.9.5.4, §14.3, §14.5, §14.11.7).
+const HIDDEN_XOBJECT_KEYS: [&[u8]; 4] = [b"Metadata", b"PieceInfo", b"Alternates", b"OPI"];
 
 /// How the lossy pass changed an image, by the dictionary it wrote and the
 /// one it replaces (D212).
@@ -197,10 +209,11 @@ impl Document {
                 || opts.trim_vectors
                 || opts.clean
                 || opts.grayscale_content
+                || opts.strip_hidden
             {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    "an incremental save cannot compress, recompress images, trim vectors, clean or convert content to gray",
+                    "an incremental save cannot compress, recompress images, trim vectors, clean, strip hidden data or convert content to gray",
                 ));
             }
             let n = self.save_incremental(sink)?;
@@ -428,12 +441,25 @@ impl Document {
                     if let Some(patched) = repair.patch(id, &dict) {
                         dict = patched;
                     }
+                    if opts.strip_hidden
+                        && matches!(
+                            dict.get(b"Subtype").and_then(Object::as_name),
+                            Some(b"Image" | b"Form")
+                        )
+                    {
+                        for key in HIDDEN_XOBJECT_KEYS {
+                            dict.remove(key);
+                        }
+                    }
                     collect_refs_dict(&dict, &mut refs);
                     Prepared::Stream { dict, data }
                 }
                 Object::Dict(d) if id == root && d.get(b"Version").is_some() => {
                     let mut d = d.clone();
                     d.remove(b"Version");
+                    if opts.strip_hidden {
+                        d.remove(b"PieceInfo");
+                    }
                     d = repair.patch(id, &d).unwrap_or(d);
                     collect_refs_dict(&d, &mut refs);
                     Prepared::Plain(Cow::Owned(Object::Dict(d)))
@@ -445,6 +471,29 @@ impl Document {
                             self.stream_contents(d)?
                         }
                         _ => None,
+                    };
+                    // The catalog's and a page's hidden data (D219).
+                    let fixed = match other {
+                        Object::Dict(d) if opts.strip_hidden => {
+                            let keys: &[&[u8]] = if id == root {
+                                &[b"PieceInfo"]
+                            } else if page_ids.binary_search(&id).is_ok() {
+                                &[b"PieceInfo", b"Thumb"]
+                            } else {
+                                &[]
+                            };
+                            let now = fixed.as_ref().unwrap_or(d);
+                            if keys.iter().any(|k| now.get(k).is_some()) {
+                                let mut now = now.clone();
+                                for key in keys {
+                                    now.remove(key);
+                                }
+                                Some(now)
+                            } else {
+                                fixed
+                            }
+                        }
+                        _ => fixed,
                     };
                     // And the page tree's own repairs (see `TreeRepair`).
                     let fixed = match other {

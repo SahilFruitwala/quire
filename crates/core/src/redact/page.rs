@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use super::image::{ImageRedaction, image_pass};
 use super::line_art::{LineArtRedaction, line_art_pass};
-use super::{Target, TextRedaction, add_xobject, set_resources, text_pass};
+use super::{Removed, Target, TextRedaction, add_xobject, set_resources, shared, tags, text_pass};
 use crate::content::{
     GraphicsState, MAX_FORM_DEPTH, Op, Rect, closers, concat, matrix_of, parse, write,
 };
@@ -37,8 +37,9 @@ impl Default for RedactOptions {
     }
 }
 
-/// What [`redact_page`] did.
+/// What [`redact_page`] did. More counts may be added.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Redaction {
     pub text: TextRedaction,
     pub images: ImageRedaction,
@@ -51,12 +52,21 @@ pub struct Redaction {
     pub annotations: usize,
     /// Form fields removed with their widgets.
     pub fields: usize,
+    /// Objects that couldn't be read (undecodable content, a broken
+    /// reference, nesting too deep) while deciding what of the removed
+    /// content's resources may leave the file (D234).
+    pub unreadable: usize,
+    /// Resource entries kept only because content that couldn't be read
+    /// might use them: each may hold a removed original, such as a font
+    /// of redacted text or the unredacted image (D234). Zero when nothing
+    /// was left behind for that reason.
+    pub kept_unreadable: usize,
 }
 
 impl Redaction {
+    /// Marked content is counted by [`Removed`], over all the passes.
     fn add_text(&mut self, r: TextRedaction) {
         self.text.glyphs = self.text.glyphs.saturating_add(r.glyphs);
-        self.text.marked_content = self.text.marked_content.saturating_add(r.marked_content);
     }
 
     fn add_images(&mut self, r: ImageRedaction) {
@@ -82,20 +92,22 @@ fn redact_stream(
     depth: usize,
     active: &mut HashSet<ObjId>,
     rep: &mut Redaction,
+    removed: &mut Removed,
 ) -> Result<bool> {
     let mut changed = false;
     let glyphs_before = rep.text.glyphs;
-    if let Some((ops, r)) = text_pass(doc, t, rects) {
+    let spans_before = removed.spans;
+    if let Some((ops, r)) = text_pass(doc, t, rects, removed) {
         t.ops = ops;
         rep.add_text(r);
         changed = true;
     }
-    let r = image_pass(doc, t, rects)?;
+    let r = image_pass(doc, t, rects, removed)?;
     if r != ImageRedaction::default() {
         rep.add_images(r);
         changed = true;
     }
-    let r = line_art_pass(doc, t, rects);
+    let r = line_art_pass(doc, t, rects, removed);
     if r != LineArtRedaction::default() {
         rep.add_line_art(r);
         changed = true;
@@ -140,24 +152,36 @@ fn redact_stream(
         }
     });
 
-    let mut drop: HashSet<usize> = HashSet::new();
+    // The `Do`s to rewrite (with the copy's name) or drop.
+    let mut outcomes: Vec<(usize, Option<Name>)> = Vec::new();
     for (index, id, start) in forms {
-        let replacement = redact_form(doc, t, id, start, rects, depth, active, rep)?;
-        let Some(slot) = t.ops.get_mut(index) else {
-            continue;
-        };
-        match replacement {
-            FormOutcome::Unchanged => continue,
-            FormOutcome::Copy(name) => {
-                *slot = Op::new(b"Do", vec![Object::Name(name)]);
+        match redact_form(doc, t, id, start, rects, depth, active, rep, removed)? {
+            FormOutcome::Unchanged => {}
+            FormOutcome::Copy(name, copy) => {
+                removed.replaced.insert(id, Some(copy));
+                outcomes.push((index, Some(name)));
                 rep.forms_copied = rep.forms_copied.saturating_add(1);
             }
             FormOutcome::Remove => {
-                drop.insert(index);
+                removed.replaced.insert(id, None);
+                outcomes.push((index, None));
                 rep.forms_removed = rep.forms_removed.saturating_add(1);
             }
         }
+    }
+    if !outcomes.is_empty() {
         changed = true;
+        removed.hit(doc, t, &|i| outcomes.iter().any(|o| o.0 == i));
+    }
+    let mut drop: HashSet<usize> = HashSet::new();
+    for (index, name) in outcomes {
+        match (name, t.ops.get_mut(index)) {
+            (Some(name), Some(slot)) => *slot = Op::new(b"Do", vec![Object::Name(name)]),
+            (None, _) => {
+                drop.insert(index);
+            }
+            (Some(_), None) => {}
+        }
     }
     if !drop.is_empty() {
         let ops = std::mem::take(&mut t.ops);
@@ -171,14 +195,17 @@ fn redact_stream(
     if changed {
         // Text removed here or in a form that shares these resources: the
         // fonts it drew with may be unused now (D217).
-        t.prune_resources(doc, rep.text.glyphs > glyphs_before);
+        let text_gone = rep.text.glyphs > glyphs_before || removed.spans > spans_before;
+        t.drop_unseen_patterns(doc, depth == 0);
+        t.prune_resources(doc, text_gone, &mut removed.unread);
     }
     Ok(changed)
 }
 
 enum FormOutcome {
     Unchanged,
-    Copy(Name),
+    /// The copy's resource name and object.
+    Copy(Name, ObjId),
     Remove,
 }
 
@@ -193,8 +220,23 @@ fn redact_form(
     depth: usize,
     active: &mut HashSet<ObjId>,
     rep: &mut Redaction,
+    removed: &mut Removed,
 ) -> Result<FormOutcome> {
     if depth >= MAX_FORM_DEPTH || active.contains(&id) {
+        // All of its content goes.
+        if let Ok(Object::Stream(s)) = doc.get(id)
+            && let Ok(content) = doc.decoded(s)
+        {
+            let mut gone = Target {
+                ops: parse(&content),
+                res: Dict::new(),
+                start,
+            };
+            let parents = removed.streams.clone();
+            removed.streams = form_streams(&parents, id, &s.dict);
+            removed.hit(doc, &mut gone, &|_| true);
+            removed.streams = parents;
+        }
         return Ok(FormOutcome::Remove);
     }
     let Ok(Object::Stream(s)) = doc.get(id) else {
@@ -217,7 +259,18 @@ fn redact_form(
         start,
     };
     active.insert(id);
-    let changed = redact_stream(doc, &mut sub, rects, depth.saturating_add(1), active, rep);
+    let parents = removed.streams.clone();
+    removed.streams = form_streams(&parents, id, &s.dict);
+    let changed = redact_stream(
+        doc,
+        &mut sub,
+        rects,
+        depth.saturating_add(1),
+        active,
+        rep,
+        removed,
+    );
+    removed.streams = parents;
     active.remove(&id);
     if !changed? {
         return Ok(FormOutcome::Unchanged);
@@ -226,7 +279,7 @@ fn redact_form(
     // has none of its own, and then still list the fonts that stream drew
     // with and a redaction removed (D217): keep the ones the copy uses.
     if s.dict.get(b"Resources").is_none() {
-        sub.prune_resources(doc, true);
+        sub.prune_resources(doc, true, &mut removed.unread);
     }
     let mut dict = s.dict.clone();
     for k in [&b"Filter"[..], b"DecodeParms", b"Length", b"DL"] {
@@ -240,7 +293,18 @@ fn redact_form(
             encoded: false,
         },
     })))?;
-    Ok(FormOutcome::Copy(add_xobject(doc, &mut t.res, copy)))
+    Ok(FormOutcome::Copy(add_xobject(doc, &mut t.res, copy), copy))
+}
+
+/// The streams the MCIDs in form `id` count for: the form's, and, when it
+/// has no `/StructParents` of its own, those of what draws it too. A page's
+/// content moved into a form (D121) keeps the page's key.
+fn form_streams(parents: &[Option<ObjId>], id: ObjId, dict: &Dict) -> Vec<Option<ObjId>> {
+    let mut out = vec![Some(id)];
+    if dict.get(b"StructParents").is_none() {
+        out.extend_from_slice(parents);
+    }
+    out
 }
 
 fn num(v: f64) -> Object {
@@ -250,7 +314,12 @@ fn num(v: f64) -> Object {
 /// Remove the annotations whose `/Rect` touches a rect, the popups that
 /// belong to them, and the form fields of removed widgets. Returns
 /// `(annotations, fields)` removed.
-fn remove_annotations(doc: &mut Document, page: ObjId, rects: &[Rect]) -> Result<(usize, usize)> {
+fn remove_annotations(
+    doc: &mut Document,
+    page: ObjId,
+    rects: &[Rect],
+    removed: &mut Removed,
+) -> Result<(usize, usize)> {
     let Object::Dict(pd) = doc.get(page)? else {
         return Ok((0, 0));
     };
@@ -296,6 +365,10 @@ fn remove_annotations(doc: &mut Document, page: ObjId, rects: &[Rect]) -> Result
     if gone.is_empty() {
         return Ok((0, 0));
     }
+    // Structure elements refer to annotations by `/OBJR` (Table 325).
+    removed
+        .replaced
+        .extend(gone_ids.iter().map(|id| (*id, None)));
     let keep: Vec<Object> = annots
         .iter()
         .enumerate()
@@ -370,6 +443,10 @@ fn drop_from_calculation_order(doc: &mut Document, fields: &[ObjId]) -> Result<(
 /// image pixels and line art in its content and in the forms it draws;
 /// annotations, links and form widgets whose `/Rect` touches a rect (with
 /// their fields); then a filled box over each rect (`opts.fill`).
+///
+/// What repeats removed content goes too (D218): the text keys of the
+/// marked content and structure elements it belongs to, and the page's
+/// `/Thumb`.
 pub fn redact_page(
     doc: &mut Document,
     page: &Page,
@@ -381,7 +458,20 @@ pub fn redact_page(
         return Ok(rep);
     }
     let mut t = Target::of_page(doc, page)?;
-    let changed = redact_stream(doc, &mut t, rects, 0, &mut HashSet::new(), &mut rep)?;
+    let mut removed = Removed::new();
+    let changed = redact_stream(
+        doc,
+        &mut t,
+        rects,
+        0,
+        &mut HashSet::new(),
+        &mut rep,
+        &mut removed,
+    )?;
+    // Spans that lost their keys for text, pixels, line art or a form.
+    rep.text.marked_content = removed.spans;
+    // Read before the page is rewritten (D222).
+    let used = shared::used(doc, page.id)?;
     if changed || opts.fill.is_some() {
         let mut ops = t.ops;
         if let Some([r, g, b]) = opts.fill {
@@ -412,9 +502,15 @@ pub fn redact_page(
             set_resources(doc, page.id, t.res)?;
         }
     }
-    let (annots, fields) = remove_annotations(doc, page.id, rects)?;
+    let (annots, fields) = remove_annotations(doc, page.id, rects, &mut removed)?;
     rep.annotations = annots;
     rep.fields = fields;
+    tags::finish(doc, page.id, &removed)?;
+    if changed || annots > 0 {
+        shared::prune(doc, used, &mut removed.unread)?;
+    }
+    rep.unreadable = removed.unread.objects.len();
+    rep.kept_unreadable = removed.unread.kept;
     Ok(rep)
 }
 

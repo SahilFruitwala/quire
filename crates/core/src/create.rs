@@ -111,11 +111,81 @@ pub(crate) fn read(data: &[u8], max: u64) -> Result<Image> {
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(data, max)
     } else {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "not a JPEG or PNG image",
-        ))
+        Err(not_jpeg_or_png())
     }
+}
+
+/// An image format [`image_info`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Jpeg,
+    Png,
+    /// D229: the formats `images_to_pdf` reads are placed too.
+    Bmp,
+    Gif,
+    Tiff,
+    Webp,
+}
+
+/// The size of an image as it is drawn (D220, D229).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Width in pixels, with the orientation applied.
+    pub width: u32,
+    /// Height in pixels, with the orientation applied.
+    pub height: u32,
+    pub format: ImageFormat,
+    /// EXIF orientation, 1–8; 1 when the file states none.
+    pub orientation: u8,
+}
+
+/// The size, format and EXIF orientation of an image, read by the code
+/// [`Document::place_image`] reads it with: a JPEG's or PNG's header only;
+/// BMP, GIF, TIFF (its first page) and WebP are decoded (D229), WebP only
+/// with a WebP decoder in [`Codecs::builtin`].
+pub fn image_info(data: &[u8]) -> Result<ImageInfo> {
+    image_info_with(data, &Codecs::builtin())
+}
+
+/// [`image_info`] with the WebP decoder in `codecs`.
+pub fn image_info_with(data: &[u8], codecs: &Codecs) -> Result<ImageInfo> {
+    let (w, h, orientation, format) = if data.starts_with(&[0xFF, 0xD8]) {
+        let img = jpeg(data)?;
+        (img.w, img.h, img.orient, ImageFormat::Jpeg)
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let p = png_header(data)?;
+        (p.w, p.h, p.orient, ImageFormat::Png)
+    } else {
+        let format = match data.first() {
+            Some(b'B') => ImageFormat::Bmp,
+            Some(b'G') => ImageFormat::Gif,
+            Some(b'R') => ImageFormat::Webp,
+            _ => ImageFormat::Tiff,
+        };
+        let max = crate::limits::Limits::default().max_stream_decoded;
+        let img = read_first(data, max, codecs)?;
+        (img.w, img.h, img.orient, format)
+    };
+    // Orientations 5–8 turn the picture a quarter.
+    let (width, height) = if orientation >= 5 { (h, w) } else { (w, h) };
+    Ok(ImageInfo {
+        width,
+        height,
+        format,
+        orientation,
+    })
+}
+
+/// The first image [`read_all`] gives (D229): what `place_image` draws.
+pub(crate) fn read_first(data: &[u8], max: u64, codecs: &Codecs) -> Result<Image> {
+    read_all(data, max, codecs)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| syntax("image has no pages"))
+}
+
+fn not_jpeg_or_png() -> Error {
+    Error::new(ErrorKind::Unsupported, "not a JPEG or PNG image")
 }
 
 /// Every image in `data`: one for JPEG, PNG, BMP, GIF (its first frame)
@@ -412,7 +482,23 @@ pub(crate) fn exif_orientation(t: &[u8]) -> u8 {
 
 // ---------- PNG ----------
 
-fn png(d: &[u8], max: u64) -> Result<Image> {
+/// What a PNG's chunks say, read without decoding its pixels.
+struct PngHeader<'a> {
+    w: u32,
+    h: u32,
+    bd: u8,
+    ct: u8,
+    interlace: u8,
+    channels: u8,
+    plte: Option<&'a [u8]>,
+    trns: Option<&'a [u8]>,
+    dpi: (f64, f64),
+    orient: u8,
+    /// The `IDAT` chunks' data, in order.
+    idat: Vec<&'a [u8]>,
+}
+
+fn png_header(d: &[u8]) -> Result<PngHeader<'_>> {
     let mut pos = 8usize;
     let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
     let mut plte: Option<&[u8]> = None;
@@ -450,7 +536,7 @@ fn png(d: &[u8], max: u64) -> Result<Image> {
                 dpi = (m(0), m(4));
             }
             b"eXIf" => orient = exif_orientation(body),
-            b"IDAT" => idat.extend_from_slice(body),
+            b"IDAT" => idat.push(body),
             b"IEND" => break,
             _ => {}
         }
@@ -473,9 +559,44 @@ fn png(d: &[u8], max: u64) -> Result<Image> {
     if w == 0 || h == 0 || interlace > 1 {
         return Err(syntax("bad PNG size or interlace method"));
     }
-    let palette = |plte: Option<&[u8]>| -> Result<Object> {
-        indexed(plte.unwrap_or(&[])).map_err(|_| syntax("PNG palette missing or invalid"))
-    };
+    if ct == 3 {
+        palette(plte)?;
+    }
+    Ok(PngHeader {
+        w,
+        h,
+        bd,
+        ct,
+        interlace,
+        channels,
+        plte,
+        trns,
+        dpi,
+        orient,
+        idat,
+    })
+}
+
+/// The `/Indexed` colour space of a PNG's `PLTE`.
+fn palette(plte: Option<&[u8]>) -> Result<Object> {
+    indexed(plte.unwrap_or(&[])).map_err(|_| syntax("PNG palette missing or invalid"))
+}
+
+fn png(d: &[u8], max: u64) -> Result<Image> {
+    let PngHeader {
+        w,
+        h,
+        bd,
+        ct,
+        interlace,
+        channels,
+        plte,
+        trns,
+        dpi,
+        orient,
+        idat,
+    } = png_header(d)?;
+    let idat = idat.concat();
     u64::from(w)
         .checked_mul(u64::from(h))
         .and_then(|v| v.checked_mul(u64::from(channels)))

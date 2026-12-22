@@ -189,6 +189,23 @@ pub fn detect_format(bytes: &[u8]) -> String {
     quire_pdf::formats::detect(bytes).as_str().to_owned()
 }
 
+/// An image's `[width, height, format, orientation]`, as drawn (D220);
+/// format 0 JPEG, 1 PNG, 2 BMP, 3 GIF, 4 TIFF, 5 WebP (D229).
+#[wasm_bindgen(js_name = imageInfo)]
+pub fn image_info(bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
+    use quire_pdf::ImageFormat as F;
+    let i = quire_pdf::image_info_with(bytes, &codecs()).map_err(js_err)?;
+    let format = match i.format {
+        F::Jpeg => 0,
+        F::Png => 1,
+        F::Bmp => 2,
+        F::Gif => 3,
+        F::Tiff => 4,
+        F::Webp => 5,
+    };
+    Ok(vec![i.width, i.height, format, u32::from(i.orientation)])
+}
+
 /// Returns true if `bytes` start with a PDF header.
 #[wasm_bindgen(js_name = looksLikePdf)]
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -1181,7 +1198,7 @@ impl RawPdf {
         Ok(format!(
             "{{\"text\":{{\"glyphs\":{},\"markedContent\":{}}},\"images\":{{\"painted\":{},\"removed\":{}}},\
              \"lineArt\":{{\"paths\":{},\"shadings\":{}}},\"forms\":{{\"copied\":{},\"removed\":{}}},\
-             \"annotations\":{},\"fields\":{}}}",
+             \"annotations\":{},\"fields\":{},\"unreadable\":{},\"keptUnreadable\":{}}}",
             r.text.glyphs,
             r.text.marked_content,
             r.images.painted,
@@ -1191,7 +1208,9 @@ impl RawPdf {
             r.forms_copied,
             r.forms_removed,
             r.annotations,
-            r.fields
+            r.fields,
+            r.unreadable,
+            r.kept_unreadable
         ))
     }
 
@@ -2173,6 +2192,7 @@ impl RawPdf {
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
             grayscale_content: content & 4 != 0,
+            strip_hidden: content & 8 != 0,
             ..SaveOptions::default()
         };
         let results: std::collections::HashMap<_, _> = jobs
@@ -2201,7 +2221,8 @@ impl RawPdf {
     /// `min_quality` to `image_quality` by similarity (D136);
     /// `min_palette_psnr` (tenths of a dB, 0 off) offers images a palette
     /// (D137); `content` flags trim vector precision (1, D133), clean
-    /// (2, D142) and gray content colours (4, D146). Returns the size.
+    /// (2, D142), gray content colours (4, D146) and strip hidden data
+    /// (8, D219). Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -2242,6 +2263,7 @@ impl RawPdf {
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
             grayscale_content: content & 4 != 0,
+            strip_hidden: content & 8 != 0,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {

@@ -769,7 +769,13 @@ pub(crate) fn prepare(
             // `max_dpi` by more than [`RESAMPLE_ABOVE`] (D216): then it is
             // resampled like any image, and what comes of the new pixels
             // has to beat what it replaces as usual.
-            let line_art = (stored as f64) < MIN_FLATE_RATIO * unpacked as f64 && !resized;
+            let flat = (stored as f64) < MIN_FLATE_RATIO * unpacked as f64;
+            let line_art = flat && !resized;
+            if flat && resized && !gray && px.psnr > 0 && ix.is_none() {
+                // D227: resampled, but the exact palette at full size is
+                // also tried, and the smaller kept ([`run`]).
+                px.line_art = true;
+            }
             if line_art && !gray {
                 if px.psnr > 0 && ix.is_none() {
                     // An exact palette or 1-bit (D135, D137), at its size.
@@ -1556,7 +1562,23 @@ fn scan_g4(px: &[u8], p: &Pixels, sc: Scan) -> Option<Outcome> {
 /// Do one job. Pure: needs no document, so it can run on any thread or in
 /// any Web Worker with the same result.
 pub(crate) fn run(job: &Job) -> Outcome {
-    run_inner(job).unwrap_or(Outcome::Keep)
+    let out = run_inner(job).unwrap_or(Outcome::Keep);
+    // D227: resampled line art can grow colours at blended edges; the
+    // exact full-size palette replaces it when that is smaller.
+    if let Job::Raw(p, None, data) = job
+        && p.line_art
+        && !p.gray
+        && (p.tw, p.th) != (p.w, p.h)
+    {
+        let below = match &out {
+            Outcome::Keep => p.keep_below,
+            o => o.len() as f64,
+        };
+        if let Some(pal) = palette_outcome(data, p.w, p.h, p.comps, 0.0, below) {
+            return pal;
+        }
+    }
+    out
 }
 
 fn run_inner(job: &Job) -> Option<Outcome> {
@@ -1631,7 +1653,7 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         return Some(flate(pixels));
     }
     // Line art gets an exact palette or stays as it is (D137).
-    if p.line_art {
+    if p.line_art && !resized {
         return Some(
             palette_outcome(pixels, w, h, comps, 0.0, p.keep_below).unwrap_or(Outcome::Keep),
         );
@@ -2003,6 +2025,20 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = self.size()?;
         Some(self.take(n)?.to_vec())
+    }
+}
+
+impl Outcome {
+    /// The bytes it writes: data and lookup table.
+    fn len(&self) -> usize {
+        match self {
+            Outcome::Keep => 0,
+            Outcome::G4(d) | Outcome::Palette(d) => d.len(),
+            Outcome::Jpeg { data, .. }
+            | Outcome::Flate { data, .. }
+            | Outcome::Scan { data, .. } => data.len(),
+            Outcome::Indexed { data, lookup, .. } => data.len().saturating_add(lookup.len()),
+        }
     }
 }
 

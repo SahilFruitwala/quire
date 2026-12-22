@@ -3375,3 +3375,152 @@ Decided 2026-12-21. Found comparing redaction with MuPDF (black box, D7): redact
 - **Tests:** `crates/core/tests/redact.rs`, 19, plus unit tests in `redact/prune.rs`: the repro (no font program, no `/ToUnicode`, none of the text in the raw or inflated file), also for `redact_page_text` and with `subset_fonts`; one line redacted (font stays, the other line extracts and renders pixel-identical); positions after an emptied show across font, size, `Tz`, `Tc` changes and after `T*`, `Td`, `'`, `Tm`; a font shared through `/Pages`; forms with and without own resources, unreadable, and showing text under the page's font; a pattern with no resources; Type 3 fonts; q/Q and marked-content balance. Eight fail without the change; removing each part of it in turn fails one named test.
 - **Size:** core WASM 2,641,364 → 2,654,126 bytes (+12.7 KB), within D213's budget.
 - **Not run:** the redaction corpus gate (`tests/harness/redact.mjs`; corpora not in this container) and the JS binding tests (they need Node 24).
+
+## D218 — Redaction: what repeats removed content leaves the file (security)
+Decided 2026-12-22. Removing content from a page left copies of it elsewhere in the saved file: the structure elements' `/ActualText`, `/Alt`, `/E` and `/T` (§14.7, §14.9), and the page's thumbnail. Found while moving FileMite from MuPDF, which stripped these itself.
+- **Which elements:** each pass records the MCIDs of the marked content it removed or changed, per stream (page or form). Elements holding one of them, through `/K` integers, `/MCR` or `/ParentTree`, and the elements above them, lose the four keys; an ancestor's text stands for all its kids (§14.9.4). Other elements keep theirs.
+- **Property lists:** marked content around removed text, pixels or line art loses `/ActualText`, `/Alt`, `/E`. A named or indirect list is rewritten inline; unused `/Properties` entries are pruned.
+- **References to originals:** `/MCR /Stm` and `/OBJR /Obj` pointing at a redacted form or image move to the copy, or are dropped with what was removed.
+- **Thumbnail:** `/Thumb` goes whenever `redact` runs on a page with rectangles, even if nothing was hit; the single-pass calls drop it when they change the page.
+- **Tests:** `crates/core/tests/redact.rs`, 9 (all fail without the change); one JS binding test.
+- **Not done here:** originals reachable through `/Resources` inherited from `/Pages` or shared with another page (D222). XMP, `/Info` and outlines are not searched.
+- **Size:** D218–D220 together add 22,890 bytes to the core WASM (2,678,183).
+- **Not run:** the redaction corpus gate.
+
+## D219 — `stripHidden`: leave out editor data and previews on save
+Decided 2026-12-22. `compress` kept data no page shows (editor private data, thumbnails, image metadata), which FileMite stripped itself through the object API.
+- **Change:** `SaveOptions::strip_hidden` / JS `stripHidden`, default off, on every save path (`save`, `saveTo`, `saveAsync`, `saveToTarget`, `merge`, `compress*`, `imagesToPdf`). It removes `/PieceInfo` (catalog, pages), `/Thumb` (pages), and `/Metadata`, `/PieceInfo`, `/Alternates`, `/OPI` (image and form XObjects).
+- **Kept:** document XMP, `/Info` and everything else. Separate from `clean`, which covers none of these (tested). Not with `incremental`, which only appends.
+- **Not done:** no save-report count; not in the C FFI or Python.
+- **Tests:** `tests/writer.rs`, 3; one JS binding test.
+
+## D220 — `imageInfo`: a picture's size before placing it
+Decided 2026-12-22. Callers parsed PNG and JPEG headers themselves to lay out a page before `placeImage`.
+- **Design:** `image_info` / `imageInfo(bytes)` returns width and height as drawn (EXIF orientation applied), the format (`"jpeg" | "png"`) and the orientation. It runs the same header parsing as `placeImage`, so the two agree. Pixels are not decoded.
+- **Errors:** `Unsupported` for other formats, `Syntax` for truncated headers. A file it accepts can still fail to place (decode limit, corrupt data).
+- **Not done:** not in the C FFI or Python.
+- **Tests:** `tests/images_to_pdf.rs`, 2; one JS binding test with orientations 1–8.
+
+## D221 — Font and CMap packages: URLs a bundler can follow
+Decided 2026-12-22. The browser entries fetched `new URL(f, import.meta.url)` with a computed name, so bundlers emitted none of the files (a Vite 8 build served a 119-byte fallback page for each font).
+- **Change:** one literal `new URL("./File", import.meta.url)` per file in each `index.js`. `slots` and `collections` still fetch only the chosen files. The Node entries are unchanged. The READMEs no longer say the packages are unpublished.
+- **Checked by hand:** Vite 8.3 build and dev, Vite 6.4 and 7.3 builds, webpack 5, Rollup 4 with `@web/rollup-plugin-import-meta-assets`, plain Node. Vite's dev server before 8 needs the package in `optimizeDeps.exclude` (now in the READMEs).
+- **Cost:** a bundler emits every file of a package, used or not (about 23 MB for CJK).
+- **Tests:** `font-packages.test.mjs` checks every manifest file has its literal URL and that `slots` fetches only its files.
+- **Publishing:** the packages need a version above 1.0.0.
+
+## D222 — Redaction: originals in resources other objects still use leave the file (security)
+Decided 2026-12-22. Amends D116, D217, D218. A redacted page gets its own `/Resources`, but the dictionary it came from stayed in use: by the `/Pages` node it was inherited from, or by another page. The writer keeps what is reachable, so the original image or form, the font and its `/ToUnicode`, and a named property list with its `/ActualText` were saved.
+- **Which dictionaries:** the `/XObject`, `/Properties` and `/Font` dictionaries of the resources the page used (through the page, its drawn forms and its annotation appearances) that are inherited or indirect. Others are never edited. A dictionary nothing refers to any more is skipped without reading other pages.
+- **What goes:** every entry no remaining content names (`Do`, `BDC`/`DP`, `Tf`) in pages, appearances, forms, tiling patterns, soft-mask groups and Type 3 glyphs. One without its own `/Resources` counts against what draws it and the page's. This includes entries that were unused before the redaction.
+- **Not gated on removed text,** unlike D217's pruning of the page's own copy: after an image-only call the page no longer inherits, so a later text call would never reach the shared dictionary.
+- **Conservative:** undecodable content keeps every entry it could name, and every form it could draw is read. An unreadable object or too deep nesting removes nothing. `/AcroForm /DR` fonts all stay.
+- **Cost:** the other users are read on each call. Redacting 500 inherited-resource pages in turn takes 0.8 s (0.5 s with direct resources). It stays quadratic when each entry of a shared dictionary is drawn by only one page.
+- **Tests:** `crates/core/tests/redact.rs`, 10 (7 fail without the change).
+- **Size:** core WASM 2,678,183 → 2,696,154 bytes (+18.0 KB).
+- **Not run:** the redaction corpus gate.
+
+## D223 — Redaction: no resources dictionary keeps naming a removed original (security)
+Decided 2026-12-22. Amends D116, D222. D222 cleaned only the dictionaries the redacted page used. Another page's own `/Resources` listing the image without drawing it, or a `/Pages` dictionary the page overrides, still got the original saved.
+- **Removed originals:** what the page's content and appearances drew or named before the rewrite and don't after.
+- **Which entries:** in any resources dictionary the file keeps, an `/XObject`, `/Properties`, `/Font`, `/Shading`, `/Pattern` or `/ExtGState` entry pointing at one (directly, or through a state's `/Font` or `/SMask /G`, or a pattern's `/Shading`), unless remaining content names it. Other entries in those dictionaries stay.
+- **Fast path:** a pass over the kept objects' dictionaries finds them; content is read only when there are some (or a D222 dictionary).
+- **Shading:** shared and inherited `/Shading` entries are pruned as D116 does on the page (`sh`).
+- **Users:** also template pages (`/Names /Templates`, `/Pages`) and widget `/MK` icons. A form nothing draws is not a user.
+- **Kept:** `/AcroForm /DR` fonts all stay, so fonts of redacted text stay when page resources and `/DR` are one dictionary. Every listed Type 3 font's glyphs count as users, as in D217.
+- **Not reported:** undecodable content keeps originals silently; a count in `Redaction` would change public API (a public struct, not `non_exhaustive`).
+- **Not done:** direct copies of a property list in other dictionaries; other font objects sharing a removed program; images a remaining tiling pattern draws (including one on the redacted page); widgets on no page.
+- **Cost:** quadratic when many pages list every removed image: redacting 500 such pages in turn takes 9.6 s (0.7 s when each page lists only its own).
+- **Tests:** `crates/core/tests/redact.rs`, 8 (all fail without the change).
+- **Size:** core WASM 2,696,154 → 2,702,621 bytes (+6.3 KB).
+- **Not run:** the redaction corpus gate.
+
+## D224 — Redaction: a pattern nothing paints with leaves the file (security)
+Decided 2026-12-22. Amends D116, D222, D223. `/P0 scn` stayed after the path or text it painted was removed, so the tiling pattern, with its text and images, was saved.
+- **Operators:** in rewritten pages and form copies, a pattern colour (`sc`/`scn`/`SC`/`SCN`) that no later painting operator can see is dropped, following q/Q, fill against stroke and `Tr`; `cs /Pattern` stays, since alone it paints nothing.
+- **Painting:** fill, stroke and text by render mode; stencils and inline masks; any form `Do` (conservative).
+- **Entries:** unpainted `/Pattern` entries go from the page's own resources and, as D222/D223, from others. Shading patterns follow the same rule.
+- **Users:** a pattern's content counts as a user only if something paints with it.
+- **Not done:** a soft-mask group painting with a pattern inherited at the `gs`; a tiling pattern with no `/Resources` still keeps the page's fonts and property lists (D217's borrowing rule).
+- **Tests:** `crates/core/tests/redact.rs`, 8 (6 fail without the change).
+- **Size:** core WASM 2,702,621 → 2,708,747 bytes.
+
+## D225 — Redaction: an unused `/AcroForm /DR` font of redacted text leaves the file (security)
+Decided 2026-12-22. Amends D222, D223, which kept every `/DR` font, so the font and `/ToUnicode` of redacted text stayed when page resources were `/DR` or `/DR` listed the same font.
+- **Kept:** fonts any `/DA` names (fields, widgets, FreeText annotations, `/AcroForm`), fonts remaining content names, and fonts the redaction did not stop the page using. `/DR` fonts unrelated to the redaction are never removed.
+- **Rich text:** any `/DS` or `/RV` keeps all `/DR` fonts; their styles are not parsed.
+- **Intended exception:** a font a `/DA` names stays with its program and `/ToUnicode`, even if the redacted text used it: the field needs it.
+- **Not done:** font dictionaries written inline in `/DR /Font` are kept (no object number to match).
+- **Tests:** `crates/core/tests/redact.rs`, 3 new, 1 updated to give its font a `/DA`.
+- **Size:** core WASM 2,708,747 → 2,710,710 bytes.
+
+## D226 — Redaction: an unused Type 3 font's glyphs keep nothing (security)
+Decided 2026-12-22. Amends D217, D222, D223. Every listed Type 3 font counted as a user, so an image only its glyph drew stayed after the font was pruned.
+- **Users:** glyph procedures count only when a `Tf`, a `/DA` or a graphics state (`gs` with `/Font`) sets the font; all its glyphs then count. Chains follow.
+- **Where:** the page's and form copies' own resources, and shared or other dictionaries.
+- **Also fixes:** a font set only through `gs` keeps what its glyphs draw on a rewritten page.
+- **Tests:** `crates/core/tests/redact.rs`, 4 (all fail without the change).
+- **Size:** core WASM 2,710,710 → 2,712,340 bytes.
+
+## D234 — Redaction: what it couldn't read is reported
+Decided 2026-12-22. Amends D217, D222, D223. When content that might use a resource couldn't be read, redaction kept the resource without saying so.
+- **Report:** `Redaction::unreadable` counts the distinct objects that couldn't be read while deciding what may leave the file (undecodable content, a broken or looping reference, nesting too deep). `Redaction::kept_unreadable` counts the resource entries kept only because such content might use them, in the page's or a form copy's own resources (D217) and in other dictionaries (D222/D223). If it is not 0, the saved file may still hold some of what was redacted.
+- **JS / C / Python:** `unreadable` and `keptUnreadable` in the report JSON and in `api.d.ts`.
+- **API:** `Redaction` is now `#[non_exhaustive]`, as `merge`, `render` and `outline` types already are, so counts can be added later without a breaking change. The single-pass reports (`TextRedaction`, `ImageRedaction`, `LineArtRedaction`) are unchanged and don't carry the counts.
+- **Also fixed:** a Type 3 glyph procedure without resources that can't be decoded keeps the fonts and property lists it might use, and is counted. It used to be read as empty.
+- **Limits:** `kept_unreadable` counts resource entries, not objects. A `Tf` inside content the walk itself can't finish marks its font as used, so that font isn't counted.
+- **Tests:** `crates/core/tests/redact.rs`, 3; one JS binding test; FFI and Python check the keys.
+- **Size:** core WASM 2,712,340 → 2,714,040 bytes.
+
+## D235 — Redaction: direct copies of removed fonts and property lists leave the file (security)
+Decided 2026-12-22. Amends D222, D223, D225.
+- **Shared programs:** a `/FontFile`, `/FontFile2`, `/FontFile3` or `/ToUnicode` stream (also of a descendant font) that the redacted page no longer uses stays only while a font holding it is used: named by remaining content (`Tf`, a `gs` font) or by a `/DA`. Other font entries that hold it, by reference or inline, leave every resources dictionary and `/AcroForm /DR`, with D223's conservative rules. This includes inline `/DR` fonts (D225's not-done).
+- **Inline property lists:** when the redacted page's content named a property list, an inline entry in any `/Properties` dictionary the file keeps goes if nothing names it, file-wide. Entries by reference are unaffected.
+- **Kept:** a font a `/DA` names keeps its program (D225).
+- **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
+
+## D236 — Redaction: content without resources is read, not trusted
+Decided 2026-12-22. Amends D217, D224, D226.
+- **Patterns and masks:** pruning the page's or a form copy's own resources no longer keeps every font and property list because a tiling pattern or soft-mask group has no `/Resources`. Tiling patterns still painted with, soft-mask groups and the forms without resources they draw are read like Type 3 glyphs, and what they name stays. Everything stays only when such content can't be read or is too deep (counted, D234). With the old rule, a pattern still painted also kept a property list holding the removed text's `/ActualText`.
+- **Glyphs:** a glyph procedure, pattern or group that draws a form without `/Resources` has that form followed in the page's own pruning, as shared pruning (D222) does, with a depth limit and a seen list.
+- **Soft masks (correctness):** a `gs` that sets a soft mask counts as painting with the current colours (the group paints with the state at that point), so a pattern selected before it stays.
+- **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
+- **Size:** core WASM 2,714,040 → 2,717,077 bytes (D235 and D236 together).
+## D230 — JPEG: baseline images written one scan per component
+Decided 2026-12-22. jpeg-encoder with optimised Huffman tables, among others, writes a baseline 4:2:0 image as three non-interleaved scans. Vendored zune-jpeg 0.5.15 decoded it as all zeros (green), with no error even in strict mode, because a one-component scan was read in MCU rows (`mcu_y`) rather than in rows of that component's blocks. Luma (v = 2) has twice as many, so its scan was cut short and the chroma scans never read. libjpeg and PIL decode it.
+- **Change:** the vendored copy counts a one-component scan's rows as `ceil(h·v / 8·v_max)` and stores row `r` at `r·8` lines. When v = 1 nothing changes. Recorded in `vendor/zune-jpeg/QUIRE.md`.
+- **Tests:** `tests/jpeg_multiscan.rs` compares 4:2:0, 4:2:2, 4:4:4 and gray multi-scan files with their single-scan encodes (within 2 levels); 4:2:0 failed before (off by 255).
+- **Size:** about +0.2 KB WASM.
+
+## D231 — A `Tf` font that isn't there
+Decided 2026-12-22. When `Tf` names a font that `/Resources /Font` lacks, or that resolves to something without a `/Subtype` (not a font dictionary), Quire drew nothing; other renderers fall back to a default font.
+- **Change:** Quire now uses a non-embedded Helvetica (`Font::missing_font_dict`: Type1, StandardEncoding, its standard-14 substitute) for both rendering and text extraction, so the page shows and extracts the same text. Extraction marks the font `approximate`, since its metrics are a guess. Text shown with no `Tf` at all keeps the boxes-only stand-in. In WASM it draws once the Helvetica substitute is registered, as any non-embedded Helvetica.
+- **Test:** `tests/render.rs::missing_font_resource_draws_helvetica` (no `/Font`, a missing object, a non-font dictionary): ink where "Page 1" is and the text extracted. Fails before.
+
+## D232 — DeviceCMYK stays on pdf.js's polynomial
+Decided 2026-12-22. Reported while moving FileMite from MuPDF: cyan 100% renders (0,185,242), about 20 levels more saturated than MuPDF's (0,172,238). That is D71's documented choice (pdf.js's fitted `DeviceCmykCS` polynomial, Apache-2.0), not an unprincipled approximation, and it matches its reference exactly, so it is kept. MuPDF most likely uses an ICC CMYK profile. The CC0 `CGATS001Compat-v2-micro.icc` route D71 lists as "for later" would bring cyan to about (0,174,239) for a few KB; revisit it as a deliberate change, together with D146's gray and the D188 gamut projection, with a snapshot update.
+
+## D233 — Sparse pages: what the time goes on
+Decided 2026-12-22. Reported: a blank page at 1600 px takes about 4.6 ms and render time scales with pixel count on near-empty pages.
+- **Blank pages:** Quire does one pass over the canvas, the background memset. At 1600 px (13 MB RGBA) that costs about what a plain JS `fill` of the same buffer does (4.7 ms on the test VM), because the buffer no longer fits in cache. It is the floor for producing the image.
+- **Text pages:** profiling (callgrind) showed glyph blending, SipHash on glyph-cache keys, and a user-space outline transform per glyph that only stroke, pattern and clip modes use. Changes: opaque unclipped glyph rows take a shortcut through `Ink::row` (same arithmetic); outlines are transformed only when needed; glyph and outline caches use a multiplicative hasher (lookup-only maps, so no order changes); `to_jpeg` encodes packed RGB/Gray rows without copying and skips the composite for opaque pixels.
+- **Output:** byte-identical; tests compare the shortcuts with the general paths, and page hashes are unchanged.
+- **Measured** (native, warm, 4-vCPU VM, noisy): text page −35% at 800 px, −15% at 1600 px; blank and image pages unchanged.
+- **Not done:** caching decoded images between renders; a cheaper integer blend, which would change bytes.
+## D227 — Compress: resampled line art falls back to its exact palette
+Decided 2026-12-22. Amends D216. Resampling Flate line art above `max_dpi` blends edges into new colours, so a thin-dash 720×480 chart came out at 6,963 bytes resampled against 2,008 as its exact full-size palette (input 9,443).
+- **Change:** when `target_size` resamples Flate line art and `min_palette_psnr` is set, the job also tries the exact full-size palette, as the at-or-below path does, and keeps it when smaller. The keep rules are unchanged: the result must still be smaller than `keep_below`.
+- **Cost:** one extra palette try per resampled line-art image, bounded by the existing early exit on every 8th band.
+- **Tests:** `resampled_line_art_is_never_larger_than_its_exact_palette` (fails before). `flat_colour_line_art_above_max_dpi_is_resampled` now uses a soft-edged image with more than 256 colours, since the thin-dash chart is now kept as its exact palette by design.
+- **Not done:** gray conversion (`grayscale`) has no full-size fallback.
+
+## D228 — Compress: TrueType subset renumbering rejected for size
+Decided 2026-12-22. Reported while moving FileMite from MuPDF: a subset TrueType font kept original glyph IDs, so it was larger than a renumbered one. A working renumbering (packed CIDFontType2 programs with a new `CIDToGIDMap`; simple fonts keeping glyph `c` at slot `c`; `cmap` and `post` rewritten) saved about 0.85–1 KB per fixture (simple 12.3 → 11.5 KB, type0 9.4 → 8.5 KB, differences 9.6 → 8.6 KB) but cost about 18 KB of WASM, which every user downloads. D41's ID-keeping subset stays. Most of what remains in a subset is `name` and the hinting tables, a cheaper target if this is revisited. CFF subsetting is not done either.
+
+## D229 — `placeImage` and `imageInfo` take every format `fromImages` reads
+Decided 2026-12-22. Amends D220. `placeImage` accepted only JPEG and PNG, while `fromImages` already decodes BMP, GIF, TIFF and WebP.
+- **Change:** `place_image` (and image stamps through `fitted_image`) reads BMP, GIF, TIFF (first page) and WebP with D145's decoders, the same `read_all` as `images_to_pdf`. They are written as Flate with an alpha `/SMask`; JPEG passes through and PNG is as before. WebP needs a WebP decoder: built in natively, the codecs module in WASM.
+- **`image_info`:** reports `bmp`/`gif`/`tiff`/`webp` and decodes those formats to read their size; JPEG and PNG are still header-only. New `image_info_with(data, &Codecs)`.
+- **API:** `ImageFormat` gains `Bmp`, `Gif`, `Tiff` and `Webp`; an exhaustive downstream `match` must add them. The JS format string gains the same values.
+- **Tests:** `place_image.rs` (GIF with transparency, TIFF, sizes of GIF/TIFF/multi-page TIFF/BMP/WebP), both failing before; a JS binding test. A truncated GIF is now broken input rather than `Unsupported`.
+- **Not done:** C FFI and Python.

@@ -72,6 +72,7 @@ pdf.flatten();
 // Compress: lossless, lossy, or to a size limit
 pdf.save({ compress: true });
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });
+pdf.save({ compress: true, stripHidden: true });   // also drop thumbnails and editors' data
 const { bytes, fit } = pdf.saveToTarget(1_000_000);
 
 // Text and search
@@ -82,7 +83,8 @@ const hits = pdf.search("annual report");          // [{ page, quads }]
 const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300 });  // jpg.data
 
-// Images to PDF
+// Images to PDF, or a picture's size before placing it (EXIF orientation applied)
+const { width, height } = imageInfo(jpegBytes);
 using album = Pdf.fromImages([jpegBytes, pngBytes], { pageSize: "a4", margin: 36 });
 
 // Passwords

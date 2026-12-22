@@ -15,7 +15,7 @@
 
 use crate::content::{Matrix, Op, number, parse, transform};
 use crate::document::Document;
-use crate::object::{Dict, Object};
+use crate::object::{Dict, Name, Object};
 use crate::std14::{FONTS, MAC_ROMAN, NONE, STANDARD, Std14, WIN_ANSI, glyph_names};
 
 /// Glyph space → text space for every font but Type 3.
@@ -659,6 +659,23 @@ impl Font {
     pub fn unicode_len(&self, code: u32, len: usize) -> Option<String> {
         let cid = self.cid.as_ref().map(|c| c.cmap.cid(code, len));
         self.text.get_with_cid(code, len, cid)
+    }
+
+    /// The dictionary a `Tf` gets when its name isn't in the resources'
+    /// `/Font`, or names something that isn't a font dictionary (D231): a
+    /// non-embedded Helvetica, as other viewers draw it. Rendering and text
+    /// extraction both use it, so the text drawn is the text extracted.
+    pub(crate) fn missing_font_dict() -> Dict {
+        Dict::of(vec![
+            ("Type", Object::Name(Name::from("Font"))),
+            ("Subtype", Object::Name(Name::from("Type1"))),
+            ("BaseFont", Object::Name(Name::from("Helvetica"))),
+        ])
+    }
+
+    /// Whether `d` can be a font dictionary: it names a font type (D231).
+    pub(crate) fn is_font_dict(d: &Dict) -> bool {
+        d.get(b"Subtype").and_then(Object::as_name).is_some()
     }
 
     /// Stand-in for a font that can't be read or isn't set: Helvetica

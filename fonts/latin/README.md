@@ -4,7 +4,9 @@ Substitute fonts for rendering with [`@sahil_fruitwala/quire-pdf`](https://www.n
 
 Contains Liberation Sans, Serif and Mono and Courier Prime (metric-compatible with Helvetica, Times and Courier) plus Noto symbol fonts.
 
-> **Not on npm yet.** Until it is published, build it from the [repository](https://github.com/SahilFruitwala/quire) with `python3 scripts/build-fonts.py --latin-only` (needs `fonttools` and `dpkg-deb`), then `npm install ./target/fonts/quire-fonts`.
+```sh
+npm install @sahil_fruitwala/quire-pdf-fonts
+```
 
 ## Use
 
@@ -19,6 +21,17 @@ const page = pdf.renderPage(0, { scale: 2 });
 ```
 
 `loadFonts({ slots: ["sans", "serif"] })` loads only those slots.
+
+## Bundlers
+
+The browser entry names each file with `new URL("./File", import.meta.url)`. Vite and webpack 5 follow this (Rollup needs a plugin such as `@web/rollup-plugin-import-meta-assets`): a build emits every file, and `loadFonts` fetches only the ones you ask for.
+
+The dev server of Vite before version 8 moves dependencies while pre-bundling them, which breaks those URLs, so exclude this package there:
+
+```js
+// vite.config.js
+export default { optimizeDeps: { exclude: ["@sahil_fruitwala/quire-pdf-fonts"] } };
+```
 
 ## Licence
 

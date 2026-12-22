@@ -367,7 +367,7 @@ test("images.grayscale converts colour images to gray (D134)", async () => {
 
 
 import { deflateSync, inflateSync } from "node:zlib";
-import { imagesToPdf } from "../pkg/node.js";
+import { imagesToPdf, imageInfo } from "../pkg/node.js";
 
 function crc32(buf) {
   let c, crc = 0xffffffff;
@@ -1992,4 +1992,114 @@ test("saveToTarget and compressToTarget carry the report of the save they kept (
   r = pdf.saveToTarget(lossless.length, { grayscale: true });
   assert.equal(r.step, 1);
   assert.equal(r.report.imagesConsidered, 1);
+});
+
+test("stripHidden leaves out editor data and thumbnails, through every save (D219)", async () => {
+  const stream = (dict, data) => `<<${dict} /Length ${data.length}>>\nstream\n${data}\nendstream`;
+  const gray = "/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /PieceInfo <</A <</P (HIDDEN-catalog)>>>>>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R /Thumb 5 0 R /PieceInfo <</A <</P (HIDDEN-page)>>>> /Resources <</XObject <</Im 6 0 R>>>>>>",
+    stream("", "q 50 0 0 50 0 0 cm /Im Do Q"),
+    stream(gray, "HIDDEN!!"),
+    stream(`/Type /XObject /Subtype /Image ${gray} /OPI <</2.0 <</F (HIDDEN-opi)>>>>`, "SHOWNPIX"),
+  ]);
+  const text = (b) => new TextDecoder("latin1").decode(b);
+  const plain = { xref: "classic" };
+  using pdf = Pdf.open(input);
+  assert.match(text(pdf.save(plain)), /HIDDEN-catalog[\s\S]*HIDDEN!!|HIDDEN!![\s\S]*HIDDEN-catalog/);
+  const clean = (bytes, via) => {
+    assert.doesNotMatch(text(bytes), /HIDDEN|\/PieceInfo|\/Thumb|\/OPI/, via);
+    assert.match(text(bytes), /SHOWNPIX/, via);
+  };
+  clean(pdf.save({ ...plain, stripHidden: true }), "save");
+  const chunks = [];
+  pdf.saveTo({ write(c) { chunks.push(Uint8Array.from(c)); } }, { ...plain, stripHidden: true });
+  clean(Buffer.concat(chunks), "saveTo");
+  clean(await pdf.saveAsync({ ...plain, stripHidden: true, images: true, workers: 1 }), "saveAsync");
+  clean(compress(input, { ...plain, stripHidden: true }).bytes, "compress");
+  clean((await compressAsync(input, { ...plain, stripHidden: true, workers: 1 })).bytes, "compressAsync");
+  clean(compressToTarget(input, 1e6, { ...plain, stripHidden: true }).bytes, "compressToTarget");
+  clean((await compressToTargetAsync(input, 1e6, { ...plain, stripHidden: true, workers: 1 })).bytes, "compressToTargetAsync");
+  clean(pdf.saveToTarget(1e6, { ...plain, stripHidden: true }).bytes, "saveToTarget");
+  clean(merge([input], { ...plain, stripHidden: true }).bytes, "merge");
+  imagesToPdf([png(3, 3)], { stripHidden: true });
+  throwsCode(() => pdf.save({ stripHidden: "yes" }), "invalid-argument");
+  throwsCode(() => pdf.save({ incremental: true, stripHidden: true }), "invalid-argument");
+});
+
+test("imageInfo reads a JPEG's or PNG's size as placeImage draws it (D220)", () => {
+  assert.deepEqual(imageInfo(png(4, 3)), { width: 4, height: 3, format: "png", orientation: 1 });
+  assert.deepEqual(imageInfo(png(4, 3).slice().buffer), { width: 4, height: 3, format: "png", orientation: 1 });
+  // A header-only JPEG, 7 × 3, with an EXIF orientation.
+  const jpeg = (o) => new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xe1, 0, 34, ...Buffer.from("Exif\0\0MM\0*"), 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0, 0, 0, 0, 0,
+    0xff, 0xc0, 0, 11, 8, 0, 3, 0, 7, 1, 1, 0x11, 0,
+    0xff, 0xda,
+  ]);
+  for (let o = 1; o <= 8; o++) {
+    const [width, height] = o >= 5 ? [3, 7] : [7, 3];
+    assert.deepEqual(imageInfo(jpeg(o)), { width, height, format: "jpeg", orientation: o }, `orientation ${o}`);
+  }
+  throwsCode(() => imageInfo(png(4, 3).subarray(0, 40)), "syntax");
+  throwsCode(() => imageInfo(jpeg(1).subarray(0, 20)), "syntax");
+  throwsCode(() => imageInfo(new Uint8Array([1, 2, 3])), "unsupported");
+  throwsCode(() => imageInfo(corpus("classic.pdf")), "unsupported");
+  throwsCode(() => imageInfo("x.png"), "invalid-argument");
+});
+
+test("placeImage and imageInfo take a GIF and a TIFF (D229)", () => {
+  const img = (n) => readFileSync(new URL(`../../core/tests/data/images/${n}`, import.meta.url));
+  for (const [n, format] of [["trans-interlaced.gif", "gif"], ["rgb-lzw.tif", "tiff"]]) {
+    assert.deepEqual(imageInfo(img(n)), { width: 37, height: 23, format, orientation: 1 }, n);
+    using pdf = Pdf.open(corpus("classic.pdf"));
+    const before = pdf.save().length;
+    pdf.placeImage(0, img(n), [10, 10, 47, 33]);
+    assert.ok(pdf.save().length > before, n);
+  }
+});
+
+test("redact drops the structure text and thumbnail of what it removed (D218)", () => {
+  const content = "/P <</MCID 0>> BDC BT /F1 20 Tf 10 160 Td (secret) Tj ET EMC /P <</MCID 1>> BDC BT /F1 20 Tf 10 20 Td (public) Tj ET EMC";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R /Thumb 9 0 R /StructParents 0 /Resources <</Font <</F1 5 0 R>>>>>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+    "<</Type /StructTreeRoot /K [7 0 R 8 0 R] /ParentTree <</Nums [0 [7 0 R 8 0 R]]>>>>",
+    "<</S /P /P 6 0 R /Pg 3 0 R /K 0 /Alt (ALT-secret)>>",
+    "<</S /P /P 6 0 R /Pg 3 0 R /K 1 /Alt (ALT-public)>>",
+    "<</Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 8>>\nstream\nTHUMBPIX\nendstream",
+  ]);
+  using pdf = Pdf.open(input);
+  const r = pdf.redact(0, [[0, 0, 200, 60]]);
+  assert.equal(r.text.glyphs, 6);
+  const out = new TextDecoder("latin1").decode(pdf.save({ xref: "classic" }));
+  assert.doesNotMatch(out, /ALT-secret|THUMBPIX|\/Thumb/);
+  assert.match(out, /ALT-public/);
+});
+
+test("redact reports what it couldn't read and kept for it (D234)", () => {
+  // Page 2 shares page 1's resources and its content can't be decoded: it
+  // might draw the image page 1 drew, so the original stays and is counted.
+  const draw = "q 200 0 0 200 0 0 cm /Im Do Q";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] /Resources <</XObject <</Im 7 0 R>>>>>>",
+    "<</Type /Page /Parent 2 0 R /Contents 5 0 R>>",
+    "<</Type /Page /Parent 2 0 R /Contents 6 0 R>>",
+    `<</Length ${draw.length}>>\nstream\n${draw}\nendstream`,
+    "<</Filter /NoSuchDecode /Length 12>>\nstream\n0 0 9 9 re f\nendstream",
+    "<</Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 8>>\nstream\nSECRETPX\nendstream",
+  ]);
+  using pdf = Pdf.open(input);
+  const r = pdf.redact(0, [[0, 0, 200, 200]]);
+  assert.equal(r.unreadable, 1);
+  assert.equal(r.keptUnreadable, 1);
+  using clean = Pdf.open(corpus("classic.pdf"));
+  const c = clean.redact(0, [[0, 0, 10000, 10000]]);
+  assert.deepEqual([c.unreadable, c.keptUnreadable], [0, 0]);
 });

@@ -148,7 +148,7 @@ fn text_of(doc: &Document, d: &Dict) -> Option<String> {
 
 /// The value at `key` of a number tree (§7.9.7), by descending `/Kids`
 /// whose `/Limits` hold it (all of them when `/Limits` is missing).
-fn lookup(doc: &Document, node: &Object, key: i64, depth: usize) -> Option<Object> {
+pub(crate) fn lookup(doc: &Document, node: &Object, key: i64, depth: usize) -> Option<Object> {
     let d = doc.resolve(node).ok()?.as_dict()?;
     if let Some(Object::Array(pairs)) = d.get(b"Nums").and_then(|o| doc.resolve(o).ok()) {
         for [k, v] in pairs.as_chunks::<2>().0 {

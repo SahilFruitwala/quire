@@ -33,7 +33,7 @@ use crate::object::{Dict, Object};
 use crate::redact::DisplayFrame;
 use crate::sortkey::order_of;
 
-mod actual;
+pub(crate) mod actual;
 mod bidi;
 pub mod html;
 pub mod search;

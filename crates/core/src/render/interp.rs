@@ -1078,11 +1078,18 @@ impl Interp<'_> {
             b"Tf" => {
                 if let (Some(Object::Name(name)), Some(size)) = (operands.first(), n(1)) {
                     gs.font_size = size;
-                    gs.font = res
+                    let o = res
                         .and_then(|r| dict_of(self.doc, r.get(b"Font")))
                         .and_then(|f| f.get(name.as_bytes()))
-                        .cloned()
-                        .map(|o| self.font(&o));
+                        .filter(|o| {
+                            dict_of(self.doc, Some(o)).is_some_and(crate::font::Font::is_font_dict)
+                        })
+                        .cloned();
+                    // A font that isn't there draws as Helvetica (D231).
+                    gs.font = Some(match o {
+                        Some(o) => self.font(&o),
+                        None => self.missing_font(),
+                    });
                 }
             }
             b"Td" => {
@@ -1151,6 +1158,25 @@ impl Interp<'_> {
     }
 
     /// Load (or reuse) the font an object names.
+    /// The Helvetica a `Tf` draws with when its font is missing (D231).
+    fn missing_font(&mut self) -> Rc<RenderFont> {
+        // Object 0 heads the free list and is never a font, so it keys
+        // this one in the font cache.
+        let key = ObjId {
+            num: 0,
+            generation: 65535,
+        };
+        let (doc, sub) = (self.doc, self.sub_fonts);
+        let f = self.fonts.entry(key).or_insert_with(|| {
+            Rc::new(RenderFont::load(
+                doc,
+                &crate::font::Font::missing_font_dict(),
+                sub,
+            ))
+        });
+        Rc::clone(f)
+    }
+
     fn font(&mut self, o: &Object) -> Rc<RenderFont> {
         let id = o.as_ref_id();
         if let Some(f) = id.and_then(|id| self.fonts.get(&id)) {
@@ -1274,15 +1300,19 @@ impl Interp<'_> {
                     if fill && let Some(p) = gs.paint(false) {
                         self.dev.fill_glyph(&outline, &gm, &gs.ctm, &p)?;
                     }
-                    let user = outline.transform(&gm);
-                    if stroke && let Some(p) = gs.paint(true) {
-                        self.dev.stroke_path(&user, &text_style, &gs.ctm, &p)?;
-                    }
-                    if pat_fill || pat_stroke {
-                        pat_path.segs.extend(user.segs.iter().cloned());
-                    }
-                    if clip {
-                        text.clip.segs.extend(user.transform(&gs.ctm).segs);
+                    // The outline in user space only where it's needed: a
+                    // plain fill doesn't (D233).
+                    if stroke || pat_fill || pat_stroke || clip {
+                        let user = outline.transform(&gm);
+                        if stroke && let Some(p) = gs.paint(true) {
+                            self.dev.stroke_path(&user, &text_style, &gs.ctm, &p)?;
+                        }
+                        if pat_fill || pat_stroke {
+                            pat_path.segs.extend(user.segs.iter().cloned());
+                        }
+                        if clip {
+                            text.clip.segs.extend(user.transform(&gs.ctm).segs);
+                        }
                     }
                 }
             }

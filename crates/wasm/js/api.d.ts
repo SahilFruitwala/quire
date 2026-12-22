@@ -119,6 +119,14 @@ export interface SaveOptions {
    */
   grayscaleContent?: boolean;
   /**
+   * Leave out editor data and previews that nothing on a page shows (D219):
+   * `/PieceInfo` of the catalog and pages, `/Thumb` of pages, and
+   * `/Metadata`, `/PieceInfo`, `/Alternates` and `/OPI` of image and form
+   * XObjects. The document's own XMP metadata (`/Metadata` in the catalog)
+   * stays. Cannot be combined with `incremental`. Default false.
+   */
+  stripHidden?: boolean;
+  /**
    * `grayscaleContent` and `images.grayscale` together, so that the whole
    * document reads as gray, as MuPDF's `recolor` does (images are then
    * recompressed: `images` defaults to `true`). Default false.
@@ -465,7 +473,7 @@ export class Pdf implements Disposable {
    */
   flatten(opts?: { fields?: string[]; annotations?: boolean | string[] }): FlattenReport & { annotations: FlattenReport };
   /**
-   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * Place an image (JPEG, PNG, BMP, GIF, TIFF, or WebP with the codecs module) on page `page` (0-based) in `rect`
    * (`[x0, y0, x1, y1]` in displayed-page coordinates, as for `redact`),
    * upright as the page is shown. JPEG data is embedded as is, PNG alpha
    * becomes a soft mask, EXIF orientation is honoured. `fit`: "contain"
@@ -861,13 +869,13 @@ export interface SaveReport {
 /** One-shot compress (open, `save({ compress: true, images, trimVectors })`, free). Lossless unless `images` or `trimVectors` is set. `report` is what the save wrote. */
 export function compress(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; stripHidden?: boolean; level?: number; recompressFlate?: boolean },
 ): { bytes: Uint8Array; report: SaveReport; warnings: Warning[] };
 
 /** `compress` with the image work on a worker pool; see `Pdf.saveAsync`. */
 export function compressAsync(
   data: Uint8Array | ArrayBuffer,
-  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
+  opts?: OpenOptions & { xref?: "stream" | "classic"; images?: boolean | ImageOptions; subsetFonts?: boolean; trimVectors?: boolean; clean?: boolean; grayscaleContent?: boolean; grayscale?: boolean; stripHidden?: boolean; level?: number; recompressFlate?: boolean; workers?: number },
 ): Promise<{ bytes: Uint8Array; report: SaveReport; warnings: Warning[] }>;
 
 /** Options for a save to a target size (D141), used by every try. */
@@ -880,6 +888,8 @@ export interface TargetOptions {
   trimVectors?: boolean;
   /** Clean in every try (D142). */
   clean?: boolean;
+  /** Leave hidden data out of every try (D219). */
+  stripHidden?: boolean;
   level?: number;
   recompressFlate?: boolean;
   encrypt?: SaveOptions["encrypt"];
@@ -1038,6 +1048,19 @@ export interface RedactionReport {
   forms: { copied: number; removed: number };
   annotations: number;
   fields: number;
+  /**
+   * Objects that couldn't be read (undecodable content, a broken reference,
+   * nesting too deep) while deciding which resources of the removed content
+   * may leave the file.
+   */
+  unreadable: number;
+  /**
+   * Resource entries kept only because content that couldn't be read might
+   * use them. Each may hold a removed original (a font of redacted text, the
+   * unredacted image): when this is not 0, the saved file may still contain
+   * some of what was redacted.
+   */
+  keptUnreadable: number;
 }
 
 export type AnnotationSpec = AnnotationCommon & (
@@ -1211,6 +1234,24 @@ export interface SignOptions {
 export function webCryptoSigner(key: CryptoKey, subtle?: SubtleCrypto): SignOptions["signer"];
 
 export function version(): string;
+
+/** What `imageInfo` reads from an image. */
+export interface ImageInfo {
+  /** Width in pixels as drawn: the EXIF orientation is applied. */
+  width: number;
+  /** Height in pixels as drawn. */
+  height: number;
+  format: "jpeg" | "png" | "bmp" | "gif" | "tiff" | "webp";
+  /** EXIF orientation, 1–8; 1 when the file states none. */
+  orientation: number;
+}
+/**
+ * The size of an image before placing it, read by the code `placeImage`
+ * reads it with. JPEG and PNG headers are read without decoding pixels;
+ * BMP, GIF, TIFF (first page) and WebP (with the codecs module) are decoded. Throws `QuireError` for anything else
+ * (`Unsupported`) and for a truncated or broken header.
+ */
+export function imageInfo(bytes: Uint8Array | ArrayBuffer): ImageInfo;
 export function looksLikePdf(bytes: Uint8Array | ArrayBuffer): boolean;
 /** The format `Pdf.open` reads `bytes` as with `format: "auto"`. */
 export function detectFormat(bytes: Uint8Array | ArrayBuffer): "pdf" | "cbz" | "cbt" | "image";
