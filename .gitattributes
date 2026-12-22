@@ -1,0 +1,15 @@
+# Fixture PDFs, fonts and images are bytes: never convert their line endings
+# (Windows checkouts with core.autocrlf=true broke PDF xref offsets).
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.pfb binary
+*.jpg binary
+*.png binary
+*.gif binary
+*.tif binary
+*.tiff binary
+*.bmp binary
+*.webp binary
+*.icc binary
+*.wasm binary
