@@ -2,7 +2,9 @@
 
 Chinese, Japanese and Korean substitute fonts for rendering with [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): Noto Sans JP, KR, SC and TC (regular). Needed only when a PDF uses a CJK font without embedding it.
 
-> **Not on npm yet.** Until it is published, build it from the [repository](https://github.com/SahilFruitwala/quire) with `python3 scripts/build-fonts.py` (needs `fonttools` and `dpkg-deb`), then `npm install ./target/fonts/quire-fonts-cjk`.
+```sh
+npm install @sahil_fruitwala/quire-pdf-fonts-cjk
+```
 
 ## Use
 
@@ -16,6 +18,17 @@ registerFonts(await loadFonts({ slots: ["cjk-japanese"] }));
 ```
 
 Slots: `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`.
+
+## Bundlers
+
+The browser entry names each file with `new URL("./File", import.meta.url)`. Vite and webpack 5 follow this (Rollup needs a plugin such as `@web/rollup-plugin-import-meta-assets`): a build emits every file, and `loadFonts` fetches only the ones you ask for.
+
+The dev server of Vite before version 8 moves dependencies while pre-bundling them, which breaks those URLs, so exclude this package there:
+
+```js
+// vite.config.js
+export default { optimizeDeps: { exclude: ["@sahil_fruitwala/quire-pdf-fonts-cjk"] } };
+```
 
 ## Licence
 

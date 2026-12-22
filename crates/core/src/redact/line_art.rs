@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 
-use super::Target;
+use super::{Removed, Target};
 use crate::content::{Matrix, Op, Rect};
 use crate::document::Document;
 use crate::error::Result;
@@ -61,18 +61,25 @@ pub fn redact_line_art(
     rects: &[Rect],
 ) -> Result<LineArtRedaction> {
     let mut t = Target::of_page(doc, page)?;
-    let report = line_art_pass(doc, &mut t, rects);
+    let mut removed = Removed::new();
+    let report = line_art_pass(doc, &mut t, rects, &mut removed);
     if report != LineArtRedaction::default() {
         // A removed shading's resource goes too (see `Target::drop_unused`).
-        t.drop_unused(doc);
+        t.prune_resources(doc, removed.spans > 0);
         doc.set_page_ops(page.id, &t.ops)?;
         super::set_resources(doc, page.id, t.res)?;
+        super::tags::finish(doc, page.id, &removed)?;
     }
     Ok(report)
 }
 
 /// The line-art pass over one stream's own operations, updating `t`.
-pub(crate) fn line_art_pass(doc: &Document, t: &mut Target, rects: &[Rect]) -> LineArtRedaction {
+pub(crate) fn line_art_pass(
+    doc: &Document,
+    t: &mut Target,
+    rects: &[Rect],
+    removed_content: &mut Removed,
+) -> LineArtRedaction {
     let mut report = LineArtRedaction::default();
     if rects.is_empty() {
         return report;
@@ -129,6 +136,7 @@ pub(crate) fn line_art_pass(doc: &Document, t: &mut Target, rects: &[Rect]) -> L
     if removed.is_empty() {
         return report;
     }
+    removed_content.hit(doc, t, &|i| removed.contains(&i));
 
     let ops = std::mem::take(&mut t.ops);
     let mut out: Vec<Option<Op>> = Vec::with_capacity(ops.len());

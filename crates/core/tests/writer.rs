@@ -1079,3 +1079,154 @@ fn valid_inherited_mediabox_is_preserved_without_duplicating() {
     let info = doc.page_info(0).unwrap();
     assert_eq!((info.width, info.height), (300.0, 400.0));
 }
+
+/// A page drawing an image and a form, all carrying data no viewer shows.
+/// Every such object is a dictionary or stream holding a `HIDDEN-*` mark.
+fn hidden_data_pdf() -> Vec<u8> {
+    let stream = |dict: &str, data: &str| {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let xobject_extra = |m: &str| {
+        format!(
+            "/Metadata 8 0 R /PieceInfo << /App << /Private (HIDDEN-{m}-piece) >> >> \
+             /Alternates [<< /Image 9 0 R >>] /OPI << /2.0 << /F (HIDDEN-{m}-opi) >> >>"
+        )
+    };
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 10 0 R \
+         /PieceInfo << /App << /Private (HIDDEN-catalog-piece) >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Thumb 5 0 R \
+         /PieceInfo << /App << /Private (HIDDEN-page-piece) >> >> \
+         /Resources << /XObject << /Im 6 0 R /Fm 7 0 R >> >> >>"
+            .to_string(),
+        stream("", "q /Im Do Q q /Fm Do Q"),
+        stream(
+            "/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            "HIDDEN!!",
+        ),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8 {}",
+                xobject_extra("image")
+            ),
+            "SHOWNPIX",
+        ),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] {}",
+                xobject_extra("form")
+            ),
+            "0 0 5 5 re f",
+        ),
+        stream("/Type /Metadata /Subtype /XML", "HIDDEN-xobject-xmp"),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8",
+            "HIDDENAL",
+        ),
+        stream("/Type /Metadata /Subtype /XML", "SHOWN-document-xmp"),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    let n = objs.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    out
+}
+
+/// Every object of `data`: dictionaries as written and streams decoded.
+fn everything(data: Vec<u8>) -> String {
+    let doc = strict(data);
+    let mut out = Vec::new();
+    for id in doc.object_ids() {
+        match doc.get(id).unwrap() {
+            Object::Stream(s) => {
+                quire_pdf::writer::write_object(&mut out, &Object::Dict(s.dict.clone()));
+                out.extend(doc.decoded(s).unwrap());
+            }
+            o => quire_pdf::writer::write_object(&mut out, o),
+        }
+        out.push(b'\n');
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn strip_hidden_removes_data_nothing_shows() {
+    let doc = open(hidden_data_pdf());
+    for compress in [false, true] {
+        for xref_stream in [false, true] {
+            let opts = SaveOptions {
+                compress,
+                xref_stream,
+                strip_hidden: true,
+                ..SaveOptions::default()
+            };
+            let all = everything(doc.save(&opts).unwrap());
+            assert!(!all.contains("HIDDEN"), "{all}");
+            for key in ["/PieceInfo", "/Thumb", "/Alternates", "/OPI"] {
+                assert!(!all.contains(key), "{key} stayed: {all}");
+            }
+            // The document's own metadata and what the page shows stay.
+            assert!(all.contains("SHOWN-document-xmp"));
+            assert!(all.contains("SHOWNPIX") && all.contains("0 0 5 5 re f"));
+        }
+    }
+}
+
+#[test]
+fn hidden_data_stays_without_strip_hidden() {
+    let doc = open(hidden_data_pdf());
+    for opts in [
+        SaveOptions::default(),
+        SaveOptions {
+            compress: true,
+            clean: true,
+            ..SaveOptions::default()
+        },
+    ] {
+        let all = everything(doc.save(&opts).unwrap());
+        for mark in [
+            "HIDDEN-catalog-piece",
+            "HIDDEN-page-piece",
+            "HIDDEN!!",
+            "HIDDEN-image-piece",
+            "HIDDEN-image-opi",
+            "HIDDEN-form-piece",
+            "HIDDEN-form-opi",
+            "HIDDEN-xobject-xmp",
+            "HIDDENAL",
+        ] {
+            assert!(all.contains(mark), "{mark} went");
+        }
+    }
+}
+
+#[test]
+fn strip_hidden_cannot_be_incremental() {
+    let doc = open(hidden_data_pdf());
+    let e = doc
+        .save(&SaveOptions {
+            incremental: true,
+            strip_hidden: true,
+            ..SaveOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(e.kind, quire_pdf::ErrorKind::InvalidArgument);
+}

@@ -31,8 +31,8 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 |---|---|---|---|
 | `@sahil_fruitwala/quire-pdf` | JavaScript and TypeScript, Node and browsers | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf) | [README](crates/wasm/js/README.md), [guide](docs/GUIDE.md) |
 | `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
-| `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | not on npm yet; build from source | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
-| `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | not on npm yet; build from source | [README](fonts/cmaps/README.md) |
+| `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | npm | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
+| `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
 | Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |
 | `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
 | `libquire` | C and anything with a C FFI | build from source | [README](crates/ffi/README.md) |

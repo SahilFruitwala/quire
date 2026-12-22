@@ -1,6 +1,6 @@
 // Public JS API (D17). Wraps the raw wasm-bindgen exports from quire.js.
 import {
-  RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, detectFormat as rawDetect, runImageJob as rawRunImageJob,
+  RawPdf, RawMerge, RawEncrypt, version as rawVersion, looksLikePdf as rawLooks, detectFormat as rawDetect, imageInfo as rawImageInfo, runImageJob as rawRunImageJob,
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
@@ -63,7 +63,7 @@ const LIMIT_KEYS = [
   "maxNestingDepth", "maxRefChainDepth", "maxXrefSections", "maxWarningsPerCode",
 ];
 const OPEN_KEYS = ["strict", "limits", "password", "format"];
-const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "encrypt"];
+const SAVE_KEYS = ["xref", "compress", "images", "incremental", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "stripHidden", "encrypt"];
 const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
@@ -194,8 +194,12 @@ function saveArg(opts) {
   if (typeof grayContent !== "boolean") throw invalid("grayscaleContent must be a boolean");
   const grayAll = opts?.grayscale ?? false;
   if (typeof grayAll !== "boolean") throw invalid("grayscale must be a boolean");
-  // Passed on as flags: 1 trims vectors, 2 cleans, 4 turns content gray.
-  const content = (trim ? 1 : 0) | (clean ? 2 : 0) | (grayContent || grayAll ? 4 : 0);
+  // stripHidden: leave out editor data and thumbnails nothing shows (D219).
+  const strip = opts?.stripHidden ?? false;
+  if (typeof strip !== "boolean") throw invalid("stripHidden must be a boolean");
+  // Passed on as flags: 1 trims vectors, 2 cleans, 4 turns content gray,
+  // 8 strips hidden data.
+  const content = (trim ? 1 : 0) | (clean ? 2 : 0) | (grayContent || grayAll ? 4 : 0) | (strip ? 8 : 0);
   let images = opts?.images ?? false;
   if (grayAll) {
     if (images !== false && images !== true && (typeof images !== "object" || images === null)) {
@@ -204,7 +208,7 @@ function saveArg(opts) {
     if (typeof images === "object" && images.grayscale === false) throw invalid("grayscale cannot be combined with images.grayscale false");
     images = typeof images === "object" ? { ...images, grayscale: true } : { grayscale: true };
   }
-  if (incremental && (compress || images !== false || trim || clean || content & 4)) throw invalid("incremental cannot be combined with compress, images, trimVectors, clean, grayscaleContent or grayscale");
+  if (incremental && (compress || images !== false || content)) throw invalid("incremental cannot be combined with compress, images, trimVectors, clean, grayscaleContent, grayscale or stripHidden");
   if (incremental && enc) throw invalid("incremental cannot be combined with encrypt");
   if (images === false) return [x === "classic", compress, undefined, 0, incremental, fonts, flate, enc, content, false, 0, 0, 30, 0];
   if (images !== true && (typeof images !== "object" || images === null)) {
@@ -1852,9 +1856,9 @@ const TOKEN = Symbol("Pdf");
 export function merge(inputs, opts) {
   guard();
   if (!Array.isArray(inputs) || inputs.length === 0) throw invalid("merge needs a non-empty array of inputs");
-  const { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, bookmarks, dropStructureTree, ...openOpts } = opts ?? {};
-  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined && grayscaleContent === undefined && grayscale === undefined
-    ? undefined : { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale };
+  const { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, stripHidden, bookmarks, dropStructureTree, ...openOpts } = opts ?? {};
+  const saveOpts = xref === undefined && compress === undefined && images === undefined && encrypt === undefined && trimVectors === undefined && clean === undefined && grayscaleContent === undefined && grayscale === undefined && stripHidden === undefined
+    ? undefined : { xref, compress, images, encrypt, trimVectors, clean, grayscaleContent, grayscale, stripHidden };
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...SAVE_KEYS, "bookmarks", "dropStructureTree"], "merge option");
   saveArg(saveOpts);
   const opened = [];
@@ -1886,16 +1890,16 @@ export function merge(inputs, opts) {
  * `images` is given (lossy image recompression, D23) or `trimVectors`
  * (page content numbers rounded to what can be seen, D133).
  * Options are open options plus `xref`, `images`, `subsetFonts`,
- * `trimVectors`, `level` (zlib level 1-9, default 6; D92) and
+ * `trimVectors`, `stripHidden` (D219), `level` (zlib level 1-9, default 6; D92) and
  * `recompressFlate` (default true; false keeps Flate streams as they are,
  * D93). Returns `{ bytes, report, warnings }`; `report` is what the save
  * wrote (D212).
  */
 export function compress(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "level", "recompressFlate"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, level, recompressFlate, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "stripHidden", "level", "recompressFlate"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, stripHidden, level, recompressFlate, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, stripHidden };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1912,9 +1916,9 @@ export function compress(data, opts) {
  */
 export async function compressAsync(data, opts) {
   guard();
-  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "level", "recompressFlate", "workers"], "compress option");
-  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, level, recompressFlate, workers, ...openOpts } = opts ?? {};
-  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale };
+  if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, "xref", "images", "subsetFonts", "trimVectors", "clean", "grayscaleContent", "grayscale", "stripHidden", "level", "recompressFlate", "workers"], "compress option");
+  const { xref, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, stripHidden, level, recompressFlate, workers, ...openOpts } = opts ?? {};
+  const saveOpts = { xref, compress: { level, recompressFlate }, images, subsetFonts, trimVectors, clean, grayscaleContent, grayscale, stripHidden };
   saveArg(saveOpts);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -1926,7 +1930,7 @@ export async function compressAsync(data, opts) {
 }
 
 // Saving to a target size (#109, D141).
-const TARGET_KEYS = ["grayscale", "xref", "subsetFonts", "trimVectors", "clean", "level", "recompressFlate", "encrypt"];
+const TARGET_KEYS = ["grayscale", "xref", "subsetFonts", "trimVectors", "clean", "stripHidden", "level", "recompressFlate", "encrypt"];
 let ladder;
 
 /**
@@ -1943,12 +1947,12 @@ export function targetLadder() {
 function targetPlan(target, opts, keys) {
   if (!Number.isSafeInteger(target) || target < 1) throw invalid("target must be a positive integer (bytes)");
   if (opts !== undefined) checkKeys(opts, keys, "target option");
-  const { grayscale = false, xref, subsetFonts, trimVectors = false, clean, level, recompressFlate, encrypt } = opts ?? {};
+  const { grayscale = false, xref, subsetFonts, trimVectors = false, clean, stripHidden, level, recompressFlate, encrypt } = opts ?? {};
   if (typeof grayscale !== "boolean") throw invalid("grayscale must be a boolean");
   const steps = targetLadder();
   const options = (step) => {
     // grayscale converts content colours too (D146).
-    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, clean, grayscaleContent: grayscale, encrypt };
+    const o = { xref, compress: { level, recompressFlate }, subsetFonts, trimVectors, clean, stripHidden, grayscaleContent: grayscale, encrypt };
     const s = steps[step - 1];
     if (s) {
       o.images = { ...s.images, grayscale };
@@ -2006,8 +2010,8 @@ async function driveAsync(gen, save) {
 export function compressToTarget(data, target, opts) {
   guard();
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS], "compress option");
-  const { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt, ...openOpts } = opts ?? {};
-  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt };
+  const { grayscale, xref, subsetFonts, trimVectors, clean, stripHidden, level, recompressFlate, encrypt, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, stripHidden, level, recompressFlate, encrypt };
   targetPlan(target, targetOpts, TARGET_KEYS);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -2021,8 +2025,8 @@ export function compressToTarget(data, target, opts) {
 export async function compressToTargetAsync(data, target, opts) {
   guard();
   if (opts !== undefined) checkKeys(opts, [...OPEN_KEYS, ...TARGET_KEYS, "workers"], "compress option");
-  const { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt, workers, ...openOpts } = opts ?? {};
-  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, level, recompressFlate, encrypt };
+  const { grayscale, xref, subsetFonts, trimVectors, clean, stripHidden, level, recompressFlate, encrypt, workers, ...openOpts } = opts ?? {};
+  const targetOpts = { grayscale, xref, subsetFonts, trimVectors, clean, stripHidden, level, recompressFlate, encrypt };
   targetPlan(target, targetOpts, TARGET_KEYS);
   const pdf = Pdf.open(data, openOpts);
   try {
@@ -2460,9 +2464,9 @@ export class RenderPool {
 /** One-shot images → PDF: build, save, free. Options: images options plus save options. */
 export function imagesToPdf(images, opts) {
   guard();
-  const { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale, ...rest } = opts ?? {};
+  const { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale, stripHidden, ...rest } = opts ?? {};
   if (opts !== undefined) checkKeys(opts, [...IMAGES_KEYS, ...SAVE_KEYS], "images-to-pdf option");
-  const saveOpts = { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale };
+  const saveOpts = { xref, compress, images: img, encrypt, trimVectors, clean, grayscaleContent, grayscale, stripHidden };
   saveArg(saveOpts);
   const pdf = Pdf.fromImages(images, rest);
   try {
@@ -2560,6 +2564,18 @@ export function clearCodecs() {
   rawSetJbig2Codec(false);
   rawSetJpxCodec(false);
   rawSetWebpCodec(false);
+}
+/**
+ * The size of a JPEG or PNG as `placeImage` draws it (D220), read from its
+ * header: `{ width, height, format, orientation }`, `width` and `height` in
+ * pixels with the EXIF orientation applied. Throws `QuireError` for anything
+ * else.
+ */
+export function imageInfo(bytes) {
+  guard();
+  const data = toBytes(bytes);
+  const [width, height, png, orientation] = call(() => rawImageInfo(data));
+  return { width, height, format: png ? "png" : "jpeg", orientation };
 }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 export function detectFormat(bytes) { guard(); return rawDetect(toBytes(bytes)); }

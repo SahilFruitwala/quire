@@ -656,3 +656,465 @@ fn a_type3_font_that_stays_keeps_the_fonts_its_glyphs_use() {
     assert!(l.marker && l.font_program && l.to_unicode, "{l:?}");
     assert_eq!(content(&open(out), 0).matches("/F3 20 Tf").count(), 1);
 }
+
+// ---- Copies of redacted content outside the page's content (D218) ----
+
+/// Every object of a saved file: dictionaries as written, streams decoded.
+fn everything(doc: &Document) -> String {
+    let saved = open(save(doc));
+    let mut out = Vec::new();
+    for id in saved.object_ids() {
+        let Ok(o) = saved.get(id) else { continue };
+        if let Object::Stream(s) = o {
+            quire_pdf::writer::write_object(&mut out, &Object::Dict(s.dict.clone()));
+            out.extend(saved.decoded(s).unwrap_or_default());
+        } else {
+            quire_pdf::writer::write_object(&mut out, o);
+        }
+        out.push(b'\n');
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The text keys a structure element can carry, each with a marker.
+fn element_text(marker: &str) -> String {
+    format!(
+        "/ActualText ({marker}-actual) /Alt ({marker}-alt) /E ({marker}-exp) /T ({marker}-title)"
+    )
+}
+
+const TEXT_SUFFIXES: [&str; 4] = ["actual", "alt", "exp", "title"];
+
+fn assert_gone(all: &str, marker: &str) {
+    for s in TEXT_SUFFIXES {
+        assert!(
+            !all.contains(&format!("{marker}-{s}")),
+            "{marker}-{s} stayed"
+        );
+    }
+}
+
+fn assert_kept(all: &str, marker: &str) {
+    for s in TEXT_SUFFIXES {
+        assert!(all.contains(&format!("{marker}-{s}")), "{marker}-{s} went");
+    }
+}
+
+impl Pdf {
+    /// Object numbers to be filled in later with [`Pdf::put`].
+    fn reserve(&mut self) -> usize {
+        self.add("null")
+    }
+
+    fn put(&mut self, at: usize, body: impl AsRef<[u8]>) {
+        self.objs[at - 1] = body.as_ref().to_vec();
+    }
+
+    /// A page with a thumbnail holding `thumb`, and `extra` entries.
+    fn page_with(&mut self, at: usize, thumb: &str, resources: &str, body: &str, extra: &str) {
+        let c = self.stream("", body.as_bytes());
+        let t = self.stream(
+            "/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            thumb.as_bytes(),
+        );
+        self.put(
+            at,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents {c} 0 R \
+                 /Thumb {t} 0 R /Resources << {resources} >> {extra} >>"
+            ),
+        );
+    }
+
+    fn catalog(&mut self, extra: &str) {
+        self.put(1, format!("<< /Type /Catalog /Pages 2 0 R {extra} >>"));
+    }
+}
+
+fn has_thumb(doc: &Document, page: usize) -> bool {
+    doc.pages().unwrap()[page].dict.get(b"Thumb").is_some()
+}
+
+/// Two tagged paragraphs on page 1, one on page 2 with the same MCID.
+/// `parent_tree` also lists an element `/K` doesn't reach.
+fn tagged() -> Vec<u8> {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let res = format!("/Font << /F1 {f1} 0 R >>");
+    let body = "/P << /MCID 0 >> BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC \
+                /P << /MCID 1 >> BDC BT /F1 20 Tf 50 300 Td (alpha) Tj ET EMC";
+    let (page1, page2) = (p.reserve(), p.reserve());
+    p.page_with(page1, "THUMBONE", &res, body, "/StructParents 0");
+    p.page_with(
+        page2,
+        "THUMBTWO",
+        &res,
+        "/P << /MCID 0 >> BDC BT /F1 20 Tf 50 340 Td (alpha) Tj ET EMC",
+        "/StructParents 1",
+    );
+    let (root, doc, sect) = (p.reserve(), p.reserve(), p.reserve());
+    let (p1, p2, p3, orphan) = (p.reserve(), p.reserve(), p.reserve(), p.reserve());
+    p.put(
+        root,
+        format!(
+            "<< /Type /StructTreeRoot /K {doc} 0 R /ParentTree << /Nums \
+             [0 [{p1} 0 R {p2} 0 R] 1 [{p3} 0 R]] >> >>"
+        ),
+    );
+    p.put(
+        doc,
+        format!(
+            "<< /S /Document /P {root} 0 R /K [{sect} 0 R {p3} 0 R] {} >>",
+            element_text("Whole")
+        ),
+    );
+    p.put(
+        sect,
+        format!(
+            "<< /S /Sect /P {doc} 0 R /K [{p1} 0 R {p2} 0 R] {} >>",
+            element_text("Sect")
+        ),
+    );
+    for (id, marker, page, mcid) in [
+        (p1, "First", page1, 0),
+        (p2, "Second", page1, 1),
+        (p3, "Other", page2, 0),
+    ] {
+        p.put(
+            id,
+            format!(
+                "<< /S /P /P {sect} 0 R /Pg {page} 0 R /K {mcid} /Lang (en) {} >>",
+                element_text(marker)
+            ),
+        );
+    }
+    p.put(orphan, "<< /S /P >>");
+    p.catalog(&format!(
+        "/StructTreeRoot {root} 0 R /MarkInfo << /Marked true >>"
+    ));
+    p.finish(&[page1, page2])
+}
+
+#[test]
+fn a_redacted_paragraph_loses_its_structure_text_and_the_other_keeps_it() {
+    let mut doc = open(tagged());
+    doc.redact(0, &[LINE1]).unwrap();
+    let all = everything(&doc);
+    assert_gone(&all, "First");
+    // The elements above stand for the redacted paragraph too.
+    assert_gone(&all, "Sect");
+    assert_gone(&all, "Whole");
+    assert_kept(&all, "Second");
+    assert_kept(&all, "Other");
+    assert!(all.contains("/Lang"));
+    assert!(!all.contains("THUMBONE"), "thumbnail stayed");
+    assert!(all.contains("THUMBTWO"), "another page's thumbnail went");
+    assert!(!has_thumb(&doc, 0) && has_thumb(&doc, 1));
+}
+
+#[test]
+fn a_redaction_that_touches_nothing_keeps_the_structure_text() {
+    let mut doc = open(tagged());
+    doc.redact(0, &[Rect::new(0.0, 390.0, 10.0, 400.0)])
+        .unwrap();
+    let all = everything(&doc);
+    for marker in ["First", "Second", "Other", "Sect", "Whole"] {
+        assert_kept(&all, marker);
+    }
+    assert!(!has_thumb(&doc, 0), "the box changed the page");
+}
+
+#[test]
+fn text_only_redaction_cleans_the_structure_tree_too() {
+    let mut doc = open(tagged());
+    // Default user space: the first line.
+    doc.redact_page_text(0, &[Rect::new(40.0, 335.0, 300.0, 360.0)])
+        .unwrap();
+    let all = everything(&doc);
+    assert_gone(&all, "First");
+    assert_kept(&all, "Second");
+    assert!(!has_thumb(&doc, 0) && has_thumb(&doc, 1));
+}
+
+#[test]
+fn an_element_only_the_parent_tree_names_loses_its_text() {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let page = p.reserve();
+    p.page_with(
+        page,
+        "THUMBONE",
+        &format!("/Font << /F1 {f1} 0 R >>"),
+        "/P << /MCID 0 >> BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC",
+        "/StructParents 0",
+    );
+    let (root, stray) = (p.reserve(), p.reserve());
+    p.put(
+        stray,
+        format!(
+            "<< /S /P /P {root} 0 R /Pg {page} 0 R {} >>",
+            element_text("Stray")
+        ),
+    );
+    p.put(
+        root,
+        format!("<< /Type /StructTreeRoot /ParentTree << /Nums [0 [{stray} 0 R]] >> >>"),
+    );
+    p.catalog(&format!("/StructTreeRoot {root} 0 R"));
+    let mut doc = open(p.finish(&[page]));
+    doc.redact(0, &[LINE1]).unwrap();
+    assert_gone(&everything(&doc), "Stray");
+}
+
+#[test]
+fn property_lists_of_redacted_content_leave_the_file() {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let text_list = p.add("<< /MCID 0 /ActualText (List-text) >>");
+    let art_list = p.add("<< /Alt (Shared-art) >>");
+    let page = p.reserve();
+    // Text under a named list in an indirect object, a figure of line art
+    // with an inline list, and a named list another span still uses.
+    p.page_with(
+        page,
+        "THUMBONE",
+        &format!(
+            "/Font << /F1 {f1} 0 R >> /Properties << /MC0 {text_list} 0 R /MC1 {art_list} 0 R >>"
+        ),
+        "/P /MC0 BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC \
+         /Figure << /Alt (Figure-art) >> BDC 60 340 30 10 re f EMC \
+         /Span /MC1 BDC 100 340 30 10 re f EMC \
+         /Span /MC1 BDC 100 100 30 10 re f EMC",
+        "",
+    );
+    let mut doc = open(p.finish(&[page]));
+    let r = doc.redact(0, &[LINE1]).unwrap();
+    assert_eq!(r.text.marked_content, 3);
+    let all = everything(&doc);
+    assert!(!all.contains("List-text"), "{all}");
+    assert!(!all.contains("Figure-art"), "{all}");
+    // The untouched span keeps the list it names.
+    assert!(all.contains("Shared-art"));
+    assert_eq!(content(&doc, 0).matches("/MC1 BDC").count(), 1);
+}
+
+/// A figure of line art and one of pixels, each a tagged element.
+fn tagged_figures() -> Vec<u8> {
+    let mut p = Pdf::new();
+    let image = p.stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8",
+        b"IMGPIXEL",
+    );
+    let page = p.reserve();
+    p.page_with(
+        page,
+        "THUMBONE",
+        &format!("/XObject << /Im0 {image} 0 R >>"),
+        "/Figure << /MCID 0 >> BDC 60 340 30 10 re f EMC \
+         /Figure << /MCID 1 >> BDC q 100 0 0 30 50 100 cm /Im0 Do Q EMC",
+        "/StructParents 0",
+    );
+    let (root, art, pic, whole) = (p.reserve(), p.reserve(), p.reserve(), p.reserve());
+    p.put(
+        art,
+        format!(
+            "<< /S /Figure /P {root} 0 R /Pg {page} 0 R /K 0 {} >>",
+            element_text("Art")
+        ),
+    );
+    // The image is content of its element by number and as an object.
+    p.put(
+        pic,
+        format!(
+            "<< /S /Figure /P {root} 0 R /Pg {page} 0 R /K 1 {} >>",
+            element_text("Pic")
+        ),
+    );
+    p.put(
+        whole,
+        format!(
+            "<< /S /Figure /P {root} 0 R /K << /Type /OBJR /Pg {page} 0 R /Obj {image} 0 R >> {} >>",
+            element_text("Whole")
+        ),
+    );
+    p.put(
+        root,
+        format!(
+            "<< /Type /StructTreeRoot /K [{art} 0 R {pic} 0 R {whole} 0 R] \
+             /ParentTree << /Nums [0 [{art} 0 R {pic} 0 R]] >> >>"
+        ),
+    );
+    p.catalog(&format!("/StructTreeRoot {root} 0 R"));
+    p.finish(&[page])
+}
+
+#[test]
+fn redacted_line_art_and_pixels_clean_their_elements() {
+    let mut doc = open(tagged_figures());
+    doc.redact(0, &[LINE1]).unwrap();
+    let all = everything(&doc);
+    assert_gone(&all, "Art");
+    assert_kept(&all, "Pic");
+    assert_kept(&all, "Whole");
+
+    let mut doc = open(tagged_figures());
+    // The whole image: displayed y 270..300.
+    doc.redact(0, &[Rect::new(40.0, 260.0, 200.0, 310.0)])
+        .unwrap();
+    let all = everything(&doc);
+    assert_kept(&all, "Art");
+    assert_gone(&all, "Pic");
+    assert_gone(&all, "Whole");
+    // The object reference follows the painted copy, so the original
+    // pixels don't stay in the file through it.
+    assert!(!all.contains("IMGPIXEL"), "original image saved");
+    assert!(all.contains("/OBJR"));
+}
+
+#[test]
+fn images_and_line_art_redaction_alone_clean_the_structure_tree() {
+    let page = |doc: &Document| doc.pages().unwrap()[0].clone();
+    let mut doc = open(tagged_figures());
+    let p = page(&doc);
+    quire_pdf::redact::redact_line_art(&mut doc, &p, &[Rect::new(40.0, 335.0, 100.0, 360.0)])
+        .unwrap();
+    let all = everything(&doc);
+    assert_gone(&all, "Art");
+    assert_kept(&all, "Pic");
+
+    let mut doc = open(tagged_figures());
+    let p = page(&doc);
+    quire_pdf::redact::redact_images(&mut doc, &p, &[Rect::new(40.0, 90.0, 200.0, 140.0)]).unwrap();
+    let all = everything(&doc);
+    assert_kept(&all, "Art");
+    assert_gone(&all, "Pic");
+    assert!(!has_thumb(&doc, 0));
+}
+
+/// A form drawn on a tagged page, its marked content referenced by `/MCR`
+/// with `/Stm` (`own_key`) or counted as the page's (no `/StructParents`,
+/// as a resized page's content is, D121); and a link with an `/OBJR`.
+fn tagged_form(own_key: bool) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let key = if own_key { "/StructParents 1" } else { "" };
+    let form = p.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] {key} \
+             /Resources << /Font << /F1 {f1} 0 R >> >>"
+        ),
+        b"/P << /MCID 0 >> BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC \
+          /P << /MCID 1 >> BDC BT /F1 20 Tf 50 100 Td (alpha) Tj ET EMC",
+    );
+    let page = p.reserve();
+    let link = p.add(
+        "<< /Type /Annot /Subtype /Link /StructParent 2 /Rect [50 335 90 355] \
+         /A << /S /URI /URI (http://link.invalid/gone) >> >>",
+    );
+    p.page_with(
+        page,
+        "THUMBONE",
+        &format!("/XObject << /Fm0 {form} 0 R >>"),
+        "/Fm0 Do",
+        &format!("/Annots [{link} 0 R] /StructParents 0"),
+    );
+    let (root, secret, other, a) = (p.reserve(), p.reserve(), p.reserve(), p.reserve());
+    for (id, marker, mcid) in [(secret, "Formed", 0), (other, "Below", 1)] {
+        let kid = if own_key {
+            format!("<< /Type /MCR /Pg {page} 0 R /Stm {form} 0 R /MCID {mcid} >>")
+        } else {
+            format!("{mcid}")
+        };
+        p.put(
+            id,
+            format!(
+                "<< /S /P /P {root} 0 R /Pg {page} 0 R /K {kid} {} >>",
+                element_text(marker)
+            ),
+        );
+    }
+    p.put(
+        a,
+        format!(
+            "<< /S /Link /P {root} 0 R /K << /Type /OBJR /Pg {page} 0 R /Obj {link} 0 R >> {} >>",
+            element_text("Linked")
+        ),
+    );
+    let (page_tree, form_tree) = if own_key {
+        ("[]".to_string(), format!("1 [{secret} 0 R {other} 0 R]"))
+    } else {
+        (format!("[{secret} 0 R {other} 0 R]"), String::new())
+    };
+    p.put(
+        root,
+        format!(
+            "<< /Type /StructTreeRoot /K [{secret} 0 R {other} 0 R {a} 0 R] \
+             /ParentTree << /Nums [0 {page_tree} {form_tree} 2 {a} 0 R] >> >>"
+        ),
+    );
+    p.catalog(&format!("/StructTreeRoot {root} 0 R"));
+    p.finish(&[page])
+}
+
+#[test]
+fn tagged_content_in_a_form_and_a_removed_link() {
+    for own_key in [true, false] {
+        let mut doc = open(tagged_form(own_key));
+        let r = doc.redact(0, &[LINE1]).unwrap();
+        assert_eq!((r.forms_copied, r.annotations), (1, 1));
+        let all = everything(&doc);
+        assert_gone(&all, "Formed");
+        assert_gone(&all, "Linked");
+        assert_kept(&all, "Below");
+        assert!(
+            !all.contains("link.invalid"),
+            "{own_key}: the removed link stayed through its OBJR"
+        );
+        assert!(
+            !all.contains("TOPSECRET"),
+            "{own_key}: the original form stayed"
+        );
+    }
+}
+
+#[test]
+fn elements_nested_past_the_walk_limit_are_still_cleaned() {
+    // A chain of 600 elements around one paragraph: deeper than the walk
+    // goes, so `/ParentTree` has to lead to the rest.
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let (page, root) = (p.reserve(), p.reserve());
+    p.page_with(
+        page,
+        "THUMB",
+        &format!("/Font << /F1 {f1} 0 R >>"),
+        "/P << /MCID 0 >> BDC BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET EMC",
+        "/StructParents 0",
+    );
+    let elements: Vec<usize> = (0..600).map(|_| p.reserve()).collect();
+    for (i, id) in elements.iter().enumerate() {
+        let parent = if i == 0 { root } else { elements[i - 1] };
+        let kid = match elements.get(i + 1) {
+            Some(next) => format!("{next} 0 R"),
+            None => "0".to_string(),
+        };
+        p.put(
+            *id,
+            format!("<< /S /Div /P {parent} 0 R /Pg {page} 0 R /K {kid} /Alt (DEEP{i}) >>"),
+        );
+    }
+    p.put(
+        root,
+        format!(
+            "<< /Type /StructTreeRoot /K {} 0 R /ParentTree << /Nums [0 [{} 0 R]] >> >>",
+            elements[0], elements[599]
+        ),
+    );
+    p.catalog(&format!("/StructTreeRoot {root} 0 R"));
+    let mut doc = open(p.finish(&[page]));
+    // Default user space, as above.
+    doc.redact_page_text(0, &[Rect::new(40.0, 335.0, 300.0, 360.0)])
+        .unwrap();
+    assert!(!everything(&doc).contains("DEEP"), "structure text left");
+}

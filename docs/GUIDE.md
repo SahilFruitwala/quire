@@ -21,7 +21,7 @@ npm install @sahil_fruitwala/quire-pdf-codecs
 
 The package is ESM only and ships its own types. There are no native dependencies.
 
-Two more optional packages are **not on npm yet** and have to be built from the repository: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
+Three more optional packages hold data: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
 
 Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md).
 
@@ -97,7 +97,8 @@ await writeFile("out.pdf", pdf.save());
 | `clean` | Sanitize and combine page content, and drop resources nothing draws (see [Compress](#compress)) |
 | `grayscaleContent` | Turn text, vector, shading and annotation colours gray (see [Compress](#compress)) |
 | `grayscale` | `grayscaleContent` plus `images: { grayscale: true }`: the whole document in gray |
-| `incremental` | Append changes and keep the original bytes (keeps existing signatures valid). Cannot combine with `compress`, `images`, `trimVectors`, `clean`, `grayscaleContent` or `grayscale` |
+| `stripHidden` | Leave out editor data and previews nothing shows: `/PieceInfo` of the catalog and pages, page thumbnails, and `/Metadata`, `/PieceInfo`, `/Alternates` and `/OPI` of images and form XObjects. The document's own XMP metadata stays |
+| `incremental` | Append changes and keep the original bytes (keeps existing signatures valid). Cannot combine with `compress`, `images`, `trimVectors`, `clean`, `grayscaleContent`, `grayscale` or `stripHidden` |
 
 To write without building the whole file in memory, use `saveTo` with a synchronous sink; it returns the size:
 
@@ -231,6 +232,9 @@ const { bytes, fit, step } = pdf.saveToTarget(1_000_000);
 
 // Vector precision: round path coordinates and text positions to 0.01 pt
 pdf.save({ compress: true, trimVectors: true });
+
+// Hidden data: thumbnails, editors' private data, per-image metadata
+pdf.save({ compress: true, stripHidden: true });
 
 // One-shot, from bytes
 import { compress, compressAsync, compressToTarget } from "@sahil_fruitwala/quire-pdf";
@@ -377,6 +381,15 @@ pdf.placeImage(0, await readFile("logo.png"), [40, 30, 160, 90], {
 
 The rect is in displayed-page coordinates (top-left origin, y down).
 
+To lay out a page before placing a picture, `imageInfo` reads its header without decoding it:
+
+```js
+import { imageInfo } from "@sahil_fruitwala/quire-pdf";
+const { width, height, format, orientation } = imageInfo(bytes);   // JPEG or PNG only
+```
+
+`width` and `height` are the pixels as shown: EXIF orientation is applied, so a phone photo held upright (orientation 6 or 8) is taller than wide. `fit: "contain"` keeps the same proportions unless the file states different horizontal and vertical resolutions, which it then honours. Anything that isn't a JPEG or PNG throws, as `placeImage` does.
+
 ### Write text
 
 ```js
@@ -439,7 +452,9 @@ console.log(report.text.glyphs, report.images, report.lineArt);
 await writeFile("redacted.pdf", pdf.save({ compress: true }));
 ```
 
-Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole. Save with a full save (not `incremental`) so removed content does not remain in the file.
+Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole.
+
+Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file.
 
 ### Sign
 

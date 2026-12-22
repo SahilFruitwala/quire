@@ -3375,3 +3375,36 @@ Decided 2026-12-21. Found comparing redaction with MuPDF (black box, D7): redact
 - **Tests:** `crates/core/tests/redact.rs`, 19, plus unit tests in `redact/prune.rs`: the repro (no font program, no `/ToUnicode`, none of the text in the raw or inflated file), also for `redact_page_text` and with `subset_fonts`; one line redacted (font stays, the other line extracts and renders pixel-identical); positions after an emptied show across font, size, `Tz`, `Tc` changes and after `T*`, `Td`, `'`, `Tm`; a font shared through `/Pages`; forms with and without own resources, unreadable, and showing text under the page's font; a pattern with no resources; Type 3 fonts; q/Q and marked-content balance. Eight fail without the change; removing each part of it in turn fails one named test.
 - **Size:** core WASM 2,641,364 → 2,654,126 bytes (+12.7 KB), within D213's budget.
 - **Not run:** the redaction corpus gate (`tests/harness/redact.mjs`; corpora not in this container) and the JS binding tests (they need Node 24).
+
+## D218 — Redaction: what repeats removed content leaves the file (security)
+Decided 2026-12-22. Removing content from a page left copies of it elsewhere in the saved file: the structure elements' `/ActualText`, `/Alt`, `/E` and `/T` (§14.7, §14.9), and the page's thumbnail. Found while moving FileMite from MuPDF, which stripped these itself.
+- **Which elements:** each pass records the MCIDs of the marked content it removed or changed, per stream (page or form). Elements holding one of them, through `/K` integers, `/MCR` or `/ParentTree`, and the elements above them, lose the four keys; an ancestor's text stands for all its kids (§14.9.4). Other elements keep theirs.
+- **Property lists:** marked content around removed text, pixels or line art loses `/ActualText`, `/Alt`, `/E`. A named or indirect list is rewritten inline; unused `/Properties` entries are pruned.
+- **References to originals:** `/MCR /Stm` and `/OBJR /Obj` pointing at a redacted form or image move to the copy, or are dropped with what was removed.
+- **Thumbnail:** `/Thumb` goes whenever `redact` runs on a page with rectangles, even if nothing was hit; the single-pass calls drop it when they change the page.
+- **Tests:** `crates/core/tests/redact.rs`, 9 (all fail without the change); one JS binding test.
+- **Not done here:** originals reachable through `/Resources` inherited from `/Pages` or shared with another page (D222). XMP, `/Info` and outlines are not searched.
+- **Size:** D218–D220 together add 22,890 bytes to the core WASM (2,678,183).
+- **Not run:** the redaction corpus gate.
+
+## D219 — `stripHidden`: leave out editor data and previews on save
+Decided 2026-12-22. `compress` kept data no page shows (editor private data, thumbnails, image metadata), which FileMite stripped itself through the object API.
+- **Change:** `SaveOptions::strip_hidden` / JS `stripHidden`, default off, on every save path (`save`, `saveTo`, `saveAsync`, `saveToTarget`, `merge`, `compress*`, `imagesToPdf`). It removes `/PieceInfo` (catalog, pages), `/Thumb` (pages), and `/Metadata`, `/PieceInfo`, `/Alternates`, `/OPI` (image and form XObjects).
+- **Kept:** document XMP, `/Info` and everything else. Separate from `clean`, which covers none of these (tested). Not with `incremental`, which only appends.
+- **Not done:** no save-report count; not in the C FFI or Python.
+- **Tests:** `tests/writer.rs`, 3; one JS binding test.
+
+## D220 — `imageInfo`: a picture's size before placing it
+Decided 2026-12-22. Callers parsed PNG and JPEG headers themselves to lay out a page before `placeImage`.
+- **Design:** `image_info` / `imageInfo(bytes)` returns width and height as drawn (EXIF orientation applied), the format (`"jpeg" | "png"`) and the orientation. It runs the same header parsing as `placeImage`, so the two agree. Pixels are not decoded.
+- **Errors:** `Unsupported` for other formats, `Syntax` for truncated headers. A file it accepts can still fail to place (decode limit, corrupt data).
+- **Not done:** not in the C FFI or Python.
+- **Tests:** `tests/images_to_pdf.rs`, 2; one JS binding test with orientations 1–8.
+
+## D221 — Font and CMap packages: URLs a bundler can follow
+Decided 2026-12-22. The browser entries fetched `new URL(f, import.meta.url)` with a computed name, so bundlers emitted none of the files (a Vite 8 build served a 119-byte fallback page for each font).
+- **Change:** one literal `new URL("./File", import.meta.url)` per file in each `index.js`. `slots` and `collections` still fetch only the chosen files. The Node entries are unchanged. The READMEs no longer say the packages are unpublished.
+- **Checked by hand:** Vite 8.3 build and dev, Vite 6.4 and 7.3 builds, webpack 5, Rollup 4 with `@web/rollup-plugin-import-meta-assets`, plain Node. Vite's dev server before 8 needs the package in `optimizeDeps.exclude` (now in the READMEs).
+- **Cost:** a bundler emits every file of a package, used or not (about 23 MB for CJK).
+- **Tests:** `font-packages.test.mjs` checks every manifest file has its literal URL and that `slots` fetches only its files.
+- **Publishing:** the packages need a version above 1.0.0.

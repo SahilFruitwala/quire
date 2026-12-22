@@ -75,7 +75,7 @@ pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
 pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace};
 pub use content::Rect;
-pub use create::{ImagesOptions, PageSize, images_to_pdf};
+pub use create::{ImageFormat, ImageInfo, ImagesOptions, PageSize, image_info, images_to_pdf};
 pub use document::{Document, OpenOptions};
 pub use draw::{Color, DrawMode, DrawResult, Drawing, FillRule};
 pub use encrypt::{EncryptMethod, Encryption, Permissions};

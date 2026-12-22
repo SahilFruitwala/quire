@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use super::{Target, add_xobject, set_resources};
+use super::{Removed, Target, add_xobject, set_resources};
 use crate::content::{InlineImage, Matrix, Op, Rect, transform};
 use crate::document::Document;
 use crate::error::Result;
@@ -780,11 +780,13 @@ enum Change {
 /// drawn by `page`'s own content.
 pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<ImageRedaction> {
     let mut t = Target::of_page(doc, page)?;
-    let report = image_pass(doc, &mut t, rects)?;
+    let mut removed = Removed::new();
+    let report = image_pass(doc, &mut t, rects, &mut removed)?;
     if report != ImageRedaction::default() {
-        t.drop_unused(doc);
+        t.prune_resources(doc, removed.spans > 0);
         doc.set_page_ops(page.id, &t.ops)?;
         set_resources(doc, page.id, t.res)?;
+        super::tags::finish(doc, page.id, &removed)?;
     }
     Ok(report)
 }
@@ -795,6 +797,7 @@ pub(crate) fn image_pass(
     doc: &mut Document,
     t: &mut Target,
     rects: &[Rect],
+    removed_content: &mut Removed,
 ) -> Result<ImageRedaction> {
     let mut report = ImageRedaction::default();
     if rects.is_empty() {
@@ -805,6 +808,8 @@ pub(crate) fn image_pass(
 
     let mut changes: HashMap<usize, Change> = HashMap::new();
     let mut cache: Cache = HashMap::new();
+    // The image XObject each changed `Do` drew.
+    let mut originals: HashMap<usize, ObjId> = HashMap::new();
     t.walk(doc, &mut |v| {
         if v.location.form.is_some() {
             return;
@@ -850,6 +855,7 @@ pub(crate) fn image_pass(
                     dict: &s.dict,
                     inline: false,
                 };
+                originals.insert(v.location.index, *id);
                 let wh =
                     int_of(doc, k.get(b"Width", b"W")).zip(int_of(doc, k.get(b"Height", b"H")));
                 let under = rects.iter().any(|r| {
@@ -886,13 +892,19 @@ pub(crate) fn image_pass(
     if changes.is_empty() {
         return Ok(report);
     }
+    removed_content.hit(doc, t, &|i| changes.contains_key(&i));
 
     let ops = std::mem::take(&mut t.ops);
     let mut out = Vec::with_capacity(ops.len());
     for (index, op) in ops.into_iter().enumerate() {
         match changes.remove(&index) {
             None => out.push(op),
-            Some(Change::Remove) => report.removed = report.removed.saturating_add(1),
+            Some(Change::Remove) => {
+                report.removed = report.removed.saturating_add(1);
+                if let Some(old) = originals.get(&index) {
+                    removed_content.replaced.insert(*old, None);
+                }
+            }
             Some(Change::Inline(img)) => {
                 report.painted = report.painted.saturating_add(1);
                 out.push(Op::InlineImage(img));
@@ -917,6 +929,9 @@ pub(crate) fn image_pass(
                     None => {}
                 }
                 let id = doc.add(Object::Stream(Box::new(img)))?;
+                if let Some(old) = originals.get(&index) {
+                    removed_content.replaced.insert(*old, Some(id));
+                }
                 let name = add_xobject(doc, &mut t.res, id);
                 report.painted = report.painted.saturating_add(1);
                 out.push(Op::new(b"Do", vec![Object::Name(name)]));

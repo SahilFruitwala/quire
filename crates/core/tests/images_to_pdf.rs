@@ -446,3 +446,50 @@ fn corrupt_images_never_panic() {
         }
     }
 }
+
+#[test]
+fn image_info_reads_size_format_and_orientation() {
+    use quire_pdf::{ImageFormat, ImageInfo, image_info};
+    let info = |width, height, format, orientation| ImageInfo {
+        width,
+        height,
+        format,
+        orientation,
+    };
+    let p = png(5, 4, 2, 3, &pixels(20, 3), false, &[]);
+    assert_eq!(image_info(&p).unwrap(), info(5, 4, ImageFormat::Png, 1));
+    let j = jpeg(7, 3);
+    assert_eq!(image_info(&j).unwrap(), info(7, 3, ImageFormat::Jpeg, 1));
+    for o in 1..=8u16 {
+        // 5–8 turn the picture a quarter.
+        let (w, h) = if o >= 5 { (3, 7) } else { (7, 3) };
+        let got = image_info(&with_orientation(&j, o)).unwrap();
+        assert_eq!(got, info(w, h, ImageFormat::Jpeg, o as u8), "{o}");
+    }
+    // PNG's eXIf chunk, the same way.
+    let exif = with_orientation(&jpeg(1, 1), 6);
+    let tiff = exif[12..12 + 26].to_vec();
+    let p = png(5, 4, 2, 3, &pixels(20, 3), false, &[(b"eXIf", tiff)]);
+    assert_eq!(image_info(&p).unwrap(), info(4, 5, ImageFormat::Png, 6));
+}
+
+#[test]
+fn image_info_refuses_what_placing_refuses() {
+    use quire_pdf::image_info;
+    let p = png(5, 4, 2, 3, &pixels(20, 3), false, &[]);
+    let j = jpeg(7, 3);
+    for bad in [&p[..60], &p[..20], &j[..30], &j[..2], &p[..8]] {
+        assert_eq!(image_info(bad).unwrap_err().kind, ErrorKind::Syntax);
+    }
+    for other in [&b""[..], b"GIF89a\x01\0\x01\0", b"%PDF-1.7\n", b"\xFF"] {
+        assert_eq!(image_info(other).unwrap_err().kind, ErrorKind::Unsupported);
+    }
+    // A palette PNG without its palette.
+    let p = png(5, 4, 3, 1, &pixels(20, 1), false, &[]);
+    assert!(image_info(&p).is_err());
+    assert!(images_to_pdf(&[&p], &ImagesOptions::default(), OpenOptions::default()).is_err());
+    // Cut anywhere, neither panics.
+    for n in 0..j.len() {
+        let _ = image_info(&j[..n]);
+    }
+}

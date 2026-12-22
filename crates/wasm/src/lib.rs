@@ -189,6 +189,19 @@ pub fn detect_format(bytes: &[u8]) -> String {
     quire_pdf::formats::detect(bytes).as_str().to_owned()
 }
 
+/// A JPEG's or PNG's `[width, height, is PNG, orientation]`, as drawn
+/// (D220).
+#[wasm_bindgen(js_name = imageInfo)]
+pub fn image_info(bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
+    let i = quire_pdf::image_info(bytes).map_err(js_err)?;
+    Ok(vec![
+        i.width,
+        i.height,
+        u32::from(i.format == quire_pdf::ImageFormat::Png),
+        u32::from(i.orientation),
+    ])
+}
+
 /// Returns true if `bytes` start with a PDF header.
 #[wasm_bindgen(js_name = looksLikePdf)]
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -2173,6 +2186,7 @@ impl RawPdf {
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
             grayscale_content: content & 4 != 0,
+            strip_hidden: content & 8 != 0,
             ..SaveOptions::default()
         };
         let results: std::collections::HashMap<_, _> = jobs
@@ -2201,7 +2215,8 @@ impl RawPdf {
     /// `min_quality` to `image_quality` by similarity (D136);
     /// `min_palette_psnr` (tenths of a dB, 0 off) offers images a palette
     /// (D137); `content` flags trim vector precision (1, D133), clean
-    /// (2, D142) and gray content colours (4, D146). Returns the size.
+    /// (2, D142), gray content colours (4, D146) and strip hidden data
+    /// (8, D219). Returns the size.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = saveTo)]
     pub fn save_to(
@@ -2242,6 +2257,7 @@ impl RawPdf {
             trim_vectors: content & 1 != 0,
             clean: content & 2 != 0,
             grayscale_content: content & 4 != 0,
+            strip_hidden: content & 8 != 0,
             ..SaveOptions::default()
         };
         let mut bridge = Bridge {
