@@ -3,7 +3,7 @@
 A PDF engine written from scratch in Rust and shipped as WebAssembly. Merge, split, edit, fill, sign, redact, compress, render and extract text, in Node and in the browser, with no native dependencies.
 
 - Permissive licence (credit required unless waived), no copyleft code in the tree
-- About 2.5 MiB of WASM (under 1 MB compressed)
+- About 2.6 MiB of WASM (under 1 MB compressed)
 - TypeScript types included, ESM only
 - Needs WebAssembly SIMD: every current browser, and Node 16.4 or newer
 

@@ -293,7 +293,10 @@ export class Drawing {
   /** Fill and stroke opacity, 0–1; `stroke` defaults to `fill`. */
   opacity(fill: number, stroke?: number): this;
   blendMode(mode: BlendMode): this;
-  /** A JPEG or PNG image in `rect` (`[x0, y0, x1, y1]`), upright. */
+  /**
+   * An image (JPEG, PNG, BMP, GIF, TIFF, or WebP with the codecs module) in
+   * `rect` (`[x0, y0, x1, y1]`), upright.
+   */
   image(image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill" }): this;
   /**
    * One line of `text`, baseline starting at (`x`, `y`), in the fill colour.
@@ -1085,8 +1088,9 @@ export type AnnotationSpec = AnnotationCommon & (
   /**
    * A standard stamp: a bordered box with its words in Helvetica-Bold, as
    * large as fit (colour default red, green or blue by name), or an
-   * `image` (JPEG or PNG) fitted into `rect` (`fit` "contain", the
-   * default, or "fill"). `rect` is in default user space.
+   * `image` (JPEG, PNG, BMP, GIF, TIFF, or WebP with the codecs module)
+   * fitted into `rect` (`fit` "contain", the default, or "fill"). `rect` is
+   * in default user space.
    */
   | { type: "stamp"; rect: Rect; name: StampName; image?: undefined; fit?: undefined }
   | { type: "stamp"; rect: Rect; image: Uint8Array | ArrayBuffer; fit?: "contain" | "fill"; name?: undefined }
@@ -1313,9 +1317,11 @@ export interface Codecs {
 /**
  * Use the optional codecs module's decoders (D68, D112, D113, D145): pages then
  * draw JBIG2 and JPEG 2000 images, which are otherwise left blank, and `Pdf.open`,
- * `fromImages` and `imagesToPdf` read WebP files, which are otherwise refused with
- * `unsupported`. Applies to every later render and open in this WASM instance; each
- * worker registers its own.
+ * `fromImages`, `imagesToPdf`, `imageInfo`, `placeImage`, image stamps and
+ * `Drawing.image` take WebP files, which are otherwise refused with `unsupported`.
+ * Applies in this WASM instance to every later render, and to documents opened or
+ * created afterwards: a document keeps the codecs registered when it was made.
+ * Each worker registers its own.
  */
 export function registerCodecs(codecs: Codecs): void;
 /** Stop using registered codecs. */

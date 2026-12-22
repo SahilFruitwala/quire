@@ -381,14 +381,14 @@ pdf.placeImage(0, await readFile("logo.png"), [40, 30, 160, 90], {
 
 The rect is in displayed-page coordinates (top-left origin, y down).
 
-To lay out a page before placing a picture, `imageInfo` reads its header without decoding it:
+To lay out a page before placing a picture, `imageInfo` gives its size (JPEG and PNG from the header alone; the other formats are decoded):
 
 ```js
 import { imageInfo } from "@sahil_fruitwala/quire-pdf";
-const { width, height, format, orientation } = imageInfo(bytes);   // JPEG or PNG only
+const { width, height, format, orientation } = imageInfo(bytes);   // JPEG, PNG, BMP, GIF, TIFF (first page), and WebP with the codecs module
 ```
 
-`width` and `height` are the pixels as shown: EXIF orientation is applied, so a phone photo held upright (orientation 6 or 8) is taller than wide. `fit: "contain"` keeps the same proportions unless the file states different horizontal and vertical resolutions, which it then honours. Anything that isn't a JPEG or PNG throws, as `placeImage` does.
+`width` and `height` are the pixels as shown: EXIF orientation is applied, so a phone photo held upright (orientation 6 or 8) is taller than wide. `fit: "contain"` keeps the same proportions unless the file states different horizontal and vertical resolutions, which it then honours. Anything that isn't a JPEG, PNG, BMP, GIF, TIFF (first page), or WebP with the codecs module throws, as `placeImage` does.
 
 ### Write text
 
@@ -822,7 +822,7 @@ The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPe
 - **Many pages to render:** `RenderPool` keeps workers up, each with the document open, and renders pages side by side (see [Render](#render)).
 - **Large outputs:** `saveTo` streams into a sink instead of holding the file twice.
 - **Browsers:** run Quire in a Web Worker so the UI thread stays responsive; each worker needs its own `init()` and its own `registerFonts()`.
-- **Binary size** is under 2.5 MiB. Fonts are separate packages loaded only when you render.
+- **Binary size** is under 2.6 MiB. Fonts are separate packages loaded only when you render.
 
 ## Gotchas
 

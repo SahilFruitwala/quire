@@ -24,7 +24,7 @@ Every dependency must be permissively licensed; `cargo deny check` enforces this
 1. an entry in [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) with its licence, and
 2. a regenerated [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES): run `python3 scripts/gen-licenses.py` (CI runs it with `--check`).
 
-The WASM binary has a hard size budget (2.5 MiB, enforced by `scripts/build-wasm.sh`), so new dependencies in the core need a strong reason.
+The WASM binary has a hard size budget (2.6 MiB, enforced by `scripts/build-wasm.sh`), so new dependencies in the core need a strong reason.
 
 ## Building and testing
 
