@@ -3486,3 +3486,8 @@ Decided 2026-12-22. Amends D217, D224, D226.
 - **Soft masks (correctness):** a `gs` that sets a soft mask counts as painting with the current colours (the group paints with the state at that point), so a pattern selected before it stays.
 - **Tests:** `crates/core/tests/redact.rs`, 3 (all fail without the change).
 - **Size:** core WASM 2,714,040 → 2,717,077 bytes (D235 and D236 together).
+## D230 — JPEG: baseline images written one scan per component
+Decided 2026-12-22. jpeg-encoder with optimised Huffman tables, among others, writes a baseline 4:2:0 image as three non-interleaved scans. Vendored zune-jpeg 0.5.15 decoded it as all zeros (green), with no error even in strict mode, because a one-component scan was read in MCU rows (`mcu_y`) rather than in rows of that component's blocks. Luma (v = 2) has twice as many, so its scan was cut short and the chroma scans never read. libjpeg and PIL decode it.
+- **Change:** the vendored copy counts a one-component scan's rows as `ceil(h·v / 8·v_max)` and stores row `r` at `r·8` lines. When v = 1 nothing changes. Recorded in `vendor/zune-jpeg/QUIRE.md`.
+- **Tests:** `tests/jpeg_multiscan.rs` compares 4:2:0, 4:2:2, 4:4:4 and gray multi-scan files with their single-scan encodes (within 2 levels); 4:2:0 failed before (off by 255).
+- **Size:** about +0.2 KB WASM.

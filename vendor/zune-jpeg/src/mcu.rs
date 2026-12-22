@@ -198,7 +198,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             trace!("Decoding MCU width: {mcu_width}, height: {mcu_height}");
 
-            for i in 0..mcu_height {
+            // Quire (D230): a non-interleaved scan holds one component and is
+            // coded in rows of that component's blocks, not in MCU rows. With
+            // vertical subsampling (4:2:0) the full-resolution component has
+            // `v` block rows per MCU row; stopping at `mcu_height` left the
+            // rest of its scan, and every later scan, undecoded.
+            let scan_rows = if !all_components_in_first_scan && self.num_scans == 1 {
+                let v = self.components.get(self.z_order[0]).map_or(1, |c| c.vertical_sample);
+                (usize::from(self.info.height) * v).div_ceil((self.v_max * 8).max(1))
+            } else {
+                mcu_height
+            };
+
+            for i in 0..scan_rows {
                 if stream.overread_by > 0 {
                     pixels.get_mut(pixels_written..).map(|v| v.fill(128));
                     if self.options.strict_mode() {
@@ -498,8 +510,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 let qt_table = &component.quantization_table;
                 let channel = if PROGRESSIVE {
-                    let offset =
-                        mcu_height * component.width_stride * 8 * component.vertical_sample;
+                    // Quire (D230): a one-component scan's row `mcu_height` is a
+                    // row of 8×8 blocks (see `scan_rows`).
+                    let offset = if z_scans.len() == 1 {
+                        mcu_height * component.width_stride * 8
+                    } else {
+                        mcu_height * component.width_stride * 8 * component.vertical_sample
+                    };
                     // Small stopgap for https://github.com/etemesi254/zune-image/issues/362
                     if offset >= progressive[k].len(){
                         return Err(DecodeErrors::FormatStatic("Would panic on slice iteration"))
