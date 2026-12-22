@@ -1,6 +1,6 @@
 {
   "name": "@sahil_fruitwala/quire-pdf-fonts",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Substitute fonts for Quire rendering: Liberation Sans/Serif/Mono and Courier Prime (metric-compatible with Helvetica, Times, Courier) and Noto symbols",
   "license": "OFL-1.1",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "fonts/latin" },
