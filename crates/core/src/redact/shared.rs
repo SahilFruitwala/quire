@@ -19,7 +19,9 @@
 //! text style anywhere, whose fonts are not read, they all stay.
 //!
 //! A pattern is named by content that paints with it, not by one that only
-//! selects it, and its own content counts only then.
+//! selects it, and its own content counts only then. A Type 3 font's glyphs
+//! likewise count only when a `Tf`, a `/DA` or a graphics state sets it
+//! (D226), so what only an unused font draws goes with it.
 //!
 //! When some content that could use a dictionary can't be read, it keeps
 //! everything.
@@ -96,13 +98,13 @@ struct Scan<'a> {
     /// Sorted by `loc`.
     shared: Vec<Shared>,
     /// When set, only what the redacted page uses is being listed: soft
-    /// masks and Type 3 fonts, which redaction leaves as they are, are not
-    /// looked into.
+    /// masks, which redaction leaves as they are, and graphics states are
+    /// not looked into.
     listing: Option<Listing>,
     /// Streams read: the object, the first resources its names resolve
     /// against and the page's.
     seen: Vec<(ObjId, Option<Loc>, Option<Loc>)>,
-    /// Resources whose patterns, soft masks and Type 3 fonts were read.
+    /// Resources whose graphics states were read.
     sided: Vec<(Loc, Option<Loc>)>,
     /// Something couldn't be read and no dictionary can be pinned on it:
     /// nothing is removed.
@@ -292,6 +294,7 @@ impl<'a> Scan<'a> {
         }
         let mut drawn: Vec<Vec<u8>> = Vec::new();
         let mut painted: Vec<Vec<u8>> = Vec::new();
+        let mut fonts: Vec<Vec<u8>> = Vec::new();
         let readable = data.is_some();
         if let Some(data) = data {
             let ops = parse(&data);
@@ -323,22 +326,24 @@ impl<'a> Scan<'a> {
                 for res in scope {
                     self.need(res, category, Some(n.as_bytes()));
                 }
-                if category == CATEGORIES[0] {
-                    add(&mut drawn, n.as_bytes().to_vec());
+                let named = if category == CATEGORIES[0] {
+                    &mut drawn
+                } else if category == CATEGORIES[2] {
+                    &mut fonts
                 } else if category == CATEGORIES[4] {
-                    add(&mut painted, n.as_bytes().to_vec());
-                }
+                    &mut painted
+                } else {
+                    continue;
+                };
+                add(named, n.as_bytes().to_vec());
             }
         } else {
             for res in scope {
                 for category in CATEGORIES {
                     self.need(res, category, None);
                 }
-                if let Some(x) = self.sub(res, b"XObject") {
-                    for (n, _) in x.dict.iter() {
-                        add(&mut drawn, n.as_bytes().to_vec());
-                    }
-                }
+                self.names(res, b"XObject", &mut drawn);
+                self.names(res, b"Font", &mut fonts);
             }
         }
         // Every pattern in scope may be painted with when the content can't
@@ -346,16 +351,13 @@ impl<'a> Scan<'a> {
         if !readable || self.listing.as_ref().is_some_and(|l| l.listed) {
             for res in scope {
                 self.need(res, CATEGORIES[4], None);
-                if let Some(patterns) = self.sub(res, CATEGORIES[4]) {
-                    for (n, _) in patterns.dict.iter() {
-                        add(&mut painted, n.as_bytes().to_vec());
-                    }
-                }
+                self.names(res, CATEGORIES[4], &mut painted);
             }
         }
         for res in scope {
             self.beside(res, page, depth);
             self.patterns(res, &painted, scope, page, depth);
+            self.glyphs(res, &fonts, scope, page, depth);
             let Some(x) = self.sub(res, b"XObject") else {
                 continue;
             };
@@ -365,6 +367,34 @@ impl<'a> Scan<'a> {
                 {
                     self.form(id, s, scope, page, depth.saturating_add(1));
                 }
+            }
+        }
+    }
+
+    /// Add to `out` every name in the `category` dictionary of `res`.
+    fn names(&mut self, res: &At<'a>, category: &[u8], out: &mut Vec<Vec<u8>>) {
+        if let Some(d) = self.sub(res, category) {
+            for (n, _) in d.dict.iter() {
+                add(out, n.as_bytes().to_vec());
+            }
+        }
+    }
+
+    /// Read the glyphs of the Type 3 fonts among `names` of `res`.
+    fn glyphs(
+        &mut self,
+        res: &At<'a>,
+        names: &[Vec<u8>],
+        scope: &[At<'a>],
+        page: Option<&At<'a>>,
+        depth: usize,
+    ) {
+        let Some(fonts) = self.sub(res, b"Font") else {
+            return;
+        };
+        for name in names {
+            if let Some(font) = self.sub(&fonts, name) {
+                self.type3(&font, scope, page, depth);
             }
         }
     }
@@ -436,8 +466,8 @@ impl<'a> Scan<'a> {
         self.content(data, &scope, page, depth);
     }
 
-    /// The content `res` holds that isn't drawn by name: soft-mask groups
-    /// and Type 3 glyphs.
+    /// The content the graphics states of `res` hold, whether or not one is
+    /// set: soft-mask groups and Type 3 glyphs.
     fn beside(&mut self, res: &At<'a>, page: Option<&At<'a>>, depth: usize) {
         let key = (res.loc.clone(), page.map(|p| p.loc.clone()));
         if self.listing.is_some() || !add(&mut self.sided, key) {
@@ -448,13 +478,6 @@ impl<'a> Scan<'a> {
             for (name, _) in states.dict.iter() {
                 if let Some(state) = self.sub(&states, name.as_bytes()) {
                     self.state(&state, drawer, page, depth);
-                }
-            }
-        }
-        if let Some(fonts) = self.sub(res, b"Font") {
-            for (name, _) in fonts.dict.iter() {
-                if let Some(font) = self.sub(&fonts, name.as_bytes()) {
-                    self.type3(&font, drawer, page, depth);
                 }
             }
         }
@@ -627,8 +650,8 @@ impl<'a> Scan<'a> {
 
     /// Go through what the file keeps, from the trailer and the pages, by
     /// dictionaries alone (no content is read): returns those objects, notes
-    /// their [`Scan::styles`], and makes targets of the entries of their resources dictionaries that
-    /// point at one of `removed`.
+    /// their [`Scan::styles`], and makes targets of the entries of their
+    /// resources dictionaries that point at one of `removed`.
     fn reach(&mut self, tree: &PageTree, removed: &[ObjId]) -> Parents {
         let doc = self.doc;
         let mut seen = Parents::new();
@@ -712,13 +735,18 @@ impl<'a> Scan<'a> {
             && let Some(dr) = self.sub(&form, b"DR")
             && let Some(fonts) = self.sub(&dr, b"Font")
         {
+            let mut set = Vec::new();
             for (name, value) in fonts.dict.iter() {
                 let name = name.as_bytes();
-                if self.styled
+                let sets = self.styled
                     || self
                         .appearance_fonts
                         .binary_search_by(|n| n.as_slice().cmp(name))
-                        .is_ok()
+                        .is_ok();
+                if sets {
+                    set.push(name.to_vec());
+                }
+                if sets
                     || self
                         .held(value)
                         .iter()
@@ -727,6 +755,7 @@ impl<'a> Scan<'a> {
                     self.need(&dr, b"Font", Some(name));
                 }
             }
+            self.glyphs(&dr, &set, std::slice::from_ref(&dr), None, 0);
         }
     }
 }

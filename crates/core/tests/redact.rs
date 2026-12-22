@@ -1949,3 +1949,132 @@ fn rich_text_keeps_every_form_resources_font() {
         assert!(field_font_saved(false, &form), "{style}");
     }
 }
+
+/// A Type 3 font whose glyph `a` runs `glyph`, with `extra` entries.
+fn type3(p: &mut Pdf, glyph: &str, extra: &str) -> usize {
+    let proc = p.stream("", format!("1000 0 d0 {glyph}").as_bytes());
+    p.add(format!(
+        "<< /Type /Font /Subtype /Type3 /Marker (TYPE3{proc}) /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {proc} 0 R >> \
+         /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] {extra} >>"
+    ))
+}
+
+const DRAW_UNIT: &str = "q 1000 0 0 1000 0 0 cm /Im Do Q";
+/// A glyph of `/T3` inside [`CORNER`], and one outside it.
+const IN_CORNER: &str = "BT /T3 20 Tf 10 20 Td (a) Tj ET";
+const OUTSIDE: &str = "BT /T3 40 Tf 250 150 Td (a) Tj ET";
+
+/// Redact [`CORNER`] of a page running `body`, whose fonts and image come
+/// from resources made by `entries`, its own or inherited: whether the image
+/// `SECRETPX` and the fonts were saved. What is outside must not change.
+fn type3_saved(
+    inherited: bool,
+    body: &str,
+    entries: &dyn Fn(&mut Pdf, usize) -> String,
+) -> (bool, bool) {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let res = format!("/Resources << {} >>", entries(&mut p, im));
+    if inherited {
+        p.tree = res.clone();
+    }
+    let page = page_of(&mut p, if inherited { "" } else { &res }, body);
+    let mut doc = open(p.finish(&[page]));
+    let outside = Rect::new(200.0, 0.0, 400.0, 400.0);
+    let before = pixels(&doc, 0, outside);
+    doc.redact(0, &[CORNER]).unwrap();
+    let doc = open(save(&doc));
+    assert_eq!(pixels(&doc, 0, outside), before, "{body}");
+    let all = everything(&doc);
+    (all.contains("SECRETPX"), all.contains("TYPE3"))
+}
+
+#[test]
+fn an_image_only_a_redacted_type_3_glyph_drew_leaves_the_file() {
+    for own in [false, true] {
+        let entries = |p: &mut Pdf, im: usize| {
+            let image = format!("/XObject << /Im {im} 0 R >>");
+            if own {
+                let t3 = type3(p, DRAW_UNIT, &format!("/Resources << {image} >>"));
+                format!("/Font << /T3 {t3} 0 R >>")
+            } else {
+                let t3 = type3(p, DRAW_UNIT, "");
+                format!("/Font << /T3 {t3} 0 R >> {image}")
+            }
+        };
+        for inherited in [false, true] {
+            let saved = type3_saved(inherited, IN_CORNER, &entries);
+            assert_eq!(saved, (false, false), "own {own}, inherited {inherited}");
+            let both = format!("{IN_CORNER} {OUTSIDE}");
+            let saved = type3_saved(inherited, &both, &entries);
+            assert_eq!(saved, (true, true), "own {own}, inherited {inherited}");
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_type_3_fonts_goes_with_the_first() {
+    let entries = |p: &mut Pdf, im: usize| {
+        let inner = type3(p, DRAW_UNIT, "");
+        let outer = type3(p, "BT /Inner 1000 Tf (a) Tj ET", "");
+        format!("/Font << /T3 {outer} 0 R /Inner {inner} 0 R >> /XObject << /Im {im} 0 R >>")
+    };
+    for inherited in [false, true] {
+        let saved = type3_saved(inherited, IN_CORNER, &entries);
+        assert_eq!(saved, (false, false), "inherited {inherited}");
+        let both = format!("{IN_CORNER} {OUTSIDE}");
+        let saved = type3_saved(inherited, &both, &entries);
+        assert_eq!(saved, (true, true), "inherited {inherited}");
+    }
+}
+
+#[test]
+fn another_dictionary_naming_a_redacted_glyphs_image_loses_it() {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let image = format!("/XObject << /Im {im} 0 R >>");
+    let t3 = type3(&mut p, DRAW_UNIT, &format!("/Resources << {image} >>"));
+    let a = page_of(
+        &mut p,
+        &format!("/Resources << /Font << /T3 {t3} 0 R >> >>"),
+        IN_CORNER,
+    );
+    // Page 2 lists both and uses neither.
+    let b = page_of(
+        &mut p,
+        &format!("/Resources << /Font << /T3 {t3} 0 R >> {image} >>"),
+        "0 0 9 9 re f",
+    );
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[CORNER]).unwrap();
+    let all = everything(&doc);
+    assert!(!all.contains("SECRETPX"), "original image saved");
+    assert!(!all.contains("TYPE3"), "font saved");
+}
+
+#[test]
+fn a_type_3_font_set_without_a_name_in_the_content_keeps_its_image() {
+    // By a graphics state.
+    let entries = |p: &mut Pdf, im: usize| {
+        let t3 = type3(p, DRAW_UNIT, "");
+        format!("/ExtGState << /G << /Font [{t3} 0 R 40] >> >> /XObject << /Im {im} 0 R >>")
+    };
+    for inherited in [false, true] {
+        let body = "0 0 9 9 re f /G gs BT 250 150 Td (a) Tj ET";
+        assert_eq!(type3_saved(inherited, body, &entries), (true, true));
+    }
+    // By a field's `/DA`, after the page's text in it is redacted.
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let image = format!("/XObject << /Im {im} 0 R >>");
+    let t3 = type3(&mut p, DRAW_UNIT, &format!("/Resources << {image} >>"));
+    let res = format!("/Resources << /Font << /T3 {t3} 0 R >> >>");
+    let page = page_of(&mut p, &res, IN_CORNER);
+    p.catalog(&format!(
+        "/AcroForm << /Fields [] /DR << /Font << /T3 {t3} 0 R >> >> /DA (/T3 0 Tf) >>"
+    ));
+    let mut doc = open(p.finish(&[page]));
+    doc.redact(0, &[CORNER]).unwrap();
+    assert!(everything(&doc).contains("SECRETPX"));
+}

@@ -3453,3 +3453,11 @@ Decided 2026-12-22. Amends D222, D223, which kept every `/DR` font, so the font 
 - **Not done:** font dictionaries written inline in `/DR /Font` are kept (no object number to match).
 - **Tests:** `crates/core/tests/redact.rs`, 3 new, 1 updated to give its font a `/DA`.
 - **Size:** core WASM 2,708,747 → 2,710,710 bytes.
+
+## D226 — Redaction: an unused Type 3 font's glyphs keep nothing (security)
+Decided 2026-12-22. Amends D217, D222, D223. Every listed Type 3 font counted as a user, so an image only its glyph drew stayed after the font was pruned.
+- **Users:** glyph procedures count only when a `Tf`, a `/DA` or a graphics state (`gs` with `/Font`) sets the font; all its glyphs then count. Chains follow.
+- **Where:** the page's and form copies' own resources, and shared or other dictionaries.
+- **Also fixes:** a font set only through `gs` keeps what its glyphs draw on a rewritten page.
+- **Tests:** `crates/core/tests/redact.rs`, 4 (all fail without the change).
+- **Size:** core WASM 2,710,710 → 2,712,340 bytes.

@@ -143,6 +143,9 @@ impl Target {
         let mut used_fonts: Vec<Vec<u8>> = Vec::new();
         let mut used_lists: Vec<Vec<u8>> = Vec::new();
         let mut unsure = !text_gone || self.borrows_resources(doc);
+        // The fonts that stay: set by a `Tf` or a graphics state, or kept
+        // anyway. A Type 3 one's glyphs use resources only then (D226).
+        let mut kept: Vec<Object> = Vec::new();
         self.walk(doc, &mut |v| {
             let op = v.op.operator();
             if !matches!(op, b"Do" | b"sh" | b"Tf" | b"BDC" | b"DP") {
@@ -156,6 +159,12 @@ impl Target {
             let Some(Object::Name(n)) = v.op.operands().get(at) else {
                 return;
             };
+            if op == b"Tf"
+                && let Some(font) = v.resources.and_then(|r| font_of(doc, r, n.as_bytes()))
+                && !kept.contains(font)
+            {
+                kept.push(font.clone());
+            }
             if inherits {
                 let list = match op {
                     b"Tf" => &mut used_fonts,
@@ -182,10 +191,23 @@ impl Target {
                 }
             }
         });
+        if unsure {
+            let own = self.sub(doc, b"Font").unwrap_or_default();
+            kept.extend(own.iter().map(|(_, f)| f.clone()));
+        }
+        for (_, g) in self.sub(doc, b"ExtGState").unwrap_or_default().iter() {
+            let state = doc.resolve(g).ok().and_then(Object::as_dict);
+            if let Some(Object::Array(font)) = state.and_then(|g| g.get(b"Font")) {
+                kept.extend(font.first().cloned());
+            }
+        }
         // Type 3 glyph procedures without resources of their own use these
-        // too (§9.6.5): what they draw counts as used.
-        for (_, f) in self.sub(doc, b"Font").unwrap_or_default().iter() {
-            let Some(f) = doc.resolve(f).ok().and_then(Object::as_dict) else {
+        // too (§9.6.5): what they draw counts as used, and the fonts they
+        // set stay in turn.
+        let mut next = 0;
+        while let Some(font) = kept.get(next).cloned() {
+            next = next.saturating_add(1);
+            let Some(f) = doc.resolve(&font).ok().and_then(Object::as_dict) else {
                 continue;
             };
             if f.get(b"Subtype").and_then(Object::as_name) != Some(b"Type3")
@@ -213,6 +235,12 @@ impl Target {
                     };
                     if let Some(Object::Name(n)) = op.operands().get(at) {
                         list.push(n.as_bytes().to_vec());
+                        if op.operator() == b"Tf"
+                            && let Some(font) = font_of(doc, &self.res, n.as_bytes())
+                            && !kept.contains(font)
+                        {
+                            kept.push(font.clone());
+                        }
                     }
                 }
             }
@@ -255,6 +283,12 @@ impl Target {
                     .unwrap_or(false)
             })
     }
+}
+
+/// The entry `name` of the `/Font` resources of `res`.
+fn font_of<'a>(doc: &'a Document, res: &'a Dict, name: &[u8]) -> Option<&'a Object> {
+    let fonts = doc.resolve(res.get(b"Font")?).ok()?.as_dict()?;
+    fonts.get(name)
 }
 
 /// Add `id` to `res`'s `/XObject` under a fresh `QRedactN` name. The
