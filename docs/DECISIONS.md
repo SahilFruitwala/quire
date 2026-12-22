@@ -3408,3 +3408,14 @@ Decided 2026-12-22. The browser entries fetched `new URL(f, import.meta.url)` wi
 - **Cost:** a bundler emits every file of a package, used or not (about 23 MB for CJK).
 - **Tests:** `font-packages.test.mjs` checks every manifest file has its literal URL and that `slots` fetches only its files.
 - **Publishing:** the packages need a version above 1.0.0.
+
+## D222 — Redaction: originals in resources other objects still use leave the file (security)
+Decided 2026-12-22. Amends D116, D217, D218. A redacted page gets its own `/Resources`, but the dictionary it came from stayed in use: by the `/Pages` node it was inherited from, or by another page. The writer keeps what is reachable, so the original image or form, the font and its `/ToUnicode`, and a named property list with its `/ActualText` were saved.
+- **Which dictionaries:** the `/XObject`, `/Properties` and `/Font` dictionaries of the resources the page used (through the page, its drawn forms and its annotation appearances) that are inherited or indirect. Others are never edited. A dictionary nothing refers to any more is skipped without reading other pages.
+- **What goes:** every entry no remaining content names (`Do`, `BDC`/`DP`, `Tf`) in pages, appearances, forms, tiling patterns, soft-mask groups and Type 3 glyphs. One without its own `/Resources` counts against what draws it and the page's. This includes entries that were unused before the redaction.
+- **Not gated on removed text,** unlike D217's pruning of the page's own copy: after an image-only call the page no longer inherits, so a later text call would never reach the shared dictionary.
+- **Conservative:** undecodable content keeps every entry it could name, and every form it could draw is read. An unreadable object or too deep nesting removes nothing. `/AcroForm /DR` fonts all stay.
+- **Cost:** the other users are read on each call. Redacting 500 inherited-resource pages in turn takes 0.8 s (0.5 s with direct resources). It stays quadratic when each entry of a shared dictionary is drawn by only one page.
+- **Tests:** `crates/core/tests/redact.rs`, 10 (7 fail without the change).
+- **Size:** core WASM 2,678,183 → 2,696,154 bytes (+18.0 KB).
+- **Not run:** the redaction corpus gate.

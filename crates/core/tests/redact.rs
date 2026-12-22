@@ -1118,3 +1118,308 @@ fn elements_nested_past_the_walk_limit_are_still_cleaned() {
         .unwrap();
     assert!(!everything(&doc).contains("DEEP"), "structure text left");
 }
+
+// ---- Originals in resources other objects still use (D222) ----
+
+/// An 8 × 1 gray image whose samples are `marker`.
+fn marked_image(p: &mut Pdf, marker: &str) -> usize {
+    p.stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8",
+        marker.as_bytes(),
+    )
+}
+
+/// A 400 × 400 page with `entries` (its `/Resources`, or none to inherit).
+fn page_of(p: &mut Pdf, entries: &str, body: &str) -> usize {
+    let c = p.stream("", body.as_bytes());
+    p.add(format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents {c} 0 R {entries} >>"
+    ))
+}
+
+const DRAW_IM: &str = "q 400 0 0 400 0 0 cm /Im Do Q";
+
+/// A page that draws the image `SECRETPX` inside a span with `SECRETALT` in
+/// a named property list, both from the page tree's `/Resources`.
+fn inherited_image() -> Vec<u8> {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    p.tree = format!(
+        "/Resources << /XObject << /Im {im} 0 R >> \
+         /Properties << /MC0 << /ActualText (SECRETALT) >> >> >>"
+    );
+    let page = page_of(&mut p, "", &format!("/Span /MC0 BDC {DRAW_IM} EMC"));
+    p.finish(&[page])
+}
+
+#[test]
+fn inherited_originals_leave_the_file() {
+    let mut doc = open(inherited_image());
+    assert!(everything(&doc).contains("SECRETPX"));
+    doc.redact(0, &[ALL]).unwrap();
+    let all = everything(&doc);
+    assert!(!all.contains("SECRETPX"), "original image saved");
+    assert!(!all.contains("SECRETALT"), "property list saved");
+}
+
+#[test]
+fn each_single_pass_cleans_inherited_resources_too() {
+    let rect = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let mut doc = open(inherited_image());
+    let page = doc.pages().unwrap()[0].clone();
+    quire_pdf::redact::redact_images(&mut doc, &page, &[rect]).unwrap();
+    let all = everything(&doc);
+    assert!(
+        !all.contains("SECRETPX") && !all.contains("SECRETALT"),
+        "{all}"
+    );
+
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let im = marked_image(&mut p, "SECRETPX");
+    p.tree = format!("/Resources << /Font << /F1 {f1} 0 R >> /XObject << /Im {im} 0 R >> >>");
+    let page = page_of(&mut p, "", TWO_LINES);
+    let bytes = p.finish(&[page]);
+    // Text alone: the font goes, and so does an image nothing draws.
+    let mut doc = open(bytes.clone());
+    doc.redact_page_text(0, &[rect]).unwrap();
+    let l = leaks(&save(&doc), b"SECRETPX");
+    assert!(!l.font_program && !l.to_unicode && !l.marker, "{l:?}");
+
+    let mut p = Pdf::new();
+    let shade = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>";
+    let im = marked_image(&mut p, "SECRETPX");
+    p.tree = format!("/Resources << /Shading << /Sh {shade} >> /XObject << /Im {im} 0 R >> >>");
+    let page = page_of(&mut p, "", "0 0 100 100 re f");
+    let mut doc = open(p.finish(&[page]));
+    let page = doc.pages().unwrap()[0].clone();
+    quire_pdf::redact::redact_line_art(&mut doc, &page, &[rect]).unwrap();
+    assert!(!everything(&doc).contains("SECRETPX"));
+}
+
+/// A font the image pass leaves on the page goes when its text is redacted
+/// afterwards, though the page no longer inherits it.
+#[test]
+fn a_second_redaction_removes_the_inherited_font() {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let im = marked_image(&mut p, "SECRETPX");
+    p.tree = format!("/Resources << /Font << /F1 {f1} 0 R >> /XObject << /Im {im} 0 R >> >>");
+    let body = "q 100 0 0 100 0 0 cm /Im Do Q BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET";
+    let page = page_of(&mut p, "", body);
+    let mut doc = open(p.finish(&[page]));
+    doc.redact(0, &[Rect::new(0.0, 300.0, 100.0, 400.0)])
+        .unwrap();
+    doc.redact(0, &[LINE1]).unwrap();
+    let l = leaks(&save(&doc), b"SECRETPX");
+    assert!(
+        !l.font_program && !l.to_unicode && !l.secret && !l.marker,
+        "{l:?}"
+    );
+}
+
+/// Two pages whose resources are one indirect dictionary, `shared` being
+/// how each page's `/Resources` refers to it.
+fn two_pages_sharing(second: &str, indirect_category: bool) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let im = marked_image(&mut p, "SECRETPX");
+    let resources = if indirect_category {
+        // One `/XObject` dictionary under two `/Resources` of their own.
+        let x = p.add(format!("<< /Im {im} 0 R >>"));
+        format!("/Resources << /XObject {x} 0 R >>")
+    } else {
+        let r = p.add(format!("<< /XObject << /Im {im} 0 R >> >>"));
+        format!("/Resources {r} 0 R")
+    };
+    let a = page_of(&mut p, &resources, DRAW_IM);
+    let b = page_of(&mut p, &resources, second);
+    p.finish(&[a, b])
+}
+
+#[test]
+fn shared_resources_lose_what_only_the_redacted_page_drew() {
+    for indirect_category in [false, true] {
+        let mut doc = open(two_pages_sharing("0 0 10 10 re f", indirect_category));
+        doc.redact(0, &[ALL]).unwrap();
+        assert!(
+            !everything(&doc).contains("SECRETPX"),
+            "indirect category: {indirect_category}"
+        );
+    }
+}
+
+#[test]
+fn shared_resources_keep_what_another_page_draws() {
+    let area = Rect::new(0.0, 0.0, 400.0, 400.0);
+    for indirect_category in [false, true] {
+        let bytes = two_pages_sharing(DRAW_IM, indirect_category);
+        let before = pixels(&open(bytes.clone()), 1, area);
+        let mut doc = open(bytes);
+        doc.redact(0, &[ALL]).unwrap();
+        assert!(everything(&doc).contains("SECRETPX"));
+        let re = open(save(&doc));
+        assert_eq!(pixels(&re, 1, area), before);
+        // Redacting that page too takes the last use away.
+        doc.redact(1, &[ALL]).unwrap();
+        assert!(!everything(&doc).contains("SECRETPX"));
+    }
+}
+
+/// Page 1 draws one image per way another page can use a shared one; page 2
+/// uses them in those ways, and `KEEPNONE` not at all.
+#[test]
+fn everything_another_page_draws_from_the_shared_resources_stays() {
+    let ways = [
+        "KEEPFORM", "KEEPOWNS", "KEEPANNO", "KEEPPATN", "KEEPMASK", "KEEPTYPE", "KEEPNONE",
+    ];
+    let mut p = Pdf::new();
+    let images: Vec<usize> = ways.iter().map(|w| marked_image(&mut p, w)).collect();
+    let shared = p.reserve();
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 400]";
+    let bare = p.stream(form, b"/I0 Do");
+    let own = p.stream(&format!("{form} /Resources {shared} 0 R"), b"/I1 Do");
+    let appearance = p.stream(form, b"/I2 Do");
+    let pattern = p.stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] \
+         /XStep 9 /YStep 9",
+        b"/I3 Do",
+    );
+    let group = p.stream(&format!("{form} /Group << /S /Transparency >>"), b"/I4 Do");
+    let glyph = p.stream("", b"1000 0 d0 /I5 Do");
+    let xobjects: String = images
+        .iter()
+        .enumerate()
+        .map(|(i, im)| format!("/I{i} {im} 0 R "))
+        .collect();
+    p.put(
+        shared,
+        format!(
+            "<< /XObject << {xobjects} /Bare {bare} 0 R /Own {own} 0 R >> \
+             /Pattern << /P0 {pattern} 0 R >> \
+             /ExtGState << /G0 << /SMask << /S /Alpha /G {group} 0 R >> >> >> \
+             /Font << /T3 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+             /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {glyph} 0 R >> \
+             /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 \
+             /Widths [1000] >> >> >>"
+        ),
+    );
+    let body: String = (0..ways.len()).map(|i| format!("/I{i} Do ")).collect();
+    let resources = format!("/Resources {shared} 0 R");
+    let a = page_of(
+        &mut p,
+        &resources,
+        &format!("q 400 0 0 400 0 0 cm {body} Q"),
+    );
+    let annot = format!(
+        "{resources} /Annots [<< /Type /Annot /Subtype /Stamp /Rect [0 0 9 9] \
+         /AP << /N << /On {appearance} 0 R >> >> >>]"
+    );
+    let b = page_of(
+        &mut p,
+        &annot,
+        "/Bare Do /Own Do /Pattern cs /P0 scn 0 0 9 9 re f /G0 gs BT /T3 9 Tf (a) Tj ET",
+    );
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[ALL]).unwrap();
+    let all = everything(&doc);
+    for way in &ways[..6] {
+        assert!(all.contains(way), "{way} went");
+    }
+    assert!(
+        !all.contains("KEEPNONE"),
+        "an image nothing else draws stayed"
+    );
+}
+
+/// A form's `/Resources` shared with another form that another page draws.
+#[test]
+fn a_forms_shared_resources_are_cleaned_too() {
+    let mut p = Pdf::new();
+    let gone = marked_image(&mut p, "SECRETPX");
+    let kept = marked_image(&mut p, "KEEPPIXS");
+    let res = p.add(format!(
+        "<< /XObject << /Gone {gone} 0 R /Kept {kept} 0 R >> >>"
+    ));
+    let form = format!("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Resources {res} 0 R");
+    let first = p.stream(&form, b"q 400 0 0 400 0 0 cm /Gone Do Q");
+    let second = p.stream(&form, b"/Kept Do");
+    let a = page_of(
+        &mut p,
+        &format!("/Resources << /XObject << /Fm {first} 0 R >> >>"),
+        "/Fm Do",
+    );
+    let b = page_of(
+        &mut p,
+        &format!("/Resources << /XObject << /Fm {second} 0 R >> >>"),
+        "/Fm Do",
+    );
+    let mut doc = open(p.finish(&[a, b]));
+    doc.redact(0, &[ALL]).unwrap();
+    let all = everything(&doc);
+    assert!(!all.contains("SECRETPX"), "original image saved");
+    assert!(all.contains("KEEPPIXS"));
+}
+
+#[test]
+fn an_inherited_font_goes_only_when_no_page_shows_text_in_it() {
+    let shows_f2 = "BT /F2 20 Tf 50 340 Td (other) Tj ET";
+    let shows_f1 = "BT /F1 20 Tf 50 340 Td (alpha) Tj ET";
+    for (second, stays) in [(shows_f2, false), (shows_f1, true)] {
+        let mut p = Pdf::new();
+        let (f1, f2) = p.fonts();
+        p.tree = format!("/Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >>");
+        let a = page_of(&mut p, "", "BT /F1 20 Tf 50 340 Td (TOPSECRET) Tj ET");
+        let b = page_of(&mut p, "", second);
+        let mut doc = open(p.finish(&[a, b]));
+        doc.redact(0, &[ALL]).unwrap();
+        let l = leaks(&save(&doc), b"nothing");
+        assert_eq!((l.font_program, l.to_unicode), (stays, stays), "{second}");
+        let shown = if stays { "alpha" } else { "other" };
+        assert_eq!(text(&open(save(&doc)), 1).trim(), shown);
+    }
+}
+
+#[test]
+fn form_field_fonts_stay_in_the_shared_resources() {
+    let mut p = Pdf::new();
+    let (f1, _) = p.fonts();
+    let res = p.add(format!("<< /Font << /F1 {f1} 0 R >> >>"));
+    let a = page_of(&mut p, &format!("/Resources {res} 0 R"), TWO_LINES);
+    p.catalog(&format!("/AcroForm << /Fields [] /DR {res} 0 R >>"));
+    let mut doc = open(p.finish(&[a]));
+    doc.redact(0, &[ALL]).unwrap();
+    assert!(leaks(&save(&doc), b"nothing").font_program);
+}
+
+#[test]
+fn content_that_cant_be_read_keeps_the_shared_resources() {
+    // Page 2's content, then a form it draws.
+    for in_form in [false, true] {
+        let mut p = Pdf::new();
+        let im = marked_image(&mut p, "SECRETPX");
+        let bad = p.stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Filter /NoSuchDecode",
+            b"junk",
+        );
+        p.tree = format!("/Resources << /XObject << /Im {im} 0 R /Bad {bad} 0 R >> >>");
+        let a = page_of(&mut p, "", DRAW_IM);
+        let b = if in_form {
+            page_of(&mut p, "", "/Bad Do")
+        } else {
+            let c = p.stream("/Filter /NoSuchDecode", b"junk");
+            p.add(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents {c} 0 R >>"
+            ))
+        };
+        let mut doc = open(p.finish(&[a, b]));
+        doc.redact(0, &[ALL]).unwrap();
+        let saved = open(save(&doc));
+        let kept = saved.object_ids().into_iter().any(|id| {
+            matches!(saved.get(id), Ok(Object::Stream(s))
+                if saved.decoded(s).is_ok_and(|d| d == b"SECRETPX"))
+        });
+        assert!(kept, "in a form: {in_form}");
+    }
+}

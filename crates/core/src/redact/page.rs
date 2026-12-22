@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use super::image::{ImageRedaction, image_pass};
 use super::line_art::{LineArtRedaction, line_art_pass};
-use super::{Removed, Target, TextRedaction, add_xobject, set_resources, tags, text_pass};
+use super::{Removed, Target, TextRedaction, add_xobject, set_resources, shared, tags, text_pass};
 use crate::content::{
     GraphicsState, MAX_FORM_DEPTH, Op, Rect, closers, concat, matrix_of, parse, write,
 };
@@ -459,6 +459,8 @@ pub fn redact_page(
     )?;
     // Spans that lost their keys for text, pixels, line art or a form.
     rep.text.marked_content = removed.spans;
+    // Read before the page is rewritten (D222).
+    let used = shared::used(doc, page.id)?;
     if changed || opts.fill.is_some() {
         let mut ops = t.ops;
         if let Some([r, g, b]) = opts.fill {
@@ -493,6 +495,9 @@ pub fn redact_page(
     rep.annotations = annots;
     rep.fields = fields;
     tags::finish(doc, page.id, &removed)?;
+    if changed || annots > 0 {
+        shared::prune(doc, used)?;
+    }
     Ok(rep)
 }
 

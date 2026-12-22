@@ -16,6 +16,10 @@
 //! Line art (#97) is in [`line_art`]: paths and shadings whose bounds
 //! touch a rect are removed.
 //!
+//! A dictionary of resources that other objects still use loses the
+//! originals the redacted page no longer draws, unless another of its users
+//! needs them ([`shared`], D222).
+//!
 //! [`redact_page`] (#98) runs all three over the page and the form
 //! XObjects a rect touches (as copies), removes touching annotations,
 //! widgets and links, and draws the black boxes.
@@ -25,6 +29,7 @@ pub mod image;
 pub mod line_art;
 pub mod page;
 mod prune;
+mod shared;
 mod tags;
 
 pub use image::{ImageRedaction, redact_images};
@@ -289,9 +294,11 @@ pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<Te
             t.ops = ops;
             // The fonts of text that is gone must go with it (D217).
             t.prune_resources(doc, true);
+            let used = shared::used(doc, page.id)?;
             doc.set_page_ops(page.id, &t.ops)?;
             set_resources(doc, page.id, t.res)?;
             tags::finish(doc, page.id, &removed)?;
+            shared::prune(doc, used)?;
             Ok(report)
         }
         None => Ok(TextRedaction::default()),
