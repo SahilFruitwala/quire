@@ -2252,8 +2252,12 @@ fn gray_page(w: usize, h: usize, sparse: usize) -> Vec<u8> {
             seed ^= seed >> 17;
             seed ^= seed << 5;
             let r = (seed >> 8) as usize;
-            if r % sparse == 0 {
-                v += if (r / sparse) % 2 == 0 { 2.0 } else { -2.0 };
+            if r.is_multiple_of(sparse) {
+                v += if (r / sparse).is_multiple_of(2) {
+                    2.0
+                } else {
+                    -2.0
+                };
             }
             v.round() as u8
         })
