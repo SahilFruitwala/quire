@@ -279,6 +279,16 @@ impl Pixmap {
             PixelFormat::Rgba => (3, true),
         };
         let row_len = w.saturating_mul(bpp);
+        // Packed rows without alpha are already what the encoder takes: no
+        // copy (D233).
+        if !alpha && self.stride == row_len {
+            let px = self
+                .data
+                .get(..row_len.saturating_mul(h))
+                .ok_or_else(|| Error::new(ErrorKind::Internal, "pixmap shorter than its size"))?;
+            return crate::images::encode_jpeg(px, w, h, comps, quality.clamp(1, 100))
+                .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "page too large for JPEG"));
+        }
         let mut px = Vec::with_capacity(w.saturating_mul(h).saturating_mul(comps));
         for y in 0..h {
             let start = y.saturating_mul(self.stride);
@@ -293,6 +303,11 @@ impl Pixmap {
             for p in row.chunks_exact(bpp) {
                 let (colour, a) = p.split_at(comps);
                 let a = u32::from(a.first().copied().unwrap_or(255));
+                // Opaque (most pixels): the formula below gives `c` back.
+                if a == 255 {
+                    px.extend_from_slice(colour);
+                    continue;
+                }
                 // c·a + 255·(1 − a), rounded: over white.
                 px.extend(
                     colour
@@ -333,6 +348,45 @@ mod tests {
             stride,
             format,
             data,
+        }
+    }
+
+    /// D233: the no-copy and opaque shortcuts in `to_jpeg` give the bytes
+    /// the general path gives: packed rows encode as padded ones, and
+    /// opaque RGBA (and GrayAlpha) as RGB (and Gray).
+    #[test]
+    fn jpeg_shortcuts_match_the_general_path() {
+        for (plain, with_alpha) in [
+            (PixelFormat::Rgb, PixelFormat::Rgba),
+            (PixelFormat::Gray, PixelFormat::GrayAlpha),
+        ] {
+            let padded = pixmap(plain, 19, 7);
+            let ch = plain.channels();
+            let row = 19 * ch;
+            let mut packed = Vec::new();
+            let mut opaque = Vec::new();
+            for y in 0..7 {
+                let r = &padded.data[y * padded.stride..][..row];
+                packed.extend_from_slice(r);
+                for p in r.chunks(ch) {
+                    opaque.extend_from_slice(p);
+                    opaque.push(255);
+                }
+            }
+            let packed = Pixmap {
+                stride: row,
+                data: packed,
+                ..padded.clone()
+            };
+            let opaque = Pixmap {
+                stride: 19 * (ch + 1),
+                format: with_alpha,
+                data: opaque,
+                ..padded.clone()
+            };
+            let want = padded.to_jpeg(80).unwrap();
+            assert_eq!(packed.to_jpeg(80).unwrap(), want);
+            assert_eq!(opaque.to_jpeg(80).unwrap(), want);
         }
     }
 

@@ -12,7 +12,6 @@ mod truetype;
 mod type1;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 pub use substitute::{FontSet, FontSlot};
@@ -65,7 +64,7 @@ pub(crate) struct RenderFont {
     sub: substitute::Chain,
     /// The substitute is found by code, not by glyph name.
     sub_by_code: bool,
-    cache: RefCell<HashMap<u32, Option<Rc<Path>>>>,
+    cache: RefCell<super::FastMap<u32, Option<Rc<Path>>>>,
 }
 
 fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
@@ -253,7 +252,7 @@ impl RenderFont {
             map: Map::Cid { to_gid: None },
             sub: substitute::Chain::default(),
             sub_by_code: false,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::new(super::FastMap::default()),
         };
         let base = dict
             .get(b"BaseFont")

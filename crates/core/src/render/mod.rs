@@ -44,6 +44,52 @@ pub use vector::{DEFAULT_RASTER_DPI, VectorOptions};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// A hasher for the renderer's per-glyph caches (D233): one multiply a
+/// word. SipHash was 6% of drawing a text page, and these keys (addresses,
+/// matrices, codes) aren't chosen by anyone who would gain from collisions
+/// beyond making one render slower. Lookups only: nothing iterates these
+/// maps, so the order they'd give can't change output.
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        // hashbrown takes the bucket from the low bits and a tag from the
+        // top 7: fold the high bits down so both depend on every word.
+        self.0 ^ (self.0 >> 29)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, tail) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        for b in tail {
+            self.write_u64(u64::from(*b));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// A map keyed through [`FastHasher`].
+pub(crate) type FastMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
 use crate::content::Matrix;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
