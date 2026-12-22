@@ -3524,3 +3524,10 @@ Decided 2026-12-22. Amends D220. `placeImage` accepted only JPEG and PNG, while 
 - **API:** `ImageFormat` gains `Bmp`, `Gif`, `Tiff` and `Webp`; an exhaustive downstream `match` must add them. The JS format string gains the same values.
 - **Tests:** `place_image.rs` (GIF with transparency, TIFF, sizes of GIF/TIFF/multi-page TIFF/BMP/WebP), both failing before; a JS binding test. A truncated GIF is now broken input rather than `Unsupported`.
 - **Not done:** C FFI and Python.
+
+## D237 — Created documents carry the registered codecs and CID maps
+Decided 2026-12-22. Amends D229. `Pdf.create()` and `pagesToPdf` output took default options, so in WASM `placeImage`, image stamps and `Drawing.image` refused WebP on them after `registerCodecs`. A merge copies its first input's options (`merge.rs`), so merging created documents did too.
+- **Change:** `Pdf.create()` passes the registered codecs and CID maps; `pagesToPdf` passes the call's codecs and the source document's CID maps, not its strictness, limits or password; `fromImages` also passes the CID maps. A document keeps what was registered when it was made; registering later doesn't change it.
+- **Tests:** `formats.test.mjs`, 3 (WebP via `placeImage`, an image stamp and `Drawing.image` on a created document, a merge of created ones and `pagesToPdf` output), all failing before.
+- **Not done:** no committed CID-map test. A throwaway script showed CID text lost after `merge` behind a created or `fromImages` document before the change, and extracted after it.
+- **Size:** core WASM 2,718,120 → 2,719,338 bytes.

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Pdf, QuireError, detectFormat, imagesToPdf, registerCodecs, clearCodecs } from "../pkg/node.js";
+import { Pdf, Drawing, QuireError, detectFormat, imagesToPdf, registerCodecs, clearCodecs } from "../pkg/node.js";
 import { loadCodecs } from "../../codecs/pkg/node.js";
 
 const fixture = (name) => readFileSync(new URL(`../../core/tests/data/images/${name}`, import.meta.url));
@@ -60,3 +60,28 @@ test("imagesToPdf takes the new formats", () => {
   using pdf = Pdf.open(bytes);
   assert.equal(pdf.pageCount, 5);
 });
+
+const blank = () => {
+  const pdf = Pdf.create();
+  pdf.insertBlankPage(1, { width: 100, height: 100 });
+  return pdf;
+};
+
+for (const [name, make] of [
+  ["Pdf.create", blank],
+  ["a merge of created documents", () => { using a = blank(); using b = blank(); return Pdf.merge([a, b]); }],
+  ["pagesToPdf output", () => { using a = blank(); return Pdf.pagesToPdf(a); }],
+]) {
+  test(`${name} takes WebP with the codecs module (D237)`, () => {
+    const webp = fixture("lossless.webp");
+    for (const place of [
+      (pdf) => pdf.placeImage(0, webp, [10, 10, 90, 90]),
+      (pdf) => pdf.addAnnotation(0, { type: "stamp", image: webp, rect: [10, 10, 90, 90] }),
+      (pdf) => pdf.draw(0, new Drawing().image(webp, [10, 10, 90, 90])),
+    ]) {
+      using pdf = make();
+      place(pdf);
+      assert.ok(pdf.renderPage(0).data.some((v) => v !== 255), "the image is drawn");
+    }
+  });
+}

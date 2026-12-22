@@ -314,6 +314,7 @@ impl RawPdf {
             strict,
             limits: build_limits(limits.as_deref())?,
             codecs: codecs(),
+            cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
             ..OpenOptions::default()
         };
         let doc = quire_pdf::images_to_pdf(&images, &ImagesOptions { page, margin, dpi }, opts)
@@ -329,8 +330,13 @@ impl RawPdf {
     /// A new document with no pages (#139); add them with
     /// `insertBlankPage`.
     pub fn create() -> RawPdf {
+        let opts = OpenOptions {
+            cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
+            codecs: codecs(),
+            ..OpenOptions::default()
+        };
         RawPdf {
-            doc: Rc::new(quire_pdf::Document::empty(OpenOptions::default())),
+            doc: Rc::new(quire_pdf::Document::empty(opts)),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
             pixels: RefCell::default(),

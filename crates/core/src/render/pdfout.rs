@@ -145,8 +145,9 @@ fn cm(out: &mut String, m: &Matrix) {
 }
 
 impl PdfOut {
-    fn new(max_bytes: usize) -> Result<PdfOut> {
-        let mut doc = Document::empty(OpenOptions::default());
+    /// `opts` are the new document's: the codecs and CID maps to carry (D237).
+    fn new(max_bytes: usize, opts: OpenOptions) -> Result<PdfOut> {
+        let mut doc = Document::empty(opts);
         let res = doc.add(Object::Null)?;
         Ok(PdfOut {
             doc,
@@ -789,7 +790,12 @@ impl Document {
                 "no pages given".to_owned(),
             ));
         }
-        let mut w = PdfOut::new(opts.max_bytes)?;
+        let carried = OpenOptions {
+            codecs: opts.codecs.clone(),
+            cid_maps: self.cid_maps().clone(),
+            ..OpenOptions::default()
+        };
+        let mut w = PdfOut::new(opts.max_bytes, carried)?;
         let mut fonts = super::interp::FontCache::default();
         let mut leaves = Vec::with_capacity(pages.len());
         let mut next_id = 1;

@@ -20,4 +20,4 @@ Every task is run by an orchestrator that delegates the implementation to subage
 
 ## Checks before a commit
 
-The usual set from CONTRIBUTING.md: `cargo fmt --all --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, and `./scripts/build-wasm.sh` for the 2.5 MiB WASM limit. Report every check that could not run, and why.
+The usual set from CONTRIBUTING.md: `cargo fmt --all --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, and `./scripts/build-wasm.sh` for the 2.6 MiB WASM limit. Report every check that could not run, and why.
