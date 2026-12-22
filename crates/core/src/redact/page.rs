@@ -186,6 +186,7 @@ fn redact_stream(
         // Text removed here or in a form that shares these resources: the
         // fonts it drew with may be unused now (D217).
         let text_gone = rep.text.glyphs > glyphs_before || removed.spans > spans_before;
+        t.drop_unseen_patterns(doc, depth == 0);
         t.prune_resources(doc, text_gone);
     }
     Ok(changed)

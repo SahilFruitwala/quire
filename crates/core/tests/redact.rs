@@ -1670,3 +1670,199 @@ fn widget_icons_count_as_users_and_are_cleaned() {
     }
     assert!(!all.contains("SECRETPX"), "original image saved");
 }
+
+/// `PATSECRET` and the image `SECRETPX`, as the content of a tiling pattern.
+fn tiling(p: &mut Pdf) -> usize {
+    let im = marked_image(p, "SECRETPX");
+    let font = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    p.stream(
+        &format!(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 20] /XStep 100 /YStep 20 \
+             /Resources << /Font << /F {font} 0 R >> /XObject << /Im {im} 0 R >> >>"
+        ),
+        b"BT /F 10 Tf 2 5 Td (PATSECRET) Tj ET q 20 0 0 10 70 5 cm /Im Do Q",
+    )
+}
+
+/// The bottom left 100 × 100 of a 400 × 400 page, in display space.
+const CORNER: Rect = Rect {
+    x0: 0.0,
+    y0: 300.0,
+    x1: 100.0,
+    y1: 400.0,
+};
+const USE_P0: &str = "/Pattern cs /P0 scn";
+
+/// Redact [`CORNER`] of a page running `body` with the tiling pattern `/P0`
+/// and `more` resources; whether the pattern's text and image were saved.
+/// What shows outside the corner must not change.
+fn tiling_saved(more: &str, body: &str) -> bool {
+    let mut p = Pdf::new();
+    let pat = tiling(&mut p);
+    // Something in the corner, so that the page is always rewritten.
+    let body = format!("0 0 9 9 re f {body}");
+    let page = p.page(&format!("/Pattern << /P0 {pat} 0 R >> {more}"), &body);
+    let mut doc = open(p.finish(&[page]));
+    // A path crossing the corner's edge goes whole, up to x = 200.
+    let outside = Rect::new(200.0, 0.0, 400.0, 400.0);
+    let before = pixels(&doc, 0, outside);
+    doc.redact(0, &[CORNER]).unwrap();
+    let doc = open(save(&doc));
+    assert_eq!(pixels(&doc, 0, outside), before, "{body}");
+    let all = everything(&doc);
+    let (text, image) = (all.contains("PATSECRET"), all.contains("SECRETPX"));
+    assert_eq!(text, image, "{body}");
+    text
+}
+
+#[test]
+fn a_tiling_pattern_painted_only_in_the_box_leaves_the_file() {
+    for body in [
+        format!("{USE_P0} 0 0 100 100 re f"),
+        format!("{USE_P0} 0 0 200 100 re f"),
+        "0 0 1 rg 0 0 50 50 re f".to_string(),
+        // Selected for the other kind of painting than the one that runs.
+        "/Pattern CS /P0 SCN 0 0 100 100 re f 250 150 40 40 re f".to_string(),
+        format!("{USE_P0} 0 0 100 100 re f 250 150 40 40 re S"),
+    ] {
+        assert!(!tiling_saved("", &body), "{body}");
+    }
+}
+
+#[test]
+fn a_tiling_pattern_painted_outside_the_box_stays() {
+    for body in [
+        format!("{USE_P0} 250 150 40 40 re f"),
+        format!("{USE_P0} 0 0 100 100 re f 250 150 40 40 re f"),
+        format!("{USE_P0} 0 0 100 100 re f q 0 g Q 250 150 40 40 re f"),
+        "/Pattern CS /P0 SCN 0 0 100 100 re f 250 150 40 40 re S".to_string(),
+    ] {
+        assert!(tiling_saved("", &body), "{body}");
+    }
+}
+
+#[test]
+fn q_restores_the_colour_a_pattern_replaced() {
+    // Set inside `q … Q` and painted with only there, in the box.
+    let gone = format!("q {USE_P0} 0 0 100 100 re f Q 250 150 40 40 re f");
+    assert!(!tiling_saved("", &gone));
+}
+
+#[test]
+fn text_painted_with_a_pattern_takes_the_pattern_with_it() {
+    let filled = format!("{USE_P0} BT /F1 8 Tf 20 40 Td (TOPSECRET) Tj ET");
+    assert!(!tiling_saved(
+        "/Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> >>",
+        &filled
+    ));
+    // The pattern still paints the text that stays, filled or stroked.
+    for body in [
+        format!("{USE_P0} BT /F 20 Tf 250 150 Td (kept) Tj ET"),
+        "/Pattern CS /P0 SCN BT 1 Tr /F 20 Tf 250 150 Td (kept) Tj ET".to_string(),
+        "q /Pattern CS /P0 SCN 1 Tr BT /F 20 Tf 250 150 Td (kept) Tj ET Q".to_string(),
+    ] {
+        let font = "/Font << /F << /Subtype /Type1 /BaseFont /Helvetica >> >>";
+        assert!(tiling_saved(font, &body), "{body}");
+    }
+    // Filled text does not use the stroke colour.
+    let body = "/Pattern CS /P0 SCN BT /F 20 Tf 250 150 Td (kept) Tj ET";
+    let font = "/Font << /F << /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    assert!(!tiling_saved(font, body));
+}
+
+#[test]
+fn what_may_paint_with_the_pattern_keeps_it() {
+    let mut p = Pdf::new();
+    let pat = tiling(&mut p);
+    let form = p.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 40 40]",
+        b"0 0 40 40 re f",
+    );
+    let mask = p.stream(
+        "/Type /XObject /Subtype /Image /ImageMask true /Width 8 /Height 1 /BitsPerComponent 1",
+        &[0x55],
+    );
+    let res = format!("/Pattern << /P0 {pat} 0 R >> /XObject << /Fm {form} 0 R /M {mask} 0 R >>");
+    let place = "q 40 0 0 40 150 150 cm";
+    let pages: Vec<usize> = [
+        format!("{USE_P0} {place} /Fm Do Q"),
+        format!("{USE_P0} {place} /M Do Q"),
+        format!("{USE_P0} {place} BI /IM true /W 8 /H 1 /BPC 1 ID U EI Q"),
+    ]
+    .iter()
+    .map(|body| {
+        let body = format!("0 0 9 9 re f {body}");
+        page_of(&mut p, &format!("/Resources << {res} >>"), &body)
+    })
+    .collect();
+    let bytes = p.finish(&pages);
+    for page in 0..pages.len() {
+        let mut doc = open(bytes.clone());
+        doc.redact(page, &[CORNER]).unwrap();
+        doc.delete_pages(
+            &[0, 1, 2]
+                .into_iter()
+                .filter(|&i| i != page)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(everything(&doc).contains("PATSECRET"), "page {page}");
+    }
+}
+
+#[test]
+fn shared_patterns_stay_only_while_something_paints_with_them() {
+    for (other, kept) in [
+        ("250 150 40 40 re f", false),
+        ("/Pattern cs /P0 scn", false),
+        ("/Pattern cs /P0 scn 250 150 40 40 re f", true),
+    ] {
+        let mut p = Pdf::new();
+        let pat = tiling(&mut p);
+        p.tree = format!("/Resources << /Pattern << /P0 {pat} 0 R >> >>");
+        let a = page_of(&mut p, "", &format!("{USE_P0} 0 0 100 100 re f"));
+        let b = page_of(&mut p, "", other);
+        let mut doc = open(p.finish(&[a, b]));
+        doc.redact(0, &[CORNER]).unwrap();
+        let all = everything(&doc);
+        assert_eq!(all.contains("PATSECRET"), kept, "{other}");
+        assert_eq!(all.contains("SECRETPX"), kept, "{other}");
+    }
+}
+
+#[test]
+fn a_form_copy_loses_the_pattern_it_no_longer_paints_with() {
+    let mut p = Pdf::new();
+    let pat = tiling(&mut p);
+    let form = p.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] \
+             /Resources << /Pattern << /P0 {pat} 0 R >> >>"
+        ),
+        format!("{USE_P0} 0 0 100 100 re f 0 g 250 150 40 40 re f").as_bytes(),
+    );
+    let page = p.page(&format!("/XObject << /Fm {form} 0 R >>"), "/Fm Do");
+    let mut doc = open(p.finish(&[page]));
+    doc.redact(0, &[CORNER]).unwrap();
+    let all = everything(&doc);
+    assert!(!all.contains("PATSECRET") && !all.contains("SECRETPX"));
+}
+
+#[test]
+fn a_shading_pattern_painted_only_in_the_box_leaves_the_file() {
+    for (body, kept) in [
+        (format!("{USE_P0} 0 0 100 100 re f"), false),
+        (format!("{USE_P0} 250 150 40 40 re f"), true),
+    ] {
+        let mut p = Pdf::new();
+        let page = p.page(
+            "/Pattern << /P0 << /PatternType 2 /Marker (SECRETSHADE) /Shading << /ShadingType 2 \
+             /ColorSpace /DeviceGray /Coords [0 0 400 0] /Function << /FunctionType 2 \
+             /Domain [0 1] /N 1 >> >> >> >>",
+            &format!("0 0 9 9 re f {body}"),
+        );
+        let mut doc = open(p.finish(&[page]));
+        doc.redact(0, &[CORNER]).unwrap();
+        assert_eq!(everything(&doc).contains("SECRETSHADE"), kept, "{body}");
+    }
+}

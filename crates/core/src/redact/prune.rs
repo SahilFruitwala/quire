@@ -1,4 +1,6 @@
-//! Text shows that redaction left without glyphs (D217).
+//! Operators that redaction left with nothing to act on: text shows without
+//! glyphs (D217) and pattern colours nothing paints with (D224).
+//!
 //!
 //! Removing every glyph of a `Tj`/`TJ` leaves a show that only moves the
 //! pen. Writing it as `[-8836] TJ` kept the `Tf` that selected its font, so
@@ -10,7 +12,8 @@
 //! names (`Target::prune_resources`).
 
 use crate::content::{Op, number};
-use crate::object::Object;
+use crate::document::Document;
+use crate::object::{Dict, Object};
 
 /// What a show needs to turn another show's pen movement into its own:
 /// the font size and horizontal scale it ran under (§9.3.4, §9.4.3), and
@@ -245,6 +248,161 @@ fn tf_live(items: &[Item], gone: &[bool], reads: &[Vec<u8>]) -> Vec<bool> {
     // The dropped operations are filtered by the caller; `keep` is indexed
     // like `items`.
     keep
+}
+
+/// What decides which colour a painting operation uses, saved by `q`.
+#[derive(Clone, Copy)]
+struct Paint {
+    /// The operation that selected the current fill, and stroke, pattern.
+    fill: Option<usize>,
+    stroke: Option<usize>,
+    /// Whether text is filled, and stroked (`Tr`).
+    text: (bool, bool),
+    /// The font may be Type 3, whose glyphs can use either colour.
+    any_glyph: bool,
+}
+
+/// The dictionary `name` of the `category` resources, in each of `res` that
+/// has it.
+fn entries<'a>(
+    doc: &'a Document,
+    res: &'a [&'a Dict],
+    category: &'a [u8],
+    name: Option<&'a Object>,
+) -> impl Iterator<Item = &'a Dict> {
+    let name = name.and_then(Object::as_name);
+    res.iter().filter_map(move |r| {
+        let dict = doc.resolve(r.get(category)?).ok()?.as_dict()?;
+        doc.resolve(dict.get(name?)?).ok()?.as_dict()
+    })
+}
+
+fn is_true(doc: &Document, o: Option<&Object>) -> bool {
+    matches!(
+        o.and_then(|o| doc.resolve(o).ok()),
+        Some(Object::Bool(true))
+    )
+}
+
+/// For each operation, whether it selects a pattern that no painting
+/// operation can see: the colour is replaced, or restored by `Q`, or the
+/// stream ends, before anything paints with it. A form drawn meanwhile may
+/// paint with it. `res` are the resources the stream's names resolve
+/// against; `page` says it starts from the default graphics state, not from
+/// that of whatever draws it.
+pub(super) fn unseen_patterns(doc: &Document, ops: &[Op], res: &[&Dict], page: bool) -> Vec<bool> {
+    let mut unseen = vec![false; ops.len()];
+    let mut now = Paint {
+        fill: None,
+        stroke: None,
+        text: (true, !page),
+        any_glyph: true,
+    };
+    let mut saved: Vec<Paint> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let operand = op.operands().first();
+        let (fill, stroke) = match op {
+            // A stencil is painted with the fill colour.
+            Op::InlineImage(img) => {
+                let mask = img.dict.get(b"IM").or_else(|| img.dict.get(b"ImageMask"));
+                (is_true(doc, mask), false)
+            }
+            _ => match op.operator() {
+                b"q" => {
+                    saved.push(now);
+                    continue;
+                }
+                b"Q" => {
+                    now = saved.pop().unwrap_or(now);
+                    continue;
+                }
+                operator @ (b"sc" | b"scn" | b"SC" | b"SCN") => {
+                    let set = matches!(op.operands().last(), Some(Object::Name(_))).then_some(i);
+                    if set.is_some()
+                        && let Some(u) = unseen.get_mut(i)
+                    {
+                        *u = true;
+                    }
+                    if operator.starts_with(b"s") {
+                        now.fill = set;
+                    } else {
+                        now.stroke = set;
+                    }
+                    continue;
+                }
+                b"cs" | b"g" | b"rg" | b"k" => {
+                    now.fill = None;
+                    continue;
+                }
+                b"CS" | b"G" | b"RG" | b"K" => {
+                    now.stroke = None;
+                    continue;
+                }
+                b"Tr" => {
+                    now.text = match op.num(0).map(|v| v as i64) {
+                        Some(v @ 0..=7) => (matches!(v, 0 | 2 | 4 | 6), matches!(v, 1 | 2 | 5 | 6)),
+                        _ => (true, true),
+                    };
+                    continue;
+                }
+                b"Tf" => {
+                    let mut fonts = entries(doc, res, b"Font", operand).peekable();
+                    now.any_glyph = fonts.peek().is_none()
+                        || fonts
+                            .any(|f| f.get(b"Subtype").and_then(Object::as_name) == Some(b"Type3"));
+                    continue;
+                }
+                b"gs" => {
+                    now.any_glyph |=
+                        entries(doc, res, b"ExtGState", operand).any(|g| g.get(b"Font").is_some());
+                    continue;
+                }
+                b"f" | b"F" | b"f*" => (true, false),
+                b"S" | b"s" => (false, true),
+                b"B" | b"B*" | b"b" | b"b*" => (true, true),
+                operator if shows(operator) => {
+                    // A `TJ` of numbers only paints nothing.
+                    let glyphs = op.operands().iter().any(|o| match o {
+                        Object::String(s) => !s.bytes.is_empty(),
+                        Object::Array(a) => a
+                            .iter()
+                            .any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty())),
+                        _ => false,
+                    });
+                    if !glyphs {
+                        continue;
+                    }
+                    if now.any_glyph {
+                        (true, true)
+                    } else {
+                        now.text
+                    }
+                }
+                b"Do" => {
+                    let mut drawn = entries(doc, res, b"XObject", operand).peekable();
+                    // A form may paint with either colour, as may what
+                    // can't be found; a stencil with the fill, another
+                    // image with neither.
+                    let mut uses = (drawn.peek().is_none(), drawn.peek().is_none());
+                    for x in drawn {
+                        if x.get(b"Subtype").and_then(Object::as_name) == Some(b"Image") {
+                            uses.0 |= is_true(doc, x.get(b"ImageMask"));
+                        } else {
+                            uses = (true, true);
+                        }
+                    }
+                    uses
+                }
+                _ => continue,
+            },
+        };
+        for set in [now.fill.filter(|_| fill), now.stroke.filter(|_| stroke)] {
+            if let Some(u) = set.and_then(|s| unseen.get_mut(s)) {
+                *u = false;
+            }
+        }
+    }
+    unseen
 }
 
 #[cfg(test)]

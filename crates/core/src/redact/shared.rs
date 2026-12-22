@@ -7,10 +7,14 @@
 //! font, shading or property list stayed in the file. Two kinds of entry go,
 //! each only when no remaining content names it:
 //!
-//! - every entry of an `/XObject`, `/Properties`, `/Font` or `/Shading`
-//!   dictionary that the redacted page used and that is still in the file;
+//! - every entry of an `/XObject`, `/Properties`, `/Font`, `/Shading` or
+//!   `/Pattern` dictionary that the redacted page used and that is still in
+//!   the file, and every `/Pattern` entry of the page's new resources (D224);
 //! - in any other resources dictionary in the file, an entry that points at
 //!   an object the page no longer uses.
+//!
+//! A pattern is named by content that paints with it, not by one that only
+//! selects it, and its own content counts only then.
 //!
 //! When some content that could use a dictionary can't be read, it keeps
 //! everything.
@@ -23,6 +27,7 @@ use crate::error::Result;
 use crate::merge::nav::name_tree;
 use crate::object::{Dict, ObjId, Object, Stream};
 use crate::pagetree::{Page, PageTree};
+use crate::redact::prune::unseen_patterns;
 
 /// The resource categories that can hold an original. The first
 /// [`PRUNED`] are those redaction prunes on the page's own resources.
@@ -34,7 +39,7 @@ const CATEGORIES: [&[u8]; 6] = [
     b"Pattern",
     b"ExtGState",
 ];
-const PRUNED: usize = 4;
+const PRUNED: usize = 5;
 
 /// Where a dictionary is: the indirect object that holds it, and the keys
 /// from there to it, each ended by a NUL, which no name holds (none: the
@@ -74,6 +79,10 @@ struct Listing {
     locs: Vec<Loc>,
     /// The objects its content draws or names, and its annotations draw.
     objects: Vec<ObjId>,
+    /// Every `/Pattern` dictionary it uses, its own included.
+    patterns: Vec<Loc>,
+    /// Count every pattern its resources list, painted with or not.
+    listed: bool,
 }
 
 /// Reads what content names, following what it draws.
@@ -81,9 +90,9 @@ struct Scan<'a> {
     doc: &'a Document,
     /// Sorted by `loc`.
     shared: Vec<Shared>,
-    /// When set, only what the redacted page uses is being listed:
-    /// patterns, soft masks and Type 3 fonts, which redaction leaves as
-    /// they are, are not looked into.
+    /// When set, only what the redacted page uses is being listed: soft
+    /// masks and Type 3 fonts, which redaction leaves as they are, are not
+    /// looked into.
     listing: Option<Listing>,
     /// Streams read: the object, the first resources its names resolve
     /// against and the page's.
@@ -245,8 +254,13 @@ impl<'a> Scan<'a> {
             };
             let own = !d.loc.1.is_empty()
                 && (d.loc.0 == page || matches!(self.doc.get(d.loc.0), Ok(Object::Stream(_))));
-            if !own && let Some(listing) = &mut self.listing {
-                add(&mut listing.locs, d.loc);
+            if let Some(listing) = &mut self.listing {
+                if *category == CATEGORIES[4] {
+                    add(&mut listing.patterns, d.loc.clone());
+                }
+                if !own {
+                    add(&mut listing.locs, d.loc);
+                }
             }
         }
     }
@@ -266,8 +280,19 @@ impl<'a> Scan<'a> {
             return;
         }
         let mut drawn: Vec<Vec<u8>> = Vec::new();
+        let mut painted: Vec<Vec<u8>> = Vec::new();
+        let readable = data.is_some();
         if let Some(data) = data {
-            for op in parse(&data) {
+            let ops = parse(&data);
+            let dicts: Vec<&Dict> = scope.iter().map(|a| a.dict).collect();
+            // Only the page's content, at depth 0, starts from the default
+            // graphics state.
+            let unseen = unseen_patterns(self.doc, &ops, &dicts, depth == 0);
+            for (op, unseen) in ops.iter().zip(unseen) {
+                // Selects a pattern nothing paints with.
+                if unseen {
+                    continue;
+                }
                 // `BDC` and `DP` name their list after the tag, `scn` its
                 // pattern after the components.
                 let (category, at) = match op.operator() {
@@ -275,7 +300,9 @@ impl<'a> Scan<'a> {
                     b"BDC" | b"DP" => (CATEGORIES[1], 1),
                     b"Tf" => (CATEGORIES[2], 0),
                     b"sh" => (CATEGORIES[3], 0),
-                    b"scn" | b"SCN" => (CATEGORIES[4], op.operands().len().saturating_sub(1)),
+                    b"sc" | b"scn" | b"SC" | b"SCN" => {
+                        (CATEGORIES[4], op.operands().len().saturating_sub(1))
+                    }
                     b"gs" => (CATEGORIES[5], 0),
                     _ => continue,
                 };
@@ -287,6 +314,8 @@ impl<'a> Scan<'a> {
                 }
                 if category == CATEGORIES[0] {
                     add(&mut drawn, n.as_bytes().to_vec());
+                } else if category == CATEGORIES[4] {
+                    add(&mut painted, n.as_bytes().to_vec());
                 }
             }
         } else {
@@ -301,8 +330,21 @@ impl<'a> Scan<'a> {
                 }
             }
         }
+        // Every pattern in scope may be painted with when the content can't
+        // be read, and counts when all the page holds is being listed.
+        if !readable || self.listing.as_ref().is_some_and(|l| l.listed) {
+            for res in scope {
+                self.need(res, CATEGORIES[4], None);
+                if let Some(patterns) = self.sub(res, CATEGORIES[4]) {
+                    for (n, _) in patterns.dict.iter() {
+                        add(&mut painted, n.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
         for res in scope {
             self.beside(res, page, depth);
+            self.patterns(res, &painted, scope, page, depth);
             let Some(x) = self.sub(res, b"XObject") else {
                 continue;
             };
@@ -312,6 +354,30 @@ impl<'a> Scan<'a> {
                 {
                     self.form(id, s, scope, page, depth.saturating_add(1));
                 }
+            }
+        }
+    }
+
+    /// Read the patterns `names` of `res`: a tiling pattern's content, or
+    /// the graphics state of a shading pattern.
+    fn patterns(
+        &mut self,
+        res: &At<'a>,
+        names: &[Vec<u8>],
+        scope: &[At<'a>],
+        page: Option<&At<'a>>,
+        depth: usize,
+    ) {
+        let Some(patterns) = self.sub(res, CATEGORIES[4]) else {
+            return;
+        };
+        for name in names {
+            if let Some((id, s)) = patterns.dict.get(name).and_then(|p| self.stream(p)) {
+                self.form(id, s, scope, page, depth.saturating_add(1));
+            } else if let Some(shading) = self.sub(&patterns, name)
+                && let Some(state) = self.sub(&shading, b"ExtGState")
+            {
+                self.state(&state, scope, page, depth);
             }
         }
     }
@@ -359,25 +425,14 @@ impl<'a> Scan<'a> {
         self.content(data, &scope, page, depth);
     }
 
-    /// The content `res` holds that isn't drawn by `Do`: tiling patterns,
-    /// soft-mask groups and Type 3 glyphs.
+    /// The content `res` holds that isn't drawn by name: soft-mask groups
+    /// and Type 3 glyphs.
     fn beside(&mut self, res: &At<'a>, page: Option<&At<'a>>, depth: usize) {
         let key = (res.loc.clone(), page.map(|p| p.loc.clone()));
         if self.listing.is_some() || !add(&mut self.sided, key) {
             return;
         }
         let drawer = std::slice::from_ref(res);
-        if let Some(patterns) = self.sub(res, b"Pattern") {
-            for (name, p) in patterns.dict.iter() {
-                if let Some((id, s)) = self.stream(p) {
-                    self.form(id, s, drawer, page, depth.saturating_add(1));
-                } else if let Some(shading) = self.sub(&patterns, name.as_bytes())
-                    && let Some(state) = self.sub(&shading, b"ExtGState")
-                {
-                    self.state(&state, drawer, page, depth);
-                }
-            }
-        }
         if let Some(states) = self.sub(res, b"ExtGState") {
             for (name, _) in states.dict.iter() {
                 if let Some(state) = self.sub(&states, name.as_bytes()) {
@@ -647,10 +702,15 @@ fn keys(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .flat_map(|p| p.split(|b| *b == 0))
 }
 
-/// What page `page` uses, itself or through the forms and appearances it
-/// draws: call it before the page is rewritten, and give the result to
-/// [`prune`] after.
+/// What page `page` holds and uses, itself or through the forms, patterns
+/// and appearances it draws: call it before the page is rewritten, and give
+/// the result to [`prune`] after.
 pub(super) fn used(doc: &Document, page: ObjId) -> Result<Used> {
+    walk(doc, page, true)
+}
+
+/// [`used`]; without `listed`, only the patterns content paints with count.
+fn walk(doc: &Document, page: ObjId, listed: bool) -> Result<Used> {
     let tree = doc.page_tree()?;
     let _op = doc.operation();
     let mut scan = Scan::new(doc);
@@ -658,27 +718,31 @@ pub(super) fn used(doc: &Document, page: ObjId) -> Result<Used> {
         page,
         locs: Vec::new(),
         objects: Vec::new(),
+        patterns: Vec::new(),
+        listed,
     });
     if let Some(p) = tree.pages.iter().find(|p| p.id == page) {
         scan.page(p, &parents(&tree));
     }
-    let (locs, objects) = scan
+    let (locs, objects, patterns) = scan
         .listing
-        .map(|l| (l.locs, l.objects))
+        .map(|l| (l.locs, l.objects, l.patterns))
         .unwrap_or_default();
     Ok(Used {
         page,
         locs,
         objects,
+        patterns,
     })
 }
 
-/// What [`used`] found: the page, the dictionaries and the objects, each
-/// list in order.
+/// What [`used`] found: the page, the shareable dictionaries, the objects
+/// and the `/Pattern` dictionaries, each list in order.
 pub(super) struct Used {
     page: ObjId,
     locs: Vec<Loc>,
     objects: Vec<ObjId>,
+    patterns: Vec<Loc>,
 }
 
 /// Remove the entries that name originals of the redacted page and that no
@@ -688,9 +752,9 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
     let redacted = before.page;
     // The objects the page used and no longer does.
     let mut removed = before.objects;
-    let after = used(doc, redacted)?;
+    let after = walk(doc, redacted, false)?;
     removed.retain(|id| after.objects.binary_search(id).is_err());
-    if removed.is_empty() && before.locs.is_empty() {
+    if removed.is_empty() && before.locs.is_empty() && after.patterns.is_empty() {
         return Ok(());
     }
     let tree = doc.page_tree()?;
@@ -699,7 +763,8 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
         let mut scan = Scan::new(doc);
         let reached = scan.reach(&tree, &removed);
         // A dictionary only the redacted page used has left the file.
-        for loc in before.locs {
+        // The page's new patterns go too when nothing paints with them.
+        for loc in before.locs.into_iter().chain(after.patterns) {
             if !reached.contains_key(&loc.0) {
                 continue;
             }
@@ -722,11 +787,11 @@ pub(super) fn prune(doc: &mut Document, before: Used) -> Result<()> {
         scan.field_fonts();
         let parents = parents(&tree);
         scan.templates(&tree, &parents);
-        // From the page after the redacted one, so redacting page after
-        // page finds the next user of a shared entry at once.
-        let next = tree.pages.iter().position(|p| p.id == redacted);
-        let next = next.map_or(0, |i| i.saturating_add(1));
-        for page in tree.pages.iter().cycle().skip(next).take(tree.pages.len()) {
+        // From the redacted page on: it needs what is its own, and redacting
+        // page after page finds the next user of a shared entry at once.
+        let first = tree.pages.iter().position(|p| p.id == redacted);
+        let first = first.unwrap_or(0);
+        for page in tree.pages.iter().cycle().skip(first).take(tree.pages.len()) {
             // Stop once every entry is needed.
             if scan.failed || scan.shared.iter().all(|s| s.entries.iter().all(|e| e.1)) {
                 break;

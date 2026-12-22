@@ -3434,3 +3434,13 @@ Decided 2026-12-22. Amends D116, D222. D222 cleaned only the dictionaries the re
 - **Tests:** `crates/core/tests/redact.rs`, 8 (all fail without the change).
 - **Size:** core WASM 2,696,154 → 2,702,621 bytes (+6.3 KB).
 - **Not run:** the redaction corpus gate.
+
+## D224 — Redaction: a pattern nothing paints with leaves the file (security)
+Decided 2026-12-22. Amends D116, D222, D223. `/P0 scn` stayed after the path or text it painted was removed, so the tiling pattern, with its text and images, was saved.
+- **Operators:** in rewritten pages and form copies, a pattern colour (`sc`/`scn`/`SC`/`SCN`) that no later painting operator can see is dropped, following q/Q, fill against stroke and `Tr`; `cs /Pattern` stays, since alone it paints nothing.
+- **Painting:** fill, stroke and text by render mode; stencils and inline masks; any form `Do` (conservative).
+- **Entries:** unpainted `/Pattern` entries go from the page's own resources and, as D222/D223, from others. Shading patterns follow the same rule.
+- **Users:** a pattern's content counts as a user only if something paints with it.
+- **Not done:** a soft-mask group painting with a pattern inherited at the `gs`; a tiling pattern with no `/Resources` still keeps the page's fonts and property lists (D217's borrowing rule).
+- **Tests:** `crates/core/tests/redact.rs`, 8 (6 fail without the change).
+- **Size:** core WASM 2,702,621 → 2,708,747 bytes.

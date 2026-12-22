@@ -65,6 +65,7 @@ pub fn redact_line_art(
     let report = line_art_pass(doc, &mut t, rects, &mut removed);
     if report != LineArtRedaction::default() {
         // A removed shading's resource goes too (see `Target::drop_unused`).
+        t.drop_unseen_patterns(doc, true);
         t.prune_resources(doc, removed.spans > 0);
         let used = super::shared::used(doc, page.id)?;
         doc.set_page_ops(page.id, &t.ops)?;

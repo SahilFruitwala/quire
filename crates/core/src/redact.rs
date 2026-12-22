@@ -112,6 +112,16 @@ impl Target {
         walk_ops(doc, &self.ops, Some(&self.res), self.start.clone(), visit);
     }
 
+    /// Drop the operations that select a pattern nothing paints with any
+    /// more: they would keep the pattern, with its text and images, in the
+    /// file (D224). `cs /Pattern` stays; alone it paints nothing. `page` says
+    /// this is a page's content, not a form's.
+    pub(crate) fn drop_unseen_patterns(&mut self, doc: &Document, page: bool) {
+        let unseen = prune::unseen_patterns(doc, &self.ops, &[&self.res], page);
+        let mut unseen = unseen.into_iter();
+        self.ops.retain(|_| unseen.next() != Some(true));
+    }
+
     /// Drop the `/XObject` and `/Shading` resources the stream no longer uses.
     /// A painted or removed image, a copied form and a removed shading would
     /// otherwise stay in the resources, and in the saved file, unredacted.
@@ -293,6 +303,7 @@ pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<Te
         Some((ops, report)) => {
             t.ops = ops;
             // The fonts of text that is gone must go with it (D217).
+            t.drop_unseen_patterns(doc, true);
             t.prune_resources(doc, true);
             let used = shared::used(doc, page.id)?;
             doc.set_page_ops(page.id, &t.ops)?;
