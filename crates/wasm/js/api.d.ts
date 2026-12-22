@@ -473,7 +473,7 @@ export class Pdf implements Disposable {
    */
   flatten(opts?: { fields?: string[]; annotations?: boolean | string[] }): FlattenReport & { annotations: FlattenReport };
   /**
-   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * Place an image (JPEG, PNG, BMP, GIF, TIFF, or WebP with the codecs module) on page `page` (0-based) in `rect`
    * (`[x0, y0, x1, y1]` in displayed-page coordinates, as for `redact`),
    * upright as the page is shown. JPEG data is embedded as is, PNG alpha
    * becomes a soft mask, EXIF orientation is honoured. `fit`: "contain"
@@ -1235,19 +1235,20 @@ export function webCryptoSigner(key: CryptoKey, subtle?: SubtleCrypto): SignOpti
 
 export function version(): string;
 
-/** What `imageInfo` reads from a JPEG or PNG. */
+/** What `imageInfo` reads from an image. */
 export interface ImageInfo {
   /** Width in pixels as drawn: the EXIF orientation is applied. */
   width: number;
   /** Height in pixels as drawn. */
   height: number;
-  format: "jpeg" | "png";
+  format: "jpeg" | "png" | "bmp" | "gif" | "tiff" | "webp";
   /** EXIF orientation, 1–8; 1 when the file states none. */
   orientation: number;
 }
 /**
- * The size of a JPEG or PNG before placing it, read by the code `placeImage`
- * reads it with; pixels are not decoded. Throws `QuireError` for anything else
+ * The size of an image before placing it, read by the code `placeImage`
+ * reads it with. JPEG and PNG headers are read without decoding pixels;
+ * BMP, GIF, TIFF (first page) and WebP (with the codecs module) are decoded. Throws `QuireError` for anything else
  * (`Unsupported`) and for a truncated or broken header.
  */
 export function imageInfo(bytes: Uint8Array | ArrayBuffer): ImageInfo;

@@ -1091,7 +1091,7 @@ export class Pdf {
   }
 
   /**
-   * Place a JPEG or PNG image on page `page` (0-based) in `rect`
+   * Place an image (JPEG, PNG, BMP, GIF, TIFF, or WebP with the codecs module) on page `page` (0-based) in `rect`
    * (`[x0, y0, x1, y1]`, displayed-page coordinates as for `redact`), upright
    * as the page is shown (D53). `opts.fit`: "contain" (default) or "fill";
    * `opts.mode`: "content" (default, drawn into the page) or "annotation"
@@ -2566,16 +2566,18 @@ export function clearCodecs() {
   rawSetWebpCodec(false);
 }
 /**
- * The size of a JPEG or PNG as `placeImage` draws it (D220), read from its
- * header: `{ width, height, format, orientation }`, `width` and `height` in
+ * The size of an image as `placeImage` draws it (D220, D229): a JPEG's or
+ * PNG's header, or the decoded BMP, GIF, TIFF or WebP:
+ * `{ width, height, format, orientation }`, `width` and `height` in
  * pixels with the EXIF orientation applied. Throws `QuireError` for anything
  * else.
  */
 export function imageInfo(bytes) {
   guard();
   const data = toBytes(bytes);
-  const [width, height, png, orientation] = call(() => rawImageInfo(data));
-  return { width, height, format: png ? "png" : "jpeg", orientation };
+  const [width, height, f, orientation] = call(() => rawImageInfo(data));
+  const format = ["jpeg", "png", "bmp", "gif", "tiff", "webp"][f];
+  return { width, height, format, orientation };
 }
 export function looksLikePdf(bytes) { guard(); return rawLooks(toBytes(bytes)); }
 export function detectFormat(bytes) { guard(); return rawDetect(toBytes(bytes)); }

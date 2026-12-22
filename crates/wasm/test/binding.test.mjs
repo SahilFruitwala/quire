@@ -2050,6 +2050,17 @@ test("imageInfo reads a JPEG's or PNG's size as placeImage draws it (D220)", () 
   throwsCode(() => imageInfo("x.png"), "invalid-argument");
 });
 
+test("placeImage and imageInfo take a GIF and a TIFF (D229)", () => {
+  const img = (n) => readFileSync(new URL(`../../core/tests/data/images/${n}`, import.meta.url));
+  for (const [n, format] of [["trans-interlaced.gif", "gif"], ["rgb-lzw.tif", "tiff"]]) {
+    assert.deepEqual(imageInfo(img(n)), { width: 37, height: 23, format, orientation: 1 }, n);
+    using pdf = Pdf.open(corpus("classic.pdf"));
+    const before = pdf.save().length;
+    pdf.placeImage(0, img(n), [10, 10, 47, 33]);
+    assert.ok(pdf.save().length > before, n);
+  }
+});
+
 test("redact drops the structure text and thumbnail of what it removed (D218)", () => {
   const content = "/P <</MCID 0>> BDC BT /F1 20 Tf 10 160 Td (secret) Tj ET EMC /P <</MCID 1>> BDC BT /F1 20 Tf 10 20 Td (public) Tj ET EMC";
   const input = buildPdf([

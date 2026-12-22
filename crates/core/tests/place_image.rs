@@ -4,7 +4,8 @@
     clippy::unwrap_used,
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::panic
 )]
 
 use quire_pdf::content::Op;
@@ -171,4 +172,109 @@ fn a_hidden_layer_left_open_by_the_page_does_not_hide_the_image() {
     )
     .unwrap();
     assert_in_box(&reopen(&doc));
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/data/images/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// The RGB pixel at displayed (x, y), 72 dpi.
+fn px(doc: &Document, x: usize, y: usize) -> [u8; 3] {
+    let p = doc.render_page(0, &RenderOptions::default()).unwrap();
+    let at = y * p.stride + x * 4;
+    [p.data[at], p.data[at + 1], p.data[at + 2]]
+}
+
+/// Each image dictionary drawn on page 0 (after a strict reopen).
+fn placed_images(doc: &Document) -> Vec<quire_pdf::Dict> {
+    let page = doc.page_tree().unwrap().pages[0].clone();
+    let res = doc.resolve(page.dict.get(b"Resources").unwrap()).unwrap();
+    let xo = doc
+        .resolve(res.as_dict().unwrap().get(b"XObject").unwrap())
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone();
+    xo.iter()
+        .map(|(_, v)| match doc.resolve(v).unwrap() {
+            Object::Stream(s) => s.dict.clone(),
+            _ => panic!("not a stream"),
+        })
+        .collect()
+}
+
+fn close(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 8)
+}
+
+#[test]
+fn gif_with_transparency_and_tiff_are_placed() {
+    // D229: the formats `images_to_pdf` reads, written as Flate. Both
+    // fixtures are 37 × 23; drawn 1 pt per pixel at the page's top left.
+    let mut doc = blank();
+    let at = |x: f64| Rect::new(x, 0.0, x + 37.0, 23.0);
+    let opts = ImageStamp {
+        fit: ImageFit::Fill,
+        ..ImageStamp::default()
+    };
+    doc.place_image(0, &fixture("trans-interlaced.gif"), at(0.0), &opts)
+        .unwrap();
+    doc.place_image(0, &fixture("rgb-lzw.tif"), at(100.0), &opts)
+        .unwrap();
+    let doc = reopen(&doc);
+    let dicts = placed_images(&doc);
+    assert_eq!(dicts.len(), 2);
+    for d in &dicts {
+        assert_eq!(
+            d.get(b"Filter"),
+            Some(&Object::Name(quire_pdf::Name::from("FlateDecode")))
+        );
+    }
+    assert_eq!(
+        dicts.iter().filter(|d| d.get(b"SMask").is_some()).count(),
+        1
+    );
+    // GIF: an opaque corner pixel, and a transparent one showing the page.
+    assert!(close(px(&doc, 0, 0), [28, 6, 2]), "{:?}", px(&doc, 0, 0));
+    assert!(
+        close(px(&doc, 25, 14), [255, 255, 255]),
+        "{:?}",
+        px(&doc, 25, 14)
+    );
+    // TIFF: its middle pixel.
+    assert!(
+        close(px(&doc, 118, 11), [127, 127, 198]),
+        "{:?}",
+        px(&doc, 118, 11)
+    );
+}
+
+#[test]
+fn image_info_reads_what_place_image_places() {
+    use quire_pdf::{ImageFormat, image_info};
+    for (f, format) in [
+        ("trans-interlaced.gif", ImageFormat::Gif),
+        ("rgb-lzw.tif", ImageFormat::Tiff),
+        ("multi.tif", ImageFormat::Tiff),
+        ("rgb24.bmp", ImageFormat::Bmp),
+        ("lossless.webp", ImageFormat::Webp),
+    ] {
+        let i = image_info(&fixture(f)).unwrap();
+        assert_eq!((i.format, i.orientation), (format, 1), "{f}");
+        let mut doc = blank();
+        doc.place_image(
+            0,
+            &fixture(f),
+            Rect::new(0.0, 0.0, 300.0, 200.0),
+            &ImageStamp::default(),
+        )
+        .unwrap();
+        let d = &placed_images(&reopen(&doc))[0];
+        let n = |k: &[u8]| d.get(k).and_then(Object::as_integer).unwrap() as u32;
+        assert_eq!((i.width, i.height), (n(b"Width"), n(b"Height")), "{f}");
+    }
 }
