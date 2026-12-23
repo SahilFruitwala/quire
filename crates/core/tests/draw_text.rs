@@ -9,8 +9,8 @@
 )]
 
 use quire_pdf::{
-    Dict, Document, DrawFont, DrawTextOptions, ErrorKind, Object, OpenOptions, Rect, RenderOptions,
-    SaveOptions, TextAlign, TextOptions,
+    Dict, Document, DrawFont, DrawTextOptions, ErrorKind, Name, Object, OpenOptions, Rect,
+    RenderOptions, SaveOptions, Stream, StreamData, TextAlign, TextOptions,
 };
 
 fn font(name: &str) -> Vec<u8> {
@@ -511,4 +511,52 @@ fn a_cm_left_open_by_the_page_does_not_move_the_text() {
     let doc = reopen(&doc, false);
     assert!(dark(&doc, Rect::new(10.0, 10.0, 120.0, 60.0)) > 200);
     assert_eq!(dark(&doc, Rect::new(0.0, 60.0, 300.0, 200.0)), 0);
+}
+
+#[test]
+fn the_page_keeps_its_content_stream() {
+    let mut doc = blank();
+    let body = quire_pdf::flate::deflate_zlib(b"0 0 10 10 re f");
+    let mut dict = Dict::new();
+    dict.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("FlateDecode")),
+    );
+    let original = doc
+        .add(Object::Stream(Box::new(Stream {
+            dict,
+            data: StreamData::Owned {
+                bytes: body.clone(),
+                encoded: true,
+            },
+        })))
+        .unwrap();
+    let page = doc.pages().unwrap()[0].clone();
+    let mut pd = page.dict.clone();
+    pd.insert(Name::from("Contents"), Object::Ref(original));
+    doc.set(page.id, Object::Dict(pd));
+    doc.draw_text(
+        0,
+        "Hello",
+        Rect::new(10.0, 10.0, 290.0, 60.0),
+        &DrawTextOptions::default(),
+    )
+    .unwrap();
+
+    // The same object, and after a save the same encoded bytes.
+    for (doc, same_ids) in [(&doc, true), (&reopen(&doc, false), false)] {
+        let page = doc.pages().unwrap()[0].clone();
+        let Some(Object::Array(contents)) = page.dict.get(b"Contents") else {
+            panic!("{:?}", page.dict.get(b"Contents"));
+        };
+        assert_eq!(contents.len(), 3);
+        if same_ids {
+            assert_eq!(contents[1], Object::Ref(original));
+        }
+        let Ok(Object::Stream(s)) = doc.resolve(&contents[1]) else {
+            panic!("not a stream");
+        };
+        assert_eq!(doc.raw(s).unwrap(), body);
+        assert_eq!(text(doc).trim(), "Hello");
+    }
 }

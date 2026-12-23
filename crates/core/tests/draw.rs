@@ -11,8 +11,9 @@
 )]
 
 use quire_pdf::{
-    Color, Document, DrawFont, DrawMode, Drawing, ErrorKind, FillRule, ImageFit, Object,
-    OpenOptions, Pixmap, Rect, RenderOptions, SaveOptions, TextOptions,
+    AnnotFlatten, Color, Dict, Document, DrawFont, DrawMode, Drawing, ErrorKind, FillRule,
+    FlattenOptions, ImageFit, ImageStamp, Name, ObjId, Object, OpenOptions, Pixmap, Rect,
+    RenderOptions, SaveOptions, StampMode, Stream, StreamData, TextOptions,
 };
 
 fn font(name: &str) -> Vec<u8> {
@@ -452,4 +453,342 @@ fn bad_drawings_are_refused() {
         );
     }
     assert!(blank().draw(1, &Drawing::new(), DrawMode::Append).is_err());
+}
+
+fn stream(dict: Dict, bytes: Vec<u8>, encoded: bool) -> Object {
+    Object::Stream(Box::new(Stream {
+        dict,
+        data: StreamData::Owned { bytes, encoded },
+    }))
+}
+
+fn add_stream(doc: &mut Document, body: &str) -> ObjId {
+    doc.add(stream(Dict::new(), body.into(), false)).unwrap()
+}
+
+fn set_contents(doc: &mut Document, index: usize, contents: Object) {
+    let page = doc.pages().unwrap()[index].id;
+    let mut dict = doc.get(page).unwrap().as_dict().unwrap().clone();
+    dict.insert(Name::from("Contents"), contents);
+    doc.set(page, Object::Dict(dict));
+}
+
+/// The references in the `/Contents` array of page `index`.
+fn content_ids(doc: &Document, index: usize) -> Vec<ObjId> {
+    let page = doc.pages().unwrap()[index].clone();
+    let Some(Object::Array(a)) = page.dict.get(b"Contents") else {
+        panic!("{:?}", page.dict.get(b"Contents"));
+    };
+    a.iter().map(|o| o.as_ref_id().unwrap()).collect()
+}
+
+fn raw(doc: &Document, id: ObjId) -> Vec<u8> {
+    let Ok(Object::Stream(s)) = doc.get(id) else {
+        panic!("{id:?} is not a stream");
+    };
+    doc.raw(s).unwrap().to_vec()
+}
+
+/// A red 50 × 50 square at (100, 100).
+fn red_square() -> Drawing {
+    let mut d = Drawing::new();
+    d.fill_color(RED)
+        .rect(100.0, 100.0, 50.0, 50.0)
+        .fill(FillRule::NonZero);
+    d
+}
+
+/// The red square is where it was asked for, and not around it.
+fn assert_red_square(px: &Pixmap) {
+    for (x, y) in [(102, 102), (125, 125), (147, 147)] {
+        assert!(near(at(px, x, y), [255, 0, 0]), "{x},{y}");
+    }
+    for (x, y) in [(97, 125), (153, 125), (125, 97), (125, 153)] {
+        assert!(near(at(px, x, y), WHITE), "{x},{y}");
+    }
+}
+
+#[test]
+fn append_keeps_the_original_content_stream() {
+    let mut doc = blank();
+    let packed = quire_pdf::flate::deflate_zlib(b"0 0 1 rg 0 0 40 40 re f");
+    let mut dict = Dict::new();
+    dict.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("FlateDecode")),
+    );
+    let original = doc.add(stream(dict, packed.clone(), true)).unwrap();
+    set_contents(&mut doc, 0, Object::Ref(original));
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+
+    let ids = content_ids(&doc, 0);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1], original);
+    assert_eq!(raw(&doc, original), packed);
+    // A save copies it, still encoded.
+    let saved = reopen(&doc);
+    let ids = content_ids(&saved, 0);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(raw(&saved, ids[1]), packed);
+    let px = render(&saved);
+    assert_red_square(&px);
+    assert!(near(at(&px, 20, 180), [0, 0, 255]));
+}
+
+#[test]
+fn split_content_is_kept_in_order_and_closed() {
+    let mut doc = blank();
+    // A bare cm, an unbalanced q and an open text object, one per stream.
+    let parts = [
+        "0.5 0 0 0.5 0 0 cm 0 0 1 rg 0 0 40 40 re f",
+        "q 1 0 0 1 40 40 cm",
+        "BT",
+    ]
+    .map(|body| add_stream(&mut doc, body));
+    set_contents(&mut doc, 0, Object::Array(parts.map(Object::Ref).to_vec()));
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    let ids = content_ids(&doc, 0);
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids[1..4], parts);
+    let px = render(&reopen(&doc));
+    assert_red_square(&px);
+    assert!(near(at(&px, 10, 190), [0, 0, 255]));
+}
+
+#[test]
+fn content_that_would_take_in_the_drawing_is_rewritten() {
+    for body in [
+        // An unterminated string, also after a Q of the content's own.
+        "0 0 1 rg (abc",
+        "q Q (abc",
+        "0 0 1 rg <41",
+        "0 0 1 rg [1 2",
+        "<< /A 1",
+        "BI /W 1 /H 1 /CS /G /BPC 8 ID x",
+        // Operands left over.
+        "0.5 0 0 0.5 0 0 cm 5 5",
+    ] {
+        let mut doc = with_content(body, "");
+        doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+        let page = doc.pages().unwrap()[0].clone();
+        assert!(
+            matches!(page.dict.get(b"Contents"), Some(Object::Ref(_))),
+            "{body}"
+        );
+        assert_red_square(&render(&reopen(&doc)));
+    }
+}
+
+#[test]
+fn a_shared_contents_array_is_not_changed() {
+    let mut doc = blank();
+    doc.insert_blank_page(1, Some((300.0, 200.0))).unwrap();
+    let square = add_stream(&mut doc, "0 0 1 rg 0 0 40 40 re f");
+    let array = Object::Array(vec![Object::Ref(square)]);
+    let shared = doc.add(array.clone()).unwrap();
+    set_contents(&mut doc, 0, Object::Ref(shared));
+    set_contents(&mut doc, 1, Object::Ref(shared));
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+
+    assert_eq!(content_ids(&doc, 0)[1], square);
+    assert_eq!(doc.get(shared).unwrap(), &array);
+    let pages = doc.pages().unwrap();
+    assert_eq!(pages[1].dict.get(b"Contents"), Some(&Object::Ref(shared)));
+    assert_eq!(raw(&doc, square), b"0 0 1 rg 0 0 40 40 re f");
+    let saved = reopen(&doc);
+    assert_red_square(&render(&saved));
+    let other = saved.render_page(1, &RenderOptions::default()).unwrap();
+    assert!(near(at(&other, 125, 125), WHITE));
+    assert!(near(at(&other, 20, 180), [0, 0, 255]));
+}
+
+#[test]
+fn drawing_twice_shows_both() {
+    let mut doc = with_content("0 0 1 rg 0 0 40 40 re f", "");
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    let mut d = Drawing::new();
+    d.fill_color(Color::Gray(0.0))
+        .rect(200.0, 20.0, 30.0, 30.0)
+        .fill(FillRule::NonZero);
+    doc.draw(0, &d, DrawMode::Append).unwrap();
+    let px = render(&reopen(&doc));
+    assert_red_square(&px);
+    assert!(near(at(&px, 215, 35), [0, 0, 0]));
+    assert!(near(at(&px, 20, 180), [0, 0, 255]));
+}
+
+#[test]
+fn redacting_after_drawing_removes_the_text_from_the_saved_file() {
+    let mut doc = with_content(
+        "BT /F1 12 Tf 20 180 Td (SECRETWORD) Tj ET",
+        "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+    );
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    // The text is still in the page's own stream, unencoded.
+    assert!(raw(&doc, content_ids(&doc, 0)[1]).ends_with(b"(SECRETWORD) Tj ET"));
+    let secret = |b: &[u8]| b.windows(10).any(|w| w == b"SECRETWORD");
+    assert!(secret(&doc.save(&SaveOptions::default()).unwrap()));
+    doc.redact(0, &[Rect::new(0.0, 5.0, 200.0, 30.0)]).unwrap();
+
+    let bytes = doc.save(&SaveOptions::default()).unwrap();
+    assert!(!secret(&bytes));
+    let saved = Document::open(bytes, OpenOptions::default()).unwrap();
+    for id in saved.object_ids() {
+        if let Ok(Object::Stream(s)) = saved.get(id) {
+            assert!(!secret(&saved.decoded(s).unwrap()), "{id:?}");
+        }
+    }
+    assert_red_square(&render(&saved));
+}
+
+#[test]
+fn flattening_after_drawing_keeps_both() {
+    let mut doc = with_content("0 g 0 0 10 10 re f", "");
+    let mut stamp = ImageStamp {
+        fit: ImageFit::Fill,
+        ..ImageStamp::default()
+    };
+    let image = png(4, 4);
+    doc.place_image(0, &image, Rect::new(20.0, 20.0, 60.0, 60.0), &stamp)
+        .unwrap();
+    doc.place_image(0, &image, Rect::new(100.0, 20.0, 140.0, 60.0), &stamp)
+        .unwrap();
+    stamp.mode = StampMode::Annotation;
+    doc.place_image(0, &image, Rect::new(180.0, 20.0, 220.0, 60.0), &stamp)
+        .unwrap();
+    let mut opts = FlattenOptions::default();
+    opts.annotations = AnnotFlatten::All;
+    doc.flatten_with(&opts).unwrap();
+    // The flatten joins the drawing's wrap rather than wrapping again.
+    assert_eq!(content_ids(&doc, 0).len(), 3);
+    let px = render(&reopen(&doc));
+    for x in [40, 120, 200] {
+        assert!(near(at(&px, x - 10, 40), [255, 0, 0]), "{x}");
+        assert!(near(at(&px, x + 10, 40), [0, 0, 255]), "{x}");
+    }
+    assert!(near(at(&px, 80, 40), WHITE));
+    assert!(near(at(&px, 40, 100), WHITE));
+}
+
+#[test]
+fn a_refused_append_leaves_the_page_as_it_was() {
+    // A page object that is a stream: its dictionary reads as a page.
+    let mut doc = with_content("0 0 10 10 re f", "");
+    let page = doc.pages().unwrap()[0].clone();
+    doc.set(page.id, stream(page.dict.clone(), Vec::new(), false));
+    let objects = doc.object_ids().len();
+    let e = doc.draw(0, &red_square(), DrawMode::Append).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidArgument);
+    assert!(
+        e.to_string().contains("page object is not a dictionary"),
+        "{e}"
+    );
+    assert!(matches!(doc.get(page.id), Ok(Object::Stream(_))));
+    assert_eq!(doc.object_ids().len(), objects);
+
+    // Content that can't be decoded.
+    let mut doc = blank();
+    let mut dict = Dict::new();
+    dict.insert(Name::from("Filter"), Object::Name(Name::from("NoSuch")));
+    let bad = doc.add(stream(dict, b"x".to_vec(), true)).unwrap();
+    set_contents(&mut doc, 0, Object::Ref(bad));
+    assert!(doc.draw(0, &red_square(), DrawMode::Append).is_err());
+    let page = doc.pages().unwrap()[0].clone();
+    assert_eq!(page.dict.get(b"Contents"), Some(&Object::Ref(bad)));
+}
+
+#[test]
+fn many_draws_on_a_page_share_one_stream() {
+    let mut doc = blank();
+    let packed = quire_pdf::flate::deflate_zlib(b"0 0 1 rg 0 0 40 40 re f");
+    let mut dict = Dict::new();
+    dict.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("FlateDecode")),
+    );
+    let original = doc.add(stream(dict, packed.clone(), true)).unwrap();
+    set_contents(&mut doc, 0, Object::Ref(original));
+    // Black 8 × 8 squares, ten to a row.
+    let corner = |i: u32| (10 + 20 * (i % 10), 10 + 20 * (i / 10));
+    for i in 0..20 {
+        let (x, y) = corner(i);
+        let mut d = Drawing::new();
+        d.fill_color(Color::Gray(0.0))
+            .rect(f64::from(x), f64::from(y), 8.0, 8.0)
+            .fill(FillRule::NonZero);
+        doc.draw(0, &d, DrawMode::Append).unwrap();
+    }
+    let ids = content_ids(&doc, 0);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1], original);
+    assert_eq!(raw(&doc, original), packed);
+    let saved = reopen(&doc);
+    let ids = content_ids(&saved, 0);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(raw(&saved, ids[1]), packed);
+    let px = render(&saved);
+    for i in 0..20 {
+        let (x, y) = corner(i);
+        assert!(near(at(&px, x + 4, y + 4), [0, 0, 0]), "square {i}");
+        assert!(near(at(&px, x + 14, y + 4), WHITE), "after square {i}");
+    }
+    assert!(near(at(&px, 20, 180), [0, 0, 255]));
+}
+
+#[test]
+fn balanced_content_is_not_wrapped() {
+    let mut doc = with_content("q 0.5 0 0 0.5 0 0 cm 0 0 1 rg 0 0 40 40 re f Q", "");
+    let original = ObjId::new(4, 0);
+    let before = raw(&doc, original);
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    let ids = content_ids(&doc, 0);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], original);
+    assert_eq!(raw(&doc, original), before);
+    let px = render(&reopen(&doc));
+    assert_red_square(&px);
+    assert!(near(at(&px, 10, 190), [0, 0, 255]));
+}
+
+#[test]
+fn content_that_changes_the_state_is_wrapped() {
+    for body in [
+        "q Q 0.5 0 0 0.5 0 0 cm",
+        "Q q Q",
+        "q BT Q",
+        "/OC /X BDC q Q",
+    ] {
+        let mut doc = with_content(body, "");
+        doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+        let ids = content_ids(&doc, 0);
+        assert_eq!(ids.len(), 3, "{body}");
+        assert_eq!(raw(&doc, ids[0]), b"q\n", "{body}");
+        assert_red_square(&render(&reopen(&doc)));
+    }
+}
+
+#[test]
+fn a_stream_shared_by_two_pages_is_not_added_to() {
+    let mut doc = blank();
+    doc.insert_blank_page(1, Some((300.0, 200.0))).unwrap();
+    // Balanced and not saved yet, so a draw merges it with its own.
+    let body = "q 0 0 1 rg 0 0 40 40 re f Q";
+    let square = add_stream(&mut doc, body);
+    set_contents(&mut doc, 0, Object::Ref(square));
+    set_contents(&mut doc, 1, Object::Ref(square));
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+
+    let ids = content_ids(&doc, 0);
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], square);
+    assert_eq!(raw(&doc, square), body.as_bytes());
+    let pages = doc.pages().unwrap();
+    assert_eq!(pages[1].dict.get(b"Contents"), Some(&Object::Ref(square)));
+    let saved = reopen(&doc);
+    let px = render(&saved);
+    assert_red_square(&px);
+    assert!(near(at(&px, 20, 180), [0, 0, 255]));
+    let other = saved.render_page(1, &RenderOptions::default()).unwrap();
+    assert!(near(at(&other, 125, 125), WHITE));
+    assert!(near(at(&other, 20, 180), [0, 0, 255]));
 }
