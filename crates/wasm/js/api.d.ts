@@ -541,7 +541,9 @@ export class Pdf implements Disposable {
    * are removed from the page and from the form XObjects it draws (as
    * copies); annotations, links and widgets touching them are removed
    * with their fields; then a box is drawn over each rect (`fill`, default
-   * black; `null` for none). Images that can't be decoded are removed
+   * black; `null` for none). Line art goes whole: a filled path when its
+   * bounds touch a rect, a path that is only stroked when one of its
+   * segments does. Images that can't be decoded are removed
    * whole. That includes JBIG2 and JPEG 2000 images unless the codecs were
    * registered (`registerCodecs`) before this document was opened.
    */

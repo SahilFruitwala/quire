@@ -1568,6 +1568,25 @@ test("redact removes text under display rects and reports it", () => {
   assert.equal(none.annotations, 0);
 });
 
+test("redact keeps a stroked frame whose lines miss the box (D242)", () => {
+  const content = "1 0 0 RG 4 w 10 10 380 480 re S";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 400 500]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+  ]);
+  // A pixel on the frame's left side.
+  const side = (pdf) => Array.from(pdf.renderPage(0).data.subarray((250 * 400 + 10) * 4, (250 * 400 + 10) * 4 + 3));
+  using pdf = Pdf.open(input);
+  const r = pdf.redact(0, [[100, 200, 200, 220]], { fill: [0, 0, 0] });
+  assert.equal(r.lineArt.paths, 0);
+  assert.deepEqual(side(pdf), [255, 0, 0]);
+  using crossing = Pdf.open(input);
+  assert.equal(crossing.redact(0, [[0, 200, 50, 220]], { fill: null }).lineArt.paths, 1);
+  assert.deepEqual(side(crossing), [255, 255, 255]);
+});
+
 test("placeImage draws an image into the page, or as a stamp annotation", () => {
   using pdf = Pdf.open(corpus("classic.pdf"));
   const img = png(4, 3);
