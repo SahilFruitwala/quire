@@ -33,9 +33,8 @@ pub struct SaveOptions {
     /// Lower is faster with larger output; default 6.
     pub compress_level: u8,
     /// With `compress`: recompress streams that are already Flate-encoded
-    /// (D22). True by default. False keeps them byte for byte, as MuPDF
-    /// does: much faster on files with weakly compressed images, but
-    /// larger output (D93).
+    /// (D22). True by default. False keeps them byte for byte: much faster
+    /// on files with weakly compressed images, but larger output (D93).
     pub recompress_flate: bool,
     /// Lossy image recompression (D23): downsample images drawn above
     /// `max_dpi` and re-encode them as JPEG. `None` (the default) never

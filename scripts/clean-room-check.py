@@ -82,7 +82,7 @@ WEAK = re.compile(r"mupdf", re.I)
 # licence gate). Strong patterns still fire there except for the allowances
 # below; weak mentions are only counted.
 PROSE = ("docs/", "site/", "README.md", "THIRD_PARTY_NOTICES", "deny.toml",
-         ".github/", "CHANGELOG")
+         ".github/", "CHANGELOG", "AGENTS.md", "CONTRIBUTING.md")
 # Files that must name MuPDF/AGPL to do their job; skipped for STRONG.
 POLICY_FILES = {"docs/CLEAN_ROOM.md", "docs/DECISIONS.md", "docs/GLOSSARY.md",
                 "docs/GUIDE.md", "deny.toml", "scripts/clean-room-check.py",
@@ -102,7 +102,8 @@ ARTEFACT_MARKERS = [
     (re.compile(rb"\bpdf_(?:obj|dict|array|new|load|keep|drop|resolve|lookup)_[a-z0-9_]+"), "pdf_ C symbol"),
     (re.compile(rb"Artifex", re.I), "Artifex string"),
     (re.compile(rb"MuPDF|mupdf", re.I), "mupdf string"),
-    (re.compile(rb"GNU Affero|AGPL", re.I), "AGPL text"),
+    # Bare "agpl" in mixed case turns up by chance in compressed data.
+    (re.compile(rb"(?i:GNU Affero)|\bAGPL\b|(?i:agpl-?v?3)"), "AGPL text"),
     (re.compile(rb"mutool|PyMuPDF"), "mutool/PyMuPDF"),
 ]
 ARTEFACT_GLOBS = ["*.wasm", "*.tgz", "*.whl", "*.so", "*.dylib", "*.dll", "*.a", "*.rlib",
@@ -498,6 +499,29 @@ def self_test() -> int:
         print(f"  self-test {'ok  ' if hit else 'MISS'} fingerprint catches a renamed copy")
         print(f"  self-test {'ok  ' if clean else 'MISS'} fingerprint ignores unrelated code")
         ok &= hit and clean
+        # Rule files may name MuPDF and AGPL but not hold API names; random bytes are not a licence.
+        # A tree of its own, so these fixtures cannot satisfy the checks above.
+        pol = root / "policy"
+        pol.mkdir()
+        (pol / "AGENTS.md").write_text("Never read MuPDF or any AGPL source.\nfz_new_context\n")
+        (pol / "upper.wasm").write_bytes(b"\0asm\0AGPL-3.0\0")
+        (pol / "lower.wasm").write_bytes(b"\0asm\0agpl-3.0\0")
+        (pol / "random.wasm").write_bytes(b"\0asm\x01agPl\x02")
+        rep3 = Report()
+        with contextlib.redirect_stdout(io.StringIO()):
+            check_source(pol, rep3, False)
+            check_artefacts(pol, rep3, [])
+        def failed(s: str) -> bool:
+            return any(s in m for m in rep3.fail)
+        for k, v in {
+            "fz_ API name fails in AGENTS.md": failed("AGENTS.md:2: fz_ API name"),
+            "rule sentence passes in AGENTS.md": not failed("AGENTS.md:1:"),
+            "AGPL-3.0 fails in an artefact": failed("upper.wasm: AGPL text"),
+            "agpl-3.0 fails in an artefact": failed("lower.wasm: AGPL text"),
+            "stray agPl passes in an artefact": not failed("random.wasm"),
+        }.items():
+            print(f"  self-test {'ok  ' if v else 'MISS'} {k}")
+            ok &= v
     print("self-test", "passed" if ok else "FAILED")
     return 0 if ok else 1
 
