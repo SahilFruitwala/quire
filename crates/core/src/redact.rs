@@ -14,7 +14,8 @@
 //! that can't be decoded is removed whole.
 //!
 //! Line art (#97) is in [`line_art`]: paths and shadings whose bounds
-//! touch a rect are removed.
+//! touch a rect are removed, or for a path that is only stroked, one of
+//! whose segments does (D242).
 //!
 //! Resources dictionaries elsewhere in the file that still name what was
 //! removed lose those entries, unless content that remains needs them

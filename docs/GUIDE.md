@@ -444,7 +444,7 @@ Coordinates are displayed-page points, like `placeImage` and `drawText`: origin 
 
 ### Redact
 
-Redaction removes the underlying content, not just covers it: text, image pixels and line art under each rect are stripped from the page and from the form XObjects it draws, and annotations, links and widgets touching the rect are removed.
+Redaction removes the underlying content, not just covers it: text, image pixels and line art under each rect are stripped from the page and from the form XObjects it draws, and annotations, links and widgets touching the rect are removed. Line art goes whole: a filled path when its bounds touch the rect, a path that is only stroked when the bounds of one of its segments do, so a frame or border around the rect stays.
 
 ```js
 const report = pdf.redact(0, [[72, 100, 300, 130]], { fill: [0, 0, 0] }); // fill: null for no box
@@ -822,7 +822,7 @@ The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPe
 - **Many pages to render:** `RenderPool` keeps workers up, each with the document open, and renders pages side by side (see [Render](#render)).
 - **Large outputs:** `saveTo` streams into a sink instead of holding the file twice.
 - **Browsers:** run Quire in a Web Worker so the UI thread stays responsive; each worker needs its own `init()` and its own `registerFonts()`.
-- **Binary size** is under 2.6 MiB. Fonts are separate packages loaded only when you render.
+- **Binary size** is about 2.6 MiB. Fonts are separate packages loaded only when you render.
 
 ## Gotchas
 

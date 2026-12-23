@@ -2757,3 +2757,47 @@ fn a_one_component_soft_mask_is_still_painted() {
         assert_eq!(r, (1, 0), "{dict}");
     }
 }
+
+/// A red frame on the page, and one drawn by a form through its `/Matrix`
+/// (page user space 110..290, width 4).
+fn framed(in_form: bool) -> Vec<u8> {
+    let mut p = Pdf::new();
+    if !in_form {
+        let page = p.page("", "1 0 0 RG 4 w 110 110 180 180 re S");
+        return p.finish(&[page]);
+    }
+    let form = p.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [2 0 0 2 100 100]",
+        b"1 0 0 RG 2 w 5 5 90 90 re S",
+    );
+    let page = p.page(&format!("/XObject << /Fm {form} 0 R >>"), "/Fm Do");
+    p.finish(&[page])
+}
+
+#[test]
+fn a_stroked_frame_is_removed_only_where_a_line_is_under_the_box() {
+    // A pixel on the frame's right side.
+    let side = Rect::new(290.0, 200.0, 291.0, 201.0);
+    let red = [255, 0, 0, 255];
+    for in_form in [false, true] {
+        let mut doc = open(framed(in_form));
+        assert_eq!(pixels(&doc, 0, side), red, "{in_form}");
+        let r = doc
+            .redact(0, &[Rect::new(150.0, 180.0, 250.0, 220.0)])
+            .unwrap();
+        assert_eq!(r.line_art.paths, 0, "{in_form}");
+        let doc = open(save(&doc));
+        assert_eq!(pixels(&doc, 0, side), red, "{in_form}");
+
+        // Across the left side: the frame goes whole, from the file too.
+        let mut doc = open(framed(in_form));
+        let r = doc
+            .redact(0, &[Rect::new(100.0, 180.0, 130.0, 220.0)])
+            .unwrap();
+        assert_eq!(r.line_art.paths, 1, "{in_form}");
+        let doc = open(save(&doc));
+        assert_eq!(pixels(&doc, 0, side), [255; 4], "{in_form}");
+        let all = everything(&doc);
+        assert!(!all.contains("180 180 re") && !all.contains("90 90 re"));
+    }
+}
