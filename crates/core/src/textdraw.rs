@@ -20,9 +20,10 @@
 
 use std::sync::Arc;
 
-use crate::content::{Op, Rect, closers};
+use crate::content::{Op, Rect, closers, parse, write};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
+use crate::flatten::owned_stream;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::redact::DisplayFrame;
 use crate::std14::{FONTS, NONE, Std14, WIN_ANSI};
@@ -452,6 +453,26 @@ pub(crate) fn key_for(d: &mut Dict, prefix: &str, obj: Object) -> Name {
     }
 }
 
+/// Whether content `ops` leaves the graphics state as it found it: all
+/// that changes it is inside `q … Q`, and nothing is left open. False for
+/// no content.
+fn leaves_initial_state(ops: &[Op]) -> bool {
+    let mut depth = 0_usize;
+    for op in ops {
+        match op.operator() {
+            b"q" => depth = depth.saturating_add(1),
+            b"Q" => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
+            _ if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    !ops.is_empty() && closers(ops).is_empty()
+}
+
 impl Document {
     /// Embed a TrueType font (`.ttf`, or a TrueType-flavoured `.otf`; in a
     /// collection, member `index`) for [`Document::draw_text`]. Only the
@@ -721,30 +742,94 @@ impl Document {
         Ok(bytes)
     }
 
-    /// Append `ops` to page `page`'s content with resources `res`. The old
-    /// content goes in `q … Q` first: a `cm` or clip it sets outside any
+    /// Append `ops`, which must be balanced, to page `page`'s content with
+    /// resources `res`. Unless the old content leaves the initial graphics
+    /// state, it goes in `q … Q` first: a `cm` or clip it sets outside any
     /// `q` (Google Docs, pdfkit) must not move or hide what is added.
+    ///
+    /// The page's content streams are kept as they are (D239), so a save
+    /// copies them. Content that ends inside a token, or with operands left
+    /// over, would take in what follows, so it is rewritten as one stream.
     pub(crate) fn append_page_ops(
         &mut self,
         page: &crate::pagetree::Page,
         ops: Vec<Op>,
         res: Dict,
     ) -> Result<()> {
-        let old = self.page_ops(page)?;
-        let close = closers(&old);
-        let mut all = Vec::with_capacity(
-            old.len()
-                .saturating_add(close.len())
-                .saturating_add(ops.len())
-                .saturating_add(2),
-        );
-        all.push(Op::new(b"q", vec![]));
-        all.extend(old);
-        all.extend(close);
-        all.push(Op::new(b"Q", vec![]));
-        all.extend(ops);
-        self.set_page_ops(page.id, &all)?;
+        // A `Q` added after the content reads back as itself only when the
+        // content ends cleanly.
+        let mut content = self.page_content(page)?;
+        let len = content.len();
+        content.extend_from_slice(b"\nQ");
+        let mut old = parse(&content);
+        let clean = old
+            .pop_if(|op| op.operator() == b"Q" && op.operands().is_empty())
+            .is_some();
+        let kept = if clean {
+            self.content_streams(&page.dict)?
+        } else {
+            content.truncate(len);
+            old = parse(&content);
+            Vec::new()
+        };
+        // A direct stream (only `set` can make one) can't go in the array.
+        let keep = !kept.is_empty() && kept.iter().all(|c| c.as_ref_id().is_some());
+        let wrap = !(keep && leaves_initial_state(&old));
+        let mut tail = Vec::new();
+        if wrap {
+            tail = closers(&old);
+            tail.push(Op::new(b"Q", vec![]));
+        }
+        tail.extend(ops);
+        if keep {
+            self.add_page_content(page.id, kept, wrap, &tail)?;
+        } else {
+            let mut all = vec![Op::new(b"q", vec![])];
+            all.extend(old);
+            all.extend(tail);
+            self.set_page_ops(page.id, &all)?;
+        }
         crate::redact::set_resources(self, page.id, res)
+    }
+
+    /// Give page `page` a `/Contents` array of its own: the streams `kept`
+    /// and then `ops`, with a new `q` stream before them when `wrap`.
+    fn add_page_content(
+        &mut self,
+        page: ObjId,
+        mut kept: Vec<Object>,
+        wrap: bool,
+        ops: &[Op],
+    ) -> Result<()> {
+        // Checked before anything is added, as `set_page_ops` does.
+        let Object::Dict(dict) = self.get(page)? else {
+            return Err(bad("page object is not a dictionary"));
+        };
+        let mut dict = dict.clone();
+        let mut bytes = Vec::new();
+        if wrap {
+            kept.insert(0, Object::Ref(self.add(owned_stream(b"q\n".to_vec()))?));
+        } else if let Some(last) = kept.last()
+            && let Object::Stream(s) = self.resolve(last)?
+            && s.dict.is_empty()
+            && let StreamData::Owned {
+                bytes: unsaved,
+                encoded: false,
+            } = &s.data
+        {
+            // A stream not saved yet, as an earlier draw's, takes `ops` too,
+            // in a new object: another page may share the old one.
+            bytes.clone_from(unsaved);
+            kept.pop();
+        }
+        // The newline keeps the first operator apart for a reader that
+        // joins streams without white space.
+        bytes.push(b'\n');
+        bytes.extend(write(ops));
+        kept.push(Object::Ref(self.add(owned_stream(bytes))?));
+        dict.insert(Name::from("Contents"), Object::Array(kept));
+        self.set(page, Object::Dict(dict));
+        Ok(())
     }
 
     /// Write `text` on page `index` (0-based) in `rect` (displayed-page

@@ -424,17 +424,7 @@ impl Document {
                 }
             };
 
-            let mut contents: Vec<Object> = match pd.get(b"Contents") {
-                Some(c @ Object::Ref(_)) => match self.resolve(c)? {
-                    Object::Array(a) => a.clone(),
-                    _ => vec![c.clone()],
-                },
-                Some(Object::Array(a)) => a.clone(),
-                _ => Vec::new(),
-            };
-            // Only streams belong in the array; readers skip anything else
-            // (a damaged file's missing object), and qpdf reports it.
-            contents.retain(|c| matches!(self.resolve(c), Ok(Object::Stream(_))));
+            let mut contents = self.content_streams(&pd)?;
             // Reuse an earlier flatten's wrap: the closing `Q` and the
             // draws after it are the last stream, so new draws join it.
             let mut body = match self.flattened_tail(&contents) {
@@ -488,6 +478,22 @@ impl Document {
         }
         self.set(page, Object::Dict(pd));
         Ok(())
+    }
+
+    /// The entries of `page`'s `/Contents`, a stream or an array of them,
+    /// that are streams. Only those belong in the array; readers skip
+    /// anything else (a damaged file's missing object), and qpdf reports it.
+    pub(crate) fn content_streams(&self, page: &Dict) -> Result<Vec<Object>> {
+        let mut contents = match page.get(b"Contents") {
+            Some(c @ Object::Ref(_)) => match self.resolve(c)? {
+                Object::Array(a) => a.clone(),
+                _ => vec![c.clone()],
+            },
+            Some(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        contents.retain(|c| matches!(self.resolve(c), Ok(Object::Stream(_))));
+        Ok(contents)
     }
 
     /// `content::closers` of the page content `contents`, written out with
@@ -667,7 +673,8 @@ fn minmax(a: f64, b: f64) -> (f64, f64) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-fn owned_stream(bytes: Vec<u8>) -> Object {
+/// A new, not yet encoded stream holding `bytes`.
+pub(crate) fn owned_stream(bytes: Vec<u8>) -> Object {
     Object::Stream(Box::new(Stream {
         dict: Dict::new(),
         data: StreamData::Owned {

@@ -8,7 +8,7 @@
 //! into the page content (the default) or as a `/Stamp` annotation whose
 //! appearance draws it.
 
-use crate::content::{Matrix, Op, Rect, closers, concat};
+use crate::content::{Matrix, Op, Rect, concat};
 use crate::create::{read_first, stream};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -247,25 +247,7 @@ impl Document {
                 let gs = (opts.opacity < 1.0).then(|| {
                     add_resource(self, &mut res, "ExtGState", "QGs", gstate(opts.opacity))
                 });
-                // The page's content in `q … Q`: a `cm` or clip it sets
-                // outside any `q` (Google Docs, pdfkit) must not move or
-                // hide the image (as for drawn text, D122).
-                let old = self.page_ops(page)?;
-                let close = closers(&old);
-                let draw = draw_ops(&name, gs.as_ref(), &ctm);
-                let mut ops = Vec::with_capacity(
-                    old.len()
-                        .saturating_add(close.len())
-                        .saturating_add(draw.len())
-                        .saturating_add(2),
-                );
-                ops.push(Op::new(b"q", vec![]));
-                ops.extend(old);
-                ops.extend(close);
-                ops.push(Op::new(b"Q", vec![]));
-                ops.extend(draw);
-                self.set_page_ops(page.id, &ops)?;
-                crate::redact::set_resources(self, page.id, res)?;
+                self.append_page_ops(page, draw_ops(&name, gs.as_ref(), &ctm), res)?;
                 Ok(None)
             }
             StampMode::Annotation => {
