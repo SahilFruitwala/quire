@@ -391,3 +391,108 @@ fn incremental_save_refuses_to_clean() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidArgument);
 }
+
+/// A blank 300 × 200 page with content `body`.
+fn page_with(body: &str) -> Document {
+    let mut doc = Document::empty(OpenOptions::default());
+    doc.insert_blank_page(0, Some((300.0, 200.0))).unwrap();
+    let id = doc.pages().unwrap()[0].id;
+    doc.set_page_ops(id, &parse(body.as_bytes())).unwrap();
+    doc
+}
+
+fn ops_text(doc: &Document) -> String {
+    let page = doc.pages().unwrap()[0].clone();
+    String::from_utf8(doc.page_content(&page).unwrap())
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn white(doc: &Document) -> bool {
+    let px = doc.render_page(0, &Default::default()).unwrap();
+    px.data.iter().all(|&b| b == 255)
+}
+
+#[test]
+fn a_path_left_open_is_dropped_or_ended() {
+    for (body, expected) in [
+        ("40 40 m 200 40 l 200 100 l", ""),
+        // A clip keeps its path and is ended.
+        ("40 40 100 100 re W", "40 40 100 100 re W n"),
+        ("q 1 0 0 RG 40 40 m 200 40 l", "q 1 0 0 RG Q"),
+        ("/P BMC q BT ET 40 40 m 200 40 l", "/P BMC EMC"),
+        ("W", "W n"),
+        ("W 40 40 m 200 40 l", "W n"),
+        ("40 40 m 40 90 l W", "40 40 m 40 90 l W n"),
+        ("BT 40 40 m", ""),
+        ("q 40 40 m", ""),
+        // Other operators inside the path stay; the path goes.
+        ("40 40 m 2 w 200 40 l", "2 w"),
+        ("q 40 40 m 2 w Q", "q 2 w Q"),
+        ("40 40 m q Q 200 40 l", ""),
+        ("40 40 m BT ET 200 40 l", ""),
+        ("40 40 m q Q n", ""),
+        ("40 40 m q 200 40 l", ""),
+        ("40 40 m /F1 9 Tf", ""),
+        ("40 40 m W q Q", "40 40 m W n"),
+        ("W 40 40 m w", "W n"),
+        ("BX 40 40 m", "BX EX"),
+        // An `n` still ends a path with something inside it, so what is
+        // painted next doesn't take it along.
+        (
+            "40 40 m 200 40 l 200 100 l 2 w n 0 0 9 9 re f",
+            "2 w 0 0 9 9 re f",
+        ),
+    ] {
+        let once = cleaned(&page_with(body));
+        assert_eq!(ops_text(&once), expected, "{body}");
+        let twice = cleaned(&once);
+        assert_eq!(ops_text(&twice), expected, "again: {body}");
+        if !body.ends_with(" f") {
+            assert!(white(&once), "{body}");
+        }
+    }
+    // A path split over two streams.
+    let doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents [4 0 R 5 0 R] >>".into(),
+        st("", "40 40 m 200 40 l"),
+        st("", "200 100 l"),
+    ]);
+    let once = cleaned(&doc);
+    assert_eq!(ops_text(&once), "");
+    assert!(white(&once));
+}
+
+#[test]
+fn clean_after_a_drawing_keeps_the_drawing() {
+    let mut doc = page_with("40 40 m 200 40 l 200 100 l");
+    let mut d = quire_pdf::Drawing::new();
+    d.fill_color(quire_pdf::Color::Rgb(1.0, 0.0, 0.0))
+        .rect(10.0, 10.0, 50.0, 30.0)
+        .fill(quire_pdf::FillRule::NonZero);
+    doc.draw(0, &d, quire_pdf::DrawMode::Append).unwrap();
+    let once = cleaned(&doc);
+    assert_eq!(
+        ops_text(&once),
+        "q 1 0 0 -1 0 200 cm 1 0 0 rg 10 10 50 30 re f Q"
+    );
+    assert_eq!(ops_text(&cleaned(&once)), ops_text(&once));
+    let px = once.render_page(0, &Default::default()).unwrap();
+    let red = px.data.chunks(4).filter(|p| p[..3] == [255, 0, 0]).count();
+    let painted = px.data.chunks(4).filter(|p| p[..3] != [255; 3]).count();
+    assert_eq!((red, painted), (1500, 1500));
+}
+
+#[test]
+fn clean_leaves_content_without_an_open_path_as_before() {
+    for body in [
+        "0 0 m 10 10 l S 0 0 40 40 re W n",
+        "0 0 40 40 re W* f q 1 w 0 0 m 1 1 2 2 3 3 c h B Q",
+    ] {
+        assert_eq!(ops_text(&cleaned(&page_with(body))), body);
+    }
+}

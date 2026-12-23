@@ -8,8 +8,9 @@
 //! (`Q`, `ET`, `EMC`, `EX`, a `BT` inside a text object). Too many operands
 //! keep the last ones, as readers use them. What the content leaves open is
 //! closed at its end. Redundant operations go too: `q Q` and `BT ET` with
-//! nothing between, paths ended with `n` that set no clip, and `Tf` where
-//! no text is shown in the font it sets (followed through `q` and `Q`). A page whose
+//! nothing between, paths that set no clip and are ended with `n` or left
+//! open at the end, and `Tf` where no text is shown in the font it sets
+//! (followed through `q` and `Q`). A page whose
 //! streams another page also uses, or one of whose streams can't be decoded,
 //! is left as it is.
 //!
@@ -838,6 +839,19 @@ fn is_path(op: &[u8]) -> bool {
     matches!(op, b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h")
 }
 
+/// Drop the path that starts at `start` in `out`; whatever else stands
+/// inside it stays.
+fn drop_path(out: &mut Vec<Op>, start: usize) {
+    let mut end = start;
+    for i in start..out.len() {
+        if out.get(i).is_some_and(|o| !is_path(o.operator())) {
+            out.swap(end, i);
+            end = end.saturating_add(1);
+        }
+    }
+    out.truncate(end);
+}
+
 /// Sanitize parsed content (see the module notes). Returns the operations
 /// and whether anything readers would treat differently from the bytes
 /// was fixed (as opposed to only made shorter).
@@ -853,7 +867,6 @@ pub(crate) fn sanitize(ops: Vec<Op>) -> (Vec<Op>, bool) {
     let mut clip = false;
     for op in ops {
         let Op::Op { operator, operands } = op else {
-            path = None;
             out.push(op);
             continue;
         };
@@ -954,17 +967,24 @@ pub(crate) fn sanitize(ops: Vec<Op>) -> (Vec<Op>, bool) {
         } else if operator == b"n" {
             if !clip {
                 // A path that is neither painted nor clips (or no path).
-                if let Some(start) = path {
-                    out.truncate(start);
+                if let Some(start) = path.take() {
+                    drop_path(&mut out, start);
                 }
-                path = None;
                 continue;
             }
             path = None;
-        } else {
+        } else if content::paints(operator) {
+            // Only painting ends a path: it stays open across anything else.
             path = None;
         }
         out.push(Op::new(operator, operands));
+    }
+    // A path left open paints nothing.
+    if let Some(start) = path
+        && !clip
+    {
+        drop_path(&mut out, start);
+        fixed = true;
     }
     let close = content::closers(&out);
     fixed |= !close.is_empty() || compat > 0;

@@ -2178,3 +2178,27 @@ test("redact reports what it couldn't read and kept for it (D234)", () => {
   const c = clean.redact(0, [[0, 0, 10000, 10000]]);
   assert.deepEqual([c.unreadable, c.keptUnreadable], [0, 0]);
 });
+
+test("a path the page left open isn't painted by draw or a redact fill (D243)", () => {
+  const content = "40 40 m 200 40 l 200 100 l";
+  const input = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 200]>>",
+    "<</Type /Page /Parent 2 0 R /Contents 4 0 R>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+  ]);
+  // On the old path as written and mirrored: its two lines and the inside.
+  const old = [[120, 160], [200, 130], [180, 150], [120, 40], [200, 70], [180, 50]];
+  const check = (pdf, mark) => {
+    const { data, width } = pdf.renderPage(0);
+    const at = ([x, y]) => [...data.slice(4 * (y * width + x), 4 * (y * width + x) + 3)];
+    for (const p of old) assert.deepEqual(at(p), [255, 255, 255], `${p}`);
+    assert.deepEqual(at(mark), [255, 0, 0]);
+  };
+  using drawn = Pdf.open(input);
+  drawn.draw(0, new Drawing().strokeColor([1, 0, 0]).lineWidth(3).rect(50, 50, 60, 40).stroke());
+  check(drawn, [80, 50]);
+  using redacted = Pdf.open(input);
+  redacted.redact(0, [[10, 10, 40, 30]], { fill: [1, 0, 0] });
+  check(redacted, [25, 20]);
+});

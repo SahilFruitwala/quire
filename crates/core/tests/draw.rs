@@ -792,3 +792,176 @@ fn a_stream_shared_by_two_pages_is_not_added_to() {
     assert!(near(at(&other, 125, 125), WHITE));
     assert!(near(at(&other, 20, 180), [0, 0, 255]));
 }
+
+/// Content that ends with a path under construction, or with a clip
+/// waiting for its paint operator, as one stream or two (D243).
+const OPEN_PATHS: [&[&str]; 6] = [
+    &["40 40 m 200 40 l 200 100 l"],
+    &["40 40 100 100 re W"],
+    &["q 1 0 0 RG 40 40 m 200 40 l"],
+    &["/P BMC q BT ET 40 40 m 200 40 l"],
+    &["40 40 m 200 40 l", "200 100 l"],
+    &["W"],
+];
+
+fn split(parts: &[&str]) -> Document {
+    let mut doc = blank();
+    let ids: Vec<Object> = parts
+        .iter()
+        .map(|body| Object::Ref(add_stream(&mut doc, body)))
+        .collect();
+    set_contents(&mut doc, 0, Object::Array(ids));
+    doc
+}
+
+/// Two red squares, each painted by its own operator, so a clip set by the
+/// first shows on the second.
+fn two_marks() -> Drawing {
+    let mut d = Drawing::new();
+    d.fill_color(RED).stroke_color(RED);
+    for x in [10.0, 70.0] {
+        d.rect(x, 10.0, 50.0, 30.0).fill_stroke(FillRule::NonZero);
+    }
+    d
+}
+
+/// The squares of [`two_marks`] are fully `colour`, and the page is white
+/// outside them and `others`.
+fn assert_only_marks(doc: &Document, colour: [u8; 3], others: &[[u32; 4]], label: &str) {
+    let px = render(&reopen(doc));
+    let marks = [[10, 10, 60, 40], [70, 10, 120, 40]];
+    for y in 0..200 {
+        for x in 0..300 {
+            let p = at(&px, x, y);
+            if marks
+                .iter()
+                .any(|m| x > m[0] && x < m[2] - 1 && y > m[1] && y < m[3] - 1)
+            {
+                assert!(near(p, colour), "{label}: mark at {x},{y} is {p:?}");
+            } else if !marks
+                .iter()
+                .chain(others)
+                .any(|m| x + 2 >= m[0] && x < m[2] + 2 && y + 2 >= m[1] && y < m[3] + 2)
+            {
+                assert!(near(p, WHITE), "{label}: {x},{y} is {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_path_the_page_left_open_is_not_painted() {
+    // Where each entry point's own mark goes.
+    let other = [200, 10, 290, 40];
+    let area = Rect::new(200.0, 10.0, 290.0, 40.0);
+    for parts in OPEN_PATHS {
+        let label = parts.join(" | ");
+        let mut doc = split(parts);
+        doc.draw(0, &two_marks(), DrawMode::Append).unwrap();
+        assert_only_marks(&doc, [255, 0, 0], &[], &format!("draw {label}"));
+
+        // Text, images and flattened appearances paint no path themselves,
+        // so a drawing added after them shows whether one is left.
+        let after = |mut doc: Document, what: &str| {
+            doc.draw(0, &two_marks(), DrawMode::Append).unwrap();
+            assert_only_marks(&doc, [255, 0, 0], &[other], &format!("{what} {label}"));
+        };
+
+        let mut doc = split(parts);
+        doc.draw_text(0, "MARK", area, &quire_pdf::DrawTextOptions::default())
+            .unwrap();
+        after(doc, "draw_text");
+
+        let mut doc = split(parts);
+        doc.place_image(0, &png(4, 4), area, &ImageStamp::default())
+            .unwrap();
+        after(doc, "place_image");
+
+        let mut doc = split(parts);
+        let square = quire_pdf::AnnotKind::Square([205.0, 165.0, 280.0, 185.0]);
+        doc.add_annotation(0, &quire_pdf::Annotation::new(square))
+            .unwrap();
+        let mut opts = FlattenOptions::default();
+        opts.annotations = AnnotFlatten::All;
+        doc.flatten_with(&opts).unwrap();
+        after(doc, "flatten annotation");
+
+        let mut doc = split(parts);
+        let check = quire_pdf::NewFieldKind::Checkbox { checked: true };
+        doc.add_field(0, &quire_pdf::NewField::new("a", check, area))
+            .unwrap();
+        doc.flatten(None).unwrap();
+        after(doc, "flatten field");
+
+        // The boxes are filled green.
+        let mut doc = split(parts);
+        let fill = quire_pdf::RedactOptions {
+            fill: Some([0.0, 1.0, 0.0]),
+        };
+        let boxes = [
+            Rect::new(10.0, 10.0, 60.0, 40.0),
+            Rect::new(70.0, 10.0, 120.0, 40.0),
+        ];
+        doc.redact_with(0, &boxes, &fill).unwrap();
+        assert_only_marks(&doc, [0, 255, 0], &[], &format!("redact {label}"));
+    }
+}
+
+#[test]
+fn an_open_path_adds_no_extra_stream() {
+    // Drawing twice.
+    let mut doc = split(OPEN_PATHS[0]);
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+    assert_eq!(content_ids(&doc, 0).len(), 3);
+    assert_red_square(&render(&reopen(&doc)));
+
+    let square = quire_pdf::AnnotKind::Square([205.0, 165.0, 280.0, 185.0]);
+    let annot = quire_pdf::Annotation::new(square);
+    let mut opts = FlattenOptions::default();
+    opts.annotations = AnnotFlatten::All;
+
+    // Flattening twice.
+    let mut doc = split(OPEN_PATHS[0]);
+    for _ in 0..2 {
+        doc.add_annotation(0, &annot).unwrap();
+        doc.flatten_with(&opts).unwrap();
+        assert_eq!(content_ids(&doc, 0).len(), 3);
+    }
+
+    // An image drawn into the content, then a flatten.
+    let mut doc = split(OPEN_PATHS[0]);
+    let area = Rect::new(20.0, 20.0, 60.0, 60.0);
+    doc.place_image(0, &png(4, 4), area, &ImageStamp::default())
+        .unwrap();
+    doc.add_annotation(0, &annot).unwrap();
+    doc.flatten_with(&opts).unwrap();
+    assert_eq!(content_ids(&doc, 0).len(), 3);
+}
+
+#[test]
+fn content_without_an_open_path_is_written_as_before() {
+    let square = "q\n1 0 0 -1 0 200 cm\n1 0 0 rg\n100 100 50 50 re\nf\nQ\n\n";
+    for (body, before) in [
+        (
+            "q 0 0 1 rg 0 0 40 40 re f Q",
+            "q 0 0 1 rg 0 0 40 40 re f Q\n\n",
+        ),
+        (
+            "0 0 1 rg 0 0 40 40 re f",
+            "q\n\n0 0 1 rg 0 0 40 40 re f\n\nQ\n",
+        ),
+        ("q 0 0 m 10 10 l S", "q\n\nq 0 0 m 10 10 l S\n\nQ\nQ\n"),
+        ("0 0 40 40 re W n BT", "q\n\n0 0 40 40 re W n BT\n\nET\nQ\n"),
+        (
+            "/P BMC 0 0 m 1 1 l 2 2 3 3 v h B*",
+            "q\n\n/P BMC 0 0 m 1 1 l 2 2 3 3 v h B*\n\nEMC\nQ\n",
+        ),
+    ] {
+        let mut doc = with_content(body, "");
+        doc.draw(0, &red_square(), DrawMode::Append).unwrap();
+        let page = doc.pages().unwrap()[0].clone();
+        let out = String::from_utf8(doc.page_content(&page).unwrap()).unwrap();
+        assert_eq!(out, format!("{before}{square}"), "{body}");
+    }
+}

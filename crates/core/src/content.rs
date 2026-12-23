@@ -1125,11 +1125,23 @@ fn set_colour(c: &mut Colour, operands: &[Object], space: Option<&str>) {
     };
 }
 
-/// Operations that close whatever `ops` leave open (a text object, `q`
-/// levels, marked-content sequences), so content appended after them starts
-/// from the stream's initial state, outside any optional content group.
-/// Levels are closed innermost first, so `q`/`Q` and `BMC`/`BDC`/`EMC` stay
-/// nested. Extra `Q`s and `EMC`s in `ops` are ignored, as readers do.
+/// Whether `op` ends the current path: it paints it, or `n` drops it.
+pub(crate) fn paints(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n"
+    )
+}
+
+/// Operations that close whatever `ops` leave open (a path under
+/// construction, a text object, `q` levels, marked-content sequences), so
+/// content appended after them starts from the stream's initial state,
+/// outside any optional content group.
+/// An open path, or a clip waiting for its paint operator, is ended first,
+/// with `n`: `q`/`Q` don't clear it (§8.5), so the next paint operator
+/// would paint or clip with it. Levels are closed innermost first, so
+/// `q`/`Q` and `BMC`/`BDC`/`EMC` stay nested. Extra `Q`s and `EMC`s in
+/// `ops` are ignored, as readers do.
 pub fn closers(ops: &[Op]) -> Vec<Op> {
     #[derive(PartialEq)]
     enum Level {
@@ -1138,6 +1150,7 @@ pub fn closers(ops: &[Op]) -> Vec<Op> {
     }
     let mut open: Vec<Level> = Vec::new();
     let mut in_text = false;
+    let mut path = false;
     // Remove the innermost `level` only: a `Q` doesn't end marked content
     // opened inside its `q`, nor an `EMC` a `q` (content that interleaves
     // them). None open is a stray closer.
@@ -1154,10 +1167,15 @@ pub fn closers(ops: &[Op]) -> Vec<Op> {
             b"EMC" => close(&mut open, Level::Marked),
             b"BT" => in_text = true,
             b"ET" => in_text = false,
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => path = true,
+            o if paints(o) => path = false,
             _ => {}
         }
     }
-    let mut out = Vec::with_capacity(open.len().saturating_add(1));
+    let mut out = Vec::with_capacity(open.len().saturating_add(2));
+    if path {
+        out.push(Op::new(b"n", vec![]));
+    }
     if in_text {
         out.push(Op::new(b"ET", vec![]));
     }
@@ -1700,6 +1718,40 @@ mod tests {
         assert_eq!(names(b"/P BMC q EMC"), ["Q"]);
         // Stray closers are ignored.
         assert_eq!(names(b"Q EMC q"), ["Q"]);
+    }
+
+    #[test]
+    fn closers_end_a_path_left_open() {
+        let names = |src: &str| -> Vec<String> {
+            closers(&parse(src.as_bytes()))
+                .iter()
+                .map(|o| String::from_utf8_lossy(o.operator()).into_owned())
+                .collect()
+        };
+        for open in [
+            "0 0 m",
+            "0 0 l",
+            "0 0 1 1 2 2 c",
+            "0 0 1 1 v",
+            "0 0 1 1 y",
+            "h",
+        ] {
+            assert_eq!(names(open), ["n"], "{open}");
+        }
+        assert_eq!(names("0 0 1 1 re"), ["n"]);
+        // A clip waiting for its paint operator would clip the next path.
+        assert_eq!(names("W"), ["n"]);
+        assert_eq!(names("0 0 1 1 re W*"), ["n"]);
+        // Before the other closers.
+        assert_eq!(names("/P BMC q BT 0 0 m"), ["n", "ET", "Q", "EMC"]);
+        // q, Q, BT and ET don't end a path.
+        assert_eq!(names("q 0 0 m Q"), ["n"]);
+        assert_eq!(names("0 0 m BT ET"), ["n"]);
+        for paint in ["S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"] {
+            assert!(names(&format!("0 0 m 1 1 l {paint}")).is_empty(), "{paint}");
+        }
+        assert!(names("0 0 1 1 re W n").is_empty());
+        assert!(names("q 0 0 1 1 re W* n Q").is_empty());
     }
 
     #[test]
