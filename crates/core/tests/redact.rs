@@ -11,7 +11,10 @@
     clippy::float_cmp
 )]
 
-use quire_pdf::{Document, Object, OpenOptions, Rect, RenderOptions, SaveOptions, TextOptions};
+use quire_pdf::{
+    Bilevel, Codecs, Document, JpxImage, JpxSpace, Object, OpenOptions, Rect, RedactOptions,
+    RenderOptions, SaveOptions, TextOptions,
+};
 
 /// A PDF under construction. Object 1 is the catalog and 2 the page tree;
 /// `add` numbers the rest from 3.
@@ -2360,5 +2363,397 @@ fn a_soft_mask_painting_with_the_pattern_current_at_gs_keeps_it() {
         let after = content(&doc, 0);
         assert_eq!(after.contains("/P0 scn"), mask, "{after}");
         assert_eq!(everything(&doc).contains("PATSECRET"), mask);
+    }
+}
+
+// ---- JBIG2 and JPEG 2000 images decoded with the document's codecs (D241) ----
+
+/// An 8 × 2 JBIG2 page, MMR coded, black at x 0–3 (both rows `0F`).
+const JBIG2: &[u8] = &[
+    0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 38, 0, 1, 0, 0, 0, 21, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x26,
+    0xAF, 0xC0, 0, 0, 0, 2, 49, 0, 1, 0, 0, 0, 0,
+];
+
+const TOP: Rect = Rect {
+    x0: 0.0,
+    y0: 0.0,
+    x1: 400.0,
+    y1: 200.0,
+};
+const BOTTOM: Rect = Rect {
+    x0: 0.0,
+    y0: 200.0,
+    x1: 400.0,
+    y1: 400.0,
+};
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// A page covered by one JBIG2 or JPEG 2000 `case`, its resources its own
+/// or the page tree's; and the image data redaction must leave out.
+fn codec_page(case: &str, inherit: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut p = Pdf::new();
+    let mut originals: Vec<Vec<u8>> = Vec::new();
+    let mut image = |p: &mut Pdf, dict: String, data: &[u8]| {
+        originals.push(data.to_vec());
+        p.stream(&format!("/Type /XObject /Subtype /Image {dict}"), data)
+    };
+    let jpx = "/Width 16 /Height 8 /Filter /JPXDecode";
+    let jbig2 = "/Width 8 /Height 2 /Filter /JBIG2Decode";
+    let gray = "/ColorSpace /DeviceGray /BitsPerComponent";
+    let rgb = fixture("jpx-rgb.jp2");
+    let index = fixture("jpx-index.j2k");
+    let base = |m: String| format!("/Width 8 /Height 1 {gray} 8 {m}");
+    let mut body = DRAW_IM.to_string();
+    let im = match case {
+        "jpx" => Some(image(&mut p, jpx.into(), &rgb)),
+        "jbig2" => Some(image(&mut p, format!("{jbig2} {gray} 1"), JBIG2)),
+        "jpx smask" => {
+            let m = image(&mut p, format!("{jpx} {gray} 8"), &index);
+            let d = base(format!("/SMask {m} 0 R"));
+            Some(image(&mut p, d, b"SECRETPX"))
+        }
+        "jbig2 smask" => {
+            let m = image(&mut p, format!("{jbig2} {gray} 1"), JBIG2);
+            let d = base(format!("/SMask {m} 0 R"));
+            Some(image(&mut p, d, b"SECRETPX"))
+        }
+        "jpx mask" => {
+            let m = image(&mut p, format!("{jpx} /ImageMask true"), &rgb);
+            let d = base(format!("/Mask {m} 0 R"));
+            Some(image(&mut p, d, b"SECRETPX"))
+        }
+        "jbig2 mask" => {
+            let m = image(&mut p, format!("{jbig2} /ImageMask true"), JBIG2);
+            let d = base(format!("/Mask {m} 0 R"));
+            Some(image(&mut p, d, b"SECRETPX"))
+        }
+        "jpx stencil" => Some(image(&mut p, format!("{jpx} /ImageMask true"), &rgb)),
+        "inline jbig2" => {
+            let hex: String = JBIG2.iter().map(|b| format!("{b:02X}")).collect();
+            body = format!(
+                "q 400 0 0 400 0 0 cm BI /W 8 /H 2 /CS /G /BPC 1 \
+                 /F [/AHx /JBIG2Decode] ID {hex}> EI Q"
+            );
+            originals.push(hex.into_bytes());
+            originals.push(JBIG2.to_vec());
+            None
+        }
+        _ => panic!("no case {case}"),
+    };
+    let res = im.map_or(String::new(), |im| {
+        format!("/Resources << /XObject << /Im {im} 0 R >> >>")
+    });
+    let page = if inherit {
+        p.tree = res;
+        page_of(&mut p, "", &body)
+    } else {
+        page_of(&mut p, &res, &body)
+    };
+    (p.finish(&[page]), originals)
+}
+
+fn with_codecs(bytes: Vec<u8>, codecs: Codecs) -> Document {
+    let opts = OpenOptions {
+        codecs,
+        ..OpenOptions::default()
+    };
+    Document::open(bytes, opts).unwrap()
+}
+
+/// Neither a plain nor a compressed save holds any of `originals`, or
+/// anything still filtered with JBIG2 or JPEG 2000.
+fn assert_originals_gone(doc: &Document, originals: &[Vec<u8>], what: &str) {
+    for compress in [false, true] {
+        let opts = SaveOptions {
+            compress,
+            ..SaveOptions::default()
+        };
+        let saved = doc.save(&opts).unwrap();
+        let re = open(saved.clone());
+        let mut held = vec![saved];
+        for id in re.object_ids() {
+            if let Ok(Object::Stream(s)) = re.get(id) {
+                held.push(re.raw(s).unwrap().to_vec());
+                held.push(re.decoded(s).unwrap_or_default());
+            }
+        }
+        let names = [&b"JPXDecode"[..], b"JBIG2Decode"];
+        for needle in originals.iter().map(Vec::as_slice).chain(names) {
+            assert!(
+                !held
+                    .iter()
+                    .any(|h| h.windows(needle.len()).any(|w| w == needle)),
+                "{what}, compress {compress}: {} still saved",
+                String::from_utf8_lossy(&needle[..needle.len().min(12)])
+            );
+        }
+    }
+}
+
+/// The samples of the painted copy, `/QRedact1`.
+fn painted_copy(doc: &Document) -> Vec<u8> {
+    let pages = doc.pages().unwrap();
+    let res = doc.get_key(&pages[0].dict, b"Resources").unwrap();
+    let xobjects = doc.get_key(res.as_dict().unwrap(), b"XObject").unwrap();
+    let Object::Stream(s) = doc
+        .get_key(xobjects.as_dict().unwrap(), b"QRedact1")
+        .unwrap()
+    else {
+        panic!("no painted copy");
+    };
+    doc.decoded(s).unwrap()
+}
+
+#[cfg(all(feature = "jbig2", feature = "jpx"))]
+#[test]
+fn every_codec_image_is_painted_with_codecs_and_removed_without() {
+    let cases = [
+        "jpx",
+        "jbig2",
+        "jpx smask",
+        "jbig2 smask",
+        "jpx mask",
+        "jbig2 mask",
+        "jpx stencil",
+        "inline jbig2",
+    ];
+    for case in cases {
+        for inherit in [false, true] {
+            for (codecs, want) in [(Codecs::builtin(), (1, 0)), (Codecs::none(), (0, 1))] {
+                let what = format!("{case}, inherited {inherit}, painted {}", want.0);
+                let (bytes, originals) = codec_page(case, inherit);
+                for o in &originals {
+                    // The inline case is stored as hex only.
+                    let stored = bytes.windows(o.len()).any(|w| w == o);
+                    assert!(stored || case == "inline jbig2", "{what}");
+                }
+                let mut doc = with_codecs(bytes, codecs);
+                let r = doc.redact(0, &[BOTTOM]).unwrap().images;
+                assert_eq!((r.painted, r.removed), want, "{what}");
+                let c = content(&doc, 0);
+                let drawn = c.contains(" Do") || c.contains("BI");
+                assert_eq!(drawn, want.0 == 1, "{what}: {c}");
+                assert_originals_gone(&doc, &originals, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn redaction_decodes_with_the_documents_codecs() {
+    // Samples the built-in decoders wouldn't give for this data.
+    let jpx = Codecs::none().with_jpx(|_, _| {
+        Some(JpxImage {
+            width: 4,
+            height: 1,
+            channels: 1,
+            alpha: false,
+            space: JpxSpace::Gray,
+            data: vec![11, 22, 33, 44],
+        })
+    });
+    let jbig2 = Codecs::none().with_jbig2(|_, _| {
+        Some(Bilevel {
+            width: 8,
+            height: 2,
+            data: vec![0xAA, 0x55],
+        })
+    });
+    let left = Rect::new(0.0, 0.0, 200.0, 400.0);
+    for (case, codecs, want) in [
+        ("jpx", jpx, vec![0, 0, 33, 44]),
+        ("jbig2", jbig2, vec![0x0A, 0x05]),
+    ] {
+        let (bytes, originals) = codec_page(case, false);
+        let mut doc = with_codecs(bytes, codecs);
+        let r = doc.redact(0, &[left]).unwrap().images;
+        assert_eq!((r.painted, r.removed), (1, 0), "{case}");
+        assert_eq!(painted_copy(&doc), want, "{case}");
+        assert_originals_gone(&doc, &originals, case);
+    }
+}
+
+#[cfg(all(feature = "jbig2", feature = "jpx"))]
+#[test]
+fn builtin_codecs_paint_only_under_the_rect() {
+    for case in ["jpx", "jbig2"] {
+        let (bytes, originals) = codec_page(case, false);
+        let mut doc = with_codecs(bytes, Codecs::builtin());
+        let before = pixels(&doc, 0, TOP);
+        assert!(
+            before.as_chunks::<4>().0.iter().any(|p| *p != [255; 4]),
+            "{case}"
+        );
+        let no_box = RedactOptions { fill: None };
+        let r = doc.redact_with(0, &[BOTTOM], &no_box).unwrap().images;
+        assert_eq!((r.painted, r.removed), (1, 0), "{case}");
+        assert_originals_gone(&doc, &originals, case);
+        let re = with_codecs(save(&doc), Codecs::none());
+        assert_eq!(pixels(&re, 0, TOP), before, "{case}");
+        let below = pixels(&re, 0, BOTTOM);
+        assert!(
+            below
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255]),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_image_the_codecs_cant_decode_is_removed_whole() {
+    let fails = Codecs::none().with_jpx(|_, _| None).with_jbig2(|_, _| None);
+    let jpx = |width: usize, len: usize| {
+        Codecs::none().with_jpx(move |_, _| {
+            Some(JpxImage {
+                width,
+                height: 1,
+                channels: 1,
+                alpha: false,
+                space: JpxSpace::Gray,
+                data: vec![0; len],
+            })
+        })
+    };
+    let jbig2 = |width: usize, len: usize| {
+        Codecs::none().with_jbig2(move |_, _| {
+            Some(Bilevel {
+                width,
+                height: 2,
+                data: vec![0; len],
+            })
+        })
+    };
+    // Data too short or long for the size, no pixels, and sizes that
+    // overflow.
+    let bad = [
+        ("jpx", fails.clone()),
+        ("jbig2", fails),
+        ("jpx", jpx(4, 3)),
+        ("jpx", jpx(4, 5)),
+        ("jpx", jpx(0, 0)),
+        ("jpx", jpx(usize::MAX, 4)),
+        ("jbig2", jbig2(9, 3)),
+        ("jbig2", jbig2(0, 0)),
+        ("jbig2", jbig2(usize::MAX, 4)),
+    ];
+    for (i, (case, codecs)) in bad.into_iter().enumerate() {
+        let (bytes, originals) = codec_page(case, false);
+        let mut doc = with_codecs(bytes, codecs);
+        let r = doc.redact(0, &[BOTTOM]).unwrap().images;
+        assert_eq!((r.painted, r.removed), (0, 1), "{i}: {case}");
+        assert!(!content(&doc, 0).contains(" Do"), "{i}: {case}");
+        assert_originals_gone(&doc, &originals, case);
+    }
+}
+
+// ---- Soft masks the gray painting can't take (D241) ----
+
+/// A page covered by an 8 × 1 gray image with the soft mask `dict` and
+/// `data` (added to `p`), its left half redacted: the document and the
+/// images painted and removed.
+fn redact_soft_masked(
+    mut p: Pdf,
+    dict: &str,
+    data: &[u8],
+    codecs: Codecs,
+) -> (Document, (usize, usize)) {
+    let m = p.stream(&format!("/Type /XObject /Subtype /Image {dict}"), data);
+    let im = p.stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /SMask {m} 0 R"
+        ),
+        b"SECRETPX",
+    );
+    let res = format!("/Resources << /XObject << /Im {im} 0 R >> >>");
+    let page = page_of(&mut p, &res, DRAW_IM);
+    let mut doc = with_codecs(p.finish(&[page]), codecs);
+    let left = Rect::new(0.0, 0.0, 200.0, 400.0);
+    let r = doc.redact(0, &[left]).unwrap().images;
+    (doc, (r.painted, r.removed))
+}
+
+/// A JPEG 2000 decoder giving 8 × 1 pixels of `channels` with a profile.
+fn jpx_with_profile(channels: usize) -> Codecs {
+    Codecs::none().with_jpx(move |_, _| {
+        Some(JpxImage {
+            width: 8,
+            height: 1,
+            channels,
+            alpha: false,
+            space: JpxSpace::Icc(b"profile".to_vec()),
+            data: b"abcdefghijklmnopqrstuvwx"[..8 * channels].to_vec(),
+        })
+    })
+}
+
+#[test]
+fn a_soft_mask_of_more_than_one_component_removes_the_image() {
+    // Every 4 bytes of the mask's samples, and of the image's.
+    let samples = b"abcdefghijklmnopqrstuvwx";
+    let mut originals: Vec<Vec<u8>> = samples.chunks(4).map(<[u8]>::to_vec).collect();
+    originals.push(b"SECR".to_vec());
+    let rgb = "/Width 8 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let (doc, r) = redact_soft_masked(Pdf::new(), rgb, samples, Codecs::builtin());
+    assert_eq!(r, (0, 1), "unfiltered RGB");
+    assert_originals_gone(&doc, &originals, "unfiltered RGB");
+}
+
+/// A JPEG 2000 profile of three components leaves no /ColorSpace in the
+/// decoded mask's dictionary.
+#[test]
+fn a_soft_mask_with_a_three_component_profile_removes_the_image() {
+    let originals = [b"abcd".to_vec(), b"SECR".to_vec()];
+    let jpx = "/Width 8 /Height 1 /Filter /JPXDecode";
+    let (doc, r) = redact_soft_masked(Pdf::new(), jpx, b"encoded", jpx_with_profile(3));
+    assert_eq!(r, (0, 1), "RGB profile");
+    assert_originals_gone(&doc, &originals, "RGB profile");
+}
+
+#[cfg(feature = "jpx")]
+#[test]
+fn an_rgb_jpeg_2000_soft_mask_removes_the_image() {
+    let rgb = fixture("jpx-rgb.jp2");
+    // The data, and runs of its decoded red and blue samples.
+    let originals = vec![
+        rgb.clone(),
+        [255, 0, 0].repeat(4),
+        [0, 0, 255].repeat(4),
+        b"SECR".to_vec(),
+    ];
+    for cs in ["/ColorSpace /DeviceGray /BitsPerComponent 8", ""] {
+        let dict = format!("/Width 16 /Height 8 /Filter /JPXDecode {cs}");
+        let (doc, r) = redact_soft_masked(Pdf::new(), &dict, &rgb, Codecs::builtin());
+        assert_eq!(r, (0, 1), "{cs}");
+        assert_originals_gone(&doc, &originals, cs);
+    }
+}
+
+#[test]
+fn a_one_component_soft_mask_is_still_painted() {
+    let size = "/Width 8 /Height 1 /BitsPerComponent 8";
+    let mut p = Pdf::new();
+    let profile = p.stream("/N 1", b"profile");
+    let icc = format!("{size} /ColorSpace [/ICCBased {profile} 0 R]");
+    let cal = format!("{size} /ColorSpace [/CalGray << /WhitePoint [0.95 1 1.09] >>]");
+    for (p, dict, codecs) in [
+        (p, icc, Codecs::none()),
+        (Pdf::new(), cal, Codecs::none()),
+        (Pdf::new(), size.to_string(), Codecs::none()),
+        (
+            Pdf::new(),
+            "/Width 8 /Height 1 /Filter /JPXDecode".to_string(),
+            jpx_with_profile(1),
+        ),
+    ] {
+        let (_, r) = redact_soft_masked(p, &dict, b"abcdefgh", codecs);
+        assert_eq!(r, (1, 0), "{dict}");
     }
 }

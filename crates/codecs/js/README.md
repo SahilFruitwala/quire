@@ -6,6 +6,7 @@ You need this when:
 
 - rendering scanned or archival PDFs that use JBIG2 or JPEG 2000 images (without it those images are left blank)
 - opening WebP files, or WebP pages inside a CBZ/CBT archive
+- redacting part of a JBIG2 or JPEG 2000 image (without it `redact` removes the whole image)
 
 ## Install
 

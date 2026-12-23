@@ -1019,6 +1019,62 @@ test("JPEG 2000 images draw with the codecs module registered (D113)", async () 
   }
 });
 
+test("redact paints JBIG2 and JPEG 2000 images with the codecs registered at open (D241)", async () => {
+  // The JBIG2 and JPEG 2000 data of the tests above, as ASCIIHex.
+  const jbig2 = "000000003000010000001300000008000000020000000000000000000000" +
+    "00000001260001000000150000000800000002000000000000000000" +
+    "0126afc0" + "0000000231000100000000>";
+  const jp2 = readFileSync(new URL("../../core/tests/data/jpx-rgb.jp2", import.meta.url));
+  const hex = Array.from(jp2, (b) => b.toString(16).padStart(2, "0")).join("") + ">";
+  const codecs = await loadCodecs();
+  const latin = (b) => Buffer.from(b).toString("latin1");
+  const under = [0, 25, 100, 50];
+  // Pixel rows `from`..`to` of the 100 × 50 page.
+  const rows = (pdf, from, to) => pdf.renderPage(0).data.slice(from * 400, to * 400);
+  const black = (d) => d.every((v, i) => v === (i % 4 === 3 ? 255 : 0));
+  const white = (d) => d.every((v) => v === 255);
+  for (const [filter, size, data] of [
+    ["JBIG2Decode", "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1", jbig2],
+    ["JPXDecode", "/Width 16 /Height 8", hex],
+  ]) {
+    const bytes = buildPdf([
+      "<</Type /Catalog /Pages 2 0 R>>",
+      "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+      "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>",
+      "<</Length 27>>\nstream\nq 100 0 0 50 0 0 cm /Im Do Q\nendstream",
+      `<</Type /XObject /Subtype /Image ${size} /Filter [/AHx /${filter}] /Length ${data.length}>>\nstream\n${data}\nendstream`,
+    ]);
+    const removed = (pdf) => {
+      assert.deepEqual(pdf.redact(0, [under]).images, { painted: 0, removed: 1 }, filter);
+      assert.ok(white(rows(pdf, 0, 25)) && black(rows(pdf, 25, 50)), filter);
+      assert.doesNotMatch(latin(pdf.save()), /JPXDecode|JBIG2Decode/);
+    };
+    { using pdf = Pdf.open(bytes); removed(pdf); }
+    using late = Pdf.open(bytes);
+    registerCodecs(codecs);
+    try {
+      // A document keeps the codecs registered when it was made.
+      removed(late);
+      using pdf = Pdf.open(bytes);
+      const above = rows(pdf, 0, 24);
+      assert.ok(!white(above), filter);
+      assert.deepEqual(pdf.redact(0, [under], { fill: null }).images, { painted: 1, removed: 0 }, filter);
+      clearCodecs();
+      for (const compress of [false, true]) {
+        const saved = pdf.save({ compress });
+        assert.doesNotMatch(latin(saved), /JPXDecode|JBIG2Decode/);
+        assert.ok(!latin(saved).includes(data), filter);
+        // The painted copy needs no codec.
+        using again = Pdf.open(saved);
+        assert.deepEqual(rows(again, 0, 24), above, filter);
+        assert.ok(black(rows(again, 25, 50)), filter);
+      }
+    } finally {
+      clearCodecs();
+    }
+  }
+});
+
 test("images.grayscale converts JPEG 2000 with the codecs module registered (D147)", async () => {
   const jp2 = readFileSync(new URL("../../core/tests/data/jpx-rgb.jp2", import.meta.url));
   const hex = Array.from(jp2, (b) => b.toString(16).padStart(2, "0")).join("") + ">";

@@ -9,8 +9,9 @@
 //! under a new resource name, never edited in place, so other users of the
 //! same object keep the original. CCITT, JBIG2 and JPX images are decoded
 //! to plain samples first (D115, [`super::codec`]). An image that can't be
-//! decoded or painted safely (unusual colour spaces, a `/Matte` soft mask, JBIG2 or JPX without a built-in decoder) is removed
-//! from the page whole.
+//! decoded or painted safely (unusual colour spaces, a `/Matte` or colour
+//! soft mask, JBIG2 or JPX when the document's codecs have no decoder) is
+//! removed from the page whole.
 
 use std::collections::HashMap;
 
@@ -569,6 +570,17 @@ fn redact_smask(
         return None;
     }
     let (sd, sdec) = prepared(doc, sm)?;
+    // It's painted as gray below, so with more components its own samples
+    // would stay under the rects. No colour space is taken as gray.
+    let n = match sdec.as_ref().and_then(|x| x.icc.as_ref()) {
+        Some(&(_, n)) => Some(n),
+        None => sd
+            .get(b"ColorSpace")
+            .map_or(Some(1), |cs| components(doc, Some(cs))),
+    };
+    if n != Some(1) {
+        return None;
+    }
     let sk = Keys {
         dict: &sd,
         inline: false,

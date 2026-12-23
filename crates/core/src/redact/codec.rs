@@ -5,9 +5,9 @@
 //! JPEG 2000 the data's own colour space, no `/Decode` (ignored for JPX,
 //! ISO 32000-1 §8.9.5.2) and the alpha channel given back separately. The
 //! painting code then treats it like any unfiltered image, and the painted
-//! copy is saved Flate encoded. JBIG2 and JPEG 2000 use the decoders built
-//! into this crate ([`Codecs::builtin`]); without them such images are
-//! still removed whole.
+//! copy is saved Flate encoded. JBIG2 and JPEG 2000 use the document's
+//! codecs ([`crate::OpenOptions::codecs`]); without a decoder, or when it
+//! fails, such images are removed whole.
 
 use crate::document::Document;
 use crate::images::int_of;
@@ -92,6 +92,10 @@ pub(super) fn decode(
         b"DP",
         b"Length",
         b"DL",
+        b"Width",
+        b"Height",
+        b"W",
+        b"H",
     ] {
         nd.remove(f);
     }
@@ -100,14 +104,11 @@ pub(super) fn decode(
     } else {
         ("Width", "Height", "BitsPerComponent")
     };
+    let mask = matches!(key(b"ImageMask", b"IM"), Some(Object::Bool(true)));
     let size = |nd: &mut Dict, w: usize, h: usize, bpc: i64| -> Option<()> {
-        nd.remove(b"Width");
-        nd.remove(b"Height");
-        nd.remove(b"W");
-        nd.remove(b"H");
         nd.insert(Name::from(wk), Object::Integer(i64::try_from(w).ok()?));
         nd.insert(Name::from(hk), Object::Integer(i64::try_from(h).ok()?));
-        if !matches!(key(b"ImageMask", b"IM"), Some(Object::Bool(true))) {
+        if !mask {
             nd.remove(b"BitsPerComponent");
             nd.remove(b"BPC");
             nd.insert(Name::from(bk), Object::Integer(bpc));
@@ -155,10 +156,6 @@ pub(super) fn decode(
             }))
         }
         Kind::Jbig2 => {
-            let codecs = crate::codecs::Codecs::builtin();
-            if !codecs.has_jbig2() {
-                return None;
-            }
             let globals = parm
                 .and_then(|d| d.get(b"JBIG2Globals"))
                 .and_then(|o| doc.resolve(o).ok())
@@ -167,7 +164,7 @@ pub(super) fn decode(
                     _ => None,
                 })
                 .unwrap_or_default();
-            let img = codecs.jbig2(&data, &globals)?;
+            let img = doc.codecs().jbig2(&data, &globals)?;
             let need = img.width.div_ceil(8).checked_mul(img.height)?;
             if img.width == 0
                 || img.height == 0
@@ -189,23 +186,14 @@ pub(super) fn decode(
         Kind::Jpx => {
             use crate::codecs::{JpxOptions, JpxSpace};
             use crate::images::{components, indexed};
-            let codecs = crate::codecs::Codecs::builtin();
-            if !codecs.has_jpx() {
-                return None;
-            }
-            let mask = matches!(key(b"ImageMask", b"IM"), Some(Object::Bool(true)));
-            let given = key(b"ColorSpace", b"CS").cloned();
-            let given_n = given.as_ref().and_then(|cs| {
-                if indexed(doc, Some(cs)).is_some() {
-                    Some(1)
-                } else {
-                    components(doc, Some(cs))
-                }
-            });
-            let is_indexed = given
-                .as_ref()
-                .is_some_and(|cs| indexed(doc, Some(cs)).is_some());
-            let img = codecs.jpx(
+            let given = key(b"ColorSpace", b"CS");
+            let is_indexed = indexed(doc, given).is_some();
+            let given_n = if is_indexed {
+                Some(1)
+            } else {
+                components(doc, given)
+            };
+            let img = doc.codecs().jpx(
                 &data,
                 &JpxOptions {
                     palette: !is_indexed,
@@ -234,6 +222,9 @@ pub(super) fn decode(
             } else {
                 (img.data, None)
             };
+            // `size` leaves a stencil's depth as it is.
+            size(&mut nd, img.width, img.height, 8)?;
+            nd.remove(b"SMaskInData");
             if mask {
                 // A JPX stencil: the first channel's samples of 128 or
                 // more are 1, packed to the 1-bit rows a stencil has, as
@@ -252,8 +243,6 @@ pub(super) fn decode(
                         }
                     }
                 }
-                size(&mut nd, img.width, img.height, 1)?;
-                nd.remove(b"SMaskInData");
                 nd.remove(b"ColorSpace");
                 return Some(Some(Decoded {
                     dict: nd,
@@ -262,30 +251,21 @@ pub(super) fn decode(
                     alpha: None,
                 }));
             }
-            size(&mut nd, img.width, img.height, 8)?;
             // /Decode is ignored for JPX colour images (§8.9.5.2).
             nd.remove(b"Decode");
-            nd.remove(b"SMaskInData");
             let mut icc = None;
             if given_n != Some(n) {
                 // The data's own colour space, as the renderer uses it.
                 nd.remove(b"ColorSpace");
-                let name = match (&img.space, n) {
-                    (JpxSpace::Icc(p), _) => {
-                        icc = Some((p.clone(), n));
-                        None
-                    }
-                    (JpxSpace::Gray, 1) | (JpxSpace::Unknown, 1) => Some("DeviceGray"),
-                    (JpxSpace::Rgb, 3) | (JpxSpace::Unknown, 3) => Some("DeviceRGB"),
-                    (JpxSpace::Cmyk, 4) | (JpxSpace::Unknown, 4) => Some("DeviceCMYK"),
-                    _ => match n {
-                        1 => Some("DeviceGray"),
-                        3 => Some("DeviceRGB"),
-                        4 => Some("DeviceCMYK"),
+                if let JpxSpace::Icc(p) = img.space {
+                    icc = Some((p, n));
+                } else {
+                    let name = match n {
+                        1 => "DeviceGray",
+                        3 => "DeviceRGB",
+                        4 => "DeviceCMYK",
                         _ => return None,
-                    },
-                };
-                if let Some(name) = name {
+                    };
                     nd.insert(Name::from("ColorSpace"), Object::Name(Name::from(name)));
                 }
             }
