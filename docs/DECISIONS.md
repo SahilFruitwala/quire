@@ -3531,3 +3531,12 @@ Decided 2026-12-22. Amends D229. `Pdf.create()` and `pagesToPdf` output took def
 - **Tests:** `formats.test.mjs`, 3 (WebP via `placeImage`, an image stamp and `Drawing.image` on a created document, a merge of created ones and `pagesToPdf` output), all failing before.
 - **Not done:** no committed CID-map test. A throwaway script showed CID text lost after `merge` behind a created or `fromImages` document before the change, and extracted after it.
 - **Size:** core WASM 2,718,120 → 2,719,338 bytes.
+
+## D238 — Release: each platform's wheels are attached on their own
+Decided 2026-12-22. Amends D157. `wheels-release` waited for all five wheels, so v1.41.2 had none attached while the macOS arm64 job sat queued with no runner, though the other four were built.
+- **Change:** `version.yml` calls the new `wheel.yml` once per platform. Each call builds, tests and attaches its own wheels, so one that fails or waits doesn't hold back the others.
+- **One Mac per release:** the arm64 and x86_64 macOS wheels are built one after the other in a single job; x86_64 is still cross-built and not tested.
+- **Order:** the wheels start after the package job, which makes the release they are attached to. A release takes that much longer (about 2.5 minutes).
+- **Re-runs:** the upload replaces files of the same name, so re-running failed jobs works after a partial upload.
+- **Permissions:** the build job stays read-only; only the attach job can write to the release.
+- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release.
