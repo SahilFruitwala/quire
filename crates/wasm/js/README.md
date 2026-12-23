@@ -109,6 +109,8 @@ import { loadCodecs } from "@sahil_fruitwala/quire-pdf-codecs";
 registerCodecs(await loadCodecs());
 ```
 
+Register before `Pdf.open` if you redact: without the module, `redact` removes a JBIG2 or JPEG 2000 image under a rect whole instead of painting the pixels under it.
+
 When rendering, text in fonts a PDF doesn't embed is skipped unless you supply a substitute:
 
 ```js

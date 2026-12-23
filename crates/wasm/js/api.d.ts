@@ -542,7 +542,8 @@ export class Pdf implements Disposable {
    * copies); annotations, links and widgets touching them are removed
    * with their fields; then a box is drawn over each rect (`fill`, default
    * black; `null` for none). Images that can't be decoded are removed
-   * whole.
+   * whole. That includes JBIG2 and JPEG 2000 images unless the codecs were
+   * registered (`registerCodecs`) before this document was opened.
    */
   redact(page: number, rects: [number, number, number, number][], opts?: { fill?: [number, number, number] | null }): RedactionReport;
   /**
@@ -1319,6 +1320,9 @@ export interface Codecs {
  * draw JBIG2 and JPEG 2000 images, which are otherwise left blank, and `Pdf.open`,
  * `fromImages`, `imagesToPdf`, `imageInfo`, `placeImage`, image stamps and
  * `Drawing.image` take WebP files, which are otherwise refused with `unsupported`.
+ * `Pdf.redact` paints the pixels under its rects in JBIG2 and JPEG 2000 images;
+ * without the codecs it removes such an image whole, so register them before the
+ * document is opened or created.
  * Applies in this WASM instance to every later render, and to documents opened or
  * created afterwards: a document keeps the codecs registered when it was made.
  * Each worker registers its own.

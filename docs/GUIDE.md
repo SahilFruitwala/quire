@@ -452,7 +452,7 @@ console.log(report.text.glyphs, report.images, report.lineArt);
 await writeFile("redacted.pdf", pdf.save({ compress: true }));
 ```
 
-Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole.
+Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole. In WebAssembly, JBIG2 and JPEG 2000 images can be decoded only if the codecs module was registered before the document was opened or created (see "Render"); then only the pixels under the rects are painted.
 
 Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file.
 
@@ -702,7 +702,7 @@ import { loadCodecs } from "@sahil_fruitwala/quire-pdf-codecs";
 registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()` undoes it
 ```
 
-In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
+In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open, the JBIG2 and JPEG 2000 decoders for redaction (without one, such an image is removed whole) and the JPEG 2000 decoder for grayscale conversion. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
 Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
 
