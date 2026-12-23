@@ -521,9 +521,9 @@ impl Document {
 
     /// The bytes of `contents`' last stream when an earlier flatten wrote
     /// it: the first stream is `q` alone, and the last is a `Q` (after the
-    /// content's closers: `ET`, `Q`s and `EMC`s) followed only by appearance
-    /// draws. New draws can then be appended to it
-    /// without wrapping the page again.
+    /// content's closers: `n`, `ET`, `Q`s and `EMC`s) followed only by
+    /// appearance draws. New draws can then be appended to it without
+    /// wrapping the page again.
     fn flattened_tail(&self, contents: &[Object]) -> Option<Vec<u8>> {
         let (first, last) = (contents.first()?, contents.last()?);
         if contents.len() < 2 {
@@ -539,8 +539,10 @@ impl Document {
         let tail = bytes(last)?;
         let ops = crate::content::parse(&tail);
         let (mut head, mut rest) = ops.split_first()?;
-        if head.operator() == b"ET" {
-            (head, rest) = rest.split_first()?;
+        for closer in [&b"n"[..], b"ET"] {
+            if head.operator() == closer {
+                (head, rest) = rest.split_first()?;
+            }
         }
         let ok = matches!(head.operator(), b"Q" | b"EMC")
             && rest
