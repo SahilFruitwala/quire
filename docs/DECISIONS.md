@@ -3550,3 +3550,10 @@ Decided 2026-12-23. Amends D53, D122 and D128; follows D124.
 - **Tests:** `tests/draw.rs`, `draw_text.rs` and `place_image.rs`: each call keeps the original stream, with the same encoded bytes after a save; 20 draws on a page give three streams; balanced content gets one stream and no wrapper; content that changes the state is wrapped; split streams with a bare `cm`, an open `q` and an open `BT`; content that must be rewritten; a shared `/Contents` array and a shared stream; drawing twice; redaction after drawing removes the text from the saved file; a flatten after drawing reuses the wrap; and a refused call leaves the page as it was.
 - **Not done:** `Behind` mode and redaction still rewrite the content. A stray `Q` followed by a state change, such as `Q 0.5 0 0 0.5 0 0 cm`, still moves the drawing, as it did before: the stray `Q` closes the wrapper's `q`.
 - **Size:** core WASM 2,719,338 → 2,722,333 bytes (+3.0 KB), about 4 KB under the budget.
+
+## D240 — Clean-room check: 29 false alarms cleared
+Decided 2026-12-23.
+- **Causes:** rustc stores doc comments in `.rlib` files, and `SaveOptions::recompress_flate`'s named MuPDF (24). `AGENTS.md` and `CONTRIBUTING.md` name the engines and licences to avoid (4). Four bytes of a compressed font read `agPl` (1).
+- **Change:** the doc comment no longer names MuPDF. Both files count as prose, like `docs/`. In build artefacts, bare `AGPL` must be a whole word in capitals; `GNU Affero` and `agpl` with a `3` (`agpl-3.0`, `AGPLv3`) still fail in any case.
+- **Still fails in those two files:** `fz_`/`pdf_` API names, MuPDF source paths and file names.
+- **Old builds:** build files made before the change keep the old comment until they are rebuilt or cleaned (`cargo clean -p quire-pdf`, and again with `--target wasm32-unknown-unknown`). A rebuild leaves copies from earlier versions behind.
