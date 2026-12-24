@@ -3754,3 +3754,12 @@ Decided 2026-12-24. Follows D79, D188, D189 and D196.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Tests:** `draw.rs`: 1.2 million points of random shadings, on steps of the table, at the ends and by the centre, against the exact way; `render.rs`: wide shadings under clips that cut pixels; `blend.rs`: the memo between spaces, and pixels alike but for alpha.
 - **Size:** core WASM +3 KB.
+
+## D259 — An image drawn a quarter turned is turned first
+Decided 2026-12-24. Follows D76 and D158.
+- **Problem:** scans are often stored on their side with a page `/Rotate`. A row of the page then goes down a column of the image, a step through its whole memory for every pixel: a 2,338 × 1,653 scan (`0000095`) took 73 ms to draw where MuPDF took 57.
+- **Change:** `draw_raster` first copies such an image with its rows as columns, in blocks of 16 × 16, and draws the copy along its rows, the way upright images go. Bilinear is the same either way round, exactly. The image stays as it is when the copy would pass the render's memory limit, or when the part drawn is under an eighth of the image's pixels, as for a tile of a page.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000095` 73 → 52 ms.
+- **Tried and dropped:** blending each pair of columns once, as D158 does for rows. It made no difference: the time is in reading the columns.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Size:** core WASM +1.5 KB, 23 bytes under the budget.
