@@ -222,7 +222,51 @@ struct Clut {
     data: Vec<f32>,
 }
 
+/// What [`Profile::cmyk8`] works out: for each component's samples, the
+/// offset of the grid cell and the way into it; and the grid's strides.
+#[derive(Debug, Clone)]
+pub(super) struct Cmyk8 {
+    at: Box<[[(u32, f64); 256]; 4]>,
+    strides: [usize; 4],
+}
+
 impl Clut {
+    /// The cell of a `g`-point axis that `x` is in, and how far into it.
+    fn cell(x: f64, g: usize) -> (usize, f64) {
+        let p = x.clamp(0.0, 1.0) * g.saturating_sub(1) as f64;
+        let f = p.floor().min(g.saturating_sub(2) as f64).max(0.0);
+        // A one-point grid has no neighbour to step to.
+        (f as usize, if g > 1 { p - f } else { 0.0 })
+    }
+
+    /// [`Clut::eval`]'s walk for four inputs and three outputs, from the
+    /// corner at `idx`: the same sums. Inputs with equal fractions may go in
+    /// any order, as the corner between them has no weight.
+    fn walk4(&self, mut idx: usize, mut f: [(f64, usize); 4]) -> [f64; 3] {
+        for (i, j) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            if let Ok([a, b]) = f.get_disjoint_mut([i, j])
+                && a.0 < b.0
+            {
+                std::mem::swap(a, b);
+            }
+        }
+        let mut out = [0.0f64; 3];
+        let mut w_prev = 1.0;
+        for (f, stride) in f.into_iter().chain([(0.0, 0)]) {
+            let w = w_prev - f;
+            if w != 0.0
+                && let Some(c) = self.data.get(idx..).and_then(<[f32]>::first_chunk::<3>)
+            {
+                for (o, c) in out.iter_mut().zip(c) {
+                    *o += w * f64::from(*c);
+                }
+            }
+            w_prev = f;
+            idx = idx.saturating_add(stride);
+        }
+        out
+    }
+
     /// Simplex (tetrahedral for 3 inputs) interpolation in the cell around
     /// `x`: n + 1 corners, along the path that takes the inputs in
     /// decreasing order of their fraction, instead of multilinear's 2ⁿ
@@ -234,12 +278,10 @@ impl Clut {
         let mut s = self.outputs;
         for i in (0..n).rev() {
             let g = self.grid.get(i).copied().unwrap_or(1);
-            let p = x.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * g.saturating_sub(1) as f64;
-            let f = p.floor().min(g.saturating_sub(2) as f64).max(0.0);
-            idx = idx.saturating_add((f as usize).saturating_mul(s));
+            let (cell, f) = Clut::cell(x.get(i).copied().unwrap_or(0.0), g);
+            idx = idx.saturating_add(cell.saturating_mul(s));
             if let Some(fr) = frac.get_mut(i) {
-                // A one-point grid has no neighbour to step to.
-                *fr = (if g > 1 { p - f } else { 0.0 }, s);
+                *fr = (f, s);
             }
             s = s.saturating_mul(g);
         }
@@ -384,7 +426,7 @@ impl Profile {
     /// (ICC.1:2010 §6.3.2), so paper white keeps its tint.
     pub(crate) fn to_linear_srgb(&self, c: &[f64], intent: Intent) -> [f64; 3] {
         let at = |i: usize| c.get(i).copied().unwrap_or(0.0);
-        let mut xyz = match &self.model {
+        let xyz = match &self.model {
             Model::Gray(trc) => {
                 // Neutral at every intent: the curve gives luminance.
                 let y = trc.eval(at(0));
@@ -399,6 +441,82 @@ impl Profile {
                 None => return [0.0; 3],
             },
         };
+        self.pcs_to_linear_srgb(xyz, intent)
+    }
+
+    /// Of an RGB profile of three curves and a matrix: component `k`'s curve
+    /// at `x`. `None` for other profiles.
+    pub(super) fn channel(&self, k: usize, x: f64) -> Option<f64> {
+        match &self.model {
+            Model::Matrix(trc, _) => trc.get(k).map(|t| t.eval(x)),
+            _ => None,
+        }
+    }
+
+    /// [`Profile::to_linear_srgb`] of components whose curves
+    /// ([`Profile::channel`]) give `lin`.
+    pub(super) fn channels_to_linear_srgb(&self, lin: [f64; 3], intent: Intent) -> [f64; 3] {
+        match &self.model {
+            Model::Matrix(_, m) => self.pcs_to_linear_srgb(mul(m, lin), intent),
+            _ => [0.0; 3],
+        }
+    }
+
+    /// For a CMYK profile with a colour table: its first steps worked out
+    /// for every 8-bit sample, sample `v` of component `k` being
+    /// `component(k, v)`. `None` for other profiles.
+    pub(super) fn cmyk8(
+        &self,
+        intent: Intent,
+        component: impl Fn(usize, u8) -> f64,
+    ) -> Option<Cmyk8> {
+        let Model::Tables(t) = &self.model else {
+            return None;
+        };
+        let lut = t.pick(intent)?;
+        let clut = lut.clut.as_ref()?;
+        let grid: [usize; 4] = clut.grid.as_slice().try_into().ok()?;
+        if self.n != 4 || clut.outputs != 3 {
+            return None;
+        }
+        let mut at = Box::new([[(0u32, 0.0); 256]; 4]);
+        let mut strides = [0usize; 4];
+        let mut stride = 3usize;
+        for k in (0..4).rev() {
+            let g = grid.get(k).copied()?;
+            for v in 0..=255u8 {
+                let c = component(k, v);
+                let x = lut.a.get(k).map_or(c, |curve| curve.eval(c));
+                let (i, f) = Clut::cell(x, g);
+                *at.get_mut(k)?.get_mut(usize::from(v))? =
+                    (u32::try_from(i.checked_mul(stride)?).ok()?, f);
+            }
+            *strides.get_mut(k)? = stride;
+            stride = stride.checked_mul(g)?;
+        }
+        Some(Cmyk8 { at, strides })
+    }
+
+    /// [`Profile::to_linear_srgb`] of the 8-bit samples `px`, with `t` made
+    /// by [`Profile::cmyk8`] for the same intent.
+    pub(super) fn cmyk8_to_linear_srgb(&self, t: &Cmyk8, px: [u8; 4], intent: Intent) -> [f64; 3] {
+        let Model::Tables(m) = &self.model else {
+            return [0.0; 3];
+        };
+        let Some((lut, clut)) = m.pick(intent).and_then(|l| Some((l, l.clut.as_ref()?))) else {
+            return [0.0; 3];
+        };
+        let mut idx = 0usize;
+        let mut frac = [(0.0f64, 0usize); 4];
+        for (((o, v), row), stride) in frac.iter_mut().zip(px).zip(t.at.iter()).zip(t.strides) {
+            let (i, f) = row.get(usize::from(v)).copied().unwrap_or_default();
+            idx = idx.saturating_add(i as usize);
+            *o = (f, stride);
+        }
+        self.pcs_to_linear_srgb(lut.finish(clut.walk4(idx, frac)), intent)
+    }
+
+    fn pcs_to_linear_srgb(&self, mut xyz: [f64; 3], intent: Intent) -> [f64; 3] {
         if intent == Intent::AbsoluteColorimetric
             && let Some(w) = self.white
         {
@@ -428,6 +546,11 @@ impl Lut {
         if let Some(clut) = &self.clut {
             clut.eval(&x, &mut v);
         }
+        self.finish(v)
+    }
+
+    /// The steps after the colour table.
+    fn finish(&self, mut v: [f64; 3]) -> [f64; 3] {
         for (o, k) in v.iter_mut().zip(&self.m) {
             *o = k.eval(*o);
         }
@@ -714,7 +837,7 @@ fn lut(t: &[u8], n: usize, pcs_lab: bool) -> Option<Lut> {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A profile of class `mntr` with `tags` (signature, element bytes).
@@ -764,7 +887,7 @@ mod tests {
     }
 
     /// sRGB-like primaries (D50-adapted, as in sRGB IEC61966-2.1 profiles).
-    fn srgb_like() -> Vec<u8> {
+    pub(in crate::render) fn srgb_like() -> Vec<u8> {
         profile(
             b"RGB ",
             b"XYZ ",
@@ -869,6 +992,57 @@ mod tests {
         // L* 50 is Y 0.184; gray stays gray.
         let ink = p.to_linear_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::default());
         assert!(close(ink, [0.184; 3], 0.01), "{ink:?}");
+    }
+
+    /// The steps worked out ahead for 8-bit CMYK give the very numbers the
+    /// general way does, on grids of noise, one point on an axis included.
+    #[test]
+    fn cmyk8_matches_the_general_way() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for g in [1u8, 2, 3, 5] {
+            let mut t = b"mft2".to_vec();
+            t.extend_from_slice(&[0, 0, 0, 0, 4, 3, g, 0]);
+            for i in 0..9 {
+                t.extend_from_slice(&fixed(if i % 4 == 0 { 1.0 } else { 0.0 }));
+            }
+            t.extend_from_slice(&[0, 3, 0, 4]);
+            for _ in 0..4 * 3 + usize::from(g).pow(4) * 3 + 3 * 4 {
+                t.extend_from_slice(&(below(65536) as u16).to_be_bytes());
+            }
+            let tags = [(b"A2B0", t.clone()), (b"wtpt", xyz([0.8, 0.9, 0.7]))];
+            let p = Profile::parse(&profile(b"CMYK", b"Lab ", &tags)).unwrap();
+            for (intent, flip) in [
+                (Intent::default(), false),
+                (Intent::AbsoluteColorimetric, true),
+            ] {
+                let of = |k: usize, v: u8| {
+                    let c = f64::from(v) / 255.0;
+                    if flip && k != 2 { 1.0 - c } else { c }
+                };
+                let fast = p.cmyk8(intent, of).unwrap();
+                for _ in 0..4000 {
+                    // Often equal, or at either end.
+                    let some = below(256) as u8;
+                    let px: [u8; 4] = std::array::from_fn(|_| {
+                        [some, 0, 255, below(256) as u8][below(4) as usize]
+                    });
+                    let c: [f64; 4] = std::array::from_fn(|k| of(k, px[k]));
+                    assert_eq!(
+                        p.cmyk8_to_linear_srgb(&fast, px, intent),
+                        p.to_linear_srgb(&c, intent),
+                        "{px:?} on {g} points"
+                    );
+                }
+            }
+        }
+        let rgb = Profile::parse(&srgb_like()).unwrap();
+        assert!(rgb.cmyk8(Intent::default(), |_, _| 0.0).is_none());
     }
 
     /// A CMYK → Lab `mft2` like `mft2_cmyk_lab`, with L* of any ink `l`.

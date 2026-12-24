@@ -3730,3 +3730,16 @@ Decided 2026-12-24.
 - **Output:** the same results, errors, saves (byte for byte, full and incremental) and text after 18 random edits, most of them to the form, on each of 936 corpus files.
 - **Tests:** `fill.rs`: 36,000 random writes over forms of all shapes, each compared with listing the fields again.
 - **Size:** core WASM +2 KB.
+
+## D257 — Reduced images: palettes, masks and ICC profiles
+Decided 2026-12-24. Follows D75, D77, D155 and D159.
+- **Problem:** the pages where MuPDF drew clearly faster were mostly reduced images on paths that still worked a pixel at a time: Indexed images (scans in two colours, or a small palette image under a full-size mask), CMYK images under a finer mask, and 8-bit images in an ICC profile.
+- **Indexed:** the columns of one block that show one image pixel are added as a run, and an opaque 1-bit image is summed from its bits as D159 does for gray, each average worked out once per count.
+- **Masked samples:** spans that are all transparent are passed over at once, and a block that lies in one image pixel is weighed once. Blocks whose sums are in the same proportion have the same average, bit for bit, so those like the last one, or like one kept in a small table, take products instead of divisions and a colour conversion.
+- **Opaque RGB:** where there are more blocks than sums a block can have, each channel's average (or, in an ICC profile of curves and a matrix, its curve) is worked out once per sum.
+- **ICC, 8 bits:** a profile's curves, and for CMYK tables the grid cell and the way into it, are worked out once per sample value.
+- **Fixed:** the last samples of a 1-, 2- or 4-bit row cut short kept the values of the row above. They are now 0, like the rest of what is missing.
+- **Speed** (WASM, Node 24, first page at 1.5×, against MuPDF): `0000059` 118 → 19 ms (36), `0000395` 115 → 45 (35), `0000079` 106 → 40 (40), `0000065` 51 → 26 (30), `0000083` 53 → 41 (27), `0000416` 109 → 74 (62), `0000302` 275 → 227 (123).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte (1,600 megapixels).
+- **Tests:** `image.rs`: 1,500 random palette images and 160 random RGB ones, masked or not, against each block's average by definition; `icc.rs`: random CMYK grids against the general way.
+- **Size:** core WASM +17 KB.
