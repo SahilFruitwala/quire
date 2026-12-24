@@ -1996,3 +1996,224 @@ fn object_streams_stay_under_tight_decode_limits() {
     assert!(!back.xref().reconstructed);
     assert_eq!(back.pages().unwrap().len(), 4 * n);
 }
+
+/// A tagged page whose `Custom` elements have the attribute objects `attrs`
+/// (objects 7 and up, one element each), with a `/ClassMap` naming the
+/// second and third and a page resource that is the first.
+fn attributed(attrs: &[&str]) -> Vec<u8> {
+    let n = attrs.len();
+    let first = 7;
+    let elem = |i: usize| first + n + i;
+    let kids: String = (0..n).map(|i| format!("{} 0 R ", elem(i))).collect();
+    let owners: String = (0..n).map(|i| format!("{} 0 R ", elem(i))).collect();
+    let mut objects = vec![
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 4 0 R>>".to_owned(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>".to_owned(),
+        format!(
+            "<</Type /Page /Parent 2 0 R /StructParents 0 /Resources <</Properties <</M {first} 0 R>>>>>>"
+        ),
+        format!(
+            "<</Type /StructTreeRoot /K [5 0 R] /ParentTree <</Nums [0 [{owners}]]>> \
+             /RoleMap <</Custom /P>> /ClassMap <</one {} 0 R /two [{} 0 R {} 0 R]>>>>",
+            first + 1,
+            first + 2,
+            first + 1
+        ),
+        format!("<</Type /StructElem /S /Document /P 4 0 R /K [{kids}]>>"),
+        "(unused)".to_owned(),
+    ];
+    objects.extend(attrs.iter().map(|a| (*a).to_owned()));
+    objects.extend((0..n).map(|i| {
+        format!(
+            "<</Type /StructElem /S /Custom /P 5 0 R /Pg 3 0 R /K {i} /A {} 0 R>>",
+            first + i
+        )
+    }));
+    let bodies: Vec<&str> = objects.iter().map(String::as_str).collect();
+    build(&bodies)
+}
+
+/// Each `Custom` element's `/A`: the reference and what it resolves to.
+fn attributes(doc: &Document) -> Vec<(Object, Object)> {
+    elem_dicts(doc)
+        .iter()
+        .filter(|d| d.get(b"S").and_then(Object::as_name) == Some(b"Custom"))
+        .map(|d| {
+            let a = d.get(b"A").unwrap();
+            (a.clone(), doc.resolve(a).unwrap().clone())
+        })
+        .collect()
+}
+
+/// The direct value of a source object, as a saved copy reads back.
+fn value(doc: &Document, num: u32) -> Object {
+    doc.get(quire_pdf::ObjId::new(num, 0)).unwrap().clone()
+}
+
+/// Equal attribute objects that refer to nothing become one, within an
+/// input and across inputs, of the same document or not (D250). Every
+/// element still reads back the attributes it had, and the role and class
+/// maps still say the same.
+#[test]
+fn struct_tree_equal_attributes_are_shared() {
+    let plain = "<</O /Layout /Placement /Block>>";
+    let a_attrs = [
+        // 0: also the page's resource, so copied with the page first.
+        "<</O /Table /RowSpan 9>>",
+        plain,
+        plain,
+        "<</O /Layout /SpaceBefore 1>>",
+        "<</O /Layout /SpaceBefore 2>>",
+        plain,
+    ];
+    let a = open(attributed(&a_attrs));
+    let same_doc = open(attributed(&a_attrs));
+    // Another document, with the same class map.
+    let other = open(attributed(&[
+        "<</O /Table /RowSpan 9>>",
+        plain,
+        plain,
+        "<</O /List /ListNumbering /Disc>>",
+        "<</O /Layout /SpaceBefore 2>>",
+    ]));
+    for inputs in [
+        vec![&a],
+        vec![&a, &a],
+        vec![&a, &same_doc],
+        vec![&a, &other, &a],
+    ] {
+        let list: Vec<_> = inputs.iter().map(|d| whole(d)).collect();
+        let m = merge(&list).unwrap();
+        // Equal class map entries of two inputs are no clash.
+        assert!(!codes(&m).contains(&WarningCode::DroppedStructTree));
+        let back = round_trip(&m);
+        let got = attributes(&back);
+        let want: Vec<Object> = inputs
+            .iter()
+            .flat_map(|d| {
+                let n = d.pages().unwrap().len();
+                assert_eq!(n, 1);
+                let count = if std::ptr::eq(*d, &other) { 5 } else { 6 };
+                (0..count).map(|i| value(d, 7 + i))
+            })
+            .collect();
+        assert_eq!(got.len(), want.len());
+        for ((_, have), want) in got.iter().zip(&want) {
+            assert_eq!(have, want);
+        }
+        // One object per distinct value. The page resource's value is apart:
+        // its element uses the copy made with its page.
+        for (i, (r, v)) in got.iter().enumerate() {
+            for (s, w) in &got[..i] {
+                let resource =
+                    |o: &Object| matches!(o, Object::Dict(d) if d.get(b"RowSpan").is_some());
+                if !resource(v) {
+                    assert_eq!(r == s, v == w, "{v:?} {w:?}");
+                }
+            }
+        }
+        // Elements stay one per input.
+        let elements = elem_dicts(&back);
+        assert_eq!(elements.len(), want.len() + inputs.len());
+        // The maps of the first input, pointing at equal objects.
+        let root = struct_root(&back);
+        let map = |key: &[u8]| back.get_key(&root, key).unwrap().as_dict().unwrap().clone();
+        assert_eq!(map(b"RoleMap").get(b"Custom"), Some(&value_name("P")));
+        let classes = map(b"ClassMap");
+        let one = back.resolve(classes.get(b"one").unwrap()).unwrap();
+        assert_eq!(one, &value(&a, 8));
+        let Some(Object::Array(two)) = classes.get(b"two") else {
+            panic!()
+        };
+        assert_eq!(back.resolve(&two[0]).unwrap(), &value(&a, 9));
+        assert_eq!(back.resolve(&two[1]).unwrap(), &value(&a, 8));
+        // The page's resource reads as before.
+        let page = &back.pages().unwrap()[0].dict;
+        let res = back.get_key(page, b"Resources").unwrap().as_dict().unwrap();
+        let props = back.get_key(res, b"Properties").unwrap().as_dict().unwrap();
+        assert_eq!(back.get_key(props, b"M").unwrap(), &value(&a, 7));
+    }
+}
+
+fn value_name(n: &str) -> Object {
+    Object::Name(quire_pdf::Name::from(n))
+}
+
+/// What is not an attribute object that refers to nothing keeps one copy
+/// each, however equal (D250).
+#[test]
+fn struct_tree_shares_nothing_else() {
+    let long = format!("<</O /Layout /T ({})>>", "x".repeat(600));
+    let cases = [
+        // Refers to an object, directly or in an array.
+        "<</O /Layout /NS 6 0 R>>",
+        "<</O /Layout /BBox [0 0 6 0 R 1]>>",
+        // A parent-tree key of its own.
+        "<</O /Layout /StructParent 7>>",
+        // A stream.
+        "<</O /Layout /Length 0>>\nstream\n\nendstream",
+        // No attribute owner, and an owner that is no name.
+        "<</Type /MCR /MCID 1>>",
+        "<</O (Layout)>>",
+        // Too large to compare.
+        &long,
+    ];
+    for case in cases {
+        let a = open(attributed(&["null", case, case]));
+        let m = merge(&[whole(&a), whole(&a)]).unwrap();
+        let back = round_trip(&m);
+        let got = attributes_refs(&back);
+        // Per input: `null` is written as a null, the other two objects
+        // stay two.
+        assert_eq!(got.len(), 4, "{case}: {got:?}");
+        for (i, r) in got.iter().enumerate() {
+            assert!(!got[..i].contains(r), "{case}: {got:?}");
+        }
+    }
+    // Written differently: key order, and a literal or a hex string.
+    let a = open(attributed(&[
+        "null",
+        "<</O /X /K (A)>>",
+        "<</O /X /K <41>>>",
+        "<</K (A) /O /X>>",
+    ]));
+    let back = round_trip(&merge(&[whole(&a)]).unwrap());
+    let got = attributes_refs(&back);
+    assert_eq!(got.len(), 3);
+    assert!(got[0] != got[1] && got[1] != got[2] && got[0] != got[2]);
+}
+
+/// The `/A` references of the `Custom` elements.
+fn attributes_refs(doc: &Document) -> Vec<quire_pdf::ObjId> {
+    elem_dicts(doc)
+        .iter()
+        .filter_map(|d| d.get(b"A").and_then(Object::as_ref_id))
+        .collect()
+}
+
+/// Structure elements are never one, even with an attribute owner and no
+/// reference in them.
+#[test]
+fn struct_tree_equal_elements_stay_two() {
+    let elem = "<</S /Span /O /Layout>>";
+    let a = open(build(&[
+        "<</Type /Catalog /Pages 2 0 R /StructTreeRoot 4 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200]>>",
+        "<</Type /Page /Parent 2 0 R>>",
+        "<</Type /StructTreeRoot /K [5 0 R]>>",
+        "<</Type /StructElem /S /Document /P 4 0 R /Pg 3 0 R /K [0 6 0 R 7 0 R]>>",
+        elem,
+        elem,
+    ]));
+    let back = round_trip(&merge(&[whole(&a)]).unwrap());
+    let root = struct_root(&back);
+    let Some(Object::Array(top)) = root.get(b"K") else {
+        panic!()
+    };
+    let doc_elem = back.resolve(&top[0]).unwrap().as_dict().unwrap();
+    let Some(Object::Array(kids)) = doc_elem.get(b"K") else {
+        panic!()
+    };
+    assert_eq!(kids.len(), 3);
+    assert_ne!(kids[1], kids[2]);
+}

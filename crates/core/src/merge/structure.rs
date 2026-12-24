@@ -20,6 +20,7 @@ use crate::document::Document;
 use crate::error::Result;
 use crate::object::{Dict, IdMap, IdSet, Name, ObjId, Object};
 use crate::pagetree::Page;
+use crate::writer::write_object;
 
 use super::{Copier, out_dict};
 
@@ -29,6 +30,72 @@ const MAX_DEPTH: u32 = 256;
 const MAX_ELEMS: usize = 2_000_000;
 /// Most number-tree entries read.
 const MAX_NUMS: usize = 4_000_000;
+/// Largest attribute object compared with others, and most kept to compare.
+const MAX_ATTR_SIZE: usize = 512;
+const MAX_ATTRS: usize = 1 << 14;
+
+/// The attribute objects copied for the trees of the inputs so far, by
+/// their written form (D250).
+#[derive(Default)]
+pub(super) struct Attrs(BTreeMap<Vec<u8>, Object>);
+
+impl Attrs {
+    /// What `o` is looked up by; `None` unless it is a small attribute
+    /// object (a dictionary with an `/O` name, ISO 32000-1 §14.7.5) that
+    /// refers to nothing, so that any equal one can stand for it. Elements
+    /// and what has a parent-tree key stay their own.
+    pub(super) fn key(o: &Object) -> Option<Vec<u8>> {
+        let Object::Dict(d) = o else {
+            return None;
+        };
+        let mut room = MAX_ATTR_SIZE;
+        if !matches!(d.get(b"O"), Some(Object::Name(_)))
+            || is_elem(d)
+            || d.get(b"StructParent").is_some()
+            || !direct_and_small(o, &mut room)
+        {
+            return None;
+        }
+        let mut key = Vec::new();
+        write_object(&mut key, o);
+        // A short real can be hundreds of digits long.
+        (key.len() <= 2 * MAX_ATTR_SIZE).then_some(key)
+    }
+
+    pub(super) fn get(&self, key: &[u8]) -> Option<ObjId> {
+        self.0.get(key).and_then(Object::as_ref_id)
+    }
+
+    pub(super) fn add(&mut self, key: Vec<u8>, id: ObjId) {
+        if self.0.len() < MAX_ATTRS {
+            self.0.insert(key, Object::Ref(id));
+        }
+    }
+}
+
+/// Whether `o` holds no reference or stream, and its values and bytes of
+/// names and strings fit in `room`.
+fn direct_and_small(o: &Object, room: &mut usize) -> bool {
+    let bytes = match o {
+        Object::Ref(_) | Object::Stream(_) => return false,
+        Object::Name(n) => n.as_bytes().len(),
+        Object::String(s) => s.bytes.len(),
+        _ => 0,
+    };
+    let Some(left) = room.checked_sub(bytes.saturating_add(1)) else {
+        return false;
+    };
+    *room = left;
+    match o {
+        Object::Array(a) => a.iter().all(|x| direct_and_small(x, room)),
+        Object::Dict(d) => d.iter().all(|(k, v)| {
+            let left = room.checked_sub(k.as_bytes().len());
+            *room = left.unwrap_or(0);
+            left.is_some() && direct_and_small(v, room)
+        }),
+        _ => true,
+    }
+}
 
 /// The output structure tree, built up over the inputs (output terms).
 #[derive(Default)]
@@ -45,6 +112,7 @@ pub(super) struct Acc {
     marked: usize,
     /// Role/class map names dropped because an earlier input used them.
     pub clashes: usize,
+    attrs: Attrs,
 }
 
 /// What one input contributes, decided before its pages are copied.
@@ -664,8 +732,9 @@ pub(super) fn collect(
     acc: &mut Acc,
 ) -> Result<()> {
     // Everything copied from here on belongs to this input's tree: never
-    // shared with a later input of the same document.
-    copier.tracking_struct = true;
+    // shared with a later input of the same document, except attribute
+    // objects, which are shared by content.
+    copier.attrs = Some(std::mem::take(&mut acc.attrs));
     for k in &plan.kids {
         let c = copier.copy(k, out)?;
         if !matches!(c, Object::Null) {
@@ -700,7 +769,7 @@ pub(super) fn collect(
         }
         copier.drain(out)?;
     }
-    copier.tracking_struct = false;
+    acc.attrs = copier.attrs.take().unwrap_or_default();
     for (slot, m) in [(&mut acc.role_map, rm), (&mut acc.class_map, cm)] {
         let Some(m) = m.and_then(|m| out_dict(out, &m)) else {
             continue;
