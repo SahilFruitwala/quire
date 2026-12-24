@@ -1995,16 +1995,29 @@ fn turn(data: &[u8], w: usize, spare: usize) -> Option<Vec<u8>> {
     let to = out.as_chunks_mut::<4>().0;
     // `SIDE` image columns make `SIDE` rows of the result.
     for (x0, band) in (0..w).step_by(SIDE).zip(to.chunks_mut((SIDE * h).max(1))) {
-        for (y0, rows) in (0..h).step_by(SIDE).zip(from.chunks(SIDE * w)) {
-            for (x, line) in (x0..w).zip(band.chunks_exact_mut(h)) {
-                let column = rows.iter().skip(x).step_by(w);
-                for (d, s) in line.iter_mut().skip(y0).zip(column) {
-                    *d = *s;
-                }
+        turn_band::<SIDE>(from, (w, h), x0, band);
+    }
+    Some(out)
+}
+
+/// `SIDE` columns of the image `from`, or what is left of them, from `x0`
+/// on, as rows.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // `w · h · 4` was allocated
+fn turn_band<const SIDE: usize>(
+    from: &[[u8; 4]],
+    (w, h): (usize, usize),
+    x0: usize,
+    band: &mut [[u8; 4]],
+) {
+    for (y0, rows) in (0..h).step_by(SIDE).zip(from.chunks(SIDE * w)) {
+        for (x, line) in (x0..w).zip(band.chunks_exact_mut(h)) {
+            let column = rows.iter().skip(x).step_by(w);
+            for (d, s) in line.iter_mut().skip(y0).zip(column) {
+                *d = *s;
             }
         }
     }
-    Some(out)
 }
 
 /// `x / 255` for any `x`, as a multiply and shift (exact for all `u32`).

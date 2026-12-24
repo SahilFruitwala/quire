@@ -469,6 +469,7 @@ fn max_value(bpc: usize) -> f64 {
 }
 
 /// Unpack one row of `bpc`-bit samples into `out` (missing data is 0).
+#[inline(never)]
 fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
     match bpc {
         8 => {
@@ -611,6 +612,24 @@ impl Plane {
     }
 }
 
+/// One row of a mask's 1- or 8-bit samples to levels, by `table` or, eight
+/// at a time, by `by_bits`. What the row lacks is left as it is.
+#[inline(never)]
+fn levels(bpc: usize, table: &[u8], by_bits: &[[u8; 8]], row: &[u8], dst: &mut [u8]) {
+    if bpc == 8 {
+        for (d, b) in dst.iter_mut().zip(row) {
+            *d = table.get(usize::from(*b)).copied().unwrap_or(0);
+        }
+        return;
+    }
+    for (chunk, byte) in dst.chunks_mut(8).zip(row) {
+        if let Some(l) = by_bits.get(usize::from(*byte)) {
+            let n = chunk.len();
+            chunk.copy_from_slice(l.get(..n).unwrap_or_default());
+        }
+    }
+}
+
 /// Read a mask image into a plane. A soft mask's gray values are its
 /// alpha; a stencil (`/Mask` stream) paints where its decoded sample is 0.
 fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<Plane> {
@@ -684,18 +703,7 @@ fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<P
         for (y, dst) in a.chunks_exact_mut(w.max(1)).enumerate() {
             let start = y.saturating_mul(row_bytes);
             let row = smp.data.get(start..).unwrap_or_default();
-            if bpc == 8 {
-                for (d, b) in dst.iter_mut().zip(row) {
-                    *d = table.get(usize::from(*b)).copied().unwrap_or(0);
-                }
-            } else {
-                for (chunk, byte) in dst.chunks_mut(8).zip(row) {
-                    if let Some(l) = by_bits.get(usize::from(*byte)) {
-                        let n = chunk.len();
-                        chunk.copy_from_slice(l.get(..n).unwrap_or_default());
-                    }
-                }
-            }
+            levels(bpc, &table, &by_bits, row, dst);
         }
         return Some(Plane { w, h, a });
     }
@@ -993,6 +1001,7 @@ fn rgb_tables(conv: &Conv) -> Option<[&[u8; 256]; 3]> {
 /// channel's table: what `unpack` and [`Conv::rgb`] give, without the
 /// `u16` copy and the per-pixel dispatch. Pixels past the row's end are
 /// left as they are.
+#[inline(never)]
 fn rgb_row(t: [&[u8; 256]; 3], row: &[u8], out: &mut [[u8; 4]]) {
     let [t0, t1, t2] = t;
     let at = |t: &[u8; 256], v: u8| t.get(usize::from(v)).copied().unwrap_or(0);
@@ -1004,6 +1013,7 @@ fn rgb_row(t: [&[u8; 256]; 3], row: &[u8], out: &mut [[u8; 4]]) {
 /// The leading blocks of `sums` (one sum each) whose colour `by_sum`
 /// already holds: each is written to `out` at alpha 255 and its sum
 /// cleared. How many there were.
+#[inline(never)]
 fn known_blocks(sums: &mut [u64], by_sum: &[Option<[u8; 3]>], out: &mut Vec<u8>) -> usize {
     let mut done = 0usize;
     for s in sums {
@@ -1131,6 +1141,7 @@ fn clear(sum: &mut [u64]) {
 
 /// Add one row of `n` 8-bit components into `sums`, `fx` pixels to a
 /// block (D77): whole pixels at a time for the usual 1, 3 and 4.
+#[inline(never)]
 fn add_samples(row: &[u8], n: usize, fx: usize, sums: &mut [u64]) {
     fn add<const N: usize>(row: &[u8], fx: usize, sums: &mut [u64]) {
         let (blocks, _) = sums.as_chunks_mut::<N>();
@@ -1162,6 +1173,7 @@ fn bits_supported(fx: usize) -> bool {
 /// multiple of 8 and by bit groups when it divides 8. Bits past `w` don't
 /// count and bytes past the row's end count 0. False, adding nothing, for
 /// other `fx`.
+#[inline(never)]
 fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
     let fx = fx.max(1);
     if !bits_supported(fx) {
@@ -1239,6 +1251,7 @@ fn add_bits(row: &[u8], w: usize, fx: usize, sums: &mut [u64]) -> bool {
 /// to a block (D77, D159). Grid pixel `x` takes image pixel `xmap[x]` and
 /// alpha `alpha[x]`. Samples past the row's end count as 0 and alphas past
 /// the mask's as 255, as `unpack` and [`Plane::at`] read them.
+#[inline(never)]
 fn add_masked(
     row: &[u8],
     alpha: &[u8],
@@ -1320,6 +1333,7 @@ fn add_masked(
 /// cleared. `n`, up to 4, sums make a block; `mean` is the colour of sums
 /// over a weight.
 #[allow(clippy::arithmetic_side_effects)] // sums are at most 255 · 255 · 2¹⁶, below 2³²
+#[inline(never)]
 fn masked_blocks(
     sums: &mut [u64],
     alphas: &mut [u64],
@@ -1405,6 +1419,7 @@ fn add_masked_any(
 }
 
 /// [`add_samples`] for any component count and sample type.
+#[inline(never)]
 fn add_any<T: Copy + Into<u64>>(row: &[T], n: usize, fx: usize, sums: &mut [u64]) {
     for (block, sum) in row
         .chunks(fx.saturating_mul(n).max(1))
@@ -1479,6 +1494,7 @@ fn add_colour(acc: &mut [u32; 4], [r, g, b]: [u8; 3], count: u32) {
 
 /// One row of an opaque palette image, `fx` pixels to a block, added to
 /// `acc` as RGBA.
+#[inline(never)]
 fn add_colours(vals: &[u16], table: &[[u8; 3]], fx: usize, acc: &mut [u32]) {
     let blocks = acc.as_chunks_mut::<4>().0;
     for (px, sum) in vals.chunks(fx.max(1)).zip(blocks) {
@@ -1494,6 +1510,7 @@ fn add_colours(vals: &[u16], table: &[[u8; 3]], fx: usize, acc: &mut [u32]) {
 
 /// The sums of blocks of `count` pixels each, averaged into `out` and
 /// cleared.
+#[inline(never)]
 fn average(sums: &mut [u32], count: u32, out: &mut [u8]) {
     // The usual count, of a block a power of two each way: no division.
     if count.is_power_of_two() {
@@ -1513,6 +1530,7 @@ fn average(sums: &mut [u32], count: u32, out: &mut [u8]) {
 /// A band of an opaque 1-bit palette image: `ones` holds how many pixels of
 /// each block are the second of `table`'s colours. The first `whole` blocks
 /// have `count` pixels and the last one `rest`. As [`average`] of their sums.
+#[inline(never)]
 fn average_two(
     ones: &mut [u64],
     table: &[[u8; 3]],
@@ -1574,6 +1592,7 @@ fn runs(xmap: &[usize], fx: usize) -> Vec<Run> {
 
 /// One grid row of a masked palette image, added to `acc` as premultiplied
 /// RGBA: `alpha` holds the row's alphas and `vals` its image pixels.
+#[inline(never)]
 fn add_runs(alpha: &[u8], runs: &[Run], vals: &[u16], table: &[[u8; 3]], acc: &mut [u32]) {
     let blocks = acc.as_chunks_mut::<4>().0;
     let mut rest = alpha;
