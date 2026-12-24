@@ -1205,6 +1205,7 @@ impl DrawDevice {
         };
         let w = self.width as usize;
         let clip = self.eff.as_ref();
+        let spare = self.spare_bytes();
         let canvas = &mut self.data;
         // A stencil (image mask) is first made a premultiplied RGBA image
         // of its fill colour, one table lookup per mask sample, so it takes
@@ -1223,12 +1224,22 @@ impl DrawDevice {
                 .flat_map(|&a| table.get(usize::from(a)).copied().unwrap_or([0; 4]))
                 .collect()
         });
-        // Images and stencils (not tiles) take the integer path (D76).
+        // Images and stencils (not tiles) take the integer path (D76). One
+        // drawn a quarter turned is turned first, so that a row of the page
+        // goes along a row of it, not down a column through all its memory
+        // (D259). Not for a small part of a large one.
+        let texels = stencil_rgba.as_deref().unwrap_or(data);
+        let win_px = area.intersect(&self.win);
+        let part = win_px.width().saturating_mul(win_px.height());
+        let turned = (!wrap && fix(ax) == 0 && part >= iw.saturating_mul(ih) / 8)
+            .then(|| turn(texels, iw, spare))
+            .flatten();
+        let (tw, th) = if turned.is_some() { (ih, iw) } else { (iw, ih) };
         let fixed_point = (!wrap).then(|| Texels {
-            data: stencil_rgba.as_deref().unwrap_or(data),
-            w: iw,
-            xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
-            ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
+            data: turned.as_deref().unwrap_or(texels),
+            w: tw,
+            xmax: i64::try_from(tw).unwrap_or(i64::MAX).saturating_sub(1),
+            ymax: i64::try_from(th).unwrap_or(i64::MAX).saturating_sub(1),
         });
         let mut dirty = Dirty::default();
         // Scratch for `image_row`, kept across rows.
@@ -1264,6 +1275,16 @@ impl DrawDevice {
                         y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
                         dx: fix(ax),
                         dy: fix(ay),
+                    };
+                    let step = if turned.is_some() {
+                        Step {
+                            x: step.y,
+                            y: step.x,
+                            dx: step.dy,
+                            dy: step.dx,
+                        }
+                    } else {
+                        step
                     };
                     let (sx, sy) = step.at(usize::try_from(x0.saturating_sub(piece)).unwrap_or(0));
                     let step = Step {
@@ -1955,6 +1976,35 @@ impl Step {
             self.y.wrapping_add(self.dy.wrapping_mul(i)),
         )
     }
+}
+
+/// The RGBA image `data`, `w` wide, with its rows as columns: pixel
+/// `(x, y)` goes to `(y, x)`. `None` when that takes more than `spare`
+/// bytes.
+#[allow(clippy::arithmetic_side_effects)] // offsets within `data`
+fn turn(data: &[u8], w: usize, spare: usize) -> Option<Vec<u8>> {
+    // Squares small enough for their rows to stay in the cache together.
+    const SIDE: usize = 16;
+    let from = data.as_chunks::<4>().0;
+    let h = from.len().checked_div(w)?;
+    let mut out = Vec::new();
+    if data.len() > spare || out.try_reserve_exact(w * h * 4).is_err() {
+        return None;
+    }
+    out.resize(w * h * 4, 0);
+    let to = out.as_chunks_mut::<4>().0;
+    // `SIDE` image columns make `SIDE` rows of the result.
+    for (x0, band) in (0..w).step_by(SIDE).zip(to.chunks_mut((SIDE * h).max(1))) {
+        for (y0, rows) in (0..h).step_by(SIDE).zip(from.chunks(SIDE * w)) {
+            for (x, line) in (x0..w).zip(band.chunks_exact_mut(h)) {
+                let column = rows.iter().skip(x).step_by(w);
+                for (d, s) in line.iter_mut().skip(y0).zip(column) {
+                    *d = *s;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `x / 255` for any `x`, as a multiply and shift (exact for all `u32`).
@@ -3415,6 +3465,18 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(row, data[32..48]);
+    }
+
+    #[test]
+    fn turning_swaps_rows_and_columns() {
+        for (w, h) in [(1, 1), (16, 16), (17, 40), (50, 3), (33, 32)] {
+            let at = |x: usize, y: usize| [x as u8, y as u8, (x * y) as u8, 9];
+            let image: Vec<u8> = (0..w * h).flat_map(|i| at(i % w, i / w)).collect();
+            let want: Vec<u8> = (0..w * h).flat_map(|i| at(i / h, i % h)).collect();
+            assert_eq!(turn(&image, w, w * h * 4).unwrap(), want, "{w}x{h}");
+            assert!(turn(&image, w, w * h * 4 - 1).is_none());
+        }
+        assert!(turn(&[], 0, 9).is_none());
     }
 
     /// The short way to a table entry agrees with the exact one wherever it

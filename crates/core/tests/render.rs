@@ -1138,6 +1138,57 @@ fn axial_radial_and_function_shadings() {
     assert!(px(&p, 98, 25)[0] > 245);
 }
 
+/// An image drawn on its side is turned first, but not for a small part of
+/// it: both ways show the same pixels, with and without a clip (D259).
+#[test]
+fn images_on_their_side_draw_the_same_in_parts() {
+    let (w, h) = (90usize, 40usize);
+    let rgb: Vec<u8> = (0..w * h * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mask: Vec<u8> = (0..w * h).map(|i| (i * 7 % 256) as u8).collect();
+    let image = |extra: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {w} /Height {h} /BitsPerComponent 8 {extra}"
+            ),
+            &hex(if extra.contains("RGB") { &rgb } else { &mask }),
+        )
+    };
+    let objs = [
+        image("/ColorSpace /DeviceRGB /SMask 6 0 R"),
+        image("/ColorSpace /DeviceGray"),
+        image("/ColorSpace /DeviceRGB"),
+        image("/ColorSpace /DeviceGray /Decode [1 0]"),
+    ];
+    let res = "/Resources <</XObject <</A 5 0 R /B 7 0 R /C 8 0 R>>>>";
+    for turn in ["0 47.3 -99 0 99.6 1", "0 -47 99 0 0.4 49", "0 47 99 0 0 1"] {
+        for name in ["A", "B", "C"] {
+            for clip in ["", "50 25 m 99 0 l 50 50 l h W n"] {
+                let content =
+                    format!("0.5 1 0.8 rg 0 0 70 50 re f q {clip} {turn} cm /{name} Do Q");
+                let d = doc(res, &content, &objs);
+                let whole = render(&d);
+                assert_eq!((whole.width, whole.height), (100, 50));
+                let mut o = RenderOptions::default();
+                for x in 0..5 {
+                    for y in 0..5 {
+                        o.region = Some([x * 20, y * 10, 20, 10]);
+                        let part = d.render_page(0, &o).unwrap();
+                        for (i, j) in (0..200).map(|i| (i % 20, i / 20)) {
+                            assert_eq!(
+                                px(&part, i, j),
+                                px(&whole, x * 20 + i, y * 10 + j),
+                                "{turn} {name} {clip} at {i}, {j} of {x}, {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shadings wide enough to be worked out in blocks, under clips that cut
 /// pixels or cover them all (D258).
 #[test]
