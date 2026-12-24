@@ -88,6 +88,7 @@ pub struct Document {
     /// Page tree, built on first use, and kept across the edits that leave
     /// it as a walk would give it, its changed pages aside (D254).
     pub(crate) page_tree: RefCell<crate::pagetree::KeptTree>,
+    pub(crate) form: RefCell<crate::fill::KeptForm>,
     /// Structure-tree index for merge (D139), built on the second merge; cleared
     /// with the page tree on every mutation.
     pub(crate) struct_index: OnceCell<Arc<crate::merge::structure::Index>>,
@@ -417,6 +418,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num,
             page_tree: RefCell::default(),
+            form: RefCell::default(),
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
@@ -497,6 +499,7 @@ impl Document {
             overlay: BTreeMap::new(),
             next_num: 3,
             page_tree: RefCell::default(),
+            form: RefCell::default(),
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
@@ -535,6 +538,7 @@ impl Document {
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
         self.page_tree = RefCell::default();
+        self.form = RefCell::default();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -944,6 +948,7 @@ impl Document {
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
         self.tree_before_set(id, &obj);
+        self.form_before_set(id, &obj);
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -998,6 +1003,7 @@ impl Document {
 
     pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
         self.page_tree = RefCell::default();
+        self.form = RefCell::default();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();

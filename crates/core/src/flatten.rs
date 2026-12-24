@@ -295,9 +295,9 @@ impl Document {
     /// Terminal fields as (id, qualified name, widgets).
     fn located_fields(&self) -> Result<Vec<(ObjId, String, Vec<ObjId>)>> {
         Ok(self
-            .locate_fields()?
-            .into_iter()
-            .map(|f| (f.id, f.name, f.widgets))
+            .locate_fields()
+            .iter()
+            .map(|f| (f.id, f.name.clone(), f.widgets.clone()))
             .collect())
     }
 
@@ -632,7 +632,7 @@ impl Document {
         let Some(acro) = self.acroform() else {
             return Ok(());
         };
-        let left: Vec<Object> = match self.get_key(&acro, b"Fields") {
+        let left: Vec<Object> = match self.get_key(acro, b"Fields") {
             Ok(Object::Array(a)) => a
                 .iter()
                 .filter(|o| o.as_ref_id().is_none_or(|r| !gone.contains(&r)))
@@ -643,7 +643,7 @@ impl Document {
         if left.is_empty() {
             return self.drop_acroform();
         }
-        let mut acro = acro;
+        let mut acro = acro.clone();
         acro.insert(Name::from("Fields"), Object::Array(left));
         let root = self.catalog_id()?;
         let mut cat = self.catalog()?.clone();

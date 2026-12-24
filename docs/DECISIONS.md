@@ -3721,3 +3721,12 @@ Decided 2026-12-24. Amends D56 and D119.
 - **Output:** after 18 random edits, half of them inserts, deletes and reorders, on each of 936 corpus files, the open document and its reopened saves (full and incremental) show the same page boxes, links, annotations, text and outline.
 - **Tests:** `pagetree.rs`: 2,400 random edits among destinations by number, each compared with a document that builds a new tree every time, and the `/Count`s, `/Parent`s and kids checked; a tree grown to 604 pages and cut to one.
 - **Size:** core WASM +11 KB.
+
+## D256 — The form's fields are listed once (#313)
+Decided 2026-12-24.
+- **Problem:** `add_field` and `set_field` listed every field of the form for each call, and filling a field copied the form's dictionary, with its list of fields. With 4,000 fields a call took 1.0 ms and 1.9 ms.
+- **Change:** the list is kept with the numbers of the objects read for it. `Document::set` drops it when one of those is written with a different `/AcroForm`, `/Fields`, `/Kids` or `/T`, or as something other than a dictionary. It isn't kept when an object was missing, since a new one could take its number. `add_field` adds the new field to the kept list.
+- **Speed** (WASM, Node 24, 4,000 fields on 10 pages): `addField` 1,019 → 119 µs, `setField` 1,882 → 15 µs a call. What still grows is the copying of `/Fields` and of the page's `/Annots`.
+- **Output:** the same results, errors, saves (byte for byte, full and incremental) and text after 18 random edits, most of them to the form, on each of 936 corpus files.
+- **Tests:** `fill.rs`: 36,000 random writes over forms of all shapes, each compared with listing the fields again.
+- **Size:** core WASM +2 KB.
