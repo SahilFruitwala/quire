@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::idhash;
-use crate::object::{Dict, IdMap, Name, ObjId, Object, PdfString, Stream, StreamData};
+use crate::object::{Dict, IdMap, IdSet, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::xref::XrefEntry;
 
 /// Default for [`SaveOptions::compress_level`].
@@ -345,11 +345,10 @@ impl Document {
             None => crate::images::MattePlan::default(),
         };
         // Page objects, by the page tree (a leaf may lack `/Type`).
-        let mut page_ids: Vec<ObjId> = self
+        let page_ids: IdSet = self
             .page_tree()
             .map(|t| t.pages.iter().map(|p| p.id).collect())
             .unwrap_or_default();
-        page_ids.sort_unstable();
         let mut prepared: Vec<Prepared> = Vec::new();
         let mut report = SaveReport::default();
         // Font programs seen from a descriptor, and those the plan replaced.
@@ -520,9 +519,7 @@ impl Document {
                 other => {
                     // A page's `/Contents` keeps only streams (D193).
                     let fixed = match other {
-                        Object::Dict(d) if page_ids.binary_search(&id).is_ok() => {
-                            self.stream_contents(d)?
-                        }
+                        Object::Dict(d) if page_ids.contains(&id) => self.stream_contents(d)?,
                         _ => None,
                     };
                     // The catalog's and a page's hidden data (D219).
@@ -530,7 +527,7 @@ impl Document {
                         Object::Dict(d) if opts.strip_hidden => {
                             let keys: &[&[u8]] = if id == root {
                                 &[b"PieceInfo"]
-                            } else if page_ids.binary_search(&id).is_ok() {
+                            } else if page_ids.contains(&id) {
                                 &[b"PieceInfo", b"Thumb"]
                             } else {
                                 &[]
@@ -581,10 +578,7 @@ impl Document {
         let mut new_info = info.and_then(|i| renum.get(&i));
         // Dedup compares objects by their output form, so compress
         // renumbers up front; a plain save renumbers while writing.
-        let mut written_programs: Option<(
-            std::collections::BTreeSet<u32>,
-            std::collections::BTreeSet<u32>,
-        )> = None;
+        let mut written_programs: Option<(IdSet, IdSet)> = None;
         let map = if opts.compress {
             for p in &mut prepared {
                 match p {
@@ -601,6 +595,7 @@ impl Document {
                     .get(id)
                     .and_then(|n| table.get(n as usize).copied())
                     .filter(|n| *n != 0)
+                    .map(|n| ObjId::new(n, 0))
             };
             written_programs = Some((
                 programs.keys().filter_map(out).collect(),

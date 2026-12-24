@@ -4,6 +4,8 @@
 //! several KB of WASM each. Code where speed doesn't hinge on the sort sorts
 //! `f64` keys through [`order_of`] instead, one instantiation for all.
 
+use crate::object::ObjId;
+
 /// Indices of `keys` in ascending order, ties by index.
 ///
 /// A stable merge sort of our own over (key, index) pairs (D202): the
@@ -119,6 +121,23 @@ pub(crate) fn sort_by<T>(v: &mut Vec<T>, less: impl Fn(&T, &T) -> bool) {
     );
 }
 
+/// Sort `v` stably by an exact `f64` key, through [`order_of`].
+pub(crate) fn sort_by_key<T>(v: &mut Vec<T>, key: impl Fn(&T) -> f64) {
+    let keys: Vec<f64> = v.iter().map(key).collect();
+    let mut slots: Vec<Option<T>> = v.drain(..).map(Some).collect();
+    v.extend(
+        order_of(&keys)
+            .iter()
+            .filter_map(|i| slots.get_mut(*i).and_then(Option::take)),
+    );
+}
+
+/// The [`sort_by_key`] key that orders ids as `ObjId` does: number, then
+/// generation. 48 bits, so exact in an `f64`.
+pub(crate) fn id_key(id: ObjId) -> f64 {
+    f64::from(id.num) * 65536.0 + f64::from(id.generation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +175,23 @@ mod tests {
             want.sort_by(|a, b| down[*a].total_cmp(&down[*b]).then(a.cmp(b)));
             assert_eq!(order_of(&down), want);
         }
+    }
+
+    #[test]
+    fn ids_sort_as_they_compare() {
+        let some = [0, 1, 2, 9, 10, 65_535, 65_536, u32::MAX - 1, u32::MAX];
+        let mut v: Vec<(ObjId, usize)> = Vec::new();
+        for (i, num) in some.iter().rev().enumerate() {
+            for g in [u16::MAX, 0, 1, 0] {
+                v.push((ObjId::new(*num, g), i));
+            }
+        }
+        let mut want = v.clone();
+        want.sort_by_key(|p| p.0);
+        sort_by_key(&mut v, |p| id_key(p.0));
+        assert_eq!(v, want);
+        // `clean`'s second kind of place comes after any id.
+        assert!(id_key(ObjId::new(u32::MAX, u16::MAX)) < 2f64.powi(48));
     }
 
     #[test]

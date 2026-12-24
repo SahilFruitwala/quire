@@ -93,7 +93,7 @@ impl Used {
 }
 
 /// Where a resource dictionary lives.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Loc {
     /// An indirect object.
     Ref(ObjId),
@@ -607,7 +607,11 @@ impl<'a> Cleaner<'a> {
         // names and the objects referring to them.
         let mut cats: HashMap<ObjId, (usize, Used, HashSet<ObjId>)> = HashMap::new();
         let mut locs: Vec<_> = self.usage.iter().collect();
-        locs.sort_by_key(|(l, _)| **l);
+        crate::sortkey::sort_by_key(&mut locs, |(l, _)| match l {
+            Loc::Ref(id) => crate::sortkey::id_key(*id),
+            // After every `Ref`: past the 48 bits of an id.
+            Loc::In(id) => 2f64.powi(48) + crate::sortkey::id_key(*id),
+        });
         for (loc, used) in locs {
             let (res, holder) = match loc {
                 Loc::Ref(r) => {
@@ -676,7 +680,7 @@ impl<'a> Cleaner<'a> {
             }
         }
         let mut cats: Vec<_> = cats.into_iter().collect();
-        cats.sort_by_key(|(id, _)| *id);
+        crate::sortkey::sort_by_key(&mut cats, |(id, _)| crate::sortkey::id_key(*id));
         for (f, (cat, used, holders)) in cats {
             if used.unknown || refs.get(&f).copied() != Some(holders.len()) {
                 continue;

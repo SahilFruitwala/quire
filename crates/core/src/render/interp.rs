@@ -2075,7 +2075,7 @@ impl Interp<'_> {
         let bits = |m: &Matrix| m.map(f64::to_bits);
         let key = g.as_ref_id().map(|group| {
             let mut active: Vec<ObjId> = self.active.iter().copied().collect();
-            active.sort_unstable();
+            crate::sortkey::sort_by_key(&mut active, |id| crate::sortkey::id_key(*id));
             LevelKey {
                 group,
                 ctm: bits(ctm),

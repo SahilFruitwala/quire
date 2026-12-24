@@ -3687,3 +3687,12 @@ Decided 2026-12-24. Amends D247.
 - **Output:** byte for byte the same on 1,029 files, drawn on up to eight pages each.
 - **Tests:** debug builds compare the quick and the plain scan on every draw, so tests and fuzzing do too; `content.rs`: odd words at every place in a block, random contents, every byte value. Each rule was switched off once to see a test fail.
 - **Size:** core WASM +1,152 bytes.
+
+## D253 — Rare sorts share one sort (#304)
+Decided 2026-12-24. Follows D99, D101 and D202.
+- **Problem:** the standard sorts are compiled once per element type. Six that sort short or rare lists (the plans of a clean and a greyscale save, soft masks, list box choices, right-to-left ligatures) took 24 KB of the core. `BTreeSet::from_iter` sorts too: 5 KB more.
+- **Change:** they go through `sortkey`. `sort_by_key` sorts by an `f64` key with `order_of`; `id_key` makes one of an object id, whose 48 bits an `f64` holds exactly. The page ids and embedded fonts of a save are only looked up or counted, so they are hash sets.
+- **Kept:** the renderer's sorts of edges and crossings, which run for every path.
+- **Result:** 2,718,810 → 2,690,736 bytes (−28,074), 36,585 under the limit, which is unchanged.
+- **Output:** the same on 1,003 corpus files: five kinds of save, the text of up to 12 pages, and two pages rendered. Times are level.
+- **Tests:** `sortkey.rs`: ids sort by key as they compare.

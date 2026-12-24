@@ -323,7 +323,7 @@ impl Document {
                         idx.push(i);
                     }
                 }
-                idx.sort_unstable();
+                crate::sortkey::sort_by(&mut idx, |a, b| a < b);
                 d.insert(Name::from("Opt"), opts(options));
                 let v = match selected.as_slice() {
                     [] => None,

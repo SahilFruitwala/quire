@@ -1510,7 +1510,14 @@ fn reading_order(chars: &mut Vec<TextChar>, glyph: &[usize]) {
     let text: Vec<char> = chars.iter().map(|c| c.c).collect();
     if let Some(mut order) = bidi::logical_order(&text) {
         for run in order.chunk_by_mut(|a, b| glyph.get(*a) == glyph.get(*b)) {
-            run.sort_unstable();
+            if run.len() < 2 {
+                continue;
+            }
+            let keys: Vec<f64> = run.iter().map(|i| *i as f64).collect();
+            let old = run.to_vec();
+            for (slot, i) in run.iter_mut().zip(order_of(&keys)) {
+                *slot = old.get(i).copied().unwrap_or(*slot);
+            }
         }
         let mut slots: Vec<Option<TextChar>> =
             std::mem::take(chars).into_iter().map(Some).collect();
