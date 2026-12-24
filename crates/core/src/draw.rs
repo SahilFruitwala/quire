@@ -559,7 +559,6 @@ impl Document {
                 crate::redact::set_resources(self, page.id, res)?;
             }
         }
-        self.keep_page_tree(tree, index);
         Ok(out)
     }
 }

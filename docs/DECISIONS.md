@@ -3687,3 +3687,134 @@ Decided 2026-12-24. Amends D247.
 - **Output:** byte for byte the same on 1,029 files, drawn on up to eight pages each.
 - **Tests:** debug builds compare the quick and the plain scan on every draw, so tests and fuzzing do too; `content.rs`: odd words at every place in a block, random contents, every byte value. Each rule was switched off once to see a test fail.
 - **Size:** core WASM +1,152 bytes.
+
+## D253 — Rare sorts share one sort (#304)
+Decided 2026-12-24. Follows D99, D101 and D202.
+- **Problem:** the standard sorts are compiled once per element type. Six that sort short or rare lists (the plans of a clean and a greyscale save, soft masks, list box choices, right-to-left ligatures) took 24 KB of the core. `BTreeSet::from_iter` sorts too: 5 KB more.
+- **Change:** they go through `sortkey`. `sort_by_key` sorts by an `f64` key with `order_of`; `id_key` makes one of an object id, whose 48 bits an `f64` holds exactly. The page ids and embedded fonts of a save are only looked up or counted, so they are hash sets.
+- **Kept:** the renderer's sorts of edges and crossings, which run for every path.
+- **Result:** 2,718,810 → 2,690,736 bytes (−28,074), 36,585 under the limit, which is unchanged.
+- **Output:** the same on 1,003 corpus files: five kinds of save, the text of up to 12 pages, and two pages rendered. Times are level.
+- **Tests:** `sortkey.rs`: ids sort by key as they compare.
+
+## D254 — Any edit keeps the page tree it can't have changed (#313)
+Decided 2026-12-24. Replaces the checks of D249 and D251 that each call made for itself.
+- **Problem:** rotating, resizing, redacting and setting page boxes cleared the page tree, so each call walked every page again. Only draws, annotations, links and new fields put it back.
+- **Change:** `Document::set` and `add` decide. In a sound tree (D249) a new object can't be part of it, and a written one is only if the walk read its number. A written page is noted, and its entry is read again at the next look. The tree is walked again when a node, a part of an indirect `/Kids` or the catalog's `/Pages` is written, when more than 8 pages change between two looks, when the tree isn't sound, or while a caller still holds it.
+- **A page's entry** takes what it doesn't have itself from the nodes above it. The old code took it from the page's previous entry, which would be wrong once an edit removes a page's own `/CropBox`, as `resize_pages` does.
+- **Links:** reading a page's links no longer lists all pages; the first 8 destinations are looked for in the list, and an index is built after that.
+- **Speed** (WASM, Node 24, one call per page, 1,000 pages): rotate 360 → 6 ms, page box 386 → 4 ms, resize 384 → 6 ms, links 38 → 3 ms, redact 1,118 → 472 ms.
+- **Not done:** `insert_blank_page`, `insert_pages`, `delete_pages` and `reorder_pages` build a new tree each time. `add_field` and `set_field` grow with the number of fields.
+- **Differences:** where the tree is now kept, a walk's warnings aren't repeated.
+- **Output:** the same results, errors, saves (full and incremental) and text after 18 random edits on each of 936 corpus files.
+- **Tests:** `pagetree.rs`: about 36,000 random writes over trees of all shapes, each compared with a fresh walk; every page edit after every other, with walks counted.
+- **Size:** core WASM +2,438 bytes.
+
+## D255 — Pages come and go in place (#313)
+Decided 2026-12-24. Amends D56 and D119.
+- **Problem:** `insert_blank_page`, `insert_pages_from`, `copy_pages` and `delete_pages` built a new page tree for every call, writing every page, and looked at every destination for page numbers. 1,000 blank pages put into a 1,000-page document one at a time took 5.0 s.
+- **Change:** the first such call still builds a balanced tree (`rebuild_tree`), which is then walked and kept as *built*: nothing in it is inherited and every `/Count` is right. Later calls write only the new pages, the node they go in and the `/Count`s above it. A node left empty goes; the root stays. The tree is built again when a node would hold more than 256 pages, when more than 8 pages go at once, or when an edit has changed a page since the last look.
+- **Page numbers in destinations** are pinned to page objects by the first call (D56). After that only an object written since can hold one, so `Document::set` and `add` check what is written: something that holds a destination by number, or that may lead to one, has everything looked at again. Of a page only its annotations count, and up to 8 such pages are looked at alone. A number past the last page can't be pinned, so the smallest one is remembered, and everything is looked at again once there are that many pages.
+- **Speed** (WASM, Node 24, 1,000 calls on 1,000 pages): insert a blank page 4,953 → 8 ms, delete the last page 615 → 6 ms.
+- **Differences:** object numbers, since fewer nodes are made, and the shape of the tree in saved files after several calls.
+- **Not done:** `reorder_pages` builds a tree each time. It names every page anyway.
+- **Output:** after 18 random edits, half of them inserts, deletes and reorders, on each of 936 corpus files, the open document and its reopened saves (full and incremental) show the same page boxes, links, annotations, text and outline.
+- **Tests:** `pagetree.rs`: 2,400 random edits among destinations by number, each compared with a document that builds a new tree every time, and the `/Count`s, `/Parent`s and kids checked; a tree grown to 604 pages and cut to one.
+- **Size:** core WASM +11 KB.
+
+## D256 — The form's fields are listed once (#313)
+Decided 2026-12-24.
+- **Problem:** `add_field` and `set_field` listed every field of the form for each call, and filling a field copied the form's dictionary, with its list of fields. With 4,000 fields a call took 1.0 ms and 1.9 ms.
+- **Change:** the list is kept with the numbers of the objects read for it. `Document::set` drops it when one of those is written with a different `/AcroForm`, `/Fields`, `/Kids` or `/T`, or as something other than a dictionary. It isn't kept when an object was missing, since a new one could take its number. `add_field` adds the new field to the kept list.
+- **Speed** (WASM, Node 24, 4,000 fields on 10 pages): `addField` 1,019 → 119 µs, `setField` 1,882 → 15 µs a call. What still grows is the copying of `/Fields` and of the page's `/Annots`.
+- **Output:** the same results, errors, saves (byte for byte, full and incremental) and text after 18 random edits, most of them to the form, on each of 936 corpus files.
+- **Tests:** `fill.rs`: 36,000 random writes over forms of all shapes, each compared with listing the fields again.
+- **Size:** core WASM +2 KB.
+
+## D257 — Reduced images: palettes, masks and ICC profiles
+Decided 2026-12-24. Follows D75, D77, D155 and D159.
+- **Problem:** the pages where MuPDF drew clearly faster were mostly reduced images on paths that still worked a pixel at a time: Indexed images (scans in two colours, or a small palette image under a full-size mask), CMYK images under a finer mask, and 8-bit images in an ICC profile.
+- **Indexed:** the columns of one block that show one image pixel are added as a run, and an opaque 1-bit image is summed from its bits as D159 does for gray, each average worked out once per count.
+- **Masked samples:** spans that are all transparent are passed over at once, and a block that lies in one image pixel is weighed once. Blocks whose sums are in the same proportion have the same average, bit for bit, so those like the last one, or like one kept in a small table, take products instead of divisions and a colour conversion.
+- **Opaque RGB:** where there are more blocks than sums a block can have, each channel's average (or, in an ICC profile of curves and a matrix, its curve) is worked out once per sum.
+- **ICC, 8 bits:** a profile's curves, and for CMYK tables the grid cell and the way into it, are worked out once per sample value.
+- **Fixed:** the last samples of a 1-, 2- or 4-bit row cut short kept the values of the row above. They are now 0, like the rest of what is missing.
+- **Speed** (WASM, Node 24, first page at 1.5×, against MuPDF): `0000059` 118 → 19 ms (36), `0000395` 115 → 45 (35), `0000079` 106 → 40 (40), `0000065` 51 → 26 (30), `0000083` 53 → 41 (27), `0000416` 109 → 74 (62), `0000302` 275 → 227 (123).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte (1,600 megapixels).
+- **Tests:** `image.rs`: 1,500 random palette images and 160 random RGB ones, masked or not, against each block's average by definition; `icc.rs`: random CMYK grids against the general way.
+- **Size:** core WASM +17 KB.
+
+## D258 — CMYK groups and radial shadings
+Decided 2026-12-24. Follows D79, D188, D189 and D196.
+- **Problem:** after D257 the slowest pages next to MuPDF were one that blends photos in CMYK groups (`0000249`) and one with two page-sized radial shadings (`0000321`).
+- **Groups:** nearly always the source or the backdrop is the pixel it was one step before (a shadow of one colour over a photo, or a photo over white), so the last colour of each in the group's space is kept. Pixels a group leaves alone return before the lookup. The walk through the gamut's lattice steps by offsets, and solving a point is kept out of it.
+- **Radial shadings** whose circles share a centre take `s = (d − r0) / (r1 − r0)`, a root, in place of solving for two and dividing. As for axial ones (D79) the table entry is taken from it only when `s` is further from a step than the roundings could move it; the exact way decides the rest.
+- **Both kinds** work out the places of 64 pixels at a time, which vectorizes, and ask the clip only about pixels that it may cut.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000249` 340 → 265 ms (MuPDF 195), `0000321` 141 → 114 ms (MuPDF 97).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `draw.rs`: 1.2 million points of random shadings, on steps of the table, at the ends and by the centre, against the exact way; `render.rs`: wide shadings under clips that cut pixels; `blend.rs`: the memo between spaces, and pixels alike but for alpha.
+- **Size:** core WASM +3 KB.
+
+## D259 — An image drawn a quarter turned is turned first
+Decided 2026-12-24. Follows D76 and D158.
+- **Problem:** scans are often stored on their side with a page `/Rotate`. A row of the page then goes down a column of the image, a step through its whole memory for every pixel: a 2,338 × 1,653 scan (`0000095`) took 73 ms to draw where MuPDF took 57.
+- **Change:** `draw_raster` first copies such an image with its rows as columns, in blocks of 16 × 16, and draws the copy along its rows, the way upright images go. Bilinear is the same either way round, exactly. The image stays as it is when the copy would pass the render's memory limit, or when the part drawn is under an eighth of the image's pixels, as for a tile of a page.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000095` 73 → 52 ms.
+- **Tried and dropped:** blending each pair of columns once, as D158 does for rows. It made no difference: the time is in reading the columns.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Size:** core WASM +1.5 KB, 23 bytes under the budget.
+
+## D260 — Functions that differ only in constants share a body in WASM
+Decided 2026-12-24. Follows D130 and D244.
+- **Problem:** D259 left 23 bytes under the size budget (D213). Generic code compiled for several types (hash tables, B-trees, sorts, the two vector devices) often comes out the same but for a size or an offset.
+- **Change:** `wasm-opt` runs `--merge-similar-functions` after `-O3`: one body takes what differs as arguments. Nothing else changes: the Rust builds don't use it.
+- **Size:** core WASM 2,727,298 → 2,717,067 bytes.
+- **Speed:** opening, text, rendering, saving and compressing 132 and then 188 corpus files, both builds in turn, best of 4: on average none is slower by more than 1%, and saving is 3–5% faster. The first `open` and `save` compile about as much code (340 functions for 328).
+- **Tried and dropped:** `-O3` twice (0.6 KB), `--code-folding`, lower inlining limits (under 0.1 KB), `--gufa-optimizing` (larger). One JPEG buffer type for gray, RGB and CMYK would save about 16 KB, but encoding was 14% slower (see `JpegSamples`).
+
+## D261 — CMYK photos a group of pixels at a time
+Decided 2026-12-24. Follows D71, D75, D90 and D257.
+- **Problem:** pages with CMYK JPEGs were still 10–60% slower than MuPDF's. Turning YCCK into CMYK, the polynomial that turns DeviceCMYK into sRGB, and the IDCT of reduced JPEGs worked out one number at a time.
+- **DeviceCMYK to sRGB** (8 bits, unreduced, opaque, as it is or inverted by `/Decode`): 16 pixels at a time in single precision. A pixel with a value within 0.002 of the middle between two bytes, about 1 in 80, is worked out again in double precision, so the bytes are the same.
+- **YCCK to CMYK:** a pixel is one 32-bit lane, its bytes taken and put by shifts, which vectorizes.
+- **Reduced JPEGs** (`vendor/zune-jpeg/src/scaled.rs`): a row of samples is added up at once, in vectors under `wasm_simd`. LLVM doesn't vectorize loops this short. Coefficients of zero are passed over.
+- **Loops kept in functions of their own:** `wasm-opt` inlines a function with one caller, whatever its size. V8 optimizes a function only after some calls, so the CMYK loop, inlined into `load_image`, ran unoptimized through the whole image. `build-wasm.sh` keeps it and the YCCK loop apart. Look out for this with any loop over pixels.
+- **Speed** (WASM, Node 24, first page at 1.5×, before → after / MuPDF): `0000010` 79 → 66 / 59 ms, `0000258` 155 → 109 / 111, `0000225` 67 → 54 / 58, `0000302` 256 → 225 / 141.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `colour.rs`: 1.9 million pixels against the polynomial in double precision; `image.rs`: YCCK against the formula; `render.rs`: CMYK images against the same pixels in strips too narrow for a group, with pixels that single precision gets wrong.
+- **Size:** core WASM +0.6 KB.
+
+## D262 — PNG predictors a row at a time
+Decided 2026-12-24. Follows D261.
+- **Problem:** undoing PNG predictors was the slowest part of pages with PNG-filtered images, and the first time a stream was read it took twice as long. Each byte chose its row's filter anew and checked every read, each row was allocated, and all rows were done in one call, which V8 can't optimize while it runs (D261).
+- **Change:** `filters::undo_row` undoes one row in place in the output, with one loop for each filter. A loop walks the row beside itself, moved by a pixel, so one serves pixels of every size. The TIFF predictor is the same as Sub.
+- **Copies for pixels of 1, 3 and 4 bytes** were as fast and 6.6 KB larger.
+- **Speed** (WASM, Node 24, `0000544`, first page at 1.5×): 297 → 266 ms (MuPDF 446). First draws in a new process gain most: `0000544` 558 → 399 ms, `0000267` 162 → 81, `0000449` 79 → 56.
+- **Tests:** `filters.rs`: every filter, pixels of 1–12 bytes, rows of 1–29 bytes and last rows cut short, against the definition.
+- **Size:** core WASM +1 KB.
+
+## D263 — Loops over an image's rows are functions of their own
+Decided 2026-12-24. Follows D195, D261 and D262.
+- **Problem:** `load_image` was the largest part of the time a first draw takes over later ones. V8 starts every function in quick, slow code and replaces it only at a later call. The helpers that work on a row each had one caller, so `wasm-opt` inlined them, and whole images went through the slow code.
+- **Change:** those helpers, the rows of masks and the bands of turned images (D259) are `#[inline(never)]` and listed in `KEEP_APART`. The arithmetic is unchanged.
+- **Speed, first draw in a new process** (WASM, Node 24): `0000544` 399 → 345 ms, `0000395` 80 → 76 ms; `0000267` and `0000449` no change. Together with D262, −4% on average over 111 corpus files, mostly without images. Later draws take the same time.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **What is left** of a first draw's extra time is spread over the interpreter, the rasterizer and fonts; compiling about 420 KB of function bodies is some 5 ms of it.
+- **Size:** core WASM +0.3 KB.
+
+## D264 — Images of 1, 2 and 4 bits under a finer mask
+Decided 2026-12-24. Follows D77, D159 and D257.
+- **Problem:** the slowest page next to MuPDF (`0000509`) draws its text as tiny images of 1 bit under masks thousands of pixels wide. Reduced images with a mask passed over transparent spans, and weighed a block in one image pixel once, only for 8-bit samples; others went a pixel at a time.
+- **Change:** a row of smaller samples is unpacked to bytes and takes the same path (`add_masked`). Rows of the mask that fall in one image row share it.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000509` 163 → 68 ms (MuPDF 60).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Size:** core WASM +0.6 KB.
+
+## D265 — Masked CMYK photos in groups too
+Decided 2026-12-25. Follows D77, D257 and D261.
+- **Problem:** D261 converts opaque, unreduced DeviceCMYK sixteen pixels at a time. Photos with a soft or explicit mask, as most in transparency groups are, still went one by one, and so did blocks of reduced ones.
+- **Change:** unreduced, under a mask of the image's size: the same groups, but for those that are all transparent. Reduced: sixteen blocks' average inks are worked out in single precision and converted together (`masked_cmyk`, `inks_to_srgb8`). As in D261, a value that could round either way is worked out again in double precision.
+- **Speed** (WASM, Node 24, first page at 1.5×, median of three runs of 14, with an A/A control within 2%): `0000502` 124 → 107 ms (MuPDF 105), `0000157` 203 → 196 (192). `0000249`, `0000302` and `0000540`, which also have such images, don't change: little of their time is spent there. Timings taken beside other work had shown gains on them too, and were wrong.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `image.rs`: blocks of random colours and weights against `masked_blocks`, which stays the general way; `render.rs`: the strips of D261 with soft masks.
+- **Size:** core WASM +4 KB, 3.7 KB under the budget.

@@ -2075,7 +2075,7 @@ impl Interp<'_> {
         let bits = |m: &Matrix| m.map(f64::to_bits);
         let key = g.as_ref_id().map(|group| {
             let mut active: Vec<ObjId> = self.active.iter().copied().collect();
-            active.sort_unstable();
+            crate::sortkey::sort_by_key(&mut active, |id| crate::sortkey::id_key(*id));
             LevelKey {
                 group,
                 ctm: bits(ctm),
@@ -2379,9 +2379,9 @@ impl Interp<'_> {
                 (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
                     let map = fields.get_or_insert_with(|| {
                         let mut m = HashMap::new();
-                        for f in doc.locate_fields().unwrap_or_default() {
-                            for w in f.widgets {
-                                m.insert(w, f.id);
+                        for f in doc.locate_fields().iter() {
+                            for w in &f.widgets {
+                                m.insert(*w, f.id);
                             }
                         }
                         m

@@ -250,6 +250,20 @@ impl<'a> RowClip<'a> {
         }
     }
 
+    /// From and to where the clip surely leaves the row alone.
+    fn solid(&self) -> (i32, i32) {
+        match self {
+            RowClip::None => (i32::MIN, i32::MAX),
+            RowClip::Rect {
+                sy,
+                inside,
+                base: None,
+                ..
+            } if *sy == 1.0 => *inside,
+            _ => (0, 0),
+        }
+    }
+
     fn at(&self, x: i32) -> f32 {
         match self {
             RowClip::None => 1.0,
@@ -1191,6 +1205,7 @@ impl DrawDevice {
         };
         let w = self.width as usize;
         let clip = self.eff.as_ref();
+        let spare = self.spare_bytes();
         let canvas = &mut self.data;
         // A stencil (image mask) is first made a premultiplied RGBA image
         // of its fill colour, one table lookup per mask sample, so it takes
@@ -1209,12 +1224,22 @@ impl DrawDevice {
                 .flat_map(|&a| table.get(usize::from(a)).copied().unwrap_or([0; 4]))
                 .collect()
         });
-        // Images and stencils (not tiles) take the integer path (D76).
+        // Images and stencils (not tiles) take the integer path (D76). One
+        // drawn a quarter turned is turned first, so that a row of the page
+        // goes along a row of it, not down a column through all its memory
+        // (D259). Not for a small part of a large one.
+        let texels = stencil_rgba.as_deref().unwrap_or(data);
+        let win_px = area.intersect(&self.win);
+        let part = win_px.width().saturating_mul(win_px.height());
+        let turned = (!wrap && fix(ax) == 0 && part >= iw.saturating_mul(ih) / 8)
+            .then(|| turn(texels, iw, spare))
+            .flatten();
+        let (tw, th) = if turned.is_some() { (ih, iw) } else { (iw, ih) };
         let fixed_point = (!wrap).then(|| Texels {
-            data: stencil_rgba.as_deref().unwrap_or(data),
-            w: iw,
-            xmax: i64::try_from(iw).unwrap_or(i64::MAX).saturating_sub(1),
-            ymax: i64::try_from(ih).unwrap_or(i64::MAX).saturating_sub(1),
+            data: turned.as_deref().unwrap_or(texels),
+            w: tw,
+            xmax: i64::try_from(tw).unwrap_or(i64::MAX).saturating_sub(1),
+            ymax: i64::try_from(th).unwrap_or(i64::MAX).saturating_sub(1),
         });
         let mut dirty = Dirty::default();
         // Scratch for `image_row`, kept across rows.
@@ -1250,6 +1275,16 @@ impl DrawDevice {
                         y: fix(ay * px + by * py + cy - half).saturating_add(TIE_BIAS),
                         dx: fix(ax),
                         dy: fix(ay),
+                    };
+                    let step = if turned.is_some() {
+                        Step {
+                            x: step.y,
+                            y: step.x,
+                            dx: step.dy,
+                            dy: step.dx,
+                        }
+                    } else {
+                        step
                     };
                     let (sx, sy) = step.at(usize::try_from(x0.saturating_sub(piece)).unwrap_or(0));
                     let step = Step {
@@ -1943,6 +1978,48 @@ impl Step {
     }
 }
 
+/// The RGBA image `data`, `w` wide, with its rows as columns: pixel
+/// `(x, y)` goes to `(y, x)`. `None` when that takes more than `spare`
+/// bytes.
+#[allow(clippy::arithmetic_side_effects)] // offsets within `data`
+fn turn(data: &[u8], w: usize, spare: usize) -> Option<Vec<u8>> {
+    // Squares small enough for their rows to stay in the cache together.
+    const SIDE: usize = 16;
+    let from = data.as_chunks::<4>().0;
+    let h = from.len().checked_div(w)?;
+    let mut out = Vec::new();
+    if data.len() > spare || out.try_reserve_exact(w * h * 4).is_err() {
+        return None;
+    }
+    out.resize(w * h * 4, 0);
+    let to = out.as_chunks_mut::<4>().0;
+    // `SIDE` image columns make `SIDE` rows of the result.
+    for (x0, band) in (0..w).step_by(SIDE).zip(to.chunks_mut((SIDE * h).max(1))) {
+        turn_band::<SIDE>(from, (w, h), x0, band);
+    }
+    Some(out)
+}
+
+/// `SIDE` columns of the image `from`, or what is left of them, from `x0`
+/// on, as rows.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // `w · h · 4` was allocated
+fn turn_band<const SIDE: usize>(
+    from: &[[u8; 4]],
+    (w, h): (usize, usize),
+    x0: usize,
+    band: &mut [[u8; 4]],
+) {
+    for (y0, rows) in (0..h).step_by(SIDE).zip(from.chunks(SIDE * w)) {
+        for (x, line) in (x0..w).zip(band.chunks_exact_mut(h)) {
+            let column = rows.iter().skip(x).step_by(w);
+            for (d, s) in line.iter_mut().skip(y0).zip(column) {
+                *d = *s;
+            }
+        }
+    }
+}
+
 /// `x / 255` for any `x`, as a multiply and shift (exact for all `u32`).
 #[allow(clippy::arithmetic_side_effects)]
 #[inline(always)]
@@ -2163,6 +2240,11 @@ impl AxialAffine {
             .all(|v| v.is_finite())
             .then_some(AxialAffine { a, b, c, err })
     }
+
+    #[inline(always)]
+    fn along(&self, px: f64, py: f64) -> f64 {
+        self.a * px + self.b * py + self.c
+    }
 }
 
 /// What an axial or radial shading is drawn with a row at a time (D79):
@@ -2220,17 +2302,179 @@ impl Lut<'_> {
     }
 }
 
+/// The table entry for `t` of the range `t0` to `t1`.
+fn table_index(t: f64, (t0, t1): (f64, f64)) -> usize {
+    let span = t1 - t0;
+    let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
+    (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize
+}
+
+/// From how far along an axial or radial shading a pixel is, `s`, to its
+/// table entry.
+struct Steps {
+    /// What `s` of 0 and 1 stand for.
+    t: (f64, f64),
+    extend: (bool, bool),
+    /// The table's range.
+    range: (f64, f64),
+    /// The entries below 0 and above 1.
+    ends: (Option<usize>, Option<usize>),
+    /// Entries per unit of `t`, and how far off a position may be for an
+    /// exact `s`.
+    scale: f64,
+    slack: f64,
+}
+
+impl Steps {
+    fn new(t: (f64, f64), extend: (bool, bool), range: (f64, f64)) -> Steps {
+        let span = range.1 - range.0;
+        let scale = if span == 0.0 {
+            0.0
+        } else {
+            (LUT_SIZE - 1) as f64 / span
+        };
+        let dt = t.1 - t.0;
+        let mut steps = Steps {
+            t,
+            extend,
+            range,
+            ends: (None, None),
+            scale,
+            slack: 1e-12 * (t.0.abs() + dt.abs() + range.0.abs()) * scale.abs() + 1e-9,
+        };
+        steps.ends = (steps.entry(-1.0), steps.entry(2.0));
+        steps
+    }
+
+    fn index(&self, t: f64) -> usize {
+        table_index(t, self.range)
+    }
+
+    /// The entry of `s`.
+    fn entry(&self, s: f64) -> Option<usize> {
+        if (s < 0.0 && !self.extend.0) || (s > 1.0 && !self.extend.1) {
+            return None;
+        }
+        Some(self.index(self.t.0 + s.clamp(0.0, 1.0) * (self.t.1 - self.t.0)))
+    }
+
+    /// The entry of an `s` that may be off by `err`. Below 0 and above 1 it
+    /// is constant. Between, the table position `t` reaches is worked out
+    /// with a product for the division, and trusted only when it is further
+    /// from a step than the roundings of `s` and of the product could move
+    /// it.
+    #[inline]
+    fn quick(&self, s: f64, err: f64) -> Quick {
+        if s + err < 0.0 {
+            return Quick::Sure(self.ends.0);
+        }
+        if s - err > 1.0 {
+            return Quick::Sure(self.ends.1);
+        }
+        if s - err < 0.0 || s + err > 1.0 || !self.scale.is_finite() {
+            return Quick::Unsure;
+        }
+        let dt = self.t.1 - self.t.0;
+        let slack = err * (dt * self.scale).abs() + self.slack;
+        let pos = (self.t.0 + s * dt - self.range.0) * self.scale + 0.5;
+        // Truncation is the floor here: below 0 is unsure.
+        let k = pos.min((LUT_SIZE - 1) as f64) as usize;
+        let frac = pos - k as f64;
+        if !(pos >= 0.0 && frac > slack && frac < 1.0 - slack) {
+            return Quick::Unsure;
+        }
+        Quick::Sure(Some(k))
+    }
+}
+
+/// A radial shading whose circles share a centre, as most do. The circle
+/// through a point has its distance from the centre as radius, so
+/// `s = (d − r0) / (r1 − r0)`: a root, where [`radial_s`] solves for two and
+/// divides (D258).
+struct Concentric {
+    centre: (f64, f64),
+    r0: f64,
+    /// `1 / (r1 − r0)`.
+    per: f64,
+    inv: Matrix,
+    /// How far `along` may be from `radial_s` over the area.
+    err: f64,
+}
+
+impl Concentric {
+    fn new(&[x0, y0, r0, x1, y1, r1]: &[f64; 6], inv: &Matrix, area: IRect) -> Option<Concentric> {
+        let dr = r1 - r0;
+        // `radial_s` takes another way for circles of nearly one size.
+        let usual = x0 == x1 && y0 == y1 && dr * dr >= 1e-12 && r0 >= 0.0 && r1 >= 0.0;
+        // The longest distance is at a corner, and at most this.
+        let far = |a: f64, b: f64, c: f64, from: f64| {
+            let x = f64::from(area.x0).abs().max(f64::from(area.x1).abs());
+            let y = f64::from(area.y0).abs().max(f64::from(area.y1).abs());
+            (a * x).abs() + (b * y).abs() + (c - from).abs()
+        };
+        let most = far(inv[0], inv[2], inv[4], x0) + far(inv[1], inv[3], inv[5], y0);
+        // `radial_s` takes the root of `dr² · (r0² + (d² − r0²))`, whose
+        // roundings are of `r0²` and `d²`: over `d`, they are small unless
+        // the point is close to the centre next to `r0`, where `along`
+        // gives no answer.
+        let c = Concentric {
+            centre: (x0, y0),
+            r0,
+            per: 1.0 / dr,
+            inv: *inv,
+            err: (most + r0 * 1e3) / dr.abs() * 1e-12,
+        };
+        (usual && (most * most).is_finite() && c.err.is_finite()).then_some(c)
+    }
+
+    /// `radial_s` at the pixel centre `(px, py)`, off by at most `err`, or
+    /// NaN.
+    #[inline(always)]
+    fn along(&self, px: f64, py: f64) -> f64 {
+        let inv = &self.inv;
+        let x = inv[0] * px + inv[2] * py + inv[4] - self.centre.0;
+        let y = inv[1] * px + inv[3] * py + inv[5] - self.centre.1;
+        let d = (x * x + y * y).sqrt();
+        if d >= self.r0 * 1e-3 {
+            (d - self.r0) * self.per
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+/// The short way to how far along a shading a pixel is, off by at most
+/// `err`.
+enum Along {
+    Line(AxialAffine),
+    Round(Concentric),
+    /// None: every pixel goes the long way.
+    Unknown,
+}
+
+impl Along {
+    fn err(&self) -> f64 {
+        match self {
+            Along::Line(l) => l.err,
+            Along::Round(c) => c.err,
+            Along::Unknown => 0.0,
+        }
+    }
+}
+
 /// Paint each pixel of `r.area` with the table entry `index` gives at its
 /// centre (in shading space), or leave it. The same arithmetic as the
 /// per-pixel path, so the output is the same; each row's pixels and clip
 /// are worked out once, and opaque pixels come straight from the table.
 ///
-/// `quick` may answer first, from the pixel centre in device space: it
-/// gives the entry only when it is sure to be the one `index` gives.
+/// `steps` takes the entry from `along` when it is sure to be the one
+/// `index` gives. `along` is worked out for many pixels at a time, which
+/// vectorizes (D258).
 fn shade_rows(
     r: &mut ShadeRows<'_>,
-    index: &impl Fn(f64, f64) -> Option<usize>,
-    quick: &impl Fn(f64, f64) -> Quick,
+    steps: &Steps,
+    index: &dyn Fn(f64, f64) -> Option<usize>,
+    along: &Along,
 ) {
     let ShadeRows {
         area,
@@ -2243,12 +2487,17 @@ fn shade_rows(
         data,
     } = r;
     let mut last: Option<(usize, LutEntry)> = None;
+    // Pixels at a time: their places along the shading.
+    const BLOCK: usize = 64;
+    let nth: [f64; BLOCK] = std::array::from_fn(|i| i as f64);
+    let mut places = [f64::NAN; BLOCK];
     for y in area.y0..area.y1 {
         let (Some((x0, yu)), Some((x1, _))) = (local(*org, area.x0, y), local(*org, area.x1, y))
         else {
             continue;
         };
         let row_clip = RowClip::new(*clip, y);
+        let solid = row_clip.solid();
         let start = yu.saturating_mul(*width);
         let span =
             start.saturating_add(x0).saturating_mul(4)..start.saturating_add(x1).saturating_mul(4);
@@ -2256,43 +2505,54 @@ fn shade_rows(
             continue;
         };
         let py = f64::from(y) + 0.5;
-        for (i, d) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = area.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-            let mut a = *alpha;
-            if clip.is_some() {
-                a *= row_clip.at(x);
-                if a <= 0.0 {
+        let mut from = area.x0;
+        for px in row.as_chunks_mut::<4>().0.chunks_mut(places.len()) {
+            let first = f64::from(from) + 0.5;
+            let to = places.iter_mut().zip(&nth).take(px.len());
+            match along {
+                Along::Line(l) => to.for_each(|(s, i)| *s = l.along(first + i, py)),
+                Along::Round(c) => to.for_each(|(s, i)| *s = c.along(first + i, py)),
+                Along::Unknown => {}
+            }
+            let here = (from..).zip(px).zip(&places);
+            for ((x, d), s) in here {
+                let mut a = *alpha;
+                if x < solid.0 || x >= solid.1 {
+                    a *= row_clip.at(x);
+                    if a <= 0.0 {
+                        continue;
+                    }
+                }
+                let k = match steps.quick(*s, along.err()) {
+                    Quick::Sure(k) => k,
+                    Quick::Unsure => {
+                        let px = f64::from(x) + 0.5;
+                        let u = inv[0] * px + inv[2] * py + inv[4];
+                        let v = inv[1] * px + inv[3] * py + inv[5];
+                        index(u, v)
+                    }
+                };
+                let Some(k) = k else {
                     continue;
+                };
+                // Neighbouring pixels mostly share an entry.
+                let (rgb, opaque) = match last {
+                    Some((lk, e)) if lk == k => e,
+                    _ => {
+                        let e = lut.get(k);
+                        last = Some((k, e));
+                        e
+                    }
+                };
+                if a >= 1.0 {
+                    if let Some([r, g, b]) = opaque {
+                        *d = [r, g, b, 255];
+                    }
+                } else if let Some(rgb) = rgb {
+                    blend(d, rgb, a);
                 }
             }
-            let px = f64::from(x) + 0.5;
-            let k = match quick(px, py) {
-                Quick::Sure(k) => k,
-                Quick::Unsure => {
-                    let u = inv[0] * px + inv[2] * py + inv[4];
-                    let v = inv[1] * px + inv[3] * py + inv[5];
-                    index(u, v)
-                }
-            };
-            let Some(k) = k else {
-                continue;
-            };
-            // Neighbouring pixels mostly share an entry.
-            let (rgb, opaque) = match last {
-                Some((lk, e)) if lk == k => e,
-                _ => {
-                    let e = lut.get(k);
-                    last = Some((k, e));
-                    e
-                }
-            };
-            if a >= 1.0 {
-                if let Some([r, g, b]) = opaque {
-                    *d = [r, g, b, 255];
-                }
-            } else if let Some(rgb) = rgb {
-                blend(d, rgb, a);
-            }
+            from = from.saturating_add(BLOCK as i32);
         }
     }
 }
@@ -2334,13 +2594,7 @@ impl DrawDevice {
             on: sh.function.is_some() && !matches!(sh.kind, Kind::Function { .. }),
             cells: std::cell::RefCell::new((Vec::new(), Vec::new())),
         };
-        // The table entry for `t`.
-        let index = |t: f64| -> usize {
-            let span = t1 - t0;
-            let f = if span == 0.0 { 0.0 } else { (t - t0) / span };
-            (f.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f64 + 0.5) as usize
-        };
-        let look = |t: f64| -> Option<[f32; 3]> { lut.get(index(t)).0 };
+        let look = |t: f64| -> Option<[f32; 3]> { lut.get(table_index(t, (t0, t1))).0 };
         let w = self.width as usize;
         let org = self.org();
         let clip = self.eff.as_ref();
@@ -2425,59 +2679,21 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
-                let entry = |s: f64| {
-                    if (s < 0.0 && !extend.0) || (s > 1.0 && !extend.1) {
-                        return None;
-                    }
-                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
-                };
-                let exact = |u: f64, v: f64| entry(axial_s(coords, u, v));
-                // Below 0 and above 1 the entry is constant. Between, the
-                // table position `t` reaches is worked out with a product
-                // for the division, and trusted only when it is further
-                // from a step than the roundings of `s` and of the product
-                // could move it.
-                let (before, after) = (entry(-1.0), entry(2.0));
-                let dt = t.1 - t.0;
-                let span = t1 - t0;
-                let steps = (LUT_SIZE - 1) as f64;
-                let scale = if span == 0.0 { 0.0 } else { steps / span };
-                let affine = AxialAffine::new(coords, &inv, area).filter(|_| scale.is_finite());
-                let slack = affine.map_or(0.0, |f| {
-                    (f.err * dt.abs() + 1e-12 * (t.0.abs() + dt.abs() + t0.abs())) * scale.abs()
-                        + 1e-9
-                });
-                let quick = |px: f64, py: f64| {
-                    let Some(f) = affine else {
-                        return Quick::Unsure;
-                    };
-                    let s = f.a * px + f.b * py + f.c;
-                    if s + f.err < 0.0 {
-                        return Quick::Sure(before);
-                    }
-                    if s - f.err > 1.0 {
-                        return Quick::Sure(after);
-                    }
-                    if s - f.err < 0.0 || s + f.err > 1.0 {
-                        return Quick::Unsure;
-                    }
-                    let pos = (t.0 + s * dt - t0) * scale + 0.5;
-                    // Truncation is the floor here: below 0 is unsure.
-                    let k = pos.min(steps) as usize;
-                    let frac = pos - k as f64;
-                    if !(pos >= 0.0 && frac > slack && frac < 1.0 - slack) {
-                        return Quick::Unsure;
-                    }
-                    Quick::Sure(Some(k))
-                };
-                shade_rows(&mut rows, &exact, &quick);
+                let steps = Steps::new(*t, *extend, (t0, t1));
+                let exact = |u: f64, v: f64| steps.entry(axial_s(coords, u, v));
+                let along =
+                    AxialAffine::new(coords, &inv, area).map_or(Along::Unknown, Along::Line);
+                shade_rows(&mut rows, &steps, &exact, &along);
             }
             Kind::Radial { coords, t, extend } => {
-                let index = |u: f64, v: f64| {
+                let steps = Steps::new(*t, *extend, (t0, t1));
+                let exact = |u: f64, v: f64| {
                     let s = radial_s(coords, *extend, u, v)?;
-                    Some(index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
+                    Some(steps.index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)))
                 };
-                shade_rows(&mut rows, &index, &|_, _| Quick::Unsure);
+                let along =
+                    Concentric::new(coords, &inv, area).map_or(Along::Unknown, Along::Round);
+                shade_rows(&mut rows, &steps, &exact, &along);
             }
             Kind::Triangles(tris) => {
                 let mut buf = Vec::new();
@@ -3262,5 +3478,100 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(row, data[32..48]);
+    }
+
+    #[test]
+    fn turning_swaps_rows_and_columns() {
+        for (w, h) in [(1, 1), (16, 16), (17, 40), (50, 3), (33, 32)] {
+            let at = |x: usize, y: usize| [x as u8, y as u8, (x * y) as u8, 9];
+            let image: Vec<u8> = (0..w * h).flat_map(|i| at(i % w, i / w)).collect();
+            let want: Vec<u8> = (0..w * h).flat_map(|i| at(i / h, i % h)).collect();
+            assert_eq!(turn(&image, w, w * h * 4).unwrap(), want, "{w}x{h}");
+            assert!(turn(&image, w, w * h * 4 - 1).is_none());
+        }
+        assert!(turn(&[], 0, 9).is_none());
+    }
+
+    /// The short way to a table entry agrees with the exact one wherever it
+    /// answers, which is nearly everywhere (D258).
+    #[test]
+    fn concentric_shadings_take_the_same_entries() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unit = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut sure, mut all) = (0, 0);
+        for round in 0..400 {
+            let size = [1.0, 300.0, 1e-3, 5e4][round % 4];
+            let pick = (unit() * 4.0) as usize;
+            let r0 = [0.0, unit(), 1.0, 0.0][pick] * size;
+            let r1 = if round % 50 == 0 {
+                r0 + 1e-7
+            } else {
+                [1.0, unit(), 0.0, unit()][pick] * size
+            };
+            let (cx, cy) = (unit() * size * 3.0, -unit() * size);
+            let coords = [cx, cy, r0, cx, cy, r1];
+            // Shading space moved and turned under the pixels.
+            let turn = unit() * 6.3;
+            let (co, si) = (turn.cos() * size / 50.0, turn.sin() * size / 50.0);
+            let inv = [
+                co,
+                si,
+                -si,
+                co,
+                cx - 40.0 * (co - si),
+                cy - 40.0 * (si + co),
+            ];
+            let area = IRect::new(-100, -100, 200, 200);
+            let Some(c) = Concentric::new(&coords, &inv, area) else {
+                continue;
+            };
+            let extend = (unit() < 0.6, unit() < 0.6);
+            let t: (f64, f64) =
+                [(0.0, 1.0), (1.0, 0.0), (-2.0, 5.5), (0.25, 0.25)][(unit() * 4.0) as usize];
+            let range = (t.0.min(t.1), t.0.max(t.1) + [0.0, 0.3][round % 2]);
+            let steps = Steps::new(t, extend, range);
+            for i in 0..3000 {
+                // Pixel centres, points on a step of the table or at either
+                // end of the shading, and points close to the centre.
+                let (px, py) = match i % 4 {
+                    0 => (
+                        (unit() * 300.0).floor() - 99.5,
+                        (unit() * 300.0).floor() - 99.5,
+                    ),
+                    3 => (40.0 + 0.1f64.powf(unit() * 14.0), 40.0),
+                    k => {
+                        let step = (unit() * 1200.0).floor() - 50.5;
+                        let s = if k == 1 {
+                            step / 1023.0
+                        } else {
+                            (unit() * 2.0).floor()
+                        };
+                        let d = (r0 + s * (r1 - r0)) / (size / 50.0);
+                        let a = unit() * 6.3;
+                        (40.0 + d * a.cos(), 40.0 + d * a.sin())
+                    }
+                };
+                let u = inv[0] * px + inv[2] * py + inv[4];
+                let v = inv[1] * px + inv[3] * py + inv[5];
+                let want = radial_s(&coords, extend, u, v)
+                    .map(|s| steps.index(t.0 + s.clamp(0.0, 1.0) * (t.1 - t.0)));
+                all += 1;
+                if let Quick::Sure(k) = steps.quick(c.along(px, py), c.err) {
+                    sure += 1;
+                    assert_eq!(k, want, "{coords:?} {extend:?} {t:?} at {px}, {py}");
+                }
+            }
+        }
+        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0)] {
+            let apart = [0.0, 0.0, 0.0, dx, dy, 5.0];
+            let area = IRect::new(0, 0, 9, 9);
+            assert!(Concentric::new(&apart, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], area).is_none());
+        }
+        assert!(sure * 2 > all && all > 500_000, "{sure} of {all}");
     }
 }

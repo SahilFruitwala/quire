@@ -172,8 +172,8 @@ impl Document {
         // Without allocating: every field so far is compared.
         let under = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
         let taken = self
-            .locate_fields()?
-            .into_iter()
+            .locate_fields()
+            .iter()
             .any(|l| l.name == f.name || under(&l.name, &f.name) || under(&f.name, &l.name));
         if taken {
             return Err(bad(&format!("a field named '{}' already exists", f.name)));
@@ -323,7 +323,7 @@ impl Document {
                         idx.push(i);
                     }
                 }
-                idx.sort_unstable();
+                crate::sortkey::sort_by(&mut idx, |a, b| a < b);
                 d.insert(Name::from("Opt"), opts(options));
                 let v = match selected.as_slice() {
                     [] => None,
@@ -419,7 +419,7 @@ impl Document {
         bs.insert(Name::from("W"), real(f.border_width));
         bs.insert(Name::from("S"), name("S"));
 
-        let (acro, catalog) = self.ensure_acroform()?;
+        let acro = self.ensure_acroform()?;
         let field_id = self.add(Object::Null)?;
         let radio = matches!(f.kind, NewFieldKind::Radio { .. });
         let mut widgets = Vec::new();
@@ -516,31 +516,27 @@ impl Document {
         annots.extend(widgets.iter().map(|w| Object::Ref(*w)));
         pd.insert(Name::from("Annots"), Object::Array(annots));
         self.set(page.id, Object::Dict(pd));
-        self.update(acro, |a| {
-            let mut fields = match a.get(b"Fields") {
-                Some(Object::Array(v)) => v.clone(),
-                _ => Vec::new(),
-            };
-            fields.push(Object::Ref(field_id));
-            a.insert(Name::from("Fields"), Object::Array(fields));
-            if matches!(f.kind, NewFieldKind::Signature) {
-                // SignaturesExist | AppendOnly are set when signed (D33).
+        // The list may be an object of its own.
+        let mut fields = match self.dict_of(acro).map(|a| self.get_key(a, b"Fields")) {
+            Some(Ok(Object::Array(v))) => v.clone(),
+            _ => Vec::new(),
+        };
+        fields.push(Object::Ref(field_id));
+        if matches!(f.kind, NewFieldKind::Signature) {
+            // SignaturesExist | AppendOnly are set when signed (D33).
+            self.update(acro, |a| {
                 if a.get(b"SigFlags").is_none() {
                     a.insert(Name::from("SigFlags"), Object::Integer(0));
                 }
-            }
-        });
-        // A walk doesn't read the catalog's /AcroForm, only the catalog as a
-        // node or page of the tree.
-        let catalog = catalog.filter(|c| tree.reads(c.num));
-        self.keep_page_tree_after(tree, index, &[Some(acro), catalog]);
+            });
+        }
+        self.append_field(acro, fields, field_id);
         Ok(field_id)
     }
 
     /// The interactive form dictionary as its own object, created (with
-    /// `/DR` fonts `Helv` and `ZaDb` and a default `/DA`) when missing. Also
-    /// returns the catalog, if its `/AcroForm` was written.
-    fn ensure_acroform(&mut self) -> Result<(ObjId, Option<ObjId>)> {
+    /// `/DR` fonts `Helv` and `ZaDb` and a default `/DA`) when missing.
+    fn ensure_acroform(&mut self) -> Result<ObjId> {
         let root = self
             .trailer()
             .get(b"Root")
@@ -607,13 +603,13 @@ impl Document {
                 if changed {
                     self.set(a, Object::Dict(acro));
                 }
-                Ok((a, None))
+                Ok(a)
             }
             None => {
                 let a = self.add(Object::Dict(acro))?;
                 cat.insert(Name::from("AcroForm"), Object::Ref(a));
                 self.set(root, Object::Dict(cat));
-                Ok((a, Some(root)))
+                Ok(a)
             }
         }
     }
@@ -737,14 +733,14 @@ impl Document {
     /// fillable field when `None`. Push buttons and signature fields are
     /// left as they are. Returns how many fields were reset.
     pub fn reset_fields(&mut self, names: Option<&[String]>) -> Result<usize> {
-        let fields = self.locate_fields()?;
+        let fields = self.locate_fields();
         if let Some(names) = names
             && let Some(n) = names.iter().find(|n| !fields.iter().any(|f| f.name == **n))
         {
             return Err(bad(&format!("no field named '{n}'")));
         }
         let mut count: usize = 0;
-        for f in fields {
+        for f in fields.iter() {
             if names.is_some_and(|n| !n.contains(&f.name)) {
                 continue;
             }
@@ -777,7 +773,7 @@ impl Document {
                         _ => "Off".to_owned(),
                     };
                     let mut need = false;
-                    self.select_state(&f, &state, &mut need);
+                    self.select_state(f, &state, &mut need);
                     if need {
                         self.set_need_appearances()?;
                     }
@@ -799,10 +795,10 @@ impl Document {
         let Some(acro) = self.acroform() else {
             return Ok(Vec::new());
         };
-        let Ok(Object::Array(co)) = self.get_key(&acro, b"CO") else {
+        let Ok(Object::Array(co)) = self.get_key(acro, b"CO") else {
             return Ok(Vec::new());
         };
-        let fields = self.locate_fields()?;
+        let fields = self.locate_fields();
         Ok(co
             .iter()
             .filter_map(Object::as_ref_id)

@@ -1138,6 +1138,267 @@ fn axial_radial_and_function_shadings() {
     assert!(px(&p, 98, 25)[0] > 245);
 }
 
+/// Text drawn as a fine mask over a tiny image, reduced: images of 1, 2 and
+/// 4 bits look as the same colours in 8 bits do (D264).
+#[test]
+fn small_samples_under_a_finer_mask_look_as_bytes() {
+    let (w, h, mw, mh) = (5usize, 3usize, 640usize, 330usize);
+    let mask: Vec<u8> = (0..mw / 8 * mh)
+        .map(|i| {
+            let (x, y) = (i % (mw / 8), i / (mw / 8));
+            if (x / 5 + y / 40) % 3 == 0 {
+                0xFF
+            } else {
+                (i * 37 % 251) as u8
+            }
+        })
+        .collect();
+    let mask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Filter /AHx /ImageMask true /Width {mw} /Height {mh} /BitsPerComponent 1"
+        ),
+        &hex(&mask),
+    );
+    for (space, n) in [("DeviceGray", 1usize), ("DeviceRGB", 3), ("DeviceCMYK", 4)] {
+        for bits in [1u8, 2, 4] {
+            let max = (1u8 << bits) - 1;
+            let sample =
+                |x: usize, y: usize| ((x * 7 + y * 5 + x * y) % (usize::from(max) + 1)) as u8;
+            let (mut small, mut bytes) = (Vec::new(), Vec::new());
+            for y in 0..h {
+                let row: Vec<u8> = (0..w * n).map(|x| sample(x, y)).collect();
+                for part in row.chunks(usize::from(8 / bits)) {
+                    let mut b = 0u8;
+                    for i in 0..usize::from(8 / bits) {
+                        b = (b << bits) | part.get(i).copied().unwrap_or(0);
+                    }
+                    small.push(b);
+                }
+                bytes.extend(row.iter().map(|v| v * (255 / max)));
+            }
+            let draw = |bits: u8, data: &[u8]| {
+                let image = stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Image /Filter /AHx /Width {w} /Height {h} /BitsPerComponent {bits} /ColorSpace /{space} /Mask 6 0 R"
+                    ),
+                    &hex(data),
+                );
+                let d = doc(
+                    "/Resources <</XObject <</A 5 0 R>>>>",
+                    "0.2 0.9 0.4 rg 0 0 60 50 re f q 100 0 0 50 0 0 cm /A Do Q",
+                    &[image, mask.clone()],
+                );
+                render(&d)
+            };
+            let (a, b) = (draw(bits, &small), draw(8, &bytes));
+            assert!(ink(&a) > 100);
+            for (i, (a, b)) in a.data.iter().zip(&b.data).enumerate() {
+                assert!(a.abs_diff(*b) <= 1, "{space} {bits}, byte {i}: {a}, {b}");
+            }
+        }
+    }
+}
+
+/// Wide CMYK images are converted sixteen pixels at a time, narrow ones
+/// one by one: the same picture in strips looks the same, as it is and
+/// inverted by `/Decode` (D261).
+#[test]
+fn cmyk_images_in_groups_look_as_in_strips() {
+    let (w, h, strip) = (77usize, 24usize, 7usize);
+    let mut x = 0x2545_F491u32;
+    let mut data: Vec<u8> = (0..w * h * 4)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 11) as u8
+        })
+        .collect();
+    // Single precision rounds a value of each of these the wrong way.
+    let hard = [
+        [79, 111, 241, 79],
+        [5, 35, 221, 8],
+        [0, 172, 17, 165],
+        [98, 249, 207, 14],
+        [22, 110, 68, 235],
+    ];
+    for (p, hard) in data.as_chunks_mut::<4>().0.iter_mut().zip(
+        hard.iter()
+            .flat_map(|p| [*p, p.map(|v| 255 - v)])
+            .cycle()
+            .take(w * 4),
+    ) {
+        *p = hard;
+    }
+    // Some whole groups and some single pixels are transparent.
+    let alpha: Vec<u8> = (0..w * h)
+        .map(|i| match i % w / 16 {
+            2 if i / w < 12 => 0,
+            _ => [255, 0, 90, 7, 200][i * 3 % 5],
+        })
+        .collect();
+    let smask = |from: usize, to: usize| {
+        let data: Vec<u8> = alpha
+            .chunks_exact(w)
+            .flat_map(|row| row[from..to].to_vec())
+            .collect();
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {} /Height {h} /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                to - from
+            ),
+            &hex(&data),
+        )
+    };
+    let image = |from: usize, to: usize, extra: &str| {
+        let data: Vec<u8> = data
+            .chunks_exact(w * 4)
+            .flat_map(|row| row[from * 4..to * 4].to_vec())
+            .collect();
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {} /Height {h} /BitsPerComponent 8 /ColorSpace /DeviceCMYK {extra}",
+                to - from
+            ),
+            &hex(&data),
+        )
+    };
+    for extra in [
+        "",
+        "/Decode [1 0 1 0 1 0 1 0]",
+        "/Decode [0.2 0.9 0 1 1 0 0 1]",
+    ] {
+        for masked in [false, true] {
+            let with = |mask: usize| match masked {
+                true => format!("{extra} /SMask {mask} 0 R"),
+                false => extra.to_string(),
+            };
+            let whole = doc(
+                "/Resources <</XObject <</A 5 0 R>>>>",
+                &format!("{w} 0 0 {h} 0 0 cm /A Do"),
+                &[image(0, w, &with(6)), smask(0, w)],
+            );
+            let (mut names, mut content, mut objs) = (String::new(), String::new(), Vec::new());
+            for i in 0..w / strip {
+                names.push_str(&format!("/S{i} {} 0 R ", 5 + 2 * i));
+                content.push_str(&format!("q {strip} 0 0 {h} {} 0 cm /S{i} Do Q ", i * strip));
+                objs.push(image(i * strip, (i + 1) * strip, &with(6 + 2 * i)));
+                objs.push(smask(i * strip, (i + 1) * strip));
+            }
+            let strips = doc(
+                &format!("/Resources <</XObject <<{names}>>>>"),
+                &content,
+                &objs,
+            );
+            let (a, b) = (render(&whole), render(&strips));
+            assert!(ink(&a) > w * h / 3);
+            for (i, (a, b)) in a.data.chunks(4).zip(b.data.chunks(4)).enumerate() {
+                // At its edges a strip has no neighbour to be blended with.
+                let edge = matches!(i % 100 % strip, 0 | 6);
+                let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(
+                    a == b || edge && near,
+                    "{extra} {masked} at {}, {}: {a:?}, {b:?}",
+                    i % 100,
+                    i / 100
+                );
+            }
+        }
+    }
+}
+
+/// An image drawn on its side is turned first, but not for a small part of
+/// it: both ways show the same pixels, with and without a clip (D259).
+#[test]
+fn images_on_their_side_draw_the_same_in_parts() {
+    let (w, h) = (90usize, 40usize);
+    let rgb: Vec<u8> = (0..w * h * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mask: Vec<u8> = (0..w * h).map(|i| (i * 7 % 256) as u8).collect();
+    let image = |extra: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {w} /Height {h} /BitsPerComponent 8 {extra}"
+            ),
+            &hex(if extra.contains("RGB") { &rgb } else { &mask }),
+        )
+    };
+    let objs = [
+        image("/ColorSpace /DeviceRGB /SMask 6 0 R"),
+        image("/ColorSpace /DeviceGray"),
+        image("/ColorSpace /DeviceRGB"),
+        image("/ColorSpace /DeviceGray /Decode [1 0]"),
+    ];
+    let res = "/Resources <</XObject <</A 5 0 R /B 7 0 R /C 8 0 R>>>>";
+    for turn in ["0 47.3 -99 0 99.6 1", "0 -47 99 0 0.4 49", "0 47 99 0 0 1"] {
+        for name in ["A", "B", "C"] {
+            for clip in ["", "50 25 m 99 0 l 50 50 l h W n"] {
+                let content =
+                    format!("0.5 1 0.8 rg 0 0 70 50 re f q {clip} {turn} cm /{name} Do Q");
+                let d = doc(res, &content, &objs);
+                let whole = render(&d);
+                assert_eq!((whole.width, whole.height), (100, 50));
+                let mut o = RenderOptions::default();
+                for x in 0..5 {
+                    for y in 0..5 {
+                        o.region = Some([x * 20, y * 10, 20, 10]);
+                        let part = d.render_page(0, &o).unwrap();
+                        for (i, j) in (0..200).map(|i| (i % 20, i / 20)) {
+                            assert_eq!(
+                                px(&part, i, j),
+                                px(&whole, x * 20 + i, y * 10 + j),
+                                "{turn} {name} {clip} at {i}, {j} of {x}, {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shadings wide enough to be worked out in blocks, under clips that cut
+/// pixels or cover them all (D258).
+#[test]
+fn wide_shadings_and_their_clips() {
+    let gray = "<</FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1>>";
+    for shading in [
+        "/ShadingType 2 /Coords [0 0 100 0]",
+        "/ShadingType 3 /Coords [0 25 0 0 25 100]",
+    ] {
+        let page = format!(
+            "/Resources <</Shading <</S <<{shading} /ColorSpace /DeviceGray /Extend [true true] /Function {gray}>>>>>>"
+        );
+        let at = |content: &str| {
+            let d = doc(&page, content, &[]);
+            let mut o = RenderOptions::default();
+            o.scale = 3.0;
+            d.render_page(0, &o).unwrap()
+        };
+        // Along the middle, gray is x over the page.
+        let whole = at("/S sh");
+        for x in 0..300 {
+            let want = (f64::from(x) + 0.5) / 300.0 * 255.0;
+            let got = f64::from(px(&whole, x, 74)[0]);
+            assert!((got - want).abs() < 1.5, "{shading} {x}: {got} for {want}");
+        }
+        // A rectangle whose edges cut pixels in half: those are half white.
+        let cut = 0.5 / 3.0;
+        let c = at(&format!("{cut} {cut} 60 40 re W n /S sh"));
+        for x in 2..178 {
+            let (full, half) = (px(&whole, x, 149)[0], px(&c, x, 149)[0]);
+            let want = u8::midpoint(full, 255);
+            assert!(half.abs_diff(want) <= 2, "{shading} {x}: {half} for {want}");
+            assert_eq!(px(&c, x, 74), px(&whole, x, 74));
+        }
+        // A rectangle within a triangle: nothing shows outside either.
+        let c = at("0 0 m 100 0 l 0 50 l h W n 0 0 100 50 re W n /S sh");
+        assert_eq!(px(&c, 10, 100), px(&whole, 10, 100));
+        assert_eq!(px(&c, 290, 10), [255; 4]);
+    }
+}
+
 #[test]
 fn mesh_shadings() {
     // One free-form triangle over the left of the page, red/green/blue.

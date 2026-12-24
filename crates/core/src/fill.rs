@@ -9,6 +9,7 @@
 //! states their existing appearances define.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -90,18 +91,35 @@ const MAX_NODES: usize = 1_000_000;
 const MAX_DEPTH: usize = 64;
 
 /// A terminal field located in the document.
+#[derive(Debug, Clone)]
 pub(crate) struct Located {
     pub(crate) id: ObjId,
     pub(crate) name: String,
     pub(crate) widgets: Vec<ObjId>,
 }
 
+/// The form's fields as last located, kept while edits can't have changed
+/// them (D256).
+#[derive(Debug, Default)]
+pub(crate) struct KeptForm {
+    fields: Option<Arc<Vec<Located>>>,
+    /// Every field node visited.
+    seen: BTreeSet<ObjId>,
+    /// Every object read, by number.
+    reads: BTreeSet<u32>,
+    /// Something was missing or cut short, so another object may matter.
+    partial: bool,
+}
+
+/// What locating the fields reads of the catalog, the form and a field.
+const LOCATING: [&[u8]; 4] = [b"AcroForm", b"Fields", b"Kids", b"T"];
+
 impl Document {
     /// Every terminal field of the interactive form, in `/Fields` order.
     /// A document without a form has none.
     pub fn fields(&self) -> Result<Vec<FieldInfo>> {
         let mut out = Vec::new();
-        for f in self.locate_fields()? {
+        for f in self.locate_fields().iter() {
             let kind = self.field_kind(f.id);
             let d = self.dict_of(f.id);
             let ff = self.inherited_int(f.id, b"Ff").unwrap_or(0);
@@ -136,7 +154,7 @@ impl Document {
                 .and_then(|_| self.inherited_int(f.id, b"MaxLen"))
                 .and_then(|v| u32::try_from(v).ok());
             out.push(FieldInfo {
-                name: f.name,
+                name: f.name.clone(),
                 kind,
                 value,
                 options,
@@ -152,9 +170,10 @@ impl Document {
     /// and regenerate its widgets' appearances.
     pub fn set_field(&mut self, name: &str, value: FieldValue) -> Result<()> {
         let f = self
-            .locate_fields()?
-            .into_iter()
+            .locate_fields()
+            .iter()
             .find(|f| f.name == name)
+            .cloned()
             .ok_or_else(|| invalid(format!("no field named '{name}'")))?;
         let kind = self.field_kind(f.id);
         let ff = self.inherited_int(f.id, b"Ff").unwrap_or(0);
@@ -308,28 +327,89 @@ impl Document {
 
     // ---- locating ----
 
-    fn dict_of(&self, id: ObjId) -> Option<&Dict> {
+    pub(crate) fn dict_of(&self, id: ObjId) -> Option<&Dict> {
         self.get(id).ok().and_then(Object::as_dict)
     }
 
-    pub(crate) fn acroform(&self) -> Option<Dict> {
+    pub(crate) fn acroform(&self) -> Option<&Dict> {
         let cat = self.catalog().ok()?;
         self.get_key(cat, b"AcroForm")
             .ok()
             .and_then(Object::as_dict)
-            .cloned()
     }
 
-    pub(crate) fn locate_fields(&self) -> Result<Vec<Located>> {
-        let Some(acro) = self.acroform() else {
-            return Ok(Vec::new());
-        };
-        let top = match self.get_key(&acro, b"Fields") {
-            Ok(Object::Array(a)) => a.clone(),
-            _ => Vec::new(),
-        };
+    /// Before object `id` is set to `obj`: forget the kept fields if
+    /// locating them might now differ.
+    pub(crate) fn form_before_set(&mut self, id: ObjId, obj: &Object) {
+        let kept = self.form.get_mut();
+        if kept.fields.is_none() || !kept.reads.contains(&id.num) {
+            return;
+        }
+        let same = matches!((self.get(id), obj), (Ok(Object::Dict(old)), Object::Dict(new))
+            if LOCATING.iter().all(|k| old.get(k) == new.get(k)));
+        if !same {
+            *self.form.get_mut() = KeptForm::default();
+        }
+    }
+
+    /// Every terminal field, in `/Fields` order.
+    pub(crate) fn locate_fields(&self) -> Arc<Vec<Located>> {
+        if let Some(fields) = &self.form.borrow().fields {
+            return Arc::clone(fields);
+        }
+        let mut kept = KeptForm::default();
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        if let Some(root) = self.xref().root() {
+            kept.reads.insert(root.num);
+        } else {
+            kept.partial = true;
+        }
+        if let Some(acro) = self.catalog().ok().and_then(|cat| {
+            self.locating(cat, b"AcroForm", &mut kept)
+                .and_then(Object::as_dict)
+        }) && let Some(Object::Array(top)) = self.locating(acro, b"Fields", &mut kept)
+        {
+            self.locate(top, &mut kept, &mut out);
+        }
+        let fields = Arc::new(out);
+        if !kept.partial {
+            kept.fields = Some(Arc::clone(&fields));
+            *self.form.borrow_mut() = kept;
+        }
+        fields
+    }
+
+    /// Set the form's `/Fields` list to `fields`, whose last entry is the new
+    /// field `id`, and keep the fields located with it added.
+    pub(crate) fn append_field(&mut self, form: ObjId, fields: Vec<Object>, id: ObjId) {
+        let mut kept = std::mem::take(self.form.get_mut());
+        self.update(form, |a| {
+            a.insert(Name::from("Fields"), Object::Array(fields));
+        });
+        let Some(all) = kept.fields.as_mut().map(std::mem::take) else {
+            return;
+        };
+        let Ok(mut all) = Arc::try_unwrap(all) else {
+            return;
+        };
+        self.locate(&[Object::Ref(id)], &mut kept, &mut all);
+        if !kept.partial {
+            kept.fields = Some(Arc::new(all));
+            *self.form.get_mut() = kept;
+        }
+    }
+
+    /// `d`'s entry `key`, noting what was read for it. `None` when absent.
+    fn locating<'a>(&'a self, d: &'a Dict, key: &[u8], kept: &mut KeptForm) -> Option<&'a Object> {
+        let mut via = BTreeSet::new();
+        let found = self.resolve_via(d.get(key)?, &mut via);
+        kept.reads.extend(via.iter().map(|v| v.num));
+        kept.partial |= !matches!(found, Ok(o) if *o != Object::Null);
+        found.ok()
+    }
+
+    /// Append the terminal fields under the field nodes `top` to `out`.
+    fn locate(&self, top: &[Object], kept: &mut KeptForm, out: &mut Vec<Located>) {
         let mut stack: Vec<(ObjId, String)> = top
             .iter()
             .rev()
@@ -337,24 +417,38 @@ impl Document {
             .map(|id| (id, String::new()))
             .collect();
         while let Some((id, prefix)) = stack.pop() {
-            if seen.len() >= MAX_NODES || !seen.insert(id) {
+            if kept.seen.len() >= MAX_NODES {
+                kept.partial = true;
+                break;
+            }
+            if !kept.seen.insert(id) {
                 continue;
             }
-            let Some(d) = self.dict_of(id) else { continue };
-            let name = match (self.text_of_key(d, b"T"), prefix.is_empty()) {
-                (Some(t), true) => t,
-                (Some(t), false) => format!("{prefix}.{t}"),
-                (None, _) => prefix,
+            kept.reads.insert(id.num);
+            let Some(d) = self.dict_of(id) else {
+                kept.partial = true;
+                continue;
             };
-            let kids: Vec<ObjId> = match self.get_key(d, b"Kids") {
-                Ok(Object::Array(k)) => k.iter().filter_map(Object::as_ref_id).collect(),
+            let name = match (self.locating(d, b"T", kept), prefix.is_empty()) {
+                (Some(Object::String(t)), true) => decode_text(&t.bytes),
+                (Some(Object::String(t)), false) => {
+                    format!("{prefix}.{}", decode_text(&t.bytes))
+                }
+                _ => prefix,
+            };
+            let kids: Vec<ObjId> = match self.locating(d, b"Kids", kept) {
+                Some(Object::Array(k)) => k.iter().filter_map(Object::as_ref_id).collect(),
                 _ => Vec::new(),
             };
-            let field_kids: Vec<ObjId> = kids
-                .iter()
-                .copied()
-                .filter(|k| self.dict_of(*k).is_some_and(|kd| kd.get(b"T").is_some()))
-                .collect();
+            let mut field_kids = Vec::new();
+            for k in &kids {
+                kept.reads.insert(k.num);
+                match self.dict_of(*k) {
+                    Some(kd) if kd.get(b"T").is_some() => field_kids.push(*k),
+                    Some(_) => {}
+                    None => kept.partial = true,
+                }
+            }
             if field_kids.is_empty() {
                 let widgets = if kids.is_empty() { vec![id] } else { kids };
                 out.push(Located { id, name, widgets });
@@ -364,7 +458,6 @@ impl Document {
                 }
             }
         }
-        Ok(out)
     }
 
     /// An inheritable field attribute (walks `/Parent`).
@@ -820,7 +913,8 @@ impl Document {
             return None;
         };
         let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
-        let acro = self.acroform().unwrap_or_default();
+        let none = Dict::new();
+        let acro = self.acroform().unwrap_or(&none);
         let da = self
             .inherited(widget, b"DA")
             .or_else(|| self.inherited(field, b"DA"))
@@ -829,7 +923,7 @@ impl Document {
             .unwrap_or_else(|| "/Helv 0 Tf 0 g".to_owned());
         let q = self
             .inherited_int(field, b"Q")
-            .or_else(|| match self.get_key(&acro, b"Q") {
+            .or_else(|| match self.get_key(acro, b"Q") {
                 Ok(Object::Integer(i)) => Some(*i),
                 _ => None,
             })
@@ -837,7 +931,7 @@ impl Document {
         let da = parse_da(&da);
         // Font resource: from /DR, else a new standard Helvetica.
         let dr_font = self
-            .get_key(&acro, b"DR")
+            .get_key(acro, b"DR")
             .ok()
             .and_then(Object::as_dict)
             .and_then(|dr| self.get_key(dr, b"Font").ok())
@@ -1341,5 +1435,198 @@ pub(crate) fn glyph_width(c: u8, mono: bool) -> f64 {
                 .unwrap_or(556),
         ),
         _ => 556.0,
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+    use super::*;
+    use crate::Rect;
+    use crate::document::OpenOptions;
+    use crate::fields::{NewField, NewFieldKind};
+
+    fn open(objs: &[&str]) -> Document {
+        let mut pdf = String::from("%PDF-1.7\n");
+        for (i, o) in objs.iter().enumerate() {
+            pdf.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+        }
+        pdf.push_str("trailer\n<< /Root 1 0 R >>\n%%EOF");
+        Document::open(pdf.into_bytes(), OpenOptions::default()).unwrap()
+    }
+
+    /// The fields given are what locating them anew gives. Whether they were
+    /// kept.
+    fn check(doc: &Document) -> bool {
+        let was = doc.form.borrow().fields.is_some();
+        let got = doc.locate_fields();
+        let kept = doc.form.take();
+        let new = doc.locate_fields();
+        assert_eq!(format!("{got:?}"), format!("{new:?}"));
+        let same = doc.form.replace(kept);
+        assert_eq!(same.fields.is_some(), doc.form.borrow().fields.is_some());
+        was
+    }
+
+    fn text(name: &str) -> NewField {
+        let kind = NewFieldKind::Text {
+            value: "x".into(),
+            multiline: false,
+            password: false,
+            max_len: None,
+            comb: false,
+        };
+        NewField::new(name, kind, Rect::new(10.0, 10.0, 90.0, 30.0))
+    }
+
+    #[test]
+    fn filling_and_adding_keep_the_fields() {
+        for form in ["", "/AcroForm 5 0 R", "/AcroForm << /Fields [4 0 R] >>"] {
+            let cat = format!("<< /Type /Catalog /Pages 2 0 R {form} >>");
+            let mut doc = open(&[
+                &cat,
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+                "<< /Subtype /Widget /FT /Tx /T (a) /Rect [0 0 90 20] >>",
+                "<< /Fields 6 0 R >>",
+                "[4 0 R]",
+            ]);
+            doc.add_field(0, &text("b0")).unwrap();
+            check(&doc);
+            for i in 1..20 {
+                doc.add_field(0, &text(&format!("b{i}"))).unwrap();
+                assert!(check(&doc), "{form} {i}");
+                let radio = NewFieldKind::Radio {
+                    options: vec![
+                        ("on".into(), Rect::new(1.0, 1.0, 9.0, 9.0)),
+                        ("off".into(), Rect::new(11.0, 1.0, 19.0, 9.0)),
+                    ],
+                    selected: None,
+                };
+                let mut radio = NewField {
+                    kind: radio,
+                    ..text("r")
+                };
+                radio.name = format!("r{i}");
+                doc.add_field(0, &radio).unwrap();
+                assert!(check(&doc), "{form} {i}");
+                let value = FieldValue::Text(format!("v{i}"));
+                doc.set_field("b0", value).unwrap();
+                doc.set_field(&radio.name, FieldValue::Text("on".into()))
+                    .unwrap();
+                assert!(check(&doc), "{form} {i}");
+                doc.add_field(0, &text("b0")).unwrap_err();
+                assert!(check(&doc));
+            }
+            doc.reset_fields(None).unwrap();
+            assert!(check(&doc));
+            // While something else holds the list.
+            let held = doc.locate_fields();
+            doc.add_field(0, &text("last")).unwrap();
+            check(&doc);
+            assert_eq!(doc.locate_fields().len(), held.len() + 1);
+        }
+    }
+
+    /// Any object written over any other, with forms of all shapes.
+    #[test]
+    fn any_write_leaves_the_fields_a_walk_gives() {
+        let mut x = 0x1234_5679_u32;
+        let mut below = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        let mut kept = 0;
+        for round in 0..3000 {
+            let form = [
+                "4 0 R",
+                "<< /Fields 5 0 R >>",
+                "<< /Fields [6 0 R 7 0 R] >>",
+            ][round % 3];
+            let cat = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {form} >>");
+            let mut doc = open(&[
+                &cat,
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+                "<< /Fields 5 0 R >>",
+                "[6 0 R 7 0 R]",
+                "<< /FT /Tx /T (a) /Kids 11 0 R >>",
+                "<< /FT /Tx /T 12 0 R /Subtype /Widget /Rect [0 0 50 20] >>",
+                "<< /T (c) /FT /Btn >>",
+                "<< /Subtype /Widget >>",
+                "<< /T (d) /Kids [9 0 R] >>",
+                "[8 0 R 10 0 R]",
+                "(b)",
+            ]);
+            for _ in 0..12 {
+                let held = (below(8) == 0).then(|| doc.locate_fields());
+                let list = {
+                    let kid = |_| Object::Ref(ObjId::new(6 + below(9), 0));
+                    Object::Array((0..round % 3).map(kid).collect())
+                };
+                let mut d = Dict::new();
+                match below(4) {
+                    0 => {}
+                    1 => {
+                        // The last two don't exist until something is added.
+                        let t = ObjId::new(12 + below(3), 0);
+                        d.insert(Name::from("T"), Object::Ref(t));
+                    }
+                    _ => {
+                        d.insert(Name::from("T"), text_string(["p", "q"][below(2) as usize]));
+                    }
+                }
+                match below(5) {
+                    0 => {
+                        d.insert(Name::from("Kids"), list.clone());
+                    }
+                    1 => {
+                        d.insert(Name::from("Kids"), Object::Ref(ObjId::new(11, 0)));
+                    }
+                    _ => {}
+                }
+                let num = 1 + below(12);
+                // Often what is there, with something else in it.
+                let old = doc.dict_of(ObjId::new(num, 0)).cloned();
+                let obj = match (below(8), num, old) {
+                    (0..=2, _, Some(mut old)) | (_, 1, Some(mut old)) => {
+                        old.insert(Name::from("V"), Object::Integer(i64::from(below(9))));
+                        if num == 1 && below(3) == 0 {
+                            old.insert(Name::from("AcroForm"), Object::Ref(ObjId::new(4, 0)));
+                        }
+                        Object::Dict(old)
+                    }
+                    (3, ..) => Object::Null,
+                    (4, ..) => text_string("z"),
+                    (5, ..) => list,
+                    (6, 4, _) => {
+                        let mut f = Dict::new();
+                        f.insert(Name::from("Fields"), list);
+                        Object::Dict(f)
+                    }
+                    _ => Object::Dict(d),
+                };
+                match below(8) {
+                    0 => {
+                        doc.add(obj).unwrap();
+                    }
+                    1 => {
+                        let name = format!("n{}", below(1000));
+                        let _ = doc.add_field(0, &text(&name));
+                    }
+                    2 => {
+                        let _ = doc.set_field("a.c", FieldValue::Checked(true));
+                    }
+                    _ => doc.set(ObjId::new(num, 0), obj),
+                }
+                drop(held);
+                if below(3) != 0 {
+                    kept += usize::from(check(&doc));
+                }
+            }
+        }
+        assert!(kept > 3000, "{kept}");
     }
 }

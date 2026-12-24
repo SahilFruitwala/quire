@@ -770,7 +770,7 @@ impl<'a> Recolor<'a> {
                 }
             }
         }
-        order.sort_unstable();
+        crate::sortkey::sort_by_key(&mut order, |id| crate::sortkey::id_key(*id));
         for id in order {
             let Some(o) = self.base(id) else {
                 continue;

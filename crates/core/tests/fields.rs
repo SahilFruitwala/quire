@@ -453,6 +453,56 @@ fn adds_to_an_existing_form() {
     assert_eq!(names, vec!["a", "b"]);
 }
 
+/// The form, its `/Fields` list, both or neither may be objects of their own.
+#[test]
+fn adds_to_a_form_in_any_layout() {
+    for (form, extra) in [
+        ("<< /Fields [4 0 R 5 0 R] >>", vec![]),
+        ("6 0 R", vec!["<< /Fields [4 0 R 5 0 R] >>"]),
+        ("<< /Fields 6 0 R >>", vec!["[4 0 R 5 0 R]"]),
+        ("6 0 R", vec!["<< /Fields 7 0 R >>", "[4 0 R 5 0 R]"]),
+        (
+            "6 0 R",
+            vec!["<< /Fields 7 0 R >>", "8 0 R", "[4 0 R 5 0 R]"],
+        ),
+    ] {
+        let mut objs = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {form} >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>".into(),
+        ];
+        for name in ["one", "two"] {
+            objs.push(format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /Rect [9 9 90 30] /P 3 0 R >>"
+            ));
+        }
+        objs.extend(extra.into_iter().map(String::from));
+        let mut pdf = String::from("%PDF-1.7\n");
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1);
+        for (i, o) in objs.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+        }
+        let at = pdf.len();
+        let size = objs.len() + 1;
+        pdf.push_str(&format!(
+            "{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF"
+        ));
+        let mut doc = Document::open(pdf.into_bytes(), OpenOptions::default()).unwrap();
+        for name in ["new", "newer"] {
+            doc.add_field(
+                0,
+                &NewField::new(name, text("x"), r(100.0, 10.0, 190.0, 30.0)),
+            )
+            .unwrap();
+        }
+        for doc in [&doc, &reopen(&doc)] {
+            let names: Vec<_> = doc.fields().unwrap().into_iter().map(|f| f.name).collect();
+            assert_eq!(names, vec!["one", "two", "new", "newer"], "{form}");
+        }
+    }
+}
+
 #[test]
 fn list_box_scrolls_to_its_selection() {
     let mut doc = blank();

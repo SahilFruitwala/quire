@@ -370,7 +370,6 @@ impl Document {
                 Some(id)
             }
         };
-        self.keep_page_tree(tree, index);
         Ok(annot)
     }
 }
