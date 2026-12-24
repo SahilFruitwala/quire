@@ -288,8 +288,9 @@ impl Document {
         if !(opts.opacity.is_finite() && (0.0..=1.0).contains(&opts.opacity)) {
             return Err(bad("opacity must be between 0 and 1"));
         }
-        let pages = self.pages()?;
-        let page = pages
+        let tree = self.page_tree()?;
+        let page = tree
+            .pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
         let balanced = std::mem::take(&mut self.balanced);
@@ -305,7 +306,7 @@ impl Document {
         let place = [x.0 - o.0, x.1 - o.1, y.0 - o.0, y.1 - o.1, o.0, o.1];
         let ctm = concat(&orientation(orient), &place);
 
-        match opts.mode {
+        let annot = match opts.mode {
             StampMode::Content => {
                 let mut res = page
                     .dict
@@ -320,7 +321,7 @@ impl Document {
                 });
                 let ops = draw_ops(&name, gs.as_ref(), &ctm);
                 self.append_page_ops(page, ops, res, balanced)?;
-                Ok(None)
+                None
             }
             StampMode::Annotation => {
                 let user = frame.to_user(&r);
@@ -366,9 +367,11 @@ impl Document {
                 annots.push(Object::Ref(id));
                 pd.insert(Name::from("Annots"), Object::Array(annots));
                 self.set(page.id, Object::Dict(pd));
-                Ok(Some(id))
+                Some(id)
             }
-        }
+        };
+        self.keep_page_tree(tree, index);
+        Ok(annot)
     }
 }
 

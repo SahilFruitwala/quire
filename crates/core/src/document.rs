@@ -85,8 +85,9 @@ pub struct Document {
     op_depth: Cell<u32>,
     overlay: BTreeMap<u32, Object>,
     next_num: u32,
-    /// Page tree, built on first use; cleared by every mutation.
-    page_tree: OnceCell<Arc<PageTree>>,
+    /// Page tree, built on first use; cleared by every mutation. A draw
+    /// puts it back with its page updated (D249).
+    pub(crate) page_tree: OnceCell<Arc<PageTree>>,
     /// Structure-tree index for merge (D139), built on the second merge; cleared
     /// with the page tree on every mutation.
     pub(crate) struct_index: OnceCell<Arc<crate::merge::structure::Index>>,
@@ -117,7 +118,8 @@ pub struct Document {
     pub(crate) placed_images: Vec<crate::stamp::Placed>,
     /// Page `/Contents` lists a draw left in the initial graphics state, so
     /// the next draw on the page neither decodes nor scans them. Cleared on
-    /// every change; a draw carries it across its own.
+    /// every change; a draw carries it across its own. Sorted, so a draw
+    /// finds its page's list without reading the others.
     pub(crate) balanced: Vec<Vec<ObjId>>,
     /// Fonts embedded by [`Document::add_font`] (#138), by [`FontId`].
     ///

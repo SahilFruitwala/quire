@@ -3634,3 +3634,16 @@ Decided 2026-12-24. Amends D15; follows D181 and D200.
 - **Rejected:** predicting every table (some files grow by up to 0.1%); looking only for longer matches in the lazy step (slower in V8).
 - **What remains:** reading the input's objects, loading its xref, and copying the tree.
 - **Tests:** `writer.rs` for when rows are predicted; `deflate_small.rs` compares the tokens with a plain matcher's; `lexer.rs` and `parser.rs` pin what the shortcuts read.
+
+## D249 — Drawing on a page keeps the page tree (#305)
+Decided 2026-12-24. Amends D247; follows D239.
+- **Problem:** every draw adds and sets objects, which cleared the page tree, so the next draw walked every page again and copied every page dictionary. Time per page grew with the page count.
+- **Change:** `draw`, `draw_text` and `place_image` read the cached tree and put it back with only the drawn page's entry read again. The lists of D247 are kept sorted and found by binary search (a `BTreeSet` cost 7.6 KB of WASM).
+- **Walked again as before:** when the last walk recovered by scanning, or met a missing or non-dictionary object, a node without a `/Kids` array, a kid that isn't a reference, a node reached twice, two generations of one number, or an embedded font's object, which a draw rewrites; and for an indirect `/Kids` once a font is embedded. In such a tree an object the draw writes could be one the tree refers to.
+- **Speed** (WASM, Node 24, one line of text on each of 500 pages): about 420 → 30 µs per page, flat from 50 to 500 pages.
+- **Output:** byte for byte the same on 250 tier-C files, drawn on directly and after a merge.
+- **Differences:** a kept tree doesn't repeat the warnings of a walk.
+- **Not covered:** a caller who makes an embedded font's object the catalog with `set` and `trailer_mut`, then draws with that font.
+- **Not done:** `add_annotation` and `add_link` still walk the tree for each call.
+- **Tests:** `pagetree.rs`: walks counted; the kept tree against a fresh walk; damaged trees and font objects in the tree against draws that always walk; other edits and restores. `textdraw.rs`: the lists of many pages are each found.
+- **Size:** core WASM +1,808 bytes.

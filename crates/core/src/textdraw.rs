@@ -756,7 +756,7 @@ impl Document {
         let mut stray_q = false;
         if !ids
             .as_ref()
-            .is_some_and(|ids| ids.len() == entries && balanced.contains(ids))
+            .is_some_and(|ids| ids.len() == entries && balanced.binary_search(ids).is_ok())
         {
             // A `Q` added after the content reads back as itself only when
             // the content ends cleanly.
@@ -808,20 +808,25 @@ impl Document {
         };
         crate::redact::set_resources(self, page.id, res)?;
         // The page's old list, for the new one: an entry a page at most.
-        balanced.retain(|known| Some(known) != ids.as_ref());
+        if let Some(ids) = &ids
+            && let Ok(i) = balanced.binary_search(ids)
+        {
+            balanced.remove(i);
+        }
         // `write_font` changes a font's objects during a draw, so content
         // that is one of them (only a crafted file's) isn't remembered.
         if let Some(new) = new
             && stays
             && !new.iter().any(|id| self.is_font_object(*id))
+            && let Err(i) = balanced.binary_search(&new)
         {
-            balanced.push(new);
+            balanced.insert(i, new);
         }
         self.balanced = balanced;
         Ok(())
     }
 
-    fn is_font_object(&self, id: ObjId) -> bool {
+    pub(crate) fn is_font_object(&self, id: ObjId) -> bool {
         self.fonts
             .iter()
             .any(|f| [f.type0, f.cid, f.descriptor, f.file, f.to_unicode].contains(&id))
@@ -901,8 +906,9 @@ impl Document {
         if !(opts.opacity.is_finite() && (0.0..=1.0).contains(&opts.opacity)) {
             return Err(bad("opacity must be between 0 and 1"));
         }
-        let pages = self.pages()?;
-        let page = pages
+        let tree = self.page_tree()?;
+        let page = tree
+            .pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
         let balanced = std::mem::take(&mut self.balanced);
@@ -1038,6 +1044,7 @@ impl Document {
             self.write_font(id)?;
         }
         self.append_page_ops(page, ops, res, balanced)?;
+        self.keep_page_tree(tree, index);
         Ok(layout)
     }
 }
@@ -1261,6 +1268,33 @@ mod tests {
             draw(&mut doc, i % 2, i);
         }
         assert_eq!(scans() - start, 2);
+    }
+
+    /// A draw finds its page's list wherever it sorts.
+    #[test]
+    fn many_pages_are_each_remembered() {
+        let mut doc = two_pages(&[]);
+        for page in 2..8 {
+            doc.insert_blank_page(page, Some((300.0, 200.0))).unwrap();
+        }
+        for page in 0..8 {
+            // Encoded, so it stays first in the page's list.
+            let data = StreamData::Owned {
+                bytes: crate::flate::deflate_zlib(b"q Q"),
+                encoded: true,
+            };
+            let dict = Dict::of(vec![("Filter", name("FlateDecode"))]);
+            let stream = Object::Stream(Box::new(Stream { dict, data }));
+            let id = doc.add(stream).unwrap();
+            set_contents(&mut doc, page, Object::Ref(id));
+        }
+        let start = scans();
+        for i in 0..24 {
+            draw(&mut doc, [5, 2, 7, 0, 6, 1, 4, 3][i % 8], i);
+        }
+        assert_eq!(scans() - start, 8);
+        assert_eq!(doc.balanced.len(), 8);
+        assert!(doc.balanced.is_sorted());
     }
 
     #[test]
