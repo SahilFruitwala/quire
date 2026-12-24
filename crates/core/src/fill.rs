@@ -308,7 +308,7 @@ impl Document {
 
     // ---- locating ----
 
-    fn dict_of(&self, id: ObjId) -> Option<&Dict> {
+    pub(crate) fn dict_of(&self, id: ObjId) -> Option<&Dict> {
         self.get(id).ok().and_then(Object::as_dict)
     }
 

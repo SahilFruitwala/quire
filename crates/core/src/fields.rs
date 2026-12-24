@@ -516,12 +516,13 @@ impl Document {
         annots.extend(widgets.iter().map(|w| Object::Ref(*w)));
         pd.insert(Name::from("Annots"), Object::Array(annots));
         self.set(page.id, Object::Dict(pd));
+        // The list may be an object of its own.
+        let mut fields = match self.dict_of(acro).map(|a| self.get_key(a, b"Fields")) {
+            Some(Ok(Object::Array(v))) => v.clone(),
+            _ => Vec::new(),
+        };
+        fields.push(Object::Ref(field_id));
         self.update(acro, |a| {
-            let mut fields = match a.get(b"Fields") {
-                Some(Object::Array(v)) => v.clone(),
-                _ => Vec::new(),
-            };
-            fields.push(Object::Ref(field_id));
             a.insert(Name::from("Fields"), Object::Array(fields));
             if matches!(f.kind, NewFieldKind::Signature) {
                 // SignaturesExist | AppendOnly are set when signed (D33).
