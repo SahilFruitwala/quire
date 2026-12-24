@@ -3809,3 +3809,12 @@ Decided 2026-12-24. Follows D77, D159 and D257.
 - **Speed** (WASM, Node 24, first page at 1.5×): `0000509` 163 → 68 ms (MuPDF 60).
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Size:** core WASM +0.6 KB.
+
+## D265 — Masked CMYK photos in groups too
+Decided 2026-12-25. Follows D77, D257 and D261.
+- **Problem:** D261 converts opaque, unreduced DeviceCMYK sixteen pixels at a time. Photos with a soft or explicit mask, as most in transparency groups are, still went one by one, and so did blocks of reduced ones.
+- **Change:** unreduced, under a mask of the image's size: the same groups, but for those that are all transparent. Reduced: sixteen blocks' average inks are worked out in single precision and converted together (`masked_cmyk`, `inks_to_srgb8`). As in D261, a value that could round either way is worked out again in double precision.
+- **Speed** (WASM, Node 24, first page at 1.5×, with CI running beside it; before → after / MuPDF): `0000249` 352 → 277 / 247 ms, `0000157` 263 → 234 / 212, `0000502` 147 → 135 / 128, `0000302` 239 → 219 / 141.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `image.rs`: blocks of random colours and weights against `masked_blocks`, which stays the general way; `render.rs`: the strips of D261 with soft masks.
+- **Size:** core WASM +4 KB, 3.7 KB under the budget.

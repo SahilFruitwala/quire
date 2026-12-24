@@ -1230,6 +1230,26 @@ fn cmyk_images_in_groups_look_as_in_strips() {
     ) {
         *p = hard;
     }
+    // Some whole groups and some single pixels are transparent.
+    let alpha: Vec<u8> = (0..w * h)
+        .map(|i| match i % w / 16 {
+            2 if i / w < 12 => 0,
+            _ => [255, 0, 90, 7, 200][i * 3 % 5],
+        })
+        .collect();
+    let smask = |from: usize, to: usize| {
+        let data: Vec<u8> = alpha
+            .chunks_exact(w)
+            .flat_map(|row| row[from..to].to_vec())
+            .collect();
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {} /Height {h} /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                to - from
+            ),
+            &hex(&data),
+        )
+    };
     let image = |from: usize, to: usize, extra: &str| {
         let data: Vec<u8> = data
             .chunks_exact(w * 4)
@@ -1248,34 +1268,41 @@ fn cmyk_images_in_groups_look_as_in_strips() {
         "/Decode [1 0 1 0 1 0 1 0]",
         "/Decode [0.2 0.9 0 1 1 0 0 1]",
     ] {
-        let whole = doc(
-            "/Resources <</XObject <</A 5 0 R>>>>",
-            &format!("{w} 0 0 {h} 0 0 cm /A Do"),
-            &[image(0, w, extra)],
-        );
-        let (mut names, mut content, mut objs) = (String::new(), String::new(), Vec::new());
-        for i in 0..w / strip {
-            names.push_str(&format!("/S{i} {} 0 R ", 5 + i));
-            content.push_str(&format!("q {strip} 0 0 {h} {} 0 cm /S{i} Do Q ", i * strip));
-            objs.push(image(i * strip, (i + 1) * strip, extra));
-        }
-        let strips = doc(
-            &format!("/Resources <</XObject <<{names}>>>>"),
-            &content,
-            &objs,
-        );
-        let (a, b) = (render(&whole), render(&strips));
-        assert!(ink(&a) > w * h / 2);
-        for (i, (a, b)) in a.data.chunks(4).zip(b.data.chunks(4)).enumerate() {
-            // At its edges a strip has no neighbour to be blended with.
-            let edge = matches!(i % 100 % strip, 0 | 6);
-            let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
-            assert!(
-                a == b || edge && near,
-                "{extra} at {}, {}: {a:?}, {b:?}",
-                i % 100,
-                i / 100
+        for masked in [false, true] {
+            let with = |mask: usize| match masked {
+                true => format!("{extra} /SMask {mask} 0 R"),
+                false => extra.to_string(),
+            };
+            let whole = doc(
+                "/Resources <</XObject <</A 5 0 R>>>>",
+                &format!("{w} 0 0 {h} 0 0 cm /A Do"),
+                &[image(0, w, &with(6)), smask(0, w)],
             );
+            let (mut names, mut content, mut objs) = (String::new(), String::new(), Vec::new());
+            for i in 0..w / strip {
+                names.push_str(&format!("/S{i} {} 0 R ", 5 + 2 * i));
+                content.push_str(&format!("q {strip} 0 0 {h} {} 0 cm /S{i} Do Q ", i * strip));
+                objs.push(image(i * strip, (i + 1) * strip, &with(6 + 2 * i)));
+                objs.push(smask(i * strip, (i + 1) * strip));
+            }
+            let strips = doc(
+                &format!("/Resources <</XObject <<{names}>>>>"),
+                &content,
+                &objs,
+            );
+            let (a, b) = (render(&whole), render(&strips));
+            assert!(ink(&a) > w * h / 3);
+            for (i, (a, b)) in a.data.chunks(4).zip(b.data.chunks(4)).enumerate() {
+                // At its edges a strip has no neighbour to be blended with.
+                let edge = matches!(i % 100 % strip, 0 | 6);
+                let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(
+                    a == b || edge && near,
+                    "{extra} {masked} at {}, {}: {a:?}, {b:?}",
+                    i % 100,
+                    i / 100
+                );
+            }
         }
     }
 }
