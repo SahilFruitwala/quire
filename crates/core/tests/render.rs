@@ -1138,6 +1138,67 @@ fn axial_radial_and_function_shadings() {
     assert!(px(&p, 98, 25)[0] > 245);
 }
 
+/// Text drawn as a fine mask over a tiny image, reduced: images of 1, 2 and
+/// 4 bits look as the same colours in 8 bits do (D264).
+#[test]
+fn small_samples_under_a_finer_mask_look_as_bytes() {
+    let (w, h, mw, mh) = (5usize, 3usize, 640usize, 330usize);
+    let mask: Vec<u8> = (0..mw / 8 * mh)
+        .map(|i| {
+            let (x, y) = (i % (mw / 8), i / (mw / 8));
+            if (x / 5 + y / 40) % 3 == 0 {
+                0xFF
+            } else {
+                (i * 37 % 251) as u8
+            }
+        })
+        .collect();
+    let mask = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Filter /AHx /ImageMask true /Width {mw} /Height {mh} /BitsPerComponent 1"
+        ),
+        &hex(&mask),
+    );
+    for (space, n) in [("DeviceGray", 1usize), ("DeviceRGB", 3), ("DeviceCMYK", 4)] {
+        for bits in [1u8, 2, 4] {
+            let max = (1u8 << bits) - 1;
+            let sample =
+                |x: usize, y: usize| ((x * 7 + y * 5 + x * y) % (usize::from(max) + 1)) as u8;
+            let (mut small, mut bytes) = (Vec::new(), Vec::new());
+            for y in 0..h {
+                let row: Vec<u8> = (0..w * n).map(|x| sample(x, y)).collect();
+                for part in row.chunks(usize::from(8 / bits)) {
+                    let mut b = 0u8;
+                    for i in 0..usize::from(8 / bits) {
+                        b = (b << bits) | part.get(i).copied().unwrap_or(0);
+                    }
+                    small.push(b);
+                }
+                bytes.extend(row.iter().map(|v| v * (255 / max)));
+            }
+            let draw = |bits: u8, data: &[u8]| {
+                let image = stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Image /Filter /AHx /Width {w} /Height {h} /BitsPerComponent {bits} /ColorSpace /{space} /Mask 6 0 R"
+                    ),
+                    &hex(data),
+                );
+                let d = doc(
+                    "/Resources <</XObject <</A 5 0 R>>>>",
+                    "0.2 0.9 0.4 rg 0 0 60 50 re f q 100 0 0 50 0 0 cm /A Do Q",
+                    &[image, mask.clone()],
+                );
+                render(&d)
+            };
+            let (a, b) = (draw(bits, &small), draw(8, &bytes));
+            assert!(ink(&a) > 100);
+            for (i, (a, b)) in a.data.iter().zip(&b.data).enumerate() {
+                assert!(a.abs_diff(*b) <= 1, "{space} {bits}, byte {i}: {a}, {b}");
+            }
+        }
+    }
+}
+
 /// Wide CMYK images are converted sixteen pixels at a time, narrow ones
 /// one by one: the same picture in strips looks the same, as it is and
 /// inverted by `/Decode` (D261).

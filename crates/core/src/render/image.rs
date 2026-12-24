@@ -2026,6 +2026,8 @@ pub(crate) fn load(
                 .map(|t| (t, profile, *intent)),
             _ => None,
         };
+        // The row of samples below 8 bits that `bytes` holds, by its start.
+        let (mut unpacked, mut bytes) = (None, Vec::new());
         let mut rows = 0u64;
         for y in 0..gh {
             let start = iy(y).saturating_mul(row_bytes);
@@ -2051,6 +2053,18 @@ pub(crate) fn load(
                 Some(p) if bpc == 8 && (p.w, p.h) == (gw, gh) => {
                     let alpha = p.a.get(y.saturating_mul(gw)..).unwrap_or_default();
                     add_masked(row, alpha, &xmap, n, fx, &mut sums, &mut alphas);
+                }
+                // Smaller samples, as bytes: many rows of a mask that is
+                // finer than its image share one (D264).
+                Some(p) if bpc < 8 && (p.w, p.h) == (gw, gh) => {
+                    if unpacked != Some(start) {
+                        unpack(row, bpc, &mut vals);
+                        bytes.clear();
+                        bytes.extend(vals.iter().map(|v| *v as u8));
+                        unpacked = Some(start);
+                    }
+                    let alpha = p.a.get(y.saturating_mul(gw)..).unwrap_or_default();
+                    add_masked(&bytes, alpha, &xmap, n, fx, &mut sums, &mut alphas);
                 }
                 Some(p) => {
                     unpack(row, bpc, &mut vals);
