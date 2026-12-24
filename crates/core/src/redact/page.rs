@@ -636,16 +636,21 @@ impl Document {
         rects: &[Rect],
         opts: &RedactOptions,
     ) -> Result<Redaction> {
-        let pages = self.pages()?;
-        let page = pages.get(index).ok_or_else(|| {
+        let page = &self.page_at(index)?;
+        let frame = DisplayFrame::of(self, page);
+        let user: Vec<Rect> = rects.iter().map(|r| frame.to_user(r)).collect();
+        redact_page(self, page, &user, opts)
+    }
+
+    /// A copy of page `index`: holding the tree would have it walked again.
+    fn page_at(&self, index: usize) -> Result<Page> {
+        let page = self.page_tree()?.pages.get(index).cloned();
+        page.ok_or_else(|| {
             crate::error::Error::new(
                 crate::error::ErrorKind::InvalidArgument,
                 "page index out of range",
             )
-        })?;
-        let frame = DisplayFrame::of(self, page);
-        let user: Vec<Rect> = rects.iter().map(|r| frame.to_user(r)).collect();
-        redact_page(self, page, &user, opts)
+        })
     }
 
     /// Redact page `index` (0-based), rects in default user space. See [`redact_page`].
@@ -655,13 +660,7 @@ impl Document {
         rects: &[Rect],
         opts: &RedactOptions,
     ) -> Result<Redaction> {
-        let pages = self.pages()?;
-        let page = pages.get(index).ok_or_else(|| {
-            crate::error::Error::new(
-                crate::error::ErrorKind::InvalidArgument,
-                "page index out of range",
-            )
-        })?;
+        let page = &self.page_at(index)?;
         redact_page(self, page, rects, opts)
     }
 }

@@ -3696,3 +3696,16 @@ Decided 2026-12-24. Follows D99, D101 and D202.
 - **Result:** 2,718,810 → 2,690,736 bytes (−28,074), 36,585 under the limit, which is unchanged.
 - **Output:** the same on 1,003 corpus files: five kinds of save, the text of up to 12 pages, and two pages rendered. Times are level.
 - **Tests:** `sortkey.rs`: ids sort by key as they compare.
+
+## D254 — Any edit keeps the page tree it can't have changed (#313)
+Decided 2026-12-24. Replaces the checks of D249 and D251 that each call made for itself.
+- **Problem:** rotating, resizing, redacting and setting page boxes cleared the page tree, so each call walked every page again. Only draws, annotations, links and new fields put it back.
+- **Change:** `Document::set` and `add` decide. In a sound tree (D249) a new object can't be part of it, and a written one is only if the walk read its number. A written page is noted, and its entry is read again at the next look. The tree is walked again when a node, a part of an indirect `/Kids` or the catalog's `/Pages` is written, when more than 8 pages change between two looks, when the tree isn't sound, or while a caller still holds it.
+- **A page's entry** takes what it doesn't have itself from the nodes above it. The old code took it from the page's previous entry, which would be wrong once an edit removes a page's own `/CropBox`, as `resize_pages` does.
+- **Links:** reading a page's links no longer lists all pages; the first 8 destinations are looked for in the list, and an index is built after that.
+- **Speed** (WASM, Node 24, one call per page, 1,000 pages): rotate 360 → 6 ms, page box 386 → 4 ms, resize 384 → 6 ms, links 38 → 3 ms, redact 1,118 → 472 ms.
+- **Not done:** `insert_blank_page`, `insert_pages`, `delete_pages` and `reorder_pages` build a new tree each time. `add_field` and `set_field` grow with the number of fields.
+- **Differences:** where the tree is now kept, a walk's warnings aren't repeated.
+- **Output:** the same results, errors, saves (full and incremental) and text after 18 random edits on each of 936 corpus files.
+- **Tests:** `pagetree.rs`: about 36,000 random writes over trees of all shapes, each compared with a fresh walk; every page edit after every other, with walks counted.
+- **Size:** core WASM +2,438 bytes.

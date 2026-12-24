@@ -419,7 +419,7 @@ impl Document {
         bs.insert(Name::from("W"), real(f.border_width));
         bs.insert(Name::from("S"), name("S"));
 
-        let (acro, catalog) = self.ensure_acroform()?;
+        let acro = self.ensure_acroform()?;
         let field_id = self.add(Object::Null)?;
         let radio = matches!(f.kind, NewFieldKind::Radio { .. });
         let mut widgets = Vec::new();
@@ -530,17 +530,12 @@ impl Document {
                 }
             }
         });
-        // A walk doesn't read the catalog's /AcroForm, only the catalog as a
-        // node or page of the tree.
-        let catalog = catalog.filter(|c| tree.reads(c.num));
-        self.keep_page_tree_after(tree, index, &[Some(acro), catalog]);
         Ok(field_id)
     }
 
     /// The interactive form dictionary as its own object, created (with
-    /// `/DR` fonts `Helv` and `ZaDb` and a default `/DA`) when missing. Also
-    /// returns the catalog, if its `/AcroForm` was written.
-    fn ensure_acroform(&mut self) -> Result<(ObjId, Option<ObjId>)> {
+    /// `/DR` fonts `Helv` and `ZaDb` and a default `/DA`) when missing.
+    fn ensure_acroform(&mut self) -> Result<ObjId> {
         let root = self
             .trailer()
             .get(b"Root")
@@ -607,13 +602,13 @@ impl Document {
                 if changed {
                     self.set(a, Object::Dict(acro));
                 }
-                Ok((a, None))
+                Ok(a)
             }
             None => {
                 let a = self.add(Object::Dict(acro))?;
                 cat.insert(Name::from("AcroForm"), Object::Ref(a));
                 self.set(root, Object::Dict(cat));
-                Ok((a, Some(root)))
+                Ok(a)
             }
         }
     }
