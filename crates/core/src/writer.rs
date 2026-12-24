@@ -305,6 +305,8 @@ impl Document {
         let mut programs: IdMap<()> = IdMap::default();
         let mut subset: Vec<ObjId> = Vec::new();
         let mut flate_budget = crate::compress::FlateBudget::for_document(self.data().len());
+        // One list of each object's references, reused.
+        let mut refs = Vec::new();
         while let Some(id) = queue.pop_front() {
             let obj = match fonts
                 .objects
@@ -316,7 +318,6 @@ impl Document {
                 Some(o) => o,
                 None => self.get(id)?,
             };
-            let mut refs = Vec::new();
             if let Object::Dict(d) = obj {
                 for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3"] {
                     if let Some(Object::Ref(r)) = d.get(key)
@@ -511,7 +512,7 @@ impl Document {
                     }
                 }
             };
-            for r in refs {
+            for r in refs.drain(..) {
                 self.enqueue(r, &mut renum, &mut order, &mut queue)?;
             }
             prepared.push(p);
@@ -1539,7 +1540,16 @@ impl<'a> Writer<'a> {
                 rows.extend_from_slice(&f2.to_be_bytes()[4..]);
                 rows.extend_from_slice(&f3.to_be_bytes()[6..]);
             }
-            let data = crate::flate::deflate_zlib(&rows);
+            let predicted = predicted_rows(&rows);
+            let data = match &predicted {
+                // Level 1 does as well as 6 on the differences, at a tenth
+                // of the time.
+                Some(up) if up.len() > crate::flate::SMALL_INPUT => {
+                    crate::flate::deflate_zlib_level(up, 1)
+                }
+                Some(up) => crate::flate::deflate_zlib(up),
+                None => crate::flate::deflate_zlib(&rows),
+            };
             trailer.insert(Name::from("Type"), Object::Name(Name::from("XRef")));
             trailer.insert(Name::from("Size"), Object::Integer(i64::from(size)));
             trailer.insert(Name::from("W"), Object::Array(vec![int(1), int(4), int(2)]));
@@ -1548,6 +1558,14 @@ impl<'a> Writer<'a> {
                 Name::from("Filter"),
                 Object::Name(Name::from("FlateDecode")),
             );
+            if predicted.is_some() {
+                let parms = vec![
+                    ("Columns", int(XREF_ROW)),
+                    // PNG predictors; each row names its own.
+                    ("Predictor", int(12)),
+                ];
+                trailer.insert(Name::from("DecodeParms"), Object::Dict(Dict::of(parms)));
+            }
             trailer.insert(Name::from("Length"), int(data.len()));
             self.out
                 .cur
@@ -1592,6 +1610,33 @@ impl<'a> Writer<'a> {
         // Filled in by `Out::id_dict`.
         t.insert(Name::from("ID"), Object::Null);
     }
+}
+
+/// Bytes per cross-reference stream row: `/W [1 4 2]`.
+const XREF_ROW: usize = 7;
+/// Below this many row bytes the predictor saves too little to be worth its
+/// `/DecodeParms`.
+const PREDICT_MIN: usize = 4096;
+
+/// `rows` as differences from the row above (PNG "Up", ISO 32000-1
+/// §7.4.4.4), when that compresses them better: in a table mostly of objects
+/// in object streams, neighbouring rows differ only in the index. `None`
+/// for a small table, or one with many file offsets, whose differences
+/// compress worse than the offsets themselves.
+fn predicted_rows(rows: &[u8]) -> Option<Vec<u8>> {
+    let (table, _) = rows.as_chunks::<XREF_ROW>();
+    let compressed = table.iter().filter(|r| r[0] == 2).count();
+    if rows.len() < PREDICT_MIN || compressed < table.len().saturating_sub(table.len() / 4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(table.len().saturating_mul(XREF_ROW + 1));
+    let mut above = [0u8; XREF_ROW];
+    for row in table {
+        out.push(2);
+        out.extend(row.iter().zip(above).map(|(b, a)| b.wrapping_sub(a)));
+        above = *row;
+    }
+    Some(out)
 }
 
 fn int(n: usize) -> Object {

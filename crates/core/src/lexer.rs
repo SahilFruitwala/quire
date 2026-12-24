@@ -11,6 +11,23 @@ pub fn is_whitespace(b: u8) -> bool {
     matches!(b, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 
+/// Which bytes are regular, as a table: tokenizing asks it of every byte.
+// Evaluated at compile time: a bad index fails the build, never panics.
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+const REGULAR: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        t[b] = !matches!(b as u8, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+            && !matches!(
+                b as u8,
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            );
+        b += 1;
+    }
+    t
+};
+
 /// Delimiter bytes (Table 2).
 pub fn is_delimiter(b: u8) -> bool {
     matches!(
@@ -42,8 +59,9 @@ fn header_follows(data: &[u8], mut at: usize) -> bool {
 }
 
 /// Regular characters: everything that is neither white space nor a delimiter.
+#[inline]
 pub fn is_regular(b: u8) -> bool {
-    !is_whitespace(b) && !is_delimiter(b)
+    REGULAR.get(usize::from(b)).copied().unwrap_or(false)
 }
 
 fn hex_value(b: u8) -> Option<u8> {
@@ -150,6 +168,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Skip a run of regular characters.
+    #[inline]
+    fn skip_regular(&mut self) {
+        let rest = self.data.get(self.pos..).unwrap_or_default();
+        let run = rest.iter().position(|&b| !is_regular(b));
+        self.pos = self.pos.saturating_add(run.unwrap_or(rest.len()));
+    }
+
     /// Does the buffer contain `needle` at the cursor?
     pub fn starts_with(&self, needle: &[u8]) -> bool {
         self.data
@@ -181,9 +207,7 @@ impl<'a> Lexer<'a> {
             // Stray delimiters: return them as one-byte keywords for the parser to reject.
             b')' | b'>' | b'{' | b'}' => Ok(Token::Keyword(self.slice(start, self.pos))),
             _ => {
-                while self.peek_byte().is_some_and(is_regular) {
-                    self.bump();
-                }
+                self.skip_regular();
                 let word = self.slice(start, self.pos);
                 Ok(classify_word(word))
             }
@@ -342,10 +366,10 @@ impl<'a> Lexer<'a> {
         let rest = self.data.get(self.pos..).unwrap_or_default();
         let run = rest
             .iter()
-            .position(|&b| !is_regular(b))
+            .position(|&b| !is_regular(b) || b == b'#')
             .unwrap_or(rest.len());
-        if let Some(raw) = rest.get(..run)
-            && !raw.contains(&b'#')
+        if rest.get(run) != Some(&b'#')
+            && let Some(raw) = rest.get(..run)
         {
             self.pos = self.pos.saturating_add(run);
             return Ok(Name::new(raw));
@@ -394,15 +418,27 @@ fn parse_number(word: &[u8]) -> Option<Token<'static>> {
     if digits.is_empty() {
         return None;
     }
-    let mut dot = None;
-    for (i, &b) in digits.iter().enumerate() {
+    // One pass: the integer's value is built while the bytes are checked
+    // (`None` once it no longer fits).
+    let mut dot = false;
+    let mut value = Some(0i64);
+    for &b in digits {
         match b {
-            b'0'..=b'9' => {}
-            b'.' if dot.is_none() => dot = Some(i),
+            b'0'..=b'9' => {
+                let d = i64::from(b.wrapping_sub(b'0'));
+                value = value.and_then(|v| v.checked_mul(10)).and_then(|v| {
+                    if negative {
+                        v.checked_sub(d)
+                    } else {
+                        v.checked_add(d)
+                    }
+                });
+            }
+            b'.' if !dot => dot = true,
             _ => return None,
         }
     }
-    if dot.is_some() {
+    if dot {
         if digits.len() == 1 {
             return None; // a lone "."
         }
@@ -415,27 +451,15 @@ fn parse_number(word: &[u8]) -> Option<Token<'static>> {
         let value: f64 = text.parse().ok()?;
         return Some(Token::Real(if negative { -value } else { value }));
     }
-    let mut value: i64 = 0;
-    for &b in digits {
-        let d = i64::from(b.wrapping_sub(b'0'));
-        let next = value.checked_mul(10).and_then(|v| {
-            if negative {
-                v.checked_sub(d)
-            } else {
-                v.checked_add(d)
-            }
-        });
-        match next {
-            Some(v) => value = v,
-            None => {
-                // Too large for i64: keep it as a real rather than failing.
-                let text = std::str::from_utf8(digits).ok()?;
-                let real: f64 = text.parse().ok()?;
-                return Some(Token::Real(if negative { -real } else { real }));
-            }
+    match value {
+        Some(v) => Some(Token::Integer(v)),
+        None => {
+            // Too large for i64: keep it as a real rather than failing.
+            let text = std::str::from_utf8(digits).ok()?;
+            let real: f64 = text.parse().ok()?;
+            Some(Token::Real(if negative { -real } else { real }))
         }
     }
-    Some(Token::Integer(value))
 }
 
 #[cfg(test)]
@@ -459,6 +483,13 @@ mod tests {
         match tokens(input).into_iter().next() {
             Some(Token::String(s)) => s.bytes,
             other => panic!("expected string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn regular_table_is_neither_space_nor_delimiter() {
+        for b in 0..=255u8 {
+            assert_eq!(is_regular(b), !is_whitespace(b) && !is_delimiter(b), "{b}");
         }
     }
 

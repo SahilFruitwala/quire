@@ -3623,3 +3623,14 @@ Decided 2026-12-24. Amends D239; follows D208 and D243.
 - **Not done:** flatten, the redaction fill and `Behind` mode still build the list.
 - **Tests:** `content.rs`: the scan against the old code, kept in the test as the reference. `textdraw.rs`: scans counted, and remembered draws compared with draws that look again, over edits, restores and shared streams.
 - **Size:** core WASM +4,251 bytes.
+
+## D248 — Tagged merge with the tree kept: predicted xref rows, faster hot loops (#303)
+Decided 2026-12-24. Amends D15; follows D181 and D200.
+- **Profile** (tagged files merged with themselves, open to save): copying the structure tree is about a third of the time, writing the extra objects about 60%. Most of that is compressing object streams with `deflate_small`. Next comes the xref stream, where level 6 over very regular rows took up to 10% of all instructions.
+- **XRef stream:** a table of at least 4 KiB whose rows are at least three quarters objects in object streams is written as PNG Up differences (`/Predictor 12`, `/Columns 7`), by the small encoder up to 32 KiB and miniz level 1 above. A table with many file offsets compresses worse as differences and stays as it was.
+- **Same output, less work:** `deflate_small` has fixed-size tables, a rolling hash for runs and packed Huffman codes; the lexer a table of regular bytes and integers read in one pass; the parser tells from one byte that no reference follows and reads `N 0 R` directly; save reuses one list of references.
+- **Result:** instructions on tier-C 0000122, 0000722, 0000362 and 0000367: −14%, −19%, −20% and −20%. WASM time about −8% on the first and −14% on the others.
+- **Output** (tier C, five kinds of merge and save, 4,985 files): 585 change, only in the xref stream, and all are smaller (−4.1 MB in total). Every object reads back the same, and `qpdf --check` says the same as before.
+- **Rejected:** predicting every table (some files grow by up to 0.1%); looking only for longer matches in the lazy step (slower in V8).
+- **What remains:** reading the input's objects, loading its xref, and copying the tree.
+- **Tests:** `writer.rs` for when rows are predicted; `deflate_small.rs` compares the tokens with a plain matcher's; `lexer.rs` and `parser.rs` pin what the shortcuts read.
