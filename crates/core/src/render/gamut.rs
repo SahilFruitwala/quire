@@ -397,44 +397,90 @@ impl Gamut {
         }
     }
 
-    /// The lattice point `(r, g, b)` of `fwd`'s tables.
-    #[allow(clippy::arithmetic_side_effects)] // lattice indices < N
-    fn node(&self, fwd: &Forward, r: usize, g: usize, b: usize) -> &Node {
+    /// Lattice point `at`, `(r · N + g) · N + b`, of `fwd`'s tables.
+    fn node(&self, fwd: &Forward, at: usize) -> &Node {
         const ZERO: Node = Node {
             proj: [0.0; 3],
             ink: [0.0; 4],
         };
-        let Some(cell) = self.nodes.get((r * N + g) * N + b) else {
+        let Some(cell) = self.nodes.get(at) else {
             return &ZERO;
         };
-        cell.get_or_init(|| {
-            if r == N - 1 && g == N - 1 && b == N - 1 {
-                // Paper stays white, whatever the profile calls it.
-                return Node {
-                    proj: [1.0; 3],
-                    ink: [0.0; 4],
-                };
-            }
-            let step = 1.0 / (N - 1) as f64;
-            let t = [r, g, b].map(|i| i as f64 * step);
-            let coarse = self.coarse.get_or_init(|| coarse_grid(fwd));
-            let x = solve(fwd, coarse, t);
-            let shown = fwd.eval(x);
-            Node {
-                proj: shown.map(|v| v as f32),
-                ink: x.map(|v| v as f32),
-            }
-        })
+        match cell.get() {
+            Some(n) => n,
+            None => cell.get_or_init(|| self.solved(fwd, at)),
+        }
     }
 
-    /// Tetrahedral interpolation of the lattice at straight sRGB `rgb`: the
-    /// four lattice points around it, along the path that takes the axes in
-    /// decreasing order of their fraction.
+    /// Works out [`Gamut::node`].
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // N and 1 are not 0 or MAX
+    fn solved(&self, fwd: &Forward, at: usize) -> Node {
+        let at = [at / (N * N), at / N % N, at % N];
+        if at == [N - 1; 3] {
+            // Paper stays white, whatever the profile calls it.
+            return Node {
+                proj: [1.0; 3],
+                ink: [0.0; 4],
+            };
+        }
+        let step = 1.0 / (N - 1) as f64;
+        let t = at.map(|i| i as f64 * step);
+        let coarse = self.coarse.get_or_init(|| coarse_grid(fwd));
+        let x = solve(fwd, coarse, t);
+        let shown = fwd.eval(x);
+        Node {
+            proj: shown.map(|v| v as f32),
+            ink: x.map(|v| v as f32),
+        }
+    }
+
+    /// Tetrahedral interpolation of the lattice in the cell `at` of each
+    /// axis, the fraction beside it into the cell: the four lattice points
+    /// around the colour, along the path that takes the axes in decreasing
+    /// order of their fraction.
+    #[inline]
+    #[allow(clippy::arithmetic_side_effects)] // cells < N
+    fn walk<const M: usize>(
+        &self,
+        fwd: &Forward,
+        [(ri, rf), (gi, gf), (bi, bf)]: [(usize, f32); 3],
+        pick: impl Fn(&Node) -> &[f32; M],
+    ) -> [f32; M] {
+        let mut at = (ri * N + gi) * N + bi;
+        let mut order = [(rf, N * N), (gf, N), (bf, 1)];
+        if order[0].0 < order[1].0 {
+            order.swap(0, 1);
+        }
+        if order[1].0 < order[2].0 {
+            order.swap(1, 2);
+        }
+        if order[0].0 < order[1].0 {
+            order.swap(0, 1);
+        }
+        let [a, b, c] = order;
+        let mut out = [0.0f32; M];
+        let mut prev = 1.0f32;
+        for (f, step) in [a, b, c, (0.0, 0)] {
+            let w = prev - f;
+            if w != 0.0 {
+                for (o, v) in out.iter_mut().zip(pick(self.node(fwd, at))) {
+                    *o += w * v;
+                }
+            }
+            prev = f;
+            at += step;
+        }
+        out
+    }
+
+    /// [`Gamut::walk`] at straight sRGB `rgb`.
     fn lookup<const M: usize>(
         &self,
         fwd: &Forward,
         rgb: [f32; 3],
-        pick: impl Fn(&Node) -> [f32; M],
+        pick: impl Fn(&Node) -> &[f32; M],
     ) -> [f32; M] {
         let axis = |v: f32| {
             let v = if v.is_finite() {
@@ -446,81 +492,24 @@ impl Gamut {
             let i = (p as usize).min(N - 2);
             (i, p - i as f32)
         };
-        let [(ri, rf), (gi, gf), (bi, bf)] = rgb.map(axis);
-        let mut order = [(rf, 0usize), (gf, 1), (bf, 2)];
-        if order[0].0 < order[1].0 {
-            order.swap(0, 1);
-        }
-        if order[1].0 < order[2].0 {
-            order.swap(1, 2);
-        }
-        if order[0].0 < order[1].0 {
-            order.swap(0, 1);
-        }
-        let mut at = [ri, gi, bi];
-        let mut out = [0.0f32; M];
-        let mut prev = 1.0f32;
-        for step in 0..4 {
-            let f = order.get(step).map_or(0.0, |o| o.0);
-            let w = prev - f;
-            let n = self.node(fwd, at[0], at[1], at[2]);
-            if w != 0.0 {
-                for (o, v) in out.iter_mut().zip(pick(n)) {
-                    *o += w * v;
-                }
-            }
-            prev = f;
-            if let Some(&(_, axis)) = order.get(step)
-                && let Some(a) = at.get_mut(axis)
-            {
-                *a = a.saturating_add(1);
-            }
-        }
-        out
+        self.walk(fwd, rgb.map(axis), pick)
     }
 
     /// `R` of an 8-bit sRGB colour as an 8-bit one: [`Gamut::lookup`] with
     /// integer axis positions, for the page pass.
     fn proj_u8(&self, fwd: &Forward, rgb: [u8; 3]) -> [u8; 3] {
-        let [(ri, rf), (gi, gf), (bi, bf)] = rgb.map(|v| {
+        let at = rgb.map(|v| {
             let (i, f) = AXIS.get(usize::from(v)).copied().unwrap_or((0, 0.0));
             (usize::from(i), f)
         });
-        // The three fractions in decreasing order, with their axes.
-        let mut o = [(rf, 0usize), (gf, 1), (bf, 2)];
-        if o[0].0 < o[1].0 {
-            o.swap(0, 1);
-        }
-        if o[1].0 < o[2].0 {
-            o.swap(1, 2);
-        }
-        if o[0].0 < o[1].0 {
-            o.swap(0, 1);
-        }
-        let mut at = [ri, gi, bi];
-        let mut out = [0.0f32; 3];
-        let mut prev = 1.0f32;
-        for step in 0..4 {
-            let (f, axis) = o.get(step).copied().unwrap_or((0.0, 0));
-            let w = prev - f;
-            if w != 0.0 {
-                let n = self.node(fwd, at[0], at[1], at[2]);
-                out[0] += w * n.proj[0];
-                out[1] += w * n.proj[1];
-                out[2] += w * n.proj[2];
-            }
-            prev = f;
-            if let Some(a) = at.get_mut(axis) {
-                *a = a.saturating_add(1);
-            }
-        }
-        out.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
+        self.walk(fwd, at, |n| &n.proj)
+            .map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
     }
 
     /// `R(rgb)`: the colour the space shows for straight sRGB `rgb`.
     #[cfg(test)]
     pub(crate) fn proj(&self, fwd: &Forward, rgb: [f32; 3]) -> [f32; 3] {
-        self.lookup(fwd, rgb, |n| n.proj)
+        self.lookup(fwd, rgb, |n| &n.proj)
     }
 
     /// `G⁻¹(rgb)`: inks that show `rgb`, interpolated: exact at lattice
@@ -528,7 +517,7 @@ impl Gamut {
     /// 1, they bend, and the colours the inks show can be several levels
     /// off `R(rgb)` there (a worst case of 12 in 300 random colours).
     pub(crate) fn ink(&self, fwd: &Forward, rgb: [f32; 3]) -> [f32; 4] {
-        self.lookup(fwd, rgb, |n| n.ink)
+        self.lookup(fwd, rgb, |n| &n.ink)
     }
 }
 
