@@ -963,8 +963,7 @@ impl Document {
     /// Add a new object; its number follows trailer `/Size` and every
     /// existing number. Generation is 0.
     pub fn add(&mut self, obj: Object) -> Result<ObjId> {
-        // No object of a sound tree is missing, so a new one is not in it.
-        self.page_tree.get_mut().keep_if_sound();
+        self.page_tree.get_mut().before_add(&obj);
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();

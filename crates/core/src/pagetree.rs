@@ -255,6 +255,31 @@ impl Document {
         Ok(tree)
     }
 
+    /// Whether setting object `id` to `obj` could bring in a destination that
+    /// names a page by number.
+    fn may_number_pages(&self, id: ObjId, obj: &Object) -> bool {
+        let Ok(old) = self.catalog() else {
+            return true;
+        };
+        // The catalog leads to destinations anyway: only a change counts.
+        if let (Some(c), Object::Dict(new)) = (self.xref().root(), obj)
+            && c.num == id.num
+        {
+            return DEST_KEYS.iter().any(|k| old.get(k) != new.get(k));
+        }
+        // An indirect /Dests has names for keys.
+        if let Some(dests @ Object::Ref(_)) = old.get(b"Dests") {
+            let mut via = BTreeSet::new();
+            let _ = self.resolve_via(dests, &mut via);
+            if via.iter().any(|v| v.num == id.num) {
+                return true;
+            }
+        }
+        let tree = self.page_tree.borrow();
+        let page = tree.tree.as_ref().is_some_and(|t| t.reads(id.num));
+        may_number(obj, page)
+    }
+
     /// Before object `id` is set to `obj`: note a page whose entry must be
     /// read again, or drop the kept tree if a walk might now differ in more
     /// than its pages' entries.
@@ -266,6 +291,7 @@ impl Document {
         let same = self.xref().root().is_none_or(|c| c.num != id.num)
             || matches!((self.catalog(), obj), (Ok(old), Object::Dict(new))
                 if old.get(b"Pages") == new.get(b"Pages"));
+        let numbered = self.page_tree.get_mut().pinned > 0 && self.may_number_pages(id, obj);
         let kept = self.page_tree.get_mut();
         kept.keep_if_sound();
         let Some(tree) = &kept.tree else {
@@ -276,6 +302,12 @@ impl Document {
         let inner = part
             && (tree.kids_via.contains(&id.num)
                 || tree.branches.iter().any(|(n, _)| n.num == id.num));
+        if part && obj.as_dict().is_some_and(|d| d.get(b"Annots").is_some()) {
+            kept.note_annots(id);
+        }
+        if numbered {
+            kept.pinned = 0;
+        }
         if !same || inner {
             *kept = KeptTree::default();
         } else if part && !kept.changed.contains(&id.num) {
@@ -290,8 +322,9 @@ impl Document {
     /// The kept tree, with the entries of changed pages read again; `None`
     /// when it has to be walked.
     pub(crate) fn kept_page_tree(&self) -> Option<Arc<PageTree>> {
-        let KeptTree { tree, changed } = self.page_tree.take();
-        let mut tree = tree?;
+        let mut kept = self.page_tree.take();
+        let mut tree = kept.tree.take()?;
+        let changed = std::mem::take(&mut kept.changed);
         if !changed.is_empty() {
             // Fails while a caller still holds the tree.
             let t = Arc::get_mut(&mut tree)?;
@@ -305,7 +338,8 @@ impl Document {
                 t.pages.iter_mut().find(|p| p.id.num == num)?.dict = dict;
             }
         }
-        *self.page_tree.borrow_mut() = KeptTree::new(&tree);
+        kept.tree = Some(Arc::clone(&tree));
+        *self.page_tree.borrow_mut() = kept;
         Some(tree)
     }
 
@@ -333,6 +367,174 @@ impl Document {
     }
 }
 
+/// Most kids a node of a built tree grows to before the tree is built again.
+const MAX_KIDS: usize = 256;
+
+impl Document {
+    /// The pages whose annotations may name pages by number, or `None` when
+    /// any destination of the document may. With them, how many pages there
+    /// can be for that to hold.
+    pub(crate) fn unpinned_pages(&self) -> Option<(Vec<ObjId>, usize)> {
+        let kept = self.page_tree.borrow();
+        let pages = kept.tree.as_ref()?.pages.len();
+        (pages <= kept.pinned && kept.pinned > 0).then(|| (kept.unpinned.clone(), kept.pinned))
+    }
+
+    /// After a new page tree was built and destinations pinned for up to
+    /// `pinned` pages, except in the pages `new`: walk and keep it, for [`Document::insert_kept`] and
+    /// [`Document::delete_kept`].
+    pub(crate) fn keep_built(&self, new: &[ObjId], pinned: usize) -> Result<()> {
+        let tree = Arc::new(self.walk_page_tree()?);
+        let mut kept = KeptTree::new(&tree);
+        kept.built = tree.sound;
+        kept.pin_all_but(new, pinned);
+        *self.page_tree.borrow_mut() = kept;
+        Ok(())
+    }
+
+    /// Take the kept tree out to edit it with the document, if it is
+    /// `tree`, was built and is otherwise unused. Gives `tree` back if not.
+    fn take_built(&mut self, tree: Arc<PageTree>) -> std::result::Result<PageTree, Arc<PageTree>> {
+        let kept = self.page_tree.get_mut();
+        let same = kept.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tree));
+        if !same || !kept.built || !kept.changed.is_empty() {
+            return Err(tree);
+        }
+        *kept = KeptTree::default();
+        Arc::try_unwrap(tree)
+    }
+
+    fn put_built(&mut self, tree: PageTree, new: &[ObjId], pinned: usize) {
+        let mut kept = KeptTree::new(&Arc::new(tree));
+        kept.built = true;
+        kept.pin_all_but(new, pinned);
+        *self.page_tree.get_mut() = kept;
+    }
+
+    /// Put the pages `new`, already written, in at `at`, in the node of the
+    /// page there. Gives `tree` back if a new tree has to be built.
+    pub(crate) fn insert_kept(
+        &mut self,
+        tree: Arc<PageTree>,
+        at: usize,
+        new: &[Page],
+        pinned: usize,
+    ) -> std::result::Result<(), Arc<PageTree>> {
+        // The page to go before, or the last one to go after.
+        let after = at >= tree.pages.len();
+        let next = at.min(tree.pages.len().saturating_sub(1));
+        let place = tree.pages.get(next).and_then(|p| {
+            let holds = |kids: &[ObjId]| kids.iter().position(|k| *k == p.id);
+            let mut all = tree.branches.iter().enumerate();
+            all.find_map(|(b, (_, kids))| Some((b, holds(kids)?, kids.len())))
+        });
+        let Some((branch, slot, kids)) = place else {
+            return Err(tree);
+        };
+        if kids.saturating_add(new.len()) > MAX_KIDS {
+            return Err(tree);
+        }
+        let mut t = self.take_built(tree)?;
+        let slot = slot.saturating_add(usize::from(after));
+        let ids = || new.iter().map(|p| p.id);
+        let mut node = None;
+        if let Some((id, kids)) = t.branches.get_mut(branch) {
+            kids.splice(slot..slot, ids());
+            node = Some(*id);
+        }
+        let pages: Vec<Page> = new
+            .iter()
+            .map(|p| {
+                let mut dict = crate::organize::own_dict(self, p);
+                if let Some(node) = node {
+                    dict.insert(Name::from("Parent"), Object::Ref(node));
+                }
+                self.set(p.id, Object::Dict(dict.clone()));
+                Page { id: p.id, dict }
+            })
+            .collect();
+        t.pages.splice(at..at, pages);
+        for id in ids() {
+            t.nodes.insert(id);
+            let i = t.numbers.partition_point(|n| *n < id.num);
+            t.numbers.insert(i, id.num);
+        }
+        let grown = i64::try_from(new.len()).unwrap_or(0);
+        self.write_branch(&t, branch, grown);
+        let listed: Vec<ObjId> = ids().collect();
+        self.put_built(t, &listed, pinned);
+        Ok(())
+    }
+
+    /// Take the pages `gone` out of the tree; nodes left empty go too. Gives
+    /// `tree` back if a new tree has to be built.
+    pub(crate) fn delete_kept(
+        &mut self,
+        tree: Arc<PageTree>,
+        gone: &BTreeSet<ObjId>,
+        pinned: usize,
+    ) -> std::result::Result<(), Arc<PageTree>> {
+        if gone.len() > MAX_CHANGED {
+            return Err(tree);
+        }
+        let mut t = self.take_built(tree)?;
+        t.pages.retain(|p| !gone.contains(&p.id));
+        for id in gone {
+            let mut id = *id;
+            loop {
+                t.nodes.remove(&id);
+                if let Ok(i) = t.numbers.binary_search(&id.num) {
+                    t.numbers.remove(i);
+                }
+                let mut all = t.branches.iter_mut().enumerate();
+                let held = all.find_map(|(b, (node, kids))| {
+                    let i = kids.iter().position(|k| *k == id)?;
+                    kids.remove(i);
+                    Some((b, *node, kids.is_empty()))
+                });
+                let Some((b, node, empty)) = held else {
+                    break;
+                };
+                // The page is counted off once, not again for its nodes.
+                self.write_branch(&t, b, if gone.contains(&id) { -1 } else { 0 });
+                // Never the root: a page stays.
+                if !empty {
+                    break;
+                }
+                t.branches.remove(b);
+                id = node;
+            }
+        }
+        self.put_built(t, &[], pinned);
+        Ok(())
+    }
+
+    /// Write the kids of node `branch`, and add `grown` to its `/Count` and
+    /// those above it.
+    fn write_branch(&mut self, tree: &PageTree, branch: usize, grown: i64) {
+        let Some((id, kids)) = tree.branches.get(branch) else {
+            return;
+        };
+        let mut node = Some(*id);
+        while let Some(id) = node.take() {
+            let Ok(Object::Dict(d)) = self.get(id) else {
+                return;
+            };
+            let mut d = d.clone();
+            if let Some(Object::Integer(n)) = d.get(b"Count") {
+                let n = n.saturating_add(grown);
+                d.insert(Name::from("Count"), Object::Integer(n));
+            }
+            if id == tree.branches.get(branch).map_or(id, |b| b.0) {
+                let kids = kids.iter().map(|k| Object::Ref(*k)).collect();
+                d.insert(Name::from("Kids"), Object::Array(kids));
+            }
+            node = d.get(b"Parent").and_then(Object::as_ref_id);
+            self.set(id, Object::Dict(d));
+        }
+    }
+}
+
 /// Most pages changed between two looks at the kept tree; a call that
 /// changes more takes long enough that a walk after it doesn't matter.
 const MAX_CHANGED: usize = 8;
@@ -344,18 +546,99 @@ pub(crate) struct KeptTree {
     tree: Option<Arc<PageTree>>,
     /// Numbers of the pages set since.
     changed: Vec<u32>,
+    /// [`crate::organize::rebuild_tree`] made it: balanced, right `/Count`s
+    /// and nothing inherited, so pages can come and go in place (D255).
+    built: bool,
+    /// Up to this many pages (0: never), no destination names a page by
+    /// number, but perhaps in the annotations of `unpinned` pages.
+    pinned: usize,
+    unpinned: Vec<ObjId>,
+}
+
+/// Entries that lead to destinations, a page's first, and from `/Dest` on
+/// those that hold one.
+const DEST_KEYS: [&[u8]; 11] = [
+    b"Annots",
+    b"First",
+    b"Next",
+    b"Kids",
+    b"Names",
+    b"Outlines",
+    b"Dests",
+    b"Dest",
+    b"A",
+    b"D",
+    b"OpenAction",
+];
+
+/// Whether writing `obj`, of a page if `page`, could bring in a destination
+/// that names a page by number: it holds one, or may lead to one. Streams
+/// never do, and a page's annotations are looked at apart.
+fn may_number(obj: &Object, page: bool) -> bool {
+    let (leads, holds) = DEST_KEYS.split_at(7);
+    match obj {
+        Object::Dict(d) => {
+            let mut leads = leads.iter().skip(usize::from(page));
+            leads.any(|k| d.get(k).is_some())
+                || holds.iter().filter_map(|k| d.get(k)).any(numbered_dest)
+        }
+        Object::Array(_) | Object::Ref(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a destination, or an action's, may start with a number.
+fn numbered_dest(o: &Object) -> bool {
+    match o {
+        Object::Array(a) => matches!(a.first(), Some(Object::Integer(_))),
+        Object::Dict(d) => match d.get(b"D") {
+            Some(Object::Dict(d)) => d.get(b"D").is_some(),
+            Some(d) => numbered_dest(d),
+            None => false,
+        },
+        Object::Ref(_) => true,
+        _ => false,
+    }
 }
 
 impl KeptTree {
     pub(crate) fn new(tree: &Arc<PageTree>) -> KeptTree {
         KeptTree {
             tree: Some(Arc::clone(tree)),
-            changed: Vec::new(),
+            ..KeptTree::default()
+        }
+    }
+
+    /// Destinations are pinned for up to `pinned` pages, but for the
+    /// annotations of the pages `new`.
+    fn pin_all_but(&mut self, new: &[ObjId], pinned: usize) {
+        if new.len() <= MAX_CHANGED {
+            self.pinned = pinned;
+            self.unpinned = new.to_vec();
+        }
+    }
+
+    /// The annotations of page `id` may name pages by number now.
+    fn note_annots(&mut self, id: ObjId) {
+        if self.pinned > 0 && !self.unpinned.contains(&id) {
+            if self.unpinned.len() >= MAX_CHANGED {
+                self.pinned = 0;
+            }
+            self.unpinned.push(id);
+        }
+    }
+
+    /// Before new object `obj` is added.
+    pub(crate) fn before_add(&mut self, obj: &Object) {
+        // No object of a sound tree is missing, so a new one is not in it.
+        self.keep_if_sound();
+        if self.pinned > 0 && may_number(obj, false) {
+            self.pinned = 0;
         }
     }
 
     /// In a tree that isn't sound, any new or changed object could matter.
-    pub(crate) fn keep_if_sound(&mut self) {
+    fn keep_if_sound(&mut self) {
         if self.tree.as_ref().is_some_and(|t| !t.sound) {
             *self = KeptTree::default();
         }
@@ -787,7 +1070,7 @@ mod tests {
     clippy::arithmetic_side_effects
 )]
 mod kept_tests {
-    use super::MAX_CHANGED;
+    use super::{INHERITABLE, MAX_CHANGED, MAX_KIDS};
     use crate::layout::{PageBox, Resize};
     use std::cell::Cell;
 
@@ -1071,8 +1354,8 @@ mod kept_tests {
         type Change<'a> = &'a dyn Fn(&mut Document);
         let changes: [(Change<'_>, usize); 4] = [
             (&turn, 0),
-            (&|doc| doc.delete_pages(&[0]).unwrap(), 1),
-            (&|doc| doc.reorder_pages(&[1, 0]).unwrap(), 1),
+            (&|doc| doc.delete_pages(&[0]).unwrap(), 0),
+            (&|doc| doc.reorder_pages(&[1, 0]).unwrap(), 0),
             (&|doc| doc.restore(snap.clone()), 1),
         ];
         for (i, (change, walk)) in changes.iter().enumerate() {
@@ -1606,7 +1889,11 @@ mod kept_tests {
         let edit = |doc: &mut Document, i: usize| match i % 5 {
             0 => draw(doc, 1, i, None).unwrap(),
             1 => doc.rotate_pages(&[0], 90).unwrap(),
-            2 if doc.pages().unwrap().len() > 3 => doc.delete_pages(&[2]).unwrap(),
+            // In a new tree for both, which takes a new object for its root.
+            2 if doc.pages().unwrap().len() > 3 => {
+                doc.trailer_mut();
+                doc.delete_pages(&[2]).unwrap();
+            }
             3 => {
                 let order: Vec<usize> = (0..doc.pages().unwrap().len()).rev().collect();
                 doc.reorder_pages(&order).unwrap();
@@ -1754,5 +2041,264 @@ mod kept_tests {
             }
         }
         assert!(kept > 3000, "{kept}");
+    }
+
+    /// The tree in the file is as `build` makes one: each node's `/Count`
+    /// and `/Parent`, no empty node, nothing inherited.
+    fn check_built(doc: &Document) {
+        let tree = doc.walk_page_tree().unwrap();
+        assert!(tree.sound);
+        for (id, kids) in &tree.branches {
+            let node = doc.get(*id).unwrap().as_dict().unwrap();
+            let mut below = 0;
+            assert!(!kids.is_empty() && kids.len() <= MAX_KIDS);
+            for kid in kids {
+                let k = doc.get(*kid).unwrap().as_dict().unwrap();
+                assert_eq!(k.get(b"Parent"), Some(&Object::Ref(*id)));
+                below += match k.get(b"Count") {
+                    Some(Object::Integer(n)) => *n,
+                    _ => 1,
+                };
+            }
+            assert_eq!(node.get(b"Count"), Some(&Object::Integer(below)));
+            assert!(INHERITABLE.iter().all(|k| node.get(k).is_none()));
+        }
+    }
+
+    /// Every page by a name of its own (`/Mark`), with where each of its
+    /// links, the outline, the names and the open action lead.
+    fn picture(doc: &Document) -> Vec<String> {
+        let mark = |i: usize| doc.pages().unwrap()[i].dict.get(b"Mark").cloned();
+        let to = |t: &OutlineTarget| match t {
+            OutlineTarget::Page { page, .. } => format!("{:?}", mark(*page)),
+            other => format!("{other:?}"),
+        };
+        let mut out = Vec::new();
+        for (i, page) in doc.pages().unwrap().iter().enumerate() {
+            let mut dict = page.dict.clone();
+            for k in [b"Parent".as_slice(), b"Annots", b"Contents", b"Resources"] {
+                dict.remove(k);
+            }
+            let links = doc.links(i).unwrap();
+            let links: Vec<_> = links.iter().map(|l| to(&l.target)).collect();
+            out.push(format!("{dict:?} {links:?}"));
+        }
+        for item in doc.outline().unwrap() {
+            out.push(to(&item.target));
+        }
+        for name in ["one", "two"] {
+            let at = doc.named_destination(name.as_bytes());
+            out.push(format!("{:?}", at.map(|(p, _)| mark(p))));
+        }
+        let open = doc.catalog().unwrap().get(b"OpenAction").cloned();
+        out.push(match open {
+            Some(Object::Array(a)) => match a[0] {
+                Object::Integer(n) => format!("{:?}", mark(n as usize)),
+                Object::Ref(r) => {
+                    let at = doc.pages().unwrap().iter().position(|p| p.id == r);
+                    format!("{:?}", at.map(mark))
+                }
+                _ => "?".into(),
+            },
+            o => format!("{o:?}"),
+        });
+        out
+    }
+
+    /// Pages coming and going in place, among other edits and destinations
+    /// that name pages by number, give what a new tree each time gives.
+    #[test]
+    fn pages_come_and_go_in_place_as_in_a_new_tree() {
+        let mut x = 0x2545_f491_u32;
+        let mut below = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let dest = |n: usize| {
+            Object::Array(vec![
+                Object::Integer(n as i64),
+                Object::Name(Name::from("Fit")),
+            ])
+        };
+        let dict = |entries: Vec<(&str, Object)>| {
+            let mut d = Dict::new();
+            for (k, v) in entries {
+                d.insert(Name::from(k), v);
+            }
+            Object::Dict(d)
+        };
+        let link = |n: usize| {
+            dict(vec![
+                ("Subtype", Object::Name(Name::from("Link"))),
+                ("Rect", Object::Array(vec![Object::Integer(1); 4])),
+                ("Dest", dest(n)),
+            ])
+        };
+        let mut in_place = 0;
+        for round in 0..60 {
+            let start = [3, 40, 90][round % 3];
+            let mut objs = many(start, "");
+            objs[0] = "<< /Type /Catalog /Pages 2 0 R /OpenAction [1 /Fit] /Dests 900 0 R \
+                       /Outlines 901 0 R >>"
+                .into();
+            let make = || {
+                let mut doc = open(&strs(&objs));
+                for i in 0..start {
+                    let id = doc.pages().unwrap()[i].id;
+                    let mut d = doc.get(id).unwrap().as_dict().unwrap().clone();
+                    d.insert(Name::from("Mark"), Object::Integer(i as i64));
+                    // Two pages have a link by number, one past the end.
+                    if i % 2 == 0 && i < 3 {
+                        let own = link([1, start + 2][i / 2]);
+                        let own = Object::Ref(doc.add(own).unwrap());
+                        d.insert(Name::from("Annots"), Object::Array(vec![own]));
+                    }
+                    doc.set(id, Object::Dict(d));
+                }
+                let title = Object::Name(Name::from("t"));
+                let r = |n| Object::Ref(ObjId::new(n, 0));
+                doc.set(
+                    ObjId::new(900, 0),
+                    dict(vec![("one", dest(2)), ("two", dest(0))]),
+                );
+                doc.set(ObjId::new(901, 0), dict(vec![("First", r(902))]));
+                doc.set(
+                    ObjId::new(902, 0),
+                    dict(vec![("Title", title), ("Dest", dest(1))]),
+                );
+                // Links on no page yet, some past the last page.
+                for n in 0..40 {
+                    doc.set(ObjId::new(910 + n, 0), link(n as usize % (start + 9)));
+                }
+                doc
+            };
+            let (mut doc, mut plain) = (make(), make());
+            for step in 0..40 {
+                let count = doc.page_tree().unwrap().pages.len();
+                let (what, p, q, many) = (below(12), below(count), below(count), below(4) == 0);
+                let after = below(count + 1);
+                let some: Vec<usize> = if many {
+                    (0..count.min(12)).filter(|i| i % 3 != 1).collect()
+                } else {
+                    vec![p]
+                };
+                let source = make();
+                for (forget, d) in [(false, &mut doc), (true, &mut plain)] {
+                    if forget {
+                        d.trailer_mut();
+                    }
+                    let id = d.pages().unwrap()[p].id;
+                    let before = walks();
+                    match what {
+                        0..=2 => d
+                            .insert_blank_page(after, Some((50.0 + step as f64, 60.0)))
+                            .unwrap(),
+                        3..=4 if count > some.len() => d.delete_pages(&some).unwrap(),
+                        5 => d.insert_pages_from(after, &source, &[0, 2]).unwrap(),
+                        6 => d.copy_pages(after, &some).unwrap(),
+                        7 => {
+                            let mut order: Vec<usize> = (0..count).collect();
+                            order.swap(p, q);
+                            d.reorder_pages(&order).unwrap();
+                        }
+                        8 => d.rotate_pages(&some, 90).unwrap(),
+                        // A link by number: a new one, or one there before.
+                        9 => {
+                            let link = match step % 2 {
+                                0 => d.add(link(q)).unwrap(),
+                                _ => ObjId::new(910 + step as u32, 0),
+                            };
+                            let mut own = d.get(id).unwrap().as_dict().unwrap().clone();
+                            own.insert(
+                                Name::from("Annots"),
+                                Object::Array(vec![Object::Ref(link)]),
+                            );
+                            d.set(id, Object::Dict(own));
+                        }
+                        10 if step % 2 == 0 => {
+                            let names = dict(vec![("one", dest(q)), ("two", dest(p))]);
+                            d.set(ObjId::new(900, 0), names);
+                        }
+                        10 => {
+                            let mut cat = d.catalog().unwrap().clone();
+                            cat.insert(Name::from("OpenAction"), dest(q));
+                            d.set(ObjId::new(1, 0), Object::Dict(cat));
+                        }
+                        _ => {
+                            let title = Object::Name(Name::from("t"));
+                            let item = dict(vec![("Title", title), ("Dest", dest(q))]);
+                            d.set(ObjId::new(902, 0), item);
+                        }
+                    }
+                    if !forget && what < 5 {
+                        in_place += usize::from(walks() == before);
+                    }
+                }
+                check(&doc);
+                assert_eq!(
+                    picture(&doc),
+                    picture(&plain),
+                    "round {round} step {step}: {what}"
+                );
+                if what < 8 && doc.page_tree().unwrap().pages.len() != count {
+                    check_built(&doc);
+                }
+            }
+        }
+        assert!(in_place > 400, "{in_place}");
+    }
+
+    #[test]
+    fn a_node_that_grows_too_large_has_the_tree_built_again() {
+        let mut doc = open(&strs(&many(4, "")));
+        let start = walks();
+        for i in 0..600 {
+            doc.insert_blank_page(1 + i, None).unwrap();
+        }
+        assert!(walks() - start <= 5, "{}", walks() - start);
+        check(&doc);
+        check_built(&doc);
+        // Down to one page: nodes that empty go, the root stays.
+        let start = walks();
+        for i in (1..604).rev() {
+            doc.delete_pages(&[i / 2]).unwrap();
+        }
+        assert_eq!(walks(), start);
+        check(&doc);
+        check_built(&doc);
+        assert_eq!(doc.pages().unwrap().len(), 1);
+        assert!(doc.delete_pages(&[0]).is_err());
+    }
+
+    /// A destination that wasn't there when all were pinned, and then is.
+    #[test]
+    fn a_new_object_can_be_a_missing_destination() {
+        for n in 5..14 {
+            let item = format!("<< /Title (t) /Dest {n} 0 R >>");
+            let objs = [
+                "<< /Type /Catalog /Pages 2 0 R /Outlines << /First 4 0 R >> >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R >>",
+                item.as_str(),
+            ];
+            let run = |plain: bool| {
+                let mut doc = open(&objs);
+                doc.insert_blank_page(1, None).unwrap();
+                doc.insert_blank_page(1, None).unwrap();
+                let fit = Object::Name(Name::from("Fit"));
+                doc.add(Object::Array(vec![Object::Integer(1), fit]))
+                    .unwrap();
+                for _ in 0..2 {
+                    if plain {
+                        doc.trailer_mut();
+                    }
+                    doc.insert_blank_page(0, None).unwrap();
+                }
+                format!("{:?}", doc.outline().unwrap()[0].target)
+            };
+            assert_eq!(run(false), run(true), "{n}");
+        }
     }
 }
