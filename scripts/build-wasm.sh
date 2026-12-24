@@ -31,6 +31,9 @@ wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
 # wasm-bindgen leaves in the name section; one that matches nothing is
 # silently ignored, so check with `node --trace-wasm-compilation-times`
 # that a first `open` + `save` compiles about 150 KB of function bodies.
+# The last two are loops over an image's pixels: V8 optimizes a function once
+# it has been called a few times, so a loop in one that runs once an image
+# stays slow (D261).
 # --merge-similar-functions, after -O3, keeps one body for functions that
 # differ only in constants: 10 KB smaller, speed unchanged (D260).
 KEEP_APART=(
@@ -39,6 +42,7 @@ KEEP_APART=(
   '*::images::placements' '*::images::matte_plan' '*::images::finish' '*::images::recompress'
   '*::writer::trimmed_stream' '*Document>::save_incremental' '*::compress::dedup'
   '*::crypt::Crypt>::new' '*::encrypt::Encrypter>::new'
+  '*::colour::cmyk8_to_srgb8' '*::image::ycck_to_cmyk'
 )
 NO_INLINE=()
 for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
