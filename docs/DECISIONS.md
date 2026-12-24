@@ -3783,3 +3783,12 @@ Decided 2026-12-24. Follows D71, D75, D90 and D257.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Tests:** `colour.rs`: 1.9 million pixels against the polynomial in double precision; `image.rs`: YCCK against the formula; `render.rs`: CMYK images against the same pixels in strips too narrow for a group, with pixels that single precision gets wrong.
 - **Size:** core WASM +0.6 KB.
+
+## D262 — PNG predictors a row at a time
+Decided 2026-12-24. Follows D261.
+- **Problem:** undoing PNG predictors was the slowest part of pages with PNG-filtered images, and the first time a stream was read it took twice as long. Each byte chose its row's filter anew and checked every read, each row was allocated, and all rows were done in one call, which V8 can't optimize while it runs (D261).
+- **Change:** `filters::undo_row` undoes one row in place in the output, with one loop for each filter. A loop walks the row beside itself, moved by a pixel, so one serves pixels of every size. The TIFF predictor is the same as Sub.
+- **Copies for pixels of 1, 3 and 4 bytes** were as fast and 6.6 KB larger.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000544` 465 → 305 ms (MuPDF 546); its first draw in a new process 885 → 557 ms.
+- **Tests:** `filters.rs`: every filter, pixels of 1–12 bytes, rows of 1–29 bytes and last rows cut short, against the definition.
+- **Size:** core WASM +1 KB.
