@@ -1138,6 +1138,47 @@ fn axial_radial_and_function_shadings() {
     assert!(px(&p, 98, 25)[0] > 245);
 }
 
+/// Shadings wide enough to be worked out in blocks, under clips that cut
+/// pixels or cover them all (D258).
+#[test]
+fn wide_shadings_and_their_clips() {
+    let gray = "<</FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1>>";
+    for shading in [
+        "/ShadingType 2 /Coords [0 0 100 0]",
+        "/ShadingType 3 /Coords [0 25 0 0 25 100]",
+    ] {
+        let page = format!(
+            "/Resources <</Shading <</S <<{shading} /ColorSpace /DeviceGray /Extend [true true] /Function {gray}>>>>>>"
+        );
+        let at = |content: &str| {
+            let d = doc(&page, content, &[]);
+            let mut o = RenderOptions::default();
+            o.scale = 3.0;
+            d.render_page(0, &o).unwrap()
+        };
+        // Along the middle, gray is x over the page.
+        let whole = at("/S sh");
+        for x in 0..300 {
+            let want = (f64::from(x) + 0.5) / 300.0 * 255.0;
+            let got = f64::from(px(&whole, x, 74)[0]);
+            assert!((got - want).abs() < 1.5, "{shading} {x}: {got} for {want}");
+        }
+        // A rectangle whose edges cut pixels in half: those are half white.
+        let cut = 0.5 / 3.0;
+        let c = at(&format!("{cut} {cut} 60 40 re W n /S sh"));
+        for x in 2..178 {
+            let (full, half) = (px(&whole, x, 149)[0], px(&c, x, 149)[0]);
+            let want = u8::midpoint(full, 255);
+            assert!(half.abs_diff(want) <= 2, "{shading} {x}: {half} for {want}");
+            assert_eq!(px(&c, x, 74), px(&whole, x, 74));
+        }
+        // A rectangle within a triangle: nothing shows outside either.
+        let c = at("0 0 m 100 0 l 0 50 l h W n 0 0 100 50 re W n /S sh");
+        assert_eq!(px(&c, 10, 100), px(&whole, 10, 100));
+        assert_eq!(px(&c, 290, 10), [255; 4]);
+    }
+}
+
 #[test]
 fn mesh_shadings() {
     // One free-form triangle over the left of the page, red/green/blue.

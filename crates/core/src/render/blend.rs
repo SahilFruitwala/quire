@@ -233,6 +233,36 @@ pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
     ];
 }
 
+/// The last source and backdrop pixels taken to a group's space, and their
+/// colours there: mostly one of the two stays the same from pixel to pixel,
+/// as a shadow over a photo does (D258).
+#[derive(Default)]
+struct Known {
+    src: Option<([u8; 4], [f32; 4])>,
+    dst: Option<([u8; 4], [f32; 4])>,
+}
+
+/// The straight colour of `px` in `space`, or `last`'s for the same pixel.
+fn straight_in(
+    px: [u8; 4],
+    space: &GroupSpace,
+    last: &mut Option<([u8; 4], [f32; 4])>,
+) -> [f32; 4] {
+    if let Some((of, c)) = last
+        && *of == px
+    {
+        return *c;
+    }
+    let alpha = f32::from(px[3]);
+    let c = space.to_group(if alpha <= 0.0 {
+        [0.0f32; 3]
+    } else {
+        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
+    });
+    *last = Some((px, c));
+    c
+}
+
 /// [`composite`] in the colour space `space` of the group below (§11.3.4,
 /// D188): the colours are taken to its components, blended and composited
 /// there, in straight form (§11.3.6, with the complement terms folded in):
@@ -241,7 +271,16 @@ pub(crate) fn composite(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend) {
 /// Normal source that is opaque or a backdrop that is clear, the result is
 /// the source's own colour, which the page's projection then takes to the
 /// space, so it is [`composite`]'s.
-pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, space: &GroupSpace) {
+///
+/// `known` holds what the last call with this `space` left.
+fn composite_in(
+    dst: &mut [u8; 4],
+    src: [u8; 4],
+    k: f32,
+    bm: Blend,
+    space: &GroupSpace,
+    known: &mut Known,
+) {
     let a_s = f32::from(src[3]) / 255.0 * k;
     if a_s <= 0.0 {
         return;
@@ -250,15 +289,8 @@ pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, s
     if a_b <= 0.0 || (bm == Blend::Normal && a_s >= 1.0) {
         return composite(dst, src, k, bm);
     }
-    let straight = |px: [u8; 4], a: f32| {
-        let alpha = f32::from(px[3]);
-        if alpha <= 0.0 || a <= 0.0 {
-            return [0.0f32; 3];
-        }
-        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
-    };
-    let cs = space.to_group(straight(src, a_s));
-    let cb = space.to_group(straight(*dst, a_b));
+    let cs = straight_in(src, space, &mut known.src);
+    let cb = straight_in(*dst, space, &mut known.dst);
     let a_r = a_s + a_b - a_s * a_b;
     let ratio = a_s / a_r;
     let blended = if bm == Blend::Normal {
@@ -283,7 +315,7 @@ pub(crate) fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, s
 /// `(1 − k)·αb·Cb + k·αl·Cl` of the two, in the space's components, shown
 /// in sRGB again. Equal pixels (most of the layer) and `k` of 0 or 1 need
 /// no space: they are [`lerp`]'s.
-pub(crate) fn lerp_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpace) {
+fn lerp_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpace, known: &mut Known) {
     if *dst == src || k <= 0.0 {
         return;
     }
@@ -298,15 +330,8 @@ pub(crate) fn lerp_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpac
         *dst = [0; 4];
         return;
     }
-    let straight = |px: [u8; 4]| {
-        let alpha = f32::from(px[3]);
-        if alpha <= 0.0 {
-            return [0.0f32; 3];
-        }
-        [px[0], px[1], px[2]].map(|v| (f32::from(v) / alpha).clamp(0.0, 1.0))
-    };
-    let cb = space.to_group(straight(*dst));
-    let cl = space.to_group(straight(src));
+    let cb = straight_in(*dst, space, &mut known.dst);
+    let cl = straight_in(src, space, &mut known.src);
     let (wb, wl) = ((1.0 - k) * a_b / a_r, k * a_l / a_r);
     let mut cr = [0.0f32; 4];
     for ((r, b), l) in cr.iter_mut().zip(cb).zip(cl) {
@@ -346,6 +371,8 @@ pub(crate) struct Memo {
     last: Option<([u32; 3], [u8; 4])>,
     /// The previous [`Memo::composite`] call's key and result.
     plain: Option<([u32; 3], [u8; 4])>,
+    /// Colours of the last pixels, in the pass's space.
+    known: Known,
 }
 
 impl Memo {
@@ -356,6 +383,7 @@ impl Memo {
     pub(crate) fn begin(&mut self) {
         self.last = None;
         self.plain = None;
+        self.known = Known::default();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Wrapped after 2³² passes: old slots would match again.
@@ -411,6 +439,10 @@ impl Memo {
         space: &GroupSpace,
         bm: Option<Blend>,
     ) {
+        // Nothing to add: `dst` stays as it is, without a look.
+        if k <= 0.0 || (bm.is_some() && src[3] == 0) || (bm.is_none() && *dst == src) {
+            return;
+        }
         let key = [
             u32::from_le_bytes(*dst),
             u32::from_le_bytes(src),
@@ -438,8 +470,8 @@ impl Memo {
             Some(s) if s.epoch == self.epoch && s.key == key => s.out,
             slot => {
                 match bm {
-                    Some(bm) => composite_in(dst, src, k, bm, space),
-                    None => lerp_in(dst, src, k, space),
+                    Some(bm) => composite_in(dst, src, k, bm, space, &mut self.known),
+                    None => lerp_in(dst, src, k, space, &mut self.known),
                 }
                 if let Some(s) = slot {
                     *s = Slot {
@@ -471,6 +503,15 @@ pub(crate) fn lerp(dst: &mut [u8; 4], src: [u8; 4], k: f32) {
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// Without a [`Memo`]: nothing known from a pixel before.
+    fn composite_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, bm: Blend, space: &GroupSpace) {
+        super::composite_in(dst, src, k, bm, space, &mut Known::default());
+    }
+
+    fn lerp_in(dst: &mut [u8; 4], src: [u8; 4], k: f32, space: &GroupSpace) {
+        super::lerp_in(dst, src, k, space, &mut Known::default());
+    }
 
     #[test]
     fn names() {
@@ -629,20 +670,59 @@ mod tests {
 
     #[test]
     fn the_memo_gives_what_composite_in_gives() {
-        let space = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let cmyk = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
         let mut memo = Memo::default();
         // Several passes on one memo, with the mode changing between
-        // them: nothing may carry over.
+        // them, and the space: nothing may carry over.
         for (pass, bm) in [Blend::Normal, Blend::Multiply, Blend::Normal, Blend::Screen]
             .into_iter()
             .enumerate()
         {
             memo.begin();
-            for (d, s, k) in pixels(6000, 7 + pass as u32) {
+            let space = if pass == 1 { &GroupSpace::Gray } else { &cmyk };
+            // The same pixels every pass, so that a pass starts on the last's.
+            for (d, s, k) in pixels(6000, 7).into_iter().take(6000 - pass) {
                 let (mut want, mut got) = (d, d);
-                composite_in(&mut want, s, k, bm, &space);
-                memo.composite_in(&mut got, s, k, bm, &space);
+                composite_in(&mut want, s, k, bm, space);
+                memo.composite_in(&mut got, s, k, bm, space);
                 assert_eq!(got, want, "{bm:?} {d:?} {s:?} {k}");
+            }
+        }
+    }
+
+    /// What the memo knows of the last pixels is of their colour, alpha
+    /// and space together; a pixel over itself still blends (D258).
+    #[test]
+    fn the_memo_knows_pixels_apart() {
+        let cmyk = GroupSpace::of_space(&crate::render::colour::ColourSpace::Cmyk);
+        let mut memo = Memo::default();
+        let shades = [
+            ([90, 40, 10, 255], [20, 60, 80, 200]),
+            ([90, 40, 10, 120], [20, 60, 80, 90]),
+            ([20, 60, 80, 90], [20, 60, 80, 90]),
+        ];
+        for bm in [None, Some(Blend::Multiply)] {
+            memo.begin();
+            for (d, s) in shades {
+                let (mut want, mut got) = (d, d);
+                if let Some(bm) = bm {
+                    composite_in(&mut want, s, 0.5, bm, &cmyk);
+                    memo.composite_in(&mut got, s, 0.5, bm, &cmyk);
+                } else {
+                    lerp_in(&mut want, s, 0.5, &cmyk);
+                    memo.lerp_in(&mut got, s, 0.5, &cmyk);
+                }
+                assert_eq!(got, want, "{bm:?} {d:?} {s:?}");
+            }
+        }
+        // The same pixels in another space, one pass after the other.
+        for (d, s) in shades {
+            for space in [&cmyk, &GroupSpace::Gray, &cmyk] {
+                memo.begin();
+                let (mut want, mut got) = (d, d);
+                composite_in(&mut want, s, 0.5, Blend::Multiply, space);
+                memo.composite_in(&mut got, s, 0.5, Blend::Multiply, space);
+                assert_eq!(got, want, "{d:?} {s:?}");
             }
         }
     }

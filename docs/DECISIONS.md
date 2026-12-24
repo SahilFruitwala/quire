@@ -3743,3 +3743,14 @@ Decided 2026-12-24. Follows D75, D77, D155 and D159.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte (1,600 megapixels).
 - **Tests:** `image.rs`: 1,500 random palette images and 160 random RGB ones, masked or not, against each block's average by definition; `icc.rs`: random CMYK grids against the general way.
 - **Size:** core WASM +17 KB.
+
+## D258 — CMYK groups and radial shadings
+Decided 2026-12-24. Follows D79, D188, D189 and D196.
+- **Problem:** after D257 the slowest pages next to MuPDF were one that blends photos in CMYK groups (`0000249`) and one with two page-sized radial shadings (`0000321`).
+- **Groups:** nearly always the source or the backdrop is the pixel it was one step before (a shadow of one colour over a photo, or a photo over white), so the last colour of each in the group's space is kept. Pixels a group leaves alone return before the lookup. The walk through the gamut's lattice steps by offsets, and solving a point is kept out of it.
+- **Radial shadings** whose circles share a centre take `s = (d − r0) / (r1 − r0)`, a root, in place of solving for two and dividing. As for axial ones (D79) the table entry is taken from it only when `s` is further from a step than the roundings could move it; the exact way decides the rest.
+- **Both kinds** work out the places of 64 pixels at a time, which vectorizes, and ask the clip only about pixels that it may cut.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000249` 340 → 265 ms (MuPDF 195), `0000321` 141 → 114 ms (MuPDF 97).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `draw.rs`: 1.2 million points of random shadings, on steps of the table, at the ends and by the centre, against the exact way; `render.rs`: wide shadings under clips that cut pixels; `blend.rs`: the memo between spaces, and pixels alike but for alpha.
+- **Size:** core WASM +3 KB.
