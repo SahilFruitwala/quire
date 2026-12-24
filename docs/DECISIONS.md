@@ -3771,3 +3771,15 @@ Decided 2026-12-24. Follows D130 and D244.
 - **Size:** core WASM 2,727,298 → 2,717,067 bytes.
 - **Speed:** opening, text, rendering, saving and compressing 132 and then 188 corpus files, both builds in turn, best of 4: on average none is slower by more than 1%, and saving is 3–5% faster. The first `open` and `save` compile about as much code (340 functions for 328).
 - **Tried and dropped:** `-O3` twice (0.6 KB), `--code-folding`, lower inlining limits (under 0.1 KB), `--gufa-optimizing` (larger). One JPEG buffer type for gray, RGB and CMYK would save about 16 KB, but encoding was 14% slower (see `JpegSamples`).
+
+## D261 — CMYK photos a group of pixels at a time
+Decided 2026-12-24. Follows D71, D75, D90 and D257.
+- **Problem:** pages with CMYK JPEGs were still 10–60% slower than MuPDF's. Turning YCCK into CMYK, the polynomial that turns DeviceCMYK into sRGB, and the IDCT of reduced JPEGs worked out one number at a time.
+- **DeviceCMYK to sRGB** (8 bits, unreduced, opaque, as it is or inverted by `/Decode`): 16 pixels at a time in single precision. A pixel with a value within 0.002 of the middle between two bytes, about 1 in 80, is worked out again in double precision, so the bytes are the same.
+- **YCCK to CMYK:** a pixel is one 32-bit lane, its bytes taken and put by shifts, which vectorizes.
+- **Reduced JPEGs** (`vendor/zune-jpeg/src/scaled.rs`): a row of samples is added up at once, in vectors under `wasm_simd`. LLVM doesn't vectorize loops this short. Coefficients of zero are passed over.
+- **Loops kept in functions of their own:** `wasm-opt` inlines a function with one caller, whatever its size. V8 optimizes a function only after some calls, so the CMYK loop, inlined into `load_image`, ran unoptimized through the whole image. `build-wasm.sh` keeps it and the YCCK loop apart. Look out for this with any loop over pixels.
+- **Speed** (WASM, Node 24, first page at 1.5×, before → after / MuPDF): `0000010` 79 → 66 / 59 ms, `0000258` 155 → 109 / 111, `0000225` 67 → 54 / 58, `0000302` 256 → 225 / 141.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Tests:** `colour.rs`: 1.9 million pixels against the polynomial in double precision; `image.rs`: YCCK against the formula; `render.rs`: CMYK images against the same pixels in strips too narrow for a group, with pixels that single precision gets wrong.
+- **Size:** core WASM +0.6 KB.

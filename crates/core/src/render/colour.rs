@@ -680,43 +680,112 @@ fn decode(v: f64) -> f64 {
     }
 }
 
+/// 255 and what inks of 0–1 add to it by the table `t`, a row of [`INKS`],
+/// in one order for both precisions.
+macro_rules! inks {
+    ($t:expr, $c:ident, $m:ident, $y:ident, $k:ident) => {{
+        let [cc, cm, cy, ck, c, mm, my, mk, m, yy, yk, y, kk, k] = $t;
+        255.0
+            + $c * (cc * $c + cm * $m + cy * $y + ck * $k + c)
+            + $m * (mm * $m + my * $y + mk * $k + m)
+            + $y * (yy * $y + yk * $k + y)
+            + $k * (kk * $k + k)
+    }};
+}
+
 /// DeviceCMYK (components 0–1) to sRGB with the polynomial pdf.js fitted
 /// (Apache-2.0, Mozilla; `src/core/colorspace.js`, `DeviceCmykCS`), so
 /// unmanaged CMYK looks as it does in pdf.js (D71).
 pub(crate) fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
-    let r = 255.0
-        + c * (-4.387_332_384_609_988 * c
-            + 54.486_151_941_891_76 * m
-            + 18.822_905_021_653_02 * y
-            + 212.256_624_516_395_85 * k
-            - 285.233_102_613_700_4)
-        + m * (1.714_976_347_736_213_4 * m
-            - 5.609_673_690_404_731_5 * y
-            - 17.873_870_861_415_444 * k
-            - 5.497_006_427_196_366)
-        + y * (-2.521_734_013_168_303_3 * y - 21.248_923_337_353_073 * k + 17.511_927_084_181_3)
-        + k * (-21.861_221_474_636_05 * k - 189.481_808_359_227_47);
-    let g = 255.0
-        + c * (8.841_041_422_036_149 * c
-            + 60.118_027_045_597_366 * m
-            + 6.871_425_592_049_007 * y
-            + 31.159_100_130_055_922 * k
-            - 79.297_084_481_654_8)
-        + m * (-15.310_361_306_967_817 * m
-            + 17.575_251_261_109_482 * y
-            + 131.352_509_124_939_76 * k
-            - 190.945_330_258_895_1)
-        + y * (4.444_339_102_852_739 * y + 9.863_286_149_340_5 * k - 24.867_415_825_558_78)
-        + k * (-20.737_325_471_181_034 * k - 187.804_537_097_195_78);
-    let b = 255.0
-        + c * (0.884_252_243_000_329_6 * c + 8.078_677_503_112_928 * m + 30.899_783_097_037_29 * y
-            - 0.238_832_386_891_789_34 * k
-            - 14.183_576_799_673_286)
-        + m * (10.495_932_734_320_72 * m + 63.023_784_947_540_52 * y + 50.606_957_656_360_734 * k
-            - 112.238_842_537_192_48)
-        + y * (0.032_960_411_148_732_17 * y + 115.603_844_496_466_41 * k - 193.582_093_568_615_05)
-        + k * (-22.338_168_073_098_86 * k - 180.126_139_747_083_67);
-    [r, g, b].map(|v| (v / 255.0).clamp(0.0, 1.0))
+    INKS.map(|t| (inks!(t, c, m, y, k) / 255.0).clamp(0.0, 1.0))
+}
+
+/// The polynomials of [`cmyk_to_srgb`] for red, green and blue: what each
+/// product of two inks and each ink adds to 255, in the order of [`inks`].
+const INKS: [[f64; 14]; 3] = [
+    [
+        -4.387_332_384_609_988,
+        54.486_151_941_891_76,
+        18.822_905_021_653_02,
+        212.256_624_516_395_85,
+        -285.233_102_613_700_4,
+        1.714_976_347_736_213_4,
+        -5.609_673_690_404_731_5,
+        -17.873_870_861_415_444,
+        -5.497_006_427_196_366,
+        -2.521_734_013_168_303_3,
+        -21.248_923_337_353_073,
+        17.511_927_084_181_3,
+        -21.861_221_474_636_05,
+        -189.481_808_359_227_47,
+    ],
+    [
+        8.841_041_422_036_149,
+        60.118_027_045_597_366,
+        6.871_425_592_049_007,
+        31.159_100_130_055_922,
+        -79.297_084_481_654_8,
+        -15.310_361_306_967_817,
+        17.575_251_261_109_482,
+        131.352_509_124_939_76,
+        -190.945_330_258_895_1,
+        4.444_339_102_852_739,
+        9.863_286_149_340_5,
+        -24.867_415_825_558_78,
+        -20.737_325_471_181_034,
+        -187.804_537_097_195_78,
+    ],
+    [
+        0.884_252_243_000_329_6,
+        8.078_677_503_112_928,
+        30.899_783_097_037_29,
+        -0.238_832_386_891_789_34,
+        -14.183_576_799_673_286,
+        10.495_932_734_320_72,
+        63.023_784_947_540_52,
+        50.606_957_656_360_734,
+        -112.238_842_537_192_48,
+        0.032_960_411_148_732_17,
+        115.603_844_496_466_41,
+        -193.582_093_568_615_05,
+        -22.338_168_073_098_86,
+        -180.126_139_747_083_67,
+    ],
+];
+
+/// [`cmyk_to_srgb`] of 8-bit pixels (`invert`: of 255 less each), rounded
+/// to bytes, in single precision, which vectorizes. A bit is set for each
+/// pixel with a value too close to the middle between two bytes to be sure
+/// of; that one has to be worked out in double precision (D261).
+pub(crate) fn cmyk8_to_srgb8(px: &[[u8; 4]; 16], invert: bool, out: &mut [[u8; 4]; 16]) -> u32 {
+    /// Far more than the roundings of 20 operations on up to about 600 add.
+    const DOUBT: f32 = 0.002;
+    let inks = INKS.map(|t| t.map(|v| v as f32));
+    // A pixel is one lane throughout, its bytes taken and put by shifts.
+    let flip = if invert { u32::MAX } else { 0 };
+    let px = px.map(|p| u32::from_le_bytes(p) ^ flip);
+    let mut v = [[0.0f32; 16]; 4];
+    for (v, shift) in v.iter_mut().zip([0, 8, 16, 24]) {
+        for (v, p) in v.iter_mut().zip(px) {
+            *v = (p >> shift & 255) as f32 * (1.0 / 255.0);
+        }
+    }
+    let [c, m, y, k] = &v;
+    let mut done = [0xFF00_0000u32; 16];
+    let mut doubt = [0u32; 16];
+    for (t, shift) in inks.iter().zip([0, 8, 16]) {
+        for (((((o, d), &c), &m), &y), &k) in
+            done.iter_mut().zip(&mut doubt).zip(c).zip(m).zip(y).zip(k)
+        {
+            let v = inks!(t, c, m, y, k).clamp(0.0, 255.0) + 0.5;
+            let whole = v as i32;
+            let part = v - whole as f32;
+            *d |= u32::from(part < DOUBT) | u32::from(part > 1.0 - DOUBT);
+            *o |= (whole as u32) << shift;
+        }
+    }
+    *out = done.map(u32::to_le_bytes);
+    doubt.iter().rev().fold(0, |bits, d| (bits << 1) | d)
 }
 
 #[cfg(test)]
@@ -772,5 +841,54 @@ mod tests {
             tint: None,
         };
         assert_eq!(none.to_device(&[1.0]), None);
+    }
+
+    /// Sixteen pixels at a time give the bytes that one at a time does, or
+    /// say that they may not, which is seldom (D261).
+    #[test]
+    fn cmyk_bytes_in_groups_match_one_by_one() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut doubts, mut near) = (0, 0);
+        for round in 0..60_000 {
+            let px: [[u8; 4]; 16] = std::array::from_fn(|_| {
+                let v = (next() >> 16) as u32;
+                // Also few inks, light ones and dark ones.
+                match round % 4 {
+                    0 => v.to_le_bytes(),
+                    1 => (v & (next() >> 32) as u32).to_le_bytes(),
+                    2 => (v | (next() >> 32) as u32).to_le_bytes(),
+                    _ => (v & [0xFF, 0xFFFF_0000, 0xFF00_FF00, 0][round / 4 % 4]).to_le_bytes(),
+                }
+            });
+            for invert in [false, true] {
+                let mut out = [[0; 4]; 16];
+                let doubt = cmyk8_to_srgb8(&px, invert, &mut out);
+                for (i, (p, o)) in px.iter().zip(out).enumerate() {
+                    let [c, m, y, k] = p.map(|v| {
+                        let v = f64::from(v) / 255.0;
+                        if invert { 1.0 - v } else { v }
+                    });
+                    let exact = cmyk_to_srgb(c, m, y, k).map(|v| v * 255.0 + 0.5);
+                    let [r, g, b] = exact.map(|v| v as u8);
+                    if doubt >> i & 1 == 1 {
+                        doubts += 1;
+                    } else {
+                        assert_eq!(o, [r, g, b, 255], "{p:?}, inverted: {invert}");
+                    }
+                    // As close as the roundings may come is always doubted.
+                    if exact.iter().any(|v| (v - v.round()).abs() < 0.0015) {
+                        near += 1;
+                        assert_eq!(doubt >> i & 1, 1, "{p:?}, inverted: {invert}");
+                    }
+                }
+            }
+        }
+        assert!(near > 1_000 && doubts < 60_000 * 32 / 50, "{near} {doubts}");
     }
 }

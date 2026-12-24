@@ -379,6 +379,34 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
 /// when it was decoded smaller.
 type Jpeg = (usize, usize, usize, Vec<u8>, Option<(usize, usize, usize)>);
 
+/// YCbCr of inverted CMY, plus K, to CMYK (as libjpeg's
+/// `ycck_cmyk_convert`), in place.
+#[inline(never)]
+fn ycck_to_cmyk(px: &mut [u8]) {
+    let convert = |p: u32| {
+        let part = |shift: u32| (p >> shift & 255) as f32;
+        let (y, cb, cr) = (part(0), part(8) - 128.0, part(16) - 128.0);
+        // Same as rounding for the clamped range, without `roundf`, which
+        // was a quarter of decoding such photos (D75).
+        let byte = |v: f32| (v + 0.5).clamp(0.0, 255.0) as i32 as u32 ^ 255;
+        byte(y + 1.402 * cr)
+            | byte(y - 0.344_136 * cb - 0.714_136 * cr) << 8
+            | byte(y + 1.772 * cb) << 16
+            | p & 0xFF00_0000
+    };
+    // A pixel a lane, some at a time, which vectorizes (D261).
+    let (groups, rest) = px.as_chunks_mut::<4>().0.as_chunks_mut::<16>();
+    for group in groups {
+        *group = group
+            .map(u32::from_le_bytes)
+            .map(convert)
+            .map(u32::to_le_bytes);
+    }
+    for p in rest {
+        *p = convert(u32::from_le_bytes(*p)).to_le_bytes();
+    }
+}
+
 /// Decode a JPEG to its own components (gray, RGB or CMYK as stored;
 /// Adobe YCCK becomes CMYK), 8 bits each; at 1/`scale` through the DCT
 /// (D90) when `scale` is 2, 4 or 8 and the JPEG allows it.
@@ -430,21 +458,7 @@ pub(super) fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
         return None;
     }
     if n == 4 && input == ColorSpace::YCCK {
-        // YCbCr of inverted CMY, plus K (as libjpeg's ycck_cmyk_convert).
-        for p in px.as_chunks_mut::<4>().0 {
-            let [y, cb, cr, _] = p.map(f32::from);
-            let (cb, cr) = (cb - 128.0, cr - 128.0);
-            let rgb = [
-                y + 1.402 * cr,
-                y - 0.344_136 * cb - 0.714_136 * cr,
-                y + 1.772 * cb,
-            ];
-            for (o, v) in p.iter_mut().zip(rgb) {
-                // Same as rounding for the clamped range, without `roundf`,
-                // which was a quarter of decoding such photos (D75).
-                *o = !((v + 0.5).clamp(0.0, 255.0) as u8);
-            }
-        }
+        px.chunks_mut(4 << 10).for_each(ycck_to_cmyk);
     }
     Some((w, h, n, px, full))
 }
@@ -2265,6 +2279,16 @@ pub(crate) fn load(
     {
         let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
         let rgb8 = bpc == 8 && n == 3;
+        // DeviceCMYK as it is, or inverted by `/Decode`.
+        let cmyk = match &conv {
+            Conv::Space { cmyk8: true, .. } => Some(false),
+            Conv::Space { ranges, .. }
+                if matches!(cs, ColourSpace::Cmyk) && ranges.iter().all(|r| *r == (1.0, 0.0)) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
         let mut last = (u64::MAX, [0u8; 3]);
         // Every row gives `w` pixels, filled in place (D159).
         out.resize(w.saturating_mul(h).saturating_mul(4), 0);
@@ -2289,13 +2313,32 @@ pub(crate) fn load(
                 && (2..=4).contains(&n)
                 && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
             {
-                for (d, p) in orow.iter_mut().zip(row.chunks_exact(n)) {
+                let mut one = |d: &mut [u8; 4], p: &[u8]| {
                     let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
                     if key != last.0 {
                         last = (key, conv.rgb8(&cs, p, key));
                     }
                     let [r, g, b] = last.1;
                     *d = [r, g, b, 255];
+                };
+                let (mut orow, mut row) = (orow, row);
+                if let Some(invert) = cmyk {
+                    let (groups, rest) = orow.as_chunks_mut::<16>();
+                    let (from, tail) = row.as_chunks::<4>().0.as_chunks::<16>();
+                    for (d, p) in groups.iter_mut().zip(from) {
+                        let mut doubt = super::colour::cmyk8_to_srgb8(p, invert, d);
+                        while doubt != 0 {
+                            let i = doubt.trailing_zeros() as usize;
+                            doubt &= doubt.wrapping_sub(1);
+                            if let (Some(d), Some(p)) = (d.get_mut(i), p.get(i)) {
+                                one(d, p);
+                            }
+                        }
+                    }
+                    (orow, row) = (rest, tail.as_flattened());
+                }
+                for (d, p) in orow.iter_mut().zip(row.chunks_exact(n)) {
+                    one(d, p);
                 }
                 continue;
             }
@@ -2548,6 +2591,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// YCCK turned to CMYK in groups is what the formula gives a pixel.
+    #[test]
+    fn ycck_in_groups_matches_the_formula() {
+        let mut px = Vec::new();
+        for y in (0..=255u8).step_by(5) {
+            for cb in (0..=255u8).step_by(3) {
+                for cr in (0..=255u8).step_by(3) {
+                    px.push([y, cb, cr, y ^ cb]);
+                }
+            }
+        }
+        px.truncate(px.len() / 16 * 16 - 5);
+        let mut out = px.clone();
+        ycck_to_cmyk(out.as_flattened_mut());
+        for (p, o) in px.iter().zip(out) {
+            let [y, cb, cr, _] = p.map(f32::from);
+            let (cb, cr) = (cb - 128.0, cr - 128.0);
+            let rgb = [
+                y + 1.402 * cr,
+                y - 0.344_136 * cb - 0.714_136 * cr,
+                y + 1.772 * cb,
+            ];
+            let [c, m, ye] = rgb.map(|v| !((v + 0.5).clamp(0.0, 255.0) as u8));
+            assert_eq!(o, [c, m, ye, p[3]], "{p:?}");
         }
     }
 

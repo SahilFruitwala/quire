@@ -1138,6 +1138,87 @@ fn axial_radial_and_function_shadings() {
     assert!(px(&p, 98, 25)[0] > 245);
 }
 
+/// Wide CMYK images are converted sixteen pixels at a time, narrow ones
+/// one by one: the same picture in strips looks the same, as it is and
+/// inverted by `/Decode` (D261).
+#[test]
+fn cmyk_images_in_groups_look_as_in_strips() {
+    let (w, h, strip) = (77usize, 24usize, 7usize);
+    let mut x = 0x2545_F491u32;
+    let mut data: Vec<u8> = (0..w * h * 4)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 11) as u8
+        })
+        .collect();
+    // Single precision rounds a value of each of these the wrong way.
+    let hard = [
+        [79, 111, 241, 79],
+        [5, 35, 221, 8],
+        [0, 172, 17, 165],
+        [98, 249, 207, 14],
+        [22, 110, 68, 235],
+    ];
+    for (p, hard) in data.as_chunks_mut::<4>().0.iter_mut().zip(
+        hard.iter()
+            .flat_map(|p| [*p, p.map(|v| 255 - v)])
+            .cycle()
+            .take(w * 4),
+    ) {
+        *p = hard;
+    }
+    let image = |from: usize, to: usize, extra: &str| {
+        let data: Vec<u8> = data
+            .chunks_exact(w * 4)
+            .flat_map(|row| row[from * 4..to * 4].to_vec())
+            .collect();
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Filter /AHx /Width {} /Height {h} /BitsPerComponent 8 /ColorSpace /DeviceCMYK {extra}",
+                to - from
+            ),
+            &hex(&data),
+        )
+    };
+    for extra in [
+        "",
+        "/Decode [1 0 1 0 1 0 1 0]",
+        "/Decode [0.2 0.9 0 1 1 0 0 1]",
+    ] {
+        let whole = doc(
+            "/Resources <</XObject <</A 5 0 R>>>>",
+            &format!("{w} 0 0 {h} 0 0 cm /A Do"),
+            &[image(0, w, extra)],
+        );
+        let (mut names, mut content, mut objs) = (String::new(), String::new(), Vec::new());
+        for i in 0..w / strip {
+            names.push_str(&format!("/S{i} {} 0 R ", 5 + i));
+            content.push_str(&format!("q {strip} 0 0 {h} {} 0 cm /S{i} Do Q ", i * strip));
+            objs.push(image(i * strip, (i + 1) * strip, extra));
+        }
+        let strips = doc(
+            &format!("/Resources <</XObject <<{names}>>>>"),
+            &content,
+            &objs,
+        );
+        let (a, b) = (render(&whole), render(&strips));
+        assert!(ink(&a) > w * h / 2);
+        for (i, (a, b)) in a.data.chunks(4).zip(b.data.chunks(4)).enumerate() {
+            // At its edges a strip has no neighbour to be blended with.
+            let edge = matches!(i % 100 % strip, 0 | 6);
+            let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+            assert!(
+                a == b || edge && near,
+                "{extra} at {}, {}: {a:?}, {b:?}",
+                i % 100,
+                i / 100
+            );
+        }
+    }
+}
+
 /// An image drawn on its side is turned first, but not for a small part of
 /// it: both ways show the same pixels, with and without a clip (D259).
 #[test]
