@@ -3,6 +3,8 @@
 //! Image codecs (DCT, JPX, JBIG2, CCITT) are a typed `Unsupported` error
 //! here; their data is handled by the image code.
 
+use std::cell::Cell;
+
 use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 use crate::flate::{End, inflate_capped};
 use crate::object::{Dict, Object};
@@ -348,12 +350,7 @@ fn apply_predictor(data: Vec<u8>, parms: Option<&Dict>, offset: usize) -> Result
 
 fn tiff_undo(mut data: Vec<u8>, row_len: usize, bpp: usize) -> Vec<u8> {
     for row in data.chunks_mut(row_len) {
-        for i in bpp..row.len() {
-            let left = row.get(i.wrapping_sub(bpp)).copied().unwrap_or(0);
-            if let Some(b) = row.get_mut(i) {
-                *b = b.wrapping_add(left);
-            }
-        }
+        undo_row(1, bpp, &[], row);
     }
     data
 }
@@ -361,46 +358,63 @@ fn tiff_undo(mut data: Vec<u8>, row_len: usize, bpp: usize) -> Vec<u8> {
 /// Undo PNG row filters. Each row is a tag byte followed by `row_len` bytes;
 /// a short final row is decoded as far as it goes.
 fn png_undo(data: &[u8], row_len: usize, bpp: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
+    let encoded = data.chunks(row_len.saturating_add(1));
+    let mut out = vec![0u8; data.len().saturating_sub(encoded.len())];
     // A row never reads past the data it has, so a huge `/Columns` needs no
     // buffer larger than the data.
-    let mut prev = vec![0u8; row_len.min(data.len())];
-    for encoded in data.chunks(row_len.saturating_add(1)) {
-        let Some((&tag, body)) = encoded.split_first() else {
-            break;
-        };
-        let mut row = vec![0u8; body.len()];
-        for i in 0..body.len() {
-            let x = body.get(i).copied().unwrap_or(0);
-            let a = i
-                .checked_sub(bpp)
-                .and_then(|j| row.get(j))
-                .copied()
-                .unwrap_or(0);
-            let b = prev.get(i).copied().unwrap_or(0);
-            let c = i
-                .checked_sub(bpp)
-                .and_then(|j| prev.get(j))
-                .copied()
-                .unwrap_or(0);
-            let value = match tag {
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add((u16::from(a).wrapping_add(u16::from(b)) >> 1) as u8),
-                4 => x.wrapping_add(paeth(a, b, c)),
-                _ => x, // 0 = None; unknown tags treated as None
-            };
-            if let Some(slot) = row.get_mut(i) {
-                *slot = value;
-            }
+    let first = vec![0u8; row_len.min(data.len())];
+    let mut prev = first.as_slice();
+    for (row, encoded) in out.chunks_mut(row_len).zip(encoded) {
+        if let Some((&tag, body)) = encoded.split_first() {
+            row.copy_from_slice(body);
+            undo_row(tag, bpp, prev, row);
         }
-        out.extend_from_slice(&row);
-        prev.fill(0);
-        for (p, r) in prev.iter_mut().zip(&row) {
-            *p = *r;
-        }
+        prev = row;
     }
     out
+}
+
+/// Undo one row's filter in place: `prev` is the row above, as long or
+/// longer (tag 1, Sub, needs none), and a pixel takes `bpp` bytes. Kept out
+/// of the loop over rows, which runs once a stream, so that JavaScript
+/// engines optimize it (D262).
+#[inline(never)]
+fn undo_row(tag: u8, bpp: usize, prev: &[u8], row: &mut [u8]) {
+    let row = Cell::from_mut(row).as_slice_of_cells();
+    // The first pixel has none to its left, so bytes of 0.
+    let (first, rest) = row.split_at(bpp.min(row.len()));
+    let (above_first, above) = prev.split_at(bpp.min(prev.len()));
+    let add = |x: &Cell<u8>, guess: u8| x.set(x.get().wrapping_add(guess));
+    // Each byte with the one of the pixel to its left.
+    let pairs = rest.iter().zip(row);
+    match tag {
+        1 => pairs.for_each(|(x, a)| add(x, a.get())),
+        2 => {
+            for (x, b) in row.iter().zip(prev) {
+                add(x, *b);
+            }
+        }
+        3 => {
+            let half = |a: u8, b: u8| (u16::from(a).wrapping_add(u16::from(b)) >> 1) as u8;
+            for (x, b) in first.iter().zip(above_first) {
+                add(x, half(0, *b));
+            }
+            for ((x, a), b) in pairs.zip(above) {
+                add(x, half(a.get(), *b));
+            }
+        }
+        4 => {
+            // From above alone, Paeth's guess is the byte above.
+            for (x, b) in first.iter().zip(above_first) {
+                add(x, *b);
+            }
+            for (((x, a), b), c) in pairs.zip(above).zip(prev) {
+                add(x, paeth(a.get(), *b, *c));
+            }
+        }
+        // 0 is None; unknown tags are taken as None.
+        _ => {}
+    }
 }
 
 #[expect(
@@ -437,6 +451,67 @@ mod tests {
         assert_eq!(png_undo(&[1, 5, 1, 1], 3, 1), vec![5, 6, 7]);
         assert_eq!(png_undo(&[0, 10, 20, 3, 4, 6], 2, 1), vec![10, 20, 9, 20]);
         assert_eq!(png_undo(&[4, 1, 2], 2, 1), vec![1, 3]);
+    }
+
+    /// Every filter and pixel size, over rows of every length and a last
+    /// row that is cut short, against the definition byte by byte.
+    #[test]
+    fn png_filters_follow_the_definition() {
+        let mut x = 0x2545_F491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 9) as u8
+        };
+        for bpp in [1usize, 2, 3, 4, 6, 8, 12] {
+            for row_len in 1..30usize {
+                for short in [0, 1, row_len / 2, row_len, row_len + 1] {
+                    let mut data: Vec<u8> = (0..(row_len + 1) * 12).map(|_| next()).collect();
+                    for (i, row) in data.chunks_mut(row_len + 1).enumerate() {
+                        row[0] = [4, 2, 1, 3, 4, 0, 3, 3, 1, 9, 4, 4][(i + row_len) % 12];
+                    }
+                    data.truncate(data.len() - short);
+                    let mut want: Vec<u8> = Vec::new();
+                    let mut prev = vec![0u8; row_len];
+                    for encoded in data.chunks(row_len + 1) {
+                        let mut row: Vec<u8> = Vec::new();
+                        for (i, v) in encoded[1..].iter().enumerate() {
+                            let a = if i < bpp { 0 } else { row[i - bpp] };
+                            let c = if i < bpp { 0 } else { prev[i - bpp] };
+                            let (a, b, c) = (i32::from(a), i32::from(prev[i]), i32::from(c));
+                            let guess = match encoded[0] {
+                                1 => a,
+                                2 => b,
+                                3 => (a + b) / 2,
+                                4 => *[a, b, c]
+                                    .iter()
+                                    .min_by_key(|v| (a + b - c - **v).abs())
+                                    .unwrap(),
+                                _ => 0,
+                            };
+                            row.push((i32::from(*v) + guess) as u8);
+                        }
+                        want.extend(&row);
+                        prev[..row.len()].copy_from_slice(&row);
+                    }
+                    assert_eq!(
+                        png_undo(&data, row_len, bpp),
+                        want,
+                        "bpp {bpp}, row {row_len}, short {short}"
+                    );
+                }
+                let data: Vec<u8> = (0..row_len * 3 - row_len / 2).map(|_| next()).collect();
+                let mut want = data.clone();
+                for row in want.chunks_mut(row_len) {
+                    for i in bpp..row.len() {
+                        row[i] = row[i].wrapping_add(row[i - bpp]);
+                    }
+                }
+                assert_eq!(tiff_undo(data, row_len, bpp), want, "TIFF {bpp}, {row_len}");
+            }
+        }
+        assert!(png_undo(&[], 3, 1).is_empty());
     }
 
     #[test]
