@@ -1183,7 +1183,7 @@ pub fn closers(ops: &[Op]) -> Vec<Op> {
     Open::of(ops).finish()
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Level {
     Save,
     Marked,
@@ -1192,7 +1192,7 @@ enum Level {
 /// What a content stream leaves open or changed, followed one operator at
 /// a time: what [`closers`] closes, and whether the graphics state ends as
 /// it began.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Open {
     /// `q` levels and marked-content sequences, outermost first.
     levels: Vec<Level>,
@@ -1290,23 +1290,210 @@ impl Open {
 /// when the content ends cleanly. `None` when it doesn't. These are
 /// [`parse`]'s operations one at a time, with no list of them.
 pub(crate) fn open_before_q(content: &[u8]) -> Option<Open> {
+    let open = open_scan(content, true);
+    // Every test and fuzz run that draws compares the two scans.
+    debug_assert_eq!(open, open_scan(content, false));
+    open
+}
+
+/// [`open_before_q`]; the answer is the same without `quick`.
+fn open_scan(content: &[u8], quick: bool) -> Option<Open> {
     let mut diag = Diagnostics::new(false, 0);
     let mut stream = OpStream::new(content, &mut diag);
     stream.skim = true;
     let mut open = Open::default();
     // One behind, so the last operator isn't followed.
     let mut last: Option<(&[u8], bool)> = None;
-    while let Some(step) = stream.step() {
-        let next: (&[u8], bool) = match step {
-            Step::Operator(k) => (k, stream.operands.is_empty()),
-            Step::Inline(_) => (b"BI", false),
-        };
-        stream.operands.clear();
+    let mut follow = |next| {
         if let Some((operator, _)) = last.replace(next) {
             open.step(operator);
         }
+    };
+    // Steps to take before the next quick scan.
+    let mut wait = if quick { 0 } else { usize::MAX };
+    let mut pause = QUICK_WAIT.0;
+    loop {
+        if wait == 0 && stream.queued.is_none() {
+            let from = stream.lx.pos();
+            let to = quick_scan(content, from, &mut follow);
+            stream.lx.set_pos(to);
+            // Text has few plain operators in a row: look less and less often.
+            if to.saturating_sub(from) < BLOCK {
+                wait = pause;
+                pause = pause.saturating_mul(2).min(QUICK_WAIT.1);
+            } else {
+                pause = QUICK_WAIT.0;
+            }
+        }
+        wait = wait.saturating_sub(1);
+        let Some(step) = stream.step() else { break };
+        follow(match step {
+            Step::Operator(k) => (k, stream.operands.is_empty()),
+            Step::Inline(_) => (b"BI", false),
+        });
+        stream.operands.clear();
     }
     matches!(last, Some((b"Q", true))).then_some(open)
+}
+
+/// Bytes [`quick_scan`] looks at together: one bit each in a `u64`.
+const BLOCK: usize = 64;
+/// How many operations to read one by one after a quick scan that found
+/// less than a block: at first, and at most, after more such scans.
+const QUICK_WAIT: (usize, usize) = (16, 256);
+
+/// Which bytes of a block are what, the first byte in the lowest bit.
+#[derive(Debug, Default, PartialEq)]
+struct Kinds {
+    /// Space, line feed and carriage return; other white space is rare.
+    space: u64,
+    digit: u64,
+    dot: u64,
+    sign: u64,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn kinds(block: &[u8; BLOCK]) -> Kinds {
+    use core::arch::wasm32::{
+        u8x16_bitmask, u8x16_eq, u8x16_lt, u8x16_splat, u8x16_sub, u64x2, v128, v128_or,
+    };
+    let mut out = Kinds::default();
+    let (halves, _) = block.as_chunks::<8>();
+    let (pairs, _) = halves.as_chunks::<2>();
+    // Last bytes first: each round moves the earlier ones up.
+    for [a, b] in pairs.iter().rev() {
+        let v = u64x2(u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+        let is = |b: u8| u8x16_eq(v, u8x16_splat(b));
+        let add = |mask: &mut u64, found: v128| {
+            *mask = (*mask << 16) | u64::from(u8x16_bitmask(found));
+        };
+        add(
+            &mut out.space,
+            v128_or(is(b' '), v128_or(is(b'\n'), is(b'\r'))),
+        );
+        add(
+            &mut out.digit,
+            u8x16_lt(u8x16_sub(v, u8x16_splat(b'0')), u8x16_splat(10)),
+        );
+        add(&mut out.dot, is(b'.'));
+        add(&mut out.sign, v128_or(is(b'+'), is(b'-')));
+    }
+    out
+}
+
+/// Eight bytes at a time in a `u64`, each answer in the byte's top bit.
+/// No sum carries into the next byte: the top bits are left out of it.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn kinds(block: &[u8; BLOCK]) -> Kinds {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let splat = |b: u8| u64::from_ne_bytes([b; 8]);
+    let mut out = Kinds::default();
+    let (words, _) = block.as_chunks::<8>();
+    // Last bytes first: each round moves the earlier ones up.
+    for word in words.iter().rev() {
+        let v = u64::from_le_bytes(*word);
+        // Whether each byte of `x` is less than `n`, up to 128.
+        let less =
+            |x: u64, n: u8| !((x & LOW).wrapping_add(splat(0x80_u8.wrapping_sub(n))) | x) & !LOW;
+        let is = |b: u8| less(v ^ splat(b), 1);
+        // The top bits next to each other, the first byte's lowest.
+        let add = |mask: &mut u64, found: u64| {
+            let bits = (found >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            *mask = (*mask << 8) | bits;
+        };
+        add(&mut out.space, is(b' ') | is(b'\n') | is(b'\r'));
+        add(&mut out.digit, less(v ^ splat(b'0'), 10));
+        add(&mut out.dot, is(b'.'));
+        add(&mut out.sign, is(b'+') | is(b'-'));
+    }
+    out
+}
+
+impl Kinds {
+    /// The bytes that make a word something else than a number
+    /// [`skip_number`] skips or a word without digits, dots and signs. The
+    /// block starts at the start of a word. A word cut off by the block's
+    /// end may be marked or not.
+    fn odd(&self) -> u64 {
+        let Kinds {
+            space,
+            digit,
+            dot,
+            sign,
+        } = *self;
+        let number = digit | dot | sign;
+        let starts = !space & ((space << 1) | 1);
+        // Where a number's bytes and others meet inside a word.
+        let mixed = !space & !starts & (number ^ (number << 1));
+        // A sign is a number's first byte, and more follows it.
+        let signs = sign & (!starts | !((digit | dot) >> 1));
+        // A dot has a digit beside it.
+        let dots = dot & !(digit << 1) & !(digit >> 1);
+        // A second dot, right after the first or after digits: adding a one
+        // at the first of them carries it to the byte after the last.
+        let next = dot << 1;
+        let after = next | ((digit & next).wrapping_add(digit) & !digit);
+        mixed | signs | dots | (after & dot)
+    }
+}
+
+/// Follow the operators from `pos`, the start of a token, as long as there
+/// is nothing but numbers and short operators between white space, most of
+/// what a drawing is. Each operator goes to `follow`, with whether it has no
+/// operands. Returns the position after the last one, where [`OpStream`]
+/// takes over: it finds the same operators, one byte at a time.
+fn quick_scan<'a>(
+    content: &'a [u8],
+    mut pos: usize,
+    follow: &mut impl FnMut((&'a [u8], bool)),
+) -> usize {
+    let mut end = pos;
+    // Numbers since the last operator.
+    let mut operands = false;
+    while let Some(block) = content.get(pos..).and_then(<[u8]>::first_chunk::<BLOCK>) {
+        let kinds = kinds(block);
+        let number = kinds.digit | kinds.dot | kinds.sign;
+        let odd = kinds.odd().trailing_zeros();
+        // The first bytes of operators.
+        let mut words = !kinds.space & !number & ((kinds.space << 1) | 1);
+        // The block from its last operator on.
+        let mut rest = u64::MAX;
+        while words != 0 {
+            let at = words.trailing_zeros();
+            words &= words.wrapping_sub(1);
+            let from = u64::MAX.checked_shl(at).unwrap_or(0);
+            // The white space after it; 64 when the block ends first.
+            let stop = (kinds.space & from).trailing_zeros();
+            if stop >= odd {
+                break;
+            }
+            let start = pos.saturating_add(at as usize);
+            let next = pos.saturating_add(stop as usize);
+            let word = content.get(start..next).unwrap_or_default();
+            // Longer words can be values (`true`), and what follows a `BI`
+            // is no content.
+            if word.len() > 3 || !word.iter().all(|b| is_regular(*b)) || word == b"BI" {
+                return end;
+            }
+            operands |= number & rest & !from != 0;
+            follow((word, !operands));
+            operands = false;
+            rest = from;
+            end = next;
+        }
+        // The next block starts after the last white space, so that no word
+        // is seen in two parts.
+        let Some(space) = kinds.space.checked_ilog2() else {
+            break;
+        };
+        if odd < space {
+            break;
+        }
+        let seen = !u64::MAX.checked_shl(space).unwrap_or(0);
+        operands |= number & rest & seen != 0;
+        pos = pos.saturating_add(space as usize).saturating_add(1);
+    }
+    end
 }
 
 // ---- pages -----------------------------------------------------------------
@@ -1332,7 +1519,13 @@ impl Document {
         let mut out = Vec::new();
         let mut add = |o: &Object| -> Result<()> {
             if let Object::Stream(s) = self.resolve(o)? {
-                out.extend_from_slice(&self.decoded(s)?);
+                let data = self.decoded(s)?;
+                // Most pages have one stream: no copy of it.
+                if out.is_empty() {
+                    out = data;
+                } else {
+                    out.extend_from_slice(&data);
+                }
                 out.push(b'\n');
             }
             Ok(())
@@ -2116,6 +2309,214 @@ mod tests {
             assert_eq!(open.stray_q, has_stray_q(&ops), "{show}");
         }
         assert_eq!(closers(&ops), old_closers(&ops), "{show}");
+    }
+
+    /// Both scans of `content`, which need not end in a `Q`.
+    fn check_quick(content: &[u8]) {
+        let plain = open_scan(content, false);
+        let show = String::from_utf8_lossy(content);
+        assert_eq!(open_scan(content, true), plain, "{show:?}");
+    }
+
+    /// `snippet` at every place in a block, between plain operators.
+    fn check_quick_shifted(snippet: &[u8]) {
+        for before in 0..=BLOCK {
+            let mut c = b"q ".to_vec();
+            c.extend(b"1 ".iter().cycle().take(before));
+            c.extend_from_slice(b"\nw ");
+            c.extend_from_slice(snippet);
+            check_quick(&c);
+            c.extend_from_slice(b" Q");
+            check_quick(&c);
+            for _ in 0..30 {
+                c.extend_from_slice(b" 1 -2.5 m");
+            }
+            check_quick(&c);
+            c.extend_from_slice(b"\nQ");
+            check_quick(&c);
+            // Outside any `q`, where every operator but these counts.
+            let mut c = b"q Q ".to_vec();
+            c.extend(b"1 ".iter().cycle().take(before));
+            c.extend_from_slice(b" MP ");
+            c.extend_from_slice(snippet);
+            c.extend_from_slice(b" MP 1 DP");
+            c.extend_from_slice(&[b' '; BLOCK]);
+            c.push(b'Q');
+            check_quick(&c);
+        }
+    }
+
+    /// Whether the last operator has operands, however far before it, and
+    /// with white space after it.
+    #[test]
+    fn the_quick_scan_sees_operands_blocks_before() {
+        for gap in 0..3 * BLOCK {
+            for before in ["", "5", "q", "q 5", "5 q"] {
+                let gap = " ".repeat(gap);
+                let end = " ".repeat(2 * BLOCK);
+                check_quick(format!("q {before} {gap} Q{end}").as_bytes());
+            }
+        }
+    }
+
+    /// An image after operands is two steps; no scan goes between them.
+    #[test]
+    fn the_quick_scan_waits_for_an_image() {
+        for steps in 0..60 {
+            let text = "(a) MP ".repeat(steps);
+            let rest = "1 MP ".repeat(40);
+            let image = "1 BI /W 1 /H 1 /BPC 8 /CS /G ID x EI";
+            // The image is inside the `q`, so it changes nothing after it.
+            check_quick(format!("q {text}{image} Q {rest}\nQ").as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_quick_scan_agrees_with_the_plain_one() {
+        let snippets = "\
+            |5 Q|Q 5|q|Q|Q Q|q q Q|BT|BT ET|f*|W* n|T*|re|BMC|EMC EMC|BI|BI /W 1 ID x EI\
+            |BI /W 1 /H 1 /BPC 8 /CS /G ID Q EI|1 BI ID Q Q Q EI|ID|EI\
+            |1.5|-1.5|+1|.5|5.|-.5|+5.|.|-|+|-.|+.|--5|+-5|1-2|1+|5-|1.2.3|..5|5..|1..2|.5.|-.5.\
+            |12.34.56|1.2 3.4|1.2-3.4|1e5|5m|5Q|5.Q|-Q|.Q|Q5|m5|d0|d1|Q.|Q-|Q.5|q-1\
+            |true|false|null|truex|abcd|abcde m|QQ|Q*|'|\"|(a) '|(a)Tj|(Q Q|(Q) Q|<51> Q|<Q|>>|]|[|[1 2] 0 d\
+            |[Q] Q|<</A Q>> Q|/P BMC|/P<<>>BDC|/Q Q|/Q|/|%Q\nQ|% Q|Q%|Q%\n|{Q}|Q}|Q)|Q(a)|Q/a|Q[|1%\nQ\
+            |Q\0|Q\0Q|\0|1\0Q|Q\x0cQ|Q\tQ|\tQ|Q\rQ|Q\r\nQ|1\t2 m|1\t-|\x0b|Q\x0bQ|Q\x7f|q\u{80}|\u{e9}|R|1 0 R\
+            |1 0 obj|endstream";
+        for snippet in snippets.split('|') {
+            check_quick_shifted(snippet.as_bytes());
+        }
+    }
+
+    /// Words of a few pieces each, some of them no words, in a fixed order
+    /// that looks random.
+    #[test]
+    fn the_quick_scan_agrees_on_random_content() {
+        let words: &[&[u8]] = &[
+            b"q",
+            b"Q",
+            b"m",
+            b"l",
+            b"c",
+            b"S",
+            b"W*",
+            b"re",
+            b"BT",
+            b"ET",
+            b"BMC",
+            b"EMC",
+            b"cm",
+            b"0",
+            b"12",
+            b"3.25",
+            b"-7.5",
+            b".5",
+            b"100.123456",
+        ];
+        let odd: &[&[u8]] = &[
+            b".", b"-", b"+", b"5", b"Q", b"q", b"BI", b"ID", b"EI", b"(", b")", b"<", b">", b"[",
+            b"]", b"/", b"%", b"*", b"\t", b"\0", b"\x0c", b"\r", b"true", b"null", b"\xff", b"'",
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 16) as usize % n
+        };
+        for round in 0..40_000 {
+            let mut c = Vec::new();
+            // From none to many odd pieces.
+            let rate = [2, 8, 60, 400][round % 4];
+            for _ in 0..next(60) {
+                if next(rate) == 0 {
+                    c.extend_from_slice(odd[next(odd.len())]);
+                } else {
+                    c.extend_from_slice(words[next(words.len())]);
+                    c.push(b" \n\r "[next(4)]);
+                }
+            }
+            check_quick(&c);
+            c.extend_from_slice(b"\nQ");
+            check_quick(&c);
+        }
+    }
+
+    #[test]
+    fn kinds_of_every_byte_at_every_place() {
+        for b in 0..=255_u8 {
+            for at in 0..BLOCK {
+                // Neighbours that a carry would show in.
+                for other in [0, b'0', b'9', 0x7f, 0x80, 0xff] {
+                    let mut block = [other; BLOCK];
+                    block[at] = b;
+                    let of = |is: fn(u8) -> bool| {
+                        let bits = block.iter().enumerate();
+                        bits.fold(0, |m, (i, b)| m | (u64::from(is(*b)) << i))
+                    };
+                    let want = Kinds {
+                        space: of(|b| matches!(b, b' ' | b'\n' | b'\r')),
+                        digit: of(|b| b.is_ascii_digit()),
+                        dot: of(|b| b == b'.'),
+                        sign: of(|b| matches!(b, b'+' | b'-')),
+                    };
+                    assert_eq!(kinds(&block), want, "{b} at {at} in {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_scan_reads_plain_drawings() {
+        let c = b"q 1 0 0 -1 .5 -2.25 cm\n10 20. m 30.125 +40 l S\n0 0 5 5 re W* n\n".repeat(9);
+        let mut seen = Vec::new();
+        let end = quick_scan(&c, 0, &mut |(k, alone): (&[u8], bool)| {
+            seen.push((k.to_vec(), alone));
+        });
+        // All but what is in the last, short block.
+        assert!(c.len() - end <= BLOCK, "{end} of {}", c.len());
+        let ops = parse(&c[..end]);
+        let all = ops
+            .iter()
+            .map(|op| (op.operator().to_vec(), op.operands().is_empty()));
+        assert_eq!(seen, all.collect::<Vec<_>>());
+        // Odd things stop it at the last operator before them.
+        for odd in ["(a)", "1-2", "BI", "true", "5\0", "."] {
+            let c = format!("q 1 w {odd} {}", "1 2 m ".repeat(20));
+            assert_eq!(quick_scan(c.as_bytes(), 0, &mut |_| ()), 5, "{odd}");
+        }
+    }
+
+    #[test]
+    fn page_content_joins_streams() {
+        let stream = |s: &[u8]| {
+            Object::Stream(Box::new(Stream {
+                dict: Dict::new(),
+                data: StreamData::Owned {
+                    bytes: s.to_vec(),
+                    encoded: false,
+                },
+            }))
+        };
+        for (streams, want) in [
+            (&[][..], &b""[..]),
+            (&[Some(&b"q"[..])], b"q\n"),
+            (&[Some(b"q"), Some(b"Q")], b"q\nQ\n"),
+            (&[Some(b""), Some(b"Q"), Some(b"")], b"\nQ\n\n"),
+            (&[None, Some(b"Q"), None, Some(b"n")], b"Q\nn\n"),
+        ] {
+            let mut doc = Document::empty(Default::default());
+            let kids = streams
+                .iter()
+                .map(|s| s.map_or(Object::Null, |s| Object::Ref(doc.add(stream(s)).unwrap())))
+                .collect();
+            let mut dict = Dict::new();
+            dict.insert(Name::from("Contents"), Object::Array(kids));
+            let page = Page {
+                id: ObjId::new(1, 0),
+                dict,
+            };
+            assert_eq!(doc.page_content(&page).unwrap(), want);
+        }
     }
 
     #[test]
