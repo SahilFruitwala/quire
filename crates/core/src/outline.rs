@@ -529,7 +529,7 @@ impl Document {
             if !f.same[1] {
                 d.remove(b"Dest");
                 d.remove(b"A");
-                write_target(&mut d, &f.item.target, &page_ids)?;
+                write_target(&mut d, &f.item.target, &|i| page_ids.get(i).copied())?;
             }
             // Style: other /F bits are kept.
             let flags =
@@ -679,14 +679,16 @@ pub(crate) fn check_target(target: &OutlineTarget, page_count: usize) -> Result<
 }
 
 /// Put `/Dest` (a page) or `/A` (a URI) for `target` in `d`; nothing for
-/// `None` or `Other`. `page_ids` are the document's pages.
+/// `None` or `Other`. `page_id` gives a page's object.
 #[inline(never)]
-pub(crate) fn write_target(d: &mut Dict, target: &OutlineTarget, page_ids: &[ObjId]) -> Result<()> {
+pub(crate) fn write_target(
+    d: &mut Dict,
+    target: &OutlineTarget,
+    page_id: &dyn Fn(usize) -> Option<ObjId>,
+) -> Result<()> {
     match target {
         OutlineTarget::Page { page, view } => {
-            let page = page_ids
-                .get(*page)
-                .copied()
+            let page = page_id(*page)
                 .ok_or_else(|| invalid(format!("destination page {page} is out of range")))?;
             d.insert(Name::from("Dest"), dest_array(page, view));
         }

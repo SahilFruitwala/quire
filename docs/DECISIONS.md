@@ -3661,3 +3661,15 @@ Decided 2026-12-24. Amends D34 (each input's copies); follows D181, D200 and D24
 - **Not taken:** shorter chains in `deflate_small`. A chain of 8 instead of 24 makes tagged merges 3–6% faster and files 0.02–0.2% larger.
 - **Tests:** `merge.rs` for what is and isn't shared; `writer.rs` and `document.rs` for sparse object numbers and reserved ones.
 - **Size:** core WASM +1,517 bytes.
+
+## D251 — Annotation, link and field calls keep the page tree (#309)
+Decided 2026-12-24. Amends D249, whose "Not done" is now done.
+- **Problem:** adding, changing and deleting annotations and links, and `add_field`, cleared the page tree, so each call walked it again, some twice. Time per page grew with the page count.
+- **Change:** each call caches the tree again as its last step, unless it set an existing object that a walk reads: a node, a page, a link of an indirect `/Kids`, or the catalog. Objects are compared by number, as they are looked up. Two writes don't count: the page's own dictionary for its `/Annots`, and the catalog's `/AcroForm` when the catalog is no page or node. A tree that isn't sound (D249) is walked as before.
+- **Why that is enough:** a walk reads only `/Root`, the catalog's `/Pages`, node and page dictionaries, and indirect `/Kids`. In a sound tree none of them is missing, so a new object can't become one. Pages sharing an `/Annots` array hold only the reference.
+- **Also:** `add_link` no longer lists every page's id. `add_field` copies one page instead of all, and compares names without allocating. A page that was never written isn't read again when the tree is kept, which would repeat its generation warning.
+- **Speed** (WASM, Node 24, one call per page, µs per page at 1,000 pages): `add_annotation` 777 → 9, `add_link` about 1,000 → 5, update 584 → 15, delete 613 → 2. Flat from 125 pages.
+- **Still grows:** `add_field`, with the number of fields rather than pages. It compares the new name with every field, and copies `/Fields`: 1,219 → 137 µs at 1,000 pages with a field each. The rest needs a cached index of the fields.
+- **Output:** results, errors, warnings and saved bytes are the same on 29 generated and 1,000 tier-C files, 109,218 calls.
+- **Tests:** `pagetree.rs`: walks counted; the kept tree against a fresh walk; annotations, `/Annots` and forms that are part of the tree, against calls that always walk; failures midway. Each check was switched off once to see a test fail.
+- **Size:** core WASM +2,699 bytes.
