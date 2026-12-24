@@ -3673,3 +3673,17 @@ Decided 2026-12-24. Amends D249, whose "Not done" is now done.
 - **Output:** results, errors, warnings and saved bytes are the same on 29 generated and 1,000 tier-C files, 109,218 calls.
 - **Tests:** `pagetree.rs`: walks counted; the kept tree against a fresh walk; annotations, `/Annots` and forms that are part of the tree, against calls that always walk; failures midway. Each check was switched off once to see a test fail.
 - **Size:** core WASM +2,699 bytes.
+
+## D252 — A draw's scan of a page skips over numbers in blocks (#301)
+Decided 2026-12-24. Amends D247.
+- **Problem:** the first draw on a page with MB of operators spent about 40–50% of its time following them one byte at a time. Most of the rest is inflate, which already runs at the speed of Node's own zlib.
+- **Scan:** `content::quick_scan` sorts 64 bytes at once into white space, digits, dots, signs and the rest, one bit each. While there is nothing but well-formed numbers and operators of up to three bytes between spaces and line ends, it goes from operator to operator. At anything else it stops after the last operator, and `OpStream` reads on as before. Each block starts at the start of a word, so nothing about a word is carried from block to block.
+- **Sorting the bytes:** SIMD in the WASM build; eight bytes at a time in a `u64` elsewhere, with the same rules after it, so native tests and fuzzing cover them.
+- **Text:** a scan that finds less than a block is tried again after 16 operations, then 32, up to 256; text pages are as fast as before.
+- **`page_content`** no longer copies the content of a page with one stream.
+- **Speed** (WASM, Node 24, first draw): 2.6 MB of operators 17.5 → 12 ms; tier-C 0000387 47 → 29 ms, 0000699 18.6 → 12.3 ms. Natively 15–35% less on such pages.
+- **Why not faster:** what is left is inflate. Wrapping the content in `q … Q` unread would skip both, but a page that leaves something open would change or hide the drawing; 1 of 6,295 tier-C pages does.
+- **Not taken: the old content as a form XObject.** A form keeps its state to itself, so the content needs no reading: 0.02 ms. Tried on 70 real and 20 broken pages, it draws right in MuPDF, PDFium, pdf.js and Poppler (one page differs faintly in PDFium). But a form needs its own dictionary, so an incremental save writes the content again: a small box on tier-C 0000699 adds 838 KB instead of 0.8 KB. The page's own content also becomes a single `Do`, for Quire's callers and for other editors, and it can't be used for tagged pages or ones with several streams.
+- **Output:** byte for byte the same on 1,029 files, drawn on up to eight pages each.
+- **Tests:** debug builds compare the quick and the plain scan on every draw, so tests and fuzzing do too; `content.rs`: odd words at every place in a block, random contents, every byte value. Each rule was switched off once to see a test fail.
+- **Size:** core WASM +1,152 bytes.
