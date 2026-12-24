@@ -3611,3 +3611,15 @@ Decided 2026-12-24. Follows D229. `fitted_image` decoded and encoded the source 
 - **Cost:** about 2.5 ms per MB of source for the first placement. It shows only for large opaque PNGs that don't compress, which are otherwise only checked: 51 → 67 ms for one draw of a 6 MB file. Photo-like PNGs of 1–2.5 MB: one draw 1.2–1.4 times as long, ten draws 1.6–2.6 times as fast. The worst case is pure noise, which PNG stores uncompressed: 3 → 12 ms for one draw of 3 MB, and ten are slower too (33 → 94 ms). Hashing only from the second placement would avoid that, at a second decode for every image that repeats.
 - **Tests:** `stamp.rs`: decodes counted over all four ways to place an image, the same bytes as without the record, and edits, masks and restores between placements.
 - **Size:** core WASM +1,428 bytes.
+
+## D247 — Drawing on a page scans its content once (#301)
+Decided 2026-12-24. Amends D239; follows D208 and D243.
+- **Problem:** every draw decoded the page's content and parsed all of it into a list, only to learn whether it ends cleanly, needs `q … Q`, and what it leaves open. A 3 MB page took about 38 ms for each draw, the tenth like the first.
+- **Scan:** `content::open_before_q` follows the operators of the content and an added `Q` one at a time, without reading the values of numbers. `closers` uses the same state machine (`Open`). A list is built only when the content has to be rewritten.
+- **Memory:** `Document` keeps the `/Contents` lists a draw left in the initial state, one per page at most; the next draw on such a list neither decodes nor scans it. Every change to the document clears them; only `draw`, `draw_text` and `place_image` carry them across their own. Nothing is kept after a stray `Q` (it ends the wrapper's `q`), after a rewrite, or for a list holding an embedded font's object, which a draw rewrites.
+- **Speed** (WASM, Node 24, 3 MB of operators): first draw 38 → 18 ms, more than half of it inflate; later draws under 0.1 ms.
+- **Output:** byte for byte the same on the 1,000 tier-C files, three rounds of draws on up to five pages each.
+- **Differences:** a draw that skips the scan doesn't repeat the content's decode warnings, nor count it towards `max_total_decoded` again.
+- **Not done:** flatten, the redaction fill and `Behind` mode still build the list.
+- **Tests:** `content.rs`: the scan against the old code, kept in the test as the reference. `textdraw.rs`: scans counted, and remembered draws compared with draws that look again, over edits, restores and shared streams.
+- **Size:** core WASM +4,251 bytes.

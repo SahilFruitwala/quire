@@ -288,6 +288,7 @@ impl Document {
         let page = pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
+        let balanced = std::mem::take(&mut self.balanced);
         let mut res = page
             .dict
             .get(b"Resources")
@@ -545,7 +546,7 @@ impl Document {
         }
 
         match mode {
-            DrawMode::Append => self.append_page_ops(page, ops, res)?,
+            DrawMode::Append => self.append_page_ops(page, ops, res, balanced)?,
             DrawMode::Behind => {
                 let old = self.page_ops(page)?;
                 ops.extend(old);

@@ -292,6 +292,7 @@ impl Document {
         let page = pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
+        let balanced = std::mem::take(&mut self.balanced);
         let (im, r, orient) = self.fitted_image(image, rect, opts.fit)?;
         // Unit square → displayed box, upright: (0,0) is the box's bottom
         // left as shown, (1,0) its bottom right, (0,1) its top left.
@@ -317,7 +318,8 @@ impl Document {
                 let gs = (opts.opacity < 1.0).then(|| {
                     add_resource(self, &mut res, "ExtGState", "QGs", gstate(opts.opacity))
                 });
-                self.append_page_ops(page, draw_ops(&name, gs.as_ref(), &ctm), res)?;
+                let ops = draw_ops(&name, gs.as_ref(), &ctm);
+                self.append_page_ops(page, ops, res, balanced)?;
                 Ok(None)
             }
             StampMode::Annotation => {
