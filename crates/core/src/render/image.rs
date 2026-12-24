@@ -478,7 +478,8 @@ fn unpack(row: &[u8], bpc: usize, out: &mut [u16]) {
             let per = 8usize.checked_div(bpc).unwrap_or(8);
             let mask = (1u16 << bpc).saturating_sub(1);
             let mut chunks = out.chunks_mut(per);
-            for (chunk, byte) in (&mut chunks).zip(row) {
+            // The row first: at its end no chunk is taken and left as it was.
+            for (byte, chunk) in row.iter().zip(&mut chunks) {
                 for (j, o) in chunk.iter_mut().enumerate() {
                     let shift = 8usize.saturating_sub(bpc.saturating_mul(j.saturating_add(1)));
                     *o = (u16::from(*byte) >> shift) & mask;
@@ -718,11 +719,25 @@ enum Conv {
         /// 8-bit DeviceCMYK with the default `/Decode`: a cache miss in
         /// [`Conv::rgb8`] goes straight to the polynomial (#174).
         cmyk8: bool,
+        /// 8 bits through an ICC profile: its first steps, worked out for
+        /// every sample value (D257).
+        light: Option<Light>,
     },
+}
+
+enum Light {
+    /// Curves and a matrix: each channel's curve.
+    Curves(Box<[[f64; 256]; 3]>),
+    Cmyk(super::icc::Cmyk8),
 }
 
 /// Entries in a `Conv::Space` colour cache (a power of two).
 const CACHE_SIZE: usize = 4096;
+
+/// Linear light, 0–1, as an sRGB byte: what [`to_rgb8`] gives for it.
+fn encoded(v: f64) -> u8 {
+    (super::colour::encode(v) * 255.0 + 0.5) as u8
+}
 
 fn to_rgb8(cs: &ColourSpace, comps: &[f64]) -> [u8; 3] {
     // DeviceGray and DeviceRGB inline: the same clamp and scale that
@@ -784,13 +799,42 @@ impl Conv {
             && bpc == 8
             && ranges.len() == 4
             && ranges.iter().all(|r| *r == (0.0, 1.0));
+        let light = match cs {
+            ColourSpace::Icc {
+                profile, intent, ..
+            } if bpc == 8 => Conv::light(profile, *intent, &ranges),
+            _ => None,
+        };
         Conv::Space {
             ranges,
             max,
             last: None,
             cache,
             cmyk8,
+            light,
         }
+    }
+
+    fn light(
+        profile: &super::icc::Profile,
+        intent: Intent,
+        ranges: &[(f64, f64)],
+    ) -> Option<Light> {
+        if profile.components() == 4 {
+            let of = |k: usize, v: u8| {
+                let (d0, d1) = ranges.get(k).copied().unwrap_or_default();
+                d0 + f64::from(v) * (d1 - d0) / 255.0
+            };
+            return profile.cmyk8(intent, of).map(Light::Cmyk);
+        }
+        profile.channel(0, 0.0)?;
+        let mut out = Box::new([[0.0; 256]; 3]);
+        for (k, (t, (d0, d1))) in out.iter_mut().zip(ranges).enumerate() {
+            for (v, o) in t.iter_mut().enumerate() {
+                *o = profile.channel(k, d0 + v as f64 * (d1 - d0) / 255.0)?;
+            }
+        }
+        Some(Light::Curves(out))
     }
 
     /// [`Conv::rgb`] for 8-bit samples of 2–4 components through the
@@ -804,7 +848,13 @@ impl Conv {
     /// same bytes, without the dispatch, buffers and `last` bookkeeping.
     #[inline]
     fn rgb8(&mut self, cs: &ColourSpace, p: &[u8], key: u64) -> [u8; 3] {
-        if let Conv::Space { cache, cmyk8, .. } = self {
+        if let Conv::Space {
+            cache,
+            cmyk8,
+            light,
+            ..
+        } = self
+        {
             let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
             if let Some(&(k, c)) = cache.get(slot)
                 && k == key
@@ -815,6 +865,33 @@ impl Conv {
                 let unit = |v: u8| f64::from(v) / 255.0;
                 let out = super::colour::cmyk_to_srgb(unit(c), unit(m), unit(y), unit(k))
                     .map(|v| (v * 255.0 + 0.5) as u8);
+                if let Some(e) = cache.get_mut(slot) {
+                    *e = (key, out);
+                }
+                return out;
+            }
+            // As `to_device` and `to_rgb8`, with the first steps looked up.
+            if let (
+                Some(t),
+                ColourSpace::Icc {
+                    profile, intent, ..
+                },
+            ) = (light, cs)
+            {
+                let c = match (t, p) {
+                    (Light::Curves(t), [r, g, b]) => {
+                        let [tr, tg, tb] = t.as_ref();
+                        let at =
+                            |t: &[f64; 256], v: u8| t.get(usize::from(v)).copied().unwrap_or(0.0);
+                        profile
+                            .channels_to_linear_srgb([at(tr, *r), at(tg, *g), at(tb, *b)], *intent)
+                    }
+                    (Light::Cmyk(t), [c, m, y, k]) => {
+                        profile.cmyk8_to_linear_srgb(t, [*c, *m, *y, *k], *intent)
+                    }
+                    _ => [0.0; 3],
+                };
+                let out = c.map(encoded);
                 if let Some(e) = cache.get_mut(slot) {
                     *e = (key, out);
                 }
@@ -1175,21 +1252,43 @@ fn add_masked(
         ) else {
             return add_masked_any(row, alpha, xmap, N, fx, sums, alphas);
         };
-        let blocks = sums.as_chunks_mut::<N>().0.iter_mut().zip(alphas);
-        for ((xs, al), (sum, t)) in xmap
-            .chunks(fx.max(1))
-            .zip(alpha.chunks(fx.max(1)))
-            .zip(blocks)
+        // Several blocks at a time, so what is transparent is passed over
+        // at once: half of many masks (D257).
+        let fx = fx.max(1);
+        let some = (32 / fx).max(1);
+        let sums = sums.as_chunks_mut::<N>().0;
+        for (((xs, al), sums), alphas) in xmap
+            .chunks(fx * some)
+            .zip(alpha.chunks(fx * some))
+            .zip(sums.chunks_mut(some))
+            .zip(alphas.chunks_mut(some))
         {
-            for (&x, &a) in xs.iter().zip(al) {
-                if a == 0 {
+            if al.iter().fold(0, |all, a| all | a) == 0 {
+                continue;
+            }
+            let blocks = sums.iter_mut().zip(alphas);
+            for ((xs, al), (sum, t)) in xs.chunks(fx).zip(al.chunks(fx)).zip(blocks) {
+                // All of the block in one image pixel, as most are under a
+                // finer mask: weighed once.
+                if xs.first() == xs.last() {
+                    let a = al.iter().map(|a| u64::from(*a)).sum::<u64>();
+                    *t += a;
+                    let p = xs.first().and_then(|x| px.get(*x)).unwrap_or(&[0; N]);
+                    for (s, v) in sum.iter_mut().zip(p) {
+                        *s += u64::from(*v) * a;
+                    }
                     continue;
                 }
-                let a = u64::from(a);
-                *t += a;
-                let p = px.get(x).unwrap_or(&[0; N]);
-                for (s, v) in sum.iter_mut().zip(p) {
-                    *s += u64::from(*v) * a;
+                for (&x, &a) in xs.iter().zip(al) {
+                    if a == 0 {
+                        continue;
+                    }
+                    let a = u64::from(a);
+                    *t += a;
+                    let p = px.get(x).unwrap_or(&[0; N]);
+                    for (s, v) in sum.iter_mut().zip(p) {
+                        *s += u64::from(*v) * a;
+                    }
                 }
             }
         }
@@ -1199,6 +1298,65 @@ fn add_masked(
         3 => add::<3>(row, alpha, xmap, fx, sums, alphas),
         4 => add::<4>(row, alpha, xmap, fx, sums, alphas),
         _ => add_masked_any(row, alpha, xmap, n, fx, sums, alphas),
+    }
+}
+
+/// The first `whole` blocks of a masked band, each of `count` pixels (at most
+/// 2¹⁶), appended to `out` as its average colour under its mean alpha, and
+/// cleared. `n`, up to 4, sums make a block; `mean` is the colour of sums
+/// over a weight.
+#[allow(clippy::arithmetic_side_effects)] // sums are at most 255 · 255 · 2¹⁶, below 2³²
+fn masked_blocks(
+    sums: &mut [u64],
+    alphas: &mut [u64],
+    n: usize,
+    whole: usize,
+    count: u64,
+    out: &mut Vec<u8>,
+    mean: &mut impl FnMut(&[u64], u64) -> [u8; 3],
+) {
+    let start = out.len();
+    out.resize(start.saturating_add(whole.saturating_mul(4)), 0);
+    let to = out.get_mut(start..).unwrap_or_default();
+    // Sums in the same proportion have the same average, bit for bit: the
+    // divisions are of equal fractions. So a block like the last coloured
+    // one, or like one that shares its slot, needs only products.
+    let mut last = ([0u64; 4], 0u64, [0u8; 3]);
+    let mut slots = [last; 512];
+    let shift = count.is_power_of_two().then(|| count.trailing_zeros());
+    let blocks = sums.chunks_exact_mut(n.max(1)).zip(alphas);
+    for ((from, alpha), px) in blocks.zip(to.as_chunks_mut::<4>().0) {
+        let weight = std::mem::take(alpha);
+        if weight == 0 {
+            continue;
+        }
+        let mut sum = [0u64; 4];
+        for (s, from) in sum.iter_mut().zip(from) {
+            *s = std::mem::take(from);
+        }
+        let alike = |(of, over, _): &([u64; 4], u64, [u8; 3])| {
+            *over != 0 && sum.iter().zip(of).all(|(a, b)| a * over == b * weight)
+        };
+        if !alike(&last) {
+            // By the average's first 8 bits and a little of each component.
+            let h = sum.iter().fold(0u64, |h, s| {
+                (h ^ (s * 4 / weight)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            });
+            last = match slots.get_mut((h >> 55) as usize) {
+                Some(slot) if alike(slot) => *slot,
+                slot => {
+                    let made = (sum, weight, mean(&sum, weight));
+                    if let Some(slot) = slot {
+                        *slot = made;
+                    }
+                    made
+                }
+            };
+        }
+        let half = weight + count / 2;
+        let cover = shift.map_or_else(|| half / count, |s| half >> s).min(255) as u32;
+        let [r, g, b] = last.2.map(|v| ((u32::from(v) * cover + 127) / 255) as u8);
+        *px = [r, g, b, cover as u8];
     }
 }
 
@@ -1291,6 +1449,143 @@ fn reduction(
         }
         fx = fx.saturating_mul(2).min(w.max(1));
         fy = fy.saturating_mul(2).min(h.max(1));
+    }
+}
+
+/// Widest block the palette paths of [`load`] take: a sum of this many
+/// bytes, over any number of blocks' rows, is added to a saturating `u32`.
+const MAX_RUN: usize = 1 << 16;
+
+/// `count` opaque pixels of `rgb`, added to a block's sums.
+fn add_colour(acc: &mut [u32; 4], [r, g, b]: [u8; 3], count: u32) {
+    for (s, v) in acc.iter_mut().zip([r, g, b, 255]) {
+        *s = s.saturating_add(u32::from(v).saturating_mul(count));
+    }
+}
+
+/// One row of an opaque palette image, `fx` pixels to a block, added to
+/// `acc` as RGBA.
+fn add_colours(vals: &[u16], table: &[[u8; 3]], fx: usize, acc: &mut [u32]) {
+    let blocks = acc.as_chunks_mut::<4>().0;
+    for (px, sum) in vals.chunks(fx.max(1)).zip(blocks) {
+        for v in px {
+            add_colour(
+                sum,
+                table.get(usize::from(*v)).copied().unwrap_or([0; 3]),
+                1,
+            );
+        }
+    }
+}
+
+/// The sums of blocks of `count` pixels each, averaged into `out` and
+/// cleared.
+fn average(sums: &mut [u32], count: u32, out: &mut [u8]) {
+    // The usual count, of a block a power of two each way: no division.
+    if count.is_power_of_two() {
+        let (half, shift) = (count / 2, count.trailing_zeros());
+        for (o, s) in out.iter_mut().zip(sums) {
+            *o = (s.saturating_add(half) >> shift).min(255) as u8;
+            *s = 0;
+        }
+        return;
+    }
+    for (o, s) in out.iter_mut().zip(sums) {
+        *o = block_avg(*s, count);
+        *s = 0;
+    }
+}
+
+/// A band of an opaque 1-bit palette image: `ones` holds how many pixels of
+/// each block are the second of `table`'s colours. The first `whole` blocks
+/// have `count` pixels and the last one `rest`. As [`average`] of their sums.
+fn average_two(
+    ones: &mut [u64],
+    table: &[[u8; 3]],
+    whole: usize,
+    count: u32,
+    rest: u32,
+    out: &mut [u8],
+) {
+    let colour = |i: usize| table.get(i).copied().unwrap_or([0; 3]);
+    let of = |on: u32, count: u32| {
+        let (mut sum, mut px) = ([0u32; 4], [0u8; 4]);
+        add_colour(&mut sum, colour(0), count.saturating_sub(on));
+        add_colour(&mut sum, colour(1), on);
+        average(&mut sum, count, &mut px);
+        px
+    };
+    // Few counts, many blocks: each average worked out once.
+    let known: Vec<[u8; 4]> = if (count as usize) < whole {
+        (0..=count).map(|on| of(on, count)).collect()
+    } else {
+        Vec::new()
+    };
+    for (i, (px, on)) in out.as_chunks_mut::<4>().0.iter_mut().zip(ones).enumerate() {
+        let n = usize::try_from(*on).unwrap_or(usize::MAX);
+        *on = 0;
+        *px = match known.get(n) {
+            Some(px) if i < whole => *px,
+            _ => of(
+                u32::try_from(n).unwrap_or(u32::MAX),
+                if i < whole { count } else { rest },
+            ),
+        };
+    }
+}
+
+/// Neighbouring grid columns of one block that show one image pixel.
+struct Run {
+    block: usize,
+    pixel: usize,
+    len: usize,
+}
+
+/// The columns of the grid, whose image pixels are `xmap`, as runs.
+fn runs(xmap: &[usize], fx: usize) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for (x, &pixel) in xmap.iter().enumerate() {
+        let block = x.checked_div(fx).unwrap_or(0);
+        match out.last_mut() {
+            Some(r) if (r.block, r.pixel) == (block, pixel) => r.len = r.len.saturating_add(1),
+            _ => out.push(Run {
+                block,
+                pixel,
+                len: 1,
+            }),
+        }
+    }
+    out
+}
+
+/// One grid row of a masked palette image, added to `acc` as premultiplied
+/// RGBA: `alpha` holds the row's alphas and `vals` its image pixels.
+fn add_runs(alpha: &[u8], runs: &[Run], vals: &[u16], table: &[[u8; 3]], acc: &mut [u32]) {
+    let blocks = acc.as_chunks_mut::<4>().0;
+    let mut rest = alpha;
+    for run in runs {
+        let Some((al, after)) = rest.split_at_checked(run.len) else {
+            return;
+        };
+        rest = after;
+        let total = al.iter().fold(0u32, |t, a| t.wrapping_add(u32::from(*a)));
+        let Some(sum) = blocks.get_mut(run.block).filter(|_| total > 0) else {
+            continue;
+        };
+        let v = vals.get(run.pixel).copied().unwrap_or(0);
+        let [r, g, b] = table.get(usize::from(v)).copied().unwrap_or([0; 3]);
+        for (s, v) in sum.iter_mut().zip([r, g, b, 255]) {
+            // `premultiply` leaves nothing of 0 and all of 255.
+            let add = match v {
+                0 => 0,
+                255 => total,
+                v => al.iter().fold(0u32, |t, a| {
+                    let p = u32::from(v).wrapping_mul(u32::from(*a)).wrapping_add(127) / 255;
+                    t.wrapping_add(p)
+                }),
+            };
+            *s = s.saturating_add(add);
+        }
     }
 }
 
@@ -1654,6 +1949,50 @@ pub(crate) fn load(
         } else {
             Vec::new()
         };
+        // 8-bit DeviceRGB, opaque: each channel's average by its sum, where
+        // there are more blocks than sums (D257).
+        let sums_len = (max as usize)
+            .saturating_mul(fx)
+            .saturating_mul(fy)
+            .saturating_add(1);
+        let rgb_sums: Vec<[u8; 3]> = if mask.is_none()
+            && bpc == 8
+            && n == 3
+            && matches!(cs, ColourSpace::Rgb)
+            && sums_len < ow.saturating_mul(oh)
+        {
+            (0..sums_len)
+                .map(|s| {
+                    let mut c = [0.0f64; 3];
+                    for (c, (d0, d1)) in c.iter_mut().zip(&ranges) {
+                        *c = d0 + (s as f64 / full as f64) * (d1 - d0) / max;
+                    }
+                    to_rgb8(&cs, &c)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // The last colour through `space_cache`: neighbours are often alike.
+        let mut last_key = ([u64::MAX; 4], [0u8; 3]);
+        // The same through an ICC profile of curves and a matrix: each
+        // channel's curve by its sum (D257).
+        let light = match &cs {
+            ColourSpace::Icc {
+                profile, intent, ..
+            } if mask.is_none() && bpc == 8 && n == 3 && sums_len < ow.saturating_mul(oh) => (0
+                ..sums_len)
+                .map(|s| {
+                    let mut c = [0.0f64; 3];
+                    for (k, (c, (d0, d1))) in c.iter_mut().zip(&ranges).enumerate() {
+                        *c = profile.channel(k, d0 + (s as f64 / full as f64) * (d1 - d0) / max)?;
+                    }
+                    Some(c)
+                })
+                .collect::<Option<Vec<[f64; 3]>>>()
+                .map(|t| (t, profile, *intent)),
+            _ => None,
+        };
         let mut rows = 0u64;
         for y in 0..gh {
             let start = iy(y).saturating_mul(row_bytes);
@@ -1711,6 +2050,49 @@ pub(crate) fn load(
                 let known = n == 1 && mask.is_none() && rows == fy as u64 && !by_sum.is_empty();
                 let whole = gw.checked_div(fx).unwrap_or(0);
                 let mut bx = 0usize;
+                if rows == fy as u64 && !rgb_sums.is_empty() {
+                    let blocks = sums.as_chunks_mut::<3>().0;
+                    for sum in blocks.iter_mut().take(whole) {
+                        let at = |s: u64, k: usize| {
+                            let known = usize::try_from(s).ok().and_then(|s| rgb_sums.get(s));
+                            known.and_then(|c| c.get(k)).copied().unwrap_or(0)
+                        };
+                        let [r, g, b] = *sum;
+                        out.extend_from_slice(&[at(r, 0), at(g, 1), at(b, 2), 255]);
+                        *sum = [0; 3];
+                    }
+                    bx = whole;
+                }
+                if let (true, Some((t, profile, intent))) = (rows == fy as u64, &light) {
+                    let at = |s: u64, k: usize| {
+                        let known = usize::try_from(s).ok().and_then(|s| t.get(s));
+                        known.and_then(|c| c.get(k)).copied().unwrap_or(0.0)
+                    };
+                    let mut last = ([u64::MAX; 3], [0u8; 3]);
+                    let blocks = sums.as_chunks_mut::<3>().0;
+                    for sum in blocks.iter_mut().take(whole) {
+                        if *sum != last.0 {
+                            let [r, g, b] = *sum;
+                            let c = profile
+                                .channels_to_linear_srgb([at(r, 0), at(g, 1), at(b, 2)], *intent);
+                            last = (*sum, c.map(encoded));
+                        }
+                        let [r, g, b] = last.1;
+                        out.extend_from_slice(&[r, g, b, 255]);
+                        *sum = [0; 3];
+                    }
+                    bx = whole;
+                }
+                if mask.is_some() && rows == fy as u64 && full <= 1 << 16 && n <= 4 {
+                    let mut mean = |sum: &[u64], weight: u64| {
+                        for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum).zip(&ranges) {
+                            *a = d0 + (*s as f64 / weight as f64) * (d1 - d0) / max;
+                        }
+                        to_rgb8(&cs, &avg)
+                    };
+                    masked_blocks(&mut sums, &mut alphas, n, whole, full, &mut out, &mut mean);
+                    bx = whole;
+                }
                 while bx < ow {
                     if known {
                         let run = sums.get_mut(bx..whole).unwrap_or_default();
@@ -1768,20 +2150,24 @@ pub(crate) fn load(
                         for (k, a) in key.iter_mut().zip(&avg) {
                             *k = a.to_bits();
                         }
-                        let h = key
-                            .iter()
-                            .fold(0u64, |h, k| (h ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                        let slot = (h >> 52) as usize;
-                        match space_cache.get(slot) {
-                            Some(Some((k, c))) if *k == key => *c,
-                            _ => {
-                                let c = to_rgb8(&cs, &avg);
-                                if let Some(e) = space_cache.get_mut(slot) {
-                                    *e = Some((key, c));
+                        if key != last_key.0 {
+                            let h = key
+                                .iter()
+                                .fold(0u64, |h, k| (h ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                            let slot = (h >> 52) as usize;
+                            let c = match space_cache.get(slot) {
+                                Some(Some((k, c))) if *k == key => *c,
+                                _ => {
+                                    let c = to_rgb8(&cs, &avg);
+                                    if let Some(e) = space_cache.get_mut(slot) {
+                                        *e = Some((key, c));
+                                    }
+                                    c
                                 }
-                                c
-                            }
+                            };
+                            last_key = (key, c);
                         }
+                        last_key.1
                     } else {
                         to_rgb8(&cs, &avg)
                     };
@@ -2012,11 +2398,57 @@ pub(crate) fn load(
     }
     let mut acc = vec![0u32; ow.saturating_mul(chans)];
     let (s0, s1) = ranges.first().copied().unwrap_or((0.0, 1.0));
+    // A palette image, reduced: its colours are summed by whole blocks and
+    // runs, to what the general path below adds up a pixel at a time (D257).
+    // Up to `MAX_RUN` columns, a run's sum of alphas fits.
+    let mask = soft.as_ref().or(hard.as_ref());
+    let table = match &conv {
+        Conv::Table(t) if !stencil && key.is_none() && matte.is_none() && fx <= MAX_RUN => {
+            Some(t.clone())
+        }
+        _ => None,
+    };
+    let palette = table.as_deref();
+    let runs = match (palette, mask) {
+        (Some(_), Some(p)) if (p.w, p.h) == (gw, gh) => runs(&xmap, fx),
+        _ => Vec::new(),
+    };
+    let mut ones = match (palette, mask) {
+        (Some(_), None) if bpc == 1 && bits_supported(fx) => vec![0u64; ow],
+        _ => Vec::new(),
+    };
+    let mut unpacked = None;
     let mut rows = 0u32;
     for y in 0..gh {
         let start = iy(y).saturating_mul(row_bytes);
-        unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-        for x in 0..gw {
+        let fast = match (palette, mask) {
+            (Some(_), None) if !ones.is_empty() => {
+                let row = smp.data.get(start..).unwrap_or_default();
+                add_bits(row, w, fx, &mut ones)
+            }
+            (Some(t), None) => {
+                unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+                add_colours(&vals, t, fx, &mut acc);
+                true
+            }
+            (Some(t), Some(p)) if !runs.is_empty() => {
+                // Many grid rows share an image row.
+                if unpacked != Some(start) {
+                    unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+                    unpacked = Some(start);
+                }
+                let at = y.saturating_mul(gw);
+                let alpha = p.a.get(at..at.saturating_add(gw)).unwrap_or_default();
+                add_runs(alpha, &runs, &vals, t, &mut acc);
+                true
+            }
+            _ => false,
+        };
+        let columns = if fast { 0 } else { gw };
+        if !fast {
+            unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
+        }
+        for x in 0..columns {
             let at = ix(x).saturating_mul(n);
             let px = vals.get(at..at.saturating_add(n)).unwrap_or_default();
             let ox = x.checked_div(fx).unwrap_or(0);
@@ -2057,13 +2489,22 @@ pub(crate) fn load(
         rows = rows.saturating_add(1);
         let next = y.saturating_add(1);
         if next.checked_rem(fy) == Some(0) || next == gh {
-            for (i, v) in acc.iter_mut().enumerate() {
-                let ox = i.checked_div(chans).unwrap_or(0);
-                let cols = fx.min(gw.saturating_sub(ox.saturating_mul(fx))).max(1);
-                let count = u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
-                // Unreduced (the usual case at preview size): no division.
-                out.push(block_avg(*v, count));
-                *v = 0;
+            // Every block of a band has as many pixels, but for a last one
+            // with fewer columns.
+            let count = |cols: usize| u32::try_from(cols).unwrap_or(u32::MAX).saturating_mul(rows);
+            let whole = gw.checked_div(fx).unwrap_or(0);
+            let last = gw.saturating_sub(whole.saturating_mul(fx));
+            let at = out.len();
+            out.resize(at.saturating_add(acc.len()), 0);
+            let band = out.get_mut(at..).unwrap_or_default();
+            if let (false, Some(t)) = (ones.is_empty(), palette) {
+                average_two(&mut ones, t, whole, count(fx), count(last), band);
+            } else {
+                let split = whole.saturating_mul(chans).min(acc.len());
+                let (full, rest) = acc.split_at_mut(split);
+                let (to, to_rest) = band.split_at_mut(split);
+                average(full, count(fx), to);
+                average(rest, count(last), to_rest);
             }
             rows = 0;
         }
@@ -2157,15 +2598,42 @@ mod tests {
             x ^= x << 17;
             pixels.push(x.to_le_bytes()[..4].try_into().unwrap_or([0; 4]));
         }
-        for p in pixels {
+        for p in &pixels {
             let comps: Vec<f64> = p
                 .iter()
                 .map(|v| 0.0 + f64::from(*v) * (1.0 - 0.0) / 255.0)
                 .collect();
             let want = general(&ColourSpace::Cmyk, &comps);
             let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
-            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?}");
-            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, &p, key), want, "{p:?} cached");
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, p, key), want, "{p:?}");
+            assert_eq!(conv.rgb8(&ColourSpace::Cmyk, p, key), want, "{p:?} cached");
+        }
+        // An ICC profile's curves looked up, at two intents and `/Decode`s.
+        let profile = super::super::icc::Profile::parse(&super::super::icc::tests::srgb_like());
+        for (intent, ranges) in [
+            (Intent::default(), vec![(0.0, 1.0); 3]),
+            (
+                Intent::AbsoluteColorimetric,
+                vec![(1.0, 0.0), (0.0, 1.0), (0.2, 0.8)],
+            ),
+        ] {
+            let cs = ColourSpace::Icc {
+                profile: std::sync::Arc::new(profile.clone().unwrap()),
+                alt: Box::new(ColourSpace::Rgb),
+                intent,
+            };
+            let mut conv = Conv::new(&cs, ranges.clone(), 8);
+            assert!(matches!(conv, Conv::Space { light: Some(_), .. }));
+            for p in pixels.iter().step_by(3) {
+                let p = &p[..3];
+                let comps: Vec<f64> = p
+                    .iter()
+                    .zip(&ranges)
+                    .map(|(v, (d0, d1))| d0 + f64::from(*v) * (d1 - d0) / 255.0)
+                    .collect();
+                let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
+                assert_eq!(conv.rgb8(&cs, p, key), general(&cs, &comps), "{p:?}");
+            }
         }
         // A `/Decode` other than the default keeps the general path.
         let inverted = Conv::new(&ColourSpace::Cmyk, vec![(1.0, 0.0); 4], 8);
@@ -2533,5 +3001,301 @@ mod tests {
         // Over budget: halved until it fits.
         assert_eq!(reduction(100, 100, None, 4, 10_000), Some((2, 2)));
         assert_eq!(reduction(100, 100, None, 4, 0), None);
+    }
+
+    /// Reduced palette images, opaque and masked, are the plain average of
+    /// their pixels, each premultiplied by its alpha.
+    /// Reduced 8-bit RGB images, in DeviceRGB and through an ICC profile,
+    /// with and without a mask, against each block's average by definition.
+    #[test]
+    fn rgb_images_match_the_per_pixel_average() {
+        let mut x = 0x0DDB_1A5E_5BAD_5EEDu64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        let icc = super::super::icc::tests::srgb_like();
+        let profile = std::sync::Arc::new(super::super::icc::Profile::parse(&icc).unwrap());
+        let mut reduced = 0;
+        for round in 0..160 {
+            let (w, h) = (70 + below(80), 70 + below(80));
+            let masked = below(3) == 0;
+            let k = if masked { 1 + below(4) } else { 1 };
+            let (gw, gh) = (w * k + if masked { below(9) } else { 0 }, h * k);
+            let calibrated = below(2) == 0;
+            let decode = below(3) == 0;
+            let mut noise = |len: usize| -> Vec<u8> {
+                // Cut short now and then, after a whole pixel.
+                let len = if below(6) == 0 {
+                    len - below(len as u64 / 6) * 3
+                } else {
+                    len
+                };
+                let kind = below(3);
+                (0..len)
+                    .map(|i| match kind {
+                        0 => [0, 255, 128][(i / 40) % 3],
+                        1 => (i / 7) as u8,
+                        _ => below(256) as u8,
+                    })
+                    .collect()
+            };
+            let data = noise(w * h * 3);
+            let mdata = noise(gw * gh);
+            let mut pdf = format!(
+                "%PDF-1.7\n1 0 obj\n<< /Width {w} /Height {h} /BitsPerComponent 8 \
+                 /ColorSpace {} {} {} /Length {} >>\nstream\n",
+                if calibrated {
+                    "[/ICCBased 5 0 R]"
+                } else {
+                    "/DeviceRGB"
+                },
+                if masked { "/SMask 2 0 R" } else { "" },
+                if decode {
+                    "/Decode [1 0 0 1 0.2 0.9]"
+                } else {
+                    ""
+                },
+                data.len()
+            )
+            .into_bytes();
+            pdf.extend(&data);
+            pdf.extend(
+                format!(
+                    "\nendstream\nendobj\n2 0 obj\n<< /Width {gw} /Height {gh} \
+                     /BitsPerComponent 8 /ColorSpace /DeviceGray /Length {} >>\nstream\n",
+                    mdata.len()
+                )
+                .into_bytes(),
+            );
+            pdf.extend(&mdata);
+            pdf.extend(
+                format!(
+                    "\nendstream\nendobj\n3 0 obj\n<< /Type /Catalog /Pages 4 0 R >>\nendobj\n\
+                     4 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+                     5 0 obj\n<< /N 3 /Length {} >>\nstream\n",
+                    icc.len()
+                )
+                .into_bytes(),
+            );
+            pdf.extend(&icc);
+            pdf.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 3 0 R >>\n%%EOF");
+            let doc = Document::open(pdf, crate::document::OpenOptions::default()).unwrap();
+            let Object::Stream(s) = doc.get(crate::object::ObjId::new(1, 0)).unwrap() else {
+                panic!("no image");
+            };
+            let by = [2.0, 2.1, 3.1][below(3)] * k as f64;
+            let mut used = None;
+            let got = load(
+                &doc,
+                &s.dict,
+                Data::Stream(s),
+                None,
+                Some((gw as f64 / by, gh as f64 / by)),
+                usize::MAX,
+                &Codecs::default(),
+                &mut used,
+                Intent::default(),
+            )
+            .unwrap();
+            let (fx, fy) = used.unwrap().f;
+            if fx == 1 && fy == 1 {
+                continue;
+            }
+            reduced += 1;
+            let cs = if calibrated {
+                ColourSpace::Icc {
+                    profile: std::sync::Arc::clone(&profile),
+                    alt: Box::new(ColourSpace::Rgb),
+                    intent: Intent::default(),
+                }
+            } else {
+                ColourSpace::Rgb
+            };
+            let ranges = if decode {
+                [(1.0, 0.0), (0.0, 1.0), (0.2, 0.9)]
+            } else {
+                [(0.0, 1.0); 3]
+            };
+            let at = |d: &[u8], i: usize| u64::from(d.get(i).copied().unwrap_or(0));
+            let mut want = Vec::new();
+            for by in 0..gh.div_ceil(fy) {
+                for bx in 0..gw.div_ceil(fx) {
+                    let (mut sum, mut weight, mut count) = ([0u64; 3], 0u64, 0u64);
+                    for y in by * fy..(by * fy + fy).min(gh) {
+                        for x in bx * fx..(bx * fx + fx).min(gw) {
+                            let a = if masked { at(&mdata, y * gw + x) } else { 1 };
+                            count += 1;
+                            weight += a;
+                            let px = (y * h / gh * w + x * w / gw) * 3;
+                            for (k, s) in sum.iter_mut().enumerate() {
+                                *s += a * at(&data, px + k);
+                            }
+                        }
+                    }
+                    if weight == 0 {
+                        want.extend([0; 4]);
+                        continue;
+                    }
+                    let mut c = [0.0; 3];
+                    for ((c, s), (d0, d1)) in c.iter_mut().zip(sum).zip(ranges) {
+                        *c = d0 + (s as f64 / weight as f64) * (d1 - d0) / 255.0;
+                    }
+                    let cover = if masked {
+                        (weight + count / 2) / count
+                    } else {
+                        255
+                    };
+                    want.extend(
+                        to_rgb8(&cs, &c).map(|v| ((u64::from(v) * cover + 127) / 255) as u8),
+                    );
+                    want.push(cover as u8);
+                }
+            }
+            assert!(
+                got.data == want,
+                "round {round}: {w}x{h} in {gw}x{gh} by {fx}x{fy}, masked {masked}, \
+                 calibrated {calibrated}, decode {decode}"
+            );
+        }
+        assert!(reduced > 100, "{reduced} images were reduced");
+    }
+
+    #[test]
+    fn palette_images_match_the_per_pixel_average() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        for round in 0..1500 {
+            let bpc = [1usize, 2, 4, 8][below(4)];
+            let (w, h) = (1 + below(40), 1 + below(12));
+            // No mask, or one at least as large, soft or explicit.
+            let (gw, gh) = match below(3) {
+                0 => (w, h),
+                1 => (w * (1 + below(9)), h * (1 + below(9))),
+                _ => (w + below(90), h + below(30)),
+            };
+            let masked = (gw, gh) != (w, h) || below(2) == 0;
+            let hard = masked && below(3) == 0;
+            let mbpc = if hard { 1 } else { [1usize, 8][below(2)] };
+            let mut noise = |len: usize| -> Vec<u8> {
+                // Rows cut short now and then.
+                let len = if below(6) == 0 {
+                    below(len as u64 + 1)
+                } else {
+                    len
+                };
+                let flat = below(3);
+                (0..len)
+                    .map(|_| match flat {
+                        0 => 0xFF,
+                        _ => below(256) as u8,
+                    })
+                    .collect()
+            };
+            let data = noise((w * bpc).div_ceil(8) * h);
+            let mdata = noise((gw * mbpc).div_ceil(8) * gh);
+            let palette: Vec<[u8; 3]> = (0..1 << bpc)
+                .map(|_| std::array::from_fn(|_| [0, 255, below(256) as u8][below(3)]))
+                .collect();
+            let hex: String = palette
+                .iter()
+                .flatten()
+                .map(|v| format!("{v:02x}"))
+                .collect();
+            let sample = |d: &[u8], w: usize, bpc: usize, x: usize, y: usize| -> usize {
+                let at = y * (w * bpc).div_ceil(8) + x * bpc / 8;
+                let byte = usize::from(d.get(at).copied().unwrap_or(0));
+                (byte >> (8 - bpc - x * bpc % 8)) & ((1 << bpc) - 1)
+            };
+            let entry = match (masked, hard) {
+                (false, _) => String::new(),
+                (_, true) => "/Mask 2 0 R".into(),
+                _ => "/SMask 2 0 R".into(),
+            };
+            let kind = if hard {
+                "/ImageMask true"
+            } else {
+                "/ColorSpace /DeviceGray"
+            };
+            let mut pdf = format!(
+                "%PDF-1.7\n1 0 obj\n<< /Width {w} /Height {h} /BitsPerComponent {bpc} \
+                 /ColorSpace [/Indexed /DeviceRGB {} <{hex}>] {entry} /Length {} >>\nstream\n",
+                palette.len() - 1,
+                data.len()
+            )
+            .into_bytes();
+            pdf.extend(&data);
+            pdf.extend(
+                format!(
+                    "\nendstream\nendobj\n2 0 obj\n<< /Width {gw} /Height {gh} \
+                     /BitsPerComponent {mbpc} {kind} /Length {} >>\nstream\n",
+                    mdata.len()
+                )
+                .into_bytes(),
+            );
+            pdf.extend(&mdata);
+            pdf.extend(
+                b"\nendstream\nendobj\n3 0 obj\n<< /Type /Catalog /Pages 4 0 R >>\nendobj\n\
+                  4 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+                  trailer\n<< /Root 3 0 R >>\n%%EOF",
+            );
+            let doc = Document::open(pdf, crate::document::OpenOptions::default()).unwrap();
+            let Object::Stream(s) = doc.get(crate::object::ObjId::new(1, 0)).unwrap() else {
+                panic!("no image");
+            };
+            let fit = Some((
+                (gw as f64 / [1.0, 2.5, 5.0, 9.0][below(4)]).max(1.0),
+                (gh as f64 / [1.0, 2.5, 5.0][below(3)]).max(1.0),
+            ));
+            let mut used = None;
+            let got = load(
+                &doc,
+                &s.dict,
+                Data::Stream(s),
+                None,
+                fit,
+                usize::MAX,
+                &Codecs::default(),
+                &mut used,
+                Intent::default(),
+            )
+            .unwrap();
+            let (fx, fy) = used.unwrap().f;
+            let mut want = Vec::new();
+            for by in 0..gh.div_ceil(fy) {
+                for bx in 0..gw.div_ceil(fx) {
+                    let (mut sum, mut count) = ([0u32; 4], 0u32);
+                    for y in by * fy..(by * fy + fy).min(gh) {
+                        for x in bx * fx..(bx * fx + fx).min(gw) {
+                            count += 1;
+                            let rgb = palette[sample(&data, w, bpc, x * w / gw, y * h / gh)];
+                            let m = sample(&mdata, gw, mbpc, x, y);
+                            let a = match (masked, hard) {
+                                (false, _) => 255,
+                                (_, true) => [255, 0][m],
+                                _ => m * 255 / ((1 << mbpc) - 1),
+                            };
+                            if a > 0 {
+                                for (s, v) in sum.iter_mut().zip(premultiply(rgb, a as u8, None)) {
+                                    *s += u32::from(v);
+                                }
+                            }
+                        }
+                    }
+                    want.extend(sum.map(|s| ((s + count / 2) / count) as u8));
+                }
+            }
+            assert_eq!(
+                got.data, want,
+                "round {round}: {w}x{h} at {bpc} in {gw}x{gh} at {mbpc}, {fx}x{fy}, {entry}"
+            );
+        }
     }
 }
