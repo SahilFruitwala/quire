@@ -3801,3 +3801,11 @@ Decided 2026-12-24. Follows D195, D261 and D262.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **What is left** of a first draw's extra time is spread over the interpreter, the rasterizer and fonts; compiling about 420 KB of function bodies is some 5 ms of it.
 - **Size:** core WASM +0.3 KB.
+
+## D264 — Images of 1, 2 and 4 bits under a finer mask
+Decided 2026-12-24. Follows D77, D159 and D257.
+- **Problem:** the slowest page next to MuPDF (`0000509`) draws its text as tiny images of 1 bit under masks thousands of pixels wide. Reduced images with a mask passed over transparent spans, and weighed a block in one image pixel once, only for 8-bit samples; others went a pixel at a time.
+- **Change:** a row of smaller samples is unpacked to bytes and takes the same path (`add_masked`). Rows of the mask that fall in one image row share it.
+- **Speed** (WASM, Node 24, first page at 1.5×): `0000509` 163 → 68 ms (MuPDF 60).
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **Size:** core WASM +0.6 KB.
