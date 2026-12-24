@@ -186,3 +186,87 @@ fn webp_needs_a_decoder() {
     assert_eq!(doc.pages().unwrap().len(), 1);
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+/// A little-endian TIFF of one `size`×`size` gray page (0 is black), `bits`
+/// a sample, in one tile of `tile` whose compressed bytes are `data`.
+fn tiled_tiff(size: u32, bits: u32, tile: (u32, u32), comp: u32, data: &[u8]) -> Vec<u8> {
+    let tags = [
+        (256u16, size),
+        (257, size),
+        (258, bits),
+        (259, comp),
+        (262, 1),
+        (277, 1),
+        (322, tile.0),
+        (323, tile.1),
+        (324, 8),
+        (325, data.len() as u32),
+    ];
+    let mut out = b"II*\0".to_vec();
+    out.extend_from_slice(&(8 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+    for (tag, value) in tags {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&[0; 4]);
+    out
+}
+
+#[test]
+fn huge_tiff_tiles_are_a_limit_error() {
+    // Both aborted or took 2 GB for an 8×8 page (#300).
+    for tile in [(1 << 20, 0xFFFF_FFF0), (1 << 20, 16_000)] {
+        for comp in [1, 4, 8] {
+            let tiff = tiled_tiff(8, 1, tile, comp, &[0, 1, 0, 1]);
+            let e = open(tiff, OpenOptions::default()).unwrap_err();
+            assert!(
+                matches!(e.kind, ErrorKind::Limit(_)),
+                "{tile:?}, compression {comp}: {e}"
+            );
+        }
+    }
+    // A JPEG makes 8 bits a sample whatever the tags say, so one bit a
+    // sample is refused before it is decoded at eight times the size.
+    let e = open(
+        tiled_tiff(8, 1, (40_000, 40_000), 7, &[]),
+        OpenOptions::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("not 8-bit"), "{e}");
+}
+
+#[test]
+fn tiff_tile_larger_than_its_image_decodes() {
+    // An 8×8 page in a 256×256 tile: left half white, right half black.
+    let mut plain = Vec::new();
+    for _ in 0..8 {
+        plain.push(0xF0);
+        plain.resize(plain.len() + 31, 0);
+    }
+    let flate = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+    // Group 4: a first row of 0 white and 4 black, then seven the same.
+    let bits = format!("001{}{}1{}", "00110101", "011", "111".repeat(7));
+    let fax: Vec<u8> = bits
+        .as_bytes()
+        .chunks(8)
+        .map(|c| {
+            let byte = c.iter().fold(0u8, |b, bit| (b << 1) | (bit - b'0'));
+            byte << (8 - c.len())
+        })
+        .collect();
+    for (comp, data) in [(1, &plain), (4, &fax), (8, &flate)] {
+        let tiff = tiled_tiff(8, 1, (256, 256), comp, data);
+        let doc = open(tiff, OpenOptions::default()).unwrap();
+        let p = doc.render_page(0, &RenderOptions::default()).unwrap();
+        let (w, h) = (p.width as usize, p.height as usize);
+        for y in [h / 8, h * 7 / 8] {
+            for (x, v) in [(w / 4, 255), (w * 3 / 4, 0)] {
+                assert_eq!(p.data[y * p.stride + x * 4], v, "compression {comp}");
+            }
+        }
+    }
+}

@@ -3593,3 +3593,12 @@ Decided 2026-12-24. Amends D130 and D195. The core was about 300 bytes under D24
 - **Result:** 2,727,013 → 2,705,122 bytes (−21,891), 22,199 under the limit, which is unchanged. All 2,087 function bodies are the same; only their order and indices change. The first open and save compiles 170,893 bytes (172,298 before).
 - **Cost:** gzip 9 +2,600 bytes (+0.2%), brotli 11 −1,035.
 - **Not used:** `--duplicate-function-elimination` finds nothing after `-O3`; `--converge` saves 641 bytes; `--merge-similar-functions` saves 9.6 KB more but changes the code that runs. The codecs module is as it was (it would save 2 KB and has no limit).
+
+## D245 — Sizes a file names are capped before they are allocated (#300)
+Decided 2026-12-24. Amends D14, D110 and D145.
+- **Problem:** a CCITT image's `/DecodeParms /Columns` and `/Rows`, and a tiled TIFF's tile width and height (with any compression), sized an allocation with no upper limit. A file under 1 KB could abort the process, trap the WASM or take 2 GB.
+- **PDF:** a CCITT image whose `/Columns` × `/Rows` is over the renderer's 2^28 pixels isn't drawn, as one whose `/Width` × `/Height` is; the rest of the page is. The cap isn't inside `ccitt::decode`, since larger TIFF scans are valid under the decode limit.
+- **TIFF:** a tile may be larger than its image, but its decoded bytes must be within `max_stream_decoded`, else the same limit error as for the image. JPEG data in a page that isn't 8-bit is refused before it is decoded, not after: the tile was measured at the tagged depth.
+- **Not done:** the work over all tiles of a TIFF isn't bounded, only each tile: many narrow, very tall tiles still take long.
+- **Tests:** `render.rs` and `formats.rs`; `ccitt-g4.pdf` (`gen-corpus.py`) also seeds the fuzz targets.
+- **Size:** core WASM +92 bytes.

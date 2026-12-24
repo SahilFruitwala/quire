@@ -339,6 +339,10 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
             .and_then(|r| usize::try_from(r).ok())
             .filter(|r| *r > 0)
             .unwrap_or(h);
+        // The decoder makes every row up front, whatever the data holds.
+        if columns.checked_mul(rows)? > MAX_PIXELS {
+            return None;
+        }
         let params = crate::ccitt::FaxParams {
             k: int(b"K").unwrap_or(0),
             columns,
