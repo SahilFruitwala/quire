@@ -3792,3 +3792,12 @@ Decided 2026-12-24. Follows D261.
 - **Speed** (WASM, Node 24, first page at 1.5×): `0000544` 465 → 305 ms (MuPDF 546); its first draw in a new process 885 → 557 ms.
 - **Tests:** `filters.rs`: every filter, pixels of 1–12 bytes, rows of 1–29 bytes and last rows cut short, against the definition.
 - **Size:** core WASM +1 KB.
+
+## D263 — Loops over an image's rows are functions of their own
+Decided 2026-12-24. Follows D195, D261 and D262.
+- **Problem:** `load_image` was the largest part of the time a first draw takes over later ones. V8 starts every function in quick, slow code and replaces it only at a later call. The helpers that work on a row each had one caller, so `wasm-opt` inlined them, and whole images went through the slow code.
+- **Change:** those helpers, the rows of masks and the bands of turned images (D259) are `#[inline(never)]` and listed in `KEEP_APART`. The arithmetic is unchanged.
+- **Speed, first draw in a new process** (with D262; WASM, Node 24): −4% on average over 111 corpus files, mostly without images; `0000267` 207 → 97 ms, `0000395` 118 → 78 ms, `0000449` 99 → 70 ms. Later draws take the same time.
+- **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
+- **What is left** of a first draw's extra time is spread over the interpreter, the rasterizer and fonts; compiling about 420 KB of function bodies is some 5 ms of it.
+- **Size:** core WASM +0.3 KB.
