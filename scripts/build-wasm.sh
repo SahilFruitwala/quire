@@ -42,7 +42,8 @@ KEEP_APART=(
   '*::images::placements' '*::images::matte_plan' '*::images::finish' '*::images::recompress'
   '*::writer::trimmed_stream' '*Document>::save_incremental' '*::compress::dedup'
   '*::crypt::Crypt>::new' '*::encrypt::Encrypter>::new'
-  '*::colour::cmyk8_to_srgb8' '*::image::ycck_to_cmyk' '*::filters::undo_row'
+  '*::colour::cmyk8_to_srgb8' '*::image::masked_cmyk*' '*::image::ycck_to_cmyk'
+  '*::filters::undo_row'
   '*::image::rgb_row' '*::image::unpack' '*::image::known_blocks' '*::image::masked_blocks*'
   '*::image::add_*' '*::image::average*' '*::image::levels' '*::draw::turn_band*'
 )

@@ -997,6 +997,28 @@ fn rgb_tables(conv: &Conv) -> Option<[&[u8; 256]; 3]> {
     Some([t0, t1, t2])
 }
 
+/// Sixteen DeviceCMYK pixels to opaque ones (`invert`: with `/Decode`
+/// inverting each ink): together, and one by one for those that single
+/// precision leaves in doubt (D261).
+#[inline(always)]
+fn cmyk_group(
+    conv: &mut Conv,
+    cs: &ColourSpace,
+    invert: bool,
+    from: &[[u8; 4]; 16],
+    to: &mut [[u8; 4]; 16],
+) {
+    let mut doubt = super::colour::cmyk8_to_srgb8(from, invert, to);
+    while doubt != 0 {
+        let i = doubt.trailing_zeros() as usize;
+        doubt &= doubt.wrapping_sub(1);
+        if let (Some(d), Some(p)) = (to.get_mut(i), from.get(i)) {
+            let [r, g, b] = conv.rgb8(cs, p, u64::from(u32::from_be_bytes(*p)));
+            *d = [r, g, b, 255];
+        }
+    }
+}
+
 /// One row of 8-bit RGB samples to opaque pixels, each byte through its
 /// channel's table: what `unpack` and [`Conv::rgb`] give, without the
 /// `u16` copy and the per-pixel dispatch. Pixels past the row's end are
@@ -1385,6 +1407,59 @@ fn masked_blocks(
         let cover = shift.map_or_else(|| half / count, |s| half >> s).min(255) as u32;
         let [r, g, b] = last.2.map(|v| ((u32::from(v) * cover + 127) / 255) as u8);
         *px = [r, g, b, cover as u8];
+    }
+}
+
+/// [`masked_blocks`] for DeviceCMYK, as it is or with each ink inverted:
+/// sixteen blocks' colours together, and by `mean` only those that single
+/// precision leaves in doubt (D265).
+#[allow(clippy::arithmetic_side_effects)] // as `masked_blocks`
+#[inline(never)]
+fn masked_cmyk(
+    sums: &mut [u64],
+    alphas: &mut [u64],
+    invert: bool,
+    whole: usize,
+    count: u64,
+    out: &mut Vec<u8>,
+    mean: &mut impl FnMut(&[u64], u64) -> [u8; 3],
+) {
+    let start = out.len();
+    out.resize(start.saturating_add(whole.saturating_mul(4)), 0);
+    let to = out.get_mut(start..).unwrap_or_default();
+    let to = to.as_chunks_mut::<4>().0.chunks_mut(16);
+    let sums = sums.as_chunks_mut::<4>().0.chunks_mut(16);
+    for ((sums, alphas), to) in sums.zip(alphas.chunks_mut(16)).zip(to) {
+        if alphas.iter().all(|a| *a == 0) {
+            continue;
+        }
+        let mut inks = [[0.0f32; 16]; 4];
+        for (i, (sum, weight)) in sums.iter().zip(alphas.iter()).enumerate() {
+            let over = 1.0 / (*weight as u32 as f32 * 255.0).max(1.0);
+            for (ink, s) in inks.iter_mut().zip(sum) {
+                if let Some(ink) = ink.get_mut(i) {
+                    let v = *s as u32 as f32 * over;
+                    *ink = if invert { 1.0 - v } else { v };
+                }
+            }
+        }
+        let mut colours = [[0u8; 4]; 16];
+        let doubt = super::colour::inks_to_srgb8(&inks, &mut colours);
+        let blocks = sums.iter_mut().zip(alphas).zip(&colours).zip(to);
+        for (i, (((sum, weight), &[r, g, b, _]), to)) in blocks.enumerate() {
+            let (sum, weight) = (std::mem::take(sum), std::mem::take(weight));
+            if weight == 0 {
+                continue;
+            }
+            let colour = if doubt >> i & 1 == 1 {
+                mean(&sum, weight)
+            } else {
+                [r, g, b]
+            };
+            let cover = ((weight + count / 2) / count).min(255) as u32;
+            let [r, g, b] = colour.map(|v| ((u32::from(v) * cover + 127) / 255) as u8);
+            *to = [r, g, b, cover as u8];
+        }
     }
 }
 
@@ -1940,6 +2015,18 @@ pub(crate) fn load(
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
     let mut conv = Conv::new(&cs, ranges.clone(), bpc);
+    // DeviceCMYK as it is, or inverted by `/Decode`.
+    let cmyk = match &conv {
+        Conv::Space { cmyk8: true, .. } => Some(false),
+        Conv::Space { ranges, .. }
+            if bpc == 8
+                && matches!(cs, ColourSpace::Cmyk)
+                && ranges.iter().all(|r| *r == (1.0, 0.0)) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    };
 
     // A reduced image is averaged in its own samples and each output pixel
     // converted once, rather than converting every source pixel (D75): up
@@ -2137,7 +2224,26 @@ pub(crate) fn load(
                         }
                         to_rgb8(&cs, &avg)
                     };
-                    masked_blocks(&mut sums, &mut alphas, n, whole, full, &mut out, &mut mean);
+                    match cmyk {
+                        Some(invert) if n == 4 => masked_cmyk(
+                            &mut sums,
+                            &mut alphas,
+                            invert,
+                            whole,
+                            full,
+                            &mut out,
+                            &mut mean,
+                        ),
+                        _ => masked_blocks(
+                            &mut sums,
+                            &mut alphas,
+                            n,
+                            whole,
+                            full,
+                            &mut out,
+                            &mut mean,
+                        ),
+                    }
                     bx = whole;
                 }
                 while bx < ow {
@@ -2312,16 +2418,6 @@ pub(crate) fn load(
     {
         let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
         let rgb8 = bpc == 8 && n == 3;
-        // DeviceCMYK as it is, or inverted by `/Decode`.
-        let cmyk = match &conv {
-            Conv::Space { cmyk8: true, .. } => Some(false),
-            Conv::Space { ranges, .. }
-                if matches!(cs, ColourSpace::Cmyk) && ranges.iter().all(|r| *r == (1.0, 0.0)) =>
-            {
-                Some(true)
-            }
-            _ => None,
-        };
         let mut last = (u64::MAX, [0u8; 3]);
         // Every row gives `w` pixels, filled in place (D159).
         out.resize(w.saturating_mul(h).saturating_mul(4), 0);
@@ -2346,32 +2442,23 @@ pub(crate) fn load(
                 && (2..=4).contains(&n)
                 && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
             {
-                let mut one = |d: &mut [u8; 4], p: &[u8]| {
+                let mut row = row;
+                let mut orow = orow;
+                if let Some(invert) = cmyk {
+                    let (groups, rest) = orow.as_chunks_mut::<16>();
+                    let (from, tail) = row.as_chunks::<4>().0.as_chunks::<16>();
+                    for (d, p) in groups.iter_mut().zip(from) {
+                        cmyk_group(&mut conv, &cs, invert, p, d);
+                    }
+                    (orow, row) = (rest, tail.as_flattened());
+                }
+                for (d, p) in orow.iter_mut().zip(row.chunks_exact(n)) {
                     let key = p.iter().fold(0u64, |k, v| (k << 8) | u64::from(*v));
                     if key != last.0 {
                         last = (key, conv.rgb8(&cs, p, key));
                     }
                     let [r, g, b] = last.1;
                     *d = [r, g, b, 255];
-                };
-                let (mut orow, mut row) = (orow, row);
-                if let Some(invert) = cmyk {
-                    let (groups, rest) = orow.as_chunks_mut::<16>();
-                    let (from, tail) = row.as_chunks::<4>().0.as_chunks::<16>();
-                    for (d, p) in groups.iter_mut().zip(from) {
-                        let mut doubt = super::colour::cmyk8_to_srgb8(p, invert, d);
-                        while doubt != 0 {
-                            let i = doubt.trailing_zeros() as usize;
-                            doubt &= doubt.wrapping_sub(1);
-                            if let (Some(d), Some(p)) = (d.get_mut(i), p.get(i)) {
-                                one(d, p);
-                            }
-                        }
-                    }
-                    (orow, row) = (rest, tail.as_flattened());
-                }
-                for (d, p) in orow.iter_mut().zip(row.chunks_exact(n)) {
-                    one(d, p);
                 }
                 continue;
             }
@@ -2425,7 +2512,7 @@ pub(crate) fn load(
                     p.at(x, y, gw, gh)
                 }
             };
-            let pixels = orow
+            let mut pixels = orow
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
@@ -2437,6 +2524,26 @@ pub(crate) fn load(
                 && (2..=4).contains(&n)
                 && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
             {
+                // DeviceCMYK under a mask of its size: in groups as above, but
+                // for what is transparent (D265).
+                if let (Some(invert), true, true) = (cmyk, same, gw == w) {
+                    let from = row.as_chunks::<4>().0.as_chunks::<16>().0;
+                    let mut pixels = pixels.by_ref().map(|(_, (d, _))| d);
+                    for (p, al) in from.iter().zip(arow.as_chunks::<16>().0) {
+                        let to = pixels.by_ref().take(16);
+                        if al.iter().all(|a| *a == 0) {
+                            to.for_each(drop);
+                            continue;
+                        }
+                        let mut group = [[0; 4]; 16];
+                        cmyk_group(&mut conv, &cs, invert, p, &mut group);
+                        for ((d, [r, g, b, _]), a) in to.zip(group).zip(al) {
+                            if *a != 0 {
+                                *d = premultiply([r, g, b], *a, matte);
+                            }
+                        }
+                    }
+                }
                 for (x, (d, &ix)) in pixels {
                     let a = alpha(x);
                     if a == 0 {
@@ -2625,6 +2732,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Blocks of DeviceCMYK sixteen at a time are what they are one by one.
+    #[test]
+    fn masked_cmyk_blocks_match_one_by_one() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let (mut calls, mut blocks) = (0usize, 0usize);
+        for (round, fx) in [1u64, 4, 6, 16, 1 << 16]
+            .into_iter()
+            .cycle()
+            .take(300)
+            .enumerate()
+        {
+            let whole = 1 + round % 53;
+            let (mut sums, mut alphas) = (Vec::new(), Vec::new());
+            for i in 0..whole {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Clear, faint, and full, in runs and alone.
+                let weight = match (x >> 60, i / 16 % 3) {
+                    (_, 1) if round % 2 == 0 => 0,
+                    (0..4, _) => 0,
+                    (4, _) => 1,
+                    (5..8, _) => 255 * fx,
+                    _ => 1 + x % (255 * fx),
+                };
+                alphas.push(weight);
+                for k in 0..4 {
+                    let v = x >> (k * 8) & 255;
+                    // One colour throughout, or a mixture.
+                    let sum = v * weight;
+                    sums.push(if x >> 59 & 1 == 0 { sum } else { sum - sum % 7 });
+                }
+            }
+            for invert in [false, true] {
+                let mean = |sum: &[u64], weight: u64| {
+                    let mut c = [0.0f64; 4];
+                    for (c, s) in c.iter_mut().zip(sum) {
+                        let (d0, d1) = if invert { (1.0, 0.0) } else { (0.0, 1.0) };
+                        *c = d0 + (*s as f64 / weight as f64) * (d1 - d0) / 255.0;
+                    }
+                    to_rgb8(&ColourSpace::Cmyk, &c)
+                };
+                let (mut s1, mut a1, mut o1) = (sums.clone(), alphas.clone(), vec![9u8; 3]);
+                let (mut s2, mut a2, mut o2) = (sums.clone(), alphas.clone(), vec![9u8; 3]);
+                let mut one = |s: &[u64], w: u64| mean(s, w);
+                masked_blocks(&mut s1, &mut a1, 4, whole, fx, &mut o1, &mut one);
+                let mut few = |s: &[u64], w: u64| {
+                    calls += 1;
+                    mean(s, w)
+                };
+                masked_cmyk(&mut s2, &mut a2, invert, whole, fx, &mut o2, &mut few);
+                assert_eq!((s1, a1, o1), (s2, a2, o2), "{whole} of {fx}, {invert}");
+                blocks += whole;
+            }
+        }
+        assert!(calls > 20 && calls < blocks / 20, "{calls} of {blocks}");
     }
 
     /// YCCK turned to CMYK in groups is what the formula gives a pixel.

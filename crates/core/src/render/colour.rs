@@ -758,10 +758,7 @@ const INKS: [[f64; 14]; 3] = [
 /// pixel with a value too close to the middle between two bytes to be sure
 /// of; that one has to be worked out in double precision (D261).
 pub(crate) fn cmyk8_to_srgb8(px: &[[u8; 4]; 16], invert: bool, out: &mut [[u8; 4]; 16]) -> u32 {
-    /// Far more than the roundings of 20 operations on up to about 600 add.
-    const DOUBT: f32 = 0.002;
-    let inks = INKS.map(|t| t.map(|v| v as f32));
-    // A pixel is one lane throughout, its bytes taken and put by shifts.
+    // A pixel is one lane, its bytes taken by shifts.
     let flip = if invert { u32::MAX } else { 0 };
     let px = px.map(|p| u32::from_le_bytes(p) ^ flip);
     let mut v = [[0.0f32; 16]; 4];
@@ -770,7 +767,16 @@ pub(crate) fn cmyk8_to_srgb8(px: &[[u8; 4]; 16], invert: bool, out: &mut [[u8; 4
             *v = (p >> shift & 255) as f32 * (1.0 / 255.0);
         }
     }
-    let [c, m, y, k] = &v;
+    inks_to_srgb8(&v, out)
+}
+
+/// [`cmyk8_to_srgb8`] from the four inks of the pixels, 0–1, each within a
+/// few roundings of what it stands for.
+pub(crate) fn inks_to_srgb8(v: &[[f32; 16]; 4], out: &mut [[u8; 4]; 16]) -> u32 {
+    /// Far more than the roundings of 20 operations on up to about 600 add.
+    const DOUBT: f32 = 0.002;
+    let inks = INKS.map(|t| t.map(|v| v as f32));
+    let [c, m, y, k] = v;
     let mut done = [0xFF00_0000u32; 16];
     let mut doubt = [0u32; 16];
     for (t, shift) in inks.iter().zip([0, 8, 16]) {
