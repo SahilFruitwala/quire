@@ -5,7 +5,7 @@
 //! the parser scans for `endstream` and warns (lenient) or fails (strict).
 
 use crate::error::{Diagnostics, Error, LimitKind, Result, Warning, WarningCode};
-use crate::lexer::{Lexer, Token, is_whitespace};
+use crate::lexer::{Lexer, Token, is_regular, is_whitespace};
 use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 
@@ -111,6 +111,31 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn integer_or_ref(&mut self, n: i64) -> Result<Object> {
         let save = self.pos();
         let mut probe = self.lex.clone();
+        // Most integers are not followed by another: one byte tells, without
+        // lexing two tokens ahead.
+        probe.skip_whitespace();
+        if !probe
+            .peek_byte()
+            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'+' | b'-'))
+        {
+            return Ok(Object::Integer(n));
+        }
+        // The usual `0 R`, read directly; anything else is lexed below.
+        if probe.peek_byte() == Some(b'0')
+            && let Ok(num) = u32::try_from(n)
+        {
+            let mut zero = probe.clone();
+            zero.set_pos(zero.pos().saturating_add(1));
+            if zero.peek_byte().is_some_and(is_whitespace) {
+                zero.skip_whitespace();
+                if let Some([b'R', after @ ..]) = zero.data().get(zero.pos()..)
+                    && after.first().is_none_or(|b| !is_regular(*b))
+                {
+                    self.lex.set_pos(zero.pos().saturating_add(1));
+                    return Ok(Object::Ref(ObjId::new(num, 0)));
+                }
+            }
+        }
         // Lookahead must not emit warnings, so use a throwaway sink.
         let mut scratch = Diagnostics::new(false, 0);
         if let (Ok(Token::Integer(g)), Ok(Token::Keyword(b"R"))) = (
@@ -567,6 +592,31 @@ mod tests {
             .parse_indirect(0, &mut |_| None)
             .unwrap();
         (id, o, diag)
+    }
+
+    /// The look-ahead shortcuts for `N G R` (most integers have no second
+    /// one, most generations are 0) read what lexing three tokens would.
+    #[test]
+    fn integers_and_references_look_ahead() {
+        let r = |n, g| Object::Ref(ObjId::new(n, g));
+        let int = Object::Integer;
+        let cases: [(&[u8], Vec<Object>); 12] = [
+            (b"[1 0 R 2]", vec![r(1, 0), int(2)]),
+            (b"[1\r\n%c\n0 %c\n R]", vec![r(1, 0)]),
+            (b"[1 0 R/A]", vec![r(1, 0), Object::Name(Name::from("A"))]),
+            (b"[1 00 R]", vec![r(1, 0)]),
+            (b"[1 +0 R 1 -0 R]", vec![r(1, 0), r(1, 0)]),
+            (b"[1 65535 R]", vec![r(1, 65535)]),
+            (b"[1 0 1 0 R]", vec![int(1), int(0), r(1, 0)]),
+            (b"[0 0 0]", vec![int(0), int(0), int(0)]),
+            (b"[1 2.0]", vec![int(1), Object::Real(2.0)]),
+            (b"[-1 0 R]", vec![int(-1), int(0)]),
+            (b"[4294967296 0 R]", vec![int(4_294_967_296), int(0)]),
+            (b"[1 0]", vec![int(1), int(0)]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(obj(input), Object::Array(want), "{}", input.escape_ascii());
+        }
     }
 
     #[test]

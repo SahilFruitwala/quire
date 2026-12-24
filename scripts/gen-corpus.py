@@ -5,7 +5,8 @@ Base file is hand-written; qpdf (black box) produces the structural variants;
 this script derives incremental-update and damaged variants from them.
 Re-run after changing: python3 scripts/gen-corpus.py
 `python3 scripts/gen-corpus.py transparency` writes only the transparency-*.pdf
-fixtures (pure Python, deterministic; no qpdf).
+fixtures (pure Python, deterministic; no qpdf); `ccitt` likewise writes only
+ccitt-g4.pdf.
 """
 import pathlib, re, subprocess, sys, zlib
 
@@ -109,6 +110,31 @@ def write_transparency():
 
 if sys.argv[1:] == ["transparency"]:
     write_transparency()
+    sys.exit(0)
+
+# --- CCITT Group 4 image (#300) ---------------------------------------------
+# A 32 x 16 bilevel image, black right of a diagonal from x = 8 to 23, coded
+# by hand from ITU-T T.6 (crates/core/tests/render.rs checks the pixels).
+def write_ccitt():
+    bits = "001" + "10011" + "00000010111"  # row 0, horizontal: 8 white, 24 black
+    bits += ("011" + "1") * 15              # rows 1-15: VR1 (edge one right), V0
+    bits += "000000000001" * 2              # EOFB
+    bits += "0" * (-len(bits) % 8)
+    data = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    content = "q 64 0 0 32 0 0 cm /Im0 Do Q"
+    image = (b"<< /Type /XObject /Subtype /Image /Width 32 /Height 16 /ColorSpace /DeviceGray"
+             b" /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 32 /Rows 16 >>"
+             b" /Length %d >>\nstream\n" % len(data)) + data + b"\nendstream"
+    write_objects(OUT / "ccitt-g4.pdf", {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 32] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>",
+        4: stream_obj("", content),
+        5: image,
+    })
+
+if sys.argv[1:] == ["ccitt"]:
+    write_ccitt()
     sys.exit(0)
 
 def page(n):
@@ -230,3 +256,4 @@ def write_image_pdf(path):
 
 write_image_pdf(OUT / "image.pdf")
 write_transparency()
+write_ccitt()

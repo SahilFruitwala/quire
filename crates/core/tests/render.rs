@@ -3183,3 +3183,58 @@ fn missing_font_resource_draws_helvetica() {
         assert!(text.contains("Page 1"), "{page}: extracted {text:?}");
     }
 }
+
+// ---- CCITT size (#300) -----------------------------------------------------
+
+/// An 8x8 image with its own fax `/Columns` and `/Rows` and no usable data,
+/// so every row decodes white, which `/BlackIs1` shows black: left of a red
+/// box outside it.
+fn fax_page(columns: u64, rows: u64) -> Pixmap {
+    let image = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 \
+             /ColorSpace /DeviceGray /Filter /CCITTFaxDecode /DecodeParms \
+             <</K -1 /BlackIs1 true /Columns {columns} /Rows {rows}>>"
+        ),
+        "",
+    );
+    let d = doc(
+        "/Resources <</XObject <</I 5 0 R>>>>",
+        "q 40 0 0 40 5 5 cm /I Do Q 1 0 0 rg 60 10 30 30 re f",
+        &[image],
+    );
+    render(&d)
+}
+
+#[test]
+fn huge_fax_image_is_skipped() {
+    // An ordinary size draws.
+    let p = fax_page(8, 8);
+    assert_eq!(px(&p, 25, 25), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 75, 25), [255, 0, 0, 255]);
+    // Over the pixel cap: just over it, about 2 GB of rows, and more than
+    // can be allocated (which aborted the process).
+    for rows in [257, 16_000, 1 << 45] {
+        let p = fax_page(1 << 20, rows);
+        assert_eq!(px(&p, 25, 25), [255, 255, 255, 255], "{rows} rows");
+        assert_eq!(px(&p, 75, 25), [255, 0, 0, 255], "{rows} rows");
+    }
+}
+
+#[test]
+fn group_4_fax_image_draws() {
+    // 32x16 at twice its size: black right of a diagonal from x 8 to 23.
+    let d = corpus("ccitt-g4.pdf");
+    let p = render(&d);
+    assert_eq!((p.width, p.height), (64, 32));
+    for (x, y, v) in [
+        (2, 2, 255),
+        (13, 1, 255),
+        (19, 1, 0),
+        (61, 1, 0),
+        (43, 30, 255),
+        (49, 30, 0),
+    ] {
+        assert_eq!(px(&p, x, y), [v, v, v, 255], "at {x},{y}");
+    }
+}

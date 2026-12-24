@@ -5,7 +5,9 @@
 //! ignored (it is often wrong). The four inheritable attributes are resolved
 //! onto each page as the tree is walked.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::content::Rect;
 use crate::document::Document;
@@ -39,6 +41,20 @@ pub struct PageTree {
     /// descendants. Entries that are non-references, missing, or repeated
     /// are left out, so a save can write a valid tree with the same pages.
     pub(crate) branches: Vec<(ObjId, Vec<ObjId>)>,
+    /// The walk met nothing doubtful, so nothing a draw writes can change
+    /// another walk beyond its page's entry (D249).
+    pub(crate) sound: bool,
+}
+
+/// Fill in the attributes `page` lacks from `from`.
+fn inherit(page: &mut Dict, from: &Dict) {
+    for key in INHERITABLE {
+        if page.get(key).is_none()
+            && let Some(v) = from.get(key)
+        {
+            page.insert(Name::new(key), v.clone());
+        }
+    }
 }
 
 impl Document {
@@ -50,6 +66,8 @@ impl Document {
     /// Pages plus the ids of every page-tree node (uncached; see
     /// [`Document::page_tree`]).
     pub(crate) fn walk_page_tree(&self) -> Result<PageTree> {
+        #[cfg(test)]
+        kept_tests::WALKS.with(|n| n.set(n.get().saturating_add(1)));
         let cat = self.catalog()?;
         let root = match cat.get(b"Pages") {
             Some(Object::Ref(id)) => *id,
@@ -123,12 +141,16 @@ impl Document {
     }
 
     fn walk_from(&self, root: ObjId) -> Result<PageTree> {
-        let mut tree = PageTree::default();
+        let mut tree = PageTree {
+            sound: true,
+            ..PageTree::default()
+        };
         // (node, inherited attributes from ancestors, index of its parent
         // in `tree.branches`)
         let mut stack: Vec<(ObjId, Dict, Option<usize>)> = vec![(root, Dict::new(), None)];
         while let Some((id, inherited, parent)) = stack.pop() {
             if !tree.nodes.insert(id) {
+                tree.sound = false;
                 self.warn(Warning::about(
                     WarningCode::BrokenPageTree,
                     Some(id),
@@ -137,6 +159,7 @@ impl Document {
                 continue;
             }
             let Some(dict) = self.get(id)?.as_dict() else {
+                tree.sound = false;
                 if id == root {
                     self.warn(Warning::about(
                         WarningCode::BrokenPageTree,
@@ -176,9 +199,15 @@ impl Document {
                         inh.insert(Name::new(key), v.clone());
                     }
                 }
+                // A draw rewrites embedded fonts' objects, and one could
+                // be, or lead to, an indirect /Kids.
+                if !self.fonts.is_empty() && matches!(dict.get(b"Kids"), Some(Object::Ref(_))) {
+                    tree.sound = false;
+                }
                 let kids = match self.get_key(dict, b"Kids")? {
                     Object::Array(a) => a.as_slice(),
                     _ => {
+                        tree.sound = false;
                         self.warn(Warning::about(
                             WarningCode::BrokenPageTree,
                             Some(id),
@@ -190,26 +219,52 @@ impl Document {
                 for kid in kids.iter().rev() {
                     match kid {
                         Object::Ref(k) => stack.push((*k, inh.clone(), here)),
-                        _ => self.warn(Warning::about(
-                            WarningCode::BrokenPageTree,
-                            Some(id),
-                            "/Kids entry is not a reference; skipped",
-                        ))?,
+                        _ => {
+                            tree.sound = false;
+                            self.warn(Warning::about(
+                                WarningCode::BrokenPageTree,
+                                Some(id),
+                                "/Kids entry is not a reference; skipped",
+                            ))?;
+                        }
                     }
                 }
             } else {
                 let mut page = dict.clone();
-                for key in INHERITABLE {
-                    if page.get(key).is_none()
-                        && let Some(v) = inherited.get(key)
-                    {
-                        page.insert(Name::new(key), v.clone());
-                    }
-                }
+                inherit(&mut page, &inherited);
                 tree.pages.push(Page { id, dict: page });
             }
         }
+        // Objects are looked up by number: two generations of one number
+        // are one object, and a font's is rewritten by a draw.
+        let mut last = None;
+        for id in &tree.nodes {
+            if last == Some(id.num) || self.is_font_object(ObjId::new(id.num, 0)) {
+                tree.sound = false;
+            }
+            last = Some(id.num);
+        }
         Ok(tree)
+    }
+
+    /// Cache `tree` again after a draw on page `index`, which changed only
+    /// that page's dictionary as a walk sees it, so the next draw needn't
+    /// walk (D249). A tree that isn't sound is left to be walked again.
+    pub(crate) fn keep_page_tree(&mut self, mut tree: Arc<PageTree>, index: usize) {
+        // `get_mut` fails while the cache or a caller still shares the tree.
+        let Some(t) = Arc::get_mut(&mut tree).filter(|t| t.sound) else {
+            return;
+        };
+        let Some(page) = t.pages.get_mut(index) else {
+            return;
+        };
+        let Ok(Some(own)) = self.get(page.id).map(Object::as_dict) else {
+            return;
+        };
+        let mut dict = own.clone();
+        inherit(&mut dict, &page.dict);
+        page.dict = dict;
+        self.page_tree = OnceCell::from(tree);
     }
 }
 
@@ -621,5 +676,286 @@ mod tests {
         assert!(parse_page_ranges("10", 9).is_err());
         assert!(parse_page_ranges("x", 9).is_err());
         assert!(parse_page_ranges(" , ", 9).is_err());
+    }
+}
+
+/// The tree draws keep (D249).
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects
+)]
+mod kept_tests {
+    use std::cell::Cell;
+
+    use super::PageTree;
+    use crate::content::Rect;
+    use crate::document::{Document, OpenOptions};
+    use crate::draw::{DrawMode, Drawing, FillRule};
+    use crate::object::{Dict, Name, ObjId, Object};
+    use crate::stamp::{ImageStamp, StampMode};
+    use crate::textdraw::{DrawFont, DrawTextOptions, FontId};
+    use crate::writer::SaveOptions;
+
+    thread_local! {
+        /// Page-tree walks on this test's thread.
+        pub(super) static WALKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn walks() -> usize {
+        WALKS.with(Cell::get)
+    }
+
+    /// A file of the objects `objs`, numbered from 1; the first is the catalog.
+    fn open(objs: &[&str]) -> Document {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let (xref, n) = (out.len(), objs.len() + 1);
+        out.extend(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+        for o in offs {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Document::open(out, OpenOptions::default()).unwrap()
+    }
+
+    /// Three pages in a nested tree that inherit, override and share; `kids`
+    /// is the inner node's `/Kids`.
+    fn nested(kids: &str) -> Document {
+        let inner = format!("<< /Type /Pages /Parent 2 0 R /Kids {kids} /Count 2 /Rotate 90 >>");
+        open(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 /MediaBox [0 0 300 200] \
+             /Resources << /ProcSet [/PDF] >> >>",
+            &inner,
+            "<< /Type /Page /Parent 2 0 R /Rotate 180 /CropBox [5 5 290 190] /Contents 7 0 R >>",
+            "<< /Type /Page /Parent 3 0 R >>",
+            "<< /Type /Page /Parent 3 0 R /Resources << >> /MediaBox [0 0 100 100] /Annots [] >>",
+            "<< /Length 3 >>\nstream\nq Q\nendstream",
+            "[5 0 R 6 0 R]",
+        ])
+    }
+
+    fn add_font(doc: &mut Document) -> FontId {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/text-latin.ttf");
+        doc.add_font(&std::fs::read(path).unwrap(), 0).unwrap()
+    }
+
+    /// Ways to draw; [`EMBEDDED`] needs a font.
+    const WAYS: usize = 7;
+    const EMBEDDED: usize = 4;
+
+    fn draw(
+        doc: &mut Document,
+        page: usize,
+        way: usize,
+        font: Option<FontId>,
+    ) -> Result<(), String> {
+        let rect = Rect::new(10.0, 10.0, 90.0, 50.0);
+        let pixel: &[u8] = b"BM:\0\0\0\0\0\0\x006\0\0\0(\0\0\0\x01\0\0\0\x01\0\0\0\
+            \x01\0\x18\0\0\0\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\0";
+        let mut d = Drawing::new();
+        d.opacity(0.5, 0.5)
+            .rect(1.0, 2.0, 3.0, 4.0)
+            .fill(FillRule::NonZero);
+        let mut text = DrawTextOptions {
+            opacity: 0.5,
+            ..DrawTextOptions::default()
+        };
+        let mut stamp = ImageStamp {
+            opacity: 0.5,
+            ..ImageStamp::default()
+        };
+        match way % WAYS {
+            0 => doc.draw(page, &d, DrawMode::Append).map(drop),
+            1 => doc.draw(page, &d, DrawMode::Behind).map(drop),
+            2 => doc.draw(page, &d, DrawMode::Replace).map(drop),
+            3 => doc.draw_text(page, "x", rect, &text).map(drop),
+            EMBEDDED => match font {
+                Some(f) => {
+                    text.font = DrawFont::Embedded(f);
+                    doc.draw_text(page, "ab", rect, &text).map(drop)
+                }
+                None => Ok(()),
+            },
+            5 => doc.place_image(page, pixel, rect, &stamp).map(drop),
+            _ => {
+                stamp.mode = StampMode::Annotation;
+                doc.place_image(page, pixel, rect, &stamp).map(drop)
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn save(doc: &Document) -> Vec<u8> {
+        doc.save(&SaveOptions::default()).unwrap()
+    }
+
+    /// The cached tree, or the one walked now, is what a fresh walk gives.
+    fn check(doc: &Document) {
+        let fields = |t: &PageTree| {
+            (
+                t.pages.clone(),
+                t.nodes.clone(),
+                t.placeholders,
+                t.recovered,
+                t.branches.clone(),
+                t.sound,
+            )
+        };
+        let cached = doc.page_tree().unwrap();
+        assert_eq!(fields(&cached), fields(&doc.walk_page_tree().unwrap()));
+    }
+
+    #[test]
+    fn draws_walk_the_tree_once() {
+        for (kids, fonts) in [("[5 0 R 6 0 R]", true), ("8 0 R", false)] {
+            let mut doc = nested(kids);
+            let font = fonts.then(|| add_font(&mut doc));
+            let start = walks();
+            for i in 0..3 * WAYS {
+                draw(&mut doc, i % 3, i, font).unwrap();
+            }
+            assert_eq!(walks() - start, 1, "{kids}");
+        }
+    }
+
+    #[test]
+    fn the_kept_tree_is_what_a_walk_gives() {
+        for (kids, fonts) in [("[5 0 R 6 0 R]", true), ("8 0 R", false)] {
+            let (mut doc, mut plain) = (nested(kids), nested(kids));
+            let font = fonts.then(|| (add_font(&mut doc), add_font(&mut plain)));
+            // Every way on every page.
+            for i in 0..3 * WAYS {
+                let (page, way) = (i % 3, i / 3);
+                draw(&mut doc, page, way, font.map(|f| f.0)).unwrap();
+                let start = walks();
+                assert_eq!(doc.page_tree().unwrap().pages.len(), 3);
+                assert_eq!(walks(), start, "not kept: {kids} draw {i}");
+                check(&doc);
+                // Forgets the tree.
+                plain.trailer_mut();
+                draw(&mut plain, page, way, font.map(|f| f.1)).unwrap();
+            }
+            assert!(save(&doc) == save(&plain), "{kids}");
+        }
+    }
+
+    /// Draws on `objs`, after `setup`, give what they give when each one
+    /// walks the tree.
+    fn same_as_walking(objs: &[&str], fonts: bool, setup: impl Fn(&mut Document)) {
+        let (mut doc, mut plain) = (open(objs), open(objs));
+        let font = fonts.then(|| (add_font(&mut doc), add_font(&mut plain)));
+        setup(&mut doc);
+        setup(&mut plain);
+        for i in 0..3 * WAYS {
+            let (page, way) = (i % 2, i);
+            let got = draw(&mut doc, page, way, font.map(|f| f.0));
+            plain.trailer_mut();
+            let want = draw(&mut plain, page, way, font.map(|f| f.1));
+            assert_eq!(got, want, "{objs:?} draw {i}");
+            plain.trailer_mut();
+            assert_eq!(
+                doc.pages().map_err(|e| e.to_string()),
+                plain.pages().map_err(|e| e.to_string()),
+                "{objs:?} draw {i}"
+            );
+        }
+        assert!(save(&doc) == save(&plain), "{objs:?}");
+    }
+
+    const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
+    const PAGE: &str = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>";
+    const CONTENT: &str = "<< /Length 3 >>\nstream\nq Q\nendstream";
+
+    fn node(kids: &str) -> String {
+        format!("<< /Type /Pages /Kids {kids} >>")
+    }
+
+    #[test]
+    fn a_damaged_tree_is_walked_again() {
+        // Objects 5 and up don't exist: draws take those numbers.
+        for kids in [
+            "[3 0 R 5 0 R 6 0 R 7 0 R]",
+            "[3 0 R 8 0 R 9 0 R 10 0 R]",
+            "[3 0 R 3 0 R]",
+            // One object under two generations.
+            "[3 0 R 3 1 R]",
+        ] {
+            same_as_walking(&[CATALOG, &node(kids), PAGE, CONTENT], false, |_| {});
+        }
+        // An indirect /Kids that doesn't exist yet.
+        let inner = "<< /Type /Pages /Kids 5 0 R >>";
+        same_as_walking(
+            &[CATALOG, &node("[3 0 R 4 0 R]"), PAGE, inner],
+            false,
+            |_| {},
+        );
+        // No /Pages: the scan orders inherited keys by ancestor.
+        same_as_walking(
+            &[
+                "<< /Type /Catalog >>",
+                "<< /Type /Pages /Kids [3 0 R] /MediaBox [0 0 200 100] >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Rotate 90 >>",
+                "<< /Type /Page /Parent 3 0 R >>",
+                "<< /Type /Page /Parent 3 0 R >>",
+            ],
+            false,
+            |_| {},
+        );
+    }
+
+    /// A font's objects are 5 to 9 here, and a draw with it rewrites them.
+    #[test]
+    fn a_font_object_in_the_tree_is_walked_again() {
+        for kids in ["[3 0 R 5 0 R]", "[3 0 R 5 1 R]", "[3 0 R 6 0 R]"] {
+            same_as_walking(&[CATALOG, &node(kids), PAGE, CONTENT], true, |_| {});
+        }
+        // An edit makes one an indirect /Kids, which the next draw rewrites.
+        // The fonts' objects are 6 to 10, and `7` their CIDFont.
+        let inner = "<< /Type /Pages /Kids 7 0 R >>";
+        same_as_walking(
+            &[CATALOG, &node("[3 0 R 4 0 R]"), PAGE, inner, PAGE],
+            true,
+            |doc| {
+                let kids = Object::Array(vec![Object::Ref(ObjId::new(5, 0))]);
+                doc.set(ObjId::new(7, 0), kids);
+            },
+        );
+    }
+
+    #[test]
+    fn other_changes_are_seen() {
+        let mut doc = nested("[5 0 R 6 0 R]");
+        let snap = doc.snapshot();
+        let turn = |doc: &mut Document| {
+            let id = doc.pages().unwrap()[1].id;
+            let mut dict: Dict = doc.get(id).unwrap().as_dict().unwrap().clone();
+            dict.insert(Name::from("Rotate"), Object::Integer(270));
+            doc.set(id, Object::Dict(dict));
+        };
+        let changes: [&dyn Fn(&mut Document); 4] = [
+            &turn,
+            &|doc| doc.delete_pages(&[0]).unwrap(),
+            &|doc| doc.reorder_pages(&[1, 0]).unwrap(),
+            &|doc| doc.restore(snap.clone()),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            draw(&mut doc, 0, i, None).unwrap();
+            change(&mut doc);
+            let start = walks();
+            check(&doc);
+            // The cache was empty: a walk for it, and one to compare.
+            assert_eq!(walks() - start, 2, "change {i}");
+            draw(&mut doc, 1, 3, None).unwrap();
+            check(&doc);
+        }
     }
 }

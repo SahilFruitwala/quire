@@ -3586,3 +3586,64 @@ Decided 2026-12-23. Amends D51, D124, D142 and D239.
 - **Tests:** `content.rs`: the closers. `tests/draw.rs`: draw, `drawText`, `placeImage`, annotation and field flattening and a redaction fill over six such contents, rendered; drawing twice, flattening twice and an image followed by a flatten add no extra stream; content without an open path is written byte for byte as before. `tests/clean.rs`: what is dropped and what is ended, cleaning twice, and clean after a draw. `binding.test.mjs`: draw and a redaction fill in WASM.
 - **Not changed:** clean still loses the path of a `W` written before it (`W 0 0 9 9 re n`, not valid PDF).
 - **Size:** core WASM 2,726,457 → 2,727,253 bytes (+796: about 355 for the closers and flatten, 441 for clean), 68 under the limit.
+
+## D244 — wasm-opt numbers the most-called functions first (#304)
+Decided 2026-12-24. Amends D130 and D195. The core was about 300 bytes under D242's limit.
+- **Change:** `scripts/build-wasm.sh` passes `--reorder-functions` after `-O3` on the core. Functions are numbered by how often they are called, so most of the 28,988 direct calls name their target in one LEB128 byte instead of two.
+- **Result:** 2,727,013 → 2,705,122 bytes (−21,891), 22,199 under the limit, which is unchanged. All 2,087 function bodies are the same; only their order and indices change. The first open and save compiles 170,893 bytes (172,298 before).
+- **Cost:** gzip 9 +2,600 bytes (+0.2%), brotli 11 −1,035.
+- **Not used:** `--duplicate-function-elimination` finds nothing after `-O3`; `--converge` saves 641 bytes; `--merge-similar-functions` saves 9.6 KB more but changes the code that runs. The codecs module is as it was (it would save 2 KB and has no limit).
+
+## D245 — Sizes a file names are capped before they are allocated (#300)
+Decided 2026-12-24. Amends D14, D110 and D145.
+- **Problem:** a CCITT image's `/DecodeParms /Columns` and `/Rows`, and a tiled TIFF's tile width and height (with any compression), sized an allocation with no upper limit. A file under 1 KB could abort the process, trap the WASM or take 2 GB.
+- **PDF:** a CCITT image whose `/Columns` × `/Rows` is over the renderer's 2^28 pixels isn't drawn, as one whose `/Width` × `/Height` is; the rest of the page is. The cap isn't inside `ccitt::decode`, since larger TIFF scans are valid under the decode limit.
+- **TIFF:** a tile may be larger than its image, but its decoded bytes must be within `max_stream_decoded`, else the same limit error as for the image. JPEG data in a page that isn't 8-bit is refused before it is decoded, not after: the tile was measured at the tagged depth.
+- **Not done:** the work over all tiles of a TIFF isn't bounded, only each tile: many narrow, very tall tiles still take long.
+- **Tests:** `render.rs` and `formats.rs`; `ccitt-g4.pdf` (`gen-corpus.py`) also seeds the fuzz targets.
+- **Size:** core WASM +92 bytes.
+
+## D246 — A source image placed again is not decoded again (#302)
+Decided 2026-12-24. Follows D229. `fitted_image` decoded and encoded the source for every placement, and only then found the identical object (#172).
+- **Change:** each placed-image entry keeps its source's length and SHA-256, and the width, height, resolution and orientation. A match skips the decode and the comparison. The hash stands in for comparing the bytes, so no source image is kept in memory. A JPEG is passed through, so it isn't hashed. Per document only.
+- **Validity:** `set` on the image or its soft mask drops the record, and `restore` (signing, D38) drops all of them, since object numbers are used again. The next placement decodes and compares as before, so an edited or redacted image never comes back.
+- **Result:** ten draws of an 18 KB PNG with alpha on ten pages, 52 → 6.6 ms in WASM on a busy machine. The saved bytes are the same as before.
+- **Cost:** about 2.5 ms per MB of source for the first placement. It shows only for large opaque PNGs that don't compress, which are otherwise only checked: 51 → 67 ms for one draw of a 6 MB file. Photo-like PNGs of 1–2.5 MB: one draw 1.2–1.4 times as long, ten draws 1.6–2.6 times as fast. The worst case is pure noise, which PNG stores uncompressed: 3 → 12 ms for one draw of 3 MB, and ten are slower too (33 → 94 ms). Hashing only from the second placement would avoid that, at a second decode for every image that repeats.
+- **Tests:** `stamp.rs`: decodes counted over all four ways to place an image, the same bytes as without the record, and edits, masks and restores between placements.
+- **Size:** core WASM +1,428 bytes.
+
+## D247 — Drawing on a page scans its content once (#301)
+Decided 2026-12-24. Amends D239; follows D208 and D243.
+- **Problem:** every draw decoded the page's content and parsed all of it into a list, only to learn whether it ends cleanly, needs `q … Q`, and what it leaves open. A 3 MB page took about 38 ms for each draw, the tenth like the first.
+- **Scan:** `content::open_before_q` follows the operators of the content and an added `Q` one at a time, without reading the values of numbers. `closers` uses the same state machine (`Open`). A list is built only when the content has to be rewritten.
+- **Memory:** `Document` keeps the `/Contents` lists a draw left in the initial state, one per page at most; the next draw on such a list neither decodes nor scans it. Every change to the document clears them; only `draw`, `draw_text` and `place_image` carry them across their own. Nothing is kept after a stray `Q` (it ends the wrapper's `q`), after a rewrite, or for a list holding an embedded font's object, which a draw rewrites.
+- **Speed** (WASM, Node 24, 3 MB of operators): first draw 38 → 18 ms, more than half of it inflate; later draws under 0.1 ms.
+- **Output:** byte for byte the same on the 1,000 tier-C files, three rounds of draws on up to five pages each.
+- **Differences:** a draw that skips the scan doesn't repeat the content's decode warnings, nor count it towards `max_total_decoded` again.
+- **Not done:** flatten, the redaction fill and `Behind` mode still build the list.
+- **Tests:** `content.rs`: the scan against the old code, kept in the test as the reference. `textdraw.rs`: scans counted, and remembered draws compared with draws that look again, over edits, restores and shared streams.
+- **Size:** core WASM +4,251 bytes.
+
+## D248 — Tagged merge with the tree kept: predicted xref rows, faster hot loops (#303)
+Decided 2026-12-24. Amends D15; follows D181 and D200.
+- **Profile** (tagged files merged with themselves, open to save): copying the structure tree is about a third of the time, writing the extra objects about 60%. Most of that is compressing object streams with `deflate_small`. Next comes the xref stream, where level 6 over very regular rows took up to 10% of all instructions.
+- **XRef stream:** a table of at least 4 KiB whose rows are at least three quarters objects in object streams is written as PNG Up differences (`/Predictor 12`, `/Columns 7`), by the small encoder up to 32 KiB and miniz level 1 above. A table with many file offsets compresses worse as differences and stays as it was.
+- **Same output, less work:** `deflate_small` has fixed-size tables, a rolling hash for runs and packed Huffman codes; the lexer a table of regular bytes and integers read in one pass; the parser tells from one byte that no reference follows and reads `N 0 R` directly; save reuses one list of references.
+- **Result:** instructions on tier-C 0000122, 0000722, 0000362 and 0000367: −14%, −19%, −20% and −20%. WASM time about −8% on the first and −14% on the others.
+- **Output** (tier C, five kinds of merge and save, 4,985 files): 585 change, only in the xref stream, and all are smaller (−4.1 MB in total). Every object reads back the same, and `qpdf --check` says the same as before.
+- **Rejected:** predicting every table (some files grow by up to 0.1%); looking only for longer matches in the lazy step (slower in V8).
+- **What remains:** reading the input's objects, loading its xref, and copying the tree.
+- **Tests:** `writer.rs` for when rows are predicted; `deflate_small.rs` compares the tokens with a plain matcher's; `lexer.rs` and `parser.rs` pin what the shortcuts read.
+
+## D249 — Drawing on a page keeps the page tree (#305)
+Decided 2026-12-24. Amends D247; follows D239.
+- **Problem:** every draw adds and sets objects, which cleared the page tree, so the next draw walked every page again and copied every page dictionary. Time per page grew with the page count.
+- **Change:** `draw`, `draw_text` and `place_image` read the cached tree and put it back with only the drawn page's entry read again. The lists of D247 are kept sorted and found by binary search (a `BTreeSet` cost 7.6 KB of WASM).
+- **Walked again as before:** when the last walk recovered by scanning, or met a missing or non-dictionary object, a node without a `/Kids` array, a kid that isn't a reference, a node reached twice, two generations of one number, or an embedded font's object, which a draw rewrites; and for an indirect `/Kids` once a font is embedded. In such a tree an object the draw writes could be one the tree refers to.
+- **Speed** (WASM, Node 24, one line of text on each of 500 pages): about 420 → 30 µs per page, flat from 50 to 500 pages.
+- **Output:** byte for byte the same on 250 tier-C files, drawn on directly and after a merge.
+- **Differences:** a kept tree doesn't repeat the warnings of a walk.
+- **Not covered:** a caller who makes an embedded font's object the catalog with `set` and `trailer_mut`, then draws with that font.
+- **Not done:** `add_annotation` and `add_link` still walk the tree for each call.
+- **Tests:** `pagetree.rs`: walks counted; the kept tree against a fresh walk; damaged trees and font objects in the tree against draws that always walk; other edits and restores. `textdraw.rs`: the lists of many pages are each found.
+- **Size:** core WASM +1,808 bytes.

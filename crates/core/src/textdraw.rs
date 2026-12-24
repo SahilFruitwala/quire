@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use crate::content::{Op, Rect, closers, parse, write};
+use crate::content::{Op, Open, Rect, closers, open_before_q, parse, write};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::flatten::owned_stream;
@@ -453,26 +453,6 @@ pub(crate) fn key_for(d: &mut Dict, prefix: &str, obj: Object) -> Name {
     }
 }
 
-/// Whether content `ops` leaves the graphics state as it found it: all
-/// that changes it is inside `q … Q`, and nothing is left open. False for
-/// no content.
-fn leaves_initial_state(ops: &[Op]) -> bool {
-    let mut depth = 0_usize;
-    for op in ops {
-        match op.operator() {
-            b"q" => depth = depth.saturating_add(1),
-            b"Q" => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return false,
-            },
-            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
-            _ if depth == 0 => return false,
-            _ => {}
-        }
-    }
-    !ops.is_empty() && closers(ops).is_empty()
-}
-
 impl Document {
     /// Embed a TrueType font (`.ttf`, or a TrueType-flavoured `.otf`; in a
     /// collection, member `index`) for [`Document::draw_text`]. Only the
@@ -750,57 +730,118 @@ impl Document {
     /// The page's content streams are kept as they are (D239), so a save
     /// copies them. Content that ends inside a token, or with operands left
     /// over, would take in what follows, so it is rewritten as one stream.
+    ///
+    /// `balanced` is [`Document::balanced`] as the draw found it, before its
+    /// own changes cleared it; it is put back on success.
     pub(crate) fn append_page_ops(
         &mut self,
         page: &crate::pagetree::Page,
         ops: Vec<Op>,
         res: Dict,
+        mut balanced: Vec<Vec<ObjId>>,
     ) -> Result<()> {
-        // A `Q` added after the content reads back as itself only when the
-        // content ends cleanly.
-        let mut content = self.page_content(page)?;
-        let len = content.len();
-        content.extend_from_slice(b"\nQ");
-        let mut old = parse(&content);
-        let clean = old
-            .pop_if(|op| op.operator() == b"Q" && op.operands().is_empty())
-            .is_some();
-        let kept = if clean {
-            self.content_streams(&page.dict)?
-        } else {
-            content.truncate(len);
-            old = parse(&content);
-            Vec::new()
-        };
+        let kept = self.content_streams(&page.dict)?;
         // A direct stream (only `set` can make one) can't go in the array.
-        let keep = !kept.is_empty() && kept.iter().all(|c| c.as_ref_id().is_some());
-        let wrap = !(keep && leaves_initial_state(&old));
+        let ids: Option<Vec<ObjId>> = kept.iter().map(Object::as_ref_id).collect();
+        let ids = ids.filter(|ids| !ids.is_empty());
+        // An entry that isn't a stream has to be looked at again.
+        let entries = match page.dict.get(b"Contents").map(|c| self.resolve(c)) {
+            Some(Ok(Object::Array(a))) => a.len(),
+            _ => 1,
+        };
+        // The closers, when the old content needs a wrapper.
+        let mut wrap = None;
+        // The old content, when it has to be rewritten.
+        let mut old = None;
+        let mut stray_q = false;
+        if !ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() == entries && balanced.binary_search(ids).is_ok())
+        {
+            // A `Q` added after the content reads back as itself only when
+            // the content ends cleanly.
+            let mut content = self.page_content(page)?;
+            let len = content.len();
+            content.extend_from_slice(b"\nQ");
+            #[cfg(test)]
+            tests::SCANS.with(|n| n.set(n.get().saturating_add(1)));
+            match ids.as_ref().and_then(|_| open_before_q(&content)) {
+                Some(open) => {
+                    if !open.leaves_initial_state() {
+                        wrap = Some(open.finish());
+                        stray_q = open.stray_q;
+                    }
+                }
+                None => {
+                    let mut ops = parse(&content);
+                    if ops
+                        .pop_if(|op| op.operator() == b"Q" && op.operands().is_empty())
+                        .is_none()
+                    {
+                        content.truncate(len);
+                        ops = parse(&content);
+                    }
+                    wrap = Some(closers(&ops));
+                    old = Some(ops);
+                }
+            }
+        }
+        // The result leaves the initial state when `ops` does too, except
+        // after a stray `Q`, which ends the wrapper's `q` (D239).
+        let stays = !stray_q && Open::of(&ops).leaves_initial_state();
+        let wrapped = wrap.is_some();
         let mut tail = Vec::new();
-        if wrap {
-            tail = closers(&old);
+        if let Some(close) = wrap {
+            tail = close;
             tail.push(Op::new(b"Q", vec![]));
         }
         tail.extend(ops);
-        if keep {
-            self.add_page_content(page.id, kept, wrap, &tail)?;
-        } else {
-            let mut all = vec![Op::new(b"q", vec![])];
-            all.extend(old);
-            all.extend(tail);
-            self.set_page_ops(page.id, &all)?;
+        let new = match old {
+            None => Some(self.add_page_content(page.id, kept, wrapped, &tail)?),
+            Some(old) => {
+                let mut all = vec![Op::new(b"q", vec![])];
+                all.extend(old);
+                all.extend(tail);
+                self.set_page_ops(page.id, &all)?;
+                None
+            }
+        };
+        crate::redact::set_resources(self, page.id, res)?;
+        // The page's old list, for the new one: an entry a page at most.
+        if let Some(ids) = &ids
+            && let Ok(i) = balanced.binary_search(ids)
+        {
+            balanced.remove(i);
         }
-        crate::redact::set_resources(self, page.id, res)
+        // `write_font` changes a font's objects during a draw, so content
+        // that is one of them (only a crafted file's) isn't remembered.
+        if let Some(new) = new
+            && stays
+            && !new.iter().any(|id| self.is_font_object(*id))
+            && let Err(i) = balanced.binary_search(&new)
+        {
+            balanced.insert(i, new);
+        }
+        self.balanced = balanced;
+        Ok(())
+    }
+
+    pub(crate) fn is_font_object(&self, id: ObjId) -> bool {
+        self.fonts
+            .iter()
+            .any(|f| [f.type0, f.cid, f.descriptor, f.file, f.to_unicode].contains(&id))
     }
 
     /// Give page `page` a `/Contents` array of its own: the streams `kept`
     /// and then `ops`, with a new `q` stream before them when `wrap`.
+    /// Returns the array's streams.
     fn add_page_content(
         &mut self,
         page: ObjId,
         mut kept: Vec<Object>,
         wrap: bool,
         ops: &[Op],
-    ) -> Result<()> {
+    ) -> Result<Vec<ObjId>> {
         // Checked before anything is added, as `set_page_ops` does.
         let Object::Dict(dict) = self.get(page)? else {
             return Err(bad("page object is not a dictionary"));
@@ -827,9 +868,10 @@ impl Document {
         bytes.push(b'\n');
         bytes.extend(write(ops));
         kept.push(Object::Ref(self.add(owned_stream(bytes))?));
+        let ids = kept.iter().filter_map(Object::as_ref_id).collect();
         dict.insert(Name::from("Contents"), Object::Array(kept));
         self.set(page, Object::Dict(dict));
-        Ok(())
+        Ok(ids)
     }
 
     /// Write `text` on page `index` (0-based) in `rect` (displayed-page
@@ -864,10 +906,12 @@ impl Document {
         if !(opts.opacity.is_finite() && (0.0..=1.0).contains(&opts.opacity)) {
             return Err(bad("opacity must be between 0 and 1"));
         }
-        let pages = self.pages()?;
-        let page = pages
+        let tree = self.page_tree()?;
+        let page = tree
+            .pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
+        let balanced = std::mem::take(&mut self.balanced);
 
         let Shaped {
             paras,
@@ -999,7 +1043,8 @@ impl Document {
         if let Some(id) = embedded {
             self.write_font(id)?;
         }
-        self.append_page_ops(page, ops, res)?;
+        self.append_page_ops(page, ops, res, balanced)?;
+        self.keep_page_tree(tree, index);
         Ok(layout)
     }
 }
@@ -1008,6 +1053,14 @@ impl Document {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::content::Rect;
+    use crate::document::OpenOptions;
+    use crate::writer::SaveOptions;
+
+    thread_local! {
+        /// Times `append_page_ops` decoded and scanned a page's content.
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn glyphs(s: &str) -> Vec<Glyph> {
         s.chars()
@@ -1075,5 +1128,265 @@ mod tests {
         assert_eq!(std_width(h, b' '), 278.0);
         assert!(standard("Symbol").is_err());
         assert!(standard("Arial").is_err());
+    }
+
+    /// Contents a page may have before a draw, as its streams.
+    const CONTENTS: &[&[&str]] = &[
+        &["q 0 0 1 rg 0 0 40 40 re f Q"],
+        &["0.5 0 0 0.5 0 0 cm"],
+        &["q 1 0 0 1 4 4 cm"],
+        &["BT"],
+        &["40 40 m 200 40 l"],
+        &["/P BMC"],
+        &["/P BMC q BT ET EMC 1 w Q", "q /Q BDC"],
+        &["Q"],
+        &["Q 0.5 0 0 0.5 0 0 cm"],
+        &["q BI /W 1 /H 1 /CS /G /BPC 8 ID x\nEI Q"],
+        &["q Q (a string)"],
+        &["0 0 1 rg (abc"],
+        &["0 0 10 10 re f 5 5"],
+        &[""],
+        &["q Q", "q Q"],
+        &[],
+    ];
+
+    /// A document with two pages, each with the streams `parts`.
+    fn two_pages(parts: &[&str]) -> Document {
+        let mut doc = Document::empty(OpenOptions::default());
+        for i in 0..2 {
+            doc.insert_blank_page(i, Some((300.0, 200.0))).unwrap();
+            let ids: Vec<Object> = parts
+                .iter()
+                .map(|body| Object::Ref(doc.add(owned_stream(body.as_bytes().to_vec())).unwrap()))
+                .collect();
+            if !ids.is_empty() {
+                set_contents(&mut doc, i, Object::Array(ids));
+            }
+        }
+        doc
+    }
+
+    fn set_contents(doc: &mut Document, page: usize, contents: Object) {
+        let id = doc.pages().unwrap()[page].id;
+        let mut dict = doc.get(id).unwrap().as_dict().unwrap().clone();
+        dict.insert(Name::from("Contents"), contents);
+        doc.set(id, Object::Dict(dict));
+    }
+
+    fn list(doc: &Document, page: usize) -> Vec<ObjId> {
+        let dict = doc.pages().unwrap()[page].dict.clone();
+        let streams = doc.content_streams(&dict).unwrap();
+        streams.iter().filter_map(Object::as_ref_id).collect()
+    }
+
+    /// The page is remembered, and what is remembered is true.
+    fn remembered(doc: &Document, page: usize) -> bool {
+        let known = doc.balanced.contains(&list(doc, page));
+        if known {
+            let p = doc.pages().unwrap()[page].clone();
+            let mut content = doc.page_content(&p).unwrap();
+            content.extend_from_slice(b"\nQ");
+            assert!(open_before_q(&content).unwrap().leaves_initial_state());
+        }
+        known
+    }
+
+    /// Draw on `page` in one of the three ways.
+    fn draw(doc: &mut Document, page: usize, how: usize) {
+        let rect = Rect::new(10.0, 10.0, 100.0, 50.0);
+        match how % 3 {
+            0 => {
+                let mut d = crate::draw::Drawing::new();
+                d.rect(1.0, 2.0, 3.0, 4.0)
+                    .fill(crate::draw::FillRule::NonZero);
+                doc.draw(page, &d, crate::draw::DrawMode::Append).unwrap();
+            }
+            1 => {
+                doc.draw_text(page, "x", rect, &DrawTextOptions::default())
+                    .unwrap();
+            }
+            _ => {
+                let pixel: &[u8] = b"BM:\0\0\0\0\0\0\x006\0\0\0(\0\0\0\x01\0\0\0\x01\0\0\0\
+                    \x01\0\x18\0\0\0\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\0";
+                doc.place_image(page, pixel, rect, &Default::default())
+                    .unwrap();
+            }
+        }
+    }
+
+    fn save(doc: &Document) -> Vec<u8> {
+        doc.save(&SaveOptions::default()).unwrap()
+    }
+
+    fn scans() -> usize {
+        SCANS.with(std::cell::Cell::get)
+    }
+
+    /// Draws that remember give the file draws that look again give, and
+    /// what they remember is what a fresh scan finds.
+    #[test]
+    fn remembered_draws_write_what_scanned_draws_write() {
+        for parts in CONTENTS {
+            let (mut doc, mut plain) = (two_pages(parts), two_pages(parts));
+            for i in 0..9 {
+                let page = i % 2;
+                draw(&mut doc, page, i);
+                plain.balanced.clear();
+                draw(&mut plain, page, i);
+                let stray = parts.first().is_some_and(|p| p.starts_with("Q ")) || *parts == ["Q"];
+                // The first draw rewrites content that doesn't end cleanly,
+                // and a page with none.
+                let unclean = ["(abc", "(a string)", "5 5"];
+                let rewritten = i < 2
+                    && parts
+                        .first()
+                        .is_none_or(|p| unclean.iter().any(|end| p.ends_with(end)));
+                assert_eq!(
+                    remembered(&doc, page),
+                    !stray && !rewritten,
+                    "{parts:?} draw {i}"
+                );
+                if i > 1 {
+                    remembered(&doc, 1 - page);
+                }
+                // At most one entry for each page.
+                assert!(doc.balanced.len() <= 2, "{parts:?} draw {i}");
+            }
+            assert!(save(&doc) == save(&plain), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_draw_does_not_scan() {
+        let mut doc = two_pages(&["0 0 1 rg 0 0 40 40 re f"]);
+        let start = scans();
+        draw(&mut doc, 0, 0);
+        draw(&mut doc, 1, 1);
+        assert_eq!(scans() - start, 2);
+        // Alternating pages, in all three ways.
+        for i in 0..12 {
+            draw(&mut doc, i % 2, i);
+        }
+        assert_eq!(scans() - start, 2);
+    }
+
+    /// A draw finds its page's list wherever it sorts.
+    #[test]
+    fn many_pages_are_each_remembered() {
+        let mut doc = two_pages(&[]);
+        for page in 2..8 {
+            doc.insert_blank_page(page, Some((300.0, 200.0))).unwrap();
+        }
+        for page in 0..8 {
+            // Encoded, so it stays first in the page's list.
+            let data = StreamData::Owned {
+                bytes: crate::flate::deflate_zlib(b"q Q"),
+                encoded: true,
+            };
+            let dict = Dict::of(vec![("Filter", name("FlateDecode"))]);
+            let stream = Object::Stream(Box::new(Stream { dict, data }));
+            let id = doc.add(stream).unwrap();
+            set_contents(&mut doc, page, Object::Ref(id));
+        }
+        let start = scans();
+        for i in 0..24 {
+            draw(&mut doc, [5, 2, 7, 0, 6, 1, 4, 3][i % 8], i);
+        }
+        assert_eq!(scans() - start, 8);
+        assert_eq!(doc.balanced.len(), 8);
+        assert!(doc.balanced.is_sorted());
+    }
+
+    #[test]
+    fn a_changed_content_stream_is_noticed() {
+        for how in 0..3 {
+            let mut doc = two_pages(&["q Q"]);
+            draw(&mut doc, 0, how);
+            let ids = list(&doc, 0);
+            assert!(remembered(&doc, 0));
+            // The same list, with other content.
+            let bytes = b"0.5 0 0 0.5 0 0 cm".to_vec();
+            doc.set(*ids.last().unwrap(), owned_stream(bytes));
+            assert_eq!(list(&doc, 0), ids);
+            let start = scans();
+            draw(&mut doc, 0, how);
+            assert_eq!(scans() - start, 1);
+            // Wrapped: `q`, the old streams and the drawing.
+            assert_eq!(list(&doc, 0).len(), ids.len() + 2);
+        }
+    }
+
+    #[test]
+    fn a_restore_forgets() {
+        let mut doc = two_pages(&["q Q"]);
+        let snap = doc.snapshot();
+        draw(&mut doc, 0, 0);
+        assert!(!doc.balanced.is_empty());
+        doc.restore(snap);
+        assert!(doc.balanced.is_empty());
+        let start = scans();
+        draw(&mut doc, 0, 0);
+        assert_eq!(scans() - start, 1);
+    }
+
+    #[test]
+    fn pages_sharing_streams() {
+        let shared = |doc: &mut Document| {
+            // Encoded, so no draw takes its bytes into its own stream.
+            let mut dict = Dict::new();
+            dict.insert(Name::from("Filter"), name("FlateDecode"));
+            let data = StreamData::Owned {
+                bytes: crate::flate::deflate_zlib(b"q Q"),
+                encoded: true,
+            };
+            let stream = Object::Stream(Box::new(Stream { dict, data }));
+            let id = doc.add(stream).unwrap();
+            for page in 0..2 {
+                set_contents(doc, page, Object::Array(vec![Object::Ref(id)]));
+            }
+            id
+        };
+        let (mut doc, mut plain) = (two_pages(&[]), two_pages(&[]));
+        let id = shared(&mut doc);
+        shared(&mut plain);
+        for i in 0..6 {
+            draw(&mut doc, i % 2, i);
+            plain.balanced.clear();
+            draw(&mut plain, i % 2, i);
+            assert!(remembered(&doc, i % 2), "{i}");
+        }
+        assert!(save(&doc) == save(&plain));
+        // The shared stream changes under both.
+        assert_eq!((list(&doc, 0)[0], list(&doc, 1)[0]), (id, id));
+        doc.set(id, owned_stream(b"0.5 0 0 0.5 0 0 cm".to_vec()));
+        for page in 0..2 {
+            let before = list(&doc, page).len();
+            draw(&mut doc, page, 0);
+            assert_eq!(list(&doc, page).len(), before + 2);
+        }
+    }
+
+    /// Writing an embedded font changes its objects, so content that is one
+    /// of them (only a crafted file names them) isn't remembered.
+    #[test]
+    fn a_fonts_object_as_content_is_not_remembered() {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/text-latin.ttf"
+        ))
+        .unwrap();
+        let mut doc = two_pages(&["q Q"]);
+        let font = doc.add_font(&data, 0).unwrap();
+        let opts = DrawTextOptions {
+            font: DrawFont::Embedded(font),
+            ..DrawTextOptions::default()
+        };
+        let rect = Rect::new(10.0, 10.0, 100.0, 50.0);
+        doc.draw_text(0, "a", rect, &opts).unwrap();
+        let to_unicode = doc.fonts[0].to_unicode;
+        set_contents(&mut doc, 1, Object::Ref(to_unicode));
+        draw(&mut doc, 1, 0);
+        assert!(list(&doc, 1).contains(&to_unicode));
+        assert!(!remembered(&doc, 1));
     }
 }

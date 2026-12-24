@@ -284,10 +284,12 @@ impl Document {
     /// page keeps its resources; new ones (fonts, images, graphics states)
     /// are added beside them.
     pub fn draw(&mut self, index: usize, drawing: &Drawing, mode: DrawMode) -> Result<DrawResult> {
-        let pages = self.pages()?;
-        let page = pages
+        let tree = self.page_tree()?;
+        let page = tree
+            .pages
             .get(index)
             .ok_or_else(|| bad("page index out of range"))?;
+        let balanced = std::mem::take(&mut self.balanced);
         let mut res = page
             .dict
             .get(b"Resources")
@@ -545,7 +547,7 @@ impl Document {
         }
 
         match mode {
-            DrawMode::Append => self.append_page_ops(page, ops, res)?,
+            DrawMode::Append => self.append_page_ops(page, ops, res, balanced)?,
             DrawMode::Behind => {
                 let old = self.page_ops(page)?;
                 ops.extend(old);
@@ -557,6 +559,7 @@ impl Document {
                 crate::redact::set_resources(self, page.id, res)?;
             }
         }
+        self.keep_page_tree(tree, index);
         Ok(out)
     }
 }

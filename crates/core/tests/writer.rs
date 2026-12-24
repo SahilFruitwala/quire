@@ -238,6 +238,70 @@ fn edits_and_new_streams_are_written() {
     );
 }
 
+/// `classic.pdf` with `count` more objects made by `object`, listed from the
+/// catalog, saved; and the cross-reference stream's part of the output.
+fn saved_with_extras(count: i64, object: impl Fn(i64) -> Object) -> (Vec<u8>, String) {
+    let mut doc = open(corpus("classic.pdf"));
+    let refs = (0..count)
+        .map(|i| Object::Ref(doc.add(object(i)).unwrap()))
+        .collect();
+    let root = doc.xref().root().unwrap();
+    let mut cat = doc.get(root).unwrap().as_dict().unwrap().clone();
+    cat.insert(Name::from("Extra"), Object::Array(refs));
+    doc.set(root, Object::Dict(cat));
+    let out = doc.save(&SaveOptions::default()).unwrap();
+    let at = out.windows(10).rposition(|w| w == b"/Type /XRe").unwrap();
+    let xref = String::from_utf8_lossy(&out[at..]).into_owned();
+    (out, xref)
+}
+
+/// A large cross-reference stream over objects in object streams is written
+/// as row differences (`/Predictor 12`), a small one or one mostly of file
+/// offsets as plain rows; both read back.
+#[test]
+fn xref_rows_are_predicted_when_that_is_smaller() {
+    let stream = |i: i64| {
+        Object::Stream(Box::new(quire_pdf::Stream {
+            dict: quire_pdf::Dict::new(),
+            data: StreamData::Owned {
+                bytes: i.to_string().into_bytes(),
+                encoded: false,
+            },
+        }))
+    };
+    type Make<'a> = &'a dyn Fn(i64) -> Object;
+    let cases: [(i64, Make, bool); 3] = [
+        (6000, &Object::Integer, true),
+        (100, &Object::Integer, false),
+        (1500, &stream, false),
+    ];
+    for (count, object, predicted) in cases {
+        let (out, xref) = saved_with_extras(count, object);
+        assert_eq!(
+            xref.contains("/DecodeParms <</Columns 7/Predictor 12>>"),
+            predicted,
+            "{count} objects"
+        );
+        let back = strict(out);
+        assert!(!back.xref().reconstructed);
+        let cat = back.catalog().unwrap();
+        let Object::Array(refs) = back.get_key(cat, b"Extra").unwrap() else {
+            panic!("no /Extra")
+        };
+        assert_eq!(refs.len() as i64, count);
+        for (i, r) in (0..).zip(refs) {
+            match back.resolve(r).unwrap() {
+                Object::Integer(n) => assert_eq!(*n, i),
+                Object::Stream(s) => {
+                    assert_eq!(back.decoded(s).unwrap(), i.to_string().into_bytes());
+                }
+                other => panic!("object {i} read back as {other:?}"),
+            }
+        }
+        assert!(back.warnings().is_empty(), "{:?}", back.warnings());
+    }
+}
+
 #[test]
 fn qpdf_accepts_output() {
     if std::process::Command::new("qpdf")

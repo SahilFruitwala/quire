@@ -85,8 +85,9 @@ pub struct Document {
     op_depth: Cell<u32>,
     overlay: BTreeMap<u32, Object>,
     next_num: u32,
-    /// Page tree, built on first use; cleared by every mutation.
-    page_tree: OnceCell<Arc<PageTree>>,
+    /// Page tree, built on first use; cleared by every mutation. A draw
+    /// puts it back with its page updated (D249).
+    pub(crate) page_tree: OnceCell<Arc<PageTree>>,
     /// Structure-tree index for merge (D139), built on the second merge; cleared
     /// with the page tree on every mutation.
     pub(crate) struct_index: OnceCell<Arc<crate::merge::structure::Index>>,
@@ -114,7 +115,12 @@ pub struct Document {
     pub(crate) contents: RefCell<crate::render::ContentCache>,
     /// Image objects added by [`Document::place_image`], so placing the
     /// same picture again reuses its object (#172).
-    pub(crate) placed_images: Vec<ObjId>,
+    pub(crate) placed_images: Vec<crate::stamp::Placed>,
+    /// Page `/Contents` lists a draw left in the initial graphics state, so
+    /// the next draw on the page neither decodes nor scans them. Cleared on
+    /// every change; a draw carries it across its own. Sorted, so a draw
+    /// finds its page's list without reading the others.
+    pub(crate) balanced: Vec<Vec<ObjId>>,
     /// Fonts embedded by [`Document::add_font`] (#138), by [`FontId`].
     ///
     /// [`FontId`]: crate::textdraw::FontId
@@ -422,6 +428,7 @@ impl Document {
             images: RefCell::default(),
             contents: RefCell::default(),
             placed_images: Vec::new(),
+            balanced: Vec::new(),
             fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
@@ -501,6 +508,7 @@ impl Document {
             images: RefCell::default(),
             contents: RefCell::default(),
             placed_images: Vec::new(),
+            balanced: Vec::new(),
             fonts: Vec::new(),
             crypt: None,
             stamp: next_stamp(),
@@ -534,6 +542,7 @@ impl Document {
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
         *self.contents.get_mut() = crate::render::ContentCache::default();
+        self.balanced.clear();
         self.stamp = next_stamp();
         &mut self.xref.trailer
     }
@@ -890,9 +899,11 @@ impl Document {
     /// Replace (or create) an object in the overlay without resetting caches.
     /// Only for populating a fresh document that has no populated caches yet.
     pub(crate) fn set_raw(&mut self, id: ObjId, obj: Object) {
+        self.balanced.clear();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
+        self.forget_sources(Some(id.num));
         self.overlay.insert(id.num, obj);
     }
 
@@ -907,6 +918,7 @@ impl Document {
             ));
         }
         self.next_num = num.saturating_add(1);
+        self.balanced.clear();
         self.overlay.insert(num, obj);
         Ok(ObjId::new(num, 0))
     }
@@ -921,10 +933,12 @@ impl Document {
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
         *self.contents.get_mut() = crate::render::ContentCache::default();
+        self.balanced.clear();
         self.stamp = next_stamp();
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
+        self.forget_sources(Some(id.num));
         self.overlay.insert(id.num, obj);
     }
 
@@ -939,6 +953,7 @@ impl Document {
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
         *self.contents.get_mut() = crate::render::ContentCache::default();
+        self.balanced.clear();
         self.stamp = next_stamp();
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
@@ -972,7 +987,9 @@ impl Document {
         self.icc.get_mut().clear();
         *self.images.get_mut() = crate::render::ImageCache::default();
         *self.contents.get_mut() = crate::render::ContentCache::default();
+        self.balanced.clear();
         self.stamp = next_stamp();
+        self.forget_sources(None);
         self.overlay = snap.0;
         self.next_num = snap.1;
     }

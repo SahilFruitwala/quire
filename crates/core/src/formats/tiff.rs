@@ -365,6 +365,10 @@ fn page(t: &Tiff, ifd: &Ifd, max: u64) -> Result<Image> {
             .saturating_mul(bps.div_ceil(8)),
         max,
     )?;
+    // A tile may be larger than its image, but not than the limit: it, not
+    // the image, sizes what is decoded. One column of `ch` rows.
+    let tile_row = u64::from(cw).saturating_mul(bits).div_ceil(8);
+    check_size(1, ch, tile_row, max)?;
     let row_bytes = row_of(w);
     let mut planes_buf: Vec<Vec<u8>> = (0..planes)
         .map(|_| vec![0u8; row_bytes.saturating_mul(hz)])
@@ -426,14 +430,16 @@ fn page(t: &Tiff, ifd: &Ifd, max: u64) -> Result<Image> {
                     }
                     5 => crate::filters::lzw(&src, true, want, 0)?,
                     7 => {
+                        // Before decoding: a JPEG makes 8 bits a sample, and
+                        // the tile's size was checked at `bps`.
+                        if bps != 8 {
+                            return Err(syntax("TIFF JPEG that is not 8-bit"));
+                        }
                         let data = with_tables(&src, tables);
                         let comps = if photo == 6 { 3 } else { per_px };
                         let px = crate::images::decode_jpeg(&data, cwz, rows_here.max(1), comps)
                             .or_else(|| crate::images::decode_jpeg(&data, cwz, chz, comps))
                             .ok_or_else(|| syntax("TIFF JPEG data"))?;
-                        if bps != 8 {
-                            return Err(syntax("TIFF JPEG that is not 8-bit"));
-                        }
                         if photo == 6 {
                             jpeg_out = 2;
                         }

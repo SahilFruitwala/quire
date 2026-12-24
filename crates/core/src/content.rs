@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
 use crate::font::{Font, GlyphBox};
-use crate::lexer::{Lexer, Token, is_delimiter, is_whitespace};
+use crate::lexer::{Lexer, Token, is_delimiter, is_regular, is_whitespace};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::pagetree::Page;
 use crate::writer::write_object;
@@ -186,6 +186,10 @@ struct OpStream<'a, 'd> {
     /// The inline image after operands left over before its `BI`.
     queued: Option<InlineImage>,
     done: bool,
+    /// Don't read the values of numbers: each operand that is one, outside
+    /// arrays and dictionaries, is `Null`. For a caller that only asks
+    /// which operators there are.
+    skim: bool,
     /// The operation [`OpStream::next_ref`] lends.
     cur: Op,
 }
@@ -198,6 +202,7 @@ impl<'a, 'd> OpStream<'a, 'd> {
             operands: Vec::new(),
             queued: None,
             done: false,
+            skim: false,
             cur: Op::new(b"", Vec::new()),
         }
     }
@@ -210,6 +215,10 @@ impl<'a, 'd> OpStream<'a, 'd> {
         }
         while !self.done {
             let start = self.lx.pos();
+            if self.skim && skip_number(&mut self.lx) {
+                self.operands.push(Object::Null);
+                continue;
+            }
             // Only strict diagnostics fail; ours never are. Stop safely.
             let Ok(tok) = self.lx.next_token(self.diag) else {
                 break;
@@ -300,6 +309,34 @@ impl OpSource for OpStream<'_, '_> {
 #[allow(clippy::drain_collect)]
 fn take_operands(operands: &mut Vec<Object>) -> Vec<Object> {
     operands.drain(..).collect()
+}
+
+/// Skip white space, and the next token if the lexer would read it as a
+/// number, saying whether it did.
+fn skip_number(lx: &mut Lexer<'_>) -> bool {
+    lx.skip_whitespace();
+    let rest = lx.data().get(lx.pos()..).unwrap_or_default();
+    // A token that starts like this is the run of regular characters.
+    let mut len = match rest.first() {
+        Some(b'+' | b'-') => 1,
+        Some(b'0'..=b'9' | b'.') => 0,
+        _ => return false,
+    };
+    let (mut digits, mut dots) = (false, 0_usize);
+    while let Some(&b) = rest.get(len) {
+        match b {
+            b'0'..=b'9' => digits = true,
+            b'.' => dots = dots.saturating_add(1),
+            b if is_regular(b) => return false,
+            _ => break,
+        }
+        len = len.saturating_add(1);
+    }
+    if !digits || dots > 1 {
+        return false;
+    }
+    lx.set_pos(lx.pos().saturating_add(len));
+    true
 }
 
 fn keyword_value(k: &[u8]) -> Option<Object> {
@@ -1143,47 +1180,133 @@ pub(crate) fn paints(op: &[u8]) -> bool {
 /// `q`/`Q` and `BMC`/`BDC`/`EMC` stay nested. Extra `Q`s and `EMC`s in
 /// `ops` are ignored, as readers do.
 pub fn closers(ops: &[Op]) -> Vec<Op> {
-    #[derive(PartialEq)]
-    enum Level {
-        Save,
-        Marked,
+    Open::of(ops).finish()
+}
+
+#[derive(PartialEq)]
+enum Level {
+    Save,
+    Marked,
+}
+
+/// What a content stream leaves open or changed, followed one operator at
+/// a time: what [`closers`] closes, and whether the graphics state ends as
+/// it began.
+#[derive(Default)]
+pub(crate) struct Open {
+    /// `q` levels and marked-content sequences, outermost first.
+    levels: Vec<Level>,
+    /// How many of `levels` are `q`s.
+    saves: usize,
+    in_text: bool,
+    path: bool,
+    /// An operator has been seen.
+    any: bool,
+    /// An operator that changes the state was outside every `q`.
+    changed: bool,
+    /// A `Q` had no `q` to end.
+    pub(crate) stray_q: bool,
+}
+
+impl Open {
+    /// The state after `ops`.
+    pub(crate) fn of(ops: &[Op]) -> Open {
+        let mut open = Open::default();
+        ops.iter().for_each(|op| open.step(op.operator()));
+        open
     }
-    let mut open: Vec<Level> = Vec::new();
-    let mut in_text = false;
-    let mut path = false;
-    // Remove the innermost `level` only: a `Q` doesn't end marked content
-    // opened inside its `q`, nor an `EMC` a `q` (content that interleaves
-    // them). None open is a stray closer.
-    let close = |open: &mut Vec<Level>, level: Level| {
-        if let Some(i) = open.iter().rposition(|l| *l == level) {
-            open.remove(i);
+
+    pub(crate) fn step(&mut self, operator: &[u8]) {
+        self.any = true;
+        match operator {
+            b"q" => {
+                self.levels.push(Level::Save);
+                self.saves = self.saves.saturating_add(1);
+            }
+            b"Q" => match self.saves.checked_sub(1) {
+                Some(n) => {
+                    self.saves = n;
+                    self.close(Level::Save);
+                }
+                None => self.stray_q = true,
+            },
+            b"BMC" | b"BDC" => self.levels.push(Level::Marked),
+            b"EMC" => self.close(Level::Marked),
+            b"MP" | b"DP" => {}
+            o => {
+                self.changed |= self.saves == 0;
+                match o {
+                    b"BT" => self.in_text = true,
+                    b"ET" => self.in_text = false,
+                    b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => {
+                        self.path = true;
+                    }
+                    o if paints(o) => self.path = false,
+                    _ => {}
+                }
+            }
         }
-    };
-    for op in ops {
-        match op.operator() {
-            b"q" => open.push(Level::Save),
-            b"Q" => close(&mut open, Level::Save),
-            b"BMC" | b"BDC" => open.push(Level::Marked),
-            b"EMC" => close(&mut open, Level::Marked),
-            b"BT" => in_text = true,
-            b"ET" => in_text = false,
-            b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => path = true,
-            o if paints(o) => path = false,
-            _ => {}
+    }
+
+    /// Remove the innermost `level` only: a `Q` doesn't end marked content
+    /// opened inside its `q`, nor an `EMC` a `q` (content that interleaves
+    /// them). None open is a stray closer.
+    fn close(&mut self, level: Level) {
+        if let Some(i) = self.levels.iter().rposition(|l| *l == level) {
+            self.levels.remove(i);
         }
     }
-    let mut out = Vec::with_capacity(open.len().saturating_add(2));
-    if path {
-        out.push(Op::new(b"n", vec![]));
+
+    /// The closers of what is open now; see [`closers`].
+    pub(crate) fn finish(&self) -> Vec<Op> {
+        let mut out = Vec::with_capacity(self.levels.len().saturating_add(2));
+        if self.path {
+            out.push(Op::new(b"n", vec![]));
+        }
+        if self.in_text {
+            out.push(Op::new(b"ET", vec![]));
+        }
+        out.extend(self.levels.iter().rev().map(|l| match l {
+            Level::Save => Op::new(b"Q", vec![]),
+            Level::Marked => Op::new(b"EMC", vec![]),
+        }));
+        out
     }
-    if in_text {
-        out.push(Op::new(b"ET", vec![]));
+
+    /// Whether the graphics state ends as it began: all that changes it is
+    /// inside `q … Q`, and nothing is left open. False for no operators.
+    pub(crate) fn leaves_initial_state(&self) -> bool {
+        self.any
+            && !self.changed
+            && !self.stray_q
+            && !self.path
+            && !self.in_text
+            && self.levels.is_empty()
     }
-    out.extend(open.iter().rev().map(|l| match l {
-        Level::Save => Op::new(b"Q", vec![]),
-        Level::Marked => Op::new(b"EMC", vec![]),
-    }));
-    out
+}
+
+/// The state before the last operator of `content`, which must be a `Q`
+/// with no operands: what a `Q` added after a page's content reads back as
+/// when the content ends cleanly. `None` when it doesn't. These are
+/// [`parse`]'s operations one at a time, with no list of them.
+pub(crate) fn open_before_q(content: &[u8]) -> Option<Open> {
+    let mut diag = Diagnostics::new(false, 0);
+    let mut stream = OpStream::new(content, &mut diag);
+    stream.skim = true;
+    let mut open = Open::default();
+    // One behind, so the last operator isn't followed.
+    let mut last: Option<(&[u8], bool)> = None;
+    while let Some(step) = stream.step() {
+        let next: (&[u8], bool) = match step {
+            Step::Operator(k) => (k, stream.operands.is_empty()),
+            Step::Inline(_) => (b"BI", false),
+        };
+        stream.operands.clear();
+        if let Some((operator, _)) = last.replace(next) {
+            open.step(operator);
+        }
+    }
+    matches!(last, Some((b"Q", true))).then_some(open)
 }
 
 // ---- pages -----------------------------------------------------------------
@@ -1601,6 +1724,12 @@ impl Walk<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )]
     use super::*;
 
     fn ops_of(src: &[u8]) -> Vec<Op> {
@@ -1875,6 +2004,228 @@ mod tests {
             if !ops.iter().any(|o| matches!(o, Op::InlineImage(_))) {
                 assert_eq!(again, ops, "{}", String::from_utf8_lossy(&src));
             }
+        }
+    }
+
+    /// `closers` and `leaves_initial_state` as they were before the scan,
+    /// kept as the reference.
+    fn old_closers(ops: &[Op]) -> Vec<Op> {
+        let mut open: Vec<bool> = Vec::new();
+        let (mut in_text, mut path) = (false, false);
+        let close = |open: &mut Vec<bool>, save: bool| {
+            if let Some(i) = open.iter().rposition(|l| *l == save) {
+                open.remove(i);
+            }
+        };
+        for op in ops {
+            match op.operator() {
+                b"q" => open.push(true),
+                b"Q" => close(&mut open, true),
+                b"BMC" | b"BDC" => open.push(false),
+                b"EMC" => close(&mut open, false),
+                b"BT" => in_text = true,
+                b"ET" => in_text = false,
+                b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => path = true,
+                o if paints(o) => path = false,
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        if path {
+            out.push(Op::new(b"n", vec![]));
+        }
+        if in_text {
+            out.push(Op::new(b"ET", vec![]));
+        }
+        out.extend(
+            open.iter()
+                .rev()
+                .map(|save| Op::new(if *save { b"Q" } else { b"EMC" }, vec![])),
+        );
+        out
+    }
+
+    fn old_leaves_initial_state(ops: &[Op]) -> bool {
+        let mut depth = 0_usize;
+        for op in ops {
+            match op.operator() {
+                b"q" => depth += 1,
+                b"Q" => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => return false,
+                },
+                b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
+                _ if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        !ops.is_empty() && old_closers(ops).is_empty()
+    }
+
+    fn has_stray_q(ops: &[Op]) -> bool {
+        let mut depth = 0_usize;
+        ops.iter().any(|op| match op.operator() {
+            b"q" => {
+                depth += 1;
+                false
+            }
+            b"Q" => depth.checked_sub(1).map(|d| depth = d).is_none(),
+            _ => false,
+        })
+    }
+
+    /// The scan of `body` says what parsing it into a list says, and a
+    /// stream that skims numbers has the list's operations.
+    fn check_scan(body: &[u8]) {
+        let show = String::from_utf8_lossy(body);
+        let mut content = body.to_vec();
+        content.extend_from_slice(b"\nQ");
+        let mut ops = parse(&content);
+
+        let mut diag = Diagnostics::new(false, 0);
+        let mut s = OpStream::new(&content, &mut diag);
+        s.skim = true;
+        let mut skimmed = Vec::new();
+        while let Some(op) = s.next_owned() {
+            skimmed.push(op);
+        }
+        let mut blanked = ops.clone();
+        for op in &mut blanked {
+            if let Op::Op { operands, .. } = op {
+                for o in operands {
+                    if matches!(o, Object::Integer(_) | Object::Real(_)) {
+                        *o = Object::Null;
+                    }
+                }
+            }
+        }
+        assert_eq!(skimmed, blanked, "{show}");
+
+        let clean = ops
+            .pop_if(|op| op.operator() == b"Q" && op.operands().is_empty())
+            .is_some();
+        let open = open_before_q(&content);
+        assert_eq!(open.is_some(), clean, "{show}");
+        if let Some(open) = open {
+            assert_eq!(open.finish(), old_closers(&ops), "{show}");
+            assert_eq!(
+                open.leaves_initial_state(),
+                old_leaves_initial_state(&ops),
+                "{show}"
+            );
+            assert_eq!(open.stray_q, has_stray_q(&ops), "{show}");
+        }
+        assert_eq!(closers(&ops), old_closers(&ops), "{show}");
+    }
+
+    #[test]
+    fn the_scan_agrees_with_the_parsed_list() {
+        // The closers' and the drawing tests' contents, and number-like
+        // words.
+        let snippets: &[&[u8]] = &[
+            b"",
+            b"q Q /P BMC EMC BT ET",
+            b"q /OC /a BDC q BT",
+            b"q /P BMC Q",
+            b"/P BMC q EMC",
+            b"Q EMC q",
+            b"0 0 m",
+            b"0 0 1 1 2 2 c",
+            b"0 0 1 1 re W*",
+            b"/P BMC q BT 0 0 m",
+            b"q 0 0 1 1 re W* n Q",
+            b"0 0 1 rg 0 0 40 40 re f",
+            b"q 0.5 0 0 0.5 0 0 cm 0 0 1 rg 0 0 40 40 re f Q",
+            b"q Q 0.5 0 0 0.5 0 0 cm",
+            b"Q q Q",
+            b"Q 0.5 0 0 0.5 0 0 cm",
+            b"q BT Q",
+            b"/OC /X BDC q Q",
+            b"q Q MP /P DP",
+            b"0 0 1 rg (abc",
+            b"q Q (abc",
+            b"0 0 1 rg <41",
+            b"0 0 1 rg [1 2",
+            b"<< /A 1",
+            b"BI /W 1 /H 1 /CS /G /BPC 8 ID x",
+            b"q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q",
+            b"q 1 2 BI /W 1 /H 1 /CS /G /BPC 8 ID x\nEI Q",
+            b"BI /F /AHx ID 00> EI",
+            b"0.5 0 0 0.5 0 0 cm 5 5",
+            b"5",
+            b"(a string) Tj",
+            b"q Q (a string)",
+            b"q Q % comment",
+            b"+1 -2 .5 4. -.002 99999999999999999999 q Q",
+            b". q",
+            b"- + +. -. 1.2.3 1-2 +-1 4e5 1,5 0x1F .e",
+            b"1(2)3<4>5[6]7/8{9}0>>1]2)3%4\n5\x006\x0c7\r8\t9 Q",
+            b"q Q 1",
+            b"q Q -",
+            b"q Q true",
+            b"q Q ]",
+            b"1.5q Q.5 Q",
+        ];
+        for body in snippets {
+            // Whole, cut at every byte, and two joined.
+            for n in 0..=body.len() {
+                check_scan(&body[..n]);
+            }
+            for other in snippets {
+                check_scan(&[body, &b"\n"[..], other].concat());
+            }
+        }
+        // The pages of the generated corpus, whole, cut and altered.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/corpus/generated");
+        let mut pages = 0;
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut random = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let data = std::fs::read(entry.unwrap().path()).unwrap();
+            let Ok(doc) = Document::open(data, Default::default()) else {
+                continue;
+            };
+            let Ok(list) = doc.pages() else { continue };
+            for page in list.iter().take(5) {
+                let Ok(content) = doc.page_content(page) else {
+                    continue;
+                };
+                pages += 1;
+                check_scan(&content);
+                if content.is_empty() {
+                    continue;
+                }
+                for _ in 0..50 {
+                    let mut altered = content.clone();
+                    for _ in 0..=random(3) {
+                        let at = random(altered.len());
+                        altered[at] = b"()<>[]/%Q q.-+1BI \n\xff"[random(20)];
+                    }
+                    altered.truncate(random(altered.len() + 1));
+                    check_scan(&altered);
+                }
+            }
+        }
+        assert!(pages > 10, "{pages}");
+        // Token soup.
+        let alphabet: &[&[u8]] = &[
+            b"q", b"Q", b"BT", b"ET", b"BMC", b"EMC", b"BDC", b"MP", b"m", b"re", b"W", b"n", b"f",
+            b"cm", b"BI", b"ID", b"EI", b"1", b"-2.5", b".", b"+.5", b"4.", b"1.2.3", b"-", b"/N",
+            b"(s)", b"(", b")", b"<0a>", b"<", b">", b"[", b"]", b"<<", b">>", b"true", b"null",
+            b"%c\n", b"{", b"\xff",
+        ];
+        for _ in 0..20_000 {
+            let mut body = Vec::new();
+            for _ in 0..random(30) {
+                body.extend_from_slice(alphabet[random(alphabet.len())]);
+                body.extend_from_slice([&b" "[..], b"\n", b""][random(3)]);
+            }
+            check_scan(&body);
         }
     }
 }
