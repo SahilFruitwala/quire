@@ -1044,7 +1044,6 @@ impl Document {
             self.write_font(id)?;
         }
         self.append_page_ops(page, ops, res, balanced)?;
-        self.keep_page_tree(tree, index);
         Ok(layout)
     }
 }

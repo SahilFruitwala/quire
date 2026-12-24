@@ -8,11 +8,13 @@
 //! target keeps its original bytes (a named destination stays named).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fill::{decode_text, text_string};
 use crate::object::{Dict, Name, ObjId, Object, PdfString};
+use crate::pagetree::PageTree;
 
 /// Most outline items read.
 const MAX_ITEMS: usize = 1_000_000;
@@ -124,27 +126,46 @@ struct Raw {
     parent: Option<usize>,
 }
 
+/// See [`Reader::page_index`].
+const FEW_LOOKS: usize = 8;
+
 /// Reading context: page ids to indexes, named destinations on demand.
 pub(crate) struct Reader<'a> {
     doc: &'a Document,
+    tree: Option<Arc<PageTree>>,
+    /// Pages looked up by id so far.
+    looks: usize,
+    /// The index of each page, once there were [`FEW_LOOKS`].
     pages: BTreeMap<ObjId, usize>,
-    page_count: usize,
     names: Option<BTreeMap<Vec<u8>, Vec<Object>>>,
 }
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        let ids = doc.page_ids();
-        // `extend`, not `collect`: collecting sorts, and a standard sort is
-        // several KB of WASM per element type (D101).
-        let mut pages = BTreeMap::new();
-        pages.extend(ids.iter().enumerate().map(|(i, id)| (*id, i)));
         Reader {
             doc,
-            page_count: ids.len(),
-            pages,
+            tree: doc.page_tree().ok(),
+            looks: 0,
+            pages: BTreeMap::new(),
             names: None,
         }
+    }
+
+    /// The index of page `id`: the first few are looked for in the list, so
+    /// reading one page's links takes no index of all pages (D254).
+    fn page_index(&mut self, id: ObjId) -> Option<usize> {
+        let pages = &self.tree.as_ref()?.pages;
+        if self.looks < FEW_LOOKS {
+            self.looks = self.looks.saturating_add(1);
+            return pages.iter().position(|p| p.id == id);
+        }
+        if self.pages.is_empty() {
+            // `extend`, not `collect`: collecting sorts, and a standard sort
+            // is several KB of WASM per element type (D101).
+            self.pages
+                .extend(pages.iter().enumerate().map(|(i, p)| (p.id, i)));
+        }
+        self.pages.get(&id).copied()
     }
 
     fn named(&mut self, key: &[u8]) -> Option<Vec<Object>> {
@@ -182,9 +203,12 @@ impl<'a> Reader<'a> {
             return OutlineTarget::Other;
         };
         let page = match arr.first() {
-            Some(Object::Ref(id)) => self.pages.get(id).copied(),
+            Some(Object::Ref(id)) => self.page_index(*id),
             // A page number (wkhtmltopdf, D56): viewers read it as an index.
-            Some(Object::Integer(n)) => usize::try_from(*n).ok().filter(|n| *n < self.page_count),
+            Some(Object::Integer(n)) => {
+                let count = self.tree.as_ref().map_or(0, |t| t.pages.len());
+                usize::try_from(*n).ok().filter(|n| *n < count)
+            }
             _ => None,
         };
         let Some(page) = page else {

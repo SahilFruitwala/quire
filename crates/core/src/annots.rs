@@ -5,8 +5,6 @@
 //! lower-left of the media box, before `/Rotate`). Appearances are drawn
 //! in page coordinates: `/BBox` equals `/Rect` and there is no `/Matrix`.
 
-use std::sync::Arc;
-
 use crate::annot_ext as ext;
 use crate::attachments::AttachOptions;
 use crate::content::{Rect, concat};
@@ -14,7 +12,6 @@ use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fill::{fmt, glyph_width, lit, text_string, win_ansi};
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
-use crate::pagetree::PageTree;
 use crate::stamp::{ImageFit, orientation};
 
 /// Most points in one annotation (ink strokes, polygons, quads × 4).
@@ -413,25 +410,18 @@ impl Document {
             annot.kind,
             AnnotKind::Popup { .. } | AnnotKind::Reply { .. }
         ) {
-            return self.add_linked(tree, page, pg, annot);
+            return self.add_linked(page, pg, annot);
         }
         let d = self.build_annotation(pg, annot)?;
         let id = self.add(Object::Dict(d))?;
-        let (_, mut annots) = self.annots_after(&tree, page, &[])?;
+        let (_, mut annots) = self.page_annots(page)?;
         annots.push(Object::Ref(id));
-        let array = self.set_annots(pg, annots)?;
-        self.keep_page_tree_after(tree, page, &[array]);
+        self.set_annots(pg, annots)?;
         Ok(id)
     }
 
     /// A pop-up or a reply to an annotation on page `page`, linked to it.
-    fn add_linked(
-        &mut self,
-        tree: Arc<PageTree>,
-        page: usize,
-        pg: ObjId,
-        annot: &Annotation,
-    ) -> Result<ObjId> {
+    fn add_linked(&mut self, page: usize, pg: ObjId, annot: &Annotation) -> Result<ObjId> {
         if !finite(annot) {
             return Err(invalid("annotation numbers must be finite"));
         }
@@ -488,11 +478,9 @@ impl Document {
             parent.insert(Name::from("Popup"), Object::Ref(id));
             self.set(pr, Object::Dict(parent));
         }
-        let linked = popup.then_some(pr);
-        let (_, mut annots) = self.annots_after(&tree, page, &[linked])?;
+        let (_, mut annots) = self.page_annots(page)?;
         annots.push(Object::Ref(id));
-        let array = self.set_annots(pg, annots)?;
-        self.keep_page_tree_after(tree, page, &[linked, array]);
+        self.set_annots(pg, annots)?;
         Ok(id)
     }
 

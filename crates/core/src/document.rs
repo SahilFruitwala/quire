@@ -85,9 +85,9 @@ pub struct Document {
     op_depth: Cell<u32>,
     overlay: BTreeMap<u32, Object>,
     next_num: u32,
-    /// Page tree, built on first use; cleared by every mutation. A draw
-    /// puts it back with its page updated (D249).
-    pub(crate) page_tree: OnceCell<Arc<PageTree>>,
+    /// Page tree, built on first use, and kept across the edits that leave
+    /// it as a walk would give it, its changed pages aside (D254).
+    pub(crate) page_tree: RefCell<crate::pagetree::KeptTree>,
     /// Structure-tree index for merge (D139), built on the second merge; cleared
     /// with the page tree on every mutation.
     pub(crate) struct_index: OnceCell<Arc<crate::merge::structure::Index>>,
@@ -416,7 +416,7 @@ impl Document {
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num,
-            page_tree: OnceCell::new(),
+            page_tree: RefCell::default(),
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
@@ -496,7 +496,7 @@ impl Document {
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num: 3,
-            page_tree: OnceCell::new(),
+            page_tree: RefCell::default(),
             struct_index: OnceCell::new(),
             struct_merged: Cell::new(false),
             to_unicode: RefCell::default(),
@@ -534,7 +534,7 @@ impl Document {
 
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
-        self.page_tree = OnceCell::new();
+        self.page_tree = RefCell::default();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -943,7 +943,7 @@ impl Document {
 
     /// Replace (or create) an object in the overlay.
     pub fn set(&mut self, id: ObjId, obj: Object) {
-        self.page_tree = OnceCell::new();
+        self.tree_before_set(id, &obj);
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -963,7 +963,8 @@ impl Document {
     /// Add a new object; its number follows trailer `/Size` and every
     /// existing number. Generation is 0.
     pub fn add(&mut self, obj: Object) -> Result<ObjId> {
-        self.page_tree = OnceCell::new();
+        // No object of a sound tree is missing, so a new one is not in it.
+        self.page_tree.get_mut().keep_if_sound();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -997,7 +998,7 @@ impl Document {
     }
 
     pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
-        self.page_tree = OnceCell::new();
+        self.page_tree = RefCell::default();
         self.struct_index = OnceCell::new();
         self.to_unicode.get_mut().clear();
         self.walk_fonts.get_mut().clear();
@@ -1339,11 +1340,12 @@ impl Document {
     }
 
     pub fn page_tree(&self) -> Result<Arc<PageTree>> {
-        if let Some(t) = self.page_tree.get() {
-            return Ok(Arc::clone(t));
+        if let Some(t) = self.kept_page_tree() {
+            return Ok(t);
         }
         let t = Arc::new(self.walk_page_tree()?);
-        Ok(Arc::clone(self.page_tree.get_or_init(|| t)))
+        *self.page_tree.borrow_mut() = crate::pagetree::KeptTree::new(&t);
+        Ok(t)
     }
 }
 

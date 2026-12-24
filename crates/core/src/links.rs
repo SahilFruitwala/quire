@@ -9,7 +9,6 @@ use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Name, ObjId, Object, PdfString};
 use crate::outline::{OutlineTarget, Reader, View, check_target, write_target};
-use crate::pagetree::PageTree;
 
 /// A link annotation on a page.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,25 +36,6 @@ impl Document {
     #[inline(never)]
     pub(crate) fn page_annots(&self, page: usize) -> Result<(ObjId, Vec<Object>)> {
         let tree = self.page_tree()?;
-        self.annots_in(&tree, page)
-    }
-
-    /// [`Document::page_annots`] after a call added objects and set `wrote`:
-    /// from `tree`, walked before, unless a walk might now differ.
-    pub(crate) fn annots_after(
-        &self,
-        tree: &PageTree,
-        page: usize,
-        wrote: &[Option<ObjId>],
-    ) -> Result<(ObjId, Vec<Object>)> {
-        if self.still_walks(tree, wrote) {
-            self.annots_in(tree, page)
-        } else {
-            self.page_annots(page)
-        }
-    }
-
-    fn annots_in(&self, tree: &PageTree, page: usize) -> Result<(ObjId, Vec<Object>)> {
         let pg = tree
             .pages
             .get(page)
@@ -141,10 +121,9 @@ impl Document {
         }
         write_target(&mut d, target, &|i| tree.pages.get(i).map(|p| p.id))?;
         let id = self.add(Object::Dict(d))?;
-        let (_, mut annots) = self.annots_after(&tree, page, &[])?;
+        let (_, mut annots) = self.page_annots(page)?;
         annots.push(Object::Ref(id));
-        let array = self.set_annots(pg, annots)?;
-        self.keep_page_tree_after(tree, page, &[array]);
+        self.set_annots(pg, annots)?;
         Ok(id)
     }
 
@@ -163,9 +142,8 @@ impl Document {
     }
 
     /// Write a page's `/Annots`. An indirect array is rewritten in place,
-    /// so other references to it stay valid; that object is returned, and
-    /// `None` when the page's dictionary was written instead.
-    pub(crate) fn set_annots(&mut self, page: ObjId, annots: Vec<Object>) -> Result<Option<ObjId>> {
+    /// so other references to it stay valid.
+    pub(crate) fn set_annots(&mut self, page: ObjId, annots: Vec<Object>) -> Result<()> {
         let Some(mut pd) = self.get(page)?.as_dict().cloned() else {
             return Err(invalid("page object is not a dictionary"));
         };
@@ -173,7 +151,6 @@ impl Document {
             Some(Object::Ref(r)) if matches!(self.get(*r), Ok(Object::Array(_))) => {
                 let r = *r;
                 self.set(r, Object::Array(annots));
-                return Ok(Some(r));
             }
             _ => {
                 if annots.is_empty() {
@@ -184,7 +161,7 @@ impl Document {
                 self.set(page, Object::Dict(pd));
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// The page (0-based) and view of the named destination `name`, from
