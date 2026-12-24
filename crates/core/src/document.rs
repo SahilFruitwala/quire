@@ -696,8 +696,17 @@ impl Document {
 
     /// Follow references from `obj` until a direct object is reached.
     pub fn resolve<'a>(&'a self, obj: &'a Object) -> Result<&'a Object> {
+        self.resolve_via(obj, &mut BTreeSet::new())
+    }
+
+    /// [`Document::resolve`], noting in `seen` (empty) each reference it
+    /// follows.
+    pub(crate) fn resolve_via<'a>(
+        &'a self,
+        obj: &'a Object,
+        seen: &mut BTreeSet<ObjId>,
+    ) -> Result<&'a Object> {
         let mut cur = obj;
-        let mut seen = BTreeSet::new();
         while let Object::Ref(id) = cur {
             if !seen.insert(*id) {
                 return Err(Error::new(ErrorKind::Syntax, "reference chain loops")

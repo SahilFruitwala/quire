@@ -44,6 +44,18 @@ pub struct PageTree {
     /// The walk met nothing doubtful, so nothing a draw writes can change
     /// another walk beyond its page's entry (D249).
     pub(crate) sound: bool,
+    /// The numbers of `nodes`, ascending.
+    numbers: Vec<u32>,
+    /// The objects each indirect `/Kids` went through (D251).
+    kids_via: Vec<u32>,
+}
+
+impl PageTree {
+    /// Whether the walk read object `num` as a node, a page or a `/Kids`.
+    /// By number, as objects are looked up.
+    pub(crate) fn reads(&self, num: u32) -> bool {
+        self.numbers.binary_search(&num).is_ok() || self.kids_via.contains(&num)
+    }
 }
 
 /// Fill in the attributes `page` lacks from `from`.
@@ -204,8 +216,11 @@ impl Document {
                 if !self.fonts.is_empty() && matches!(dict.get(b"Kids"), Some(Object::Ref(_))) {
                     tree.sound = false;
                 }
-                let kids = match self.get_key(dict, b"Kids")? {
-                    Object::Array(a) => a.as_slice(),
+                let mut via = BTreeSet::new();
+                let kids = dict.get(b"Kids").map(|k| self.resolve_via(k, &mut via));
+                tree.kids_via.extend(via.iter().map(|id| id.num));
+                let kids = match kids.transpose()? {
+                    Some(Object::Array(a)) => a.as_slice(),
                     _ => {
                         tree.sound = false;
                         self.warn(Warning::about(
@@ -243,12 +258,13 @@ impl Document {
                 tree.sound = false;
             }
             last = Some(id.num);
+            tree.numbers.push(id.num);
         }
         Ok(tree)
     }
 
-    /// Cache `tree` again after a draw on page `index`, which changed only
-    /// that page's dictionary as a walk sees it, so the next draw needn't
+    /// Cache `tree` again after a call on page `index`, which changed at
+    /// most that page's entry as a walk sees it, so the next call needn't
     /// walk (D249). A tree that isn't sound is left to be walked again.
     pub(crate) fn keep_page_tree(&mut self, mut tree: Arc<PageTree>, index: usize) {
         // `get_mut` fails while the cache or a caller still shares the tree.
@@ -258,13 +274,42 @@ impl Document {
         let Some(page) = t.pages.get_mut(index) else {
             return;
         };
-        let Ok(Some(own)) = self.get(page.id).map(Object::as_dict) else {
-            return;
-        };
-        let mut dict = own.clone();
-        inherit(&mut dict, &page.dict);
-        page.dict = dict;
+        // An entry whose object was never written is as walked; reading it
+        // again could repeat a warning.
+        if self.overlay().contains_key(&page.id.num) {
+            let Ok(Some(own)) = self.get(page.id).map(Object::as_dict) else {
+                return;
+            };
+            let mut dict = own.clone();
+            inherit(&mut dict, &page.dict);
+            page.dict = dict;
+        }
         self.page_tree = OnceCell::from(tree);
+    }
+
+    /// Whether `tree`, walked before a call that added objects, wrote a
+    /// page's `/Annots` in its dictionary and set the objects `wrote`, still
+    /// has what a walk gives, its page's entry aside: it is sound, and none
+    /// of `wrote` is the catalog or an object the walk read (D251).
+    pub(crate) fn still_walks(&self, tree: &PageTree, wrote: &[Option<ObjId>]) -> bool {
+        let catalog = self.xref().root().map(|r| r.num);
+        tree.sound
+            && wrote
+                .iter()
+                .flatten()
+                .all(|id| Some(id.num) != catalog && !tree.reads(id.num))
+    }
+
+    /// [`Document::keep_page_tree`] after a call that also set `wrote`.
+    pub(crate) fn keep_page_tree_after(
+        &mut self,
+        tree: Arc<PageTree>,
+        index: usize,
+        wrote: &[Option<ObjId>],
+    ) {
+        if self.still_walks(&tree, wrote) {
+            self.keep_page_tree(tree, index);
+        }
     }
 }
 
@@ -679,7 +724,7 @@ mod tests {
     }
 }
 
-/// The tree draws keep (D249).
+/// The tree draws keep (D249), and annotation, link and field calls (D251).
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -690,10 +735,14 @@ mod kept_tests {
     use std::cell::Cell;
 
     use super::PageTree;
+    use crate::annots::{AnnotKind, Annotation};
     use crate::content::Rect;
     use crate::document::{Document, OpenOptions};
     use crate::draw::{DrawMode, Drawing, FillRule};
+    use crate::fields::{NewField, NewFieldKind};
+    use crate::limits::Limits;
     use crate::object::{Dict, Name, ObjId, Object};
+    use crate::outline::{OutlineTarget, View};
     use crate::stamp::{ImageStamp, StampMode};
     use crate::textdraw::{DrawFont, DrawTextOptions, FontId};
     use crate::writer::SaveOptions;
@@ -709,6 +758,10 @@ mod kept_tests {
 
     /// A file of the objects `objs`, numbered from 1; the first is the catalog.
     fn open(objs: &[&str]) -> Document {
+        open_limited(objs, Limits::default())
+    }
+
+    fn open_limited(objs: &[&str], limits: Limits) -> Document {
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offs = Vec::new();
         for (i, o) in objs.iter().enumerate() {
@@ -723,7 +776,11 @@ mod kept_tests {
         out.extend(
             format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
-        Document::open(out, OpenOptions::default()).unwrap()
+        let opts = OpenOptions {
+            limits,
+            ..OpenOptions::default()
+        };
+        Document::open(out, opts).unwrap()
     }
 
     /// Three pages in a nested tree that inherit, override and share; `kids`
@@ -808,10 +865,23 @@ mod kept_tests {
                 t.recovered,
                 t.branches.clone(),
                 t.sound,
+                t.numbers.clone(),
+                t.kids_via.clone(),
             )
         };
-        let cached = doc.page_tree().unwrap();
-        assert_eq!(fields(&cached), fields(&doc.walk_page_tree().unwrap()));
+        let cached = doc.page_tree().map(|t| fields(&t));
+        let walked = doc.walk_page_tree().map(|t| fields(&t));
+        assert_eq!(
+            cached.map_err(|e| e.to_string()),
+            walked.map_err(|e| e.to_string())
+        );
+    }
+
+    /// Walks the next look at the tree takes: 0 when it was kept.
+    fn walks_to_look(doc: &Document) -> usize {
+        let start = walks();
+        let _ = doc.page_tree();
+        walks() - start
     }
 
     #[test]
@@ -957,5 +1027,551 @@ mod kept_tests {
             draw(&mut doc, 1, 3, None).unwrap();
             check(&doc);
         }
+    }
+
+    /// Annotation, link and field calls; see `call`.
+    const CALLS: [&str; 15] = [
+        "square",
+        "highlight",
+        "free text",
+        "note",
+        "pop-up",
+        "reply",
+        "update",
+        "set text",
+        "delete annotation",
+        "page link",
+        "uri link",
+        "delete link",
+        "text field",
+        "check box",
+        "radio group",
+    ];
+
+    /// Call `which` on `page`; `n` names a new field. With `forget`, the
+    /// tree is cleared before the call itself.
+    fn call(
+        doc: &mut Document,
+        page: usize,
+        which: usize,
+        n: usize,
+        forget: bool,
+    ) -> Result<String, String> {
+        let r = [10.0, 10.0, 60.0, 40.0];
+        let quad = [(10.0, 30.0), (60.0, 30.0), (10.0, 20.0), (60.0, 20.0)];
+        let listed = doc.annotations(page).unwrap_or_default();
+        let first = listed.first().cloned();
+        let id = first.as_ref().map_or(ObjId::new(999, 0), |a| a.id);
+        let last = listed.last().map_or(ObjId::new(999, 0), |a| a.id);
+        let link = listed
+            .iter()
+            .find(|a| a.subtype == "Link")
+            .map_or(last, |a| a.id);
+        if forget {
+            doc.trailer_mut();
+        }
+        let add = |doc: &mut Document, kind| {
+            let mut a = Annotation::new(kind);
+            a.contents = Some(format!("c{n}"));
+            doc.add_annotation(page, &a).map(|id| format!("{id:?}"))
+        };
+        let field = |doc: &mut Document, kind| {
+            let f = NewField::new(&format!("f{n}"), kind, Rect::new(10.0, 50.0, 60.0, 70.0));
+            doc.add_field(page, &f).map(|id| format!("{id:?}"))
+        };
+        let done = |()| "done".to_string();
+        match CALLS[which] {
+            "square" => add(doc, AnnotKind::Square(r)),
+            "highlight" => add(doc, AnnotKind::Highlight(vec![quad])),
+            "free text" => add(
+                doc,
+                AnnotKind::FreeText {
+                    rect: r,
+                    text: "hi".into(),
+                    size: 9.0,
+                },
+            ),
+            "note" => add(doc, AnnotKind::Note((5.0, 5.0))),
+            "pop-up" => add(
+                doc,
+                AnnotKind::Popup {
+                    parent: id,
+                    rect: r,
+                    open: true,
+                },
+            ),
+            "reply" => add(
+                doc,
+                AnnotKind::Reply {
+                    to: id,
+                    group: false,
+                },
+            ),
+            "update" => {
+                let mut a = first
+                    .and_then(|a| a.annotation)
+                    .unwrap_or_else(|| Annotation::new(AnnotKind::Square(r)));
+                a.contents = Some(format!("u{n}"));
+                doc.update_annotation(page, id, &a).map(done)
+            }
+            "set text" => doc
+                .set_annotation_text(page, id, Some("t"), Some("me"), None)
+                .map(done),
+            "delete annotation" => doc.delete_annotation(page, last).map(done),
+            "page link" => {
+                let to = OutlineTarget::Page {
+                    page: 1,
+                    view: View::Fit,
+                };
+                doc.add_link(page, r, &to).map(|id| format!("{id:?}"))
+            }
+            "uri link" => doc
+                .add_link(page, r, &OutlineTarget::Uri("https://example.com".into()))
+                .map(|id| format!("{id:?}")),
+            "delete link" => doc.delete_link(page, link).map(done),
+            "text field" => field(
+                doc,
+                NewFieldKind::Text {
+                    value: "v".into(),
+                    multiline: false,
+                    password: false,
+                    max_len: None,
+                    comb: false,
+                },
+            ),
+            "check box" => field(doc, NewFieldKind::Checkbox { checked: true }),
+            _ => field(
+                doc,
+                NewFieldKind::Radio {
+                    options: vec![
+                        ("a".into(), Rect::new(10.0, 80.0, 20.0, 90.0)),
+                        ("b".into(), Rect::new(30.0, 80.0, 40.0, 90.0)),
+                    ],
+                    selected: Some("b".into()),
+                },
+            ),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// `pages` pages under two nodes, `extra` in the first.
+    fn many(pages: usize, extra: &str) -> Vec<String> {
+        let refs = |r: std::ops::Range<usize>| -> String {
+            r.map(|i| format!("{} 0 R ", i + 5)).collect()
+        };
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /MediaBox [0 0 200 100] >>".to_string(),
+            format!(
+                "<< /Type /Pages /Parent 2 0 R /Kids [{}] /Rotate 90 >>",
+                refs(0..pages / 2)
+            ),
+            format!(
+                "<< /Type /Pages /Parent 2 0 R /Kids [{}] >>",
+                refs(pages / 2..pages)
+            ),
+        ];
+        for i in 0..pages {
+            let node = if i < pages / 2 { 3 } else { 4 };
+            let extra = if i == 0 { extra } else { "" };
+            objs.push(format!("<< /Type /Page /Parent {node} 0 R {extra} >>"));
+        }
+        objs
+    }
+
+    fn strs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn annotation_calls_walk_the_tree_once() {
+        let objs = many(20, "");
+        let mut doc = open(&strs(&objs));
+        let start = walks();
+        for (which, name) in CALLS.iter().enumerate() {
+            for page in 0..20 {
+                call(&mut doc, page, which, which * 20 + page, false)
+                    .unwrap_or_else(|e| panic!("{name} on {page}: {e}"));
+            }
+        }
+        assert_eq!(walks() - start, 1);
+    }
+
+    #[test]
+    fn the_tree_kept_by_annotation_calls_is_what_a_walk_gives() {
+        // The nested tree, its inner /Kids direct or not, with an indirect
+        // /Annots that two pages share.
+        for kids in ["[5 0 R 6 0 R]", "8 0 R"] {
+            let inner = format!("<< /Type /Pages /Parent 2 0 R /Kids {kids} /Rotate 90 >>");
+            let objs = [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /MediaBox [0 0 300 200] >>",
+                &inner,
+                "<< /Type /Page /Parent 2 0 R /Rotate 180 /Annots 7 0 R >>",
+                "<< /Type /Page /Parent 3 0 R /Annots 7 0 R >>",
+                "<< /Type /Page /Parent 3 0 R /Resources << >> /Annots [] >>",
+                "[]",
+                "[5 0 R 6 0 R]",
+            ];
+            let (mut doc, mut plain) = (open(&objs), open(&objs));
+            for i in 0..3 * CALLS.len() {
+                let (page, which) = (i % 3, i / 3);
+                let got = call(&mut doc, page, which, i, false);
+                assert_eq!(walks_to_look(&doc), 0, "not kept: {kids} call {i}");
+                check(&doc);
+                assert_eq!(
+                    got,
+                    call(&mut plain, page, which, i, true),
+                    "{kids} call {i}"
+                );
+                // The shared array is changed in place for both pages, until
+                // a field gives its page an array of its own.
+                if CALLS[which] == "delete link" {
+                    assert_eq!(doc.annotations(0).unwrap(), doc.annotations(2).unwrap());
+                    assert!(!doc.annotations(0).unwrap().is_empty());
+                }
+            }
+            assert!(save(&doc) == save(&plain), "{kids}");
+        }
+    }
+
+    /// Calls on `objs` give what they give when each walks the tree, and
+    /// leave the cache as a walk would: every call first, then all on each
+    /// of two pages.
+    fn calls_as_walking(objs: &[&str]) {
+        let all: Vec<usize> = (0..2 * CALLS.len()).collect();
+        let one = |first| {
+            std::iter::once(first)
+                .chain(all.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        for first in 0..2 * CALLS.len() {
+            let (mut doc, mut plain) = (open(objs), open(objs));
+            for (n, i) in one(first).into_iter().enumerate() {
+                let (page, which) = (i % 2, i / 2);
+                let what = format!("{objs:?}: {} on {page}, first {first}", CALLS[which]);
+                let got = call(&mut doc, page, which, n, false);
+                assert_eq!(got, call(&mut plain, page, which, n, true), "{what}");
+                check(&doc);
+                plain.trailer_mut();
+                assert_eq!(
+                    doc.pages().map_err(|e| e.to_string()),
+                    plain.pages().map_err(|e| e.to_string()),
+                    "{what}"
+                );
+            }
+            let saved = |d: &Document| d.save(&SaveOptions::default()).map_err(|e| e.to_string());
+            assert!(saved(&doc) == saved(&plain), "{objs:?}, first {first}");
+        }
+    }
+
+    /// Whether call `which` on `page` of `objs` leaves the tree cached.
+    fn kept_after(objs: &[&str], page: usize, which: &str) -> bool {
+        let mut doc = open(objs);
+        let which = CALLS.iter().position(|c| *c == which).unwrap();
+        call(&mut doc, page, which, 0, false).unwrap();
+        walks_to_look(&doc) == 0
+    }
+
+    const SQUARE: &str = "/Subtype /Square /Rect [1 1 9 9]";
+
+    fn leaf(extra: &str) -> String {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {extra} >>")
+    }
+
+    #[test]
+    fn an_annotation_that_the_tree_holds() {
+        let two = node("[3 0 R 4 0 R]");
+        let other = leaf(SQUARE);
+        // The annotation is the other page, also under another generation.
+        for annots in ["/Annots [4 0 R]", "/Annots [4 1 R]"] {
+            let objs = [CATALOG, &two, &leaf(annots), &other];
+            calls_as_walking(&objs);
+            for which in ["update", "set text", "pop-up"] {
+                assert!(!kept_after(&objs, 0, which), "{annots} {which}");
+            }
+            // A reply only reads it.
+            assert!(kept_after(&objs, 0, "reply"), "{annots}");
+        }
+        // It is its own page, the page with /Annots.
+        let own = leaf(&format!("/Annots [3 0 R] {SQUARE}"));
+        let objs = [CATALOG, &two, &own, &leaf("")];
+        calls_as_walking(&objs);
+        for which in ["update", "set text", "pop-up"] {
+            assert!(!kept_after(&objs, 0, which), "own page: {which}");
+        }
+        // A node, and the catalog.
+        let inner = format!("<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Rotate 90 {SQUARE} >>");
+        let untyped = format!("<< /Parent 2 0 R /Kids [5 0 R] {SQUARE} >>");
+        for inner in [&inner, &untyped] {
+            let objs = [CATALOG, &two, &leaf("/Annots [4 0 R]"), inner, &leaf("")];
+            calls_as_walking(&objs);
+            for which in ["update", "set text", "pop-up"] {
+                assert!(!kept_after(&objs, 0, which), "node: {which}");
+            }
+        }
+        let cat = format!("<< /Type /Catalog /Pages 2 0 R {SQUARE} >>");
+        let objs = [cat.as_str(), &two, &leaf("/Annots [1 0 R]"), &leaf("")];
+        calls_as_walking(&objs);
+        for which in ["update", "set text", "pop-up"] {
+            assert!(!kept_after(&objs, 0, which), "catalog: {which}");
+        }
+    }
+
+    #[test]
+    fn annots_that_the_tree_holds() {
+        let by_ref = "<< /Type /Pages /Kids 5 0 R >>";
+        // The root's /Kids array, so a new annotation is a new kid.
+        let objs = [
+            CATALOG,
+            by_ref,
+            &leaf("/Annots 5 0 R"),
+            &leaf(""),
+            "[3 0 R 4 0 R]",
+        ];
+        calls_as_walking(&objs);
+        for which in ["square", "uri link", "page link"] {
+            assert!(!kept_after(&objs, 0, which), "{which}");
+        }
+        // The same array through a chain of references.
+        let objs = [
+            CATALOG,
+            by_ref,
+            &leaf("/Annots 6 0 R"),
+            &leaf(""),
+            "6 0 R",
+            "[3 0 R 4 0 R]",
+        ];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "square"));
+        assert!(kept_after(&objs, 1, "square"));
+        // The chain's first link, which is no array: the page is written.
+        let objs = [
+            CATALOG,
+            by_ref,
+            &leaf("/Annots 5 0 R"),
+            &leaf(""),
+            "6 0 R",
+            "[3 0 R 4 0 R]",
+        ];
+        calls_as_walking(&objs);
+        assert!(kept_after(&objs, 0, "square"));
+        // An inner node's /Kids.
+        let objs = [
+            CATALOG,
+            &node("[3 0 R 4 0 R]"),
+            &leaf("/Annots 6 0 R"),
+            "<< /Type /Pages /Kids 6 0 R >>",
+            &leaf(""),
+            "[5 0 R]",
+        ];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "square"));
+        // The page itself, and a list of the page itself.
+        for annots in ["/Annots 3 0 R", "/Annots [3 0 R]"] {
+            let objs = [CATALOG, &node("[3 0 R 4 0 R]"), &leaf(annots), &leaf("")];
+            calls_as_walking(&objs);
+        }
+    }
+
+    /// Objects 5 and up don't exist, so new objects take their numbers.
+    #[test]
+    fn dangling_annots_take_new_numbers() {
+        for annots in [
+            "/Annots 5 0 R",
+            "/Annots 6 0 R",
+            "/Annots [5 0 R 6 0 R 7 0 R 8 0 R]",
+        ] {
+            let objs = [
+                CATALOG,
+                &node("[3 0 R 4 0 R]"),
+                &leaf(annots),
+                &leaf(annots),
+            ];
+            calls_as_walking(&objs);
+        }
+    }
+
+    #[test]
+    fn a_form_that_the_tree_holds() {
+        let with = |form: &str| format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {form} >>");
+        let two = node("[3 0 R 4 0 R]");
+        // The form is the other page: the field's page is page 0.
+        let cat = with("4 0 R");
+        let objs = [cat.as_str(), &two, &leaf(""), &leaf("")];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "text field"));
+        assert!(!kept_after(&objs, 1, "text field"));
+        assert!(kept_after(&objs, 0, "square"));
+        // A node, the catalog, a /Kids array, and nothing there.
+        let inner = "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] >>";
+        let objs = [cat.as_str(), &two, &leaf(""), inner, &leaf("")];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "text field"));
+        let cat = with("1 0 R");
+        let objs = [cat.as_str(), &two, &leaf(""), &leaf("")];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "text field"));
+        for form in ["5 0 R", "9 0 R"] {
+            let cat = with(form);
+            let by_ref = "<< /Type /Pages /Kids 5 0 R >>";
+            calls_as_walking(&[cat.as_str(), by_ref, &leaf(""), &leaf(""), "[3 0 R 4 0 R]"]);
+        }
+        // Only the catalog's /AcroForm is written when there is no form.
+        let objs = [CATALOG, &two, &leaf(""), &leaf("")];
+        assert!(kept_after(&objs, 0, "text field"));
+        // Unless the catalog is a page too.
+        let objs = [CATALOG, &node("[3 0 R 1 0 R]"), &leaf("")];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "text field"));
+    }
+
+    #[test]
+    fn annotation_calls_on_damaged_trees() {
+        for kids in [
+            "[3 0 R 5 0 R 6 0 R 7 0 R]",
+            "[3 0 R 8 0 R 9 0 R]",
+            "[3 0 R 4 0 R 3 0 R]",
+            "[3 0 R 3 1 R 4 0 R]",
+            "[3 0 R 42 4 0 R]",
+        ] {
+            let objs = [CATALOG, &node(kids), &leaf(""), &leaf("")];
+            calls_as_walking(&objs);
+            assert!(!kept_after(&objs, 0, "square"), "{kids}");
+        }
+        // Pages found by scanning.
+        let objs = [
+            "<< /Type /Catalog >>",
+            &node("[3 0 R]"),
+            &leaf(""),
+            &leaf(""),
+        ];
+        calls_as_walking(&objs);
+        assert!(!kept_after(&objs, 0, "square"));
+    }
+
+    /// Where the tree can't be kept, a call walks as often as it always did:
+    /// its warnings are repeated as before.
+    #[test]
+    fn a_tree_that_cant_be_kept_is_walked_as_before() {
+        let walked = |objs: &[&str], which: &str| {
+            let mut doc = open(objs);
+            let which = CALLS.iter().position(|c| *c == which).unwrap();
+            let start = walks();
+            call(&mut doc, 0, 0, 0, false).unwrap();
+            let before = walks() - start;
+            call(&mut doc, 0, which, 1, false).unwrap();
+            (before, walks() - start - before)
+        };
+        // A missing kid: two walks to add, one to change.
+        let objs = [CATALOG, &node("[3 0 R 40 0 R]"), &leaf("")];
+        for (which, n) in [
+            ("square", 2),
+            ("pop-up", 2),
+            ("reply", 2),
+            ("uri link", 2),
+            ("update", 1),
+            ("set text", 1),
+            ("delete annotation", 1),
+            ("text field", 1),
+        ] {
+            assert_eq!(walked(&objs, which), (2, n), "{which}");
+        }
+        // A sound tree, but the pop-up's parent is a page of it.
+        let objs = [
+            CATALOG,
+            &node("[3 0 R 4 0 R]"),
+            &leaf("/Annots [4 0 R]"),
+            &leaf(SQUARE),
+        ];
+        let mut doc = open(&objs);
+        let start = walks();
+        call(&mut doc, 0, 4, 0, false).unwrap();
+        assert_eq!(walks() - start, 2);
+    }
+
+    /// A page referred to with the wrong generation: keeping the tree adds
+    /// no warning to the one walk's.
+    #[test]
+    fn keeping_the_tree_repeats_no_warning() {
+        let objs = [
+            CATALOG,
+            &node("[3 1 R]"),
+            &leaf("/Annots 5 0 R"),
+            &format!("<< {SQUARE} >>"),
+            "[4 0 R]",
+        ];
+        // Writing /Annots reads the page once more, as it always has.
+        for (which, warnings) in [
+            ("update", 1),
+            ("set text", 1),
+            ("delete annotation", 2),
+            ("uri link", 2),
+        ] {
+            let mut doc = open(&objs);
+            let start = walks();
+            let which = CALLS.iter().position(|c| *c == which).unwrap();
+            call(&mut doc, 0, which, 0, false).unwrap();
+            assert_eq!(walks() - start, 1);
+            assert_eq!(walks_to_look(&doc), 0);
+            let warned: usize = doc.warning_counts().values().sum();
+            assert_eq!(warned, warnings, "{:?}", doc.warnings());
+        }
+    }
+
+    #[test]
+    fn a_call_that_fails_midway_leaves_no_tree() {
+        let objs = many(4, "");
+        let objs = strs(&objs);
+        for (which, name) in CALLS.iter().enumerate() {
+            // Object numbers run out after `room` new ones.
+            for room in 0..12 {
+                let limits = Limits {
+                    max_objects: (objs.len() + 3 + room) as u64,
+                    ..Limits::default()
+                };
+                let mut doc = open_limited(&objs, limits);
+                let _ = call(&mut doc, 0, 0, 0, false);
+                let got = call(&mut doc, 0, which, 1, false);
+                if got.is_err_and(|e| e.contains("object numbers")) {
+                    assert_eq!(walks_to_look(&doc), 1, "{name} room {room}");
+                }
+                check(&doc);
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_calls_among_other_edits() {
+        let objs = many(8, "");
+        let (mut doc, mut plain) = (open(&strs(&objs)), open(&strs(&objs)));
+        let snap = (doc.snapshot(), plain.snapshot());
+        let edit = |doc: &mut Document, i: usize| match i % 5 {
+            0 => draw(doc, 1, i, None).unwrap(),
+            1 => doc.rotate_pages(&[0], 90).unwrap(),
+            2 if doc.pages().unwrap().len() > 3 => doc.delete_pages(&[2]).unwrap(),
+            3 => {
+                let order: Vec<usize> = (0..doc.pages().unwrap().len()).rev().collect();
+                doc.reorder_pages(&order).unwrap();
+            }
+            _ => {}
+        };
+        for i in 0..6 * CALLS.len() {
+            let which = i % CALLS.len();
+            let page = i % 2;
+            let got = call(&mut doc, page, which, i, false);
+            assert_eq!(got, call(&mut plain, page, which, i, true), "call {i}");
+            check(&doc);
+            edit(&mut doc, i);
+            check(&doc);
+            plain.trailer_mut();
+            edit(&mut plain, i);
+            if i == 40 {
+                doc.restore(snap.0.clone());
+                plain.restore(snap.1.clone());
+                check(&doc);
+            }
+        }
+        assert!(save(&doc) == save(&plain));
     }
 }

@@ -281,6 +281,7 @@ impl Document {
     /// a highlight); keys Quire doesn't model (`/NM`, `/Popup`, `/IRT`,
     /// `/F`, `/CreationDate`, …) are kept.
     pub fn update_annotation(&mut self, page: usize, id: ObjId, annot: &Annotation) -> Result<()> {
+        let tree = self.page_tree()?;
         let (pg, r, old) = self.find_annot(page, id)?;
         let built = self.build_annotation(pg, annot)?;
         if old.get(b"Subtype") != built.get(b"Subtype") {
@@ -305,6 +306,7 @@ impl Document {
             d.insert(k.clone(), v.clone());
         }
         self.set(r, Object::Dict(d));
+        self.keep_page_tree_after(tree, page, &[Some(r)]);
         Ok(())
     }
 
@@ -321,6 +323,7 @@ impl Document {
         author: Option<&str>,
         modified: Option<&str>,
     ) -> Result<()> {
+        let tree = self.page_tree()?;
         let (_, r, mut d) = self.find_annot(page, id)?;
         for (k, v) in [("Contents", contents), ("T", author), ("M", modified)] {
             match v {
@@ -343,6 +346,7 @@ impl Document {
             }
         }
         self.set(r, Object::Dict(d));
+        self.keep_page_tree_after(tree, page, &[Some(r)]);
         Ok(())
     }
 
@@ -350,6 +354,7 @@ impl Document {
     /// replies to it (and theirs). Form widgets can't be deleted here:
     /// they belong to form fields.
     pub fn delete_annotation(&mut self, page: usize, id: ObjId) -> Result<()> {
+        let tree = self.page_tree()?;
         let (pg, r, d) = self.find_annot(page, id)?;
         if self.get_key(&d, b"Subtype").ok().and_then(Object::as_name) == Some(b"Widget") {
             return Err(invalid(
@@ -381,6 +386,8 @@ impl Document {
             }
         }
         annots.retain(|a| !matches!(a, Object::Ref(x) if gone.contains(x)));
-        self.set_annots(pg, annots)
+        let array = self.set_annots(pg, annots)?;
+        self.keep_page_tree_after(tree, page, &[array]);
+        Ok(())
     }
 }
