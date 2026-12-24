@@ -40,7 +40,10 @@ KEEP_APART=(
 )
 NO_INLINE=()
 for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
-wasm-opt "${NO_INLINE[@]}" -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+# --reorder-functions, after -O3, numbers the most-called functions first, so
+# most calls name theirs in one byte, not two: 22 KB smaller, with the same
+# function bodies (D244).
+wasm-opt "${NO_INLINE[@]}" -O3 --reorder-functions --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/js/README.md crates/wasm/pkg/
 cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/

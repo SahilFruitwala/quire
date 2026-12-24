@@ -3586,3 +3586,10 @@ Decided 2026-12-23. Amends D51, D124, D142 and D239.
 - **Tests:** `content.rs`: the closers. `tests/draw.rs`: draw, `drawText`, `placeImage`, annotation and field flattening and a redaction fill over six such contents, rendered; drawing twice, flattening twice and an image followed by a flatten add no extra stream; content without an open path is written byte for byte as before. `tests/clean.rs`: what is dropped and what is ended, cleaning twice, and clean after a draw. `binding.test.mjs`: draw and a redaction fill in WASM.
 - **Not changed:** clean still loses the path of a `W` written before it (`W 0 0 9 9 re n`, not valid PDF).
 - **Size:** core WASM 2,726,457 → 2,727,253 bytes (+796: about 355 for the closers and flatten, 441 for clean), 68 under the limit.
+
+## D244 — wasm-opt numbers the most-called functions first (#304)
+Decided 2026-12-24. Amends D130 and D195. The core was about 300 bytes under D242's limit.
+- **Change:** `scripts/build-wasm.sh` passes `--reorder-functions` after `-O3` on the core. Functions are numbered by how often they are called, so most of the 28,988 direct calls name their target in one LEB128 byte instead of two.
+- **Result:** 2,727,013 → 2,705,122 bytes (−21,891), 22,199 under the limit, which is unchanged. All 2,087 function bodies are the same; only their order and indices change. The first open and save compiles 170,893 bytes (172,298 before).
+- **Cost:** gzip 9 +2,600 bytes (+0.2%), brotli 11 −1,035.
+- **Not used:** `--duplicate-function-elimination` finds nothing after `-O3`; `--converge` saves 641 bytes; `--merge-similar-functions` saves 9.6 KB more but changes the code that runs. The codecs module is as it was (it would save 2 KB and has no limit).
