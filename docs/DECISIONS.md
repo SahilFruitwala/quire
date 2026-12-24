@@ -3763,3 +3763,11 @@ Decided 2026-12-24. Follows D76 and D158.
 - **Tried and dropped:** blending each pair of columns once, as D158 does for rows. It made no difference: the time is in reading the columns.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Size:** core WASM +1.5 KB, 23 bytes under the budget.
+
+## D260 — Functions that differ only in constants share a body in WASM
+Decided 2026-12-24. Follows D130 and D244.
+- **Problem:** D259 left 23 bytes under the size budget (D213). Generic code compiled for several types (hash tables, B-trees, sorts, the two vector devices) often comes out the same but for a size or an offset.
+- **Change:** `wasm-opt` runs `--merge-similar-functions` after `-O3`: one body takes what differs as arguments. Nothing else changes: the Rust builds don't use it.
+- **Size:** core WASM 2,727,298 → 2,717,067 bytes.
+- **Speed:** opening, text, rendering, saving and compressing 132 and then 188 corpus files, both builds in turn, best of 4: on average none is slower by more than 1%, and saving is 3–5% faster. The first `open` and `save` compile about as much code (340 functions for 328).
+- **Tried and dropped:** `-O3` twice (0.6 KB), `--code-folding`, lower inlining limits (under 0.1 KB), `--gufa-optimizing` (larger). One JPEG buffer type for gray, RGB and CMYK would save about 16 KB, but encoding was 14% slower (see `JpegSamples`).

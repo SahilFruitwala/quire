@@ -31,6 +31,8 @@ wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
 # wasm-bindgen leaves in the name section; one that matches nothing is
 # silently ignored, so check with `node --trace-wasm-compilation-times`
 # that a first `open` + `save` compiles about 150 KB of function bodies.
+# --merge-similar-functions, after -O3, keeps one body for functions that
+# differ only in constants: 10 KB smaller, speed unchanged (D260).
 KEEP_APART=(
   '*::merge::merge_with' '*::formats::open_as' '*::xref::reconstruct' '*::xref::scan'
   '*::clean::plan' '*::fontsubset::plan' '*::recolor::plan' '*::vectors::plan'
@@ -43,7 +45,7 @@ for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
 # --reorder-functions, after -O3, numbers the most-called functions first, so
 # most calls name theirs in one byte, not two: 22 KB smaller, with the same
 # function bodies (D244).
-wasm-opt "${NO_INLINE[@]}" -O3 --reorder-functions --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+wasm-opt "${NO_INLINE[@]}" -O3 --merge-similar-functions --reorder-functions --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/js/README.md crates/wasm/pkg/
 cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/
