@@ -3602,3 +3602,12 @@ Decided 2026-12-24. Amends D14, D110 and D145.
 - **Not done:** the work over all tiles of a TIFF isn't bounded, only each tile: many narrow, very tall tiles still take long.
 - **Tests:** `render.rs` and `formats.rs`; `ccitt-g4.pdf` (`gen-corpus.py`) also seeds the fuzz targets.
 - **Size:** core WASM +92 bytes.
+
+## D246 — A source image placed again is not decoded again (#302)
+Decided 2026-12-24. Follows D229. `fitted_image` decoded and encoded the source for every placement, and only then found the identical object (#172).
+- **Change:** each placed-image entry keeps its source's length and SHA-256, and the width, height, resolution and orientation. A match skips the decode and the comparison. The hash stands in for comparing the bytes, so no source image is kept in memory. A JPEG is passed through, so it isn't hashed. Per document only.
+- **Validity:** `set` on the image or its soft mask drops the record, and `restore` (signing, D38) drops all of them, since object numbers are used again. The next placement decodes and compares as before, so an edited or redacted image never comes back.
+- **Result:** ten draws of an 18 KB PNG with alpha on ten pages, 52 → 6.6 ms in WASM on a busy machine. The saved bytes are the same as before.
+- **Cost:** about 2.5 ms per MB of source for the first placement. It shows only for large opaque PNGs that don't compress, which are otherwise only checked: 51 → 67 ms for one draw of a 6 MB file. Photo-like PNGs of 1–2.5 MB: one draw 1.2–1.4 times as long, ten draws 1.6–2.6 times as fast. The worst case is pure noise, which PNG stores uncompressed: 3 → 12 ms for one draw of 3 MB, and ten are slower too (33 → 94 ms). Hashing only from the second placement would avoid that, at a second decode for every image that repeats.
+- **Tests:** `stamp.rs`: decodes counted over all four ways to place an image, the same bytes as without the record, and edits, masks and restores between placements.
+- **Size:** core WASM +1,428 bytes.

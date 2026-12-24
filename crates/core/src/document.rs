@@ -114,7 +114,7 @@ pub struct Document {
     pub(crate) contents: RefCell<crate::render::ContentCache>,
     /// Image objects added by [`Document::place_image`], so placing the
     /// same picture again reuses its object (#172).
-    pub(crate) placed_images: Vec<ObjId>,
+    pub(crate) placed_images: Vec<crate::stamp::Placed>,
     /// Fonts embedded by [`Document::add_font`] (#138), by [`FontId`].
     ///
     /// [`FontId`]: crate::textdraw::FontId
@@ -893,6 +893,7 @@ impl Document {
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
+        self.forget_sources(Some(id.num));
         self.overlay.insert(id.num, obj);
     }
 
@@ -925,6 +926,7 @@ impl Document {
         if id.num >= self.next_num {
             self.next_num = id.num.saturating_add(1);
         }
+        self.forget_sources(Some(id.num));
         self.overlay.insert(id.num, obj);
     }
 
@@ -973,6 +975,7 @@ impl Document {
         *self.images.get_mut() = crate::render::ImageCache::default();
         *self.contents.get_mut() = crate::render::ContentCache::default();
         self.stamp = next_stamp();
+        self.forget_sources(None);
         self.overlay = snap.0;
         self.next_num = snap.1;
     }

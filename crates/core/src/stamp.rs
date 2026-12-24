@@ -8,6 +8,7 @@
 //! into the page content (the default) or as a `/Stamp` annotation whose
 //! appearance draws it.
 
+use crate::cms::DigestAlgorithm;
 use crate::content::{Matrix, Op, Rect, concat};
 use crate::create::{read_first, stream};
 use crate::document::Document;
@@ -52,6 +53,30 @@ impl Default for ImageStamp {
             opacity: 1.0,
         }
     }
+}
+
+/// What fitting an image needs of it.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    w: u32,
+    h: u32,
+    dpi: (f64, f64),
+    /// EXIF orientation, 1–8.
+    orient: u8,
+}
+
+/// Source bytes by length and SHA-256, which stand in for the bytes (D246).
+type Source = (usize, Vec<u8>);
+
+/// An image object placing added (#172), and a source known to give it.
+/// One object may have several entries.
+#[derive(Debug)]
+pub(crate) struct Placed {
+    pub(crate) id: ObjId,
+    mask: Option<ObjId>,
+    /// `None` for a JPEG, and once the object or its mask may no longer be
+    /// what it was.
+    source: Option<(Source, Shape)>,
 }
 
 /// The image space → unit square map for an EXIF orientation, so the
@@ -153,17 +178,63 @@ impl Document {
                 _ => false,
             }
         };
-        if let Some(&id) = self.placed_images.iter().find(|&&id| same(self, id)) {
-            return Ok(id);
+        if let Some(p) = self.placed_images.iter().find(|p| same(self, p.id)) {
+            return Ok(p.id);
         }
         let mut s = Stream { dict, data };
         if let Some(m) = mask {
             let m = self.add(m)?;
             s.dict.insert(Name::from("SMask"), Object::Ref(m));
         }
-        let id = self.add(Object::Stream(Box::new(s)))?;
-        self.placed_images.push(id);
-        Ok(id)
+        self.add(Object::Stream(Box::new(s)))
+    }
+
+    /// Forget which sources give the image objects an edit of object
+    /// `num` touches (`None`: all of them, when numbers are reused).
+    #[inline(never)]
+    pub(crate) fn forget_sources(&mut self, num: Option<u32>) {
+        for p in &mut self.placed_images {
+            if num.is_none_or(|n| p.id.num == n || p.mask.is_some_and(|m| m.num == n)) {
+                p.source = None;
+            }
+        }
+    }
+
+    /// The XObject for `image` and its shape. Bytes placed before are not
+    /// decoded again (D246); a JPEG is passed through, so not hashed.
+    fn placed_image(&mut self, image: &[u8]) -> Result<(ObjId, Shape)> {
+        let source: Option<Source> = (!image.starts_with(&[0xFF, 0xD8]))
+            .then(|| (image.len(), DigestAlgorithm::Sha256.digest(&[image])));
+        if let Some(src) = &source
+            && let Some(found) = self.placed_images.iter().find_map(|p| {
+                let (s, shape) = p.source.as_ref()?;
+                (s == src).then_some((p.id, *shape))
+            })
+        {
+            return Ok(found);
+        }
+        #[cfg(test)]
+        tests::DECODES.with(|n| n.set(n.get().saturating_add(1)));
+        let img = read_first(image, self.limits().max_stream_decoded, self.codecs())?;
+        let shape = Shape {
+            w: img.w,
+            h: img.h,
+            dpi: img.dpi,
+            orient: img.orient,
+        };
+        let id = self.image_object(img.dict, img.data, img.smask)?;
+        if source.is_some() || !self.placed_images.iter().any(|p| p.id == id) {
+            let mask = match self.get(id)? {
+                Object::Stream(s) => s.dict.get(b"SMask").and_then(Object::as_ref_id),
+                _ => None,
+            };
+            self.placed_images.push(Placed {
+                id,
+                mask,
+                source: source.map(|s| (s, shape)),
+            });
+        }
+        Ok((id, shape))
     }
 
     /// Image `image` as an XObject (stored once, #172), the box it fills
@@ -174,7 +245,7 @@ impl Document {
         rect: Rect,
         fit: ImageFit,
     ) -> Result<(ObjId, Rect, u8)> {
-        let img = read_first(image, self.limits().max_stream_decoded, self.codecs())?;
+        let (im, img) = self.placed_image(image)?;
 
         // The displayed box the picture fills.
         let mut r = rect;
@@ -192,7 +263,6 @@ impl Document {
             let (cx, cy) = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
             r = Rect::new(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0);
         }
-        let im = self.image_object(img.dict, img.data, img.smask)?;
         Ok((im, r, img.orient))
     }
 
@@ -310,8 +380,19 @@ impl Document {
 )]
 mod tests {
     use super::*;
+    use crate::annots::{AnnotKind, Annotation};
     use crate::document::OpenOptions;
+    use crate::draw::{DrawMode, Drawing};
     use crate::writer::SaveOptions;
+
+    thread_local! {
+        /// Images `fitted_image` decoded on this test's thread.
+        pub(super) static DECODES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn decodes() -> u32 {
+        DECODES.with(std::cell::Cell::take)
+    }
 
     fn doc(page_extra: &str) -> Document {
         let body = "q 0 0 1 rg 0 0 10 10 re f";
@@ -450,7 +531,7 @@ mod tests {
             .unwrap();
         assert_eq!(image_count(&d), 4);
         // An object edited since it was placed is not reused.
-        let id = d.placed_images[0];
+        let id = d.placed_images[0].id;
         let Ok(Object::Stream(mut s)) = d.get(id).cloned() else {
             panic!()
         };
@@ -542,5 +623,271 @@ mod tests {
             ..ImageStamp::default()
         };
         assert!(d.place_image(0, &png(1, 1), r, &o).is_err());
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/data/images/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn saved(d: &Document) -> Vec<u8> {
+        d.save(&SaveOptions::default()).unwrap()
+    }
+
+    /// `n` blank pages.
+    fn pages(n: usize) -> Document {
+        let mut d = Document::empty(OpenOptions::default());
+        for i in 0..n {
+            d.insert_blank_page(i, Some((200.0, 100.0))).unwrap();
+        }
+        d
+    }
+
+    /// Put `image` on page `i` by `draw`, `place_image` (either mode) or
+    /// an image stamp, by turns.
+    fn put(d: &mut Document, i: usize, image: &[u8], rect: Rect, fit: ImageFit) {
+        let annot = ImageStamp {
+            fit,
+            mode: StampMode::Annotation,
+            opacity: 0.5,
+        };
+        let content = ImageStamp {
+            fit,
+            ..ImageStamp::default()
+        };
+        match i % 4 {
+            0 => {
+                let mut dr = Drawing::new();
+                dr.image(image, rect, fit);
+                d.draw(i, &dr, DrawMode::Append).unwrap();
+            }
+            1 => {
+                d.place_image(i, image, rect, &content).unwrap();
+            }
+            2 => {
+                d.place_image(i, image, rect, &annot).unwrap();
+            }
+            _ => {
+                let kind = AnnotKind::ImageStamp {
+                    rect: [rect.x0, rect.y0, rect.x1, rect.y1],
+                    image: image.to_vec(),
+                    fit,
+                };
+                d.add_annotation(i, &Annotation::new(kind)).unwrap();
+            }
+        }
+    }
+
+    /// Ten placements of each image in turn, with varying rects and fits.
+    /// `forget` drops the source records before each, so every one decodes
+    /// and compares, as before D246.
+    fn ten_each(images: &[&[u8]], forget: bool) -> Document {
+        let mut d = pages(10);
+        for i in 0..10 {
+            for image in images {
+                if forget {
+                    d.forget_sources(None);
+                }
+                let fit = [ImageFit::Contain, ImageFit::Fill][(i / 2) % 2];
+                let w = 40.0 + 7.0 * i as f64;
+                put(&mut d, i, image, Rect::new(3.0, 5.0, w, 90.0), fit);
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn ten_placements_decode_once() {
+        decodes();
+        let image = png(4, 2);
+        let d = ten_each(&[&image], false);
+        assert_eq!(decodes(), 1);
+        assert_eq!(image_count(&d), 2);
+        let uncached = ten_each(&[&image], true);
+        assert_eq!(decodes(), 10);
+        assert!(saved(&d) == saved(&uncached));
+    }
+
+    /// A 3 × 2 gray TIFF with EXIF orientation 6 (a quarter turn).
+    fn turned_tiff() -> Vec<u8> {
+        let tags: [(u16, u32); 10] = [
+            (256, 3),
+            (257, 2),
+            (258, 8),
+            (259, 1),
+            (262, 1),
+            (273, 134),
+            (274, 6),
+            (277, 1),
+            (278, 2),
+            (279, 6),
+        ];
+        let mut o = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, v) in tags {
+            o.extend_from_slice(&tag.to_le_bytes());
+            o.extend_from_slice(&4u16.to_le_bytes());
+            o.extend_from_slice(&1u32.to_le_bytes());
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.extend_from_slice(&[0; 4]);
+        assert_eq!(o.len(), 134);
+        o.extend_from_slice(&[0, 50, 100, 150, 200, 250]);
+        o
+    }
+
+    #[test]
+    fn a_hit_fits_the_image_as_a_decode_would() {
+        let (png, gif, tif) = (png(4, 2), fixture("trans-interlaced.gif"), turned_tiff());
+        let images: [&[u8]; 3] = [&png, &gif, &tif];
+        decodes();
+        let d = ten_each(&images, false);
+        assert_eq!(decodes(), 3);
+        assert!(saved(&d) == saved(&ten_each(&images, true)));
+        // The turned TIFF is 2 wide and 3 tall as shown.
+        let mut d = pages(1);
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let first = d.fitted_image(&tif, r, ImageFit::Contain).unwrap();
+        assert_eq!(first.2, 6);
+        assert!((first.1.x1 - first.1.x0 - 100.0 * 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(d.fitted_image(&tif, r, ImageFit::Contain).unwrap(), first);
+    }
+
+    #[test]
+    fn sources_of_one_object_keep_their_own_shape() {
+        // The same pixels, once with twice the dpi across (`pHYs`).
+        let plain = png(4, 2);
+        let mut dense = plain.clone();
+        let mut phys = vec![0, 0, 0, 9];
+        phys.extend_from_slice(b"pHYs");
+        for v in [5670u32, 2835] {
+            phys.extend_from_slice(&v.to_be_bytes());
+        }
+        phys.extend_from_slice(&[1, 0, 0, 0, 0]);
+        dense.splice(33..33, phys);
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut d = pages(1);
+        decodes();
+        let a = d.fitted_image(&plain, r, ImageFit::Contain).unwrap();
+        let b = d.fitted_image(&dense, r, ImageFit::Contain).unwrap();
+        assert_eq!(a.0, b.0);
+        assert!(a.1 != b.1);
+        assert_eq!(d.fitted_image(&plain, r, ImageFit::Contain).unwrap(), a);
+        assert_eq!(d.fitted_image(&dense, r, ImageFit::Contain).unwrap(), b);
+        assert_eq!(decodes(), 2);
+    }
+
+    #[test]
+    fn equal_lengths_jpegs_failures_and_other_documents() {
+        let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let mut d = pages(1);
+        let fit = ImageFit::Contain;
+        // Two images of one length.
+        let a = png(4, 2);
+        let mut b = a.clone();
+        // The IHDR colour type: RGBA read as gray + alpha, twice as wide.
+        b[19] = 8;
+        b[25] = 4;
+        assert_eq!(a.len(), b.len());
+        decodes();
+        let x = d.fitted_image(&a, r, fit).unwrap().0;
+        let y = d.fitted_image(&b, r, fit).unwrap().0;
+        assert!(x != y);
+        assert_eq!(d.fitted_image(&a, r, fit).unwrap().0, x);
+        assert_eq!(d.fitted_image(&b, r, fit).unwrap().0, y);
+        assert_eq!(decodes(), 2);
+        // A failure leaves no record.
+        for _ in 0..2 {
+            assert!(d.fitted_image(&a[..40], r, fit).is_err());
+        }
+        assert_eq!(decodes(), 2);
+        assert_eq!(d.placed_images.len(), 2);
+        // A JPEG is passed through, and not hashed or recorded.
+        let jpg = crate::images::encode_jpeg(&[200; 3 * 4 * 4], 4, 4, 3, 90).unwrap();
+        let j = d.fitted_image(&jpg, r, fit).unwrap().0;
+        assert_eq!(d.fitted_image(&jpg, r, fit).unwrap().0, j);
+        assert_eq!(decodes(), 2);
+        assert!(d.placed_images[2].source.is_none());
+        // Nothing is shared between documents.
+        let mut other = pages(1);
+        let z = other.fitted_image(&a, r, fit).unwrap().0;
+        assert_eq!(decodes(), 1);
+        assert!(matches!(other.get(z), Ok(Object::Stream(_))));
+    }
+
+    /// The object `fitted_image` gives for `png(4, 2)`, checked to hold
+    /// what a fresh document would.
+    fn place_fresh(d: &mut Document) -> ObjId {
+        let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let parts = |d: &mut Document| {
+            let id = d.fitted_image(&png(4, 2), r, ImageFit::Fill).unwrap().0;
+            let Ok(Object::Stream(s)) = d.get(id) else {
+                panic!("not a stream")
+            };
+            let mut dict = s.dict.clone();
+            let mask = dict.remove(b"SMask").and_then(|m| m.as_ref_id()).unwrap();
+            (id, dict, s.data.clone(), d.get(mask).unwrap().clone())
+        };
+        let (id, dict, data, mask) = parts(d);
+        let want = parts(&mut pages(1));
+        assert_eq!((dict, data, mask), (want.1, want.2, want.3));
+        id
+    }
+
+    #[test]
+    fn an_edited_image_or_mask_is_not_reused() {
+        for raw in [false, true] {
+            let mut d = pages(1);
+            let first = place_fresh(&mut d);
+            let set = |d: &mut Document, id, o| {
+                if raw {
+                    d.set_raw(id, o);
+                } else {
+                    d.set(id, o);
+                }
+            };
+            // The image changed, as a redaction or a compress would.
+            let Ok(Object::Stream(mut s)) = d.get(first).cloned() else {
+                panic!()
+            };
+            s.dict.insert(Name::from("Interpolate"), Object::Bool(true));
+            set(&mut d, first, Object::Stream(s));
+            let second = place_fresh(&mut d);
+            assert!(second != first);
+            // Its soft mask changed.
+            let Ok(Object::Stream(s)) = d.get(second) else {
+                panic!()
+            };
+            let mask = s.dict.get(b"SMask").and_then(Object::as_ref_id).unwrap();
+            set(&mut d, mask, Object::Null);
+            let third = place_fresh(&mut d);
+            assert!(third != second);
+            // The image removed.
+            set(&mut d, third, Object::Null);
+            assert!(place_fresh(&mut d) != third);
+        }
+    }
+
+    #[test]
+    fn a_restored_snapshot_forgets_the_sources() {
+        // As after a signing save (D38): object numbers are used again.
+        let mut d = pages(1);
+        let snap = d.snapshot();
+        let first = place_fresh(&mut d);
+        d.restore(snap);
+        let other = d.add(Object::Null).unwrap();
+        place_fresh(&mut d);
+        let mask = d.add(Object::Null).unwrap();
+        assert!(other.num < first.num && mask.num > first.num);
+        // The number itself taken by something else.
+        let snap = d.snapshot();
+        let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let a = d.fitted_image(&png(3, 2), r, ImageFit::Fill).unwrap().0;
+        d.restore(snap);
+        let b = d.fitted_image(&png(5, 2), r, ImageFit::Fill).unwrap().0;
+        let again = d.fitted_image(&png(3, 2), r, ImageFit::Fill).unwrap().0;
+        assert!(again != b, "{a:?} {b:?}");
     }
 }
