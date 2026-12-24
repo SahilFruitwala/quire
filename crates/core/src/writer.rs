@@ -167,7 +167,46 @@ pub(crate) enum Prepared<'a> {
 }
 
 /// Input object id → output number. Ids missing from it are written `null`.
-pub(crate) type Renum = IdMap<u32>;
+/// A list by object number, which the writer reads for every reference it
+/// writes; numbers past the list, and a second generation of a number, are
+/// in a map.
+#[derive(Default)]
+pub(crate) struct Renum {
+    /// By input object number: (generation, output number; 0 = none).
+    dense: Vec<(u16, u32)>,
+    rest: IdMap<u32>,
+}
+
+impl Renum {
+    /// A list for object numbers below `len`.
+    fn new(len: usize) -> Self {
+        Renum {
+            dense: vec![(0, 0); len],
+            rest: IdMap::default(),
+        }
+    }
+
+    fn get(&self, id: &ObjId) -> Option<u32> {
+        match self.dense.get(id.num as usize) {
+            Some(&(_, 0)) => None,
+            Some(&(g, n)) if g == id.generation => Some(n),
+            _ => self.rest.get(id).copied(),
+        }
+    }
+
+    /// `n` is not 0.
+    fn insert(&mut self, id: ObjId, n: u32) {
+        match self.dense.get_mut(id.num as usize) {
+            Some(slot) if slot.1 == 0 || slot.0 == id.generation => *slot = (id.generation, n),
+            _ => {
+                self.rest.insert(id, n);
+            }
+        }
+    }
+}
+
+/// Numbered objects still to prepare, each looked up once.
+type Queue<'a> = VecDeque<(ObjId, &'a Object)>;
 
 impl Document {
     /// Serialize the document (D15 full rewrite) into a new buffer.
@@ -248,9 +287,21 @@ impl Document {
         };
 
         // 1. Number reachable objects breadth-first.
-        let mut renum: Renum = Renum::default();
+        // As long as the document's numbers, but at most twice its object
+        // count: a hostile file can number one object 4 billion.
+        let max = self.overlay().keys().next_back().copied().unwrap_or(0);
+        let max = max.max(self.xref().entries.keys().next_back().copied().unwrap_or(0));
+        let count = self
+            .overlay()
+            .len()
+            .saturating_add(self.xref().entries.len());
+        let mut renum = Renum::new(
+            (max as usize)
+                .saturating_add(1)
+                .min(count.saturating_mul(2).saturating_add(64)),
+        );
         let mut order: Vec<ObjId> = Vec::new();
-        let mut queue: VecDeque<ObjId> = VecDeque::new();
+        let mut queue: Queue<'_> = VecDeque::new();
         for start in std::iter::once(root).chain(info) {
             self.enqueue(start, &mut renum, &mut order, &mut queue)?;
         }
@@ -307,7 +358,7 @@ impl Document {
         let mut flate_budget = crate::compress::FlateBudget::for_document(self.data().len());
         // One list of each object's references, reused.
         let mut refs = Vec::new();
-        while let Some(id) = queue.pop_front() {
+        while let Some((id, source)) = queue.pop_front() {
             let obj = match fonts
                 .objects
                 .get(&id)
@@ -316,11 +367,13 @@ impl Document {
                 .or_else(|| mattes.smasks.get(&id))
             {
                 Some(o) => o,
-                None => self.get(id)?,
+                None => source,
             };
             if let Object::Dict(d) = obj {
-                for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3"] {
-                    if let Some(Object::Ref(r)) = d.get(key)
+                // One pass over the entries: most dictionaries have none.
+                for (key, value) in d.iter() {
+                    if let Object::Ref(r) = value
+                        && matches!(key.as_bytes(), b"FontFile" | b"FontFile2" | b"FontFile3")
                         && matches!(self.get(*r), Ok(Object::Stream(_)))
                     {
                         programs.insert(*r, ());
@@ -524,8 +577,8 @@ impl Document {
             renum.insert(id, num);
             prepared.push(Prepared::Plain(Cow::Owned(node)));
         }
-        let mut new_root = renum.get(&root).copied().unwrap_or(1);
-        let mut new_info = info.and_then(|i| renum.get(&i).copied());
+        let mut new_root = renum.get(&root).unwrap_or(1);
+        let mut new_info = info.and_then(|i| renum.get(&i));
         // Dedup compares objects by their output form, so compress
         // renumbers up front; a plain save renumbers while writing.
         let mut written_programs: Option<(
@@ -546,7 +599,7 @@ impl Document {
             let out = |id: &ObjId| {
                 renum
                     .get(id)
-                    .and_then(|n| table.get(*n as usize).copied())
+                    .and_then(|n| table.get(n as usize).copied())
                     .filter(|n| *n != 0)
             };
             written_programs = Some((
@@ -749,19 +802,20 @@ impl Document {
         out.emit(sink)
     }
 
-    fn enqueue(
-        &self,
+    fn enqueue<'a>(
+        &'a self,
         id: ObjId,
         renum: &mut Renum,
         order: &mut Vec<ObjId>,
-        queue: &mut VecDeque<ObjId>,
+        queue: &mut Queue<'a>,
     ) -> Result<()> {
-        if renum.contains_key(&id) {
+        if renum.get(&id).is_some() {
             return Ok(());
         }
         // References to null (missing, free, unreadable) are written as
         // `null` rather than getting a number.
-        if matches!(self.get(id)?, Object::Null) {
+        let obj = self.get(id)?;
+        if matches!(obj, Object::Null) {
             return Ok(());
         }
         let num = u32::try_from(order.len())
@@ -769,7 +823,7 @@ impl Document {
             .saturating_add(1);
         renum.insert(id, num);
         order.push(id);
-        queue.push_back(id);
+        queue.push_back((id, obj));
         Ok(())
     }
 
@@ -926,7 +980,7 @@ fn remap(o: &mut Object, renum: &Renum) {
     match o {
         Object::Ref(id) => {
             *o = match renum.get(id) {
-                Some(n) => Object::Ref(ObjId::new(*n, 0)),
+                Some(n) => Object::Ref(ObjId::new(n, 0)),
                 None => Object::Null,
             }
         }
@@ -995,7 +1049,7 @@ fn write_obj(out: &mut Vec<u8>, o: &Object, map: Option<&Renum>) {
             let (num, generation) = match map {
                 None => (id.num, id.generation),
                 Some(m) => match m.get(id) {
-                    Some(&n) => (n, 0),
+                    Some(n) => (n, 0),
                     None => {
                         out.extend_from_slice(b"null");
                         return;
@@ -1651,6 +1705,32 @@ mod tests {
         let mut v = Vec::new();
         write_object(&mut v, o);
         String::from_utf8_lossy(&v).into_owned()
+    }
+
+    /// The list holds the first generation seen of a number below its
+    /// length; other generations and larger numbers go to the map.
+    #[test]
+    fn renum_by_list_and_map() {
+        let mut r = Renum::new(8);
+        let ids = [
+            ObjId::new(3, 0),
+            ObjId::new(3, 5),
+            ObjId::new(7, 2),
+            ObjId::new(8, 0),
+            ObjId::new(u32::MAX, 0),
+        ];
+        assert!(ids.iter().all(|id| r.get(id).is_none()));
+        for (i, id) in ids.iter().enumerate() {
+            r.insert(*id, i as u32 + 1);
+            assert_eq!(r.get(id), Some(i as u32 + 1));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(r.get(id), Some(i as u32 + 1), "{id:?}");
+        }
+        assert_eq!(r.get(&ObjId::new(3, 1)), None);
+        assert_eq!(r.get(&ObjId::new(7, 0)), None);
+        assert_eq!(r.get(&ObjId::new(9, 0)), None);
+        assert_eq!(r.rest.len(), 3);
     }
 
     #[test]

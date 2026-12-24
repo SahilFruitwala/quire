@@ -152,7 +152,6 @@ pub(super) fn plan(
         }
     }
     // `extend`, not `collect`: a collect sorts (D101).
-    copier.blocked.clear();
     copier.blocked.extend(all.difference(&kept).copied());
 
     // Top-level kept fields: /Fields order first, then roots found only by

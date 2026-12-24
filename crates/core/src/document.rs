@@ -910,6 +910,16 @@ impl Document {
     /// Add a new object without resetting caches (for a fresh document under
     /// construction, e.g. merge).
     pub(crate) fn add_raw(&mut self, obj: Object) -> Result<ObjId> {
+        let id = self.reserve()?;
+        self.overlay.insert(id.num, obj);
+        Ok(id)
+    }
+
+    /// Take the next object number without storing an object, so that one
+    /// filled with [`Document::set_raw`] later is inserted once. Until then
+    /// it reads as null, like any number the document doesn't have. Only for
+    /// a fresh document, as `add_raw`.
+    pub(crate) fn reserve(&mut self) -> Result<ObjId> {
         let num = self.next_num;
         if num == u32::MAX || u64::from(num) >= self.limits.max_objects {
             return Err(Error::limit(
@@ -919,7 +929,6 @@ impl Document {
         }
         self.next_num = num.saturating_add(1);
         self.balanced.clear();
-        self.overlay.insert(num, obj);
         Ok(ObjId::new(num, 0))
     }
 
@@ -1336,5 +1345,44 @@ impl Drop for Operation<'_> {
     fn drop(&mut self) {
         let d = &self.0.op_depth;
         d.set(d.get().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reserved number holds nothing and reads as null until it is filled;
+    /// later objects come after it.
+    #[test]
+    fn reserved_numbers_are_null_until_filled() {
+        let mut d = Document::empty(OpenOptions::default());
+        let (a, b) = (d.reserve().unwrap(), d.reserve().unwrap());
+        let c = d.add_raw(Object::Integer(3)).unwrap();
+        assert_eq!([a.num, b.num, c.num, d.next_object_number()], [3, 4, 5, 6]);
+        assert_eq!(d.get(a).unwrap(), &Object::Null);
+        assert!(!d.overlay().contains_key(&a.num));
+        d.set_raw(b, Object::Integer(2));
+        assert_eq!(d.get(b).unwrap(), &Object::Integer(2));
+        assert_eq!(d.next_object_number(), 6);
+        // A reference to a number never filled is written as null.
+        d.trailer_mut().insert(Name::from("Info"), Object::Ref(a));
+        let back =
+            Document::open(d.save(&Default::default()).unwrap(), OpenOptions::default()).unwrap();
+        assert!(back.trailer().get(b"Info").is_none());
+    }
+
+    #[test]
+    fn reserving_stops_at_the_object_limit() {
+        let mut d = Document::empty(OpenOptions {
+            limits: Limits {
+                max_objects: 4,
+                ..Limits::default()
+            },
+            ..OpenOptions::default()
+        });
+        assert!(d.reserve().is_ok());
+        assert!(d.reserve().is_err());
+        assert_eq!(d.next_object_number(), 4);
     }
 }

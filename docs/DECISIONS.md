@@ -3647,3 +3647,17 @@ Decided 2026-12-24. Amends D247; follows D239.
 - **Not done:** `add_annotation` and `add_link` still walk the tree for each call.
 - **Tests:** `pagetree.rs`: walks counted; the kept tree against a fresh walk; damaged trees and font objects in the tree against draws that always walk; other edits and restores. `textdraw.rs`: the lists of many pages are each found.
 - **Size:** core WASM +1,808 bytes.
+
+## D250 — Tagged merge: one insert and fewer lookups per object, equal attributes shared (#306)
+Decided 2026-12-24. Amends D34 (each input's copies); follows D181, D200 and D248.
+- **Profile** (0000376 merged with itself): the cost is linear, about 3 µs per object written. Copying objects is 24%, deflating object streams 22%.
+- **Copier:** `Document::reserve` takes a number without storing an object, so each object is inserted once. Page-tree nodes are in the copier's blocked set, one lookup less per reference.
+- **Save:** the queue keeps the object it looked up. Output numbers are a list by object number, with a map for numbers past twice the object count and for a second generation, so a hostile number can't make the list long. One pass over a dictionary finds the FontFile keys.
+- **Attributes:** while the tree is copied, a dictionary with an `/O` name and no reference or stream becomes one object with any written the same, over all inputs. At most 512 values and name or string bytes (1 KiB written) are compared, and 16,384 kept. Elements and objects with `/StructParent` stay their own. Two inputs whose class maps name equal attributes no longer clash.
+- **Result** (WASM, self-merge, open to save): 0000376 532 → 457 ms, 17.99 → 17.59 MB, peak memory 191 → 167 MB. 0000508, 0000367, 0000722, 0000174 and 0000406 4–8% faster, untagged files about 2%. Looking for equal attributes costs about 1% more instructions where there are none.
+- **Output:** copier and save are byte for byte the same on 1,029 files in six modes. Sharing changes 372 of the merged outputs: every reachable value is equal, only attribute objects are fewer, and `qpdf --check` says the same. 13 of them are larger, by under 500 bytes.
+- **Effect on editing:** in a merged document, changing a shared attribute object changes it for every element that uses it.
+- **Rejected:** a dense cache of the copier's answers (under 0.5%); skipping the share map for the last input, and reserving the copier's map (0.3% or less each).
+- **Not taken:** shorter chains in `deflate_small`. A chain of 8 instead of 24 makes tagged merges 3–6% faster and files 0.02–0.2% larger.
+- **Tests:** `merge.rs` for what is and isn't shared; `writer.rs` and `document.rs` for sparse object numbers and reserved ones.
+- **Size:** core WASM +1,517 bytes.

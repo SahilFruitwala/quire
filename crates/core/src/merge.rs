@@ -735,8 +735,6 @@ pub(crate) fn set_owner(out: &mut Document, dict: &Dict, page: ObjId) {
 /// [`Document::insert_pages_from`], D119).
 pub(crate) struct Copier<'s> {
     src: &'s Document,
-    /// Every page-tree node of the source (never followed).
-    tree_nodes: &'s BTreeSet<ObjId>,
     /// Selected source page → its (first) copy.
     pub(crate) page_map: IdMap<ObjId>,
     /// Source object → output object, for everything else.
@@ -752,7 +750,8 @@ pub(crate) struct Copier<'s> {
     overrides: IdMap<Object>,
     /// The source has an `/AcroForm`: widgets are kept (D25).
     keep_widgets: bool,
-    /// Pruned form fields: references to them become null.
+    /// Never followed, references to them become null: every page-tree
+    /// node of the source, pruned form fields and pruned elements.
     blocked: IdSet,
     /// Kept form fields (copied once per input, never shared).
     fields: IdSet,
@@ -769,19 +768,21 @@ pub(crate) struct Copier<'s> {
     /// The source's structure index (D139): its elements not in
     /// `struct_elems` were skipped by the pruner, and are dropped.
     struct_index: Option<std::sync::Arc<structure::Index>>,
-    /// When true, every newly allocated source object is recorded in
-    /// `struct_elems` so it is not shared with later inputs of the same doc.
-    pub(super) tracking_struct: bool,
+    /// Set while the structure tree is copied: every newly allocated source
+    /// object is then recorded in `struct_elems`, so it is not shared with
+    /// later inputs of the same doc, and equal attribute objects become one.
+    attrs: Option<structure::Attrs>,
     /// When true, `out` is a fresh document with no populated caches, so
-    /// `add_raw`/`set_raw` can skip cache resets.
+    /// `reserve`/`set_raw` can skip cache resets.
     pub(super) raw_out: bool,
 }
 
 impl<'s> Copier<'s> {
-    pub(crate) fn new(src: &'s Document, tree_nodes: &'s BTreeSet<ObjId>) -> Self {
+    pub(crate) fn new(src: &'s Document, tree_nodes: &BTreeSet<ObjId>) -> Self {
+        let mut blocked = IdSet::default();
+        blocked.extend(tree_nodes.iter().copied());
         Copier {
             src,
-            tree_nodes,
             page_map: IdMap::default(),
             map: IdMap::default(),
             queue: VecDeque::new(),
@@ -790,14 +791,14 @@ impl<'s> Copier<'s> {
             names: BTreeMap::new(),
             overrides: IdMap::default(),
             keep_widgets: false,
-            blocked: IdSet::default(),
+            blocked,
             fields: IdSet::default(),
             struct_elems: IdSet::default(),
             struct_parent: IdMap::default(),
             first_copies: IdMap::default(),
             xkeys: None,
             struct_index: None,
-            tracking_struct: false,
+            attrs: None,
             raw_out: false,
         }
     }
@@ -954,8 +955,7 @@ impl<'s> Copier<'s> {
         if let Some(p) = self.page_map.get(&id) {
             return Ok(Object::Ref(*p));
         }
-        if self.tree_nodes.contains(&id)
-            || self.blocked.contains(&id)
+        if self.blocked.contains(&id)
             || self
                 .struct_index
                 .as_ref()
@@ -966,17 +966,34 @@ impl<'s> Copier<'s> {
         if let Some(n) = self.map.get(&id) {
             return Ok(Object::Ref(*n));
         }
-        if matches!(self.src.get(id)?, Object::Null) {
+        let src = self.src;
+        let source = src.get(id)?;
+        if matches!(source, Object::Null) {
             return Ok(Object::Null);
         }
+        // While the tree is copied, an attribute object equal to one copied
+        // before is that one (D250).
+        let mut key = None;
+        if let Some(attrs) = &self.attrs {
+            key = structure::Attrs::key(source).filter(|_| !self.overrides.contains_key(&id));
+            if let Some(n) = key.as_deref().and_then(|k| attrs.get(k)) {
+                self.map.insert(id, n);
+                self.struct_elems.insert(id);
+                return Ok(Object::Ref(n));
+            }
+        }
+        // Filled by `drain`; nothing reads it before.
         let new = if self.raw_out {
-            out.add_raw(Object::Null)?
+            out.reserve()?
         } else {
             out.add(Object::Null)?
         };
         self.map.insert(id, new);
-        if self.tracking_struct {
+        if let Some(attrs) = &mut self.attrs {
             self.struct_elems.insert(id);
+            if let Some(key) = key {
+                attrs.add(key, new);
+            }
         }
         self.queue.push_back((id, new));
         Ok(Object::Ref(new))

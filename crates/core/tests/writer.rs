@@ -1294,3 +1294,59 @@ fn strip_hidden_cannot_be_incremental() {
         .unwrap_err();
     assert_eq!(e.kind, quire_pdf::ErrorKind::InvalidArgument);
 }
+
+/// Object numbers far apart, so that the writer's list by number is much
+/// shorter than the largest of them: the same graph is written, renumbered
+/// from 1 (D250).
+#[test]
+fn sparse_object_numbers() {
+    let far = 4_000_000_000u32;
+    let bodies = [
+        (1, format!("<</Type /Catalog /Pages {far} 0 R>>")),
+        (7, "<</Title (t) /Self 7 0 R>>".to_owned()),
+        (
+            far,
+            format!("<</Type /Pages /Kids [{} 0 R] /Count 1>>", far + 5),
+        ),
+        (
+            far + 5,
+            format!("<</Type /Page /Parent {far} 0 R /MediaBox [0 0 9 9] /Own 7 0 R /Gone 9 0 R>>"),
+        ),
+    ];
+    let mut data = b"%PDF-1.4\n".to_vec();
+    let mut table = "xref\n0 1\n0000000000 65535 f \n".to_owned();
+    for (num, body) in &bodies {
+        table.push_str(&format!("{num} 1\n{:010} 00000 n \n", data.len()));
+        data.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let at = data.len();
+    data.extend_from_slice(
+        format!(
+            "{table}trailer\n<</Size {} /Root 1 0 R /Info 7 0 R>>\nstartxref\n{at}\n%%EOF\n",
+            far + 6
+        )
+        .as_bytes(),
+    );
+    let src = strict(data);
+    assert_eq!(src.object_ids().last(), Some(&ObjId::new(far + 5, 0)));
+    for opts in [SaveOptions::default(), classic()] {
+        let back = strict(src.save(&opts).unwrap());
+        let root = |d: &Document| Object::Ref(d.xref().root().unwrap());
+        assert!(same_graph(&src, &root(&src), &back, &root(&back), 0));
+        assert!(back.object_ids().iter().all(|id| id.num < 16));
+    }
+    // And through a merge, which copies into numbers of its own.
+    let merged = merge(&[
+        MergeInput {
+            doc: &src,
+            pages: None,
+        },
+        MergeInput {
+            doc: &src,
+            pages: None,
+        },
+    ])
+    .unwrap();
+    let back = strict(merged.save(&SaveOptions::default()).unwrap());
+    assert_eq!(page_count(&back), 2);
+}
