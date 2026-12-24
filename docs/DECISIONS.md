@@ -3789,7 +3789,7 @@ Decided 2026-12-24. Follows D261.
 - **Problem:** undoing PNG predictors was the slowest part of pages with PNG-filtered images, and the first time a stream was read it took twice as long. Each byte chose its row's filter anew and checked every read, each row was allocated, and all rows were done in one call, which V8 can't optimize while it runs (D261).
 - **Change:** `filters::undo_row` undoes one row in place in the output, with one loop for each filter. A loop walks the row beside itself, moved by a pixel, so one serves pixels of every size. The TIFF predictor is the same as Sub.
 - **Copies for pixels of 1, 3 and 4 bytes** were as fast and 6.6 KB larger.
-- **Speed** (WASM, Node 24, first page at 1.5×): `0000544` 465 → 305 ms (MuPDF 546); its first draw in a new process 885 → 557 ms.
+- **Speed** (WASM, Node 24, `0000544`, first page at 1.5×): 297 → 266 ms (MuPDF 446). First draws in a new process gain most: `0000544` 558 → 399 ms, `0000267` 162 → 81, `0000449` 79 → 56.
 - **Tests:** `filters.rs`: every filter, pixels of 1–12 bytes, rows of 1–29 bytes and last rows cut short, against the definition.
 - **Size:** core WASM +1 KB.
 
@@ -3797,7 +3797,7 @@ Decided 2026-12-24. Follows D261.
 Decided 2026-12-24. Follows D195, D261 and D262.
 - **Problem:** `load_image` was the largest part of the time a first draw takes over later ones. V8 starts every function in quick, slow code and replaces it only at a later call. The helpers that work on a row each had one caller, so `wasm-opt` inlined them, and whole images went through the slow code.
 - **Change:** those helpers, the rows of masks and the bands of turned images (D259) are `#[inline(never)]` and listed in `KEEP_APART`. The arithmetic is unchanged.
-- **Speed, first draw in a new process** (with D262; WASM, Node 24): −4% on average over 111 corpus files, mostly without images; `0000267` 207 → 97 ms, `0000395` 118 → 78 ms, `0000449` 99 → 70 ms. Later draws take the same time.
+- **Speed, first draw in a new process** (WASM, Node 24): `0000544` 399 → 345 ms, `0000395` 80 → 76 ms; `0000267` and `0000449` no change. Together with D262, −4% on average over 111 corpus files, mostly without images. Later draws take the same time.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **What is left** of a first draw's extra time is spread over the interpreter, the rasterizer and fonts; compiling about 420 KB of function bodies is some 5 ms of it.
 - **Size:** core WASM +0.3 KB.
@@ -3814,7 +3814,7 @@ Decided 2026-12-24. Follows D77, D159 and D257.
 Decided 2026-12-25. Follows D77, D257 and D261.
 - **Problem:** D261 converts opaque, unreduced DeviceCMYK sixteen pixels at a time. Photos with a soft or explicit mask, as most in transparency groups are, still went one by one, and so did blocks of reduced ones.
 - **Change:** unreduced, under a mask of the image's size: the same groups, but for those that are all transparent. Reduced: sixteen blocks' average inks are worked out in single precision and converted together (`masked_cmyk`, `inks_to_srgb8`). As in D261, a value that could round either way is worked out again in double precision.
-- **Speed** (WASM, Node 24, first page at 1.5×, with CI running beside it; before → after / MuPDF): `0000249` 352 → 277 / 247 ms, `0000157` 263 → 234 / 212, `0000502` 147 → 135 / 128, `0000302` 239 → 219 / 141.
+- **Speed** (WASM, Node 24, first page at 1.5×, median of three runs of 14, with an A/A control within 2%): `0000502` 124 → 107 ms (MuPDF 105), `0000157` 203 → 196 (192). `0000249`, `0000302` and `0000540`, which also have such images, don't change: little of their time is spent there. Timings taken beside other work had shown gains on them too, and were wrong.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Tests:** `image.rs`: blocks of random colours and weights against `masked_blocks`, which stays the general way; `render.rs`: the strips of D261 with soft masks.
 - **Size:** core WASM +4 KB, 3.7 KB under the budget.
