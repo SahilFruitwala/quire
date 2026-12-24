@@ -172,8 +172,8 @@ impl Document {
         // Without allocating: every field so far is compared.
         let under = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
         let taken = self
-            .locate_fields()?
-            .into_iter()
+            .locate_fields()
+            .iter()
             .any(|l| l.name == f.name || under(&l.name, &f.name) || under(&f.name, &l.name));
         if taken {
             return Err(bad(&format!("a field named '{}' already exists", f.name)));
@@ -522,15 +522,15 @@ impl Document {
             _ => Vec::new(),
         };
         fields.push(Object::Ref(field_id));
-        self.update(acro, |a| {
-            a.insert(Name::from("Fields"), Object::Array(fields));
-            if matches!(f.kind, NewFieldKind::Signature) {
-                // SignaturesExist | AppendOnly are set when signed (D33).
+        if matches!(f.kind, NewFieldKind::Signature) {
+            // SignaturesExist | AppendOnly are set when signed (D33).
+            self.update(acro, |a| {
                 if a.get(b"SigFlags").is_none() {
                     a.insert(Name::from("SigFlags"), Object::Integer(0));
                 }
-            }
-        });
+            });
+        }
+        self.append_field(acro, fields, field_id);
         Ok(field_id)
     }
 
@@ -733,14 +733,14 @@ impl Document {
     /// fillable field when `None`. Push buttons and signature fields are
     /// left as they are. Returns how many fields were reset.
     pub fn reset_fields(&mut self, names: Option<&[String]>) -> Result<usize> {
-        let fields = self.locate_fields()?;
+        let fields = self.locate_fields();
         if let Some(names) = names
             && let Some(n) = names.iter().find(|n| !fields.iter().any(|f| f.name == **n))
         {
             return Err(bad(&format!("no field named '{n}'")));
         }
         let mut count: usize = 0;
-        for f in fields {
+        for f in fields.iter() {
             if names.is_some_and(|n| !n.contains(&f.name)) {
                 continue;
             }
@@ -773,7 +773,7 @@ impl Document {
                         _ => "Off".to_owned(),
                     };
                     let mut need = false;
-                    self.select_state(&f, &state, &mut need);
+                    self.select_state(f, &state, &mut need);
                     if need {
                         self.set_need_appearances()?;
                     }
@@ -795,10 +795,10 @@ impl Document {
         let Some(acro) = self.acroform() else {
             return Ok(Vec::new());
         };
-        let Ok(Object::Array(co)) = self.get_key(&acro, b"CO") else {
+        let Ok(Object::Array(co)) = self.get_key(acro, b"CO") else {
             return Ok(Vec::new());
         };
-        let fields = self.locate_fields()?;
+        let fields = self.locate_fields();
         Ok(co
             .iter()
             .filter_map(Object::as_ref_id)

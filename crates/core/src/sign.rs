@@ -214,9 +214,9 @@ impl Document {
     }
 
     fn use_existing_field(&mut self, field: &str, sig_id: ObjId, lines: &[String]) -> Result<()> {
-        let located = self.locate_fields()?;
+        let located = self.locate_fields();
         let f = located
-            .into_iter()
+            .iter()
             .find(|f| f.name == field)
             .ok_or_else(|| invalid(format!("no field named {field:?}")))?;
         let fd = self
@@ -234,7 +234,7 @@ impl Document {
         let mut fd = fd;
         fd.insert(Name::from("V"), Object::Ref(sig_id));
         self.set(f.id, Object::Dict(fd));
-        for w in f.widgets {
+        for &w in &f.widgets {
             let Some(mut wd) = self.get(w)?.as_dict().cloned() else {
                 continue;
             };
@@ -277,7 +277,11 @@ impl Document {
             .get(opts.page)
             .cloned()
             .ok_or_else(|| invalid("page index out of range"))?;
-        let existing: Vec<String> = self.locate_fields()?.into_iter().map(|f| f.name).collect();
+        let existing: Vec<String> = self
+            .locate_fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
         let field_name = match &opts.new_field_name {
             Some(n) if existing.contains(n) => {
                 return Err(invalid(format!("a field named {n:?} already exists")));

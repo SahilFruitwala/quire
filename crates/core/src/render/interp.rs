@@ -2379,9 +2379,9 @@ impl Interp<'_> {
                 (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
                     let map = fields.get_or_insert_with(|| {
                         let mut m = HashMap::new();
-                        for f in doc.locate_fields().unwrap_or_default() {
-                            for w in f.widgets {
-                                m.insert(w, f.id);
+                        for f in doc.locate_fields().iter() {
+                            for w in &f.widgets {
+                                m.insert(*w, f.id);
                             }
                         }
                         m
