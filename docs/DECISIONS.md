@@ -3709,3 +3709,15 @@ Decided 2026-12-24. Replaces the checks of D249 and D251 that each call made for
 - **Output:** the same results, errors, saves (full and incremental) and text after 18 random edits on each of 936 corpus files.
 - **Tests:** `pagetree.rs`: about 36,000 random writes over trees of all shapes, each compared with a fresh walk; every page edit after every other, with walks counted.
 - **Size:** core WASM +2,438 bytes.
+
+## D255 — Pages come and go in place (#313)
+Decided 2026-12-24. Amends D56 and D119.
+- **Problem:** `insert_blank_page`, `insert_pages_from`, `copy_pages` and `delete_pages` built a new page tree for every call, writing every page, and looked at every destination for page numbers. 1,000 blank pages put into a 1,000-page document one at a time took 5.0 s.
+- **Change:** the first such call still builds a balanced tree (`rebuild_tree`), which is then walked and kept as *built*: nothing in it is inherited and every `/Count` is right. Later calls write only the new pages, the node they go in and the `/Count`s above it. A node left empty goes; the root stays. The tree is built again when a node would hold more than 256 pages, when more than 8 pages go at once, or when an edit has changed a page since the last look.
+- **Page numbers in destinations** are pinned to page objects by the first call (D56). After that only an object written since can hold one, so `Document::set` and `add` check what is written: something that holds a destination by number, or that may lead to one, has everything looked at again. Of a page only its annotations count, and up to 8 such pages are looked at alone. A number past the last page can't be pinned, so the smallest one is remembered, and everything is looked at again once there are that many pages.
+- **Speed** (WASM, Node 24, 1,000 calls on 1,000 pages): insert a blank page 4,953 → 8 ms, delete the last page 615 → 6 ms.
+- **Differences:** object numbers, since fewer nodes are made, and the shape of the tree in saved files after several calls.
+- **Not done:** `reorder_pages` builds a tree each time. It names every page anyway.
+- **Output:** after 18 random edits, half of them inserts, deletes and reorders, on each of 936 corpus files, the open document and its reopened saves (full and incremental) show the same page boxes, links, annotations, text and outline.
+- **Tests:** `pagetree.rs`: 2,400 random edits among destinations by number, each compared with a document that builds a new tree every time, and the `/Count`s, `/Parent`s and kids checked; a tree grown to 604 pages and cut to one.
+- **Size:** core WASM +11 KB.

@@ -7,11 +7,12 @@
 //! an incremental signature all see them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result, Warning, WarningCode};
 use crate::object::{Dict, Name, ObjId, Object};
-use crate::pagetree::{INHERITABLE, Page};
+use crate::pagetree::{INHERITABLE, Page, PageTree};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidArgument, msg.into())
@@ -90,8 +91,15 @@ pub(crate) fn rebuild_tree(doc: &mut Document, pages: &[Page]) -> Result<()> {
 /// destinations (loops are cut by a visited set as well).
 const MAX_DEST_HOLDERS: usize = 1_000_000;
 
-/// Edits collected while pinning destinations: object id → new value.
-type Edits = BTreeMap<ObjId, Object>;
+/// Destinations being pinned to `pages`.
+struct Edits<'a> {
+    pages: &'a [Page],
+    /// Object id → new value.
+    new: BTreeMap<ObjId, Object>,
+    /// The smallest page number found that is past the last page: it names
+    /// a page once there are more.
+    beyond: usize,
+}
 
 /// Rewrite destinations that name a page by number (`[3 /XYZ …]`) into
 /// ones naming the page object (`[12 0 R /XYZ …]`), so they keep pointing
@@ -100,10 +108,25 @@ type Edits = BTreeMap<ObjId, Object>;
 /// it for local destinations and viewers read it as a page index. Covers
 /// outline items, link annotations, GoTo actions, `/OpenAction` and named
 /// destinations (catalog `/Dests` and the `/Names /Dests` tree). Returns
-/// how many objects were rewritten.
+/// up to how many pages that holds: a number past the last page names one
+/// once there are more.
 fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
-    let ids: Vec<ObjId> = pages.iter().map(|p| p.id).collect();
-    let mut edits = Edits::new();
+    let mut edits = Edits {
+        pages,
+        new: BTreeMap::new(),
+        beyond: usize::MAX,
+    };
+    // Nothing else can name a page by number since the last time (D255).
+    if let Some((some, beyond)) = doc.unpinned_pages() {
+        edits.beyond = beyond;
+        let some = pages.iter().filter(|p| some.contains(&p.id));
+        pin_links(doc, some, &mut edits);
+        let beyond = edits.beyond;
+        for (id, obj) in edits.new {
+            doc.set(id, obj);
+        }
+        return Ok(beyond);
+    }
     let cat_id = match doc.trailer().get(b"Root") {
         Some(Object::Ref(id)) => Some(*id),
         _ => None,
@@ -114,8 +137,8 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
     // /OpenAction: a destination array or an action.
     if let Some(v) = cat.get(b"OpenAction").cloned() {
         let new = match doc.resolve(&v).ok() {
-            Some(Object::Array(_)) => pin_dest(doc, &ids, &mut edits, &v),
-            Some(Object::Dict(_)) => pin_action(doc, &ids, &mut edits, &v),
+            Some(Object::Array(_)) => pin_dest(doc, &mut edits, &v),
+            Some(Object::Dict(_)) => pin_action(doc, &mut edits, &v),
             _ => None,
         };
         if let Some(new) = new {
@@ -133,7 +156,7 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
             let mut d2 = d.clone();
             let mut changed = false;
             for (k, val) in d.iter() {
-                if let Some(new) = pin_dest(doc, &ids, &mut edits, val) {
+                if let Some(new) = pin_dest(doc, &mut edits, val) {
                     d2.insert(k.clone(), new);
                     changed = true;
                 }
@@ -141,7 +164,7 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
             if changed {
                 match holder {
                     Some(id) => {
-                        edits.insert(id, Object::Dict(d2));
+                        edits.new.insert(id, Object::Dict(d2));
                     }
                     None => {
                         cat.insert(Name::from("Dests"), Object::Dict(d2));
@@ -183,7 +206,7 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
                 let mut changed = false;
                 for (i, v) in pairs.iter().enumerate() {
                     if i % 2 == 1
-                        && let Some(new) = pin_dest(doc, &ids, &mut edits, v)
+                        && let Some(new) = pin_dest(doc, &mut edits, v)
                         && let Some(slot) = pairs2.get_mut(i)
                     {
                         *slot = new;
@@ -193,7 +216,7 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
                 if changed {
                     let mut d2 = d.clone();
                     d2.insert(Name::from("Names"), Object::Array(pairs2));
-                    edits.insert(id, Object::Dict(d2));
+                    edits.new.insert(id, Object::Dict(d2));
                 }
             }
         }
@@ -220,13 +243,32 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
                     stack.push(*k);
                 }
             }
-            if let Some(new) = pin_holder(doc, &ids, &mut edits, &d) {
-                edits.insert(id, Object::Dict(new));
+            if let Some(new) = pin_holder(doc, &mut edits, &d) {
+                edits.new.insert(id, Object::Dict(new));
             }
         }
     }
-    // Link annotations on every page.
-    for page in pages {
+    pin_links(doc, pages.iter(), &mut edits);
+
+    let beyond = edits.beyond;
+    for (id, obj) in edits.new {
+        doc.set(id, obj);
+    }
+    if cat_changed {
+        match cat_id {
+            Some(id) => doc.set(id, Object::Dict(cat)),
+            None => {
+                doc.trailer_mut()
+                    .insert(Name::from("Root"), Object::Dict(cat));
+            }
+        }
+    }
+    Ok(beyond)
+}
+
+/// Pin the link annotations of the pages `some`.
+fn pin_links<'a>(doc: &Document, some: impl Iterator<Item = &'a Page>, edits: &mut Edits<'_>) {
+    for page in some {
         let annots = match page.dict.get(b"Annots").map(|a| doc.resolve(a)) {
             Some(Ok(Object::Array(a))) => a.clone(),
             _ => continue,
@@ -239,60 +281,49 @@ fn pin_page_numbers(doc: &mut Document, pages: &[Page]) -> Result<usize> {
             if d.get(b"Subtype").and_then(Object::as_name) != Some(b"Link") {
                 continue;
             }
-            if let Some(new) = pin_holder(doc, &ids, &mut edits, &d) {
-                edits.insert(*aid, Object::Dict(new));
+            if let Some(new) = pin_holder(doc, edits, &d) {
+                edits.new.insert(*aid, Object::Dict(new));
             }
         }
     }
-
-    let n = edits.len().saturating_add(usize::from(cat_changed));
-    for (id, obj) in edits {
-        doc.set(id, obj);
-    }
-    if cat_changed {
-        match cat_id {
-            Some(id) => doc.set(id, Object::Dict(cat)),
-            None => {
-                doc.trailer_mut()
-                    .insert(Name::from("Root"), Object::Dict(cat));
-            }
-        }
-    }
-    Ok(n)
 }
 
 /// A destination value (`[n …]`, a reference to one, or a destination
 /// dictionary with `/D`) pinned to its page object. Returns the new value
 /// when the holder must change; an indirect array or dictionary is
 /// rewritten through `edits` instead and `None` is returned.
-fn pin_dest(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> Option<Object> {
+fn pin_dest(doc: &Document, edits: &mut Edits<'_>, v: &Object) -> Option<Object> {
     match v {
         Object::Ref(id) => {
             let obj = doc.get(*id).ok()?;
-            if let Some(new) = pin_inline(doc, ids, edits, obj) {
-                edits.insert(*id, new);
+            if let Some(new) = pin_inline(doc, edits, obj) {
+                edits.new.insert(*id, new);
             }
             None
         }
-        other => pin_inline(doc, ids, edits, other),
+        other => pin_inline(doc, edits, other),
     }
 }
 
-fn pin_inline(doc: &Document, ids: &[ObjId], edits: &mut Edits, o: &Object) -> Option<Object> {
+fn pin_inline(doc: &Document, edits: &mut Edits<'_>, o: &Object) -> Option<Object> {
     match o {
         Object::Array(a) => {
             let Some(Object::Integer(k)) = a.first() else {
                 return None;
             };
-            let page = usize::try_from(*k).ok().and_then(|k| ids.get(k))?;
+            let k = usize::try_from(*k).ok()?;
+            let Some(page) = edits.pages.get(k).map(|p| p.id) else {
+                edits.beyond = edits.beyond.min(k);
+                return None;
+            };
             let mut a2 = a.clone();
             if let Some(first) = a2.get_mut(0) {
-                *first = Object::Ref(*page);
+                *first = Object::Ref(page);
             }
             Some(Object::Array(a2))
         }
         Object::Dict(d) => {
-            let new = pin_dest(doc, ids, edits, d.get(b"D")?)?;
+            let new = pin_dest(doc, edits, d.get(b"D")?)?;
             let mut d2 = d.clone();
             d2.insert(Name::from("D"), new);
             Some(Object::Dict(d2))
@@ -302,7 +333,7 @@ fn pin_inline(doc: &Document, ids: &[ObjId], edits: &mut Edits, o: &Object) -> O
 }
 
 /// A GoTo action (direct or indirect) with its `/D` pinned.
-fn pin_action(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> Option<Object> {
+fn pin_action(doc: &Document, edits: &mut Edits<'_>, v: &Object) -> Option<Object> {
     let (holder, action) = match v {
         Object::Ref(id) => (Some(*id), doc.get(*id).ok()?.as_dict()?),
         Object::Dict(d) => (None, d),
@@ -311,12 +342,12 @@ fn pin_action(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> O
     if action.get(b"S").and_then(Object::as_name) != Some(b"GoTo") {
         return None;
     }
-    let new = pin_dest(doc, ids, edits, action.get(b"D")?)?;
+    let new = pin_dest(doc, edits, action.get(b"D")?)?;
     let mut a2 = action.clone();
     a2.insert(Name::from("D"), new);
     match holder {
         Some(id) => {
-            edits.insert(id, Object::Dict(a2));
+            edits.new.insert(id, Object::Dict(a2));
             None
         }
         None => Some(Object::Dict(a2)),
@@ -325,11 +356,11 @@ fn pin_action(doc: &Document, ids: &[ObjId], edits: &mut Edits, v: &Object) -> O
 
 /// An outline item or link annotation with its `/Dest` or GoTo `/A`
 /// pinned, when the dictionary itself must change.
-fn pin_holder(doc: &Document, ids: &[ObjId], edits: &mut Edits, d: &Dict) -> Option<Dict> {
+fn pin_holder(doc: &Document, edits: &mut Edits<'_>, d: &Dict) -> Option<Dict> {
     let (key, new) = if let Some(dest) = d.get(b"Dest") {
-        (b"Dest".as_slice(), pin_dest(doc, ids, edits, dest)?)
+        (b"Dest".as_slice(), pin_dest(doc, edits, dest)?)
     } else {
-        (b"A".as_slice(), pin_action(doc, ids, edits, d.get(b"A")?)?)
+        (b"A".as_slice(), pin_action(doc, edits, d.get(b"A")?)?)
     };
     let mut d2 = d.clone();
     d2.insert(Name::new(key), new);
@@ -378,21 +409,26 @@ impl Document {
         let mut gone: BTreeSet<ObjId> = BTreeSet::new();
         gone.extend(selected(self, pages)?.iter().map(|p| p.id));
         let tree = self.page_tree()?;
-        let kept: Vec<Page> = tree
-            .pages
-            .iter()
-            .filter(|p| !gone.contains(&p.id))
-            .cloned()
-            .collect();
-        if kept.is_empty() {
+        if tree.pages.iter().all(|p| gone.contains(&p.id)) {
             return Err(invalid("cannot delete every page"));
         }
-        pin_page_numbers(self, &tree.pages)?;
-        rebuild_tree(self, &kept)?;
+        let pinned = pin_page_numbers(self, &tree.pages)?;
+        let left = self.delete_kept(tree, &gone, pinned).err();
+        let rebuilt = left.is_some();
+        if let Some(tree) = left {
+            let kept = tree.pages.iter().filter(|p| !gone.contains(&p.id));
+            let kept: Vec<Page> = kept.cloned().collect();
+            drop(tree);
+            rebuild_tree(self, &kept)?;
+        }
         for id in &gone {
             self.set(*id, Object::Null);
         }
-        Ok(())
+        if rebuilt {
+            self.keep_built(&[], pinned)
+        } else {
+            Ok(())
+        }
     }
 
     /// Put the pages in a new order: `order` lists every 0-based page
@@ -427,8 +463,10 @@ impl Document {
         if order.iter().enumerate().all(|(k, &i)| k == i) {
             return Ok(());
         }
-        pin_page_numbers(self, &tree.pages)?;
-        rebuild_tree(self, &pages)
+        let pinned = pin_page_numbers(self, &tree.pages)?;
+        drop(tree);
+        rebuild_tree(self, &pages)?;
+        self.keep_built(&[], pinned)
     }
 }
 
@@ -485,15 +523,21 @@ fn not_copied(doc: &Document, code: WarningCode, n: usize, why: &str) -> Result<
 fn insert_into_tree(
     doc: &mut Document,
     at: usize,
-    before: Vec<Page>,
+    before: Arc<PageTree>,
     new: Vec<Page>,
 ) -> Result<()> {
-    let mut pages = before.clone();
+    let pinned = pin_page_numbers(doc, &before.pages)?;
+    let Err(before) = doc.insert_kept(before, at, &new, pinned) else {
+        return Ok(());
+    };
+    let ids: Vec<ObjId> = new.iter().map(|p| p.id).collect();
+    let mut pages = before.pages.clone();
+    drop(before);
     let tail = pages.split_off(at.min(pages.len()));
     pages.extend(new);
     pages.extend(tail);
-    pin_page_numbers(doc, &before)?;
-    rebuild_tree(doc, &pages)
+    rebuild_tree(doc, &pages)?;
+    doc.keep_built(&ids, pinned)
 }
 
 /// Remove keys that tie an object to its source's structure tree (D34):
@@ -516,8 +560,8 @@ impl Document {
     /// the displayed size of the page now at `at` (the last page when
     /// appending), or US Letter in a document without pages.
     pub fn insert_blank_page(&mut self, at: usize, size: Option<(f64, f64)>) -> Result<()> {
-        let before = self.page_tree()?.pages.clone();
-        let count = before.len();
+        let before = self.page_tree()?;
+        let count = before.pages.len();
         let at = insertion(at, count)?;
         let (w, h) = match size {
             Some(s) => s,
@@ -562,8 +606,8 @@ impl Document {
     /// need merging into this document's form), each with a warning.
     /// Optional content the pages use is added to this document's.
     pub fn insert_pages_from(&mut self, at: usize, src: &Document, pages: &[usize]) -> Result<()> {
-        let before = self.page_tree()?.pages.clone();
-        let count = before.len();
+        let before = self.page_tree()?;
+        let count = before.pages.len();
         let at = insertion(at, count)?;
         let tree = src.page_tree()?;
         let selected = pick(&tree.pages, pages)?;
@@ -646,10 +690,10 @@ impl Document {
     /// Form widgets aren't copied (a field's widgets are its own), with a
     /// warning, and copies leave the structure tree.
     pub fn copy_pages(&mut self, at: usize, pages: &[usize]) -> Result<()> {
-        let before = self.page_tree()?.pages.clone();
-        let count = before.len();
+        let before = self.page_tree()?;
+        let count = before.pages.len();
         let at = insertion(at, count)?;
-        let sources: Vec<Page> = pick(&before, pages)?.into_iter().cloned().collect();
+        let sources: Vec<Page> = pick(&before.pages, pages)?.into_iter().cloned().collect();
         let mut new = Vec::with_capacity(sources.len());
         let mut widgets = 0usize;
         for page in sources {
