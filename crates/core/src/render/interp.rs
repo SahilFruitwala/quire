@@ -437,14 +437,102 @@ pub(crate) fn run_page(
         it.dev.page_group(s);
     }
     let mut r = it.run(&ops, res, GState::new(crate::content::IDENTITY), 0);
-    if page_space.is_some() {
-        it.dev.end_page_group();
-    }
+    it.dev.end_page_group();
     if r.is_ok() && annotations {
         r = it.annotations(page);
     }
     *fonts = std::mem::take(&mut it.fonts);
     r
+}
+
+/// The blend mode an ExtGState sets: `/BM` as a name, or an array to take
+/// the first known one of (§11.6.3).
+fn blend_of(doc: &Document, ext: &Dict) -> Option<Blend> {
+    match doc.resolve(ext.get(b"BM")?).ok()? {
+        Object::Name(n) => Blend::from_name(n.as_bytes()),
+        Object::Array(a) => a
+            .iter()
+            .find_map(|o| doc.resolve(o).ok()?.as_name().and_then(Blend::from_name)),
+        _ => None,
+    }
+}
+
+/// Whether the page's own content sets a blend mode that would show the
+/// paper through, so that it has to be drawn as an isolated group and only
+/// then put on the paper (§11.4.7, D266): any but Normal and, on `white`
+/// paper, Multiply. That one is linear in the backdrop and gives the source
+/// over white, so blending over the paper equals isolating and then
+/// papering. It is by far the most common mode, and those pages keep their
+/// speed and bytes.
+pub(crate) fn blends_with_paper(doc: &Document, page: &Page, white: bool) -> bool {
+    let res = dict_of(doc, page.dict.get(b"Resources"));
+    ops_blend(
+        doc,
+        &page_ops(doc, page),
+        res,
+        white,
+        &mut HashSet::new(),
+        0,
+    )
+}
+
+/// [`blends_with_paper`] over one content stream and the forms it draws,
+/// each looked into once (`seen`).
+fn ops_blend(
+    doc: &Document,
+    ops: &[Op],
+    res: Option<&Dict>,
+    white: bool,
+    seen: &mut HashSet<ObjId>,
+    depth: usize,
+) -> bool {
+    ops.iter().any(|op| {
+        let kind: &[u8] = match op.operator() {
+            b"gs" => b"ExtGState",
+            b"Do" => b"XObject",
+            _ => return false,
+        };
+        let Some(Object::Name(name)) = op.operands().first() else {
+            return false;
+        };
+        let Some(entry) = res
+            .and_then(|r| dict_of(doc, r.get(kind)))
+            .and_then(|d| d.get(name.as_bytes()))
+        else {
+            return false;
+        };
+        if kind == b"ExtGState" {
+            return dict_of(doc, Some(entry))
+                .and_then(|e| blend_of(doc, e))
+                .is_some_and(|b| b != Blend::Normal && !(white && b == Blend::Multiply));
+        }
+        let id = entry.as_ref_id();
+        if depth >= MAX_FORM_DEPTH || id.is_some_and(|id| !seen.insert(id)) {
+            return false;
+        }
+        let Ok(Object::Stream(s)) = doc.resolve(entry) else {
+            return false;
+        };
+        // Images aren't content; a form may leave `/Subtype` out.
+        let subtype = doc.get_key(&s.dict, b"Subtype").ok();
+        if subtype
+            .and_then(Object::as_name)
+            .is_some_and(|t| t != b"Form")
+        {
+            return false;
+        }
+        // What blends inside an isolated group never meets the page.
+        if let Some(g) = dict_of(doc, s.dict.get(b"Group"))
+            && doc.get_key(g, b"S").ok().and_then(Object::as_name)
+                == Some(b"Transparency".as_slice())
+            && matches!(doc.get_key(g, b"I"), Ok(Object::Bool(true)))
+        {
+            return false;
+        }
+        let res = dict_of(doc, s.dict.get(b"Resources")).or(res);
+        stream_ops(doc, id, s)
+            .is_some_and(|ops| ops_blend(doc, &ops, res, white, seen, depth.saturating_add(1)))
+    })
 }
 
 /// The page's content, parsed, from the document's cache when it's there
@@ -1766,24 +1854,8 @@ impl Interp<'_> {
         {
             gs.set_intent(i);
         }
-        // Blend mode: a name, or an array to take the first known one of
-        // (§11.6.3).
-        match get(b"BM") {
-            Some(Object::Name(n)) => {
-                if let Some(b) = Blend::from_name(n.as_bytes()) {
-                    gs.blend = b;
-                }
-            }
-            Some(Object::Array(a)) => {
-                if let Some(b) = a
-                    .iter()
-                    .filter_map(|o| doc.resolve(o).ok()?.as_name().and_then(Blend::from_name))
-                    .next()
-                {
-                    gs.blend = b;
-                }
-            }
-            _ => {}
+        if let Some(b) = blend_of(doc, ext) {
+            gs.blend = b;
         }
         if let Some(sm) = ext.get(b"SMask") {
             let soft = match doc.resolve(sm) {

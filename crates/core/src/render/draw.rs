@@ -640,6 +640,9 @@ pub struct DrawDevice {
     page_space: GroupSpace,
     /// The pixel the canvas started as, which isn't page content.
     backdrop: [u8; 4],
+    /// The opaque pixel to put under the page's content once it is drawn,
+    /// for a page drawn as an isolated group on a clear canvas (D266).
+    paper: Option<[u8; 4]>,
     /// Remembered ink-space composites for [`DrawDevice::composite_layer`]
     /// (D189): a fixed 4096 slots (80 KiB), made on first use and not
     /// counted in `max_bytes`.
@@ -737,11 +740,20 @@ impl DrawDevice {
             spare_dirty: IRect::default(),
             page_space: GroupSpace::Rgb,
             backdrop: px4,
+            paper: None,
             memo: Memo::default(),
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
         })
+    }
+
+    /// Draw the page as an isolated group (§11.4.7, D266): clear the
+    /// canvas, keeping what it was filled with, which must be opaque, to
+    /// put under the content once it is drawn.
+    pub(crate) fn isolate_page(&mut self) {
+        self.paper = Some(std::mem::take(&mut self.backdrop));
+        self.data.fill(0);
     }
 
     /// The premultiplied pixel a canvas filled with `background` holds.
@@ -1580,10 +1592,15 @@ impl Device for DrawDevice {
     }
 
     fn end_page_group(&mut self) {
-        let (width, backdrop) = (self.width, self.backdrop);
-        let space = self.page_space.clone();
-        for row in rect_rows(&mut self.data, IRect::new(0, 0, i32::MAX, i32::MAX), width) {
-            space.project(row, backdrop);
+        if !self.page_space.is_rgb() {
+            let (width, backdrop) = (self.width, self.backdrop);
+            let space = self.page_space.clone();
+            for row in rect_rows(&mut self.data, IRect::new(0, 0, i32::MAX, i32::MAX), width) {
+                space.project(row, backdrop);
+            }
+        }
+        if let Some(paper) = self.paper.take() {
+            put_on_paper(&mut self.data, paper);
         }
     }
 
@@ -2015,6 +2032,24 @@ fn turn_band<const SIDE: usize>(
             let column = rows.iter().skip(x).step_by(w);
             for (d, s) in line.iter_mut().skip(y0).zip(column) {
                 *d = *s;
+            }
+        }
+    }
+}
+
+/// Composite the premultiplied pixels of `data` over the opaque pixel
+/// `paper` (§11.4.7, D266).
+fn put_on_paper(data: &mut [u8], paper: [u8; 4]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        match px[3] {
+            0 => *px = paper,
+            255 => {}
+            a => {
+                let left = 255u32.saturating_sub(u32::from(a));
+                for (c, p) in px.iter_mut().zip(paper) {
+                    let under = div255(u32::from(p).saturating_mul(left).saturating_add(127));
+                    *c = c.saturating_add(under as u8);
+                }
             }
         }
     }

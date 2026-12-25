@@ -135,12 +135,14 @@ fn program(doc: &Document, desc: &Dict) -> (Program, Option<Vec<u8>>) {
 
 /// Code → glyph name for a simple font (§9.6.6): `/Encoding` (a name, or
 /// a dictionary with `/BaseEncoding` and `/Differences`) over the font's
-/// built-in encoding.
+/// built-in encoding. Symbol and ZapfDingbats have none of a named
+/// encoding's Latin glyphs, so unembedded they ignore its name (D267).
 fn simple_names(
     doc: &Document,
     font: &Dict,
     desc: Option<&Dict>,
     truetype: bool,
+    embedded: bool,
 ) -> Vec<Option<String>> {
     use crate::std14::{MAC_ROMAN, NONE, STANDARD, WIN_ANSI, glyph_names};
     let table = |t: &[u16; 256]| -> Vec<Option<String>> {
@@ -152,17 +154,20 @@ fn simple_names(
             })
             .collect()
     };
+    let base_font = font
+        .get(b"BaseFont")
+        .and_then(Object::as_name)
+        .unwrap_or_default();
+    let std14 = crate::font::std14_builtin(base_font);
+    let own = !embedded && std14.is_some();
     let named = |n: &[u8]| match n {
+        _ if own => None,
         b"WinAnsiEncoding" => Some(table(&WIN_ANSI)),
         b"MacRomanEncoding" => Some(table(&MAC_ROMAN)),
         b"StandardEncoding" => Some(table(&STANDARD)),
         _ => None,
     };
-    let base_font = font
-        .get(b"BaseFont")
-        .and_then(Object::as_name)
-        .unwrap_or_default();
-    let builtin = crate::font::std14_builtin(base_font)
+    let builtin = std14
         .map(|v| {
             v.into_iter()
                 .map(|n| n.map(str::to_owned))
@@ -264,7 +269,7 @@ impl RenderFont {
             .unwrap_or_default();
         match f.geom.kind {
             FontKind::Type3 => {
-                let names = simple_names(doc, dict, None, false);
+                let names = simple_names(doc, dict, None, false, true);
                 f.type3 = Some(Type3 {
                     char_procs: dict_of(doc, dict.get(b"CharProcs"))
                         .cloned()
@@ -284,7 +289,8 @@ impl RenderFont {
                     }
                     _ => matches!(program, Program::TrueType(_)),
                 };
-                let names = simple_names(doc, dict, desc, truetype);
+                let embedded = !matches!(program, Program::None);
+                let names = simple_names(doc, dict, desc, truetype, embedded);
                 if matches!(program, Program::None) && !fonts.is_empty() {
                     let w = substitute::wanted(doc, base, desc, None);
                     f.sub = substitute::chain(fonts, w);

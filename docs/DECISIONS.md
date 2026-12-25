@@ -1040,7 +1040,7 @@ Decided 2026-11-23. Before this, the renderer drew constant alpha only. Pages wi
   - **The 122 transparency pages:** 1.34× → 1.82× of MuPDF at 1.5×, and 1.32× → 1.39× at 0.25×. Before, they skipped this work and drew wrong.
   - **All 1,300 image pages:** 1.38× → 1.43× at 1.5× and 0.95× → 0.96× at 0.25×. That difference is the transparency pages among them.
   - **Worst page:** six page-sized gradient soft masks, about 7× its old time, mostly drawing the gradients. Making shadings write opaque, fully covered pixels directly and making their per-pixel loop generic cut that page's instructions by 27%.
-- **Not done (stage 2):** knockout groups (`/K`), group colour spaces (`/CS`, blending happens in sRGB; *group colour spaces: D188*), page-level groups, non-isolated groups in other blend modes, and `/TR` arrays (*knockout groups, `/TR`: D196*). Faster large shadings, or soft masks drawn at lower resolution, would close most of the preview gap.
+- **Not done (stage 2):** knockout groups (`/K`), group colour spaces (`/CS`, blending happens in sRGB; *group colour spaces: D188*), page-level groups (*the page as an isolated group: D266*), non-isolated groups in other blend modes, and `/TR` arrays (*knockout groups, `/TR`: D196*). Faster large shadings, or soft masks drawn at lower resolution, would close most of the preview gap.
 - **Size:** WASM 2,075,322 → 2,090,342 bytes (+15.0 KB), about 6.8 KB under D6's 2 MiB. Blend names come from a table and the mask cache is a list, which saved about 3 KB.
 
 ## D79 — Faster shadings: rows and lazy colour tables
@@ -3818,6 +3818,26 @@ Decided 2026-12-25. Follows D77, D257 and D261.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Tests:** `image.rs`: blocks of random colours and weights against `masked_blocks`, which stays the general way; `render.rs`: the strips of D261 with soft masks.
 - **Size:** core WASM +4 KB, 3.7 KB under the budget.
+
+## D266 — Blend modes over empty page: the page is an isolated group
+Decided 2026-12-25. Extends D78 and D188. From ISO 32000 §11.4.7 (the page group): a page put directly on the medium is an isolated group whatever its `/I` says, and its result is then composited with the medium's colour. Adobe's copy of the text was out of reach here; the rule was read in quoted extracts, and the clause number is D188's.
+- **Problem:** content was blended with the white the canvas starts as. Over empty page Screen, Overlay, Lighten, ColorDodge, ColorBurn, SoftLight, Hue, Saturation and Color drew nothing, Difference and Exclusion inverted, and HardLight and Luminosity were off. `0000558` lost its yellow underlines.
+- **Change:** a page whose content sets such a mode is drawn on a clear canvas, projected to its group space (D188), and then put on the background (`isolate_page`, `end_page_group`). `blends_with_paper` finds these pages from the `gs` and `Do` operators of the page and its forms, whose parsed content the drawing then reuses. It does not look into isolated groups, which never blend with the page.
+- **Multiply on white paper is left out:** it is linear in the backdrop and gives the source over white, so the result is the same. It is the most common mode, and those pages keep their speed and bytes. On another background it counts.
+- **Annotations** are drawn after the page is on its paper, as before. MuPDF 1.28.7 and PDFium, run as black boxes, do the same.
+- **Against the other engines:** over empty page all 16 modes give the source colour in all three, for paths and forms. pdf.js blends with the white canvas, as Quire did.
+- **Output:** pages 1–3 of 1,284 corpus files at 1×: 14 of 2,627 pages change. At 2×, pixels more than 40 levels from MuPDF: `0000558` 2.55% → 2.09%, `0000428` p1 0.69% → 0.61%; none of the others moves by more than 0.01 points.
+- **Speed** (native, five of those pages at 1.5×, whole process, best of three): 1.03–1.08× the time before. Other pages only pay for a pass over their operators.
+- **Not done:** a mode set only inside a tiling pattern's cell or a Type 3 glyph doesn't isolate the page. `/K` on the page group is still ignored (D196).
+- **Size:** core WASM +2.5 KB with D267, 1.3 KB under the budget.
+
+## D267 — Symbol and ZapfDingbats keep their own encoding when not embedded
+Decided 2026-12-25. Extends D66 and D96.
+- **Problem:** form tools write check boxes in `/ZapfDingbats` with `/Encoding /WinAnsiEncoding`. Quire took the names from WinAnsiEncoding, so code 0x33 was `three`: a "3" in place of ✓, with no width.
+- **Change:** when one of the two fonts isn't embedded, WinAnsiEncoding, MacRomanEncoding and StandardEncoding, as `/Encoding` or `/BaseEncoding`, are ignored, for glyphs and for widths. `/Differences` still apply, over the font's own encoding. The fonts have none of the Latin letters those encodings name (ISO 32000 Annex D gives each its own encoding). MuPDF 1.28.7 does the same, and so does PDFium for `/Type1` fonts.
+- **Embedded fonts** follow `/Encoding` as before: their program may have those names.
+- **Output:** of the same 2,627 pages, the three of `cropped-rotated-scaled.pdf` change; their check boxes show ticks.
+- **Not done:** extracted text for such a code is still "3", as in MuPDF. `SymbolMT` with a named encoding still draws Latin letters: taking it as Symbol would also change the text of embedded ones.
 
 ## D268 — A render warns about text it has no font for
 Decided 2026-12-25. Follows D17 and D66.

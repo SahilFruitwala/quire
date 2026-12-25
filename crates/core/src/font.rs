@@ -535,10 +535,13 @@ fn std_width(f: &Std14, glyph: u16) -> Option<f64> {
 }
 
 /// Code → glyph name index for a simple font using standard metrics.
-fn encoding_names(doc: &Document, font: &Dict, std: &Std14) -> [u16; 256] {
+/// Unembedded Symbol and ZapfDingbats have none of a named encoding's
+/// Latin glyphs, so they start from their own (§9.6.6, D267).
+fn encoding_names(doc: &Document, font: &Dict, std: &Std14, unembedded: bool) -> [u16; 256] {
     let symbolic = matches!(std.name, "Symbol" | "ZapfDingbats");
     let base_of = |n: &[u8]| -> Option<[u16; 256]> {
         match n {
+            _ if symbolic && unembedded => None,
             b"WinAnsiEncoding" => Some(WIN_ANSI),
             b"MacRomanEncoding" => Some(MAC_ROMAN),
             b"StandardEncoding" => Some(STANDARD),
@@ -801,7 +804,14 @@ impl Font {
                 std = std14_for(fallback);
             }
             if let Some(s) = std {
-                let names = encoding_names(doc, dict, s);
+                // Exactly named, with no program of its own (D267).
+                let unembedded = matched.is_some_and(|(_, exact)| exact)
+                    && !desc.is_some_and(|d| {
+                        [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"]
+                            .iter()
+                            .any(|k| d.get(k).is_some())
+                    });
+                let names = encoding_names(doc, dict, s, unembedded);
                 for (slot, g) in f.simple_widths.iter_mut().zip(names) {
                     *slot = if g == NONE {
                         missing
@@ -1309,6 +1319,37 @@ mod tests {
         );
         let g = f.glyphs(&[0x95, 1]);
         assert_eq!((g[0].width, g[1].width), (350.0, 556.0));
+    }
+
+    #[test]
+    fn unembedded_symbol_fonts_keep_their_own_widths() {
+        let d = doc();
+        // The width of code 0x33 with WinAnsiEncoding named.
+        let width = |base: &str, desc: Option<&str>| {
+            let mut font = dict(vec![
+                ("Subtype", name("Type1")),
+                ("BaseFont", name(base)),
+                ("Encoding", name("WinAnsiEncoding")),
+            ]);
+            if let Some(key) = desc {
+                let program = Object::Dict(Dict::new());
+                font.insert(
+                    Name::from("FontDescriptor"),
+                    Object::Dict(dict(vec![(key, program)])),
+                );
+            }
+            let f = Font::load(&d, &font);
+            (f.glyphs(b"3")[0].width, f.approximate)
+        };
+        // a19 (✔) in ZapfDingbats, `three` in Symbol.
+        assert_eq!(width("ZapfDingbats", None), (755.0, false));
+        assert_eq!(width("ZapfDingbats", Some("Flags")), (755.0, false));
+        assert_eq!(width("Symbol", None), (500.0, false));
+        // An embedded program may really have Latin names: `three` is not
+        // in ZapfDingbats.
+        for key in ["FontFile", "FontFile2", "FontFile3"] {
+            assert_eq!(width("ZapfDingbats", Some(key)).0, 0.0, "{key}");
+        }
     }
 
     #[test]

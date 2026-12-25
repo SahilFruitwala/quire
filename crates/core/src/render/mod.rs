@@ -9,7 +9,8 @@
 //! embedded through substitutes the caller registers in a [`FontSet`]
 //! (#116, D66), images (#117, D67; CCITT D110, and JBIG2 and JPEG 2000
 //! through [`crate::codecs::Codecs`], D112, D113), shadings and patterns (#120, D69), and transparency (#121,
-//! D78): groups, soft masks and blend modes, and annotations' appearance
+//! D78): groups, soft masks and blend modes (on a page that needs it,
+//! before the paper goes under, D266), and annotations' appearance
 //! streams (#122, D91). Group colour spaces (Gray and CMYK page and
 //! isolated groups, D188) are blended and shown in their gamut; knockout
 //! groups (D196) are drawn; overprint simulation, the page group's own
@@ -499,7 +500,8 @@ pub(crate) trait Device {
         let _ = space;
     }
     /// The page's content is done: show what it drew as the page group's
-    /// space can (D188). Called before annotations.
+    /// space can (D188), and put a page drawn as an isolated group on its
+    /// paper (D266). Called on every page, before annotations.
     fn end_page_group(&mut self) {}
     /// Whether a non-isolated group in Normal blending, at alpha 1 and
     /// without a soft mask, may be drawn straight onto what's below
@@ -718,6 +720,9 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
+        // Blend modes that would show the paper through: the page is drawn
+        // on a clear canvas and put on the paper afterwards (§11.4.7, D266).
+        let isolate = bg[3] >= 1.0 && interp::blends_with_paper(self, &page, bg == [1.0; 4]);
         let mut dev = draw::DrawDevice::with_window(
             whole,
             win,
@@ -726,6 +731,9 @@ impl Document {
             opts.max_bytes,
             std::mem::take(buf),
         )?;
+        if isolate {
+            dev.isolate_page();
+        }
         let (pw, ph) = (dev.width, dev.height);
         dev.glyphs = std::mem::take(&mut cache.glyphs);
         let run = interp::run_page(
