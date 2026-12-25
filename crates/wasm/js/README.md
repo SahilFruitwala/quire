@@ -80,6 +80,10 @@ const text = pdf.pageText(0);
 const hits = pdf.search("annual report");          // [{ page, quads }]
 pdf.search(/total \d+/i);  pdf.search("cafe", { ignoreAccents: true });   // a RegExp; "cafe" finds "Café"
 
+// Images and fonts as files
+for (const image of pdf.images()) { const { data, ext } = pdf.extractImage(image); }
+for (const font of pdf.fonts()) if (font.format) { const { data, ext } = pdf.extractFont(font); }
+
 // Render the first page
 const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300 });  // jpg.data

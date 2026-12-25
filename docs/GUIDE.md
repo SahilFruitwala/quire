@@ -777,6 +777,42 @@ doc.search("cafe", ignore_accents=True)
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
 
+### Extract images and fonts
+
+`images` and `fonts` list what a document's pages use. `extractImage` and `extractFont` give each one as a file:
+
+```js
+import { writeFileSync } from "node:fs";
+
+for (const image of pdf.images()) {       // or pdf.images(0) for one page
+  const { data, ext } = pdf.extractImage(image);
+  writeFileSync(`image-${image.ref.num}.${ext}`, data);
+}
+
+for (const [i, font] of pdf.fonts().entries()) {
+  if (font.format === null) continue;     // not embedded
+  const { data, ext } = pdf.extractFont(font);
+  writeFileSync(`font-${i}.${ext}`, data);
+}
+```
+
+Each entry says what it is (`width`, `height`, `colorSpace`, `filter` and `mask` for an image; `name`, `type`, `encoding` and `format` for a font) and which `pages` lead to it, from 0.
+
+A JPEG or JPEG 2000 image comes out as the file stored in the PDF when that file alone shows the picture. Anything else comes out as a PNG of the image's own pixels, with colours converted and transparency as alpha. `{ type: "png" }` always gives a PNG. JBIG2 and JPEG 2000 images need the codecs module to become PNGs ([Render](#render)).
+
+Limits:
+
+- Inline images (written inside page content) aren't listed.
+- The lists come from the pages' resources. An image or font listed there may not be drawn.
+- A PNG has 8 bits per channel. 16-bit images lose precision.
+- An image over 67 million pixels, such as a scanned A0 drawing, needs a larger `maxBytes`: `{ maxBytes: 1_000_000_000 }` allows 250 million. A noisy colour image somewhat under that can need it too.
+- A mask finer than its image gives a PNG at the mask's size.
+- In a transparent PNG, colours of faint pixels are rounded, and fully transparent pixels are black.
+- A PNG doesn't use the document's output intent, so CMYK colours can differ from a rendered page.
+- A CMYK JPEG comes out as an RGB PNG. `pdf.streamData(image.ref)` gives the stored data.
+- An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
+- Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
+
 ### Objects (low level)
 
 For anything the functions above don't cover, read and write the PDF's objects directly:
