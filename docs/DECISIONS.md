@@ -3894,3 +3894,16 @@ Decided 2026-12-25. Extends D143.
   - **Fonts:** at most six a file, 3,139 in all. Apart from the PFB marks and stray zeros, the programs are the bytes PyMuPDF gives, and FreeType opens every one.
   - **Speed** (Node 24): the median image takes 14 ms and a 45-megapixel one 2.6 s, four processes at a time. The slowest file to list took 0.25 s.
 - **Size:** core WASM +6 bytes (2,726,508), for `renderPageSvg`'s limit.
+
+## D272 — Search with a regular expression, or ignoring accents
+Decided 2026-12-25. Extends D99.
+- **API:** `pdf.search(query, { page?, caseSensitive?, ignoreAccents? })`, where `query` is a string or a `RegExp`; in Python, `search(query, page=, case_sensitive=, ignore_accents=)` with a string or a compiled pattern. The result is the same `[{ page, quads }]`. A string without `ignoreAccents` takes D99's path in the core, unchanged.
+- **Where it runs:** in the bindings (`search.js`, `_search.py`), over `pageText`. JavaScript and Python have regular expressions and Unicode normalization already, and the core had 819 bytes left. Only a page with a match is read with `textPage`'s characters, to place its quads.
+  - *Rejected:* `regex-lite` in the core: more than the room left, and a second pattern syntax beside the language's own.
+- **What a pattern sees:** the page as one string, hyphenated words joined as in D106, each whitespace run one space, so a line break matches a space as in D99. With the `m` flag a run with a line break is one `\n`, so `^` and `$` match at lines. Another hyphen that ends a line inside a block stays, and without `m` the break after it goes if a character comes before it (`555-` / `1234` reads `555-1234`, `cats -` / `dogs` reads `cats - dogs`). Its `i` flag sets the case; `caseSensitive` with a pattern is an error. `g` and `y` are ignored, and empty matches are skipped.
+- **Accents:** a character is decomposed (NFD), loses its accents, and is composed again; page and query alike. A pattern is folded in its source: single characters, and a range in a class gains its letters without their accents (`[À-Ö]` would otherwise turn into `[A-O]`). Escapes stay as written. The marks are listed: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. U+0338 is not one: `≠` must not match `=`. Taking every mark would drop Indic and Thai vowel signs, and dakuten makes another letter (`か`, `が`). `ø`, `đ`, `ł` and `ß` have no decomposition and stay, as in MuPDF 1.28.6 (run as a black box).
+- **A string ignoring accents** keeps D99's rules (case, spaces, optional line-end hyphens). The tests compare it with plain search on the generated corpus and on random layouts.
+- **Speed** (100 dense generated pages, Node 24, best of 4): plain search 80 ms; a pattern with no match 80 ms; one with a match on most pages about 385 ms, nearly all of it `textPage`.
+- **Limits:** a pattern can be slow by itself, and nothing stops it; the guide says not to run untrusted ones. In JavaScript a string of several thousand characters, ignoring accents, is refused as too long for the `RegExp` engine. The quads are rounded to 3 decimals, as `textPage` gives them.
+- **Not done:** Rust and C have plain search only. They would need a pattern engine as a new dependency.
+- **Size:** core WASM unchanged.

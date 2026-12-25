@@ -8,6 +8,7 @@ import {
 import { setCodecs } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
 import * as extract from "./extract.js";
+import { textSearch } from "./search.js";
 
 export { PdfName, PdfString, PdfRef, PdfStream };
 
@@ -347,6 +348,14 @@ function vectorArgs(annotations, rasterDpi) {
   if (typeof annotations !== "boolean") throw invalid("annotations must be true or false");
   if (typeof rasterDpi !== "number" || !Number.isFinite(rasterDpi) || rasterDpi <= 0 || rasterDpi > 2400) throw invalid("rasterDpi must be a number greater than 0 and at most 2400");
   return [annotations, rasterDpi];
+}
+
+/** `search`'s `f`, whose pattern may be invalid or too long for the RegExp engine. */
+function compiled(regex, f) {
+  try { return f(); } catch (e) {
+    if (e instanceof QuireError) throw e;
+    throw invalid(regex ? `the pattern can't be compiled: ${e.message.slice(0, 200)}` : "query is too long to search ignoring accents");
+  }
 }
 
 /** Checked arguments for the engine's pageText / textJson. */
@@ -1592,19 +1601,39 @@ export class Pdf {
    * hyphen that ends a line optional. Searches every page, or only `page`
    * (0-based). Returns `[{ page, quads }]` in page and reading order, one
    * quad per line a match touches, as `textPage` gives them.
+   * `ignoreAccents` lets "cafe" find "Café". `query` may be a RegExp, which
+   * sees the page as `pageText` with `dehyphenate` gives it, whitespace runs
+   * as one space, and none after another line-end hyphen (with the `m`
+   * flag, line breaks stay); its `i` flag, not
+   * `caseSensitive`, sets its case.
    */
   search(query, opts = {}) {
     const r = this.#live();
-    if (typeof query !== "string") throw invalid("query must be a string");
-    if (opts === null || typeof opts !== "object") throw invalid("search takes { page?, caseSensitive? }");
-    if (opts.caseSensitive !== undefined && typeof opts.caseSensitive !== "boolean") throw invalid("caseSensitive must be true or false");
+    // By tag, not `instanceof`: a RegExp from another realm counts.
+    const regex = Object.prototype.toString.call(query) === "[object RegExp]";
+    if (typeof query !== "string" && !regex) throw invalid("query must be a string or a regular expression");
+    if (opts === null || typeof opts !== "object") throw invalid("search takes { page?, caseSensitive?, ignoreAccents? }");
+    for (const k of ["caseSensitive", "ignoreAccents"]) {
+      if (opts[k] !== undefined && typeof opts[k] !== "boolean") throw invalid(`${k} must be true or false`);
+    }
+    if (regex && opts.caseSensitive !== undefined) throw invalid("a regular expression takes its case from the i flag, not caseSensitive");
     const n = call(() => r.pageCount());
     let pages;
     if (opts.page === undefined) pages = Array.from({ length: n }, (_, i) => i);
     else if (Number.isInteger(opts.page) && opts.page >= 0 && opts.page < n) pages = [opts.page];
     else throw invalid("page must be a page index (0-based)");
+    let search;
+    if (regex || opts.ignoreAccents) {
+      search = compiled(regex, () => textSearch(query, regex, opts));
+    }
     const out = [];
     for (const page of pages) {
+      if (search) {
+        const text = this.pageText(page, { dehyphenate: search.dehyphenate });
+        const hits = compiled(regex, () => search.find(text, () => this.textPage(page, { chars: true })));
+        for (const quads of hits) out.push({ page, quads });
+        continue;
+      }
       const v = call(() => r.searchPage(page, query, opts.caseSensitive === true));
       for (let i = 0; i < v.length; ) {
         const count = v[i++];
