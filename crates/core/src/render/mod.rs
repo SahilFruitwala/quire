@@ -865,9 +865,14 @@ fn pack4(s: &[u8; 16], d: &mut [u8; 12]) {
 
 /// A JPEG decoded as images are drawn (gray, RGB or CMYK, Adobe YCCK
 /// turned to CMYK): width, height, components and samples. For the gray
-/// image conversion (D147), so its gray matches the page.
-pub(crate) fn decode_jpeg(raw: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
-    let (w, h, n, px, _) = image::jpeg(raw, 1)?;
+/// image conversion (D147), so its gray matches the page, and for the other
+/// lossy image work (D270). A JPEG larger than `max` (width, height) is
+/// refused by its header.
+pub(crate) fn decode_jpeg(
+    raw: &[u8],
+    max: (usize, usize),
+) -> Option<(usize, usize, usize, Vec<u8>)> {
+    let (w, h, n, px, _) = image::jpeg(raw, 1, max)?;
     Some((w, h, n, px))
 }
 

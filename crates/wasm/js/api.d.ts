@@ -1326,7 +1326,8 @@ export interface Codecs {
  * `Drawing.image` take WebP files, which are otherwise refused with `unsupported`.
  * `Pdf.redact` paints the pixels under its rects in JBIG2 and JPEG 2000 images;
  * without the codecs it removes such an image whole, so register them before the
- * document is opened or created.
+ * document is opened or created. The same goes for `images` on a save: without
+ * the codecs, JPEG 2000 images are left as they are (D147, D270).
  * Applies in this WASM instance to every later render, and to documents opened or
  * created afterwards: a document keeps the codecs registered when it was made.
  * Each worker registers its own.

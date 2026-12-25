@@ -362,7 +362,7 @@ fn samples(src: &Src<'_>, w: usize, h: usize, scale: usize, indexed: bool) -> Op
             alpha: None,
         });
     }
-    let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale)?;
+    let (jw, jh, n, data, full) = jpeg(&jpeg_data, scale, ANY_SIZE)?;
     Some(Samples {
         w: jw,
         h: jh,
@@ -407,10 +407,14 @@ fn ycck_to_cmyk(px: &mut [u8]) {
     }
 }
 
+/// No limit but [`MAX_PIXELS`] on a JPEG's size.
+const ANY_SIZE: (usize, usize) = (usize::MAX, usize::MAX);
+
 /// Decode a JPEG to its own components (gray, RGB or CMYK as stored;
 /// Adobe YCCK becomes CMYK), 8 bits each; at 1/`scale` through the DCT
-/// (D90) when `scale` is 2, 4 or 8 and the JPEG allows it.
-pub(super) fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
+/// (D90) when `scale` is 2, 4 or 8 and the JPEG allows it. `None` when it is
+/// larger than `max` (width, height).
+pub(super) fn jpeg(raw: &[u8], scale: usize, max: (usize, usize)) -> Option<Jpeg> {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
@@ -435,7 +439,7 @@ pub(super) fn jpeg(raw: &[u8], scale: usize) -> Option<Jpeg> {
         _ => return None,
     };
     let (w, h) = (usize::from(info.width), usize::from(info.height));
-    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
+    if w == 0 || h == 0 || w > max.0 || h > max.1 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
     dec.set_options(
@@ -2973,10 +2977,10 @@ mod tests {
                     let sof = raw.windows(2).position(|p| p == [0xFF, 0xC0]).unwrap();
                     raw[sof + 11] = 0x22;
                 }
-                let (fw, fh, fn_, full, none) = jpeg(&raw, 1).unwrap();
+                let (fw, fh, fn_, full, none) = jpeg(&raw, 1, ANY_SIZE).unwrap();
                 assert_eq!((fw, fh, fn_, none), (w, h, n, None));
                 for k in [2usize, 4, 8] {
-                    let (sw, sh, sn, data, f) = jpeg(&raw, k).unwrap();
+                    let (sw, sh, sn, data, f) = jpeg(&raw, k, ANY_SIZE).unwrap();
                     assert_eq!(sn, n);
                     let Some(f) = f else {
                         // jpeg-encoder writes 4:1:1 one component per
@@ -3228,7 +3232,7 @@ mod tests {
         let mut patched = jpg[..2].to_vec();
         patched.extend_from_slice(&adobe);
         patched.extend_from_slice(&jpg[4 + app0_len..]);
-        let (w, h, n, data, _) = jpeg(&patched, 1).expect("decodes");
+        let (w, h, n, data, _) = jpeg(&patched, 1, ANY_SIZE).expect("decodes");
         assert_eq!((w, h, n), (8, 8, 3));
         let mid = &data[(4 * 8 + 4) * 3..(4 * 8 + 4) * 3 + 3];
         assert!(
