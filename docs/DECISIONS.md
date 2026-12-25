@@ -3907,3 +3907,26 @@ Decided 2026-12-25. Extends D99.
 - **Limits:** a pattern can be slow by itself, and nothing stops it; the guide says not to run untrusted ones. In JavaScript a string of several thousand characters, ignoring accents, is refused as too long for the `RegExp` engine. The quads are rounded to 3 decimals, as `textPage` gives them.
 - **Not done:** Rust and C have plain search only. They would need a pattern engine as a new dependency.
 - **Size:** core WASM unchanged.
+
+## D281 — Tables and Markdown, in JavaScript
+Decided 2026-12-25. Builds on D98 (structured text) and D152 (SVG).
+- **Problem:** `textPage` gives text with positions, but nothing said which of it is a table, and there was no Markdown output. PyMuPDF has both.
+- **API:** `pdf.pageTables(page, { dedupe?, ligatures?, borderless? })` returns `[{ bbox, borders, columnCount, rows, cells }]`. `rows` is the full matrix of text, with a merged cell's text at its top left. `pdf.pageMarkdown(page, { …, readingOrder?, tables? })` returns GitHub Flavored Markdown. C, Python and Rust don't have them yet.
+- **Where it runs:** `tables.js` and `markdown.js`, over `textPage` with characters and `renderPageSvg` without annotations. The SVG already has every drawn path in displayed-page coordinates, with transforms, forms and crop resolved, so ruled lines need no new engine call. A page with no text isn't drawn. An SVG over its byte limit counts as no lines.
+  - *Rejected:* a list of drawn lines from the core. It would avoid encoding a page's images, but the core had 819 bytes left.
+- **Lines** are straight strokes near an axis, filled shapes up to 3.2 points thick, and the edges of larger filled boxes (cell shading), each cut to its clip. White and transparent paint is ignored. Lines within 2.5 points become one, and gaps up to 3 points are closed.
+- **`grid`:** lines that cross make a lattice. A missing separator merges cells. An open left or right side gets a border where the crossing lines end.
+  - **Striped tables** draw column lines in some rows only. A merged cell is split at a column line when text stands on both sides and no run of text crosses it.
+  - **Rows without lines** are split into one per baseline only when they read as figures: four lines or more, three columns or more, and digits in 80% of the pieces after the first column. Otherwise wrapped text side by side would be cut up.
+  - Turned away: under two rows or columns, mostly empty lattices (charts), lines that cut through words (drawings), and a page's own frame.
+- **`rows`:** three or more horizontal rules of one width (`booktabs`). Columns are the gaps that run through all the text below the second rule. Prose set in columns is turned away: two columns of full lines, or one of ten lines or more beside one other.
+- **`none`:** the same gaps with no lines, only with `borderless: true`. It is off by default because maps, diagrams and newspapers give false finds.
+- **Markdown:** headings by size against the page's most used size, so levels can differ from page to page. Hyphens follow D106. Links are `http`, `https` and `mailto` only. Text is escaped so that it can't add markup: a PDF is untrusted input. A style that Markdown can't mark inside a word is dropped, and the text kept. A font that shows CJK characters isn't code, as many are flagged monospaced.
+- **Bounds:** 100,000 segments, 3,000 lines each way, 20,000 cells a table and 50,000 a page of lattice, 1,000 links.
+- **Check:** the first three pages of tier C's files (2,232 pages), against PyMuPDF 2.3 with MuPDF 1.28.7 as a black box with default settings.
+  - **Pages with a table:** both 257, only Quire 69, only PyMuPDF 102, neither the rest. The thresholds were set on the even-numbered files. On the odd ones it is 123, 35 and 48.
+  - **Cells:** where both find tables, 73% of cells have the same text on the even files and 69% on the odd ones. Without two pages where PyMuPDF leaves rows merged that Quire splits as printed, it is 79% on the odd ones. PyMuPDF isn't the truth here: on pages looked at, each was wrong on some.
+  - **Markdown:** 435 pages were parsed with markdown-it and compared with `pageText`. No character was lost or added apart from bullets and hyphens, and no HTML, image or other link got in. marked shows literal asterisks for a few odd mixes of styles and punctuation that markdown-it reads.
+- **Speed** (Node 24): the median page takes about 16 ms for either call and the slowest about 3 s, nearly all of it a page's large images being encoded into the SVG.
+- **Known gaps:** charts and drawings with a grid and labels can come out as tables, and so can sheet music. Rows of three lines or fewer with no rule between them stay one row. White separator lines aren't seen. Tables in pictures, and text running sideways, aren't handled. A table over two pages is two tables.
+- **Size:** core WASM unchanged. The package grows by about 16 KB of minified, gzipped JavaScript.

@@ -9,6 +9,8 @@ import { setCodecs } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
 import * as extract from "./extract.js";
 import { textSearch } from "./search.js";
+import { findTables, pageChars } from "./tables.js";
+import { linkBoxes, writeMarkdown } from "./markdown.js";
 
 export { PdfName, PdfString, PdfRef, PdfStream };
 
@@ -1657,6 +1659,56 @@ export class Pdf {
     const a = textArgs(page, opts, "textPage takes { dedupe?, ligatures?, readingOrder?, chars? }");
     if (opts.chars !== undefined && typeof opts.chars !== "boolean") throw invalid("chars must be true or false");
     return JSON.parse(call(() => r.textJson(...a, opts.chars === true)));
+  }
+
+  /**
+   * The tables of page `page` (0-based), top to bottom: ruled grids and
+   * tables with horizontal rules only, and with `borderless: true` also
+   * columns set apart by space alone. Takes `textPage`'s `dedupe` and
+   * `ligatures`. See `Table`.
+   */
+  pageTables(page, opts = {}) {
+    this.#live();
+    textArgs(page, opts, "pageTables takes { dedupe?, ligatures?, borderless? }");
+    checkKeys(opts, ["dedupe", "ligatures", "borderless"], "pageTables option");
+    if (opts.borderless !== undefined && typeof opts.borderless !== "boolean") throw invalid("borderless must be true or false");
+    const text = this.textPage(page, { dedupe: opts.dedupe, ligatures: opts.ligatures, chars: true });
+    return this.#tables(page, text, opts.borderless === true).tables.map((t) => t.table);
+  }
+
+  /**
+   * Page `page` (0-based) as GitHub Flavored Markdown: headings, paragraphs,
+   * lists, tables, code blocks, bold, italic and web links. Takes
+   * `textPage`'s options, `borderless` as `pageTables` does, and
+   * `tables: false` to leave table text as paragraphs. "" for a page with
+   * no text, else ending in one newline.
+   */
+  pageMarkdown(page, opts = {}) {
+    this.#live();
+    textArgs(page, opts, "pageMarkdown takes { dedupe?, ligatures?, readingOrder?, borderless?, tables? }");
+    checkKeys(opts, ["dedupe", "ligatures", "readingOrder", "borderless", "tables"], "pageMarkdown option");
+    for (const k of ["borderless", "tables"]) {
+      if (opts[k] !== undefined && typeof opts[k] !== "boolean") throw invalid(`${k} must be true or false`);
+    }
+    const { dedupe, ligatures, readingOrder } = opts;
+    const text = this.textPage(page, { dedupe, ligatures, readingOrder, chars: true });
+    if (!text.blocks.length) return "";
+    const found = opts.tables === false ? { tables: [], chars: pageChars(text) } : this.#tables(page, text, opts.borderless === true);
+    return writeMarkdown(text, found, linkBoxes(this.links(page), this.pageInfo(page)));
+  }
+
+  /** What `findTables` makes of `text` and the lines page `page` draws. */
+  #tables(page, text, borderless) {
+    // A page with no text has no tables, and needs no drawing.
+    if (!text.blocks.length) return { tables: [], chars: [] };
+    let svg = "";
+    try {
+      svg = this.renderPageSvg(page, { annotations: false, rasterDpi: 1 });
+    } catch (e) {
+      // A drawing over the size limit is read as having no lines.
+      if (!(e instanceof QuireError && /byte limit/.test(e.message))) throw e;
+    }
+    return findTables(text, svg, borderless);
   }
 
   /**
