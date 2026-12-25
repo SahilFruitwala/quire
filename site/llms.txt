@@ -24,7 +24,7 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 - Sign and protect: PAdES signatures, AES encryption, redaction that removes content.
 - Compress: lossless repacking, image recompression, 1-bit scans, font subsetting, save to a target size, worker pool.
 - Render: pages to pixels, PNG, JPEG or SVG. Renderer still marked experimental.
-- Read: text in reading order, HTML or structured blocks, search.
+- Read: text in reading order, HTML or structured blocks, search; tables and Markdown (JavaScript).
 - Survives bad files: repairs broken xref tables, never panics, enforces size and object limits.
 
 ## Packages

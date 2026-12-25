@@ -84,6 +84,10 @@ pdf.search(/total \d+/i);  pdf.search("cafe", { ignoreAccents: true });   // a R
 for (const image of pdf.images()) { const { data, ext } = pdf.extractImage(image); }
 for (const font of pdf.fonts()) if (font.format) { const { data, ext } = pdf.extractFont(font); }
 
+// Tables and Markdown
+const tables = pdf.pageTables(0);                  // [{ rows, cells, bbox, … }]
+const md = pdf.pageMarkdown(0);
+
 // Render the first page
 const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300 });  // jpg.data

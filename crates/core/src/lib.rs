@@ -36,6 +36,7 @@ pub mod jbig2;
 #[cfg(feature = "jpx")]
 pub mod jpx;
 pub mod labels;
+pub mod layers;
 pub mod layout;
 pub mod lexer;
 pub mod limits;
@@ -87,6 +88,7 @@ pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::{AnnotFlatten, FlattenOptions, FlattenReport, FlattenSummary};
 pub use images::{ImageJob, ImageOptions, run_image_job};
 pub use labels::{LabelStyle, PageLabelRange};
+pub use layers::Layer;
 pub use layout::{ImposeOptions, PageBox, Resize, impose};
 pub use limits::Limits;
 pub use links::Link;

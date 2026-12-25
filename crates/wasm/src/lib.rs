@@ -29,6 +29,8 @@ pub fn version() -> String {
 }
 
 thread_local! {
+    /// The layer choices of the next render (D283).
+    static LAYERS: RefCell<Vec<(ObjId, bool)>> = const { RefCell::new(Vec::new()) };
     /// Substitute fonts for every render in this instance (#116).
     static FONTS: RefCell<FontSet> = RefCell::new(FontSet::new());
     /// CID → Unicode maps for every document opened later in this
@@ -141,6 +143,20 @@ pub fn register_font(slot: &str, data: &[u8]) -> Result<(), JsValue> {
     FONTS
         .with(|f| f.borrow_mut().add(slot, data))
         .map_err(js_err)
+}
+
+/// Add a layer choice for the next render only (D283); object 0, which is
+/// never a layer, drops those added. JS has checked them against the
+/// layers and applied the radio button groups.
+#[wasm_bindgen(js_name = setRenderLayer)]
+pub fn set_render_layer(num: u32, generation: u16, shown: bool) {
+    LAYERS.with_borrow_mut(|choices| {
+        if num == 0 {
+            choices.clear();
+        } else {
+            choices.push((ObjId::new(num, generation), shown));
+        }
+    });
 }
 
 /// Remove every registered substitute font.
@@ -1888,8 +1904,8 @@ impl RawPdf {
     /// and art boxes (4 numbers each), then rotate, user unit, displayed
     /// width and height.
     /// Render page `page` (0-based, D62). `scale` applies unless `dpi`,
-    /// `width` or `height` is given; `format` is `rgba`, `rgb`, `gray` or
-    /// `graya`; `background` is `[r, g, b]` (0–1) or empty for white;
+    /// `width` or `height` is given; `format` is 0 RGBA, 1 RGB, 2 gray or
+    /// 3 gray and alpha; `background` is `[r, g, b]` (0–1) or empty for white;
     /// `region` is `[x, y, width, height]` of the page at that size to
     /// draw alone, or empty for all of it (plan 3.2).
     /// The pixels stay in this document's buffer in WASM memory (D159),
@@ -1906,7 +1922,7 @@ impl RawPdf {
         dpi: Option<f64>,
         width: Option<u32>,
         height: Option<u32>,
-        format: String,
+        format: u8,
         background: Vec<f64>,
         transparent: bool,
         annotations: bool,
@@ -1918,13 +1934,13 @@ impl RawPdf {
             dpi,
             width,
             height,
-            &format,
+            format,
             &background,
             transparent,
             annotations,
             &region,
             max_bytes,
-        )?;
+        );
         let mut px = self.pixels.borrow_mut();
         let l = self
             .doc
@@ -1938,8 +1954,8 @@ impl RawPdf {
         Ok(vec![at, len, l.width, l.height, channels])
     }
 
-    /// Render page `page` as an image file (#123): `kind` is `png` or
-    /// `jpeg`, `quality` 1–100 for JPEG. Other arguments as for
+    /// Render page `page` as an image file (#123): a JPEG at
+    /// `quality` 1–100, or a PNG when it is 0. Other arguments as for
     /// `renderPage`. Returns the 12-byte header (width, height, channels of
     /// the pixels encoded) followed by the file.
     #[wasm_bindgen(js_name = renderPageImage)]
@@ -1951,33 +1967,26 @@ impl RawPdf {
         dpi: Option<f64>,
         width: Option<u32>,
         height: Option<u32>,
-        format: String,
+        format: u8,
         background: Vec<f64>,
         transparent: bool,
         annotations: bool,
         region: Vec<u32>,
         max_bytes: Option<u32>,
-        kind: String,
         quality: u8,
     ) -> Result<Vec<u8>, JsValue> {
-        let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
-        let jpeg = match kind.as_str() {
-            "png" => false,
-            "jpeg" => true,
-            _ => return Err(bad("type is \"png\" or \"jpeg\"")),
-        };
         let o = render_options(
             scale,
             dpi,
             width,
             height,
-            &format,
+            format,
             &background,
             transparent,
             annotations,
             &region,
             max_bytes,
-        )?;
+        );
         // Drawn in the document's pixel buffer, which is handed back after
         // encoding, so the canvas is allocated once across renders.
         let mut px = self.pixels.borrow_mut();
@@ -1986,10 +1995,9 @@ impl RawPdf {
             .render_page_into(page as usize, &o, &mut self.render.borrow_mut(), &mut px)
             .map_err(js_err)?;
         let p = Pixmap::from_layout(l, std::mem::take(&mut *px));
-        let file = if jpeg {
-            p.to_jpeg(quality)
-        } else {
-            Ok(p.to_png())
+        let file = match quality {
+            0 => Ok(p.to_png()),
+            q => p.to_jpeg(q),
         };
         *px = p.data;
         let file = file.map_err(js_err)?;
@@ -3044,10 +3052,17 @@ fn header(width: u32, height: u32, channels: u32, room: usize) -> Vec<u8> {
     head
 }
 
+/// The choices `setRenderLayer` left, once.
+#[inline(never)]
+fn take_layers(into: &mut Vec<(ObjId, bool)>) {
+    *into = LAYERS.take();
+}
+
 /// `VectorOptions` for `renderPageSvg` and `pagesToPdf`, with the
 /// registered substitute fonts and codecs.
 fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::VectorOptions {
     let mut o = quire_pdf::render::VectorOptions::default();
+    take_layers(&mut o.layers);
     o.annotations = annotations;
     o.raster_dpi = raster_dpi;
     o.fonts = FONTS.with(|f| f.borrow().clone());
@@ -3055,49 +3070,44 @@ fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::Vect
     o
 }
 
-/// `RenderOptions` from `renderPage`'s arguments.
+/// `RenderOptions` from `renderPage`'s arguments, which JS has checked.
 #[allow(clippy::too_many_arguments)]
 fn render_options(
     scale: f64,
     dpi: Option<f64>,
     width: Option<u32>,
     height: Option<u32>,
-    format: &str,
+    format: u8,
     background: &[f64],
     transparent: bool,
     annotations: bool,
     region: &[u32],
     max_bytes: Option<u32>,
-) -> Result<RenderOptions, JsValue> {
-    let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
+) -> RenderOptions {
     let mut o = RenderOptions::default();
     o.scale = scale;
     o.dpi = dpi;
     o.width = width;
     o.height = height;
     o.format = match format {
-        "rgba" => PixelFormat::Rgba,
-        "rgb" => PixelFormat::Rgb,
-        "gray" => PixelFormat::Gray,
-        "graya" => PixelFormat::GrayAlpha,
-        _ => return Err(bad("format is \"rgba\", \"rgb\", \"gray\" or \"graya\"")),
+        1 => PixelFormat::Rgb,
+        2 => PixelFormat::Gray,
+        3 => PixelFormat::GrayAlpha,
+        _ => PixelFormat::Rgba,
     };
-    match background {
-        [] => {}
-        [r, g, b] => o.background = [*r, *g, *b],
-        _ => return Err(bad("background is [r, g, b]")),
+    if let [r, g, b] = background {
+        o.background = [*r, *g, *b];
     }
     o.transparent = transparent;
     o.annotations = annotations;
-    o.region = match region {
-        [] => None,
-        [x, y, w, h] => Some([*x, *y, *w, *h]),
-        _ => return Err(bad("region is [x, y, width, height]")),
-    };
+    if let [x, y, w, h] = region {
+        o.region = Some([*x, *y, *w, *h]);
+    }
     if let Some(m) = max_bytes {
         o.max_bytes = m as usize;
     }
     o.fonts = FONTS.with(|f| f.borrow().clone());
     o.codecs = codecs();
-    Ok(o)
+    take_layers(&mut o.layers);
+    o
 }

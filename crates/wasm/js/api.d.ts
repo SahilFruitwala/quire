@@ -498,6 +498,18 @@ export class Pdf implements Disposable {
   pageLabel(page: number): string;
   /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
   setPageLabels(ranges: PageLabelRangeInput[]): void;
+  /**
+   * The document's layers (D283), in `/OCProperties /OCGs` order; empty
+   * when it has none. `visible` is the default, whatever a render chose.
+   */
+  readonly layers: LayerInfo[];
+  /**
+   * Change the default the document opens with (`/OCProperties /D`), for
+   * `save` to keep; to choose layers for one render, pass `layers` to the
+   * render instead. Radio button groups apply as there. The layers named
+   * also leave `/AS`'s entries for viewing, which would override them.
+   */
+  setDefaultLayers(choices: LayerChoices): void;
   /** Embedded files, file attachment annotations and catalog associated files. */
   readonly attachments: AttachmentInfo[];
   /** An attachment's bytes, by embedded-file name or by an entry of `attachments`. */
@@ -760,6 +772,19 @@ export class Pdf implements Disposable {
    * every character with its quad.
    */
   textPage(page: number, opts?: TextOptions & { chars?: boolean }): TextPage;
+  /**
+   * The tables of page `page` (0-based), top to bottom then left to right:
+   * ruled grids, tables with horizontal rules only, and with `borderless`
+   * also columns set apart by space alone. Found from the page's drawn lines
+   * and text, so a table inside a scanned picture isn't seen.
+   */
+  pageTables(page: number, opts?: TableOptions): Table[];
+  /**
+   * Page `page` (0-based) as GitHub Flavored Markdown: headings, paragraphs,
+   * lists, tables, code blocks, bold, italic and web and mail links. Images
+   * aren't written. "" for a page with no text, else ending in one newline.
+   */
+  pageMarkdown(page: number, opts?: MarkdownOptions): string;
   /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
@@ -1085,6 +1110,21 @@ export interface AnnotationCloud {
   cloud?: 1 | 2;
 }
 
+/** A layer (optional content group, D283). */
+export interface LayerInfo {
+  /** Its object number: the key in `LayerChoices`. */
+  id: number;
+  /** `/Name`, or "" when it has none. */
+  name: string;
+  /** Whether the document's default configuration shows it. */
+  visible: boolean;
+  /** Listed in `/Locked`: viewers don't let the reader switch it. Choices made here are not refused. */
+  locked: boolean;
+}
+
+/** Layer id to shown (`true`) or hidden. */
+export type LayerChoices = Record<number, boolean>;
+
 export interface RenderOptions {
   scale?: number;
   dpi?: number;
@@ -1116,6 +1156,14 @@ export interface RenderOptions {
    * more than the default. At most 4294967295.
    */
   maxBytes?: number;
+  /**
+   * Layers to show (`true`) or hide for this render only (D283); layers
+   * not named keep the document's default, and the document isn't changed.
+   * A layer chosen on turns off the other members of its radio button
+   * groups that aren't named here. An id that isn't one of `pdf.layers`
+   * is `invalid-argument`. `setDefaultLayers` changes the default instead.
+   */
+  layers?: LayerChoices;
 }
 
 export interface RenderImageOptions extends RenderOptions {
@@ -1292,6 +1340,8 @@ export interface VectorOptions {
   annotations?: boolean;
   /** Resolution of shadings, tiled patterns and soft masks; default 150. */
   rasterDpi?: number;
+  /** Layers shown or hidden for this output only, as in `RenderOptions`. */
+  layers?: LayerChoices;
 }
 
 /** One-shot images → PDF (`Pdf.fromImages`, save, free). */
@@ -1667,6 +1717,50 @@ export interface TextOptions {
   ligatures?: boolean;
   /** Order blocks by layout (columns left to right, then top to bottom); false keeps content order. Default true. */
   readingOrder?: boolean;
+}
+
+/** Options for `pageTables`. */
+export interface TableOptions {
+  /** As in `TextOptions`. */
+  dedupe?: boolean;
+  /** As in `TextOptions`. */
+  ligatures?: boolean;
+  /** Also find tables with no lines, from aligned columns of short text. Default false. */
+  borderless?: boolean;
+}
+
+/** Options for `pageMarkdown`. */
+export interface MarkdownOptions extends TextOptions {
+  /** As in `TableOptions`. Default false. */
+  borderless?: boolean;
+  /** Write tables as tables; false leaves their text as paragraphs. Default true. */
+  tables?: boolean;
+}
+
+/** A table `pageTables` found. */
+export interface Table {
+  bbox: TextBox;
+  /** What marks it: "grid" crossing lines, "rows" horizontal rules only, "none" space alone. */
+  borders: "grid" | "rows" | "none";
+  columnCount: number;
+  /**
+   * The text of every position, `rows.length` × `columnCount`. A merged
+   * cell's text is at its top left position, and "" at the others.
+   */
+  rows: string[][];
+  /** The cells, row by row. */
+  cells: TableCell[];
+}
+
+export interface TableCell {
+  /** 0-based. */
+  row: number;
+  column: number;
+  rowSpan: number;
+  columnSpan: number;
+  bbox: TextBox;
+  /** Lines joined by "\n". */
+  text: string;
 }
 
 /** `[x0, y0, x1, y1]` in displayed-page coordinates: points, origin top-left, y down, after rotation. */
