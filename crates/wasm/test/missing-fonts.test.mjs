@@ -5,11 +5,13 @@ import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { inflateSync } from "node:zlib";
 import { Worker } from "node:worker_threads";
 import { Pdf, RenderPool, QuireError, clearFonts, fontSlots, registerFont, registerFonts } from "../pkg/node.js";
 import { slotsFor } from "../pkg/api.js";
-import { CDN_FONTS } from "../pkg/cdn-fonts.js";
+import { CDN_FONTS, loadCdnFonts } from "../pkg/cdn-fonts.js";
+import { RawPdf } from "../pkg/quire.js";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url));
 
@@ -37,13 +39,16 @@ const FONTS = {
   S: simple("Symbol"),
   // A: Hangul, B: hiragana, C: Han, D: an arrow, E: Greek; in Helvetica.
   U: simple("Helvetica", named("uniAC00", "uni3042", "uni4E00", "uni2192", "uni03B1")),
+  // A: an Arabic letter, which no substitute here has.
+  R: simple("Helvetica", named("uni0627")),
   J: "<</Type /Font /Subtype /Type0 /BaseFont /MS-Mincho /Encoding /UniJIS-UCS2-H /DescendantFonts [<</Type /Font /Subtype /CIDFontType2 /BaseFont /MS-Mincho /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>>>>]>>",
 };
 
 /** A document with a page per content stream, all with the fonts of `FONTS`. */
 function doc(...contents) {
-  const fonts = Object.entries(FONTS).map(([n, d]) => `/${n} ${d}`).join(" ");
-  const bodies = ["<</Type /Catalog /Pages 2 0 R>>", ""];
+  // Indirect objects, as most PDFs have them: their glyphs stay cached.
+  const fonts = Object.keys(FONTS).map((n, i) => `/${n} ${i + 3} 0 R`).join(" ");
+  const bodies = ["<</Type /Catalog /Pages 2 0 R>>", "", ...Object.values(FONTS)];
   const kids = [];
   for (const c of contents) {
     kids.push(`${bodies.length + 1} 0 R`);
@@ -129,10 +134,11 @@ test("slotsFor routes each script, a step at a time", () => {
   assert.equal(rounds(entry("sans", 0x2192)), "sans, symbol, dingbats");
   assert.equal(rounds(entry("symbol", 0x3b1)), "serif symbol, dingbats");
   // Hangul, kana and Han in a Latin font.
-  for (const u of [0xac00, 0xd7b0, 0x1100, 0x3131, 0x314b, 0xa960]) assert.match(rounds(entry("sans", u)), /cjk-korean/, u.toString(16));
-  assert.equal(rounds(entry("sans", 0xac00)), "cjk-korean");
-  for (const u of [0x3042, 0x30a2, 0x31f0, 0xff71]) assert.match(rounds(entry("serif", u)), /^cjk-japanese, cjk-simplified, cjk-traditional$/, u.toString(16));
-  for (const u of [0x4e00, 0x3000, 0x20000, 0xff01]) assert.equal(rounds(entry("sans", u)), "cjk-simplified, cjk-traditional, cjk-japanese", u.toString(16));
+  for (const u of [0xac00, 0xd7b0, 0x1100, 0x314b, 0x3165, 0xa960]) assert.equal(rounds(entry("sans", u)), "cjk-korean", u.toString(16));
+  for (const u of [0x3042, 0x30a2, 0x31f0, 0xff81]) assert.equal(rounds(entry("serif", u)), "cjk-japanese, cjk-simplified, cjk-traditional", u.toString(16));
+  // Han, and what shares a block with it: Bopomofo (with the first Hangul
+  // letters) and fullwidth Latin. Korean fonts come last.
+  for (const u of [0x4e00, 0x3000, 0x20000, 0xff01, 0xff41, 0x3105, 0x3131]) assert.equal(rounds(entry("sans", u)), "cjk-simplified, cjk-traditional, cjk-japanese, cjk-korean", u.toString(16));
   // Kana settles which Han font goes first.
   assert.equal(rounds(entry("sans", 0x4e00), entry("sans", 0x3042)), "cjk-japanese, cjk-simplified, cjk-traditional");
   // Each kind advances on its own, in the order of the slots.
@@ -142,6 +148,11 @@ test("slotsFor routes each script, a step at a time", () => {
   assert.equal(rounds(entry("cjk-japanese", 0x41), entry("cjk-japanese", 0x3042)), "cjk-japanese");
   assert.equal(rounds(entry("cjk-simplified", 0xac00)), "cjk-simplified, cjk-korean");
   assert.equal(rounds(entry("cjk-korean", 0xac00)), "cjk-korean");
+  // Its own slot first; then, for what that lacks, by kind.
+  assert.equal(rounds(entry("cjk-japanese", 0x4e00)), "cjk-japanese, cjk-simplified, cjk-traditional");
+  assert.equal(rounds(entry("cjk-japanese", 0x2714)), "cjk-japanese, symbol, dingbats");
+  assert.equal(rounds(entry("cjk-korean", 0xd55c), entry("cjk-korean", 0x2714)), "cjk-korean, symbol, dingbats");
+  assert.equal(rounds(entry("cjk-simplified", 0x2611), entry("cjk-simplified", 0xac00), entry("cjk-simplified", 0x4e00)), "cjk-simplified, symbol cjk-korean cjk-traditional, dingbats");
   // A slot this version doesn't know.
   assert.equal(rounds(0x630000), "");
 });
@@ -181,8 +192,8 @@ test("Hangul, kana, Han, symbols and CJK fonts go to their slots", async () => {
   for (const [content, calls] of [
     [text("U", "(A)"), [["cjk-korean"]]],
     [KANA, [["cjk-japanese"], ["cjk-simplified"], ["cjk-traditional"]]],
-    [text("U", "(C)"), [["cjk-simplified"], ["cjk-traditional"], ["cjk-japanese"]]],
-    [text("S", "(a)"), [["serif", "symbol"], ["dingbats"]]],
+    [text("U", "(C)"), [["cjk-simplified"], ["cjk-traditional"], ["cjk-japanese"], ["cjk-korean"]]],
+    [text("S", "(a)"), [["serif"], ["symbol"], ["dingbats"]]],
     [text("J", "<3042>"), [["cjk-japanese"]]],
     // A Latin-only page in a CJK font needs no CJK font.
     [text("J", "<00480069>"), [["sans"]]],
@@ -209,16 +220,93 @@ test("the loop ends with loaders that have nothing, or fonts without the glyphs"
   }
 });
 
-test("an array of loaders: the first with a slot gives it", async () => {
+test("an array of loaders: the next is asked only for what the earlier ones lack", async () => {
   const bytes = doc(HELVETICA);
   const want = drawnWith({ sans: BOX }, bytes);
   const none = fake([]), box = fake(["sans"], BOX), ttf = fake(["sans"]);
   using pdf = Pdf.open(bytes);
-  // Only "H" is in the box font, so the rest goes on to the symbol fonts.
   pdf.renderPage(0);
   assert.equal(await pdf.loadMissingFonts([none, box, ttf]), true);
   assert.deepEqual(pdf.renderPage(0), want);
-  assert.deepEqual([none.calls, box.calls, ttf.calls], [[["sans"]], [["sans"]], [["sans"]]]);
+  assert.deepEqual([none.calls, box.calls, ttf.calls], [[["sans"]], [["sans"]], []]);
+  // A loader that fails doesn't matter when a later one has the slot.
+  clearFonts();
+  using other = Pdf.open(doc(`${HELVETICA} ${TIMES}`));
+  other.renderPage(0);
+  const mine = fake(["serif"]), rest = fake(["sans", "serif"]);
+  const broken = async () => { throw new Error("broken"); };
+  assert.equal(await other.loadMissingFonts([broken, mine, rest]), true);
+  assert.deepEqual([mine.calls, rest.calls], [[["sans"], ["serif"]], [["sans"]]]);
+});
+
+/** Not a font. */
+const BAD = new Uint8Array([1, 2, 3, 4, 5]);
+const HANGUL = text("U", "(A)");
+
+test("a font that fails to load doesn't lose the others, and only it is tried again", async () => {
+  const load = fake();
+  let down = true;
+  const flaky = async (opts) => {
+    const [slot] = opts.slots;
+    const got = await load(opts);
+    if (slot === "sans" && down) throw new Error("offline");
+    return slot === "serif" ? {} : got;
+  };
+  using pdf = Pdf.open(doc(`${HELVETICA} ${TIMES} ${HANGUL}`));
+  pdf.renderPage(0);
+  await assert.rejects(pdf.loadMissingFonts(flaky), /offline/);
+  assert.deepEqual(fontSlots(), ["cjk-korean"]);
+  assert.deepEqual(load.calls, [["sans"], ["serif"], ["cjk-korean"]]);
+  pdf.renderPage(0);
+  await assert.rejects(pdf.loadMissingFonts(flaky), /offline/);
+  assert.deepEqual(load.calls.slice(3), [["sans"]], "nobody has serif; Korean is there");
+  down = false;
+  pdf.renderPage(0);
+  assert.equal(await pdf.loadMissingFonts(flaky), true);
+  assert.deepEqual(fontSlots(), ["sans", "cjk-korean"]);
+});
+
+test("a font the engine refuses doesn't stop the others", async () => {
+  const load = fake();
+  const half = async (opts) => (opts.slots[0] === "sans" ? { sans: BAD } : load(opts));
+  using pdf = Pdf.open(doc(`${HELVETICA} ${TIMES}`));
+  pdf.renderPage(0);
+  await assert.rejects(pdf.loadMissingFonts(half), invalidArgument);
+  assert.deepEqual(fontSlots(), ["serif"]);
+  pdf.renderPage(0);
+  assert.equal(await pdf.loadMissingFonts(load), true);
+  assert.deepEqual(load.calls, [["serif"], ["sans"]]);
+});
+
+/** A font in a buffer that was transferred away. */
+function detached() {
+  const font = TTF.slice();
+  structuredClone(font.buffer, { transfer: [font.buffer] });
+  return font;
+}
+
+test("a buffer that can't be copied is a failed load, tried again later", async () => {
+  using pdf = Pdf.open(doc(HELVETICA));
+  pdf.renderPage(0);
+  for (const gone of [detached(), detached().buffer]) {
+    await assert.rejects(pdf.loadMissingFonts(async () => ({ sans: gone })), TypeError);
+  }
+  assert.deepEqual(fontSlots(), []);
+  assert.equal(await pdf.loadMissingFonts(fake()), true);
+  const bytes = doc(HELVETICA, HELVETICA);
+  const want = drawnWith({ sans: TTF }, bytes);
+  for (const workers of [2, 0]) {
+    clearFonts();
+    let first = true;
+    const load = async () => {
+      const sans = first ? detached() : TTF;
+      first = false;
+      return { sans };
+    };
+    await using pool = await RenderPool.open(bytes, { workers, loadFonts: load });
+    assert.ok((await pool.renderPage(0)).fontError instanceof TypeError, `workers ${workers}`);
+    assert.deepEqual(await pool.renderPage(0), want, `workers ${workers}`);
+  }
 });
 
 test("a rejected load can be tried again", async () => {
@@ -348,12 +436,13 @@ test("RenderPool with loadFonts renders as Pdf with the fonts, on workers", () =
 test("RenderPool with loadFonts renders as Pdf with the fonts, without workers", () => poolSameAsPdf(0));
 
 test("RenderPool pages share a load", async () => {
-  const bytes = doc(HELVETICA, HELVETICA, HELVETICA, HELVETICA);
+  const bytes = doc(HELVETICA);
   for (const workers of [2, 0]) {
     clearFonts();
     const load = gated();
     await using pool = await RenderPool.open(bytes, { workers, loadFonts: load });
-    const pages = [0, 1, 2, 3].map((i) => pool.renderPage(i));
+    // The same page each time: a thread's glyph cache has it from before.
+    const pages = [0, 0, 0, 0].map((i) => pool.renderPage(i));
     await load.asked;
     setTimeout(load.open, 50);
     const got = await Promise.all(pages);
@@ -375,8 +464,8 @@ test("RenderPool does not load what `fonts` gave", async () => {
   }
 });
 
-test("RenderPool: a failed load gives fontError, and a later page tries again", async () => {
-  const bytes = doc(HELVETICA, HELVETICA);
+test("RenderPool: a failed load gives fontError, and a later render tries again", async () => {
+  const bytes = doc(HELVETICA);
   const want = drawnWith({ sans: TTF }, bytes);
   const blank = drawnWith({}, bytes);
   for (const workers of [2, 0]) {
@@ -393,9 +482,103 @@ test("RenderPool: a failed load gives fontError, and a later page tries again", 
       const { fontError, ...got } = await pool.renderPage(0);
       assert.match(String(fontError), failure, `workers ${workers}`);
       assert.deepEqual(got, blank);
-      assert.deepEqual(await pool.renderPage(1), want, `workers ${workers} ${failure}`);
+      assert.deepEqual(await pool.renderPage(0), want, `workers ${workers} ${failure}`);
       assert.deepEqual(good.calls, [["sans"]]);
     }
+  }
+});
+
+/** `promise`, or a failure rather than a test that never ends. */
+function within(promise, ms = 10000) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Count the pages drawn, on this thread or sent to a worker, and how often
+ * the glyph cache was dropped for a pool.
+ */
+function counting(t) {
+  const n = { renders: 0, clears: 0 };
+  const post = Worker.prototype.postMessage, render = RawPdf.prototype.renderPage, take = RawPdf.prototype.takeMissingGlyphs;
+  t.mock.method(Worker.prototype, "postMessage", function (m, transfer) {
+    if (m.op === "render") { n.renders++; if (m.fresh) n.clears++; }
+    post.call(this, m, transfer);
+  });
+  t.mock.method(RawPdf.prototype, "renderPage", function (...a) { n.renders++; return render.apply(this, a); });
+  t.mock.method(RawPdf.prototype, "takeMissingGlyphs", function (clear) { if (clear) n.clears++; return take.call(this, clear); });
+  return n;
+}
+
+const RED = "1 0 0 rg 0 0 50 25 re f";
+
+test("RenderPool: a page waiting for fonts holds no worker", async () => {
+  for (const workers of [0, 1, 2]) {
+    clearFonts();
+    const never = gated();
+    const pool = await RenderPool.open(doc(HELVETICA, HELVETICA, HELVETICA, RED), { workers, loadFonts: never });
+    const waiting = [0, 1, 2].map((i) => assert.rejects(pool.renderPage(i), { code: "freed" }));
+    try {
+      assert.ok((await within(pool.renderPage(3))).data.length > 0, `workers ${workers}`);
+    } finally {
+      await pool.close();
+    }
+    await within(Promise.all(waiting));
+  }
+});
+
+test("RenderPool: a page whose fonts arrived goes before the pages not yet drawn", async () => {
+  for (const workers of [1, 0]) {
+    clearFonts();
+    await using pool = await RenderPool.open(doc(HELVETICA, RED, RED, RED), { workers, loadFonts: fake() });
+    const order = [];
+    await Promise.all([0, 1, 2, 3].map((i) => pool.renderPage(i).then(() => order.push(i))));
+    assert.ok(order.indexOf(0) <= 1, `workers ${workers}: ${order}`);
+  }
+});
+
+test("RenderPool: a failed load keeps the fonts that did load", async () => {
+  const bytes = doc(`${HELVETICA} ${HANGUL}`), times = doc(`${HELVETICA} ${TIMES}`);
+  const sans = drawnWith({ sans: TTF }, bytes), serif = drawnWith({ serif: TTF }, times);
+  const offline = async ({ slots }) => { if (slots[0] !== "sans") throw new Error("offline"); return { sans: TTF }; };
+  const refused = async ({ slots }) => ({ [slots[0]]: slots[0] === "sans" ? BAD : TTF });
+  for (const workers of [1, 0]) {
+    for (const [file, loadFonts, want, failure] of [[bytes, offline, sans, /offline/], [times, refused, serif, /font/]]) {
+      clearFonts();
+      await using pool = await RenderPool.open(file, { workers, loadFonts });
+      const { fontError, ...got } = await within(pool.renderPage(0));
+      assert.match(String(fontError), failure, `workers ${workers}`);
+      assert.deepEqual(got, want, `workers ${workers} ${failure}`);
+    }
+  }
+});
+
+test("RenderPool: after a failed load a page is drawn again only if fonts arrived", async (t) => {
+  const n = counting(t);
+  const offline = async ({ slots }) => { if (slots[0] !== "sans") throw new Error("offline"); return { sans: TTF }; };
+  for (const workers of [1, 0]) {
+    for (const [content, renders] of [[HANGUL, 1], [`${HELVETICA} ${HANGUL}`, 2]]) {
+      clearFonts();
+      await using pool = await RenderPool.open(doc(content), { workers, loadFonts: offline });
+      n.renders = 0;
+      assert.match(String((await within(pool.renderPage(0))).fontError), /offline/);
+      assert.equal(n.renders, renders, `workers ${workers} ${content}`);
+    }
+  }
+});
+
+test("RenderPool: a page with text no font draws keeps its glyph cache", async (t) => {
+  const n = counting(t);
+  for (const workers of [1, 0]) {
+    clearFonts();
+    const load = fake();
+    await using pool = await RenderPool.open(doc(text("R", "(A)")), { workers, loadFonts: load });
+    await pool.renderPage(0);
+    n.clears = 0;
+    for (let i = 0; i < 3; i++) await pool.renderPage(0);
+    assert.equal(n.clears, 0, `workers ${workers}`);
+    assert.deepEqual(load.calls, [["sans"]]);
   }
 });
 
@@ -513,4 +696,37 @@ test('"cdn" fetches only the needed files, checked by hash; a failure rejects', 
   assert.equal(opts.credentials, "omit");
   assert.equal(opts.referrerPolicy, "no-referrer");
   await assert.rejects(pdf.loadMissingFonts("jsdelivr"), { code: "invalid-argument" });
+});
+
+test('"cdn" can stand in an array, after your own loader', async (t) => {
+  const asked = [];
+  t.mock.method(globalThis, "fetch", async (url) => { asked.push(url.split("/").at(-1)); return new Response(TTF); });
+  const mine = fake(["sans"]);
+  using pdf = Pdf.open(doc(`${HELVETICA} ${TIMES}`));
+  pdf.renderPage(0);
+  assert.equal(await pdf.loadMissingFonts([mine, "cdn"]), true);
+  assert.deepEqual(asked, ["LiberationSerif-Regular.ttf"]);
+  assert.deepEqual(fontSlots(), ["sans", "serif"]);
+});
+
+test('"cdn" over HTTP: an error page and wrong bytes reject, right bytes load', async (t) => {
+  // The test server's font in place of the published one's hash.
+  const files = CDN_FONTS["@sahil_fruitwala/quire-pdf-fonts@1.0.1"].serif;
+  const file = "LiberationSerif-Regular.ttf", hash = files[file];
+  files[file] = createHash("sha256").update(TTF).digest("base64");
+  t.after(() => { files[file] = hash; });
+  let status, body;
+  const server = createServer((_, res) => { res.statusCode = status; res.end(body); });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const get = () => loadCdnFonts({ slots: ["serif"] }, `http://127.0.0.1:${server.address().port}/`);
+  for ([status, body] of [[404, "no such file"], [200, "not the font"]]) {
+    await assert.rejects(get(), (e) => {
+      assert.match(e.message, /^could not fetch LiberationSerif-Regular\.ttf from jsDelivr: ./);
+      assert.ok(e.cause);
+      return true;
+    }, String(status));
+  }
+  [status, body] = [200, TTF];
+  assert.deepEqual(await get(), { serif: [TTF] });
 });

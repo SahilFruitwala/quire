@@ -2093,16 +2093,15 @@ impl RawPdf {
         u32::try_from(n).map_err(|_| js_err(Error::new(ErrorKind::Internal, "page count overflow")))
     }
 
-    /// `Document::take_missing_glyphs`, for `loadMissingFonts`.
+    /// `Document::take_missing_glyphs`, for `loadMissingFonts`. A kept glyph
+    /// isn't reported again: `clear` drops the render cache, so that the next
+    /// render says all it lacks.
     #[wasm_bindgen(js_name = takeMissingGlyphs)]
-    pub fn take_missing_glyphs(&mut self) -> Vec<u32> {
-        let missing = self.doc.take_missing_glyphs();
-        // A kept glyph isn't reported again: start the render cache afresh,
-        // so the next render says what it lacks.
-        if !missing.is_empty() {
+    pub fn take_missing_glyphs(&mut self, clear: bool) -> Vec<u32> {
+        if clear {
             self.render.get_mut().clear();
         }
-        missing
+        self.doc.take_missing_glyphs()
     }
 
     /// Warnings as a JSON array string.

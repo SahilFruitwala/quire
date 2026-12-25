@@ -621,20 +621,41 @@ pub(crate) fn chain(set: &FontSet, w: Wanted) -> Chain {
         S::Mono | S::MonoBold | S::MonoItalic | S::MonoBoldItalic => S::Mono,
         _ => S::Sans,
     };
-    // Each face is tried once, so `head` may repeat one. Symbol's Greek is
+    // Each face is tried once, so the list may repeat one. Symbol's Greek is
     // Times-like, so the serif face goes first.
-    let head = match w.slot {
+    let [a, b, c] = match w.slot {
         S::Symbol => [S::Serif, S::Symbol, S::Dingbats],
         S::Dingbats => [S::Dingbats, S::Symbol, regular],
         s => [s; 3],
     };
-    let lead: &[FontSlot] = if w.slot >= S::CjkJapanese { &CJK } else { &[] };
-    let rest = [regular, S::Sans, S::Serif, S::Symbol, S::Dingbats];
-    let order = head.iter().chain(lead).chain(&rest).chain(&CJK);
+    let [d, e, f, g] = if w.slot >= S::CjkJapanese {
+        CJK
+    } else {
+        [w.slot; 4]
+    };
+    let [h, i, j, k] = CJK;
+    let order = [
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        regular,
+        S::Sans,
+        S::Serif,
+        S::Symbol,
+        S::Dingbats,
+        h,
+        i,
+        j,
+        k,
+    ];
     let mut seen = 0u32;
     let mut steps = Vec::new();
     let mut held = false;
-    for &s in order {
+    for s in order {
         let bit = 1 << s as u32;
         if seen & bit != 0 {
             continue;

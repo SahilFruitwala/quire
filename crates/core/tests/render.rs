@@ -613,6 +613,41 @@ fn a_render_says_which_fonts_it_lacked() {
     }
 }
 
+/// Characters that show nothing, and code points that name no character,
+/// ask for no font.
+#[test]
+fn a_render_asks_for_no_font_for_characters_that_show_nothing() {
+    use quire_pdf::{FontSet, FontSlot};
+    // Code A is the character, by its glyph name.
+    let asks = |u: u32| {
+        let name = if u > 0xFFFF {
+            format!("u{u:X}")
+        } else {
+            format!("uni{u:04X}")
+        };
+        let font = unembedded(
+            "Helvetica",
+            &format!("/Encoding <</Differences [65 /{name}]>>"),
+        );
+        let d = doc(
+            "/Resources <</Font <</F 5 0 R>>>>",
+            "BT /F 30 Tf 5 15 Td (A) Tj ET",
+            &[font],
+        );
+        !lacking(&d, &FontSet::new()).is_empty()
+    };
+    for u in [
+        0x20, 0x85, 0xA0, 0x1680, 0x2003, 0x2009, 0x2028, 0x202F, 0x3000, 0x7F, 0x9F, 0x200B,
+        0x200C, 0x200F, 0x2060, 0xFEFF, 0xFFFD, 0xFFFE, 0xFFFF, 0x1FFFE, 0x10FFFF,
+    ] {
+        assert!(!asks(u), "U+{u:04X}");
+    }
+    for u in [0x41, 0x2010, 0x2061, 0x3001, 0xFFFC, 0x1F600] {
+        assert!(asks(u), "U+{u:04X}");
+    }
+    assert_eq!(entry(FontSlot::Sans, 0x41), 1);
+}
+
 /// A `RenderCache` keeps fonts and their glyphs, which aren't reported
 /// again until it is cleared.
 #[test]

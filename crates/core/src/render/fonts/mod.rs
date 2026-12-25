@@ -54,6 +54,12 @@ pub(crate) struct Type3 {
     pub names: Vec<Option<String>>,
 }
 
+/// Whitespace or a control: nothing to see.
+#[inline(never)]
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c.is_control()
+}
+
 /// A font ready to draw.
 #[derive(Debug)]
 pub(crate) struct RenderFont {
@@ -411,7 +417,7 @@ impl RenderFont {
             return;
         }
         let blank = match self.geom.unicode_len(code, len) {
-            Some(text) => text.chars().all(|c| c.is_whitespace() || c.is_control()),
+            Some(text) => text.chars().all(blank),
             None => code <= 0x20,
         };
         if blank {
@@ -461,11 +467,17 @@ impl RenderFont {
         }?;
         let found = substitute::find(&self.sub, u);
         // A stand-in asks for `slot`'s own face, but what a CJK face drew, a
-        // Latin or symbol one can't better. Blanks don't count, nor U+FFFD,
-        // which says the character isn't known.
+        // Latin or symbol one can't better. Characters that show nothing
+        // don't count, nor U+FFFD and noncharacters, which name none.
         if (found.is_none() || !self.sub.held && (u < 0x2E80 || slot >= FontSlot::CjkJapanese))
-            && u > 0x20
-            && !matches!(u, 0xA0 | 0xFFFD)
+            && !char::from_u32(u).is_some_and(|c| {
+                blank(c)
+                    || matches!(
+                        c,
+                        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' | '\u{FFFD}'
+                    )
+            })
+            && u & 0xFFFE != 0xFFFE
         {
             doc.want_glyph((slot as u32) << 16 | (u >> 6));
         }

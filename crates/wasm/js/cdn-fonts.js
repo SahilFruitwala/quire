@@ -76,15 +76,23 @@ export const CDN_FONTS = {
 
 const CDN = "https://cdn.jsdelivr.net/npm/";
 
-/** A `FontLoader`: `{ slot: Uint8Array[] }` for the slots asked for. */
-export async function loadCdnFonts({ slots }) {
+/**
+ * A `FontLoader`: `{ slot: Uint8Array[] }` for the slots asked for. `cdn` is
+ * where the packages are.
+ */
+export async function loadCdnFonts({ slots }, cdn = CDN) {
   const out = {};
   await Promise.all(Object.entries(CDN_FONTS).flatMap(([pkg, bySlot]) => slots.filter((s) => bySlot[s]).map(async (slot) => {
     out[slot] = await Promise.all(Object.entries(bySlot[slot]).map(async ([file, hash]) => {
-      // Say nothing about the page or the person that asks.
-      const r = await fetch(`${CDN}${pkg}/${file}`, { integrity: `sha256-${hash}`, credentials: "omit", referrerPolicy: "no-referrer" });
-      if (!r.ok) throw new Error(`could not fetch ${file} from jsDelivr: ${r.status}`);
-      return new Uint8Array(await r.arrayBuffer());
+      try {
+        // Say nothing about the page or the person that asks.
+        const r = await fetch(`${cdn}${pkg}/${file}`, { integrity: `sha256-${hash}`, credentials: "omit", referrerPolicy: "no-referrer" });
+        if (!r.ok) throw new Error(r.status);
+        return new Uint8Array(await r.arrayBuffer());
+      } catch (e) {
+        // With `integrity`, `fetch` itself rejects an error page.
+        throw new Error(`could not fetch ${file} from jsDelivr: ${e?.cause?.message ?? e?.message ?? e}`, { cause: e });
+      }
     }));
   })));
   return out;

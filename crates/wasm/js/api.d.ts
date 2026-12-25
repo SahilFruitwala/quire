@@ -687,13 +687,21 @@ export class Pdf implements Disposable {
    * nothing of the PDF; a Content-Security-Policy must allow
    * `https://cdn.jsdelivr.net` in `connect-src`.
    *
-   * With an array, the loaders are called together and the first with a slot
-   * gives it. A slot no loader has is not asked for again by this Pdf.
-   * Rejects with what a loader rejects with (call again to retry), and with
-   * `invalid-argument` for something that isn't a loader or a font.
-   * Resolves to false if the Pdf was freed meanwhile.
+   * Each slot is asked for on its own, `loader({ slots: [slot] })`, and the
+   * slots at once. With an array (which may hold `"cdn"`), the loaders are
+   * asked in order, the next only for a slot the earlier ones lack, so
+   * `[mine, loadFonts, "cdn"]` puts your own fonts first. One that throws or
+   * rejects doesn't have the slot. A slot no loader has is not asked for
+   * again by this Pdf.
+   *
+   * A failure doesn't cost the other fonts: every font that can be is
+   * registered, then the promise rejects with the first error, and calling
+   * again retries only what failed. It is the loader's error if none gave a
+   * slot some failed for, a `TypeError` for a buffer that can't be copied (a
+   * detached one), or `invalid-argument` for something that isn't a loader or
+   * a font. Resolves to false if the Pdf was freed meanwhile.
    */
-  loadMissingFonts(loader: FontLoader | FontLoader[] | "cdn"): Promise<boolean>;
+  loadMissingFonts(loader: FontLoader | "cdn" | (FontLoader | "cdn")[]): Promise<boolean>;
   /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
@@ -799,12 +807,18 @@ export interface RenderPoolOptions extends OpenOptions {
   codecs?: string | URL;
   /**
    * Load substitute fonts as pages need them, as `Pdf.loadMissingFonts`
-   * takes them: such a page is rendered again with them before it resolves.
-   * Each slot is loaded once and sent to every worker; slots in `fonts` are
-   * not asked for. If a load fails, the page resolves without those fonts,
-   * with `fontError`, and a later page that needs them tries again.
+   * takes them: such a page is rendered again with them before it resolves,
+   * and holds no worker while it waits, so other pages go on. Each slot is
+   * loaded once and sent to every worker; slots in `fonts` are not asked for.
+   * If a load fails, the page resolves with the fonts that did load, with
+   * `fontError`, and a later page that needs the others tries again.
+   *
+   * With 0 workers, the loaded fonts are registered on the caller's thread,
+   * for every Pdf there. What a page draws depends on the fonts loaded so
+   * far: a character that several fonts have (a Han character, say) is drawn
+   * from whichever of them an earlier page brought in.
    */
-  loadFonts?: FontLoader | FontLoader[] | "cdn";
+  loadFonts?: FontLoader | "cdn" | (FontLoader | "cdn")[];
 }
 
 /** Options of `RenderPool.renderPage` and `RenderPool.render`. */
@@ -819,7 +833,7 @@ export interface PoolRenderOptions extends RenderOptions {
 
 /** What a `RenderPool` page may carry besides its picture. */
 export interface PoolFontError {
-  /** With `loadFonts`: why fonts this page needed couldn't be loaded. */
+  /** With `loadFonts`: why some of the fonts this page needed couldn't be loaded. */
   fontError?: unknown;
 }
 
@@ -1313,6 +1327,7 @@ export type FontSlot =
 /**
  * Fetches substitute fonts for the slots asked for, returning those it has:
  * `loadFonts` of @sahil_fruitwala/quire-pdf-fonts and -cjk, or your own.
+ * Quire asks for one slot a call.
  */
 export type FontLoader = (opts: { slots: FontSlot[] }) => Promise<Partial<Record<FontSlot, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>>>;
 
