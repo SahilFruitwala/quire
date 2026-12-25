@@ -1,6 +1,6 @@
 # Quire
 
-> A PDF engine written in Rust. It runs in the browser as 2.6 MB of WebAssembly.
+> A PDF engine written in Rust. It runs in the browser as 2.7 MB of WebAssembly.
 
 Quire opens, edits, compresses, renders and reads PDF files. It is a library, not a hosted API. Install `@sahil_fruitwala/quire-pdf` from npm, or use the Python, Rust or C bindings.
 
@@ -8,10 +8,10 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 
 ## Facts
 
-- Version: 1.39.4
+- Version: 1.41.11
 - Licence: Quire Attribution License (credit required unless waived)
 - Language: Rust, with JavaScript/TypeScript, Python, and C bindings
-- Browser download: 2.6 MB of WebAssembly (about 0.9 MB with Brotli)
+- Browser download: 2.7 MB of WebAssembly (about 0.9 MB with Brotli)
 - npm: https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf
 - Source: https://github.com/SahilFruitwala/quire
 - Site: https://quire.simplystupidapps.com/
@@ -40,16 +40,16 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 
 ## Comparison with MuPDF
 
-Head-to-head, Quire 1.39.4 vs MuPDF 1.28.6, both as WebAssembly, December 2026. Two machines, same engine: Apple M2 (Node 26.13.0) and a linux-x64 VPS (Node 24.24.0). Ratios transfer; milliseconds do not. Full table with a machine control: https://quire.simplystupidapps.com/#honest
+Head-to-head, Quire vs MuPDF 1.28.6, both as WebAssembly, December 2026. Two machines with different Quire versions: Quire 1.41.11 on a linux-x64 cloud VM (4-core Intel Xeon 2.10 GHz, 15 GB, Node 22.24.0) and Quire 1.39.4 on an Apple M2 (Node 26.13.0, not rerun). Ratios transfer; milliseconds do not. Full table with a machine control: https://quire.simplystupidapps.com/#honest
 
-- Download: 2.6 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli)
-- Start and save a first page: 12 ms vs 21 ms on M2; 50 ms vs 94 ms on linux-x64
-- Peak memory, best case: 5.6× less on M2 (203 MB vs 1,141 MB merging a 52 MB scan); 4.7× less on linux-x64 (60 MB vs 284 MB merging a 13 MB file)
-- Damaged files, valid output: 4,887 of 6,180 vs 3,886 on M2 (one oversized source skipped); 4,883 of 6,175 vs 3,883 on linux-x64 (two skipped on a 40 s timeout). No crashes.
-- Tagged merge with the tree kept: MuPDF ahead on M2 (1.29× typical); even on linux-x64 (1.00× / 0.96×). Not like-for-like — MuPDF’s graftPage drops tags.
-- Like-for-like tagged merge (both drop tags): Quire 0.52× typical on M2, 0.41× on linux-x64
+- Download: 2.7 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli)
+- Start and save a first page: 12 ms vs 21 ms on M2; 26 ms vs 41 ms on linux-x64
+- Peak memory, best case: 5.6× less on M2 (203 MB vs 1,141 MB merging a 52 MB scan); 5.8× less on linux-x64 (274 MB vs 1,600 MB extracting the odd pages of a 258 MB scan)
+- Damaged files, valid output: 4,887 of 6,180 vs 3,886 on M2 (one oversized source skipped); 4,823 of 6,180 vs 3,834 on linux-x64. No crashes. One oversized source was skipped on each machine.
+- Tagged merge with the tree kept: MuPDF ahead on M2 (1.29× typical); even on linux-x64 (0.96× / 1.01×). Not like-for-like — MuPDF’s graftPage drops tags.
+- Like-for-like tagged merge (both drop tags): Quire 0.52× typical on M2, 0.42× on linux-x64
 - Lossy scans: PSNR 34.1 dB on both machines after a matching box-filter resample
-- MuPDF is ahead: XPS and EPUB; fewer invalid files when recovery fails (740 vs ~996)
+- MuPDF is ahead: XPS and EPUB; fewer invalid files when recovery fails (740 vs 996 on M2; 792 vs 1,060 on linux-x64)
 - Licence: Quire Attribution License; MuPDF AGPL unless commercially licensed
 
 Method notes live at https://quire.simplystupidapps.com/#method

@@ -129,24 +129,24 @@
   var TIMES = {
     m2: {
       typical: {
-        note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages.",
+        note: "A 500-page text document, with the engine already running. Merge joins the file with itself; split cuts it into 50-page files; extract keeps the odd pages. Measured with Quire 1.39.4.",
         ops: { extract: [4.0, 1.9], split: [5.1, 3.2], merge: [28.9, 5.6] }, mem: null
       },
       large: {
-        note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        note: "A generated 258 MB, 500-page scan, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out. Measured with Quire 1.39.4.",
         ops: { extract: [80, 31], resave: [81, 39], compress: [90, 75] },
         mem: { extract: [2207, 564], resave: [2124, 563], compress: [2125, 564] }
       }
     },
     linux: {
       typical: {
-        note: "The same 500-page document on a 2-core linux-x64 VPS, engine already running. Milliseconds are larger; the ratio is the fair comparison.",
-        ops: { extract: [15.1, 5.6], split: [22.2, 17.1], merge: [113.9, 24.7] }, mem: null
+        note: "The same 500-page document on a 4-core linux-x64 cloud VM with Quire 1.41.11, engine already running. The ratio is the fair comparison.",
+        ops: { extract: [11.7, 4.9], split: [13.0, 6.5], merge: [59.0, 10.3] }, mem: null
       },
       large: {
-        note: "The same 258 MB, 500-page scan on linux-x64, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
-        ops: { extract: [1565, 198], resave: [2323, 410], compress: [2444, 423] },
-        mem: { extract: [1286, 281], resave: [1281, 480], compress: [1286, 378] }
+        note: "The same 258 MB, 500-page scan on linux-x64 with Quire 1.41.11, each operation in a fresh process. MuPDF could not merge or split it: its WebAssembly memory ran out.",
+        ops: { extract: [521, 114], resave: [613, 206], compress: [591, 327] },
+        mem: { extract: [1600, 274], resave: [1844, 426], compress: [2096, 677] }
       }
     }
   };
