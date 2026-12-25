@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -691,7 +691,7 @@ while (await pdf.loadMissingFonts("cdn"));
 `loadMissingFonts` fetches only the slots the undrawn text needs, registers them, and resolves to `true` when rendering again may draw more; a page that lacks nothing fetches nothing. Most Latin pages need one to four files of 40–420 KB. A Chinese, Japanese or Korean font is 4.5–8 MB. The argument says where the fonts come from:
 
 - `"cdn"` needs no font package. It fetches the published packages' files from jsDelivr, a public CDN, at a fixed version and checked by hash. jsDelivr sees the visitor's IP address and which fonts were asked for, and nothing of the PDF. A Content-Security-Policy must allow `https://cdn.jsdelivr.net` in `connect-src`.
-- A function, or an array of them, serves the fonts from your own site, or from disk in Node. The packages' `loadFonts` fit as they are:
+- A function serves the fonts from your own site, or from disk in Node. The packages' `loadFonts` fit as they are. In an array, each slot goes to the first that has it, so `[loadFonts, "cdn"]` fetches only the CJK fonts from jsDelivr:
 
 ```js
 import { loadFonts } from "@sahil_fruitwala/quire-pdf-fonts";
@@ -699,7 +699,9 @@ import { loadFonts as loadCjkFonts } from "@sahil_fruitwala/quire-pdf-fonts-cjk"
 await pdf.loadMissingFonts([loadFonts, loadCjkFonts]);
 ```
 
-`RenderPool.open(bytes, { loadFonts: "cdn" })` takes the same and does it by itself. If a load fails, `loadMissingFonts` rejects and can be called again; a pool's page resolves without those fonts, with the error as `fontError`.
+`RenderPool.open(bytes, { loadFonts: "cdn" })` takes the same and does it by itself; pages that need no fonts go ahead meanwhile. If a font fails to load, the others are still used: `loadMissingFonts` then rejects and can be called again, and a pool's page resolves with the error as `fontError`.
+
+Loaded fonts stay registered, so what a page draws can depend on the pages before it: Chinese characters in a font of unknown language, say, are drawn with whichever CJK font is there. For the same output every time, register the fonts up front.
 
 Older Chinese, Japanese and Korean files can also need the [CMaps](#text) registered before `Pdf.open` (`cidMaps` for a pool) to know which characters their text is. Fonts alone don't draw those.
 
@@ -727,7 +729,53 @@ registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()`
 
 In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open, the JBIG2 and JPEG 2000 decoders for redaction (without one, such an image is removed whole) and the JPEG 2000 decoder for grayscale conversion. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+Known limits: JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+
+### Layers
+
+A PDF's layers (optional content groups) are parts of its pages that can be shown or hidden: a drawing's dimensions, a map's labels, one language of several. `pdf.layers` lists them, in the document's own order:
+
+```js
+pdf.layers;   // [{ id: 12, name: "Dimensions", visible: true, locked: false }, …]
+```
+
+`visible` is how the document opens (its default configuration, `/OCProperties /D`). `locked` layers are ones the file asks viewers not to let the reader switch; Quire doesn't enforce it.
+
+There are two ways to change what is shown, and only one of them touches the document:
+
+```js
+// For one render. The document, its caches and what save() writes don't change.
+pdf.renderPage(0, { layers: { 12: false, 15: true } });
+
+// The default the file opens with, once saved.
+pdf.setDefaultLayers({ 12: false });
+await writeFile("out.pdf", pdf.save());
+```
+
+Both take `{ [id]: boolean }`; layers not named keep the default. An id that isn't in `pdf.layers` throws `invalid-argument`. In a radio button group, such as one language of three, choosing a layer on turns the others off, unless you named them too. The `layers` option works on `renderPage`, `renderPageView`, `renderPageImage`, `renderPageSvg`, `Pdf.pagesToPdf` and `RenderPool`'s `renderPage` and `render`.
+
+A viewer keeps the reader's choices itself and passes them with every render, tiles and thumbnails included:
+
+```js
+const choices = Object.fromEntries(pdf.layers.map((l) => [l.id, l.visible]));
+for (const layer of pdf.layers) {
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = layer.visible;
+  box.disabled = layer.locked;
+  box.onchange = () => {
+    choices[layer.id] = box.checked;
+    draw(pdf.renderPage(page, { scale, layers: choices }));
+  };
+  const label = document.createElement("label");
+  label.append(box, layer.name);
+  panel.append(label);
+}
+```
+
+`choices` names every layer from the start, and a group never turns off a layer you name, so this viewer shows exactly what its boxes say. To follow radio button groups it has to clear the other boxes itself, from `/D /RBGroups` (read through the [object API](#objects-low-level)).
+
+`setDefaultLayers` rewrites one object, the configuration (or what holds it), and takes the layers you name out of its `/AS` entries for viewing, which would otherwise override your choice when the file is opened. Printing and export settings stay. Not covered: the other configurations (`/Configs`), the `/Order` tree a viewer shows the layers in, creating or deleting layers, and `pageText` and `search`, which read text in hidden layers too. In Rust: `Document::layers`, `RenderOptions::layers` (after `Document::layer_choices`, which applies the groups) and `Document::set_default_layers`; in C `quire_layers_json`, `quire_set_render_layers` and `quire_set_default_layers`; in Python `doc.layers`, `render(..., layers={12: False})` and `doc.set_default_layers`.
 
 ### Text
 
@@ -778,9 +826,63 @@ pdf.search("Quire", { caseSensitive: true, page: 0 });
 
 Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
 
+`search` also takes a regular expression, and `ignoreAccents` (JavaScript and Python only; Rust and C have plain search only):
+
+```js
+pdf.search(/invoice (no\.|number) \d+/i);      // a pattern; its i flag sets the case
+pdf.search(/^Total: .+$/m);                    // with m, ^ and $ match at lines
+pdf.search("cafe", { ignoreAccents: true });   // also finds "Café" and "CAFÉ"
+```
+
+```python
+import re
+doc.search(re.compile(r"total \d+", re.IGNORECASE))
+doc.search("cafe", ignore_accents=True)
+```
+
+- **A pattern** sees the page's text with hyphenated words joined, as `{ dehyphenate: true }` gives it, and each run of spaces and line breaks as one space. With the `m` flag (`re.MULTILINE`), a run with a line break is one `\n` instead. Another hyphen that ends a line inside a paragraph stays, and without `m` the break after it goes: `555-` / `1234` reads `555-1234` (a dash after a space keeps its space). An inline `(?m:…)` sets `^` and `$` but doesn't keep the breaks. Don't pass `caseSensitive` with a pattern. The `g` and `y` flags are ignored, and matches that are empty or only spaces are skipped.
+- **A slow pattern** takes as long as it takes, so don't run patterns from people you don't trust.
+- **`ignoreAccents`** drops accent marks from the page and from the query: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. So `й` matches `и`. Letters such as `ø`, `đ`, `ł` and `ß` have no mark to drop and stay as they are, as do Indic and Thai vowel signs and Japanese voicing marks. In a pattern, a range such as `[à-ö]` also matches its letters without their accents; an escape such as `\u00e9` is left as it is.
+
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
+
+### Extract images and fonts
+
+`images` and `fonts` list what a document's pages use. `extractImage` and `extractFont` give each one as a file:
+
+```js
+import { writeFileSync } from "node:fs";
+
+for (const image of pdf.images()) {       // or pdf.images(0) for one page
+  const { data, ext } = pdf.extractImage(image);
+  writeFileSync(`image-${image.ref.num}.${ext}`, data);
+}
+
+for (const [i, font] of pdf.fonts().entries()) {
+  if (font.format === null) continue;     // not embedded
+  const { data, ext } = pdf.extractFont(font);
+  writeFileSync(`font-${i}.${ext}`, data);
+}
+```
+
+Each entry says what it is (`width`, `height`, `colorSpace`, `filter` and `mask` for an image; `name`, `type`, `encoding` and `format` for a font) and which `pages` lead to it, from 0.
+
+A JPEG or JPEG 2000 image comes out as the file stored in the PDF when that file alone shows the picture. Anything else comes out as a PNG of the image's own pixels, with colours converted and transparency as alpha. `{ type: "png" }` always gives a PNG. JBIG2 and JPEG 2000 images need the codecs module to become PNGs ([Render](#render)).
+
+Limits:
+
+- Inline images (written inside page content) aren't listed.
+- The lists come from the pages' resources. An image or font listed there may not be drawn.
+- A PNG has 8 bits per channel. 16-bit images lose precision.
+- An image over 67 million pixels, such as a scanned A0 drawing, needs a larger `maxBytes`: `{ maxBytes: 1_000_000_000 }` allows 250 million. A noisy colour image somewhat under that can need it too.
+- A mask finer than its image gives a PNG at the mask's size.
+- In a transparent PNG, colours of faint pixels are rounded, and fully transparent pixels are black.
+- A PNG doesn't use the document's output intent, so CMYK colours can differ from a rendered page.
+- A CMYK JPEG comes out as an RGB PNG. `pdf.streamData(image.ref)` gives the stored data.
+- An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
+- Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
 
 ### Objects (low level)
 

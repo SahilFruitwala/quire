@@ -3,9 +3,10 @@
 //! `/OC` entry (a group or a membership dictionary) is visible.
 //!
 //! Only the default configuration (`/OCProperties /D`) is read:
-//! `/BaseState`, `/ON` and `/OFF`. A document without `/OCProperties`
-//! shows everything. Usage-based state (`/AS`) and `/Intent` are ignored,
-//! as in pdf.js's default view.
+//! `/BaseState`, `/ON` and `/OFF`, with a render's own layer choices over
+//! them (D283). A document without `/OCProperties` shows everything.
+//! Usage-based state (`/AS`) and `/Intent` are ignored, as in pdf.js's
+//! default view.
 
 use std::collections::HashSet;
 
@@ -15,38 +16,55 @@ use crate::object::{Dict, ObjId, Object};
 /// Deepest visibility expression evaluated; deeper is visible.
 const MAX_VE_DEPTH: usize = 32;
 
+/// The references in `d`'s array `key`; none when it isn't an array.
+pub(crate) fn refs(doc: &Document, d: &Dict, key: &[u8]) -> Vec<ObjId> {
+    match doc.get_key(d, key) {
+        Ok(Object::Array(a)) => a.iter().filter_map(Object::as_ref_id).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The groups the default configuration (`/OCProperties /D`) turns off;
+/// `None` when the document has no `/OCProperties`.
+pub(crate) fn default_off(doc: &Document) -> Option<HashSet<ObjId>> {
+    let cat = doc.catalog().ok()?;
+    let props = doc.get_key(cat, b"OCProperties").ok()?.as_dict()?;
+    let d = doc.get_key(props, b"D").ok().and_then(Object::as_dict);
+    let base_off = d.is_some_and(|d| {
+        doc.get_key(d, b"BaseState").ok().and_then(Object::as_name) == Some(b"OFF".as_slice())
+    });
+    Some(match d {
+        Some(d) if base_off => {
+            let on: HashSet<ObjId> = refs(doc, d, b"ON").into_iter().collect();
+            refs(doc, props, b"OCGs")
+                .into_iter()
+                .filter(|g| !on.contains(g))
+                .collect()
+        }
+        Some(d) => refs(doc, d, b"OFF").into_iter().collect(),
+        None => HashSet::new(),
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct OptionalContent {
     off: HashSet<ObjId>,
 }
 
 impl OptionalContent {
-    /// The groups the default configuration turns off; `None` when the
-    /// document has no optional content, so nothing is hidden.
-    pub(crate) fn of(doc: &Document) -> Option<OptionalContent> {
-        let cat = doc.catalog().ok()?;
-        let props = doc.get_key(cat, b"OCProperties").ok()?.as_dict()?;
-        let refs = |d: &Dict, key: &[u8]| -> Vec<ObjId> {
-            match doc.get_key(d, key) {
-                Ok(Object::Array(a)) => a.iter().filter_map(Object::as_ref_id).collect(),
-                _ => Vec::new(),
+    /// The groups hidden: those the default configuration turns off, with
+    /// `layers` (group, shown) applied over that (D283). `None` when the
+    /// document has no optional content, so there is no layer to choose and
+    /// nothing is hidden.
+    pub(crate) fn of(doc: &Document, layers: &[(ObjId, bool)]) -> Option<OptionalContent> {
+        let mut off = default_off(doc)?;
+        for &(id, on) in layers {
+            if on {
+                off.remove(&id);
+            } else {
+                off.insert(id);
             }
-        };
-        let d = doc.get_key(props, b"D").ok().and_then(Object::as_dict);
-        let base_off = d.is_some_and(|d| {
-            doc.get_key(d, b"BaseState").ok().and_then(Object::as_name) == Some(b"OFF".as_slice())
-        });
-        let off = match d {
-            Some(d) if base_off => {
-                let on: HashSet<ObjId> = refs(d, b"ON").into_iter().collect();
-                refs(props, b"OCGs")
-                    .into_iter()
-                    .filter(|g| !on.contains(g))
-                    .collect()
-            }
-            Some(d) => refs(d, b"OFF").into_iter().collect(),
-            None => HashSet::new(),
-        };
+        }
         Some(OptionalContent { off })
     }
 

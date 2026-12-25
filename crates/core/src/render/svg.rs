@@ -573,6 +573,7 @@ impl Document {
             &mut fonts,
             opts.annotations,
             &opts.codecs,
+            &opts.layers,
         )?;
         if let Some(e) = dev.err.take() {
             return Err(e);
