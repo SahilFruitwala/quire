@@ -7,10 +7,11 @@
 //! Images used any other way (soft masks, patterns, annotation appearances)
 //! are left alone, as is anything this module cannot reproduce exactly
 //! apart from the lossy step: 8-bit gray, RGB or CMYK images (device, Cal
-//! or ICC-based colour spaces) and Indexed images over those, with a
-//! single DCTDecode or FlateDecode filter and no colour-key `/Mask` or
-//! `/Matte` (D23, D36). Bilevel images (1-bit gray and image masks) are
-//! re-encoded losslessly as CCITT G4 instead, never resampled.
+//! or ICC-based colour spaces) and Indexed images over those, stored as
+//! DCT, Flate or unfiltered data, which general filters may wrap, or as
+//! JPEG 2000 where the document has a decoder, with no colour-key `/Mask`
+//! or `/Matte` (D23, D36, D210, D270). Bilevel images (1-bit gray and image
+//! masks) are re-encoded losslessly as CCITT G4 instead, never resampled.
 //!
 //! With [`ImageOptions::grayscale`], the colour images among those become
 //! DeviceGray (D134): photos as gray JPEGs, line art and palettes
@@ -465,8 +466,8 @@ pub(crate) struct Pixels {
     gray: bool,
     /// Line art, with `gray`: written as lossless gray Flate, never JPEG.
     lossless: bool,
-    /// `/Decode` pairs applied before a gray conversion of CMYK (identity
-    /// otherwise; colour output keeps `/Decode` in the dictionary).
+    /// `/Decode` pairs applied by a gray or 1-bit conversion (identity when
+    /// there are none; colour output keeps `/Decode` in the dictionary).
     decode: [f32; 8],
     /// A gray JPEG of a JPEG at its own size reuses the source's luminance
     /// table (natural order) where it is coarser than the one at the
@@ -593,53 +594,43 @@ pub(crate) fn prepare(
         return None;
     }
     // JPEG 2000 is decoded here, where the document's decoder is (D147).
-    if opts.grayscale
-        && let Some(data) = behind_general_filters(doc, d, raw, |f| f == b"JPXDecode")
-    {
-        return jpx_job(doc, s, &data, place, opts);
+    if let Some(data) = behind_general_filters(doc, d, raw, |f| f == b"JPXDecode") {
+        return jpx_job(doc, s, &data, place, opts, matte);
     }
     let ix = indexed(doc, cs);
     let comps = match &ix {
         Some(ix) => ix.comps,
         None => components(doc, cs)?,
     };
-    // A /Decode array maps samples linearly, so it survives averaging and
-    // re-encoding of direct CMYK samples (Adobe inverted CMYK JPEGs carry
-    // one). A gray conversion also applies RGB's, which maps samples
-    // linearly too, and ignores an Indexed one that maps indices as they
-    // are (D147). Elsewhere it is kept out of scope.
     let gray = opts.grayscale && comps > 1;
-    if matte && !(gray && comps == 3 && ix.is_none() && d.get(b"Decode").is_none()) {
+    // A /Decode that maps samples as they are counts as none. Any other
+    // maps the indices of an Indexed image, which is left alone. On direct
+    // samples it is linear, so it survives averaging and re-encoding and
+    // stays in the dictionary (D36, D270); a gray conversion applies it
+    // and drops it (D147).
+    let map = d.get(b"Decode").filter(|o| match &ix {
+        Some(_) => !index_identity(doc, o, bpc.unwrap_or(0)),
+        None => decode_pairs(doc, o, comps) != Some(NO_DECODE),
+    });
+    if map.is_some() && ix.is_some() {
         return None;
     }
-    let identity = gray
-        && ix.is_some()
-        && d.get(b"Decode")
-            .is_some_and(|o| index_identity(doc, o, bpc.unwrap_or(0)));
-    if d.get(b"Decode").is_some()
-        && !identity
-        && (ix.is_some() || !(comps == 4 || (gray && comps == 3)))
-    {
+    if matte && !(gray && comps == 3 && ix.is_none() && map.is_none()) {
         return None;
     }
-    // A gray conversion applies CMYK's /Decode itself and drops it; so
-    // does a 1-bit one (D135), which goes without it when it is malformed.
     let mut bilevel = opts.bilevel.filter(|&v| v > 0);
-    if gray && comps == 3 && d.get(b"Decode").is_some() {
-        bilevel = None; // the 1-bit test reads RGB as it is stored
+    let mut decode = NO_DECODE;
+    if let Some(o) = map {
+        match decode_pairs(doc, o, comps) {
+            Some(v) => decode = v,
+            // Malformed: only CMYK goes on, as stored, and not to gray.
+            None if gray || comps != 4 => return None,
+            None => bilevel = None,
+        }
+        if comps != 4 {
+            bilevel = None; // the 1-bit test reads gray and RGB as stored
+        }
     }
-    let decode = match d.get(b"Decode") {
-        Some(_) if identity => NO_DECODE,
-        Some(o) if gray || bilevel.is_some() => match decode_pairs(doc, o, comps) {
-            Some(v) => v,
-            None if gray => return None,
-            None => {
-                bilevel = None;
-                NO_DECODE
-            }
-        },
-        _ => NO_DECODE,
-    };
     let bpc = bpc?;
     match &ix {
         Some(_) if matches!(bpc, 1 | 2 | 4 | 8) => {}
@@ -658,10 +649,9 @@ pub(crate) fn prepare(
     if samples > cap {
         return None;
     }
-    // A gray conversion also takes JPEGs behind other filters or with
-    // `/DecodeParms` (D147).
+    // JPEGs behind other filters or with `/DecodeParms` (D147, D270).
     let wrapped = match &ix {
-        None if gray => wrapped_jpeg(doc, d, raw, comps),
+        None => wrapped_jpeg(doc, d, raw, comps),
         _ => None,
     };
     // ...and samples stored unfiltered or behind other general filters
@@ -684,43 +674,32 @@ pub(crate) fn prepare(
         false => target_size(w, h, place, opts),
     };
     let resized = (tw, th) != (w, h);
-    let scan = bilevel
-        .filter(|_| !matte)
-        .and_then(|dpi| scan_target(w, h, place, dpi, raw.len()));
+    // A wrapped JPEG is measured without its wrapping, which a lossless
+    // save can take off: an ASCII one mustn't pay for another generation.
+    let len = match &wrapped {
+        Some(jpeg) if !gray => jpeg.len().min(raw.len()),
+        _ => raw.len(),
+    };
     let keep_below = if gray && is_jpeg {
         // Every converted image is written gray, so a document comes out
         // all gray (D134).
         f64::INFINITY
-    } else if resized || !is_jpeg {
-        raw.len() as f64
     } else {
-        raw.len() as f64 * (1.0 - MIN_JPEG_SAVING)
+        keep_below(len, is_jpeg && !resized)
     };
+    let scan = bilevel
+        .filter(|_| !matte)
+        .and_then(|dpi| scan_target(w, h, place, dpi, len));
     let mut px = Pixels {
-        w,
-        h,
-        comps,
         bpc,
-        tw,
-        th,
-        quality: opts.quality.clamp(1, 100),
-        min_quality: opts.min_quality.clamp(1, opts.quality.clamp(1, 100)),
-        ssim: opts.min_ssim.map_or(0, |v| v.clamp(1, 1000)),
-        keep_below,
-        gray,
-        lossless: false,
         decode,
-        table: None,
         scan,
-        // Not with grayscale (D134 has its own lossless choice), and not
-        // over a /Decode: an Indexed space's /Decode maps indices.
-        psnr: match opts.min_palette_psnr {
-            Some(v) if !opts.grayscale && d.get(b"Decode").is_none() => v.max(1),
-            _ => 0,
-        },
-        line_art: false,
-        budget: false,
+        ..pixels(opts, (w, h), (tw, th), comps, gray, keep_below)
     };
+    if map.is_some() {
+        // Not over a /Decode (D137).
+        px.psnr = 0;
+    }
     match filter {
         b"DCTDecode" | b"DCT" if ix.is_none() => {
             let jpeg = match wrapped {
@@ -1006,12 +985,7 @@ fn behind_general_filters(
     raw: &[u8],
     last: impl Fn(&[u8]) -> bool,
 ) -> Option<Vec<u8>> {
-    let name = match doc.resolve(d.get(b"Filter")?).ok()? {
-        Object::Name(n) => n.as_bytes().to_vec(),
-        Object::Array(a) => a.last()?.as_name()?.to_vec(),
-        _ => return None,
-    };
-    if !last(&name) {
+    if !last(last_filter(doc, d)?) {
         return None;
     }
     let (front, parms) = filter_chain(doc, d)?;
@@ -1029,6 +1003,61 @@ fn behind_general_filters(
         Object::Array(parms.get(..k)?.to_vec()),
     );
     doc.decode_bytes_whole(raw, &pd).ok()
+}
+
+/// The name of an image's last filter: the one that says what its data is.
+fn last_filter<'a>(doc: &'a Document, d: &'a Dict) -> Option<&'a [u8]> {
+    match doc.resolve(d.get(b"Filter")?).ok()? {
+        Object::Array(a) => a.last()?.as_name(),
+        o => o.as_name(),
+    }
+}
+
+/// The size a new encoding must stay under to replace `len` bytes: by
+/// [`MIN_JPEG_SAVING`] when it would be `another` lossy generation at the
+/// same size.
+fn keep_below(len: usize, another: bool) -> f64 {
+    match another {
+        true => len as f64 * (1.0 - MIN_JPEG_SAVING),
+        false => len as f64,
+    }
+}
+
+/// The targets of a JPEG job, for 8-bit samples of `w×h` encoded at
+/// `tw×th`: no `/Decode`, table or 1-bit target.
+fn pixels(
+    opts: &ImageOptions,
+    (w, h): (usize, usize),
+    (tw, th): (usize, usize),
+    comps: usize,
+    gray: bool,
+    keep_below: f64,
+) -> Pixels {
+    let quality = opts.quality.clamp(1, 100);
+    Pixels {
+        w,
+        h,
+        comps,
+        bpc: 8,
+        tw,
+        th,
+        quality,
+        min_quality: opts.min_quality.clamp(1, quality),
+        ssim: opts.min_ssim.map_or(0, |v| v.clamp(1, 1000)),
+        keep_below,
+        gray,
+        lossless: false,
+        decode: NO_DECODE,
+        table: None,
+        scan: None,
+        // Not with grayscale: D134 has its own lossless choice.
+        psnr: match opts.min_palette_psnr {
+            Some(v) if !opts.grayscale => v.max(1),
+            _ => 0,
+        },
+        line_art: false,
+        budget: false,
+    }
 }
 
 /// A filter that only packs bytes, which [`Document::decoded`] undoes.
@@ -1071,19 +1100,22 @@ fn jpeg_transformed(raw: &[u8]) -> Option<bool> {
     }
 }
 
-/// With `grayscale`, a colour JPEG 2000 image decoded with the document's
-/// codecs (D147) as gray work on its samples: written as the smaller of a
-/// gray JPEG and lossless gray Flate, as a Flate source is (D134). An
-/// `/Indexed` space keeps its indices: the smaller of a gray JPEG and the
-/// JPEG 2000 data under a gray palette. Left in colour: alpha in the data
-/// that is the image's soft mask (`/SMaskInData`), and spaces D134 leaves
-/// (Lab, Separation, DeviceN).
+/// A JPEG 2000 image decoded with the document's codecs (D147, D270) as
+/// work on its samples. With `grayscale`, a colour one is written as the
+/// smaller of a gray JPEG and lossless gray Flate, as a Flate source is
+/// (D134); an `/Indexed` space keeps its indices: the smaller of a gray
+/// JPEG and the JPEG 2000 data under a gray palette. Otherwise it is
+/// written as a JPEG (or palette or 1-bit) in the dictionary's space, which
+/// must fit the data. Left as they are: alpha in the data that is the
+/// image's soft mask (`/SMaskInData`), and spaces D134 leaves (Lab,
+/// Separation, DeviceN).
 fn jpx_job(
     doc: &Document,
     s: &Stream,
     raw: &[u8],
     place: Placement,
     opts: &ImageOptions,
+    matte: bool,
 ) -> Option<Job> {
     use crate::codecs::JpxOptions;
     let d = &s.dict;
@@ -1093,13 +1125,31 @@ fn jpx_job(
     }
     let given = d.get(b"ColorSpace");
     let ix = indexed(doc, given);
-    let given_n = match (&ix, given) {
-        (Some(_), _) => Some(1),
-        (None, Some(cs)) => Some(components(doc, Some(cs))?),
-        (None, None) => None,
+    let given_n = match given {
+        Some(_) if ix.is_none() => Some(components(doc, given)?),
+        _ => ix.as_ref().map(|_| 1),
     };
-    if ix.is_none() && given_n == Some(1) {
-        return None; // gray already, without decoding
+    let scan = |w, h| {
+        let dpi = opts.bilevel.filter(|&v| v > 0)?;
+        scan_target(w, h, place, dpi, raw.len())
+    };
+    let gray = opts.grayscale && (ix.is_some() || given_n != Some(1));
+    if !gray {
+        // Kept without decoding, which is slow: no space to write a JPEG
+        // under, a `/Matte`, or a bitrate that no JPEG of the same size
+        // beats (measured on tier C, D270).
+        let (w, h) = (
+            int_of(doc, d.get(b"Width"))?,
+            int_of(doc, d.get(b"Height"))?,
+        );
+        let min_bits = if given_n? == 1 && ix.is_none() { 8 } else { 16 };
+        if matte
+            || (raw.len().saturating_mul(min_bits) < w.checked_mul(h)?
+                && target_size(w, h, place, opts) == (w, h)
+                && scan(w, h).is_none())
+        {
+            return None;
+        }
     }
     let img = codecs.jpx(
         raw,
@@ -1140,38 +1190,31 @@ fn jpx_job(
         Some(_) => return None,
         None => n,
     };
-    if !matches!(comps, 3 | 4) {
+    // A gray conversion takes the data's space. Otherwise the JPEG is
+    // written under the dictionary's space, which must fit the data.
+    let fits = match gray {
+        true => matches!(comps, 3 | 4),
+        false => given_n == Some(n),
+    };
+    if !fits {
         return None;
     }
     let (tw, th) = target_size(w, h, place, opts);
+    let resized = (tw, th) != (w, h);
+    // Indexed line art stays as it is, as Flate's does (D23).
+    if !gray && !resized && ix.is_some() && (raw.len() as f64) < MIN_FLATE_RATIO * samples as f64 {
+        return None;
+    }
+    // The JPEG 2000 data's size is the one to beat. For gray, a palette
+    // keeps that data, and a gray JPEG shouldn't spend more bits than the
+    // source did: low-bitrate JPEG 2000 photos become 3× larger as gray
+    // JPEGs at quality 75 on tier C, so a JPEG over this tries lower
+    // qualities (`budget`).
+    let below = keep_below(raw.len(), !gray && !resized);
     let px = Pixels {
-        w,
-        h,
-        comps,
-        bpc: 8,
-        tw,
-        th,
-        quality: opts.quality.clamp(1, 100),
-        min_quality: opts.min_quality.clamp(1, opts.quality.clamp(1, 100)),
-        ssim: opts.min_ssim.map_or(0, |v| v.clamp(1, 1000)),
-        // The JPEG 2000 data's size: a palette keeps that data, and a gray
-        // JPEG shouldn't spend more bits than the source did. Low-bitrate
-        // JPEG 2000 photos become 3× larger as gray JPEGs at quality 75 on
-        // tier C, so a JPEG over this tries lower qualities (`budget`).
-        keep_below: raw.len() as f64,
-        gray: true,
-        lossless: false,
-        // `/Decode` doesn't apply to JPEG 2000 colour images (ISO 32000-1
-        // §8.9.5.2).
-        decode: NO_DECODE,
-        table: None,
-        scan: opts
-            .bilevel
-            .filter(|&v| v > 0)
-            .and_then(|dpi| scan_target(w, h, place, dpi, raw.len())),
-        psnr: 0,
-        line_art: false,
-        budget: true,
+        scan: scan(w, h),
+        budget: gray,
+        ..pixels(opts, (w, h), (tw, th), comps, gray, below)
     };
     Some(Job::Raw(px, ix.map(|ix| ix.lookup), data))
 }
@@ -1335,42 +1378,54 @@ const SCAN_MAX_TILE_OFF: f64 = 0.16;
 /// pixels (a square window).
 const SCAN_EDGE_REACH: usize = 2;
 
+/// At most this share of pixels is light (no channel under half) with a
+/// chroma above [`SCAN_FAINT_CHROMA`]: more is a faint picture or tint
+/// behind the text, which 1-bit would wipe out. The scans on tier C have up to 12.4%, such pages 23% and more
+/// (D270).
+const SCAN_MAX_FAINT: f64 = 0.16;
+const SCAN_FAINT_CHROMA: u8 = 8;
+
 /// Whether no more than [`SCAN_MAX_COLOURED`] of `comps`-channel pixels
 /// (3 or 4, CMYK after `decode`; gray always passes) have a chroma above
-/// [`SCAN_CHROMA`]. Stops counting once there are too many.
+/// [`SCAN_CHROMA`], and no more than [`SCAN_MAX_FAINT`] are light with one
+/// above [`SCAN_FAINT_CHROMA`]. Stops counting once there are too many.
 fn neutral(px: &[u8], comps: usize, decode: &[f32; 8]) -> bool {
-    let chroma = |[r, g, b]: [u8; 3]| r.max(g).max(b).abs_diff(r.min(g).min(b));
-    let n = px.len().checked_div(comps).unwrap_or(0);
-    let limit = (SCAN_MAX_COLOURED * n as f64) as usize;
-    let coloured = match comps {
-        3 => px
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|&&p| chroma(p) > SCAN_CHROMA)
-            .take(limit.saturating_add(1))
-            .count(),
-        4 => {
-            let rgb = |p: [u8; 4]| {
-                let mut v = [0.0f64; 4];
-                for ((out, s), pair) in v.iter_mut().zip(p).zip(decode.as_chunks::<2>().0) {
-                    let [lo, hi] = pair.map(f64::from);
-                    *out = (lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0);
+    let n = px.len().checked_div(comps).unwrap_or(0) as f64;
+    let mut coloured = (SCAN_MAX_COLOURED * n) as usize;
+    let mut faint = (SCAN_MAX_FAINT * n) as usize;
+    // Whether there is room for one more pixel.
+    let mut fits = |[r, g, b]: [u8; 3]| {
+        let low = r.min(g).min(b);
+        let chroma = r.max(g).max(b).abs_diff(low);
+        for (left, over) in [
+            (&mut faint, chroma > SCAN_FAINT_CHROMA && low >= 128),
+            (&mut coloured, chroma > SCAN_CHROMA),
+        ] {
+            if over {
+                match left.checked_sub(1) {
+                    Some(v) => *left = v,
+                    None => return false,
                 }
-                let [c, m, y, k] = v;
-                crate::render::colour::cmyk_to_srgb(c, m, y, k)
-                    .map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8)
-            };
-            px.as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|&&p| chroma(rgb(p)) > SCAN_CHROMA)
-                .take(limit.saturating_add(1))
-                .count()
+            }
         }
-        _ => 0,
+        true
     };
-    coloured <= limit
+    match comps {
+        3 => px.as_chunks::<3>().0.iter().all(|&p| fits(p)),
+        4 => px.as_chunks::<4>().0.iter().all(|&p| {
+            let mut v = [0.0f64; 4];
+            for ((out, s), pair) in v.iter_mut().zip(p).zip(decode.as_chunks::<2>().0) {
+                let [lo, hi] = pair.map(f64::from);
+                *out = (lo + f64::from(s) / 255.0 * (hi - lo)).clamp(0.0, 1.0);
+            }
+            let [c, m, y, k] = v;
+            fits(
+                crate::render::colour::cmyk_to_srgb(c, m, y, k)
+                    .map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8),
+            )
+        }),
+        _ => true,
+    }
 }
 
 /// How black and white an image's gray samples are (D135).
@@ -1603,9 +1658,8 @@ fn run_inner(job: &Job) -> Option<Outcome> {
         {
             (p, decode_jpeg_luma(raw, p.w, p.h)?)
         }
-        // A gray copy decodes as the renderer draws (D147): Adobe YCCK,
+        // Decoded as the renderer draws (D147, D270): Adobe YCCK,
         // subsampled CMYK, and RGB with an Adobe marker.
-        Job::Jpeg(p, raw) if p.gray => (p, decode_jpeg_drawn(raw, p.w, p.h, p.comps)?),
         Job::Jpeg(p, raw) => (p, decode_jpeg(raw, p.w, p.h, p.comps)?),
         Job::Raw(p, Some(lookup), data) => {
             let ix = Indexed {
@@ -1868,9 +1922,20 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
             nd.insert(Name::from("Height"), int(h));
             if gray {
                 set_gray(&mut nd);
-            } else if let Some(ix) = indexed(doc, d.get(b"ColorSpace")) {
-                nd.insert(Name::from("ColorSpace"), ix.base);
+            } else {
+                let ix = indexed(doc, d.get(b"ColorSpace"));
+                // An Indexed /Decode (the identity) maps indices, and JPEG
+                // 2000 data ignores its own: neither applies to a JPEG of
+                // the samples (D270).
+                if ix.is_some() || last_filter(doc, d) == Some(b"JPXDecode") {
+                    nd.remove(b"Decode");
+                }
+                if let Some(ix) = ix {
+                    nd.insert(Name::from("ColorSpace"), ix.base);
+                }
+                // JPEG 2000 need not name its depth.
                 nd.insert(Name::from("BitsPerComponent"), int(8));
+                nd.remove(b"SMaskInData");
             }
             Some((nd, data))
         }
@@ -1905,6 +1970,7 @@ pub(crate) fn finish(doc: &Document, s: &Stream, out: Outcome) -> Option<(Dict, 
             nd.remove(b"DecodeParms");
             nd.remove(b"DP");
             nd.remove(b"Decode");
+            nd.remove(b"SMaskInData");
             nd.insert(
                 Name::from("Filter"),
                 Object::Name(Name::from("FlateDecode")),
@@ -2690,50 +2756,20 @@ fn encode_gray_jpeg(
     Some(out)
 }
 
+/// A `w×h` JPEG of `comps` components decoded as the renderer draws it.
 pub(crate) fn decode_jpeg(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
-    use zune_core::colorspace::ColorSpace;
-    use zune_core::options::DecoderOptions;
-    use zune_jpeg::JpegDecoder;
-    let out = match comps {
-        1 => ColorSpace::Luma,
-        3 => ColorSpace::RGB,
-        4 => ColorSpace::CMYK,
-        _ => return None,
-    };
-    let opts = DecoderOptions::default()
-        .jpeg_set_out_colorspace(out)
-        .set_max_width(w.max(1))
-        .set_max_height(h.max(1));
-    // The decoder cannot upsample subsampled CMYK (it asserts); only
-    // accept four components that share one sampling factor.
+    // zune-jpeg misplaces the samples of a CMYK JPEG that samples another
+    // component more finely than its first (D270).
     if comps == 4 {
-        let s = jpeg_sampling(raw)?;
-        if s.len() != 4 || s.iter().any(|f| Some(f) != s.first()) {
+        let f = jpeg_sampling(raw)?;
+        let first = *f.first()?;
+        if f.iter()
+            .any(|&v| v >> 4 > first >> 4 || v & 15 > first & 15)
+        {
             return None;
         }
     }
-    let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), opts);
-    dec.decode_headers().ok()?;
-    // Gray, YCbCr/RGB, or CMYK stored as is (no Adobe colour transform).
-    // CMYK comes back as the stored samples, which PDF readers take as is
-    // too; YCCK is not decoded.
-    match dec.input_colorspace()? {
-        ColorSpace::Luma if comps == 1 => {}
-        ColorSpace::YCbCr | ColorSpace::RGB if comps == 3 => {}
-        ColorSpace::CMYK if comps == 4 => {}
-        _ => return None,
-    }
-    let info = dec.info()?;
-    if usize::from(info.width) != w || usize::from(info.height) != h {
-        return None;
-    }
-    let px = dec.decode().ok()?;
-    (px.len() == w.checked_mul(h)?.checked_mul(comps)?).then_some(px)
-}
-
-/// A `w×h` JPEG of `comps` components decoded as the renderer draws it.
-fn decode_jpeg_drawn(raw: &[u8], w: usize, h: usize, comps: usize) -> Option<Vec<u8>> {
-    let (jw, jh, n, px) = crate::render::decode_jpeg(raw)?;
+    let (jw, jh, n, px) = crate::render::decode_jpeg(raw, (w, h))?;
     ((jw, jh, n) == (w, h, comps)).then_some(px)
 }
 
@@ -2750,7 +2786,7 @@ fn decode_jpeg_luma(raw: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(raw), probe);
     dec.decode_headers().ok()?;
     if dec.input_colorspace()? != ColorSpace::YCbCr {
-        let rgb = decode_jpeg_drawn(raw, w, h, 3)?;
+        let rgb = decode_jpeg(raw, w, h, 3)?;
         return Some(to_gray(&rgb, 3, &NO_DECODE));
     }
     let info = dec.info()?;
@@ -2770,22 +2806,7 @@ pub(crate) fn encode_jpeg(
     comps: usize,
     quality: u8,
 ) -> Option<Vec<u8>> {
-    let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
-    if !matches!(comps, 1 | 3 | 4) || px.len() < w.checked_mul(h)?.checked_mul(comps)? {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    match comps {
-        1 => enc.encode_image(JpegSamples::<1>(px, w16, h16)),
-        3 => enc.encode_image(JpegSamples::<3>(px, w16, h16)),
-        _ => {
-            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-            enc.encode_image(JpegSamples::<4>(px, w16, h16))
-        }
-    }
-    .ok()?;
-    Some(out)
+    encode_samples(px, w, h, comps, quality, false)
 }
 
 /// [`encode_jpeg`]'s coefficients written smaller (D215): optimised Huffman
@@ -2803,14 +2824,26 @@ pub(crate) fn encode_jpeg_packed(
     comps: usize,
     quality: u8,
 ) -> Option<Vec<u8>> {
+    encode_samples(px, w, h, comps, quality, true)
+}
+
+/// Both of the above: the second when `packed`.
+fn encode_samples(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+    quality: u8,
+    packed: bool,
+) -> Option<Vec<u8>> {
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
     if !matches!(comps, 1 | 3 | 4) || px.len() < w.checked_mul(h)?.checked_mul(comps)? {
         return None;
     }
     let mut out = Vec::new();
     let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    enc.set_optimized_huffman_tables(true);
-    if comps > 1 {
+    enc.set_optimized_huffman_tables(packed);
+    if packed && comps > 1 {
         enc.set_progressive_scans(2);
     }
     match comps {
@@ -3272,6 +3305,11 @@ mod tests {
         cmyk[..12].copy_from_slice(&[255, 0, 0, 0].repeat(3));
         assert!(!neutral(&cmyk, 4, &NO_DECODE));
         assert!(neutral(&[9; 4], 1, &NO_DECODE));
+        // A faint tint: on 160 pixels, not on more, but dark ones are ink.
+        let page = |n: usize, tint: [u8; 3]| [tint.repeat(n), vec![240; 3 * (1000 - n)]].concat();
+        assert!(neutral(&page(160, [240, 235, 225]), 3, &NO_DECODE));
+        assert!(!neutral(&page(161, [240, 235, 225]), 3, &NO_DECODE));
+        assert!(neutral(&page(900, [30, 25, 15]), 3, &NO_DECODE));
     }
 
     #[test]
