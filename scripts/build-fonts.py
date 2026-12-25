@@ -7,8 +7,10 @@
                                 ranges Symbol and ZapfDingbats need
   target/fonts/quire-fonts-cjk  Noto Sans JP/KR/SC/TC 2.004 (unmodified)
   target/fonts/quire-cmaps      Adobe's CID → Unicode CMaps for the Japan1,
-                                GB1, CNS1, Korea1 and KR collections
-                                (unmodified, BSD-3-Clause; #125, D107)
+                                GB1, CNS1, Korea1 and KR collections, and
+                                its predefined code → CID CMaps, one file
+                                per collection (unmodified, concatenated;
+                                BSD-3-Clause; #125, D107, #268)
 
 All fonts are OFL-1.1 (docs/CLEAN_ROOM.md). Sources are pinned by URL and
 SHA-256 and cached in target/fonts-cache. Needs curl, dpkg-deb (to unpack
@@ -91,6 +93,66 @@ CMAP_SOURCES = {
 CMAP_SOURCES["LICENSE-mapping-resources-pdf.txt"] = (
     f"{CMAPS}/LICENSE.txt",
     "feb8b068a417681821823ef2e8995072aa111121fa11f8664038f78717f4497c",
+)
+
+# Adobe's cmap-resources (BSD-3-Clause), pinned to a commit: the predefined
+# code → CID CMaps of ISO 32000-1 Table 118 that aren't Unicode ones (#268).
+# Per collection: its directory there, and the files.
+RESOURCES = "https://raw.githubusercontent.com/adobe-type-tools/cmap-resources/f5cf3bca7fdfeaceb77aa82847e974f2306c20b4"
+ENCODING_SOURCES = {
+    "Japan1": ("Adobe-Japan1-7", [
+        ("83pv-RKSJ-H", "77f7a0f11fe2ee160baa6446b47b8a66cda41aac4ab777fb92c192198a521377"),
+        ("90ms-RKSJ-H", "e0b104bcc8dfb3c2d3e025e12c59182d7e0ee1b5df6f55bc8550d4b3fc83ecd3"),
+        ("90ms-RKSJ-V", "a588f7d20d0c8dbf09693480e62bf3ab80b7453858e4425d4b47650d48e7757b"),
+        ("90msp-RKSJ-H", "10b15c3b208d35f9b2764b0dd00e52de59170aa3f102387e7c388dfaa2290fc0"),
+        ("90msp-RKSJ-V", "05b5adf56096c0f1baeb267ec63f4018c85e3c3cff01f3457ffa10672a225c09"),
+        ("90pv-RKSJ-H", "bda3f87262c61ef5a34097737f7306fb160d769f357b72ad251d11384a3848d2"),
+        ("Add-RKSJ-H", "630d4689f3d17000208452c855d9360dc1f769f102b7d29c17ea11973b28aaa7"),
+        ("Add-RKSJ-V", "5664073e91e61009d72d5f007207f29bb8561c05939f3b185909ab92424bf039"),
+        ("EUC-H", "5cceeaf017e9f813079bbc17d8e750072e50042a01e521c9f9c18efabd596cba"),
+        ("EUC-V", "d35c5ce976385980244040037152d92d321b738bca885ad0976c10658cd0acab"),
+        ("Ext-RKSJ-H", "00cd02206daf64e633d1c13b979fb20652a554d87fd9f2f0ca94065156ea8b71"),
+        ("Ext-RKSJ-V", "8a84926990144b043f2e5ebda194bf3560cc5f29096cafab8a6079a9d86e2d6b"),
+        ("H", "f90323c3fd16e107b02c888167739f210af7144beba1bda83949069535db3346"),
+        ("V", "1ccdbf3451794ddb929a9e2e43f562b20a8d9de5ec44174317c8a149ab498aa1"),
+    ]),
+    "GB1": ("Adobe-GB1-6", [
+        ("GB-EUC-H", "9c2b268c5fbcc9a23aa76d2f199c97fa9fbfcc0ef43f9f320bb367a6b0a47b20"),
+        ("GB-EUC-V", "5acf07ba8e65be8aad1c7a4535574e41cb326abd295e9e5c1eb3e96037260397"),
+        ("GBpc-EUC-H", "ec6132762b28650eb0c8483ea9387af39acb9d8aca432cb1e4f79a1058e1cd40"),
+        ("GBpc-EUC-V", "5fec79fd4f5f95d7638a150eec9b551268b8c29103446f0eee26866769ff384f"),
+        ("GBK-EUC-H", "6c88b308f122966de14696d819800bc89be2538fa14fa41f474e36b20cea11c6"),
+        ("GBK-EUC-V", "73381a5bc2d0aacbf6b2ec211f34e042e7c74895342fcee073b0f9be2dbc8703"),
+        ("GBKp-EUC-H", "d6ef0e6c393bd065f5b646b7dc87fe8df88f3608a9264fb5727b552418352d5a"),
+        ("GBKp-EUC-V", "43c8fa12dcef0b1b584fdd077996fff388fc0e9a9d332e08556640ceefa9fa0e"),
+        ("GBK2K-H", "7d945768331212eadca4a9c35390405efa72cf1be7f064cef170aa68cdab0be9"),
+        ("GBK2K-V", "49e81ae0d4b7b35901fbaeff63558bb133d9d0398ac2d0e33fab75404ea71cd2"),
+    ]),
+    "CNS1": ("Adobe-CNS1-7", [
+        ("B5pc-H", "7a2af623d66158fd9b2eae590d3b0373b2e73125f008befda26c40a6c5d396fb"),
+        ("B5pc-V", "f1b09f3752437a802f0992297a18361fd3bceed8e208cfbb97f2e6c035a29d2e"),
+        ("HKscs-B5-H", "46b4d44a0d38cf188a88f42688f10a03aed8d67be80c141a1404abacc01ee191"),
+        ("HKscs-B5-V", "1f6f7f06216987d973c18e23d1a8c79044d9f1b301e01c738867ca1fdf50e237"),
+        ("ETen-B5-H", "b6e5e42d94f6642842f6a42445c1df29d3874c6d1a91a38a05c9d7e4b57f0ce6"),
+        ("ETen-B5-V", "0e6f041edd60516e92c9470254c4d45522b4cf079f1809b82862d43a3f1e1663"),
+        ("ETenms-B5-H", "051a38392481d6069608f41962ef9393e142797a8977d7f7fbd534b051a6e231"),
+        ("ETenms-B5-V", "477e42501dd0c27301b992ab004d6044bf5406277ee7a353d3b04cc08092a9e0"),
+        ("CNS-EUC-H", "61a5163ddf2dcbeed5efc4c8e9a612c7b3c5a0c062df75b2b3d73e3e46e7a299"),
+        ("CNS-EUC-V", "91faeda86c64df62c57b434a5b1322e1a6236c8520db3d4ee58b6ae5fee4c01e"),
+    ]),
+    "Korea1": ("Adobe-Korea1-2", [
+        ("KSC-EUC-H", "90e9250027a7a84fc7a2542f91fe61e3a71299214aaa75c617e12a55dfaa0943"),
+        ("KSC-EUC-V", "a51f69ff435ff83b3c200b2043572492be05ac08e98f4662f3938b3f6a1b9a6c"),
+        ("KSCms-UHC-H", "f3e3719b2db01f1c27e5f8b85cfec0d6f018239fb999cd03bbe10084a9f4645a"),
+        ("KSCms-UHC-V", "1ca4c9a90aa3079ffdc8ceb7e288f034d0afbc7142a7fae705416368fc581186"),
+        ("KSCms-UHC-HW-H", "129c4892d7d21a5f188af469d06673994c9395bd61c33987a0652261d27a7f7b"),
+        ("KSCms-UHC-HW-V", "b6052023250b12413fe7ac8552d64362720374df3c0d1beb2406922856a504fa"),
+        ("KSCpc-EUC-H", "6d2ec35d3aad68c4cba6d93849d8b7b9b8c34572c50b7361ccb6bf338c36f330"),
+    ]),
+}
+RESOURCES_LICENSE = (
+    f"{RESOURCES}/LICENSE.md",
+    "742665db9c8e1bc72603c6d319ca3e90b83bd6d95202f0cd4ef11068a07a9c29",
 )
 
 # Courier Prime file → name in the package (same bytes, no spaces).
@@ -176,13 +238,14 @@ def package(name, src_dir, fonts, notes):
 
 
 def cmaps():
-    """The quire-cmaps package: Adobe's files as they are, plus licence."""
+    """The quire-cmaps package: Adobe's files as they are, plus licences."""
     files = {n: fetch(n, u, h) for n, (u, h) in CMAP_SOURCES.items()}
     out = OUT / "quire-cmaps"
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    for f in ("package.json", "manifest.js", "index.js", "node.js", "index.d.ts", "README.md"):
+    for f in ("package.json", "manifest.js", "load.js", "index.js", "node.js", "index.d.ts",
+              "README.md"):
         shutil.copy(ROOT / "fonts/cmaps" / f, out / f)
     maps = [n for n in CMAP_SOURCES if n.endswith("-UCS2")]
     manifest = (out / "manifest.js").read_text()
@@ -191,6 +254,24 @@ def cmaps():
             sys.exit(f"quire-cmaps: {n} is not in manifest.js")
         shutil.copy(files[n], out / n)
     shutil.copy(files["LICENSE-mapping-resources-pdf.txt"], out / "LICENSE.txt")
+    lic = fetch("LICENSE-cmap-resources.md", *RESOURCES_LICENSE)
+    shutil.copy(lic, out / "LICENSE-cmap-resources.txt")
+    # One file per collection, so a browser asks for few: each CMap ends with
+    # its %%EOF line, where the package splits them again.
+    encodings = {}
+    for coll, (folder, sources) in ENCODING_SOURCES.items():
+        group = f"Adobe-{coll}-encodings"
+        if f'"{group}"' not in manifest:
+            sys.exit(f"quire-cmaps: {group} is not in manifest.js")
+        data = b""
+        for n, h in sources:
+            url = f"{RESOURCES}/{folder}/CMap/{n}"
+            raw = fetch(f"cmap-resources-{n}", url, h).read_bytes()
+            if not raw.endswith(b"%%EOF\n") or raw.count(b"%%EOF") != 1:
+                sys.exit(f"{n}: expected one %%EOF line, at the end")
+            data += raw
+            encodings.setdefault(group, []).append((n, url))
+        (out / group).write_bytes(data)
     notes = [
         "The CMaps in this package are Adobe's ToUnicode mapping resources for",
         "PDF, unmodified, under the BSD 3-Clause licence (LICENSE.txt). Quire uses",
@@ -199,9 +280,18 @@ def cmaps():
     ]
     for n in maps:
         notes += [f"{n}, from", f"  {CMAP_SOURCES[n][0]}", ""]
+    notes += [
+        "The *-encodings files are Adobe's predefined code to CID CMaps, unmodified",
+        "and concatenated, from cmap-resources, under the BSD 3-Clause licence",
+        "(LICENSE-cmap-resources.txt).",
+        "",
+    ]
+    for group, members in encodings.items():
+        notes += [f"{group}, from"] + [f"  {url}" for _, url in members] + [""]
     (out / "NOTICE.txt").write_text("\n".join(notes))
-    total = sum((out / n).stat().st_size for n in maps)
-    print(f"{out.relative_to(ROOT)}: {len(maps)} CMaps, {total:,} bytes")
+    total = sum((out / n).stat().st_size for n in [*maps, *encodings])
+    count = len(maps) + sum(len(m) for m in encodings.values())
+    print(f"{out.relative_to(ROOT)}: {count} CMaps, {total:,} bytes")
 
 
 # Slot order matches SLOTS[0..14] in crates/core/src/render/fonts/substitute.rs.
@@ -254,25 +344,32 @@ def bundle_native(fonts_dir):
     print(f"{dst.relative_to(ROOT)}: {len(entries)} fonts, {len(buf):,} bytes")
 
 
-# Order must match `bundled::COLLECTIONS` in crates/core/src/unicode.rs.
+# Order must match `bundled::ORDERINGS` in crates/core/src/unicode.rs.
 BUNDLED_CMAP_COLLECTIONS = ["Japan1", "GB1", "CNS1", "Korea1", "KR"]
+# Entries 5 onwards of cmaps.bin, in this order, which must match
+# `bundled::ENCODINGS` in crates/core/src/unicode.rs.
+BUNDLED_CMAP_ENCODINGS = [n for _, sources in ENCODING_SOURCES.values() for n, _ in sources]
 
 
-def bundle_native_cmaps(cmaps_dir):
-    """Pack Adobe's five CID → Unicode CMaps into a single zlib-compressed
-    archive at crates/core/src/cmaps.bin, inflated and parsed lazily per
-    collection on first use by native builds (`bundled-cmaps` feature).
+def bundle_native_cmaps():
+    """Pack Adobe's five CID → Unicode CMaps and its code → CID CMaps into a
+    single zlib-compressed archive at crates/core/src/cmaps.bin, inflated and
+    parsed lazily one by one on first use by native builds (`bundled-cmaps`
+    feature).
 
     Format:
       b"QCM1" (4 bytes)
       u16 entry count (big-endian)
-      per entry: u8 collection_index, u32 offset, u32 compressed_len (9 bytes)
+      per entry: u8 index, u32 offset, u32 compressed_len (9 bytes)
       payloads: zlib-compressed CMap files at the given offsets
     """
     entries = []
     payloads = []
-    for idx, coll in enumerate(BUNDLED_CMAP_COLLECTIONS):
-        raw = (cmaps_dir / f"Adobe-{coll}-UCS2").read_bytes()
+    files = [OUT / "quire-cmaps" / f"Adobe-{c}-UCS2" for c in BUNDLED_CMAP_COLLECTIONS]
+    # `cmaps()` has fetched and checked these.
+    files += [CACHE / f"cmap-resources-{n}" for n in BUNDLED_CMAP_ENCODINGS]
+    for idx, path in enumerate(files):
+        raw = path.read_bytes()
         comp = zlib.compress(raw, level=9)
         entries.append((idx, len(comp)))
         payloads.append(comp)
@@ -294,7 +391,7 @@ def bundle_native_cmaps(cmaps_dir):
 def main():
     cmaps()
     if "--bundle-cmaps" in sys.argv:
-        bundle_native_cmaps(OUT / "quire-cmaps")
+        bundle_native_cmaps()
         return
     for name, (url, sha) in SOURCES.items():
         fetch(name, url, sha)
@@ -350,7 +447,7 @@ def main():
 
     if "--bundle-native" in sys.argv:
         bundle_native(OUT / "quire-fonts")
-        bundle_native_cmaps(OUT / "quire-cmaps")
+        bundle_native_cmaps()
 
     if "--latin-only" in sys.argv or "--bundle-native" in sys.argv:
         return

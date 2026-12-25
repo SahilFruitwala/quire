@@ -1303,7 +1303,7 @@ impl Interp<'_> {
             shown && matches!(mode, 1 | 2 | 5 | 6),
             (4..=7).contains(&mode),
         );
-        let draw = (fill || stroke || clip) && font.drawable() && size != 0.0;
+        let draw = (fill || stroke || clip) && size != 0.0;
         // Type 3 glyphs add the shape they paint to the clip (D185); other
         // fonts clip even when their glyphs can't be drawn.
         if clip && !bytes.is_empty() && font.type3.is_none() {
@@ -1402,6 +1402,8 @@ impl Interp<'_> {
                             text.clip.segs.extend(user.transform(&gs.ctm).segs);
                         }
                     }
+                } else if fill || stroke {
+                    font.missing_glyph(self.doc, g.code, g.len);
                 }
             }
             text.tm = advance(g.word_space, g.width, g.vertical_advance, &text.tm);

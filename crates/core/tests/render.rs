@@ -9,7 +9,7 @@
 
 use quire_pdf::{
     Bilevel, Codecs, Document, ErrorKind, OpenOptions, PixelFormat, Pixmap, RenderCache,
-    RenderOptions,
+    RenderOptions, WarningCode,
 };
 
 fn build(bodies: &[String]) -> Vec<u8> {
@@ -454,6 +454,93 @@ fn substitute_font_set_rejects_non_fonts() {
     let e = fonts.add(quire_pdf::FontSlot::Serif, b"%PDF").unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidArgument);
     assert!(fonts.is_empty());
+}
+
+/// The `missing-font` messages after rendering page 0 twice with `fonts`.
+fn missing_fonts(d: &Document, fonts: quire_pdf::FontSet) -> Vec<String> {
+    let mut o = RenderOptions::default();
+    o.fonts = fonts;
+    for _ in 0..2 {
+        d.render_page(0, &o).unwrap();
+    }
+    d.warnings()
+        .into_iter()
+        .filter(|w| w.code == WarningCode::MissingFont)
+        .map(|w| w.msg.into())
+        .collect()
+}
+
+#[test]
+fn text_with_no_font_to_draw_it_warns_once() {
+    let none = quire_pdf::FontSet::new;
+    let d = type3_doc("BT /H 30 Tf 5 15 Td (Hello) Tj /H 9 Tf (world) Tj ET");
+    assert_eq!(
+        missing_fonts(&d, none()),
+        [
+            "text in font Helvetica isn't drawn: the PDF has no usable copy of the font, \
+             and no registered font has the characters"
+        ]
+    );
+    assert_eq!(WarningCode::MissingFont.as_str(), "missing-font");
+    // A font dictionary written in the resources is loaded at each `Tf`.
+    let res = "/Resources <</Font <</H <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>>>>>";
+    let d = doc(res, "BT /H 30 Tf (a) Tj /H 9 Tf (b) Tj ET", &[]);
+    assert_eq!(missing_fonts(&d, none()).len(), 1);
+    // A notice: strict mode renders.
+    let strict = OpenOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        format!("<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R {res}>>"),
+        stream("", "BT /H 30 Tf (a) Tj ET"),
+    ];
+    let d = Document::open(build(&objs), strict).unwrap();
+    assert_eq!(missing_fonts(&d, none()).len(), 1);
+
+    // A registered font with the characters.
+    let mut latin = quire_pdf::FontSet::new();
+    latin
+        .add(quire_pdf::FontSlot::Sans, &corpus_truetype())
+        .unwrap();
+    let d = type3_doc("BT /H 30 Tf 5 15 Td (Hi) Tj ET");
+    assert!(missing_fonts(&d, latin.clone()).is_empty());
+    // Blanks, hidden text, a clip-only mode, size 0 and Type 3 glyphs.
+    for content in [
+        "BT /H 30 Tf (   ) Tj ET",
+        "BT /H 30 Tf 3 Tr (Hello) Tj ET",
+        "BT /H 30 Tf 7 Tr (Hello) Tj ET",
+        "BT /H 0 Tf (Hello) Tj ET",
+        "BT /T3 30 Tf (abz) Tj ET",
+    ] {
+        let d = type3_doc(content);
+        assert!(missing_fonts(&d, none()).is_empty(), "{content}");
+    }
+    // Embedded fonts.
+    let d = corpus("fonts-truetype-simple.pdf");
+    assert!(missing_fonts(&d, none()).is_empty());
+
+    // CJK text with only a Latin font, and with the bundled ones.
+    let res = "/Resources <</Font <</J 5 0 R>>>>";
+    let fonts = [
+        "<</Type /Font /Subtype /Type0 /BaseFont /MS-Mincho /Encoding /UniJIS-UCS2-H \
+         /DescendantFonts [6 0 R]>>"
+            .to_string(),
+        "<</Type /Font /Subtype /CIDFontType2 /BaseFont /MS-Mincho /CIDSystemInfo \
+         <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>>>>"
+            .to_string(),
+    ];
+    let cjk = || doc(res, "BT /J 30 Tf 5 15 Td <3042> Tj ET", &fonts);
+    let msgs = missing_fonts(&cjk(), latin);
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].starts_with("text in font MS-Mincho "), "{msgs:?}");
+    #[cfg(feature = "bundled-fonts")]
+    assert_eq!(
+        missing_fonts(&cjk(), quire_pdf::FontSet::default()).len(),
+        1
+    );
 }
 
 // ---- images (#117) ---------------------------------------------------------

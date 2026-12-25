@@ -25,8 +25,8 @@ async function fetched(load) {
 test("every file has a literal new URL a bundler can follow", async () => {
   for (const name of ["latin", "cjk", "cmaps"]) {
     const source = readFileSync(new URL("index.js", dir(name)), "utf8");
-    const { manifest } = await import(new URL("manifest.js", dir(name)));
-    const files = Object.values(manifest).flat();
+    const { manifest, encodings = {} } = await import(new URL("manifest.js", dir(name)));
+    const files = [manifest, encodings].flatMap((m) => Object.values(m).flat());
     for (const f of files) assert.ok(source.includes(`new URL("./${f}", import.meta.url)`), `${name}: ${f}`);
     assert.equal(source.match(/new URL\("\.\//g).length, files.length, name);
     // The Node entry and the types still import.
@@ -46,8 +46,29 @@ test("loadFonts and loadCidMaps fetch only the chosen files, next to the module"
     const all = await fetched(() => loadFonts());
     assert.deepEqual(all.asked, Object.values(manifest).flat().map((f) => at(name, f)).sort());
   }
-  const { loadCidMaps, manifest } = await import(new URL("index.js", dir("cmaps")));
+  const { loadCidMaps, manifest, encodings } = await import(new URL("index.js", dir("cmaps")));
   const one = await fetched(() => loadCidMaps({ collections: ["Adobe-GB1"] }));
-  assert.deepEqual(one.asked, [at("cmaps", manifest["Adobe-GB1"])]);
-  assert.equal((await fetched(() => loadCidMaps())).result.length, Object.keys(manifest).length);
+  assert.deepEqual(one.asked, [at("cmaps", manifest["Adobe-GB1"]), at("cmaps", encodings["Adobe-GB1"])].sort());
+  // Adobe-KR has no encodings; each fake file here is one CMap.
+  const kr = await fetched(() => loadCidMaps({ collections: ["Adobe-KR"] }));
+  assert.deepEqual(kr.asked, [at("cmaps", manifest["Adobe-KR"])]);
+  const all = await fetched(() => loadCidMaps());
+  assert.equal(all.result.length, Object.keys(manifest).length + Object.keys(encodings).length);
+});
+
+test("loadCidMaps splits the encoding files after each %%EOF line, the Unicode maps first", async () => {
+  const { loadCidMaps } = await import(new URL("index.js", dir("cmaps")));
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const text = String(url).endsWith("-encodings") ? "%!PS\n%%EOF\n%!PS\n%%EndComments\n%%EOF\n" : "map";
+    return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(text).buffer };
+  };
+  try {
+    const maps = await loadCidMaps({ collections: ["Adobe-CNS1"] });
+    assert.ok(maps.every((m) => m instanceof Uint8Array && m.byteLength === m.buffer.byteLength));
+    assert.deepEqual(maps.map((m) => new TextDecoder().decode(m)),
+      ["map", "%!PS\n%%EOF\n", "%!PS\n%%EndComments\n%%EOF\n"]);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

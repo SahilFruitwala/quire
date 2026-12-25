@@ -805,6 +805,85 @@ fn predefined_non_ucs2_cjk_cmaps_via_cid_maps() {
     assert_eq!(run("KSCms-UHC-H", "Korea1", "B0A1"), "댔\n\n");
 }
 
+/// A page showing `<hex>` in a Type 0 font that names the predefined CMap
+/// `enc` and has no `/ToUnicode`, opened with the default options.
+#[cfg(feature = "bundled-cmaps")]
+fn predefined_text(enc: &str, ordering: &str, hex: &str) -> String {
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R \
+         /Resources <</Font <</F1 5 0 R>>>>>>"
+            .to_string(),
+        stream("", &format!("BT /F1 12 Tf 20 150 Td <{hex}> Tj ET")),
+        format!(
+            "<</Type /Font /Subtype /Type0 /BaseFont /CJK \
+             /Encoding /{enc} /DescendantFonts [6 0 R]>>"
+        ),
+        format!(
+            "<</Type /Font /Subtype /CIDFontType0 /BaseFont /CJK \
+             /CIDSystemInfo <</Registry (Adobe) /Ordering ({ordering}) /Supplement 0>>>>"
+        ),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    lines(&text(&d)).concat()
+}
+
+#[cfg(feature = "bundled-cmaps")]
+#[test]
+fn bundled_predefined_cmaps_decode_each_encoding_family() {
+    // The codes are the text in the legacy encoding (Python's cp932, euc_jp,
+    // gbk, gb18030, big5, cp949 and euc_kr codecs, unless noted).
+    for (enc, ordering, hex, want) in [
+        ("90ms-RKSJ-H", "Japan1", "93FA967B8CEA41B1", "日本語Aｱ"),
+        ("90msp-RKSJ-H", "Japan1", "93FA967B8CEA41", "日本語A"),
+        ("83pv-RKSJ-H", "Japan1", "93FA967B", "日本"),
+        ("90pv-RKSJ-H", "Japan1", "93FA967B", "日本"),
+        ("Add-RKSJ-H", "Japan1", "93FA967B", "日本"),
+        ("Ext-RKSJ-H", "Japan1", "93FA967B", "日本"),
+        ("EUC-H", "Japan1", "C6FCCBDCB8EC41", "日本語A"),
+        // JIS X 0208 row and cell bytes: EUC without the high bits.
+        ("H", "Japan1", "34413B7A", "漢字"),
+        ("GB-EUC-H", "GB1", "BABAD7D6", "汉字"),
+        ("GBpc-EUC-H", "GB1", "BABAD7D6", "汉字"),
+        ("GBK-EUC-H", "GB1", "D6D0CEC441", "中文A"),
+        ("GBKp-EUC-H", "GB1", "E94641", "镕A"),
+        // With one of GB 18030's four-byte codes.
+        ("GBK2K-H", "GB1", "D6D08139EE3941", "中㐀A"),
+        ("B5pc-H", "CNS1", "A4A4A4E541", "中文A"),
+        ("ETen-B5-H", "CNS1", "A4A4A4E541", "中文A"),
+        ("ETenms-B5-H", "CNS1", "A4A4A4E541", "中文A"),
+        ("HKscs-B5-H", "CNS1", "A4A49DF5", "中嗰"),
+        // EUC-TW (CNS 11643 plane 1), from the `iconv` command.
+        ("CNS-EUC-H", "CNS1", "C4E3C5C641", "中文A"),
+        ("KSC-EUC-H", "Korea1", "C7D1B1DB41", "한글A"),
+        ("KSCpc-EUC-H", "Korea1", "C7D1B1DB41", "한글A"),
+        // Unified Hangul Code adds syllables such as 똠 to EUC-KR.
+        ("KSCms-UHC-H", "Korea1", "C7D1B1DB8C6341", "한글똠A"),
+        ("KSCms-UHC-HW-H", "Korea1", "C7D1B1DB8C6341", "한글똠A"),
+        // Vertical CMaps take most codes from their horizontal parent
+        // (`usecmap`); 「 and 」 have vertical glyphs of their own.
+        ("90ms-RKSJ-V", "Japan1", "817593FA8176", "「日」"),
+    ] {
+        assert_eq!(predefined_text(enc, ordering, hex), want, "{enc}");
+    }
+    // Spaces are U+0020, where Adobe's map has U+2002 for the half-width
+    // space. Control codes are notdef (§9.7.6.3): they all take one CID,
+    // that space, rather than counting up from it into letters.
+    for (enc, ordering) in [
+        ("90ms-RKSJ-H", "Japan1"),
+        ("GBKp-EUC-H", "GB1"),
+        ("CNS-EUC-H", "CNS1"),
+        ("KSCms-UHC-H", "Korea1"),
+    ] {
+        assert_eq!(
+            predefined_text(enc, ordering, "4120420D43"),
+            "A B C",
+            "{enc}"
+        );
+    }
+}
+
 #[test]
 fn predefined_utf8_and_single_byte_rksj_without_external_cmaps() {
     let build_type0 = |enc: &str, hex: &str| {

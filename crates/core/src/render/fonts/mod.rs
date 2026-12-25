@@ -11,12 +11,13 @@ mod substitute;
 mod truetype;
 mod type1;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub use substitute::{FontSet, FontSlot};
 
 use crate::document::Document;
+use crate::error::{Warning, WarningCode};
 use crate::font::{Font, FontKind};
 use crate::object::{Dict, Object};
 use crate::render::path::Path;
@@ -65,6 +66,8 @@ pub(crate) struct RenderFont {
     /// The substitute is found by code, not by glyph name.
     sub_by_code: bool,
     cache: RefCell<super::FastMap<u32, Option<Rc<Path>>>>,
+    /// The document has been told that this font's text isn't drawn.
+    warned: Cell<bool>,
 }
 
 fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
@@ -258,6 +261,7 @@ impl RenderFont {
             sub: substitute::Chain::default(),
             sub_by_code: false,
             cache: RefCell::new(super::FastMap::default()),
+            warned: Cell::new(false),
         };
         let base = dict
             .get(b"BaseFont")
@@ -359,12 +363,6 @@ impl RenderFont {
         f
     }
 
-    /// Whether glyphs can be drawn at all (an embedded, readable program,
-    /// or Type 3 procedures).
-    pub(crate) fn drawable(&self) -> bool {
-        self.type3.is_some() || !matches!(self.program, Program::None) || !self.sub.is_empty()
-    }
-
     /// The outline for a code, in 1000-unit glyph space; `None` draws
     /// nothing. `width` is the code's advance from the PDF, which a
     /// substitute glyph is stretched to.
@@ -384,6 +382,35 @@ impl RenderFont {
         }
         cache.insert(code, out.clone());
         out
+    }
+
+    /// Visible text has no [`outline`](Self::outline) for `code` (not a
+    /// Type 3 font): warn, once, if that is for want of a font (D66, D268).
+    /// Blanks don't count, and neither does a glyph an embedded program
+    /// lacks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_glyph(&self, doc: &Document, code: u32, len: usize) {
+        if self.warned.get() || !matches!(self.program, Program::None) {
+            return;
+        }
+        let blank = match self.geom.unicode_len(code, len) {
+            Some(text) => text.chars().all(|c| c.is_whitespace() || c.is_control()),
+            None => code <= 0x20,
+        };
+        if blank {
+            return;
+        }
+        self.warned.set(true);
+        let name = match &*self.geom.name {
+            "" => "(unnamed)",
+            name => name,
+        };
+        let msg = format!(
+            "text in font {name} isn't drawn: the PDF has no usable copy of the font, \
+             and no registered font has the characters"
+        );
+        doc.notice_once(Warning::about(WarningCode::MissingFont, None, msg));
     }
 
     /// A glyph from the substitute chain, found by the Unicode value of

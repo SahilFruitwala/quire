@@ -109,14 +109,20 @@ fn codecs() -> Codecs {
     })
 }
 
-/// Register a CID → Unicode CMap such as Adobe's `Adobe-Japan1-UCS2`.
-/// Returns its collection (`Adobe-Japan1`).
+/// Register a CID → Unicode CMap such as Adobe's `Adobe-Japan1-UCS2`, or a
+/// code → CID CMap such as `90ms-RKSJ-H` (#268). Returns its collection
+/// (`Adobe-Japan1`) or the CMap's name.
 #[wasm_bindgen(js_name = registerCidMap)]
 pub fn register_cid_map(data: &[u8]) -> Result<String, JsValue> {
-    CID_MAPS.with(|m| m.borrow_mut().add(data)).map_err(js_err)
+    CID_MAPS
+        .with(|m| {
+            let mut m = m.borrow_mut();
+            m.add(data).or_else(|_| m.add_encoding(data))
+        })
+        .map_err(js_err)
 }
 
-/// Remove every registered CID → Unicode map.
+/// Remove every registered CMap.
 #[wasm_bindgen(js_name = clearCidMaps)]
 pub fn clear_cid_maps() {
     CID_MAPS.with(|m| *m.borrow_mut() = CidMaps::new());

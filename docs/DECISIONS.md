@@ -1449,7 +1449,7 @@ Decided 2026-11-29. D98 left dehyphenation out; search (D99) already treats a li
 Decided 2026-11-29. Amends D66's "Not yet" on CJK text without `/ToUnicode`.
 - **Problem, measured on tier C first:** composite fonts in an Adobe collection with an Identity encoding and no `/ToUnicode` (all embedded CFF, Adobe-Japan1 and one CNS1) gave 21,765 U+FFFD in 11 files (102 font-pages). That's half of all composite-font U+FFFD in tier C (43,829).
   - **The other half isn't this:** 18,682 are one file (0000535) whose TrueType font has an empty `/ToUnicode` and no usable `cmap`. pdf.js and MuPDF print glyph IDs as ASCII there (`6FKRODUVKLSV` for "Scholarships"), which is a guess, so Quire keeps U+FFFD. The rest, about 1,100 characters, are scattered gaps in other fonts' `/ToUnicode`.
-  - **Not in tier C at all:** predefined code → CID CMaps such as `90ms-RKSJ-H`, and embedded CMap streams without `/ToUnicode`. Neither is supported yet; their codes still give U+FFFD.
+  - **Not in tier C at all:** predefined code → CID CMaps such as `90ms-RKSJ-H`, and embedded CMap streams without `/ToUnicode`. Neither is supported yet; their codes still give U+FFFD. *Amended (#268, D269):* both are supported.
 - **Data:** Adobe's ToUnicode mapping resources for PDF (`mapping-resources-pdf`, BSD-3-Clause): `Adobe-Japan1-UCS2`, `-GB1-`, `-CNS1-`, `-Korea1-` and `-KR-UCS2`, unmodified. They are ordinary ToUnicode CMaps, so Quire's existing parser reads them; no new decoder.
 - **Packaging:** a new optional npm package, `quire-pdf-cmaps` (`fonts/cmaps`, 1.1 MB, gzips well), built by `scripts/build-fonts.py` from files pinned by commit and SHA-256 (also with `--latin-only`). It carries Adobe's licence as `LICENSE.txt`.
   - *Rejected:* compiling them into the WASM. Even packed (delta-coded and deflated), the five come to about 95 KB, and Japan1 alone to 24 KB, against about 38 KB of room under D6.
@@ -3838,3 +3838,26 @@ Decided 2026-12-25. Extends D66 and D96.
 - **Embedded fonts** follow `/Encoding` as before: their program may have those names.
 - **Output:** of the same 2,627 pages, the three of `cropped-rotated-scaled.pdf` change; their check boxes show ticks.
 - **Not done:** extracted text for such a code is still "3", as in MuPDF. `SymbolMT` with a named encoding still draws Latin letters: taking it as Symbol would also change the text of embedded ones.
+
+## D268 — A render warns about text it has no font for
+Decided 2026-12-25. Follows D17 and D66.
+- **Problem:** text in a font that isn't embedded, with no registered substitute that has its characters, was left out of a render with nothing said. The npm package registers no fonts by itself, so a page of unembedded Helvetica came out blank and `pdf.warnings` was empty. Native builds, whose bundled fonts are Latin, did the same with CJK text.
+- **Change:** such a render adds a `missing-font` warning that names the font. It is a notice, so never an error in strict mode: the file isn't at fault, and the caller can fix it by registering fonts.
+- **When:** visible text only (not hidden content, render modes 3 and 7 or size 0), and not for blanks or for a glyph an embedded font lacks. Once per font name and document, however many renders.
+- *Rejected:* bundling a small Latin face in the WASM. D66 turned it down at about 70 KB, and there are now under 4 KB left.
+- **Not covered:** `RenderPool` opens the document in its workers and doesn't report their warnings.
+- **Output:** pixels are unchanged.
+- **Size:** core WASM +1 KB.
+
+## D269 — Adobe's older CJK encodings ship with the maps (#268)
+Decided 2026-12-25. Amends D107.
+- **Problem:** #268 taught the engine to use code → CID CMaps such as `90ms-RKSJ-H`, but nothing supplied them. Neither the native bundle nor the npm package held any, and `registerCidMap` refused them. Such text without `/ToUnicode` still gave U+FFFD, except its single bytes.
+- **Data:** the 41 CMaps of ISO 32000-1 Table 118 that aren't Unicode ones, from Adobe's `cmap-resources` (BSD-3-Clause), unmodified and pinned by commit and SHA-256. The `Uni…` ones aren't included: text doesn't need them.
+- **Native builds** hold them in `cmaps.bin` (398 → 598 KB), each inflated when a font first names it.
+- **npm:** `quire-pdf-cmaps` ships them as one file per collection, so a browser fetches at most nine files. `loadCidMaps` splits them, and `registerCidMap` takes both kinds. The package goes to 2.0.0, because earlier releases of `quire-pdf` throw on an encoding map. It must be published after the `quire-pdf` release that has this.
+- **Notdef ranges** (§9.7.6.3): every code in one takes the same CID, and any cid mapping wins. They were read as counting up, which turned control codes into letters.
+- **Spaces:** single bytes up to 0x20 in these encodings are U+0020. Adobe's map gives the half-width space's CID as U+2002.
+- **CMaps that name each other** through `usecmap` stop after eight steps. A caller could register such a pair.
+- **Check:** all 261,669 codes that Python's codecs (`iconv` for CNS-EUC) decode were extracted through generated PDFs. The result matches an independent reading of Adobe's files on every one. Against the codecs, 96.6–99.96% agree outside private-use codes (Ext-RKSJ 90.1%). The rest are Adobe's own choices: variation selectors, folded compatibility ideographs, wave dashes and codes the CMap leaves out.
+- **Speed:** 3,000 GBK characters take about 10 ms a page, against 1.2 ms in a `UniGB-UCS2-H` font, as `CMap::cid` searches the ranges one by one. Left as it is: such files are rare.
+- **Size:** core WASM +0.9 KB for this and D268 together, 2,724,380 bytes. The CMap parser is no longer generic over how it finds a parent, which saves about 4 KB.

@@ -149,19 +149,27 @@ Data in the optional CMap package (#125, D107) and native `bundled-cmaps`
 
 Not compiled into the WASM build: the separate npm package
 @sahil_fruitwala/quire-pdf-cmaps (fonts/cmaps), built by scripts/build-fonts.py
-from sources pinned by URL and SHA-256. It carries the licence as LICENSE.txt
-and a NOTICE.txt.
+from sources pinned by URL and SHA-256. It carries the licences as LICENSE.txt
+and LICENSE-cmap-resources.txt, and a NOTICE.txt.
 
 Compiled into native builds (Cargo feature `bundled-cmaps`, via
 `crates/core/src/cmaps.bin`; enabled in default native builds, the C library,
-and Python wheels): the same five unmodified Adobe CID-to-Unicode CMaps below,
-zlib-compressed and inflated lazily per collection on first use.
+and Python wheels): the same unmodified Adobe CMaps below, zlib-compressed and
+inflated lazily, one by one, on first use.
 
 Adobe-Japan1-UCS2, Adobe-GB1-UCS2, Adobe-CNS1-UCS2, Adobe-Korea1-UCS2 and
 Adobe-KR-UCS2 (quire-cmaps; unmodified), Adobe's ToUnicode mapping resources
 for PDF, commit 2dd5e53fb74a01718b9dfd448a0d1cce6fff2aa5
   https://github.com/adobe-type-tools/mapping-resources-pdf
   Copyright 1990-2019 Adobe. All rights reserved.
+  License: BSD-3-Clause
+
+The 41 predefined code-to-CID CMaps of ISO 32000-1 Table 118 that are not
+Unicode ones (83pv-RKSJ-H, 90ms-RKSJ-H, GBK-EUC-H, ETen-B5-H, KSCms-UHC-H and
+so on; unmodified, concatenated per character collection in quire-cmaps),
+Adobe's CMap resources, commit f5cf3bca7fdfeaceb77aa82847e974f2306c20b4
+  https://github.com/adobe-type-tools/cmap-resources
+  Copyright 1990-2023 Adobe. All rights reserved.
   License: BSD-3-Clause
 
 Build and test tools (not distributed)

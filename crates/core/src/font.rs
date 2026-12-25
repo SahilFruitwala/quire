@@ -9,9 +9,9 @@
 //! falls back to a guess and sets [`Font::approximate`], so callers such as
 //! redaction can widen their margins.
 //!
-//! Predefined CJK CMaps other than Identity aren't bundled (D107: no
-//! tier-C file uses one): their codes are read as two bytes with CID =
-//! code, and the font is marked approximate.
+//! Other predefined CJK CMaps come from [`crate::CidMaps`] (bundled in
+//! native builds; #268). Without one, the font is marked approximate and
+//! its codes are split by the encoding's usual lengths, mostly CID = code.
 
 use crate::content::{Matrix, Op, number, parse, transform};
 use crate::document::Document;
@@ -241,16 +241,15 @@ impl CMap {
 
     /// Parse an embedded CMap program (§9.7.5).
     pub fn parse(data: &[u8]) -> CMap {
-        Self::parse_with(data, CMap::predefined)
+        Self::parse_with(data, &CMap::predefined)
     }
 
     /// Parse a CMap program (§9.7.5), resolving `usecmap` parents with
     /// `resolve_parent`.
-    pub(crate) fn parse_with<F>(data: &[u8], resolve_parent: F) -> CMap
-    where
-        F: Fn(&[u8]) -> CMap,
-    {
+    pub(crate) fn parse_with(data: &[u8], resolve_parent: &dyn Fn(&[u8]) -> CMap) -> CMap {
         let mut m = CMap::default();
+        // Notdef mappings, kept apart so that every cid mapping wins.
+        let mut notdef = Vec::new();
         let bytes = |o: &Object| match o {
             Object::String(s) => Some(s.bytes.clone()),
             _ => None,
@@ -275,7 +274,14 @@ impl CMap {
                             && let (Some(lo), Some(hi)) = (bytes(lo), bytes(hi))
                             && let Ok(cid) = u32::try_from(*cid)
                         {
-                            m.ranges.push((be(&lo), be(&hi), lo.len(), cid));
+                            let (first, last) = (be(&lo), be(&hi));
+                            if op.operator() == b"endcidrange" {
+                                m.ranges.push((first, last, lo.len(), cid));
+                            } else if last.saturating_sub(first) < 256 && notdef.len() < 4096 {
+                                // A notdef range's codes all take the one
+                                // CID (§9.7.6.3): an entry each, bounded.
+                                notdef.extend((first..=last).map(|c| (c, c, lo.len(), cid)));
+                            }
                         }
                     }
                 }
@@ -286,7 +292,12 @@ impl CMap {
                             && let Ok(cid) = u32::try_from(*cid)
                         {
                             let v = be(&c);
-                            m.ranges.push((v, v, c.len(), cid));
+                            let list = if op.operator() == b"endcidchar" {
+                                &mut m.ranges
+                            } else {
+                                &mut notdef
+                            };
+                            list.push((v, v, c.len(), cid));
                         }
                     }
                 }
@@ -323,6 +334,9 @@ impl CMap {
                 _ => {}
             }
         }
+        // Later entries win, so notdef ones go first.
+        notdef.append(&mut m.ranges);
+        m.ranges = notdef;
         if m.codespace.is_empty() {
             // No codespace: take code lengths from the mappings, else 2.
             let len = m.ranges.first().map_or(2, |r| r.2);
@@ -871,7 +885,7 @@ impl Font {
                     if let Some(m) = doc.cid_maps().get_encoding(other) {
                         m
                     } else {
-                        // Predefined CMap not bundled yet (#125, #268).
+                        // A predefined CMap nobody supplied (#125, #268).
                         f.approximate = true;
                         CMap::predefined(other)
                     }
@@ -879,7 +893,7 @@ impl Font {
             },
             Some(Ok(Object::Stream(s))) => match doc.decoded(s) {
                 Ok(data) => {
-                    let mut m = CMap::parse_with(&data, |base| {
+                    let mut m = CMap::parse_with(&data, &|base| {
                         doc.cid_maps()
                             .get_encoding(base)
                             .unwrap_or_else(|| CMap::predefined(base))
@@ -1495,6 +1509,22 @@ mod tests {
         assert_eq!(
             (g[0].width, g[0].vertical_advance, g[0].origin),
             (1000.0, -1000.0, (500.0, 880.0))
+        );
+    }
+
+    #[test]
+    fn notdef_ranges_share_one_cid_and_give_way_to_cid_mappings() {
+        let m = CMap::parse(
+            b"1 begincodespacerange <00> <FF> endcodespacerange \
+              1 begincidrange <20> <7E> 1 endcidrange \
+              2 beginnotdefrange <00> <20> 231 <80> <1FF> 9 endnotdefrange \
+              1 beginnotdefchar <41> 5 endnotdefchar",
+        );
+        // Every notdef code takes the same CID; a cid mapping wins even when
+        // it comes first; a range of more than 256 codes is ignored.
+        assert_eq!(
+            [0x00, 0x0d, 0x1f, 0x20, 0x41, 0x80].map(|c| m.cid(c, 1)),
+            [231, 231, 231, 1, 34, 0]
         );
     }
 
