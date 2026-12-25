@@ -1,7 +1,9 @@
-//! Image decoders the renderer can call but that may live elsewhere (D68,
-//! D112): built in behind a Cargo feature, supplied by the caller (the
-//! WASM build takes them from the optional codecs module), or left out.
-//! Without a decoder, images in that codec aren't drawn.
+//! Optional parts that may live elsewhere (D68, D112, D273): the image
+//! decoders the renderer can call and the shaper for written text. Each is
+//! built in behind a Cargo feature, supplied by the caller (the WASM build
+//! takes them from the optional codecs package), or left out. Without a
+//! decoder, images in that codec aren't drawn; without a shaper, text is
+//! written one glyph per character.
 
 use std::fmt;
 use std::sync::Arc;
@@ -90,12 +92,15 @@ impl JpxImage {
         };
         let mut out =
             Vec::with_capacity(self.data.len().saturating_add(icc.len()).saturating_add(15));
-        out.extend(u32::try_from(self.width).ok()?.to_le_bytes());
-        out.extend(u32::try_from(self.height).ok()?.to_le_bytes());
-        out.push(u8::try_from(self.channels).ok()?);
-        out.push(u8::from(self.alpha));
-        out.push(space);
-        out.extend(u32::try_from(icc.len()).ok()?.to_le_bytes());
+        // The header in one piece: smaller in the codecs module.
+        let [w0, w1, w2, w3] = u32::try_from(self.width).ok()?.to_le_bytes();
+        let [h0, h1, h2, h3] = u32::try_from(self.height).ok()?.to_le_bytes();
+        let [i0, i1, i2, i3] = u32::try_from(icc.len()).ok()?.to_le_bytes();
+        let channels = u8::try_from(self.channels).ok()?;
+        let alpha = u8::from(self.alpha);
+        out.extend([
+            w0, w1, w2, w3, h0, h1, h2, h3, channels, alpha, space, i0, i1, i2, i3,
+        ]);
         out.extend_from_slice(icc);
         out.extend_from_slice(&self.data);
         Some(out)
@@ -133,35 +138,63 @@ impl JpxImage {
     }
 }
 
+/// A text shaper: the font file, the member's index in it, a paragraph of
+/// text, the most a line may measure in font units (infinite for one line)
+/// and the size in points, to the lines as content-stream text. `None` when
+/// it can't shape with the font: the text is then written unshaped. The
+/// built-in one is `shaping::shape`, behind the `shaping` feature (D273).
+///
+/// The shaper writes everything but the glyphs' codes, which the document
+/// assigns. A *chunk* is a 32-bit little-endian length and that many bytes.
+/// The answer is one chunk per line, each holding:
+///
+/// - the line's width in 1/1000 em (`f64`, little-endian);
+/// - how many of its glyphs the font doesn't have (`u32`, little-endian);
+/// - unless the line has no glyphs, for each glyph from left to right two
+///   chunks: the content before the glyph's code, and the glyph's ID (`u16`,
+///   little-endian) followed by the text it stands for in UTF-8 (the same
+///   glyph and text share a code); then a chunk of content after the last
+///   code and an empty chunk.
+///
+/// The content is balanced text operators for between `BT` and `ET`, the
+/// text position at the line's start, without a final newline. Each code is
+/// written after its content as four hexadecimal digits, so a glyph is
+/// inside a hex string there. Widths in the document are the font's `hmtx`
+/// advances in 1/1000 em, rounded.
+pub type Shaper = dyn Fn(&[u8], u32, &str, f64, f64) -> Option<Vec<u8>> + Send + Sync;
+
 /// Decode a WebP file with `codecs`' WebP decoder: for the codecs module,
 /// which hands the image to another WASM module (D145).
 pub fn decode_webp(codecs: &Codecs, data: &[u8], max: u64) -> Option<JpxImage> {
     codecs.webp(data, max)
 }
 
-/// The optional image decoders a render (JBIG2, JPEG 2000) or an open
-/// (WebP, through [`OpenOptions::codecs`](crate::OpenOptions)) may use.
-/// The default is every decoder built into this crate: JBIG2 with the
-/// `jbig2` feature, JPEG 2000 with `jpx` and WebP with `webp` (all on by
-/// default). Cheap to clone.
+/// The optional parts that may live elsewhere: the image decoders a render
+/// (JBIG2, JPEG 2000) or an open (WebP, through
+/// [`OpenOptions::codecs`](crate::OpenOptions)) may use, and the shaper for
+/// written text. The default is every one built into this crate: JBIG2 with
+/// the `jbig2` feature, JPEG 2000 with `jpx`, WebP with `webp` and the
+/// shaper with `shaping` (all on by default). Cheap to clone.
 #[derive(Clone)]
 pub struct Codecs {
     jbig2: Option<Arc<Jbig2Decoder>>,
     jpx: Option<Arc<JpxDecoder>>,
     webp: Option<Arc<WebpDecoder>>,
+    shaper: Option<Arc<Shaper>>,
 }
 
 impl Codecs {
-    /// No optional decoders: such images aren't drawn.
+    /// Nothing optional: such images aren't drawn, and text isn't shaped.
     pub const fn none() -> Codecs {
         Codecs {
             jbig2: None,
             jpx: None,
             webp: None,
+            shaper: None,
         }
     }
 
-    /// The decoders built into this crate (see [`Codecs`]).
+    /// The decoders and shaper built into this crate (see [`Codecs`]).
     pub fn builtin() -> Codecs {
         // One shared instance, so default options compare equal.
         #[cfg(feature = "jbig2")]
@@ -193,7 +226,54 @@ impl Codecs {
         };
         #[cfg(not(feature = "webp"))]
         let webp = None;
-        Codecs { jbig2, jpx, webp }
+        #[cfg(feature = "shaping")]
+        let shaper: Option<Arc<Shaper>> = {
+            static SHAPER: std::sync::OnceLock<Arc<Shaper>> = std::sync::OnceLock::new();
+            Some(Arc::clone(
+                SHAPER.get_or_init(|| Arc::new(crate::shaping::shape)),
+            ))
+        };
+        #[cfg(not(feature = "shaping"))]
+        let shaper = None;
+        Codecs {
+            jbig2,
+            jpx,
+            webp,
+            shaper,
+        }
+    }
+
+    /// Use `f` to shape written text, in place of any other.
+    pub fn with_shaper(
+        mut self,
+        f: impl Fn(&[u8], u32, &str, f64, f64) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Codecs {
+        self.shaper = Some(Arc::new(f));
+        self
+    }
+
+    /// Write text one glyph per character, in logical order.
+    pub fn without_shaper(mut self) -> Codecs {
+        self.shaper = None;
+        self
+    }
+
+    /// Whether a shaper is set.
+    pub fn has_shaper(&self) -> bool {
+        self.shaper.is_some()
+    }
+
+    pub(crate) fn shape(
+        &self,
+        font: &[u8],
+        index: u32,
+        text: &str,
+        max: f64,
+        size: f64,
+    ) -> Option<Vec<u8>> {
+        self.shaper
+            .as_ref()
+            .and_then(|f| f(font, index, text, max, size))
     }
 
     /// Use `f` for JBIG2 data, in place of any other.
@@ -281,12 +361,13 @@ impl fmt::Debug for Codecs {
             .field("jbig2", &self.jbig2.is_some())
             .field("jpx", &self.jpx.is_some())
             .field("webp", &self.webp.is_some())
+            .field("shaper", &self.shaper.is_some())
             .finish()
     }
 }
 
 impl PartialEq for Codecs {
-    /// Equal when they use the same decoders.
+    /// Equal when they use the same decoders and shaper.
     fn eq(&self, other: &Codecs) -> bool {
         let jbig2 = match (&self.jbig2, &other.jbig2) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -303,7 +384,12 @@ impl PartialEq for Codecs {
             (None, None) => true,
             _ => false,
         };
-        jbig2 && jpx && webp
+        let shaper = match (&self.shaper, &other.shaper) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        jbig2 && jpx && webp && shaper
     }
 }
 

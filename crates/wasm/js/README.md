@@ -120,6 +120,14 @@ registerCodecs(await loadCodecs());
 
 Register before `Pdf.open` if you redact: without the module, `redact` removes a JBIG2 or JPEG 2000 image under a rect whole instead of painting the pixels under it.
 
+Writing Arabic, Hebrew, Indic or Thai text with `drawText` or `Drawing.text` needs the shaper, a second module of the same package. Without it such text is written unshaped, left to right:
+
+```js
+import { registerShaper } from "@sahil_fruitwala/quire-pdf";
+import { loadShaper } from "@sahil_fruitwala/quire-pdf-codecs/shaping";
+registerShaper(await loadShaper());
+```
+
 When rendering, text in fonts a PDF doesn't embed is skipped until there is a substitute. `loadMissingFonts` fetches only the ones a page needs, Chinese, Japanese and Korean included:
 
 ```js

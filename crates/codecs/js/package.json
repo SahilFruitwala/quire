@@ -10,7 +10,9 @@
   "sideEffects": false,
   "exports": {
     ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
-    "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm"
+    "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm",
+    "./shaping": { "types": "./shaping.d.ts", "node": "./shaping-node.js", "default": "./shaping.js" },
+    "./quire_shaping_bg.wasm": "./quire_shaping_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "quire_shaping_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

@@ -46,8 +46,9 @@ thread_local! {
     static WEBP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// The codecs module's decoders, registered on the JS side
-// (`registerCodecs`) and called synchronously from here (D68).
+// The codecs module's decoders and the shaping module's shaper, registered
+// on the JS side (`registerCodecs`, `registerShaper`) and called
+// synchronously from here (D68, D273).
 #[wasm_bindgen(raw_module = "./codecs-hook.js")]
 extern "C" {
     /// The page as `[width u32 LE, height u32 LE, rows…]`, or undefined.
@@ -59,6 +60,9 @@ extern "C" {
     /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
     #[wasm_bindgen(js_name = webpDecode)]
     fn js_webp(data: &[u8], max: f64) -> Option<Vec<u8>>;
+    /// The lines as [`quire_pdf::Shaper`] gives them, or undefined.
+    #[wasm_bindgen(js_name = shapeText)]
+    fn js_shape(font: &[u8], index: u32, text: &str, max: f64, size: f64) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -79,9 +83,11 @@ pub fn set_webp_codec(on: bool) {
     WEBP.with(|j| j.set(on));
 }
 
-/// The codecs to open and render with: the registered module's, if any.
+/// The codecs to open and render with: the registered modules', if any.
+/// The shaper is looked for when text is written, so one registered later
+/// reaches documents already open.
 fn codecs() -> Codecs {
-    let mut c = Codecs::none();
+    let mut c = Codecs::none().with_shaper(js_shape);
     if WEBP.with(std::cell::Cell::get) {
         // `max` as f64: exact up to 2^53, far past any limit.
         #[allow(clippy::cast_precision_loss)]

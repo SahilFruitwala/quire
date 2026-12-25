@@ -6,6 +6,7 @@ export { Pdf, RenderPool, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfSt
   registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps,
   registerCodecs, clearCodecs,
+  registerShaper, clearShaper,
 } from "./api.js";
 
 let pending;

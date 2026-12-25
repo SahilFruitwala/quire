@@ -14,7 +14,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 |---|---|
 | Formats | Opens PDF, comic book archives (CBZ, CBT) and images (JPEG, PNG, BMP, GIF, TIFF, and WebP with the optional codecs module) as documents, one page per image, which render, extract and save as PDF |
 | Structure | Merge (keeps outlines, named destinations, links, forms, attachments, tagging), split and extract (via `merge` with page selections), rotate, delete and reorder pages, insert blank pages, copy pages in from another document or within one, set page boxes, resize pages with their content, N-up |
-| Writing | Images → PDF (JPEG, PNG, BMP, GIF, TIFF, WebP), place images, write text (standard fonts, or embedded TrueType fonts subset to the glyphs used; Latin, Greek, Cyrillic, CJK), draw paths, images and text with clipping and transparency, on existing or new pages, create, fill and reset form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
+| Writing | Images → PDF (JPEG, PNG, BMP, GIF, TIFF, WebP), place images, write text (standard fonts, or embedded TrueType fonts subset to the glyphs used; Latin, Greek, Cyrillic, CJK, and Arabic, Hebrew, Indic and Thai with the shaper), draw paths, images and text with clipping and transparency, on existing or new pages, create, fill and reset form fields, add, list, edit and delete annotations, list, add and delete links, list, extract, add and remove attachments, flatten, digital signatures (PAdES B-B and B-T, with Web Crypto signers) |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
@@ -31,7 +31,7 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 | Package | For | Get it | Docs |
 |---|---|---|---|
 | `@sahil_fruitwala/quire-pdf` | JavaScript and TypeScript, Node and browsers | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf) | [README](crates/wasm/js/README.md), [guide](docs/GUIDE.md) |
-| `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
+| `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images; text shaping (`/shaping`) | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
 | `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | npm | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
 | `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
 | Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |

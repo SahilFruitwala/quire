@@ -1,7 +1,7 @@
 #![no_main]
 //! add_font → draw_text → save → reopen (#138): an untrusted font file never
 //! panics, and anything drawn saves to a file that reopens strictly with its
-//! text extractable.
+//! text extractable. A font the shaper takes is given shaped text too (D273).
 use libfuzzer_sys::fuzz_target;
 use quire_pdf::{Document, DrawFont, DrawTextOptions, OpenOptions, Rect, SaveOptions, TextOptions};
 
@@ -25,6 +25,11 @@ fuzz_target!(|data: &[u8]| {
         (
             "日本語。𠮟 and more words to wrap",
             Rect::new(10.0, 70.0, 80.0, 190.0),
+        ),
+        // Text that is shaped and ordered right to left (D273).
+        (
+            "سلام (abc 123) שָׁלוֹם क्षत्रिय किताब ที่นี่ น้ำ\u{200B}\u{200D}",
+            Rect::new(90.0, 70.0, 150.0, 190.0),
         ),
     ] {
         if doc.draw_text(0, text, rect, &opts).is_err() {

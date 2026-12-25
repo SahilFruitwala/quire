@@ -412,7 +412,43 @@ Text wraps to the rect's width from its top, at spaces and between CJK character
 
 Text written this way extracts, searches and copies normally. An embedded font is saved as one subset however many calls use it. The handle `addFont` returns only works on that `Pdf`.
 
-Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. There is one glyph per character, with no kerning, ligatures, right-to-left or complex-script shaping (Arabic, Indic, Thai, …). Latin, Greek, Cyrillic and CJK work.
+**Arabic, Hebrew, Indic scripts, Thai and the like** need the shaper. It joins letters, forms conjuncts, moves and places marks, and orders right-to-left text, in `drawText` and `Drawing.text` with an embedded font that has the script's glyphs and layout tables. In JavaScript it is in the optional codecs package and you must register it: `registerShaper(await loadShaper())`. In Rust (the `shaping` feature, on by default), C and Python it is built in.
+
+```js
+import { registerShaper } from "@sahil_fruitwala/quire-pdf";
+import { loadShaper } from "@sahil_fruitwala/quire-pdf-codecs/shaping";
+registerShaper(await loadShaper());   // once per WASM instance; `clearShaper()` undoes it
+const arabic = pdf.addFont(await readFile("NotoNaskhArabic-Regular.ttf"));
+pdf.drawText(0, "مرحبا بالعالم", [40, 80, 300, 120], { font: arabic, align: "right" });
+```
+
+Without it such text is written one glyph per character, left to right, and a console warning says so once. In browsers, `loadShaper(url)` takes where to fetch `quire_shaping_bg.wasm` from if it isn't next to the module. In Rust, `Codecs::with_shaper` and `without_shaper` replace or drop the shaper.
+
+- **Right-to-left text is not right-aligned by itself:** set `align: "right"`.
+- **Thai, Lao, Khmer and Myanmar lines wrap only at spaces and at zero-width spaces (U+200B):** there is no dictionary. To let them wrap between words, add U+200B with `Intl.Segmenter`:
+
+  ```js
+  const words = new Intl.Segmenter("th", { granularity: "word" });   // or "lo", "km", "my"
+  function breakable(text) {
+    let out = "", afterWord = false;
+    for (const { segment, isWordLike } of words.segment(text)) {
+      out += (afterWord && isWordLike ? "\u200B" : "") + segment;
+      afterWord = isWordLike;
+    }
+    return out;
+  }
+  pdf.drawText(0, breakable("ที่นี่สวยงามมาก"), [40, 130, 120, 220], { font: thai });
+  ```
+
+Quire's own text extraction and search give shaped text back as written, with these exceptions:
+
+- **Lines that mix right-to-left and left-to-right text can come in a different word order** from the one written.
+- **Nastaliq fonts, which stack letters diagonally, may get spaces or line breaks inside words.**
+- Bidi controls and U+200B are not kept.
+
+Other readers may split or reorder Arabic and Hebrew words, as they do for PDFs printed from Chrome (measured with Noto Naskh Arabic, Noto Sans Arabic, Noto Nastaliq Urdu and Noto Sans Hebrew in pdf.js, Poppler and MuPDF). Hindi and Thai came out exact in all of them.
+
+Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. Latin, Greek, Cyrillic and CJK text has one glyph per character, with no kerning or ligatures. The standard fonts, form fields and FreeText annotations are not shaped, and there is no vertical text.
 
 ### Draw
 
@@ -846,7 +882,7 @@ doc.search("cafe", ignore_accents=True)
 
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
 
-Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
+Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left lines are put in reading order from where their glyphs are, without explicit embeddings or isolates, so a line that mixes directions may come in another word order than it was written in.
 
 ### Extract images and fonts
 
