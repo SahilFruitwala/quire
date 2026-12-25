@@ -1,7 +1,7 @@
 {
   "name": "@sahil_fruitwala/quire-pdf",
   "license": "SEE LICENSE IN LICENSE",
-  "version": "1.45.0",
+  "version": "1.47.0",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git" },
   "publishConfig": { "access": "public", "provenance": true },
   "type": "module",

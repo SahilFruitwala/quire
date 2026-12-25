@@ -54,6 +54,12 @@ pub(crate) struct Type3 {
     pub names: Vec<Option<String>>,
 }
 
+/// Whitespace or a control: nothing to see.
+#[inline(never)]
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c.is_control()
+}
+
 /// A font ready to draw.
 #[derive(Debug)]
 pub(crate) struct RenderFont {
@@ -65,6 +71,9 @@ pub(crate) struct RenderFont {
     sub: substitute::Chain,
     /// The substitute is found by code, not by glyph name.
     sub_by_code: bool,
+    /// The slot a font without a program asks for; `None` for embedded and
+    /// Type 3 fonts.
+    want: Option<FontSlot>,
     cache: RefCell<super::FastMap<u32, Option<Rc<Path>>>>,
     /// The document has been told that this font's text isn't drawn.
     warned: Cell<bool>,
@@ -260,6 +269,7 @@ impl RenderFont {
             map: Map::Cid { to_gid: None },
             sub: substitute::Chain::default(),
             sub_by_code: false,
+            want: None,
             cache: RefCell::new(super::FastMap::default()),
             warned: Cell::new(false),
         };
@@ -291,9 +301,9 @@ impl RenderFont {
                 };
                 let embedded = !matches!(program, Program::None);
                 let names = simple_names(doc, dict, desc, truetype, embedded);
-                if matches!(program, Program::None) && !fonts.is_empty() {
+                if matches!(program, Program::None) {
                     let w = substitute::wanted(doc, base, desc, None);
-                    f.sub = substitute::chain(fonts, w);
+                    f.substitutes(fonts, w);
                     // A symbolic font that isn't Symbol or ZapfDingbats and
                     // names no glyphs is drawn by code.
                     f.sub_by_code = !w.symbolic
@@ -328,7 +338,7 @@ impl RenderFont {
                 };
                 let desc = desc_font.and_then(|d| dict_of(doc, d.get(b"FontDescriptor")));
                 f.program = desc.map_or(Program::None, |d| program(doc, d).0);
-                if matches!(f.program, Program::None) && !fonts.is_empty() {
+                if matches!(f.program, Program::None) {
                     let ordering = desc_font
                         .and_then(|d| dict_of(doc, d.get(b"CIDSystemInfo")))
                         .and_then(|i| i.get(b"Ordering"))
@@ -339,7 +349,7 @@ impl RenderFont {
                             _ => None,
                         });
                     let w = substitute::wanted(doc, base, desc, ordering.as_deref());
-                    f.sub = substitute::chain(fonts, w);
+                    f.substitutes(fonts, w);
                 }
                 let to_gid = match desc_font
                     .and_then(|d| d.get(b"CIDToGIDMap"))
@@ -363,17 +373,29 @@ impl RenderFont {
         f
     }
 
+    /// The substitutes for a font without a program that asks for `w`.
+    fn substitutes(&mut self, fonts: &FontSet, w: substitute::Wanted) {
+        self.sub = substitute::chain(fonts, w);
+        self.want = Some(w.slot);
+    }
+
     /// The outline for a code, in 1000-unit glyph space; `None` draws
     /// nothing. `width` is the code's advance from the PDF, which a
-    /// substitute glyph is stretched to.
-    pub(crate) fn outline(&self, code: u32, len: usize, width: f64) -> Option<Rc<Path>> {
+    /// substitute glyph is stretched to. `doc` is told, the first time, of a
+    /// font the code lacked ([`Document::take_missing_glyphs`]).
+    pub(crate) fn outline(
+        &self,
+        doc: &Document,
+        code: u32,
+        len: usize,
+        width: f64,
+    ) -> Option<Rc<Path>> {
         if let Some(hit) = self.cache.borrow().get(&code) {
             return hit.clone();
         }
-        let out = if self.sub.is_empty() {
-            self.lookup(code, len)
-        } else {
-            self.substitute(code, width)
+        let out = match self.want {
+            Some(slot) => self.substitute(doc, slot, code, width),
+            None => self.lookup(code, len),
         }
         .map(Rc::new);
         let mut cache = self.cache.borrow_mut();
@@ -395,7 +417,7 @@ impl RenderFont {
             return;
         }
         let blank = match self.geom.unicode_len(code, len) {
-            Some(text) => text.chars().all(|c| c.is_whitespace() || c.is_control()),
+            Some(text) => text.chars().all(blank),
             None => code <= 0x20,
         };
         if blank {
@@ -415,8 +437,9 @@ impl RenderFont {
 
     /// A glyph from the substitute chain, found by the Unicode value of
     /// the code's glyph name, else its `/ToUnicode` text, else (a symbolic
-    /// font drawn by code) the code itself.
-    fn substitute(&self, code: u32, width: f64) -> Option<Path> {
+    /// font drawn by code) the code itself. When nothing has it, or a
+    /// fallback stands in for `slot`, `doc` is told.
+    fn substitute(&self, doc: &Document, slot: FontSlot, code: u32, width: f64) -> Option<Path> {
         let name = match &self.map {
             Map::Simple { names, .. } => names
                 .get(usize::try_from(code).ok()?)
@@ -442,7 +465,23 @@ impl RenderFont {
                 .or_else(|| self.geom.unicode(code).and_then(single))
                 .or_else(|| matches!(self.map, Map::Simple { .. }).then_some(code))
         }?;
-        let (path, advance) = substitute::find(&self.sub, u)?;
+        let found = substitute::find(&self.sub, u);
+        // A stand-in asks for `slot`'s own face, but what a CJK face drew, a
+        // Latin or symbol one can't better. Characters that show nothing
+        // don't count, nor U+FFFD and noncharacters, which name none.
+        if (found.is_none() || !self.sub.held && (u < 0x2E80 || slot >= FontSlot::CjkJapanese))
+            && !char::from_u32(u).is_some_and(|c| {
+                blank(c)
+                    || matches!(
+                        c,
+                        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' | '\u{FFFD}'
+                    )
+            })
+            && u & 0xFFFE != 0xFFFE
+        {
+            doc.want_glyph((slot as u32) << 16 | (u >> 6));
+        }
+        let (path, advance) = found?;
         // Stretch to the PDF's width (horizontal text with known widths).
         match advance {
             Some(a) if a > 0.0 && width > 0.0 && !self.geom.vertical => {
@@ -542,6 +581,36 @@ mod tests {
         d
     }
 
+    /// A stand-in asks for the wanted slot, except for a CJK character a
+    /// Latin font was asked for: that slot wouldn't have it.
+    #[test]
+    fn a_fallback_asks_for_the_wanted_slot_unless_it_drew_cjk() {
+        let d = Document::empty(OpenOptions::default());
+        let mut fonts = FontSet::new();
+        for (slot, glyph) in [(FontSlot::CjkJapanese, "uni3042"), (FontSlot::Serif, "H")] {
+            fonts.add(slot, &type1::box_font(glyph)).unwrap();
+        }
+        let differences = Object::Array(vec![
+            Object::Integer(65),
+            Object::Name(Name::from("uni3042")),
+            Object::Name(Name::from("H")),
+        ]);
+        let font = dict(vec![
+            ("Type", Object::Name(Name::from("Font"))),
+            ("Subtype", Object::Name(Name::from("Type1"))),
+            ("BaseFont", Object::Name(Name::from("Helvetica"))),
+            (
+                "Encoding",
+                Object::Dict(dict(vec![("Differences", differences)])),
+            ),
+        ]);
+        let f = RenderFont::load(&d, &font, &fonts);
+        assert!(f.outline(&d, 65, 1, 0.0).is_some());
+        assert!(d.take_missing_glyphs().is_empty());
+        assert!(f.outline(&d, 66, 1, 0.0).is_some());
+        assert_eq!(d.take_missing_glyphs(), [1]); // sans, U+0040–007F
+    }
+
     #[test]
     fn cff_outlines_in_cidfonttype2_follow_cid_to_gid_map() {
         let mut d = Document::empty(OpenOptions::default());
@@ -571,7 +640,9 @@ mod tests {
         ]);
         let f = RenderFont::load(&d, &font, &FontSet::new());
         assert!(matches!(f.program, Program::Cff(_)));
-        let h = f.outline(0x41, 2, 600.0).expect("CID 0x41 draws glyph 1");
+        let h = f
+            .outline(&d, 0x41, 2, 600.0)
+            .expect("CID 0x41 draws glyph 1");
         assert_eq!(h.flatten(0.1)[0].points[0], (100.0, 0.0));
     }
 }
