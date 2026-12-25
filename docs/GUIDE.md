@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -68,7 +68,7 @@ Using a `Pdf` after `free()` throws code `freed`.
 | Convention | Methods |
 |---|---|
 | **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
-| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `pageTables`, `pageMarkdown`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
 **Coordinates.** `redact`, `placeImage`, `drawText` and `draw` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
 
@@ -858,6 +858,52 @@ Limits:
 - A CMYK JPEG comes out as an RGB PNG. `pdf.streamData(image.ref)` gives the stored data.
 - An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
 - Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
+
+### Tables and Markdown
+
+`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown. Both are part of the JavaScript package.
+
+```js
+const [table] = pdf.pageTables(0);
+table.rows;          // [["Name", "Qty"], ["Apple", "2"]]
+table.columnCount;   // 2
+table.borders;       // "grid", "rows" or "none"
+table.cells;         // [{ row, column, rowSpan, columnSpan, bbox, text }]
+
+const md = pdf.pageMarkdown(0);                        // "# Title\n\nA paragraph.\n\n| Name | Qty |\n…"
+pdf.pageTables(0, { borderless: true });               // also tables with no lines
+pdf.pageMarkdown(0, { borderless: true, tables: false, readingOrder: false });
+```
+
+`rows` is a full matrix: a merged cell's text is at its top left position and `""` in the others. Lines inside a cell are joined by `\n`. Boxes are in displayed-page coordinates, as `textPage` gives them. Tables are found from the lines the page draws and where its text is, so they're a good guess, not something the PDF states.
+
+| Kind of table | Found? |
+|---|---|
+| Lines around every cell, as lines, boxes or thin filled rectangles | Yes (`grid`) |
+| Shaded cells without lines | Yes, when the shaded cells meet or are at most a few points apart |
+| Merged cells across rows or columns | Yes, where the line between them is missing and the text runs across that place or stands on one side of it only |
+| No outer left or right line | Yes |
+| Horizontal rules only (LaTeX `booktabs`) | Yes (`rows`), with at least three rules of the same width; a heading over several columns becomes a merged cell |
+| Partly ruled, such as striped tables | Partly. A cell is split at a column line drawn elsewhere in the table when text stands on both sides and nothing runs across it. Rows ruled only between their columns become one row per line when they read as figures: at least four lines, text in three or more columns, mostly numbers after the first. Anything else without a line between it comes out as one cell with several lines |
+| No lines at all | Only with `borderless: true` (`none`): at least three rows of short text in aligned columns. Expect misses, and some false finds on forms, maps and diagrams |
+| Columns of prose, bulleted lists, a table of contents with two columns | Not tables, by design. With no lines between the columns, a real two-column table with ten or more full lines of prose in one column is read as prose too |
+| Inside a scanned page or a picture | No: there are no lines or text to read (an OCR text layer alone can only be found with `borderless`) |
+| Text running sideways in a cell | The table is found, but that text may be out of order |
+| Continued over two pages | Two tables: each page is read on its own |
+
+A chart or a technical drawing with a grid and labels can come out as a table.
+
+**Markdown** follows the text blocks in reading order:
+
+- **Headings.** The body size is the size with the most characters on the page. Up to three lines (200 characters) of text at least 1.15 times that size are a heading; the largest size on the page is `#`, the next `##`, down to six levels. A bold line of at most 80 characters that stands alone in its block, at body size or above, and doesn't end in `.`, `,` or `;`, is a heading one level below those (at least `##`).
+- **Paragraphs** are a block's lines joined by spaces (none between Chinese or Japanese characters). A word broken by a hyphen is joined by the rule `dehyphenate` uses (above). A new paragraph starts where a line was ended on purpose (the next word had room on it, and the next line doesn't start in lowercase), at an indented line after a finished sentence, or after a line with a dot leader and a page number, as in a table of contents.
+- **Tables** are pipe tables with the first row as the header, `<br>` between a cell's lines, and merged cells' text in their first position. They stand where their first character was.
+- **Lists:** bullets, and `1.`, `1)`, `a)` markers, nested by indent. Markdown has no lettered lists, so `a)` stays as text in a bullet.
+- **Code:** lines wholly in a monospaced font become a fenced block, with spacing taken from where the characters are. A page typed all in such a font comes out as code. A font that shows Chinese, Japanese, Korean or fullwidth characters isn't counted as monospaced.
+- **Style and links:** `**bold**`, `*italic*`, `` `code` `` and `[text](url)` for `http`, `https` and `mailto` links. Other links stay plain text. Only the first 1,000 such links of a page are kept.
+- **Escaping:** characters Markdown or HTML would act on are escaped, so text from the PDF can't add Markdown or HTML markup. GitHub Flavored Markdown viewers still turn bare `www.` and `http://` text and e-mail addresses into links by themselves. Images aren't written.
+
+Both methods draw the page to find its lines, so a page full of large pictures takes longer (up to a few seconds), and `pdf.warnings` may gain warnings from drawing, such as `missing-font`.
 
 ### Objects (low level)
 
