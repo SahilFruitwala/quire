@@ -1336,6 +1336,26 @@ export function registerCodecs(codecs: Codecs): void;
 /** Stop using registered codecs. */
 export function clearCodecs(): void;
 
+/** The shaper of @sahil_fruitwala/quire-pdf-codecs/shaping, as its `loadShaper()` resolves it. */
+export interface Shaper {
+  /**
+   * The font file, the member's index in it, a paragraph without line breaks, the widest a
+   * line may be in font units (`Infinity` for one line) and the size in points to the shaped
+   * lines, or undefined. Their bytes are a private format between the two packages.
+   */
+  shape(font: Uint8Array, index: number, text: string, max: number, size: number): Uint8Array | undefined;
+}
+/**
+ * Use the optional shaper (D273): text written with an embedded font in Arabic, Hebrew, Indic
+ * scripts, Thai and the like (`drawText`, `Drawing.text`) is then shaped (joined letters,
+ * conjuncts, placed marks), ordered right to left, and extracts as written. Without it such
+ * text is written one glyph per character, left to right, and a console warning says so once.
+ * Applies to every later draw in this WASM instance, in documents already open too.
+ */
+export function registerShaper(shaper: Shaper): void;
+/** Stop using the registered shaper. */
+export function clearShaper(): void;
+
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;
 

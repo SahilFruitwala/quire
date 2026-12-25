@@ -10,11 +10,21 @@ crates/core/tests/data.
   supplementary-plane ideograph (so the cmap needs format 12). No outlines
   from any real font.
 - text-cjk.ttc: a collection of text-cjk.ttf and a copy with another name.
+- text-arabic.ttf, text-hebrew.ttf, text-devanagari.ttf, text-thai.ttf: small
+  cuts of Noto Naskh Arabic, Noto Sans Hebrew, Noto Sans Devanagari and Noto
+  Sans Thai for the shaping tests (D273), with their layout tables kept.
+  Copyright the Noto Project Authors, SIL Open Font License 1.1; the notice
+  and licence stay in each font's `name` table. The sources are the TTFs of
+  the npm packages @expo-google-fonts/noto-naskh-arabic, noto-sans-hebrew,
+  noto-sans-devanagari and noto-sans-thai
+  (node_modules/@expo-google-fonts/NAME/400Regular/*.ttf).
 
 Needs fontTools and /usr/share/fonts/truetype/dejavu.
-Re-run: python3 scripts/gen-text-fonts.py
+Re-run: python3 scripts/gen-text-fonts.py [NOTO_DIR]
+NOTO_DIR is the node_modules/@expo-google-fonts directory; without it only
+the first three are written.
 """
-import io, pathlib
+import io, pathlib, sys
 from fontTools.ttLib import TTFont, TTCollection
 from fontTools import subset
 from fontTools.fontBuilder import FontBuilder
@@ -39,6 +49,44 @@ def latin():
                 + list(range(0x370, 0x400)) + list(range(0x400, 0x460))
                 + [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x20AC])
     s.populate(unicodes=unicodes)
+    s.subset(f)
+    buf = io.BytesIO()
+    f.save(buf)
+    return buf.getvalue()
+
+
+def span(lo, hi):
+    return list(range(lo, hi + 1))
+
+
+# Space, digits, brackets, common punctuation and Latin letters (where the
+# font has them), then the script's own
+# characters (and ZWNJ, ZWJ, the dotted circle).
+ASCII = [0x20] + span(0x28, 0x3A) + [0x21, 0x3F, 0x5B, 0x5D] + span(0x41, 0x5A) + span(0x61, 0x7A)
+JOINERS = [0x200C, 0x200D, 0x25CC]
+NOTO = {
+    "text-arabic.ttf": ("noto-naskh-arabic", [0x60C, 0x61F] + span(0x621, 0x63A)
+                        + span(0x640, 0x652) + span(0x660, 0x663)
+                        + [0x67E, 0x686, 0x698, 0x6A9, 0x6AF, 0x6CC]),
+    "text-hebrew.ttf": ("noto-sans-hebrew", span(0x5B0, 0x5C7) + span(0x5D0, 0x5EA)),
+    # Few consonants: the layout tables pull in every conjunct of those kept.
+    "text-devanagari.ttf": ("noto-sans-devanagari", [0x905]
+                            + [0x915, 0x924, 0x926, 0x928, 0x92C, 0x92F, 0x930, 0x937, 0x939]
+                            + [0x93E, 0x93F, 0x940, 0x94D, 0x964]),
+    "text-thai.ttf": ("noto-sans-thai", span(0xE01, 0xE3A) + span(0xE3F, 0xE4E)),
+}
+
+
+def noto(root, package, unicodes):
+    (source,) = pathlib.Path(root, package, "400Regular").glob("*.ttf")
+    f = TTFont(source, recalcTimestamp=False)
+    opts = subset.Options()
+    opts.layout_features = ["*"]
+    opts.notdef_outline = True
+    opts.hinting = False
+    opts.name_IDs = [0, 1, 2, 4, 6, 13, 14]
+    s = subset.Subsetter(opts)
+    s.populate(unicodes=ASCII + JOINERS + unicodes)
     s.subset(f)
     buf = io.BytesIO()
     f.save(buf)
@@ -93,7 +141,12 @@ def main():
     buf = io.BytesIO()
     c.save(buf)
     (OUT / "text-cjk.ttc").write_bytes(buf.getvalue())
-    for n in ("text-latin.ttf", "text-cjk.ttf", "text-cjk.ttc"):
+    names = ["text-latin.ttf", "text-cjk.ttf", "text-cjk.ttc"]
+    if len(sys.argv) > 1:
+        for n, (package, unicodes) in NOTO.items():
+            (OUT / n).write_bytes(noto(sys.argv[1], package, unicodes))
+            names.append(n)
+    for n in names:
         print(f"wrote {n} ({(OUT / n).stat().st_size} bytes)")
 
 

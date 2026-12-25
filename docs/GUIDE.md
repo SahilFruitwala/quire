@@ -412,7 +412,39 @@ Text wraps to the rect's width from its top, at spaces and between CJK character
 
 Text written this way extracts, searches and copies normally. An embedded font is saved as one subset however many calls use it. The handle `addFont` returns only works on that `Pdf`.
 
-Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. There is one glyph per character, with no kerning, ligatures, right-to-left or complex-script shaping (Arabic, Indic, Thai, …). Latin, Greek, Cyrillic and CJK work.
+**Arabic, Hebrew, Indic scripts, Thai and the like** need the shaper. It joins letters, forms conjuncts, moves and places marks, and orders right-to-left text, in `drawText` and `Drawing.text` with an embedded font that has the script's glyphs and layout tables. In JavaScript it is in the optional codecs package and you must register it: `registerShaper(await loadShaper())`. In Rust (the `shaping` feature, on by default), C and Python it is built in.
+
+```js
+import { registerShaper } from "@sahil_fruitwala/quire-pdf";
+import { loadShaper } from "@sahil_fruitwala/quire-pdf-codecs/shaping";
+registerShaper(await loadShaper());   // once per WASM instance; `clearShaper()` undoes it
+const arabic = pdf.addFont(await readFile("NotoNaskhArabic-Regular.ttf"));
+pdf.drawText(0, "مرحبا بالعالم", [40, 80, 300, 120], { font: arabic, align: "right" });
+```
+
+Without it such text is written one glyph per character, left to right, and a console warning says so once. In browsers, `loadShaper(url)` takes where to fetch `quire_shaping_bg.wasm` from if it isn't next to the module. In Rust, `Codecs::with_shaper` and `without_shaper` replace or drop the shaper.
+
+- **Right-to-left text is not right-aligned by itself:** set `align: "right"`.
+- **Thai, Lao, Khmer and Myanmar lines wrap only at spaces and at zero-width spaces (U+200B):** there is no dictionary. To let them wrap between words, add U+200B with `Intl.Segmenter`:
+
+  ```js
+  const words = new Intl.Segmenter("th", { granularity: "word" });   // or "lo", "km", "my"
+  function breakable(text) {
+    let out = "", afterWord = false;
+    for (const { segment, isWordLike } of words.segment(text)) {
+      out += (afterWord && isWordLike ? "\u200B" : "") + segment;
+      afterWord = isWordLike;
+    }
+    return out;
+  }
+  pdf.drawText(0, breakable("ที่นี่สวยงามมาก"), [40, 130, 120, 220], { font: thai });
+  ```
+
+- **Lines that mix right-to-left and left-to-right text can extract in a different word order** from the one written.
+
+Otherwise Quire's own text extraction and search give shaped text back as written, except that bidi controls and U+200B are not kept. Other readers vary: some ignore `/ActualText` and split or reorder words that carry marks.
+
+Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. Latin, Greek, Cyrillic and CJK text has one glyph per character, with no kerning or ligatures. The standard fonts, form fields and FreeText annotations are not shaped, and there is no vertical text.
 
 ### Draw
 

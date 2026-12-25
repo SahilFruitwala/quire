@@ -5,7 +5,7 @@ import {
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
 } from "./quire.js";
-import { setCodecs } from "./codecs-hook.js";
+import { setCodecs, setShaper } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
 
 export { PdfName, PdfString, PdfRef, PdfStream };
@@ -2566,6 +2566,27 @@ export function clearCodecs() {
   rawSetJbig2Codec(false);
   rawSetJpxCodec(false);
   rawSetWebpCodec(false);
+}
+
+/**
+ * Use the text shaper of the optional @sahil_fruitwala/quire-pdf-codecs
+ * package (D273): what `loadShaper()` from its `./shaping` entry resolves
+ * to. Arabic, Hebrew, Indic, Thai and other such text written with an
+ * embedded font is then shaped and ordered right to left. Applies to every
+ * later draw in this WASM instance.
+ */
+export function registerShaper(shaper) {
+  guard();
+  if (typeof shaper?.shape !== "function") {
+    throw invalid("registerShaper takes what loadShaper() from @sahil_fruitwala/quire-pdf-codecs/shaping resolves to");
+  }
+  setShaper(shaper);
+}
+
+/** Stop using the registered shaper. */
+export function clearShaper() {
+  guard();
+  setShaper(null);
 }
 /**
  * The size of an image as `placeImage` draws it (D220, D229): a JPEG's or

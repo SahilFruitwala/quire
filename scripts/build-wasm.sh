@@ -70,5 +70,16 @@ wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_codecs \
 wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   crates/codecs/pkg/quire_codecs_bg.wasm -o crates/codecs/pkg/quire_codecs_bg.wasm
 cp crates/codecs/js/*.js crates/codecs/js/*.d.ts crates/codecs/js/package.json crates/codecs/js/README.md crates/codecs/pkg/
+
+# The optional shaping module (D273), a second module of the codecs package,
+# built for size.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+  cargo build -p quire-shaping-wasm --profile wasm-size --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_shaping \
+  target/wasm32-unknown-unknown/wasm-size/quire_shaping_wasm.wasm
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+  crates/codecs/pkg/quire_shaping_bg.wasm -o crates/codecs/pkg/quire_shaping_bg.wasm
+cp crates/shaping/js/*.js crates/shaping/js/*.d.ts crates/codecs/pkg/
 cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/codecs/pkg/
 echo "quire_codecs_bg.wasm: $(wc -c < crates/codecs/pkg/quire_codecs_bg.wasm | tr -d ' ') bytes"
+echo "quire_shaping_bg.wasm: $(wc -c < crates/codecs/pkg/quire_shaping_bg.wasm | tr -d ' ') bytes"

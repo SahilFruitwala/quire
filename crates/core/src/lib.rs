@@ -55,6 +55,8 @@ mod recolor;
 pub mod redact;
 pub mod render;
 mod saslprep;
+#[cfg(feature = "shaping")]
+pub mod shaping;
 pub mod sign;
 mod sortkey;
 pub mod stamp;
@@ -73,7 +75,7 @@ pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
 pub use cms::{DigestAlgorithm, KeyType};
-pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace};
+pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace, Shaper};
 pub use content::Rect;
 pub use create::{
     ImageFormat, ImageInfo, ImagesOptions, PageSize, image_info, image_info_with, images_to_pdf,
