@@ -3876,3 +3876,21 @@ Decided 2026-12-25. Amends D107.
 - **Check:** all 261,669 codes that Python's codecs (`iconv` for CNS-EUC) decode were extracted through generated PDFs. The result matches an independent reading of Adobe's files on every one. Against the codecs, 96.6–99.96% agree outside private-use codes (Ext-RKSJ 90.1%). The rest are Adobe's own choices: variation selectors, folded compatibility ideographs, wave dashes and codes the CMap leaves out.
 - **Speed:** 3,000 GBK characters take about 10 ms a page, against 1.2 ms in a `UniGB-UCS2-H` font, as `CMap::cid` searches the ranges one by one. Left as it is: such files are rare.
 - **Size:** core WASM +0.9 KB for this and D268 together, 2,724,380 bytes. The CMap parser is no longer generic over how it finds a parent, which saves about 4 KB.
+
+## D271 — Listing and extracting images and fonts, in JavaScript
+Decided 2026-12-25. Extends D143.
+- **Problem:** the object API reaches a PDF's images and fonts, but the caller had to find them through every kind of resource and decode the samples. PyMuPDF has a call for each.
+- **Calls:** `images(page?)` and `fonts(page?)` list them; `extractImage` and `extractFont` give one as a file. They are written in JavaScript (`extract.js`) over the object API and the renderer. *Rejected:* engine code for it, as the core had 819 bytes left under its limit. The C and Python bindings don't have the calls yet.
+- **Listing** follows page resources (inherited too), forms, tiling patterns, Type 3 fonts, soft-mask groups, annotation appearances and, for the whole document, `/AcroForm /DR`. It doesn't read content, so an image that nothing draws is listed and an inline image isn't.
+- **An image is the stored JPEG or JPEG 2000 file** when that file alone shows the picture: no mask, a default `/Decode`, gray, RGB or ICC-based colour with the file's own component count, and no EXIF rotation, which a PDF ignores and other viewers don't. Otherwise it is a PNG. A CMYK JPEG is therefore an RGB PNG; `streamData` gives the stored bytes. An ICC profile isn't added to a stored file.
+- **Pixels come from `renderPageSvg`:** the image is copied to a one-page document of its own size, and the PNG is taken out of that page's SVG. The SVG embeds the decoded samples as they are. A render of the page at 1:1 doesn't give them: the sampler's tie bias (D76) mixes in 1/256 of the next pixel, so values are 1 or 2 off.
+- **Stencils** are read as 1-bit gray: black where they paint.
+- **Nothing blank or silent:** an image that can't be decoded throws `unsupported`. One whose mask can't be comes out opaque with an `undecoded-mask` warning.
+- **Type 1 programs** are returned as PFB, with the parts found from `eexec` and `cleartomark`, not from `/Length1` to `/Length3`, which are often wrong.
+- **Limits:** 8 bits a channel, and 268 million pixels as in renders. The renderer halves an image whose RGBA is over its byte limit, so `extractImage` refuses it instead and takes a `maxBytes`, as `renderPage` does (default 256 MiB, 67 million pixels). `renderPageSvg` takes one too. The source document's decode limits and strict mode apply.
+- **Check:** CC-MAIN-2021-31 `0000.zip` (1,000 files), against PyMuPDF 2.3 with MuPDF 1.28.7 as a black box.
+  - **Lists:** all 465,942 image and 69,276 font entries (one per page and object) that PyMuPDF lists are listed. Quire lists 2,413 and 63 more.
+  - **Images:** at most five a file, 2,366 in all. Every one was extracted. All 383 losslessly stored DeviceGray and DeviceRGB images without a mask have MuPDF's exact pixels. CMYK and ICC colours differ from MuPDF's as they do in renders.
+  - **Fonts:** at most six a file, 3,139 in all. The programs are the bytes PyMuPDF gives, and FreeType opens every one.
+  - **Speed** (Node 24): the median image takes 15 ms and a 17-megapixel one 2.4 s. The slowest file to list took 0.3 s.
+- **Size:** core WASM +6 bytes (2,726,508), for `renderPageSvg`'s limit.
