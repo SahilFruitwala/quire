@@ -1216,6 +1216,28 @@ test("registerFonts draws text in fonts that aren't embedded (#116, D66)", () =>
   assert.equal(ink(pdf.renderPage(0)), 0);
 });
 
+test("a render that can't draw text for want of a font warns missing-font (D66)", () => {
+  const bytes = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Font <</H 5 0 R>>>>>>",
+    "<</Length 30>>\nstream\nBT /H 30 Tf 5 15 Td (Hi) Tj ET\nendstream",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>",
+  ]);
+  const missing = (pdf) => pdf.warnings.filter((w) => w.code === "missing-font");
+  clearFonts();
+  using bare = Pdf.open(bytes, { strict: true });
+  bare.renderPage(0);
+  bare.renderPage(0);
+  assert.equal(missing(bare).length, 1);
+  assert.match(missing(bare)[0].msg, /^text in font Helvetica isn't drawn/);
+  registerFont("sans", corpusTrueType());
+  using drawn = Pdf.open(bytes);
+  drawn.renderPage(0);
+  assert.deepEqual(missing(drawn), []);
+  clearFonts();
+});
+
 test("registerCidMap maps Adobe-Japan1 CIDs in fonts without /ToUnicode (#125, D107)", () => {
   const bytes = buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

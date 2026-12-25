@@ -1033,6 +1033,20 @@ impl Document {
         self.diag.borrow_mut().warn(w)
     }
 
+    /// Record a notice that may be raised again (by a later render, say),
+    /// unless it is already there.
+    pub(crate) fn notice_once(&self, w: Warning) {
+        let mut diag = self.diag.borrow_mut();
+        let seen = diag
+            .warnings()
+            .iter()
+            .any(|x| x.code == w.code && x.msg == w.msg);
+        if !seen {
+            // Notices never fail, even in strict mode.
+            let _ = diag.warn(w);
+        }
+    }
+
     /// Lenient mode recovers from everything except limits, unsupported
     /// features, encryption and strict escalations.
     fn recoverable(&self, e: &Error) -> bool {

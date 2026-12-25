@@ -3818,3 +3818,13 @@ Decided 2026-12-25. Follows D77, D257 and D261.
 - **Output:** the first three pages of 1,019 corpus files, at up to three scales, are the same to the byte.
 - **Tests:** `image.rs`: blocks of random colours and weights against `masked_blocks`, which stays the general way; `render.rs`: the strips of D261 with soft masks.
 - **Size:** core WASM +4 KB, 3.7 KB under the budget.
+
+## D268 — A render warns about text it has no font for
+Decided 2026-12-25. Follows D17 and D66.
+- **Problem:** text in a font that isn't embedded, with no registered substitute that has its characters, was left out of a render with nothing said. The npm package registers no fonts by itself, so a page of unembedded Helvetica came out blank and `pdf.warnings` was empty. Native builds, whose bundled fonts are Latin, did the same with CJK text.
+- **Change:** such a render adds a `missing-font` warning that names the font. It is a notice, so never an error in strict mode: the file isn't at fault, and the caller can fix it by registering fonts.
+- **When:** visible text only (not hidden content, render modes 3 and 7 or size 0), and not for blanks or for a glyph an embedded font lacks. Once per font name and document, however many renders.
+- *Rejected:* bundling a small Latin face in the WASM. D66 turned it down at about 70 KB, and there are now under 4 KB left.
+- **Not covered:** `RenderPool` opens the document in its workers and doesn't report their warnings.
+- **Output:** pixels are unchanged.
+- **Size:** core WASM +1 KB.

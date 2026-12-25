@@ -680,7 +680,7 @@ Paths stay vectors, with their fills, strokes, dashes and clips, and colours sta
 
 **Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images (up to 64 MB per document), reused at any size that decodes them the same way, so zooming in steps decodes an image only when it needs more of its detail (D177); each page's and form's parsed content (up to 32 MB, D178); and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 
-**Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped. The fonts ship separately to keep the WASM small:
+**Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped, and the render adds a `missing-font` warning naming the font to `pdf.warnings` (D268). The fonts ship separately to keep the WASM small:
 
 ```js
 import { registerFonts } from "@sahil_fruitwala/quire-pdf";

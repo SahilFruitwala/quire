@@ -155,6 +155,9 @@ pub enum WarningCode {
     Decrypted,
     /// An archive member that isn't a readable image (#143, D145).
     UnreadableImage,
+    /// A render left text undrawn: its font isn't embedded (or can't be
+    /// read) and no substitute has the characters (D66, D268).
+    MissingFont,
 }
 
 impl WarningCode {
@@ -196,6 +199,7 @@ impl WarningCode {
             WarningCode::ClearedSignatures => "cleared-signatures",
             WarningCode::Decrypted => "decrypted",
             WarningCode::UnreadableImage => "unreadable-image",
+            WarningCode::MissingFont => "missing-font",
         }
     }
 
@@ -213,6 +217,7 @@ impl WarningCode {
                 | WarningCode::RenamedAttachments
                 | WarningCode::ClearedSignatures
                 | WarningCode::Decrypted
+                | WarningCode::MissingFont
         )
     }
 }
