@@ -1,0 +1,246 @@
+"""Search with a regular expression or ignoring accents (``quire/_search.py``).
+The cases of ``crates/wasm/test/search.test.mjs``."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+import quire
+
+FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "corpus" / "generated"
+
+
+def build(*pages: list) -> quire.Document:
+    """A document with one page per list of lines, in 12pt Helvetica (WinAnsi),
+    14pt apart. A "" leaves a gap that starts a new block; ``{"u": text}`` is a
+    line whose text is given as /ActualText."""
+
+    def line(i: int, text: str | dict) -> str:
+        at = f"1 0 0 1 50 {750 - 14 * i} Tm"
+        if isinstance(text, str):
+            escaped = re.sub(r"[\\()]", r"\\\g<0>", text)
+            return f"{at} ({escaped}) Tj" if text else ""
+        u = text["u"]
+        return f"{at} /Span <</ActualText <FEFF{u.encode('utf-16-be').hex()}>>> BDC ({'x' * len(u)}) Tj EMC"
+
+    bodies = [
+        "<</Type /Catalog /Pages 2 0 R>>",
+        f"<</Type /Pages /Kids [{' '.join(f'{4 + 2 * i} 0 R' for i in range(len(pages)))}] /Count {len(pages)}>>",
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>",
+    ]
+    for i, lines in enumerate(pages):
+        content = "BT /F 12 Tf " + "\n".join(line(n, x) for n, x in enumerate(lines)) + " ET"
+        bodies.append(f"<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <</Font <</F 3 0 R>>>> /Contents {5 + 2 * i} 0 R>>")
+        bodies.append(f"<</Length {len(content)}>>\nstream\n{content}\nendstream")
+    out = b"%PDF-1.7\n"
+    offsets = []
+    for i, body in enumerate(bodies):
+        offsets.append(len(out))
+        out += f"{i + 1} 0 obj\n{body}\nendobj\n".encode("latin-1")
+    xref = len(out)
+    out += f"xref\n0 {len(bodies) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010} 00000 n \n".encode() for o in offsets)
+    out += f"trailer\n<</Size {len(bodies) + 1} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return quire.open(out)
+
+
+def same_hit(a: dict, b: dict) -> bool:
+    return (
+        a["page"] == b["page"]
+        and len(a["quads"]) == len(b["quads"])
+        and all(q == pytest.approx(r, abs=0.001) for q, r in zip(a["quads"], b["quads"]))
+    )
+
+
+def assert_same(got: list, want: list, what: object = "") -> None:
+    assert len(got) == len(want) and all(map(same_hit, got, want)), (what, got, want)
+
+
+def count(doc: quire.Document, query: str | re.Pattern, **kwargs) -> int:
+    return len(doc.search(query, **kwargs))
+
+
+def invalid(doc: quire.Document, query: object, **kwargs) -> None:
+    with pytest.raises(quire.QuireError) as e:
+        doc.search(query, **kwargs)
+    assert e.value.code == "invalid-argument", (query, kwargs)
+
+
+def test_pattern_sees_line_breaks_as_spaces_or_lines():
+    with build(["Total due", "amount 42", "", "Next block"]) as doc:
+        [hit] = doc.search(re.compile(r"due amount \d+"))
+        assert len(hit["quads"]) == 2
+        assert_same([{"page": 1, "quads": hit["quads"][:1]}], doc.search("due"))
+        assert_same([{"page": 1, "quads": hit["quads"][1:]}], doc.search("amount 42"))
+        for source, plain, multiline in (
+            (r"42 Next", 1, 0),
+            (r"^amount", 0, 1),
+            (r"due$", 0, 1),
+            (r"\ATotal[\s\S]*block\Z", 1, 1),
+            (r"due amount", 1, 0),
+            (r"due\namount", 0, 1),
+        ):
+            assert count(doc, re.compile(source)) == plain, source
+            assert count(doc, re.compile(source, re.M)) == multiline, source
+
+
+def test_hyphenated_words_are_joined():
+    with build(["an exam-", "ple, call 555-", "1234 now"]) as doc:
+        [word] = doc.search(re.compile("example"))
+        assert len(word["quads"]) == 2
+        plain = doc.search("example")
+        assert_same([word], plain)
+        assert_same(doc.search("example", ignore_accents=True), plain)
+        assert_same(doc.search("exam-ple", ignore_accents=True), doc.search("exam-ple"))
+        # A digit's hyphen is no broken word: it stays, without the line break.
+        assert doc.search(re.compile(r"555-\d{4}")) == doc.search(re.compile("555-\n1234", re.M))
+        assert len(doc.search(re.compile("555-1234"))[0]["quads"]) == 2
+    # One that stands alone is a dash: the break is a space.
+    with build(["cats -", "dogs"]) as doc:
+        assert count(doc, re.compile("cats - dogs")) == 1
+
+
+def test_case_and_empty_matches():
+    with build(["Page one, page two", "ab xx cd"]) as doc:
+        assert count(doc, re.compile("page")) == 1
+        assert count(doc, re.compile("page", re.I)) == 2
+        assert count(doc, re.compile("x*")) == 1
+        assert count(doc, re.compile("")) == 0
+        assert count(doc, re.compile("^|$", re.M)) == 0
+        assert count(doc, re.compile(r"\s+")) == 0
+        assert count(doc, "  ", ignore_accents=True) == 0
+
+
+def test_bad_queries_and_options():
+    with build(["text"]) as doc:
+        invalid(doc, re.compile("a"), case_sensitive=True)
+        invalid(doc, re.compile(b"a"))
+        for query in (1, None, b"a", ["a"]):
+            invalid(doc, query)
+            invalid(doc, query, ignore_accents=True)
+        for value in (1, None, "yes"):
+            invalid(doc, "a", ignore_accents=value)
+        for page in (0, 2):
+            invalid(doc, re.compile("a"), page=page)
+            invalid(doc, "", page=page, ignore_accents=True)
+
+
+def test_ignore_accents():
+    with build(["Café cafe CAFÉ", {"u": "cafe\u0301 and \u00c5ngstr\u00f6m"}, "an exam-", "ple"]) as doc:
+        all_ = {"ignore_accents": True}
+        for query in ("cafe", "café", "cafe\u0301", "CAFÉ", re.compile("cafe", re.I), re.compile("café", re.I)):
+            assert count(doc, query, **all_) == 4, query
+        assert count(doc, re.compile(r"caf\u00e9", re.I), **all_) == 0  # an escape is left as written
+        assert count(doc, "cafe", case_sensitive=True, **all_) == 2
+        assert count(doc, "Cafe", case_sensitive=True, **all_) == 1
+        assert count(doc, re.compile("cafe"), **all_) == 2
+        for query in ("angstrom", "example", "exam-ple", re.compile("example")):
+            assert count(doc, query, **all_) == 1, query
+        assert_same(doc.search("café", **all_)[:1], doc.search("café")[:1])
+        assert_same(doc.search("example", **all_), doc.search("example"))
+
+
+def test_letters_that_are_not_accented_stay_distinct():
+    with build(["Søren", {"u": "\uac00\ub098 \u304b\u304c \u0915\u093f\u0924\u093e\u092c \u0142\u0111"}]) as doc:
+        for query, n in (
+            ("soren", 0),
+            ("søren", 1),
+            ("ld", 0),
+            ("\uac00", 1),
+            ("\u1100", 0),
+            ("\u304b", 1),
+            ("\u304c", 1),
+            ("\u0915\u093f\u0924\u093e\u092c", 1),
+            ("\u0915\u0924\u092c", 0),
+        ):
+            assert count(doc, query, ignore_accents=True) == n, query
+
+
+def test_astral_characters_and_one_page():
+    with build(["nothing here"], [{"u": "\U0001d49c\U0001d49c zz café"}]) as doc:
+        plain = doc.search("zz")
+        assert len(plain) == 1
+        for query, kwargs in (("zz", {"ignore_accents": True}), (re.compile("zz"), {})):
+            assert_same(doc.search(query, **kwargs), plain)
+            assert_same(doc.search(query, page=2, **kwargs), plain)
+            assert doc.search(query, page=1, **kwargs) == []
+        assert_same(doc.search(re.compile("\U0001d49c+")), doc.search("\U0001d49c\U0001d49c"))
+
+
+def test_string_search_follows_plain_search_rules():
+    # Lines of hyphens, spaces and short words, so the line-end rules meet.
+    seed = 1
+
+    def pick(values):
+        nonlocal seed
+        seed = seed * 48271 % 2147483647
+        return values[seed % len(values)]
+
+    def word():
+        return "".join(pick(["a", "b", "ab", "A", "-", " ", "  ", "\xad"]) for _ in range(pick([1, 2, 3, 4])))
+
+    pages = [
+        [pick([word(), f"{word()}-", f"{word()}\xad", f"a {word()}", ""]) for _ in range(6)] for _ in range(40)
+    ]
+    queries = ["a", "ab", "a b", "a-b", "a -b", "a- b", "ab-", "-a", "-", "--", "b a", "aa", "a\xadb"]
+    with build(*pages) as doc:
+        for query in queries + [word() for _ in range(60)]:
+            for case_sensitive in (False, True):
+                got = doc.search(query, ignore_accents=True, case_sensitive=case_sensitive)
+                assert_same(got, doc.search(query, case_sensitive=case_sensitive), query)
+
+
+def test_many_line_end_hyphens():
+    with build(["a-", *["-"] * 50, "c", "", "a-", "-b c"]) as doc:
+        assert count(doc, "a---------c", ignore_accents=True) == 1
+        assert count(doc, "a---------d", ignore_accents=True) == 0
+        for query in ("a-b", "a--b", "a-b c", "a---------c"):
+            assert_same(doc.search(query, ignore_accents=True), doc.search(query), query)
+
+
+def test_corpus_ignoring_accents_finds_all_that_plain_search_does():
+    files = found = 0
+    for path in sorted(FIXTURES.glob("*.pdf")):
+        try:
+            doc = quire.open(path)
+        except quire.QuireError as e:
+            assert e.code == "password", path.name
+            continue
+        with doc:
+            files += 1
+            for page in range(1, doc.page_count + 1):
+                text = doc.text(page)
+                words = [w for w in text.split() if re.fullmatch("[ -~]+", w)][:8]
+                for query in ("e", "a", "the ", "Page 2", *words, " ".join(words)):
+                    plain = doc.search(query, page=page)
+                    got = doc.search(query, page=page, ignore_accents=True)
+                    found += len(plain)
+                    if text.isascii():
+                        assert_same(got, plain, (path.name, query))
+                    else:
+                        assert all(any(same_hit(g, h) for g in got) for h in plain), (path.name, query)
+    assert files > 15 and found > 100, (files, found)
+
+
+def test_pattern_keeps_its_meaning_when_its_accents_go():
+    def n(line: str, pattern: str) -> int:
+        with build([{"u": line}]) as doc:
+            return count(doc, re.compile(pattern), ignore_accents=True)
+
+    assert n("Émith Bmith", "[À-Ö]mith") == 1
+    assert n("Zoë Jones", "[A-Za-zÀ-ÖØ-öø-ÿ]+ Jones") == 1
+    assert n("é-z o", "[à-ö-]-z") == 1
+    assert n("]e", "[]é]{2}") == 1
+    assert n("caf and cafe", "cafe\u0301?") == 1
+    assert n("x-y - z", "[\u0300-\u036f]") == 0
+    assert n("a ≠ b", "a = b") == 0
+
+
+def test_rare_scripts_keep_their_quads():
+    with build([{"u": "ab \U00010330\U00010331 cd x\U00010000y"}]) as doc:
+        for q in ["\U00010330\U00010331", "\U00010330\U00010331 cd", "x\U00010000"]:
+            assert_same(doc.search(q, ignore_accents=True), doc.search(q), q)
+            assert count(doc, q) == 1

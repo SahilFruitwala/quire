@@ -78,6 +78,7 @@ const { bytes, fit } = pdf.saveToTarget(1_000_000);
 // Text and search
 const text = pdf.pageText(0);
 const hits = pdf.search("annual report");          // [{ page, quads }]
+pdf.search(/total \d+/i);  pdf.search("cafe", { ignoreAccents: true });   // a RegExp; "cafe" finds "Café"
 
 // Render the first page
 const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels

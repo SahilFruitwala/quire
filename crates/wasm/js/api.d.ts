@@ -685,8 +685,12 @@ export class Pdf implements Disposable {
    * whitespace and line breaks match a space; a hyphen ending a line is
    * optional. Every page, or only `page` (0-based). One quad per line a
    * match touches, in displayed-page coordinates (as `textPage`).
+   * `ignoreAccents` lets "cafe" find "Café". A RegExp searches the page as
+   * `pageText` with `dehyphenate` gives it, whitespace runs as one space
+   * and none after another line-end hyphen (with the `m` flag, line breaks stay); its `i` flag sets its case, so
+   * don't pass `caseSensitive` with it.
    */
-  search(query: string, opts?: { page?: number; caseSensitive?: boolean }): SearchMatch[];
+  search(query: string | RegExp, opts?: { page?: number; caseSensitive?: boolean; ignoreAccents?: boolean }): SearchMatch[];
   /**
    * The structured text of page `page` (0-based, #126): blocks, lines and
    * spans with boxes in displayed-page coordinates; with `chars: true`,

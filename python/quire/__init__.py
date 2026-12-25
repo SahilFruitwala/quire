@@ -27,12 +27,13 @@ import datetime
 import json
 import math
 import os
+import re
 import struct
 import threading
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence, Union
 
-from . import _lib, _wire
+from . import _lib, _search, _wire
 from ._lib import lib
 from ._wire import PdfName, PdfRef, PdfStream, PdfString
 
@@ -681,17 +682,50 @@ class Document:
         o = self._text_options(dedupe, ligatures, reading_order)
         return self._json(lib.quire_page_text_json, page, ctypes.byref(o), chars)
 
-    def search(self, query: str, *, page: int | None = None, case_sensitive: bool = False) -> list[dict]:
+    def search(
+        self,
+        query: str | re.Pattern,
+        *,
+        page: int | None = None,
+        case_sensitive: bool = False,
+        ignore_accents: bool = False,
+    ) -> list[dict]:
         """Find ``query``: case-insensitive unless ``case_sensitive``,
         whitespace and line breaks matching a space, and a hyphen that ends a
         line optional. Searches every page, or only ``page``. Returns
         ``[{"page", "quads"}]`` in page and reading order, one quad
         (``[x0, y0, x1, y1, x2, y2, x3, y3]``, as :meth:`text_page` gives
-        them) per line a match touches."""
+        them) per line a match touches. ``ignore_accents`` lets "cafe" find
+        "Café". ``query`` may be a compiled pattern, which sees the page as
+        :meth:`text` with ``dehyphenate`` gives it, whitespace runs as one
+        space, and none after another line-end hyphen (with ``re.MULTILINE``,
+        line breaks stay); its flags, not
+        ``case_sensitive``, set its case."""
         if page is not None and not 1 <= page <= 0xFFFFFFFF:
             raise _invalid("page numbers are 1-based")
-        q = _str(query, "query")
-        return self._json(lib.quire_search, q, page or 0, case_sensitive)
+        if not isinstance(ignore_accents, bool):
+            raise _invalid("ignore_accents must be a bool")
+        if isinstance(query, re.Pattern):
+            if not isinstance(query.pattern, str):
+                raise _invalid("a pattern must be of str, not bytes")
+            if case_sensitive:
+                raise _invalid("a pattern takes its case from re.IGNORECASE, not case_sensitive")
+        elif not isinstance(query, str):
+            raise _invalid("query must be a string or a compiled pattern")
+        elif not ignore_accents:
+            return self._json(lib.quire_search, query.encode(), page or 0, case_sensitive)
+        count = self.page_count
+        if page is not None and page > count:
+            raise _invalid("page number out of range")
+        try:
+            dehyphenate, find = _search.text_search(query, case_sensitive, ignore_accents)
+        except re.error as e:
+            raise _invalid(f"the pattern can't be compiled without its accents: {e}") from None
+        out = []
+        for n in range(1, count + 1) if page is None else [page]:
+            quads = find(self.text(n, dehyphenate=dehyphenate), lambda: self.text_page(n, chars=True))
+            out += [{"page": n, "quads": q} for q in quads]
+        return out
 
     # ---- Metadata ----
 
