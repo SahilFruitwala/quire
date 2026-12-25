@@ -166,26 +166,36 @@ pub(crate) fn attribute_claims(set: &[u8]) -> Result<(&[u8], &[u8]), Fail> {
 }
 
 /// A signing-certificate attribute, when present, must name the signer's
-/// certificate first (RFC 5035).
+/// certificate first. There is at most one of each version, with one value
+/// (RFC 5035), so the certificate is hashed at most twice.
 pub(crate) fn check_signing_certificate(set: &[u8], cert: &x509::Cert) -> Result<(), Fail> {
     for (oid, v2) in [(SIGNING_CERT, false), (SIGNING_CERT_V2, true)] {
-        for attr in values(set, oid)? {
-            let value = attr
-                .first()
-                .ok_or_else(|| Fail::malformed("empty signing-certificate attribute"))?;
-            let (certs, _) = der::expect(value.content, der::SEQUENCE)?;
-            let (id, _) = der::expect(certs.content, der::SEQUENCE)?;
-            let mut f = Fields::of(id.content)?;
-            let hash = match f.optional(der::SEQUENCE) {
-                Some(alg) => Hash::from_alg(&alg)?,
-                None if v2 => Hash::Sha256,
-                None => Hash::Sha1,
-            };
-            if f.next(der::OCTET_STRING)?.content != hash.digest(&[&cert.der]) {
-                return Err(Fail::malformed(
-                    "the signing-certificate attribute names another certificate",
-                ));
-            }
+        let attrs = values(set, oid)?;
+        if attrs.is_empty() {
+            continue;
+        }
+        let [attr] = attrs.as_slice() else {
+            return Err(Fail::malformed(
+                "more than one signing-certificate attribute",
+            ));
+        };
+        let [value] = attr.as_slice() else {
+            return Err(Fail::malformed(
+                "the signing-certificate attribute must have one value",
+            ));
+        };
+        let (certs, _) = der::expect(value.content, der::SEQUENCE)?;
+        let (id, _) = der::expect(certs.content, der::SEQUENCE)?;
+        let mut f = Fields::of(id.content)?;
+        let hash = match f.optional(der::SEQUENCE) {
+            Some(alg) => Hash::from_alg(&alg)?,
+            None if v2 => Hash::Sha256,
+            None => Hash::Sha1,
+        };
+        if f.next(der::OCTET_STRING)?.content != hash.digest(&[&cert.der]) {
+            return Err(Fail::malformed(
+                "the signing-certificate attribute names another certificate",
+            ));
         }
     }
     Ok(())

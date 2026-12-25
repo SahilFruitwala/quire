@@ -11,11 +11,14 @@ mod appended;
 mod ber;
 mod changes;
 mod cms;
+mod fixed;
 mod json;
 mod pubkey;
+mod settled;
 mod x509;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use changes::{Changes, Intact};
 use pubkey::{Hash, Key, Scheme, signature_algorithm};
@@ -416,6 +419,7 @@ pub fn verify_signatures(bytes: &[u8], opts: &VerifyOptions) -> Result<Vec<Signa
         roots,
         intermediates,
         budget: opts.limits.max_objects,
+        rules: BTreeMap::new(),
     };
     // Every signature is checked before any revisions are compared: a
     // signature an update added counts as one only if it is intact.
@@ -428,10 +432,28 @@ pub fn verify_signatures(bytes: &[u8], opts: &VerifyOptions) -> Result<Vec<Signa
         .filter(|c| c.integrity.status == IntegrityStatus::Intact)
         .map(|c| (c.sig.id.num, c.kind() == SignatureKind::DocumentTimestamp))
         .collect();
+    let changes = run.changes(&checked, &intact)?;
     checked
         .into_iter()
-        .map(|c| run.report(c, &intact))
+        .map(|c| {
+            let changes = match (c.signed_to, c.integrity.status) {
+                (Some(end), IntegrityStatus::Intact) => changes.get(&end).cloned(),
+                _ => None,
+            };
+            run.report(
+                c,
+                changes.unwrap_or_else(|| Changes::of(ChangeKind::Unknown)),
+            )
+        })
         .collect()
+}
+
+/// Take `n` from the budget; false when it doesn't hold that many.
+fn charge(budget: &mut u64, n: usize) -> bool {
+    let n = u64::try_from(n).unwrap_or(u64::MAX);
+    let left = *budget >= n;
+    *budget = budget.saturating_sub(n);
+    left
 }
 
 fn open(bytes: &[u8], opts: &VerifyOptions) -> Result<Document> {
@@ -452,7 +474,7 @@ struct SigField {
     /// `/V` as written.
     value: Object,
     /// The signature dictionary; empty when it is unreadable.
-    dict: Dict,
+    dict: Rc<Dict>,
 }
 
 /// `id`'s entry `key` as written, looked up through `/Parent`.
@@ -476,6 +498,8 @@ fn inherited_entry(doc: &Document, id: ObjId, key: &[u8]) -> Result<Option<Objec
 
 fn signature_fields(doc: &Document) -> Result<Vec<SigField>> {
     let mut out = Vec::new();
+    // Fields can share a signature dictionary, and its /Contents may be large.
+    let mut shared: BTreeMap<ObjId, Rc<Dict>> = BTreeMap::new();
     for f in doc.locate_fields().iter() {
         if !matches!(doc.inherited(f.id, b"FT"), Some(Object::Name(n)) if n.as_bytes() == b"Sig") {
             continue;
@@ -490,7 +514,14 @@ fn signature_fields(doc: &Document) -> Result<Vec<SigField>> {
         {
             continue;
         }
-        let dict = doc.resolve(&value)?.as_dict().cloned().unwrap_or_default();
+        let known = value.as_ref_id().and_then(|id| shared.get(&id).cloned());
+        let dict = match known {
+            Some(dict) => dict,
+            None => Rc::new(doc.resolve(&value)?.as_dict().cloned().unwrap_or_default()),
+        };
+        if let Some(id) = value.as_ref_id() {
+            shared.entry(id).or_insert_with(|| Rc::clone(&dict));
+        }
         out.push(SigField {
             id: f.id,
             name: f.name.clone(),
@@ -774,23 +805,32 @@ enum Revision {
     Prefix(Box<Document>),
 }
 
-/// What the signed revision allows later.
+/// What a signed revision allows later, read once for all the signatures that
+/// cover it.
 #[derive(Default)]
 struct Rules {
-    certification: Option<Certification>,
+    /// The signature `/Perms /DocMDP` names: as written, and resolved.
+    certifying: Option<(Object, Dict)>,
     /// The DocMDP permission, 1 to 3.
     doc_mdp: Option<u8>,
-    locks: Vec<Lock>,
+    locks: BTreeSet<Lock>,
 }
 
 /// A FieldMDP transform or a field's `/Lock`.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Lock {
     action: Vec<u8>,
     fields: BTreeSet<String>,
 }
 
 impl Lock {
+    fn everything() -> Self {
+        Lock {
+            action: b"All".to_vec(),
+            fields: BTreeSet::new(),
+        }
+    }
+
     fn covers(&self, field: &str) -> bool {
         // A name covers its descendants.
         let listed = self.fields.contains(field)
@@ -805,7 +845,8 @@ impl Lock {
     }
 }
 
-fn lock_of(doc: &Document, d: &Dict) -> Result<Lock> {
+/// `None` when the budget for the names listed is spent.
+fn lock_of(doc: &Document, d: &Dict, budget: &mut u64) -> Result<Option<Lock>> {
     let mut action = doc.get_key(d, b"Action")?.as_name().unwrap_or(b"All");
     let mut fields = BTreeSet::new();
     if let Object::Array(a) = doc.get_key(d, b"Fields")? {
@@ -814,16 +855,25 @@ fn lock_of(doc: &Document, d: &Dict) -> Result<Lock> {
             action = b"All";
         } else {
             for o in a {
-                if let Object::String(s) = doc.resolve(o)? {
+                let name = doc.resolve(o)?;
+                // A long name costs more to read.
+                let size = match name {
+                    Object::String(s) => s.bytes.len() / 64,
+                    _ => 0,
+                };
+                if !charge(budget, size.saturating_add(1)) {
+                    return Ok(None);
+                }
+                if let Object::String(s) = name {
                     fields.insert(decode_text(&s.bytes));
                 }
             }
         }
     }
-    Ok(Lock {
+    Ok(Some(Lock {
         action: action.to_vec(),
         fields,
-    })
+    }))
 }
 
 /// The `/TransformParams` of the signature's references using `method`.
@@ -843,8 +893,9 @@ fn transforms<'a>(doc: &'a Document, sig: &'a Dict, method: &[u8]) -> Result<Vec
     Ok(out)
 }
 
-/// The DocMDP certification and field locks in force in `doc`.
-fn rules(doc: &Document, sig: &SigField) -> Result<Rules> {
+/// The DocMDP certification and field locks in force in `doc`. Everything is
+/// locked if the budget runs out while reading them.
+fn rules(doc: &Document, budget: &mut u64) -> Result<Rules> {
     let mut out = Rules::default();
     let perms = doc.get_key(doc.catalog()?, b"Perms")?;
     if let Some(entry) = perms.as_dict().and_then(|p| p.get(b"DocMDP"))
@@ -857,38 +908,50 @@ fn rules(doc: &Document, sig: &SigField) -> Result<Rules> {
             _ => 1,
         };
         out.doc_mdp = Some(level);
-        let this = match (entry, &sig.value) {
-            (Object::Ref(a), Object::Ref(b)) => a == b,
-            _ => *certifying == sig.dict,
-        };
-        out.certification = this.then_some(Certification {
-            allows: match level {
-                1 => CertificationLevel::Nothing,
-                2 => CertificationLevel::FormFilling,
-                _ => CertificationLevel::Annotations,
-            },
-        });
+        out.certifying = Some((entry.clone(), certifying.clone()));
     }
-    let mut add = |lock: Lock| {
-        if !out.locks.contains(&lock) {
-            out.locks.push(lock);
-        }
-    };
+    // Fields share signature dictionaries and locks: each is read once.
+    let (mut values, mut locks) = (BTreeSet::new(), BTreeSet::new());
     for field in signature_fields(doc)? {
-        for params in transforms(doc, &field.dict, b"FieldMDP")? {
-            add(lock_of(doc, &params)?);
+        let mut found = Vec::new();
+        if field.value.as_ref_id().is_none_or(|id| values.insert(id)) {
+            found = transforms(doc, &field.dict, b"FieldMDP")?;
         }
         if let Some(lock) = inherited_entry(doc, field.id, b"Lock")?
+            && lock.as_ref_id().is_none_or(|id| locks.insert(id))
             && let Some(d) = doc.resolve(&lock)?.as_dict()
         {
-            add(lock_of(doc, d)?);
+            found.push(d.clone());
+        }
+        for d in found {
+            let Some(lock) = lock_of(doc, &d, budget)? else {
+                out.locks.insert(Lock::everything());
+                return Ok(out);
+            };
+            out.locks.insert(lock);
         }
     }
     Ok(out)
 }
 
 impl Rules {
-    fn permitted(&self, changes: &Changes) -> Option<bool> {
+    /// The certification, if `sig` is the certifying signature.
+    fn certification(&self, sig: &SigField) -> Option<Certification> {
+        let (entry, certifying) = self.certifying.as_ref()?;
+        let this = match (entry, &sig.value) {
+            (Object::Ref(a), Object::Ref(b)) => a == b,
+            _ => *certifying == *sig.dict,
+        };
+        this.then_some(Certification {
+            allows: match self.doc_mdp? {
+                1 => CertificationLevel::Nothing,
+                2 => CertificationLevel::FormFilling,
+                _ => CertificationLevel::Annotations,
+            },
+        })
+    }
+
+    fn permitted(&self, changes: &Changes, budget: &mut u64) -> Option<bool> {
         if self.doc_mdp.is_none() && self.locks.is_empty() {
             return None;
         }
@@ -903,10 +966,19 @@ impl Rules {
             Some(2) => kind <= ChangeKind::FormFilling,
             _ => true,
         };
-        let locked = changes
-            .touched
-            .iter()
-            .any(|f| self.locks.iter().any(|l| l.covers(f)));
+        // Every field is tried against every lock; without the budget for
+        // that, any field counts as locked.
+        let locked = if charge(
+            budget,
+            changes.touched.len().saturating_mul(self.locks.len()),
+        ) {
+            changes
+                .touched
+                .iter()
+                .any(|f| self.locks.iter().any(|l| l.covers(f)))
+        } else {
+            !changes.touched.is_empty()
+        };
         Some(certified && !locked)
     }
 }
@@ -920,7 +992,7 @@ struct Checked<'s> {
     out: Outcome,
     integrity: Integrity,
     coverage: Option<Coverage>,
-    rules: Rules,
+    rules: Rc<Rules>,
     /// Where the signed bytes end, if the revision there holds this
     /// signature.
     signed_to: Option<usize>,
@@ -942,8 +1014,10 @@ struct Run<'a> {
     opts: &'a VerifyOptions,
     roots: Vec<Cert>,
     intermediates: Vec<Cert>,
-    /// Object visits left for comparing revisions.
+    /// Object visits left for reading locks and comparing revisions.
     budget: u64,
+    /// By where the signed revision ends.
+    rules: BTreeMap<usize, Rc<Rules>>,
 }
 
 fn text(doc: &Document, d: &Dict, key: &[u8]) -> Option<String> {
@@ -970,7 +1044,7 @@ fn signer(c: &Cert) -> Signer {
 
 impl Run<'_> {
     /// Everything about one signature but what came after it.
-    fn examine<'s>(&self, sig: &'s SigField) -> Result<Checked<'s>> {
+    fn examine<'s>(&mut self, sig: &'s SigField) -> Result<Checked<'s>> {
         let mut coverage = None;
         let found = match byte_range(&sig.dict, self.data) {
             Err(f) => Err(f),
@@ -1004,10 +1078,17 @@ impl Run<'_> {
         };
         let mut out = Outcome::default();
         let (verdict, rules, signed_to) = match &found {
-            Err(f) => (Err(f.clone()), Rules::default(), None),
+            Err(f) => (Err(f.clone()), Rc::default(), None),
             Ok((_, range)) => (
                 self.check(signed, sig, sub_filter.as_deref(), *range, &mut out),
-                rules(signed, sig)?,
+                match self.rules.get(&range.end) {
+                    Some(known) => Rc::clone(known),
+                    None => {
+                        let read = Rc::new(rules(signed, &mut self.budget)?);
+                        self.rules.insert(range.end, Rc::clone(&read));
+                        read
+                    }
+                },
                 Some(range.end),
             ),
         };
@@ -1023,7 +1104,57 @@ impl Run<'_> {
         })
     }
 
-    fn report(&mut self, checked: Checked<'_>, intact: &Intact) -> Result<SignatureReport> {
+    /// What followed each revision an intact signature covers, by where it
+    /// ends. What changed after a later signature changed after an earlier one
+    /// too, so no revision reports less than a later one.
+    fn changes(
+        &mut self,
+        checked: &[Checked<'_>],
+        intact: &Intact,
+    ) -> Result<BTreeMap<usize, Changes>> {
+        let ends: BTreeSet<usize> = checked
+            .iter()
+            .filter(|c| c.integrity.status == IntegrityStatus::Intact)
+            .filter_map(|c| c.signed_to)
+            .collect();
+        let mut out = BTreeMap::new();
+        let (mut later, mut ltv_only) = (ChangeKind::None, true);
+        // Latest first: the budget then runs out on the earlier ones alone.
+        for end in ends.into_iter().rev() {
+            let mut changes = self.compare(end, intact)?;
+            later = later.max(changes.kind);
+            ltv_only &= changes.ltv_only;
+            (changes.kind, changes.ltv_only) = (later, ltv_only);
+            out.insert(end, changes);
+        }
+        Ok(out)
+    }
+
+    /// What follows the first `end` bytes.
+    fn compare(&mut self, end: usize, intact: &Intact) -> Result<Changes> {
+        let appended = self.data.get(end..).unwrap_or(&[]);
+        if appended.is_empty() {
+            return Ok(Changes::of(ChangeKind::None));
+        }
+        let old = open(self.data.get(..end).unwrap_or(self.data), self.opts)?;
+        if appended.iter().all(|b| is_whitespace(*b)) {
+            let same = settled::unchanged(&old, self.doc, &mut self.budget);
+            return Ok(Changes::of(match same {
+                Ok(true) => ChangeKind::None,
+                _ => ChangeKind::Unknown,
+            }));
+        }
+        Ok(changes::compare(
+            &old,
+            self.doc,
+            end,
+            intact,
+            &self.opts.limits,
+            &mut self.budget,
+        ))
+    }
+
+    fn report(&mut self, checked: Checked<'_>, changes: Changes) -> Result<SignatureReport> {
         let kind = checked.kind();
         let Checked {
             sig,
@@ -1033,28 +1164,10 @@ impl Run<'_> {
             integrity,
             coverage,
             rules,
-            signed_to,
+            signed_to: _,
         } = checked;
         let is_intact = integrity.status == IntegrityStatus::Intact;
-
-        let mut changes = Changes::of(ChangeKind::Unknown);
-        if let (Some(end), true) = (signed_to, is_intact) {
-            let appended = self.data.get(end..).unwrap_or(&[]);
-            changes = if appended.iter().all(|b| is_whitespace(*b)) {
-                Changes::of(ChangeKind::None)
-            } else {
-                let old = open(self.data.get(..end).unwrap_or(self.data), self.opts)?;
-                changes::compare(
-                    &old,
-                    self.doc,
-                    end,
-                    intact,
-                    &self.opts.limits,
-                    &mut self.budget,
-                )
-            };
-        }
-        let permitted = rules.permitted(&changes);
+        let permitted = rules.permitted(&changes, &mut self.budget);
 
         let timestamp = out.token.take().map(|(token, value)| {
             let mut t = Outcome::default();
@@ -1094,7 +1207,7 @@ impl Run<'_> {
                 permitted,
                 fields: changes.fields,
             },
-            certification: rules.certification.filter(|_| is_intact),
+            certification: rules.certification(sig).filter(|_| is_intact),
             signer: out.signer.as_ref().map(signer),
             trust,
             timestamp,

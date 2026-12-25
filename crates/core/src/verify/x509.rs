@@ -5,6 +5,8 @@
 //! byte, name constraints and unknown critical extensions are refused
 //! rather than processed, and revocation is not checked at all.
 
+use std::cell::OnceCell;
+
 use super::pubkey::{Hash, Key, signature_algorithm, small_uint};
 use super::{Fail, arcs};
 use crate::der::{self, Tlv};
@@ -215,7 +217,8 @@ impl Cert {
     }
 
     /// Whether `issuer` signed this certificate with an acceptable digest.
-    fn signed_by(&self, issuer: &Cert) -> Result<(), String> {
+    /// `digest` keeps the hash of this certificate between candidates.
+    fn signed_by(&self, issuer: &Cert, digest: &OnceCell<Vec<u8>>) -> Result<(), String> {
         let why = |m: &str| format!("the certificate \"{}\" {m}", self.label());
         let (alg, _) = der::read(&self.signature_algorithm).map_err(|_| why("is unreadable"))?;
         let (scheme, hash) = signature_algorithm(&alg, None)
@@ -223,10 +226,8 @@ impl Cert {
         if hash == Hash::Sha1 {
             return Err(why("is signed with SHA-1"));
         }
-        match issuer
-            .key
-            .verify(scheme, hash, &hash.digest(&[&self.tbs]), &self.signature)
-        {
+        let digest = digest.get_or_init(|| hash.digest(&[&self.tbs]));
+        match issuer.key.verify(scheme, hash, digest, &self.signature) {
             Ok(true) => Ok(()),
             _ => Err(why("has a signature that does not verify")),
         }
@@ -260,6 +261,7 @@ impl<'a> Search<'a> {
         // Certificates below the issuer that count against pathLen.
         let below = path.iter().skip(1).filter(|c| !c.self_issued()).count();
         let (roots, pool) = (self.roots, self.pool);
+        let digest = OnceCell::new();
         let candidates = roots
             .iter()
             .map(|c| (c, true))
@@ -281,7 +283,7 @@ impl<'a> Search<'a> {
                 return false;
             }
             self.checks = self.checks.saturating_add(1);
-            if let Err(why) = child.signed_by(issuer) {
+            if let Err(why) = child.signed_by(issuer, &digest) {
                 self.fail(why);
                 continue;
             }

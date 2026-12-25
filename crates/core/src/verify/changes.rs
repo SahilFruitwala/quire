@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::{ChangeKind, appended};
+use super::settled::Settled;
+use super::{ChangeKind, appended, charge, fixed};
 use crate::document::Document;
 use crate::error::Result;
 use crate::fill::decode_text;
 use crate::limits::Limits;
 use crate::object::{Dict, ObjId, Object};
-use crate::pagetree::PageTree;
 use crate::xref::XrefEntry;
 
 /// Field nodes read from one form, and `/Kids` entries under them.
@@ -29,16 +29,27 @@ const MAX_DIRECT: usize = 1000;
 /// `/Ff` bits: read-only, and a button that is a push button.
 const FF_READ_ONLY: i64 = 1;
 const FF_PUSH_BUTTON: i64 = 1 << 16;
+/// Where XMP says when and by what a file was last written.
+const XMP_STAMPS: [&[u8]; 6] = [
+    b"xmp:ModifyDate=\"",
+    b"<xmp:ModifyDate>",
+    b"xmp:MetadataDate=\"",
+    b"<xmp:MetadataDate>",
+    b"pdf:Producer=\"",
+    b"<pdf:Producer>",
+];
 
 static NULL: Object = Object::Null;
 
+#[derive(Clone)]
 pub(super) struct Changes {
     pub(super) kind: ChangeKind,
     /// Fields whose value changed or that are new.
     pub(super) fields: Vec<String>,
     /// Fields of the signed revision changed in any way, for locks.
     pub(super) touched: BTreeSet<String>,
-    /// No signature was added but document timestamps.
+    /// Nothing beyond what DocMDP level 1 permits: validation data and
+    /// document timestamps that can't be seen.
     pub(super) ltv_only: bool,
 }
 
@@ -86,7 +97,8 @@ pub(super) fn compare(
         changed: BTreeSet::new(),
         referrers: BTreeMap::new(),
         roles: BTreeMap::new(),
-        drawn: BTreeSet::new(),
+        fixed: BTreeSet::new(),
+        stamped: false,
         repainted: BTreeSet::new(),
         owners_seen: BTreeSet::new(),
     };
@@ -143,16 +155,39 @@ enum Role {
     Info,
 }
 
+/// A node's `/FT`, its own or inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldType {
+    /// Not a form field.
+    None,
+    Button,
+    Choice,
+    Signature,
+    Text,
+}
+
 /// A field or widget under `/AcroForm /Fields`.
 struct Node {
     name: Rc<str>,
-    sig: bool,
+    kind: FieldType,
     signed: bool,
-    /// Read-only or a push button: nothing about it is a user's to fill in.
-    frozen: bool,
+    /// `/Ff`, inherited.
+    flags: i64,
     /// `/V` as written, inherited.
     value: Rc<Object>,
     kids: Vec<ObjId>,
+}
+
+impl Node {
+    fn sig(&self) -> bool {
+        self.kind == FieldType::Signature
+    }
+
+    /// Read-only or a push button: nothing about it is a user's to fill in.
+    fn frozen(&self) -> bool {
+        self.flags & FF_READ_ONLY != 0
+            || (self.kind == FieldType::Button && self.flags & FF_PUSH_BUTTON != 0)
+    }
 }
 
 #[derive(Default)]
@@ -164,8 +199,7 @@ struct Form {
 #[derive(Clone)]
 struct Inherited {
     name: Rc<str>,
-    sig: bool,
-    button: bool,
+    kind: FieldType,
     flags: i64,
     value: Rc<Object>,
 }
@@ -195,8 +229,12 @@ fn unseen(doc: &Document, num: u32) -> Result<bool> {
 }
 
 /// Values structurally equal: references equal the same reference, streams
-/// by dictionary and raw data.
-fn same(od: &Document, a: &Object, nd: &Document, b: &Object) -> bool {
+/// by dictionary and raw data. One document's data is a prefix of the other's,
+/// so stream data at the same place needs no comparing.
+pub(super) fn same(od: &Document, a: &Object, nd: &Document, b: &Object) -> bool {
+    if a == b {
+        return true;
+    }
     match (a, b) {
         (Object::Array(a), Object::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(od, a, nd, b))
@@ -208,13 +246,39 @@ fn same(od: &Document, a: &Object, nd: &Document, b: &Object) -> bool {
         }
         (Object::String(a), Object::String(b)) => a.bytes == b.bytes,
         (Object::Real(a), Object::Real(b)) => a.to_bits() == b.to_bits(),
-        _ => a == b,
+        _ => false,
     }
 }
 
 /// Whether two signature dictionaries are the same.
 pub(super) fn same_dict(od: &Document, a: &Dict, nd: &Document, b: &Dict) -> bool {
     differing(od, a, nd, b).is_empty()
+}
+
+/// `xmp` without the text of the properties in [`XMP_STAMPS`]. No markup or
+/// quote is left out, so two packets that agree this way differ in that text
+/// alone.
+fn unstamped(xmp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xmp.len());
+    let mut in_stamp = false;
+    for &b in xmp {
+        in_stamp &= !matches!(b, b'<' | b'>' | b'"');
+        if !in_stamp {
+            out.push(b);
+            in_stamp = XMP_STAMPS.iter().any(|s| out.ends_with(s));
+        }
+    }
+    out
+}
+
+/// How many values `o` holds, itself included.
+fn values(o: &Object) -> usize {
+    let add = |sum: usize, o: &Object| sum.saturating_add(values(o));
+    match o {
+        Object::Array(a) => a.iter().fold(1, add),
+        Object::Dict(d) => d.iter().map(|(_, o)| o).fold(1, add),
+        _ => 1,
+    }
 }
 
 /// The keys whose values differ; an absent key is null.
@@ -288,8 +352,10 @@ struct Cmp<'a> {
     /// Who refers to each number in the signed revision; 0 is the trailer.
     referrers: BTreeMap<u32, BTreeSet<u32>>,
     roles: BTreeMap<u32, BTreeSet<Role>>,
-    /// What pages of the signed revision draw with, whatever else it is.
-    drawn: BTreeSet<u32>,
+    /// What no update may change, whatever else it is: see [`fixed`].
+    fixed: BTreeSet<u32>,
+    /// A document timestamp was added.
+    stamped: bool,
     /// Names of fields whose appearance changed.
     repainted: BTreeSet<String>,
     /// Numbers [`Cmp::touch_owners`] has walked, for appearances or values.
@@ -301,6 +367,12 @@ impl Cmp<'_> {
         self.out.kind = self.out.kind.max(kind);
     }
 
+    /// A change of the `signatures` kind that DocMDP level 1 doesn't permit.
+    fn beyond_ltv(&mut self) {
+        self.note(ChangeKind::Signatures);
+        self.out.ltv_only = false;
+    }
+
     /// Count one object visit; false when the budget is spent.
     fn spend(&mut self) -> bool {
         self.charge(1)
@@ -308,16 +380,13 @@ impl Cmp<'_> {
 
     /// Count `n` visits or array entries; false when the budget is spent.
     fn charge(&mut self, n: usize) -> bool {
-        let n = u64::try_from(n).unwrap_or(u64::MAX);
-        let left = *self.budget >= n;
-        *self.budget = self.budget.saturating_sub(n);
-        left
+        charge(self.budget, n)
     }
 
     /// `Ok(false)` when a limit stopped the comparison.
     fn run(&mut self, end: usize) -> Result<bool> {
         self.check_appended(end);
-        self.trailer();
+        self.trailer()?;
         if !self.find_changed()? || !self.find_referrers()? {
             return Ok(false);
         }
@@ -329,10 +398,10 @@ impl Cmp<'_> {
         if !self.spread_intact() || !self.assign_roles()? {
             return Ok(false);
         }
+        self.signatures_added()?;
         if !self.catalog()? || !self.annotations()? {
             return Ok(false);
         }
-        self.signatures_added()?;
         let changed: Vec<u32> = self.changed.iter().copied().collect();
         for num in changed {
             if !self.judge(num)? {
@@ -368,7 +437,7 @@ impl Cmp<'_> {
         }
     }
 
-    fn trailer(&mut self) {
+    fn trailer(&mut self) -> Result<()> {
         let (a, b) = (self.old.trailer(), self.new.trailer());
         let differs = |k: &[u8]| !same(self.old, entry(a, k), self.new, entry(b, k));
         let (root, info) = (differs(b"Root") || differs(b"Encrypt"), differs(b"Info"));
@@ -378,27 +447,39 @@ impl Cmp<'_> {
         if info {
             self.note(ChangeKind::Signatures);
         }
+        // Level 1 lets /Info say when and by what the file was last written.
+        let before = self.old.get_key(a, b"Info")?;
+        let after = self.new.get_key(b, b"Info")?;
+        let empty = Dict::new();
+        let as_dict = |o: &'_ Object| match o {
+            Object::Null => Some(empty.clone()),
+            o => o.as_dict().cloned(),
+        };
+        let only_stamp = match (as_dict(before), as_dict(after)) {
+            (Some(before), Some(after)) => differing(self.old, &before, self.new, &after)
+                .iter()
+                .all(|k| matches!(*k, b"ModDate" | b"Producer")),
+            _ => same(self.old, before, self.new, after),
+        };
+        self.out.ltv_only &= only_stamp;
+        Ok(())
     }
 
     /// Objects of the signed revision that differ now, freed ones included.
+    /// `Ok(false)` also when the signed revision doesn't settle how one reads.
     fn find_changed(&mut self) -> Result<bool> {
         let (old, new) = (self.old.xref(), self.new.xref());
+        let mut settled = Settled::new(self.old);
+        // Every object, since one that didn't move can still read differently
+        // with bytes after it.
         for (&num, &before) in &old.entries {
             if before == XrefEntry::Free {
                 continue;
             }
-            let after = new.get(num).unwrap_or(XrefEntry::Free);
-            let unmoved = before == after
-                && match before {
-                    XrefEntry::Compressed { stream, .. } => old.get(stream) == new.get(stream),
-                    _ => true,
-                };
-            if unmoved {
-                continue;
-            }
-            if !self.spend() {
+            if !self.spend() || !settled.object(before) {
                 return Ok(false);
             }
+            let after = new.get(num).unwrap_or(XrefEntry::Free);
             let generation = |e: XrefEntry| match e {
                 XrefEntry::InUse { generation, .. } => generation,
                 _ => 0,
@@ -446,16 +527,32 @@ impl Cmp<'_> {
         for (_, value) in trailer.iter() {
             refs(value, &mut |to| add(&mut self.referrers, 0, to));
         }
+        // A cross-reference stream's dictionary is the trailer again, so what
+        // it says as one isn't a reference of its own, unless the object is
+        // used as something else too.
+        let mut as_trailer = Vec::new();
+        // [`Cmp::find_changed`] has charged for each.
         for id in old.object_ids() {
-            if !self.spend() {
-                return Ok(false);
-            }
             let obj = old.get(id)?;
-            // A cross-reference stream's dictionary is the trailer again.
-            if obj.as_dict().and_then(|d| d.get(b"Type")?.as_name()) == Some(b"XRef") {
+            let xref = obj
+                .as_dict()
+                .filter(|d| d.get(b"Type").and_then(Object::as_name) == Some(b"XRef"));
+            let Some(d) = xref else {
+                refs(obj, &mut |to| add(&mut self.referrers, id.num, to));
                 continue;
+            };
+            for (key, value) in d.iter() {
+                if matches!(key.as_bytes(), b"Root" | b"Info" | b"Encrypt") {
+                    refs(value, &mut |to| as_trailer.push((id.num, to)));
+                } else {
+                    refs(value, &mut |to| add(&mut self.referrers, id.num, to));
+                }
             }
-            refs(obj, &mut |to| add(&mut self.referrers, id.num, to));
+        }
+        for (from, to) in as_trailer {
+            if self.referrers.contains_key(&from) {
+                add(&mut self.referrers, from, to);
+            }
         }
         if renamed {
             return Ok(false);
@@ -480,8 +577,7 @@ impl Cmp<'_> {
         // What a node inherits: name, /FT, /Ff and /V.
         let root = Inherited {
             name: Rc::from(""),
-            sig: false,
-            button: false,
+            kind: FieldType::None,
             flags: 0,
             value: Rc::new(Object::Null),
         };
@@ -511,9 +607,14 @@ impl Cmp<'_> {
             if name.len() > MAX_NAME {
                 return Ok(None);
             }
-            let (sig, button) = match doc.get_key(d, b"FT")? {
-                Object::Name(n) => (n.as_bytes() == b"Sig", n.as_bytes() == b"Btn"),
-                _ => (from.sig, from.button),
+            let kind = match doc.get_key(d, b"FT")? {
+                Object::Name(n) => match n.as_bytes() {
+                    b"Btn" => FieldType::Button,
+                    b"Ch" => FieldType::Choice,
+                    b"Sig" => FieldType::Signature,
+                    _ => FieldType::Text,
+                },
+                _ => from.kind,
             };
             let flags = doc.get_key(d, b"Ff")?.as_integer().unwrap_or(from.flags);
             let value = match d.get(b"V") {
@@ -530,8 +631,7 @@ impl Cmp<'_> {
             }
             let down = Inherited {
                 name: name.clone(),
-                sig,
-                button,
+                kind,
                 flags,
                 value: value.clone(),
             };
@@ -539,14 +639,13 @@ impl Cmp<'_> {
                 stack.push((*k, down.clone()));
             }
             let signed = *doc.resolve(&value)? != Object::Null;
-            let frozen = flags & FF_READ_ONLY != 0 || (button && flags & FF_PUSH_BUTTON != 0);
             form.nodes.insert(
                 id.num,
                 Node {
                     name,
-                    sig,
+                    kind,
                     signed,
-                    frozen,
+                    flags,
                     value,
                     kids,
                 },
@@ -615,9 +714,9 @@ impl Cmp<'_> {
 
     fn owner(&self, num: u32) -> Owner {
         match self.old_form.nodes.get(&num) {
-            Some(n) if !n.sig && !n.frozen => Owner::Form,
+            Some(n) if !n.sig() && n.kind != FieldType::None && !n.frozen() => Owner::Form,
             Some(n)
-                if n.sig
+                if n.sig()
                     && !n.signed
                     && self.intact.contains_key(&num)
                     && self.new_form.nodes.get(&num).is_some_and(|n| n.signed) =>
@@ -669,7 +768,7 @@ impl Cmp<'_> {
                 continue;
             };
             let owner = self.owner(num);
-            let sig = self.old_form.nodes.get(&num).is_some_and(|n| n.sig);
+            let sig = self.old_form.nodes.get(&num).is_some_and(Node::sig);
             for key in [&b"V"[..], b"RV"] {
                 let v = entry(d, key);
                 // A signature dictionary's own references lead back into
@@ -736,57 +835,17 @@ impl Cmp<'_> {
                 }
             }
         }
-        self.find_drawn(&pages)
-    }
-
-    /// Everything reachable from what pages draw with: contents, resources
-    /// (inherited ones too), thumbnail and group. Other pages, the page tree
-    /// and the catalog end a path. No key does, `/Parent` and `/P` included,
-    /// since a resource may be named so.
-    fn find_drawn(&mut self, pages: &PageTree) -> Result<bool> {
-        let old = self.old;
-        // Nodes whose /Resources are read, for the pages that inherit them.
-        let mut holders = BTreeSet::new();
-        let mut stack = Vec::new();
-        for page in &pages.pages {
-            let Some(d) = old.get(page.id)?.as_dict() else {
-                continue;
-            };
-            for key in [&b"Contents"[..], b"Thumb", b"Group"] {
-                refs(entry(d, key), &mut |id| stack.push(id));
-            }
-            let (mut at, mut node) = (page.id, d);
-            for _ in 0..64 {
-                let resources = entry(node, b"Resources");
-                if *resources != Object::Null {
-                    if holders.insert(at.num) {
-                        refs(resources, &mut |id| stack.push(id));
-                    }
-                    break;
-                }
-                let Some(parent) = node.get(b"Parent").and_then(Object::as_ref_id) else {
-                    break;
-                };
-                let Some(d) = old.get(parent)?.as_dict() else {
-                    break;
-                };
-                (at, node) = (parent, d);
-            }
-            while let Some(id) = stack.pop() {
-                if !self.charge(1) {
-                    return Ok(false);
-                }
-                if self.drawn.contains(&id.num)
-                    || pages.nodes.contains(&id)
-                    || self.has_role(id.num, Role::Page)
-                    || self.has_role(id.num, Role::Catalog)
-                {
-                    continue;
-                }
-                self.drawn.insert(id.num);
-                refs(old.get(id)?, &mut |id| stack.push(id));
-            }
-        }
+        let roles = &self.roles;
+        let widget = |num: u32| {
+            roles.get(&num).is_some_and(|r| {
+                r.iter()
+                    .any(|r| matches!(r, Role::Field | Role::Annot | Role::Widget))
+            })
+        };
+        let Some(fixed) = fixed::find(old, &pages, &widget, self.budget)? else {
+            return Ok(false);
+        };
+        self.fixed = fixed;
         Ok(true)
     }
 
@@ -797,9 +856,21 @@ impl Cmp<'_> {
         for key in differing(old, a, new, b) {
             match key {
                 b"AcroForm" => {}
-                b"DSS" | b"Metadata" | b"Extensions" | b"Version" => {
-                    self.note(ChangeKind::Signatures);
+                // Validation data needs both.
+                b"DSS" | b"Extensions" => self.note(ChangeKind::Signatures),
+                // pyHanko declares 1.7 in an older file it adds validation
+                // data to, which changes nothing a reader shows.
+                b"Version" => {
+                    let before = old.get_key(a, key)?.as_name();
+                    if new.get_key(b, key)?.as_name() == Some(b"1.7")
+                        && before.is_none_or(|v| v < b"1.7".as_slice())
+                    {
+                        self.note(ChangeKind::Signatures);
+                    } else {
+                        self.beyond_ltv();
+                    }
                 }
+                b"Metadata" => self.metadata(old.get_key(a, key)?, new.get_key(b, key)?),
                 _ => self.note(ChangeKind::Other),
             }
         }
@@ -814,13 +885,12 @@ impl Cmp<'_> {
         for key in differing(old, &before, new, &after) {
             match key {
                 b"Fields" | b"DR" => {}
-                b"SigFlags" => self.note(ChangeKind::Signatures),
+                b"SigFlags" if self.stamped => self.note(ChangeKind::Signatures),
+                b"SigFlags" => self.beyond_ltv(),
                 b"NeedAppearances" => self.note(ChangeKind::FormFilling),
                 // Signing libraries give a form that had none a default
                 // appearance.
-                b"DA" if *entry(&before, b"DA") == Object::Null => {
-                    self.note(ChangeKind::Signatures);
-                }
+                b"DA" if *entry(&before, b"DA") == Object::Null => self.beyond_ltv(),
                 _ => self.note(ChangeKind::Other),
             }
         }
@@ -829,6 +899,29 @@ impl Cmp<'_> {
         }
         self.resources(&before, &after)?;
         Ok(true)
+    }
+
+    /// `/Metadata` changed. As with `/Info`, DocMDP level 1 lets it say only
+    /// when and by what the file was last written: pyHanko sets both with
+    /// every update.
+    fn metadata(&mut self, before: &Object, after: &Object) {
+        let only_stamp = match (before, after) {
+            (Object::Stream(a), Object::Stream(b)) => {
+                differing(self.old, &a.dict, self.new, &b.dict)
+                    .iter()
+                    .all(|k| *k == b"Length")
+                    && matches!(
+                        (self.old.decoded(a), self.new.decoded(b)),
+                        (Ok(a), Ok(b)) if unstamped(&a) == unstamped(&b)
+                    )
+            }
+            _ => false,
+        };
+        if only_stamp {
+            self.note(ChangeKind::Signatures);
+        } else {
+            self.beyond_ltv();
+        }
     }
 
     /// Every old entry stays, in order; only signature fields are added.
@@ -856,7 +949,7 @@ impl Cmp<'_> {
             }
         }
         added.extend(rest);
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         for a in added {
             let new_signature = a.as_ref_id().is_some_and(|id| {
                 !self.old_form.nodes.contains_key(&id.num) && self.all_signatures(id.num, &mut seen)
@@ -870,18 +963,26 @@ impl Cmp<'_> {
         Ok(true)
     }
 
-    /// The new field `num` and everything under it are signature fields with
-    /// an intact signature.
-    /// `seen` holds what earlier calls looked at.
-    fn all_signatures(&self, num: u32, seen: &mut BTreeSet<u32>) -> bool {
-        let mut stack = vec![num];
-        while let Some(num) = stack.pop() {
-            if !seen.insert(num) {
+    /// The new field `num` is a signature field that is intact itself or has
+    /// kids, all of which count in turn; a cycle doesn't. `seen` holds what
+    /// this and earlier calls entered, and whether they have left it again.
+    fn all_signatures(&self, num: u32, seen: &mut BTreeMap<u32, bool>) -> bool {
+        let mut stack = vec![(num, false)];
+        while let Some((num, leaving)) = stack.pop() {
+            if leaving {
+                seen.insert(num, true);
                 continue;
             }
+            match seen.get(&num) {
+                Some(true) => continue,
+                Some(false) => return false,
+                None => {}
+            }
             match self.new_form.nodes.get(&num) {
-                Some(n) if n.sig && (self.intact.contains_key(&num) || !n.kids.is_empty()) => {
-                    stack.extend(n.kids.iter().map(|k| k.num));
+                Some(n) if n.sig() && (self.intact.contains_key(&num) || !n.kids.is_empty()) => {
+                    seen.insert(num, false);
+                    stack.push((num, true));
+                    stack.extend(n.kids.iter().map(|k| (k.num, false)));
                 }
                 _ => return false,
             }
@@ -916,7 +1017,7 @@ impl Cmp<'_> {
                         self.note(ChangeKind::Other);
                     }
                     if w_keys.keys().any(|k| !v_keys.contains_key(k)) {
-                        self.note(ChangeKind::Signatures);
+                        self.beyond_ltv();
                     }
                 }
                 _ if same(old, v, new, w) => {}
@@ -924,7 +1025,7 @@ impl Cmp<'_> {
             }
         }
         if b_keys.keys().any(|k| !a_keys.contains_key(k)) {
-            self.note(ChangeKind::Signatures);
+            self.beyond_ltv();
         }
         Ok(())
     }
@@ -935,7 +1036,9 @@ impl Cmp<'_> {
             .nodes
             .iter()
             .filter(|(num, node)| {
-                node.sig && self.intact.contains_key(num) && !self.old_form.nodes.contains_key(num)
+                node.sig()
+                    && self.intact.contains_key(num)
+                    && !self.old_form.nodes.contains_key(num)
             })
             .map(|(num, _)| *num)
             .collect()
@@ -970,9 +1073,21 @@ impl Cmp<'_> {
                 continue;
             }
             let direct = |l: &[Object]| l.iter().filter(|o| o.as_ref_id().is_none()).count();
-            if direct(a) > MAX_DIRECT || direct(b) > MAX_DIRECT {
+            let (in_a, in_b) = (direct(a), direct(b));
+            if in_a > MAX_DIRECT || in_b > MAX_DIRECT {
                 self.note(ChangeKind::Other);
                 continue;
+            }
+            // Each written in place is sought among the other list's, and
+            // comparing a large one takes longer.
+            let weight = a
+                .iter()
+                .filter(|o| o.as_ref_id().is_none())
+                .fold(0usize, |sum, o| {
+                    sum.saturating_add((values(o) / 16).saturating_add(1))
+                });
+            if !self.charge(weight.saturating_mul(in_b)) {
+                return Ok(false);
             }
             let (kept_a, removed) = split(old, a, new, b);
             let (kept_b, added) = split(new, b, old, a);
@@ -1017,11 +1132,11 @@ impl Cmp<'_> {
         Ok(true)
     }
 
-    /// Whether the update signed anything but with a document timestamp that
-    /// is intact and can't be seen.
+    /// Whether the update signed anything, and whether only with document
+    /// timestamps that are intact and can't be seen.
     fn signatures_added(&mut self) -> Result<()> {
         for (num, node) in &self.new_form.nodes {
-            if !node.sig {
+            if !node.sig() {
                 continue;
             }
             let added = match self.old_form.nodes.get(num) {
@@ -1032,6 +1147,7 @@ impl Cmp<'_> {
                 continue;
             }
             let timestamp = self.intact.get(num) == Some(&true);
+            self.stamped |= timestamp;
             self.out.ltv_only &= timestamp && unseen(self.new, *num)?;
         }
         Ok(())
@@ -1050,6 +1166,10 @@ impl Cmp<'_> {
 
     /// Apply the rules of every role of the changed object `num`.
     fn judge(&mut self, num: u32) -> Result<bool> {
+        // Before the roles: what is fixed stays so whatever it also is.
+        if self.fixed.contains(&num) && !self.has_role(num, Role::Page) {
+            self.note(ChangeKind::Other);
+        }
         let Some(roles) = self.roles.get(&num).cloned() else {
             // Unused objects can't be seen; anything else is page content,
             // resources and the like.
@@ -1058,11 +1178,6 @@ impl Cmp<'_> {
             }
             return Ok(true);
         };
-        // A crafted signed file can list page content as an annotation, an
-        // annotation list and so on; drawing it wins.
-        if self.drawn.contains(&num) && !roles.contains(&Role::Page) {
-            self.note(ChangeKind::Other);
-        }
         for role in roles {
             let id = ObjId::new(num, self.old.generation(num).unwrap_or(0));
             let now = match self.new.xref().get(num) {
@@ -1147,12 +1262,11 @@ impl Cmp<'_> {
                     });
                 }
                 Role::Metadata => {
-                    let own = self.referred_only_by(num, |r| r == Role::Catalog);
-                    self.note(if own {
-                        ChangeKind::Signatures
+                    if self.referred_only_by(num, |r| r == Role::Catalog) {
+                        self.metadata(self.old.get(id)?, now);
                     } else {
-                        ChangeKind::Other
-                    });
+                        self.note(ChangeKind::Other);
+                    }
                 }
                 Role::Info => {
                     let own = self
@@ -1184,16 +1298,27 @@ impl Cmp<'_> {
         if keys.is_empty() {
             return Ok(());
         }
-        let (sig, signed, frozen) = (node.sig, node.signed, node.frozen);
+        let (sig, signed, frozen) = (node.sig(), node.signed, node.frozen());
+        let (field_type, flags) = (node.kind, node.flags);
         self.out.touched.insert(node.name.to_string());
         if keys.iter().any(|k| matches!(*k, b"AP" | b"AS")) {
             self.repainted.insert(node.name.to_string());
         }
         let kind = if !sig {
-            let filled = keys
-                .iter()
-                .all(|k| matches!(*k, b"V" | b"RV" | b"I" | b"AP" | b"AS" | b"M"));
-            if filled && !frozen {
+            // Signing may lock fields, which viewers write into `/Ff`.
+            let locked = self
+                .new_form
+                .nodes
+                .get(&id.num)
+                .is_some_and(|n| n.flags == flags | FF_READ_ONLY);
+            let filled = keys.iter().all(|k| match *k {
+                b"V" | b"RV" | b"I" | b"AP" | b"AS" | b"M" => true,
+                // List boxes scroll.
+                b"TI" => field_type == FieldType::Choice,
+                b"Ff" => locked,
+                _ => false,
+            });
+            if filled && !frozen && field_type != FieldType::None {
                 ChangeKind::FormFilling
             } else {
                 ChangeKind::Other
@@ -1248,6 +1373,29 @@ impl Cmp<'_> {
         let before: BTreeSet<u32> = self.old.locate_fields().iter().map(|f| f.id.num).collect();
         // Kids inherit one value, which is compared once.
         let mut compared = BTreeMap::new();
+        let (old, new, changed) = (self.old, self.new, &self.changed);
+        let mut new_value = |a: &Node, b: &Node| {
+            a.value
+                .as_ref_id()
+                .is_some_and(|v| changed.contains(&v.num))
+                || *compared
+                    .entry((Rc::as_ptr(&a.value), Rc::as_ptr(&b.value)))
+                    .or_insert_with(|| !same(old, &a.value, new, &b.value))
+        };
+        // A read-only field or push button shows what it inherits, so a new
+        // value there changes it, though its own dictionary is as it was.
+        let inherited = self.old_form.nodes.iter().any(|(num, a)| {
+            !a.sig()
+                && a.frozen()
+                && self
+                    .new_form
+                    .nodes
+                    .get(num)
+                    .is_some_and(|b| new_value(a, b))
+        });
+        if inherited {
+            self.out.kind = self.out.kind.max(ChangeKind::Other);
+        }
         for f in self.new.locate_fields().iter() {
             let after = self.new_form.nodes.get(&f.id.num);
             if !before.contains(&f.id.num) {
@@ -1257,14 +1405,7 @@ impl Cmp<'_> {
             let (Some(a), Some(b)) = (self.old_form.nodes.get(&f.id.num), after) else {
                 continue;
             };
-            let rewritten = a
-                .value
-                .as_ref_id()
-                .is_some_and(|v| self.changed.contains(&v.num));
-            let differs = *compared
-                .entry((Rc::as_ptr(&a.value), Rc::as_ptr(&b.value)))
-                .or_insert_with(|| !same(self.old, &a.value, self.new, &b.value));
-            if rewritten || differs {
+            if new_value(a, b) {
                 self.out.fields.push(f.name.clone());
                 self.out.touched.insert(a.name.to_string());
             } else if self.repainted.contains(&*a.name) {

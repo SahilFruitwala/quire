@@ -1250,20 +1250,56 @@ fn only_intact_signatures_count_as_signing() {
     }
 }
 
+/// `body` with `entry` added to the array `key` holds.
+fn listed(body: &str, key: &str, entry: &str) -> String {
+    let at = body.find(key).unwrap();
+    let end = at + body[at..].find(']').unwrap();
+    format!("{} {entry} {}", &body[..end], &body[end..])
+}
+
+/// `pdf` with a document timestamp added, as field `Stamp` with a widget at
+/// `rect` (objects 150 and 151).
+fn timestamped(pdf: &[u8], rect: &str) -> Vec<u8> {
+    const RANGE: &str = "[0000000000 0000000000 0000000000 0000000000]";
+    const WIDTH: usize = 2 * 4096;
+    let page = listed(&body_of(pdf, 3), "/Annots", "150 0 R");
+    let form = listed(&body_of(pdf, 5), "/Fields", "150 0 R");
+    let field = format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Stamp) /V 151 0 R /P 3 0 R /Rect {rect} >>"
+    );
+    let holder = "0".repeat(WIDTH);
+    let value = format!(
+        "<< /Type /DocTimeStamp /SubFilter /ETSI.RFC3161 /ByteRange {RANGE} /Contents <{holder}> >>"
+    );
+    let mut out = update(pdf, &[(3, &page), (5, &form), (150, &field), (151, &value)]);
+    let gap = find(&out, format!("<{holder}>").as_bytes()).unwrap();
+    let end = gap + WIDTH + 2;
+    let numbers = format!("[0 {gap} {end} {}]", out.len() - end);
+    let range = out
+        .windows(RANGE.len())
+        .rposition(|w| w == RANGE.as_bytes());
+    let range = range.unwrap();
+    out[range..range + RANGE.len()]
+        .copy_from_slice(format!("{numbers:RANGE$}", RANGE = RANGE.len()).as_bytes());
+    let covered = [&out[..gap], &out[end..]].concat();
+    let token = token("tsa", SHA256, SHA256, &covered);
+    let hex: String = token.iter().map(|b| format!("{b:02x}")).collect();
+    out[gap + 1..gap + 1 + hex.len()].copy_from_slice(hex.as_bytes());
+    out
+}
+
 /// P1 lets a document timestamp in only if it can't be seen.
 #[test]
 fn p1_refuses_a_visible_document_timestamp() {
-    let ltv = fixture("certified-p1-ltv");
-    let widget = body_of(&ltv, 21);
-    assert!(widget.contains("/Rect [ 0 0 0 0 ]"), "{widget}");
+    let certified = fixture("certified-p1");
     for (rect, permitted) in [
-        ("/Rect [ 0 0 0 200 ]", true),
-        ("/Rect [ 0 0 300 200 ]", false),
-        ("/Rect 5", false),
+        ("[0 0 0 0]", true),
+        ("[0 0 0 200]", true),
+        ("[0 0 300 200]", false),
+        ("5", false),
     ] {
-        let moved = widget.replace("/Rect [ 0 0 0 0 ]", rect);
-        let all = verify(&update(&ltv, &[(21, &moved)]));
-        assert_intact(of(&all, "DocTime"));
+        let all = verify(&timestamped(&certified, rect));
+        assert_intact(of(&all, "Stamp"));
         let r = of(&all, "Sig1");
         assert_eq!(r.later_changes.kind, ChangeKind::Signatures, "{rect}");
         assert_eq!(r.later_changes.permitted, Some(permitted), "{rect}");
@@ -1974,4 +2010,460 @@ fn a_mismatch_without_signed_attributes_is_malformed() {
     let r = one(&set_cms(&pdf, &blob));
     assert_status(&r, IntegrityStatus::Malformed);
     assert!(r.integrity.problem.unwrap().contains("disagree"));
+}
+
+// ---- what an update may hide behind ----
+
+/// The number of the last object whose body holds `text`.
+fn object_with(pdf: &[u8], text: &str) -> u32 {
+    let at = pdf
+        .windows(text.len())
+        .rposition(|w| w == text.as_bytes())
+        .unwrap();
+    let head = pdf[..at].windows(6).rposition(|w| w == b" 0 obj").unwrap();
+    let digits = pdf[..head].iter().rev().take_while(|b| b.is_ascii_digit());
+    let from = head - digits.count();
+    std::str::from_utf8(&pdf[from..head])
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// The later changes of the only signature.
+fn after(pdf: &[u8]) -> ChangeKind {
+    one(pdf).later_changes.kind
+}
+
+const CATALOG: &str = "/Type /Catalog /Pages 2 0 R /AcroForm 5 0 R";
+const SHEET: &str = "/Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 8 0 R >> >>";
+
+/// `/Type /XRef` on an ordinary dictionary hides nothing it refers to.
+#[test]
+fn xref_typed_objects_hide_nothing() {
+    let form = form_xobject("", "Pay 100");
+    let resources = "<< /Type /XRef /Font << /F1 8 0 R >> /XObject << /X 151 0 R >> >>";
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources 150 0 R /Annots [6 0 R 7 0 R] >>";
+    let signed = quire_sign(&based(&[(3, page), (150, resources), (151, &form)]));
+    assert_eq!(after(&signed), ChangeKind::None);
+    let paid = form_xobject("", "Pay 999");
+    assert_eq!(after(&update(&signed, &[(151, &paid)])), ChangeKind::Other);
+
+    // Referred to by nothing a page draws with.
+    let page = format!("<< {SHEET} /Annots [6 0 R 7 0 R] /AA 150 0 R >>");
+    let signed = quire_sign(&based(&[
+        (3, &page),
+        (150, "<< /Type /XRef /O 151 0 R >>"),
+        (151, "<< /S /JavaScript /JS (1) >>"),
+    ]));
+    let changed = update(&signed, &[(151, "<< /S /JavaScript /JS (2) >>")]);
+    assert_eq!(after(&changed), ChangeKind::Other);
+}
+
+/// The bytes of an update can make an object of the signed revision read
+/// differently, though its cross-reference entry stays.
+#[test]
+fn an_unmoved_object_that_reads_differently_is_noticed() {
+    let signed = |length: &str, extra: &[(u32, &str)]| {
+        let body = format!("<< /Length {length} >>\nstream\nBT (Pay 100) ET\nendstream");
+        let mut objects = vec![(6, body.as_str())];
+        objects.extend_from_slice(extra);
+        x509_signed("/SubFilter /adbe.x509.rsa_sha1 /X 6 0 R", &objects)
+    };
+    let note = |pdf: &[u8]| update(pdf, &[(150, "null")]);
+    // Past the signed end: readers differ on which end they believe.
+    for pdf in [signed("100000", &[]), signed("7 0 R", &[(7, "100000")])] {
+        assert_intact(&one(&pdf));
+        assert_eq!(after(&pdf), ChangeKind::None);
+        assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::Unknown);
+        assert_eq!(after(&note(&pdf)), ChangeKind::Unknown);
+    }
+    // Exactly to the signed end, where an update can put `endstream`.
+    let draft = signed("000000", &[]);
+    let data = find(&draft, b"stream\n").unwrap() + 7;
+    let pdf = signed(&format!("{:06}", draft.len() - data), &[]);
+    assert_eq!(pdf.len(), draft.len());
+    assert_intact(&one(&pdf));
+    assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::None);
+    let longer = [&pdf[..], b"\nendstream\n"].concat();
+    assert_eq!(after(&note(&longer)), ChangeKind::Other);
+}
+
+/// Naming something visible as validation data, say, lets no update change it.
+#[test]
+fn what_is_shown_stays_so_whatever_else_it_is() {
+    let layers = "<< /OCGs [] /D << /OFF [] >> >>";
+    let other = "<< /OCGs [] /D << /ON [] >> >>";
+    for also in ["DSS", "Metadata"] {
+        let catalog = format!("<< {CATALOG} /OCProperties 150 0 R /{also} 150 0 R >>");
+        let signed = quire_sign(&based(&[(1, &catalog), (150, layers)]));
+        assert_eq!(after(&signed), ChangeKind::None);
+        let changed = update(&signed, &[(150, other)]);
+        assert_eq!(after(&changed), ChangeKind::Other, "{also}");
+    }
+    // `/Perms` itself.
+    let catalog = format!("<< {CATALOG} /Perms 150 0 R /DSS 150 0 R >>");
+    let signed = quire_sign(&based(&[(1, &catalog), (150, "<< >>")]));
+    let changed = update(&signed, &[(150, "<< /UR3 2 0 R >>")]);
+    assert_eq!(after(&changed), ChangeKind::Other);
+
+    // An annotation that the catalog shows too.
+    let square = "<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] >>";
+    let moved = "<< /Type /Annot /Subtype /Square /Rect [0 0 300 200] >>";
+    let page = format!("<< {SHEET} /Annots [6 0 R 7 0 R 150 0 R] >>");
+    for (extra, kind) in [
+        ("", ChangeKind::Annotations),
+        ("/PieceInfo << /X 150 0 R >>", ChangeKind::Other),
+    ] {
+        let catalog = format!("<< {CATALOG} {extra} >>");
+        let signed = quire_sign(&based(&[(1, &catalog), (3, &page), (150, square)]));
+        assert_eq!(after(&update(&signed, &[(150, moved)])), kind, "{extra}");
+    }
+}
+
+/// The structure tree names fields and annotations, which may still be filled
+/// in; a field that is its root may not.
+#[test]
+fn a_structure_tree_does_not_fix_the_fields_it_names() {
+    let catalog = format!("<< {CATALOG} /StructTreeRoot 150 0 R /Outlines 151 0 R >>");
+    let element =
+        "<< /Type /StructElem /S /Form /P 150 0 R /K << /Type /OBJR /Obj 6 0 R /Pg 3 0 R >> >>";
+    let signed = quire_sign(&based(&[
+        (1, &catalog),
+        (150, "<< /Type /StructTreeRoot /K 152 0 R >>"),
+        (151, "<< /Type /Outlines /First 153 0 R >>"),
+        (152, element),
+        // An outline item may lead back into the tree.
+        (153, "<< /Title (a) /Parent 151 0 R /SE 152 0 R >>"),
+    ]));
+    assert_eq!(after(&filled(&signed)), ChangeKind::FormFilling);
+    let retagged = element.replace("/Form", "/Figure");
+    assert_eq!(
+        after(&update(&signed, &[(152, &retagged)])),
+        ChangeKind::Other
+    );
+
+    let catalog = format!("<< {CATALOG} /StructTreeRoot 6 0 R >>");
+    let signed = quire_sign(&based(&[(1, &catalog)]));
+    assert_eq!(after(&filled(&signed)), ChangeKind::Other);
+}
+
+#[test]
+fn one_signing_certificate_attribute_with_one_value() {
+    let pdf = fixture("rsa");
+    let der = cms(&pdf);
+    let outer = children(&der);
+    let signed = children(children(outer[1])[0]);
+    let info = signer_info(&der);
+    let attributes = children(info[3]);
+    let v2 = oid(PKCS9, &[0x10, 0x02, 0x2f]);
+    let at = attributes
+        .iter()
+        .position(|a| children(a)[0] == v2)
+        .unwrap();
+    let value = children(children(attributes[at])[1])[0];
+    let resigned = |attributes: Vec<u8>| {
+        let signature = rsa_sign("rsa", SHA256, &tlv(0x31, &[&attributes]));
+        let info = tlv(
+            0x30,
+            &[
+                info[0],
+                info[1],
+                info[2],
+                &tlv(0xa0, &[&attributes]),
+                info[4],
+                &tlv(4, &[&signature]),
+            ],
+        );
+        let kept = signed[..signed.len() - 1].concat();
+        let data = tlv(0x30, &[&kept, &tlv(0x31, &[&info])]);
+        let blob = tlv(0x30, &[outer[0], &tlv(0xa0, &[&data])]);
+        set_cms(&pdf, &blob)
+    };
+    assert_intact(&one(&resigned(attributes.concat())));
+    let twice = [attributes.concat(), attributes[at].to_vec()].concat();
+    let r = one(&resigned(twice));
+    assert_status(&r, IntegrityStatus::Malformed);
+    assert!(r.integrity.problem.unwrap().contains("more than one"));
+    let mut two = attributes.clone();
+    let doubled = tlv(0x30, &[&v2, &tlv(0x31, &[value, value])]);
+    two[at] = &doubled;
+    let r = one(&resigned(two.concat()));
+    assert_status(&r, IntegrityStatus::Malformed);
+    assert!(r.integrity.problem.unwrap().contains("one value"));
+}
+
+/// A lock many fields share is read once, and reading them all is bounded:
+/// without the budget for it, everything is locked.
+#[test]
+fn locks_are_read_within_the_budget() {
+    let fields = 40;
+    let names: String = (0..1000).map(|i| format!("(x{i}) ")).collect();
+    let names = format!("[{names}]");
+    let ids: String = (0..fields).map(|i| format!("{} 0 R ", 200 + i)).collect();
+    let form = format!("<< /Fields [6 0 R 7 0 R {ids}] /DA (/Helv 0 Tf 0 g) >>");
+    let options = VerifyOptions {
+        limits: quire_pdf::Limits {
+            max_objects: 20_000,
+            ..quire_pdf::Limits::default()
+        },
+        ..options()
+    };
+    for (lock, kind, permitted) in [
+        ("170 0 R", ChangeKind::FormFilling, true),
+        (
+            "<< /Action /Include /Fields 171 0 R >>",
+            ChangeKind::Unknown,
+            false,
+        ),
+    ] {
+        let mut objects = vec![
+            (5, form.clone()),
+            (160, "<< /Type /Sig >>".to_owned()),
+            (170, "<< /Action /Include /Fields 171 0 R >>".to_owned()),
+            (171, names.clone()),
+        ];
+        for i in 0..fields {
+            let field = format!("<< /FT /Sig /T (S{i}) /V 160 0 R /Lock {lock} >>");
+            objects.push((200 + i, field));
+        }
+        let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let mut base = based(&objects);
+        let at = base.windows(9).rposition(|w| w == b"/Size 200").unwrap();
+        base[at..at + 9].copy_from_slice(b"/Size 999");
+        let pdf = filled(&quire_sign(&base));
+        let all = verify_signatures(&pdf, &options).unwrap();
+        let later = &of(&all, "Signature1").later_changes;
+        assert_eq!(
+            (later.kind, later.permitted),
+            (kind, Some(permitted)),
+            "{lock}"
+        );
+    }
+}
+
+/// What changed after a later signature changed after an earlier one too.
+#[test]
+fn a_change_after_a_later_signature_counts_for_the_earlier_one() {
+    let pdf = fixture("certified-p2-signed");
+    let num = object_with(&pdf, "/T (Sig2)");
+    let widget = body_of(&pdf, num);
+    let shown = widget.replace("/Rect [ 0 0 0 0 ]", "/Rect [ 0 0 300 200 ]");
+    assert_ne!(shown, widget);
+    let all = verify(&update(&pdf, &[(num, &shown)]));
+    for field in ["Sig2", "Sig1"] {
+        let later = &of(&all, field).later_changes;
+        assert_eq!(later.kind, ChangeKind::Other, "{field}");
+        assert_eq!(later.permitted, Some(false), "{field}");
+    }
+
+    // With a document timestamp, P1's answer too.
+    let stamped = timestamped(&fixture("certified-p1"), "[0 0 0 0]");
+    let widget = body_of(&stamped, 150).replace("[0 0 0 0]", "[0 0 300 200]");
+    let all = verify(&update(&stamped, &[(150, &widget)]));
+    let later = &of(&all, "Sig1").later_changes;
+    assert_eq!(
+        (later.kind, later.permitted),
+        (ChangeKind::Other, Some(false))
+    );
+}
+
+/// `pdf` with `/Info` in the trailer of its last update.
+fn with_info(pdf: &[u8], info: &str) -> Vec<u8> {
+    let mut out = update(pdf, &[(160, info)]);
+    let at = out
+        .windows(14)
+        .rposition(|w| w == b"/Root 1 0 R /P")
+        .unwrap()
+        + 12;
+    out.splice(at..at, *b"/Info 160 0 R ");
+    out
+}
+
+/// P1 lets in validation data and invisible document timestamps, and what has
+/// to come with them.
+#[test]
+fn level_1_permits_validation_data_and_no_more() {
+    let pdf = fixture("certified-p1");
+    let catalog = body_of(&pdf, 1);
+    let form = body_of(&pdf, 5);
+    let added = |body: &str, entry: &str| format!("<< {entry} {}", &body[2..]);
+    let check = |pdf: Vec<u8>, permitted: bool, what: &str| {
+        assert_eq!(
+            later(&pdf),
+            (ChangeKind::Signatures, Some(permitted)),
+            "{what}"
+        );
+    };
+    for (entry, permitted) in [
+        ("/Version /1.7", true),
+        ("/Version /2.0", false),
+        ("/Metadata 160 0 R", false),
+    ] {
+        let now = added(&catalog, entry);
+        let xmp = "<< /Type /Metadata /Subtype /XML /Length 4 >>\nstream\n<x/>\nendstream";
+        check(update(&pdf, &[(1, &now), (160, xmp)]), permitted, entry);
+    }
+    let font = form.replace("/Helv 8 0 R", "/Helv 8 0 R /New 8 0 R");
+    check(update(&pdf, &[(5, &font)]), false, "/DR");
+    let flags = form.replace("/SigFlags 3", "/SigFlags 1");
+    check(update(&pdf, &[(5, &flags)]), false, "/SigFlags");
+    let written = "<< /ModDate (D:20261225120000Z) /Producer (w) >>";
+    check(with_info(&pdf, written), true, "/Info");
+    check(with_info(&pdf, "<< /Title (Pay 999) >>"), false, "/Title");
+}
+
+/// pyHanko rewrites the XMP dates and producer with its validation data.
+#[test]
+fn level_1_lets_metadata_say_when_it_was_written() {
+    let xmp = |date: &str, title: &str| {
+        let text = format!(
+            "<x xmp:ModifyDate=\"{date}\"><pdf:Producer>{date}</pdf:Producer><dc:title>{title}</dc:title></x>"
+        );
+        format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{text}\nendstream",
+            text.len()
+        )
+    };
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /Metadata 6 0 R /Perms << /DocMDP 5 0 R >> >>";
+    let entries = "/SubFilter /adbe.x509.rsa_sha1 /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 >> >>]";
+    let pdf = x509_signed(entries, &[(1, catalog), (6, &xmp("2026", "Bill"))]);
+    assert_eq!(one(&pdf).later_changes.permitted, Some(true));
+    for (date, title, permitted) in [
+        ("2027-01-01", "Bill", true),
+        ("2026", "Paid", false),
+        ("2026\"><y a=\"", "Bill", false),
+    ] {
+        let now = update(&pdf, &[(6, &xmp(date, title))]);
+        let later = one(&now).later_changes;
+        assert_eq!(later.kind, ChangeKind::Signatures, "{date} {title}");
+        assert_eq!(later.permitted, Some(permitted), "{date} {title}");
+    }
+}
+
+#[test]
+fn a_read_only_field_does_not_take_a_new_value_from_its_parent() {
+    let form = "<< /Fields [6 0 R 7 0 R 150 0 R] /DA (/Helv 0 Tf 0 g) >>";
+    for (flags, kind) in [("/Ff 1", ChangeKind::Other), ("", ChangeKind::FormFilling)] {
+        let kid = format!("<< /Parent 150 0 R /T (kid) {flags} >>");
+        let signed = quire_sign(&based(&[
+            (5, form),
+            (150, "<< /FT /Tx /T (p) /V (100) /Kids [151 0 R] >>"),
+            (151, &kid),
+        ]));
+        let raised = "<< /FT /Tx /T (p) /V (999) /Kids [151 0 R] >>";
+        assert_eq!(after(&update(&signed, &[(150, raised)])), kind, "{flags}");
+    }
+}
+
+/// Added fields count as signatures only down to intact ones.
+#[test]
+fn added_fields_that_lead_in_a_circle_are_not_signatures() {
+    let signed = quire_sign(&fixture("base"));
+    let form = listed(&body_of(&signed, 5), "/Fields", "150 0 R");
+    let fake = "/FT /Sig /V << /Type /Sig >>";
+    let own = format!("<< {fake} /T (a) /Kids [150 0 R] >>");
+    let first = format!("<< {fake} /T (a) /Kids [151 0 R] >>");
+    for objects in [
+        vec![(150, own.as_str())],
+        vec![(150, first.as_str()), (151, "<< /Kids [150 0 R] >>")],
+    ] {
+        let mut all = vec![(5, form.as_str())];
+        all.extend(objects);
+        let all = verify(&update(&signed, &all));
+        let later = &of(&all, "Signature1").later_changes;
+        assert_eq!(later.kind, ChangeKind::Other);
+    }
+}
+
+/// Matching annotations written in place takes one list times the other.
+#[test]
+fn direct_annotations_cost_what_comparing_them_takes() {
+    let annots: Vec<String> = (0..200)
+        .map(|i| format!("<< /Type /Annot /Subtype /Square /Rect [0 0 {i} 9] >>"))
+        .collect();
+    let page = |annots: &[String], rest: &str| {
+        format!(
+            "<< {SHEET} /Annots [6 0 R 7 0 R {} {rest}] >>",
+            annots.join(" ")
+        )
+    };
+    let signed = quire_sign(&based(&[(3, &page(&annots, ""))]));
+    let widget = format!("{} 0 R", object_with(&signed, "(Signature1)"));
+    let mut reversed = annots.clone();
+    reversed.reverse();
+    let changed = update(&signed, &[(3, &page(&reversed, &widget))]);
+    assert_eq!(after(&changed), ChangeKind::Annotations);
+    let options = VerifyOptions {
+        limits: quire_pdf::Limits {
+            max_objects: 20_000,
+            ..quire_pdf::Limits::default()
+        },
+        ..options()
+    };
+    let all = verify_signatures(&changed, &options).unwrap();
+    assert_eq!(all[0].later_changes.kind, ChangeKind::Unknown);
+}
+
+#[test]
+fn only_form_fields_are_filled_in() {
+    let form = "<< /Fields [6 0 R 7 0 R 150 0 R] /DA (/Helv 0 Tf 0 g) >>";
+    let changed = |before: &str, after_: &str| {
+        let signed = quire_sign(&based(&[(5, form), (150, before)]));
+        after(&update(&signed, &[(150, after_)]))
+    };
+    // A node without a type is no field.
+    assert_eq!(
+        changed("<< /T (u) /V (1) >>", "<< /T (u) /V (2) >>"),
+        ChangeKind::Other
+    );
+    // List boxes scroll.
+    for (kind, expected) in [("Ch", ChangeKind::FormFilling), ("Tx", ChangeKind::Other)] {
+        let before = format!("<< /FT /{kind} /T (l) /V (a) >>");
+        let now = format!("<< /FT /{kind} /T (l) /V (b) /TI 1 >>");
+        assert_eq!(changed(&before, &now), expected, "{kind}");
+    }
+}
+
+/// Signing may lock fields, by the read-only bit.
+#[test]
+fn locking_a_field_is_filling_it_in() {
+    let pdf = fixture("fieldmdp");
+    let locked = |num: u32, flags: &str| {
+        let body = body_of(&pdf, num);
+        let at = body.rfind(">>").unwrap();
+        let now = format!("{} {flags} >>", &body[..at]);
+        later_of(&update(&pdf, &[(num, &now)]), "Lock")
+    };
+    // `Name` is one the lock covers.
+    assert_eq!(locked(6, "/Ff 1"), (ChangeKind::FormFilling, Some(false)));
+    assert_eq!(locked(7, "/Ff 1"), (ChangeKind::FormFilling, Some(true)));
+    assert_eq!(locked(7, "/Ff 2"), (ChangeKind::Other, Some(false)));
+}
+
+fn later_of(pdf: &[u8], field: &str) -> (ChangeKind, Option<bool>) {
+    let all = verify(pdf);
+    let later = &of(&all, field).later_changes;
+    (later.kind, later.permitted)
+}
+
+#[test]
+fn sign_fill_sign_again_and_add_a_note() {
+    let filled_once = filled(&quire_sign(&fixture("base")));
+    let twice = quire_sign(&filled_once);
+    let all = verify(&twice);
+    assert!(
+        all.iter()
+            .all(|r| r.integrity.status == IntegrityStatus::Intact)
+    );
+    assert_eq!(
+        of(&all, "Signature1").later_changes.kind,
+        ChangeKind::FormFilling
+    );
+    assert_eq!(of(&all, "Signature2").later_changes.kind, ChangeKind::None);
+
+    let all = verify(&annotated(&twice));
+    for field in ["Signature1", "Signature2"] {
+        let later = &of(&all, field).later_changes;
+        assert_eq!(later.kind, ChangeKind::Annotations, "{field}");
+    }
 }

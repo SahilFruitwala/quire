@@ -1,0 +1,96 @@
+//! Whether the signed revision reads the same whatever follows it. A
+//! `/Length` past its end, or an object its end cuts short, leaves it to the
+//! reader whether bytes an update appended belong to that object.
+
+use super::changes::same;
+use super::charge;
+use crate::document::Document;
+use crate::error::{Diagnostics, Result};
+use crate::lexer::Lexer;
+use crate::object::{ObjId, Object, StreamData};
+use crate::parser::Parser;
+use crate::xref::XrefEntry;
+
+/// Checks the objects of a signed revision, the whole of `old`'s data.
+pub(super) struct Settled<'a> {
+    old: &'a Document,
+    /// Bytes parsed so far, stream data aside.
+    read: usize,
+}
+
+impl<'a> Settled<'a> {
+    pub(super) fn new(old: &'a Document) -> Self {
+        Settled { old, read: 0 }
+    }
+
+    /// Whether the object behind `entry` ends inside the data. Also false
+    /// once the objects add up to far more than the data holds: they don't
+    /// overlap, so entries then share bytes, and each would be read again.
+    pub(super) fn object(&mut self, entry: XrefEntry) -> bool {
+        // An object stream has an entry of its own, which covers its members.
+        let XrefEntry::InUse { offset, .. } = entry else {
+            return true;
+        };
+        let old = self.old;
+        let data = old.data();
+        let mut length = |r: ObjId| old.get(r).ok().and_then(Object::as_integer);
+        let mut diag = Diagnostics::new(false, 1);
+        let mut parser = Parser::new(data, old.limits(), &mut diag);
+        let mut from = offset;
+        let mut parsed = parser.parse_indirect(from, &mut length);
+        // As the reader does for junk before `%PDF-`.
+        let shift = old.xref().header_offset;
+        if parsed.is_err() && shift > 0 {
+            from = offset.saturating_add(shift);
+            parsed = parser.parse_indirect(from, &mut length);
+        }
+        let mut lex = Lexer::new(data);
+        lex.set_pos(parser.pos());
+        // Something has to follow: had the data run out, the reader would
+        // have made do with what it had.
+        let _ = lex.next_token(&mut diag);
+        if lex.pos() >= data.len() {
+            return false;
+        }
+        let mut size = lex.pos().saturating_sub(from);
+        if let Ok((_, Object::Stream(stream))) = parsed
+            && let StreamData::Raw { offset: start, len } = stream.data
+        {
+            size = size.saturating_sub(len);
+            let declared = stream.dict.get(b"Length").and_then(|v| old.resolve(v).ok());
+            let declared = match declared {
+                Some(Object::Integer(n)) => u64::try_from(*n).unwrap_or(0),
+                Some(Object::Real(r)) => *r as u64,
+                _ => 0,
+            };
+            if declared > data.len().saturating_sub(start) as u64 {
+                return false;
+            }
+        }
+        self.read = self.read.saturating_add(size);
+        self.read <= data.len().saturating_mul(2)
+    }
+}
+
+/// For an update of white space alone: whether every object of `old` reads
+/// the same in `new`, and none can be read further. False also when the
+/// budget is spent.
+pub(super) fn unchanged(old: &Document, new: &Document, budget: &mut u64) -> Result<bool> {
+    if old.xref().reconstructed || new.xref().reconstructed {
+        return Ok(false);
+    }
+    let _old_op = old.operation();
+    let mut settled = Settled::new(old);
+    for id in old.object_ids() {
+        let Some(entry) = old.xref().get(id.num) else {
+            continue;
+        };
+        if !charge(budget, 1)
+            || !settled.object(entry)
+            || !same(old, old.get(id)?, new, new.get(id)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

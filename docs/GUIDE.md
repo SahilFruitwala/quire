@@ -535,8 +535,8 @@ One report per signed field, in field order; an unsigned file gives `[]`.
 | `signatures` | intact signatures and document timestamps, validation data |
 | `form-filling` | form field values |
 | `annotations` | annotations |
-| `other` | anything else: page content, a signature field that is unsigned or not intact, a read-only field or push button |
-| `unknown` | not compared: not intact, reading the file or its updates took guesses, or a limit was reached |
+| `other` | anything else: page content and whatever else must stay, a signature field that is unsigned or not intact, a read-only field or push button |
+| `unknown` | not compared: not intact, reading the file or its updates took guesses, the signed bytes read differently with more after them, or a limit was reached |
 
 Know the limits:
 - A later signature may add a visible box anywhere on a page, over existing text too, and still counts as `signatures`.
