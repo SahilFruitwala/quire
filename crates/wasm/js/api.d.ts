@@ -806,6 +806,19 @@ export class Pdf implements Disposable {
    */
   textPage(page: number, opts?: TextOptions & { chars?: boolean }): TextPage;
   /**
+   * The tables of page `page` (0-based), top to bottom then left to right:
+   * ruled grids, tables with horizontal rules only, and with `borderless`
+   * also columns set apart by space alone. Found from the page's drawn lines
+   * and text, so a table inside a scanned picture isn't seen.
+   */
+  pageTables(page: number, opts?: TableOptions): Table[];
+  /**
+   * Page `page` (0-based) as GitHub Flavored Markdown: headings, paragraphs,
+   * lists, tables, code blocks, bold, italic and web and mail links. Images
+   * aren't written. "" for a page with no text, else ending in one newline.
+   */
+  pageMarkdown(page: number, opts?: MarkdownOptions): string;
+  /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
    */
@@ -1764,6 +1777,50 @@ export interface TextOptions {
   ligatures?: boolean;
   /** Order blocks by layout (columns left to right, then top to bottom); false keeps content order. Default true. */
   readingOrder?: boolean;
+}
+
+/** Options for `pageTables`. */
+export interface TableOptions {
+  /** As in `TextOptions`. */
+  dedupe?: boolean;
+  /** As in `TextOptions`. */
+  ligatures?: boolean;
+  /** Also find tables with no lines, from aligned columns of short text. Default false. */
+  borderless?: boolean;
+}
+
+/** Options for `pageMarkdown`. */
+export interface MarkdownOptions extends TextOptions {
+  /** As in `TableOptions`. Default false. */
+  borderless?: boolean;
+  /** Write tables as tables; false leaves their text as paragraphs. Default true. */
+  tables?: boolean;
+}
+
+/** A table `pageTables` found. */
+export interface Table {
+  bbox: TextBox;
+  /** What marks it: "grid" crossing lines, "rows" horizontal rules only, "none" space alone. */
+  borders: "grid" | "rows" | "none";
+  columnCount: number;
+  /**
+   * The text of every position, `rows.length` × `columnCount`. A merged
+   * cell's text is at its top left position, and "" at the others.
+   */
+  rows: string[][];
+  /** The cells, row by row. */
+  cells: TableCell[];
+}
+
+export interface TableCell {
+  /** 0-based. */
+  row: number;
+  column: number;
+  rowSpan: number;
+  columnSpan: number;
+  bbox: TextBox;
+  /** Lines joined by "\n". */
+  text: string;
 }
 
 /** `[x0, y0, x1, y1]` in displayed-page coordinates: points, origin top-left, y down, after rotation. */
