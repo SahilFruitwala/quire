@@ -7,6 +7,7 @@ import {
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
+import * as extract from "./extract.js";
 
 export { PdfName, PdfString, PdfRef, PdfStream };
 
@@ -308,6 +309,14 @@ function engineBytes(at, len) {
 }
 
 /** Checked arguments for the engine's renderPage / renderPageImage. */
+/** The default `maxBytes`, as `DEFAULT_MAX_RENDER_BYTES` in the engine. */
+const MAX_BYTES = 256 * 1024 * 1024;
+
+function checkMaxBytes(v) {
+  if (v !== undefined && !(Number.isInteger(v) && v > 0 && v <= 0xffffffff)) throw invalid("maxBytes must be a whole number of bytes, 1–4294967295");
+  return v;
+}
+
 function renderArgs(page, opts, usage) {
   if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
   if (opts === null || typeof opts !== "object") throw invalid(usage);
@@ -330,9 +339,7 @@ function renderArgs(page, opts, usage) {
     }
     region = r;
   }
-  const maxBytes = opts.maxBytes;
-  if (maxBytes !== undefined && !(Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= 0xffffffff)) throw invalid("maxBytes must be a whole number of bytes, 1–4294967295");
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), checkMaxBytes(opts.maxBytes)];
 }
 
 /** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
@@ -583,6 +590,8 @@ export class Pdf {
   #raw;
   /** Renders so far: a `renderPageView` result is valid while unchanged. */
   #renders = 0;
+  /** `strict` and `limits` as opened, for `extractImage`'s scratch document. */
+  #open;
   constructor(raw, token) {
     if (token !== TOKEN) throw new TypeError("use Pdf.open or Pdf.merge");
     this.#raw = raw;
@@ -602,7 +611,11 @@ export class Pdf {
     guard();
     const bytes = toBytes(data);
     const [strict, limits, password, format] = openArgs(opts);
-    return new Pdf(call(() => RawPdf.open(bytes, strict, limits, password, format)), TOKEN);
+    const pdf = new Pdf(call(() => RawPdf.open(bytes, strict, limits, password, format)), TOKEN);
+    // The limits on decoding; the scratch document's size and shape are ours.
+    const decode = ["maxDecodedPerStream", "maxDecodedPerDocument", "maxNestingDepth", "maxRefChainDepth"];
+    pdf.#open = { strict, limits: Object.fromEntries(decode.map((k) => [k, opts?.limits?.[k]])) };
+    return pdf;
   }
 
   /**
@@ -1545,9 +1558,10 @@ export class Pdf {
   renderPageSvg(page, opts = {}) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
-    checkKeys(opts, ["annotations", "rasterDpi"], "renderPageSvg option");
+    checkKeys(opts, ["annotations", "rasterDpi", "maxBytes"], "renderPageSvg option");
     const [ann, dpi] = vectorArgs(opts.annotations ?? true, opts.rasterDpi ?? 150);
-    return call(() => r.renderPageSvg(page, ann, dpi));
+    const maxBytes = checkMaxBytes(opts.maxBytes) ?? MAX_BYTES;
+    return call(() => r.renderPageSvg(page, ann, dpi, maxBytes));
   }
 
   /**
@@ -1843,6 +1857,27 @@ export class Pdf {
     const bytes = value === null || value === undefined ? new Uint8Array(0) : encodeValue(value);
     call(() => r.setTrailerEntry(key.replace(/^\//, ""), bytes));
   }
+
+  // ---- Images and fonts; see extract.js. ----
+
+  /** The images the pages' resources lead to, or page `page`'s (0-based). */
+  images(page) { this.#live(); return extract.listImages(this, page); }
+
+  /** An image as a file: `{ type, ext, width, height, data, warnings }`. */
+  extractImage(image, opts) {
+    this.#live();
+    checkKeys(opts, ["type", "maxBytes"], "extractImage option");
+    const type = opts?.type ?? "auto";
+    if (type !== "auto" && type !== "png") throw invalid('type must be "auto" or "png"');
+    const maxBytes = checkMaxBytes(opts?.maxBytes) ?? MAX_BYTES;
+    return extract.extractImage(this, image, { type, maxBytes }, this.#open);
+  }
+
+  /** The fonts the pages' resources lead to, or page `page`'s (0-based). */
+  fonts(page) { this.#live(); return extract.listFonts(this, page); }
+
+  /** An embedded font's program: `{ name, ext, data }`. */
+  extractFont(font) { this.#live(); return extract.extractFont(this, font); }
 
   free() {
     if (this.#raw) { this.#raw.free(); this.#raw = undefined; }
