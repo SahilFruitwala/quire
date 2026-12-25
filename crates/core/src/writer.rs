@@ -9,13 +9,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::document::Document;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, Warning, WarningCode};
 use crate::idhash;
 use crate::object::{Dict, IdMap, IdSet, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::xref::XrefEntry;
 
 /// Default for [`SaveOptions::compress_level`].
 pub const DEFAULT_COMPRESS_LEVEL: u8 = 6;
+
+/// The largest decoded page content that mending rewrites (D275). A rewrite
+/// holds operands until their operator, in many times the memory of their
+/// text, and input without operators is all operands.
+const MAX_REWRITE: usize = 4 << 20;
 
 /// Options for [`Document::save`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,9 +461,9 @@ impl Document {
                         // be deflated harder than `level` (#108).
                         // Sanitized or combined content (D142) is always
                         // written.
-                        (None, Some((content, true))) => trimmed_stream(s, content, level),
+                        (None, Some((content, true))) => trimmed_stream(&s.dict, content, level),
                         (None, Some((content, false))) => {
-                            let trimmed = trimmed_stream(s, content, level);
+                            let trimmed = trimmed_stream(&s.dict, content, level);
                             let plain = self.prepare_stream(
                                 s,
                                 level,
@@ -573,6 +578,12 @@ impl Document {
                 .saturating_add(1);
             renum.insert(id, num);
             prepared.push(Prepared::Plain(Cow::Owned(node)));
+        }
+        // Damaged page content is not copied through (D275). Checked only in
+        // documents that showed damage: decoding every file's content would
+        // add a quarter to the time of a save.
+        if self.diag().borrow().damaged {
+            self.mend_contents(&renum, &mut prepared, level);
         }
         let mut new_root = renum.get(&root).unwrap_or(1);
         let mut new_info = info.and_then(|i| renum.get(&i));
@@ -857,6 +868,145 @@ impl Document {
         Ok(Some(d))
     }
 
+    /// Replace each damaged page content stream in `prepared` with what can
+    /// be read of it (D275).
+    #[inline(never)] // D195: out of line, cold on a first call
+    fn mend_contents(&self, renum: &Renum, prepared: &mut [Prepared], level: Option<u8>) {
+        let Ok(tree) = self.page_tree() else {
+            return;
+        };
+        // A stream is alone when no page has another with it, so every page
+        // is looked at before the first stream is mended.
+        let mut lists = Vec::new();
+        let mut shared = IdSet::default();
+        for page in &tree.pages {
+            let Some(contents) = page.dict.get(b"Contents") else {
+                continue;
+            };
+            let list = match self.resolve(contents) {
+                Ok(Object::Array(a)) => a.as_slice(),
+                _ => std::slice::from_ref(contents),
+            };
+            let streams = list
+                .iter()
+                .filter(|o| matches!(self.resolve(o), Ok(Object::Stream(_))));
+            if streams.clone().count() > 1 {
+                shared.extend(streams.filter_map(Object::as_ref_id));
+            }
+            lists.push(list);
+        }
+        // Pages may share streams: each is decoded once, and all of them
+        // within one decode budget.
+        let mut seen = IdSet::default();
+        let mut left = self.limits().max_total_decoded;
+        for id in lists.into_iter().flatten().filter_map(Object::as_ref_id) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(Prepared::Stream { dict, data }) = renum
+                .get(&id)
+                .and_then(|n| prepared.get_mut((n as usize).checked_sub(1)?))
+            else {
+                continue;
+            };
+            let alone = !shared.contains(&id);
+            if let Some(mended) = self.mend_stream(dict, data, alone, &mut left, level) {
+                (*dict, *data) = mended;
+            }
+        }
+    }
+
+    /// A damaged content stream written out again as a valid one. It holds
+    /// the operations that can be read: what the damage left open is closed.
+    /// But where nothing was cut off and the stream isn't `alone` on its
+    /// pages, or it decodes to more than [`MAX_REWRITE`] bytes, the decoded
+    /// bytes are kept as they are; in the first case an array or a dictionary
+    /// may go on in the next stream. A Flate stream of which nothing can be
+    /// read becomes an empty one. `None` leaves the stream as it is: it is
+    /// sound, is not page content, has a filter or parameters by reference,
+    /// or can't be decoded (an error, such as an unsupported filter). `left`
+    /// is what remains of the decode budget.
+    fn mend_stream(
+        &self,
+        dict: &Dict,
+        data: &[u8],
+        alone: bool,
+        left: &mut u64,
+        level: Option<u8>,
+    ) -> Option<(Dict, Cow<'static, [u8]>)> {
+        // A damaged reference may name an image, form or font program.
+        if dict.get(b"Subtype").is_some() || dict.get(b"Length1").is_some() {
+            return None;
+        }
+        // What a reference holds isn't looked up, so it can't be decoded by.
+        let mut refs = Vec::new();
+        for key in [b"Filter".as_slice(), b"DecodeParms", b"DP"] {
+            if let Some(value) = dict.get(key) {
+                collect_refs(value, &mut refs);
+            }
+        }
+        if !refs.is_empty() {
+            return None;
+        }
+        // The one filter's name, if the stream names exactly one.
+        let filter = match dict.get(b"Filter") {
+            Some(Object::Array(a)) if a.len() == 1 => a.first(),
+            f => f,
+        }
+        .and_then(Object::as_name);
+        // RFC 1950: deflate, and a check value that makes a multiple of 31.
+        let zlib = matches!(data, [cmf, flg, ..]
+            if cmf & 0x0f == 8 && u16::from_be_bytes([*cmf, *flg]).is_multiple_of(31));
+        // A name no filter has, over zlib data, is a damaged /FlateDecode.
+        let unknown = !crate::filters::known(dict);
+        let mut used = Cow::Borrowed(dict);
+        if unknown {
+            // Image codecs and /Crypt, by the first three letters of their names.
+            let codec = filter.and_then(<[u8]>::first_chunk).is_some_and(|c| {
+                [*b"DCT", *b"CCI", *b"CCF", *b"JBI", *b"JPX", *b"Cry"].contains(c)
+            });
+            if filter.is_none() || !zlib || codec {
+                return None;
+            }
+            set_flate(used.to_mut());
+        }
+        let cap = (*left).min(self.limits().max_stream_decoded);
+        let mut diag = self.local_diag();
+        let Ok(plain) = crate::filters::decode(data, &used, cap, 0, &mut diag) else {
+            // It may have been decoded up to the cap for nothing.
+            *left = left.saturating_sub(cap);
+            return None;
+        };
+        *left = left.saturating_sub(u64::try_from(plain.len()).unwrap_or(u64::MAX));
+        let is_flate = unknown || matches!(filter, Some(b"FlateDecode" | b"Fl"));
+        // Cut, unless only the check value is wrong.
+        let rewrite = diag.damaged
+            && (alone
+                || !(is_flate
+                    && crate::flate::inflate_raw_capped(
+                        data.get(2..).unwrap_or_default(),
+                        usize::try_from(cap).unwrap_or(usize::MAX),
+                    )
+                    .1 == crate::flate::End::Complete));
+        // Readers need not have our raw-deflate fallback.
+        if is_flate && (unknown || !zlib) {
+            let msg = "damaged Flate";
+            // A strict document fails to record it, and copies the stream.
+            diag.warn(Warning::about(WarningCode::CorruptFlate, None, msg))
+                .ok();
+        }
+        if !diag.damaged {
+            return None;
+        }
+        self.diag().borrow_mut().merge(diag);
+        let plain = if rewrite && plain.len() <= MAX_REWRITE {
+            crate::content::rewrite(&plain)
+        } else {
+            plain
+        };
+        Some(trimmed_stream(dict, &plain, level))
+    }
+
     /// Stream dictionary with a direct `/Length` and the bytes to write.
     fn prepare_stream<'a>(
         &'a self,
@@ -874,10 +1024,7 @@ impl Document {
                 dict.remove(b"DecodeParms");
                 dict.remove(b"DP");
                 dict.remove(b"F");
-                dict.insert(
-                    Name::from("Filter"),
-                    Object::Name(Name::from("FlateDecode")),
-                );
+                set_flate(&mut dict);
                 Cow::Owned(match compress {
                     Some(level) => crate::flate::deflate_zlib_at(bytes, level),
                     None => crate::flate::deflate_zlib(bytes),
@@ -1077,15 +1224,23 @@ fn write_dict_m(out: &mut Vec<u8>, d: &Dict, map: Option<&Renum>) {
     out.extend_from_slice(b">>");
 }
 
+/// Out of line: three callers share it.
+#[inline(never)]
+fn set_flate(dict: &mut Dict) {
+    dict.insert(
+        Name::from("Filter"),
+        Object::Name(Name::from("FlateDecode")),
+    );
+}
+
 /// A content stream with new decoded content (#108), encoded as the save
 /// would encode it: Flate at `level`, or, without compress, left unfiltered
 /// when the input was (a plain save copies such streams as they are) and
 /// Flate at zlib's default otherwise. Its other filters are dropped.
 #[inline(never)] // D195: out of line, cold on a first call
-fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'static, [u8]>) {
-    let mut dict = s.dict.clone();
-    let unfiltered = s
-        .dict
+fn trimmed_stream(source: &Dict, content: &[u8], level: Option<u8>) -> (Dict, Cow<'static, [u8]>) {
+    let mut dict = source.clone();
+    let unfiltered = source
         .get(b"Filter")
         .is_none_or(|f| matches!(f, Object::Null));
     for k in [
@@ -1104,10 +1259,7 @@ fn trimmed_stream(s: &Stream, content: &[u8], level: Option<u8>) -> (Dict, Cow<'
         None => crate::flate::deflate_zlib(content),
     };
     if level.is_some() || !unfiltered {
-        dict.insert(
-            Name::from("Filter"),
-            Object::Name(Name::from("FlateDecode")),
-        );
+        set_flate(&mut dict);
     }
     dict.insert(Name::from("Length"), int(data.len()));
     (dict, Cow::Owned(data))
