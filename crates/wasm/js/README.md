@@ -78,6 +78,7 @@ const { bytes, fit } = pdf.saveToTarget(1_000_000);
 // Text and search
 const text = pdf.pageText(0);
 const hits = pdf.search("annual report");          // [{ page, quads }]
+pdf.search(/total \d+/i);  pdf.search("cafe", { ignoreAccents: true });   // a RegExp; "cafe" finds "Café"
 
 // Images and fonts as files
 for (const image of pdf.images()) { const { data, ext } = pdf.extractImage(image); }

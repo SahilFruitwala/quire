@@ -801,6 +801,24 @@ pdf.search("Quire", { caseSensitive: true, page: 0 });
 
 Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
 
+`search` also takes a regular expression, and `ignoreAccents` (JavaScript and Python only; Rust and C have plain search only):
+
+```js
+pdf.search(/invoice (no\.|number) \d+/i);      // a pattern; its i flag sets the case
+pdf.search(/^Total: .+$/m);                    // with m, ^ and $ match at lines
+pdf.search("cafe", { ignoreAccents: true });   // also finds "Café" and "CAFÉ"
+```
+
+```python
+import re
+doc.search(re.compile(r"total \d+", re.IGNORECASE))
+doc.search("cafe", ignore_accents=True)
+```
+
+- **A pattern** sees the page's text with hyphenated words joined, as `{ dehyphenate: true }` gives it, and each run of spaces and line breaks as one space. With the `m` flag (`re.MULTILINE`), a run with a line break is one `\n` instead. Another hyphen that ends a line inside a paragraph stays, and without `m` the break after it goes: `555-` / `1234` reads `555-1234` (a dash after a space keeps its space). An inline `(?m:…)` sets `^` and `$` but doesn't keep the breaks. Don't pass `caseSensitive` with a pattern. The `g` and `y` flags are ignored, and matches that are empty or only spaces are skipped.
+- **A slow pattern** takes as long as it takes, so don't run patterns from people you don't trust.
+- **`ignoreAccents`** drops accent marks from the page and from the query: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. So `й` matches `и`. Letters such as `ø`, `đ`, `ł` and `ß` have no mark to drop and stay as they are, as do Indic and Thai vowel signs and Japanese voicing marks. In a pattern, a range such as `[à-ö]` also matches its letters without their accents; an escape such as `\u00e9` is left as it is.
+
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.

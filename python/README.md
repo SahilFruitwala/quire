@@ -71,6 +71,8 @@ svg = doc.render_svg(1)
 
 text = doc.text(1)
 hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
+doc.search(re.compile(r"total \d+"))      # a pattern (import re)
+doc.search("cafe", ignore_accents=True)   # also finds "Café"
 ```
 
 Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.
