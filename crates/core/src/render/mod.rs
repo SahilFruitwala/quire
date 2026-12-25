@@ -30,7 +30,7 @@ mod gamut;
 pub(crate) mod icc;
 mod image;
 mod interp;
-mod oc;
+pub(crate) mod oc;
 mod path;
 mod pdfout;
 mod raster;
@@ -94,6 +94,7 @@ pub(crate) type FastMap<K, V> =
 use crate::content::Matrix;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
+use crate::object::ObjId;
 use crate::redact::DisplayFrame;
 
 pub(crate) use blend::Blend;
@@ -168,6 +169,11 @@ pub struct RenderOptions {
     /// of the whole page at the chosen size, from its top left (plan 3.2).
     /// The result is that rectangle, `width` × `height`.
     pub region: Option<[u32; 4]>,
+    /// Layers shown (`true`) or hidden for this render only, over the
+    /// document's default configuration; the document isn't changed
+    /// (D283). Empty by default. Applied exactly as given: pass choices
+    /// through [`Document::layer_choices`] to honour radio button groups.
+    pub layers: Vec<(ObjId, bool)>,
 }
 
 impl Default for RenderOptions {
@@ -185,6 +191,7 @@ impl Default for RenderOptions {
             annotations: true,
             codecs: crate::codecs::Codecs::default(),
             region: None,
+            layers: Vec::new(),
         }
     }
 }
@@ -744,6 +751,7 @@ impl Document {
             &mut cache.fonts,
             opts.annotations,
             &opts.codecs,
+            &opts.layers,
         );
         cache.glyphs = std::mem::take(&mut dev.glyphs);
         run?;
