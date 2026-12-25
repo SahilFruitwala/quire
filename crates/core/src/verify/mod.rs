@@ -7,6 +7,7 @@
 //! nothing about who made it, a trusted signer nothing about what was
 //! appended later, and revocation is never checked.
 
+mod appended;
 mod ber;
 mod changes;
 mod cms;
@@ -16,7 +17,7 @@ mod x509;
 
 use std::collections::BTreeSet;
 
-use changes::Changes;
+use changes::{Changes, Intact};
 use pubkey::{Hash, Key, Scheme, signature_algorithm};
 use x509::Cert;
 
@@ -77,13 +78,15 @@ pub struct SignatureReport {
     /// Absent when `/ByteRange` is unusable.
     pub coverage: Option<Coverage>,
     pub later_changes: LaterChanges,
-    /// Set when this signature certifies the document (DocMDP).
+    /// Set when this signature is intact and certifies the document
+    /// (DocMDP).
     pub certification: Option<Certification>,
     pub signer: Option<Signer>,
     pub trust: Trust,
     /// The signature timestamp; absent for a document timestamp.
     pub timestamp: Option<Timestamp>,
-    /// A document timestamp's time (`genTime`), Unix seconds.
+    /// A document timestamp's time (`genTime`), Unix seconds; absent unless
+    /// it is intact.
     pub timestamp_time: Option<i64>,
 }
 
@@ -140,7 +143,7 @@ pub struct LaterChanges {
     /// Whether the DocMDP and FieldMDP rules allow them; absent without
     /// such rules.
     pub permitted: Option<bool>,
-    /// Fields whose value changed or that were added.
+    /// Fields whose value or appearance changed or that were added.
     pub fields: Vec<String>,
 }
 
@@ -219,9 +222,12 @@ pub enum Revocation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timestamp {
-    /// `genTime`, Unix seconds; absent when the token is unreadable.
+    /// `genTime`, Unix seconds; absent unless the token is intact.
     pub time: Option<i64>,
     pub integrity: Integrity,
+    /// SHA-1 as the imprint or a digest, or an RSA key under 2048 bits.
+    /// Such a timestamp doesn't date the signer's certificate.
+    pub weak: bool,
     pub trust: Trust,
     pub signer: Option<Signer>,
 }
@@ -411,7 +417,21 @@ pub fn verify_signatures(bytes: &[u8], opts: &VerifyOptions) -> Result<Vec<Signa
         intermediates,
         budget: opts.limits.max_objects,
     };
-    fields.iter().map(|f| run.report(f)).collect()
+    // Every signature is checked before any revisions are compared: a
+    // signature an update added counts as one only if it is intact.
+    let checked = fields
+        .iter()
+        .map(|f| run.examine(f))
+        .collect::<Result<Vec<_>>>()?;
+    let intact: Intact = checked
+        .iter()
+        .filter(|c| c.integrity.status == IntegrityStatus::Intact)
+        .map(|c| (c.sig.id.num, c.kind() == SignatureKind::DocumentTimestamp))
+        .collect();
+    checked
+        .into_iter()
+        .map(|c| run.report(c, &intact))
+        .collect()
 }
 
 fn open(bytes: &[u8], opts: &VerifyOptions) -> Result<Document> {
@@ -600,6 +620,16 @@ fn check_signer(
     out.digest_algorithm = Some(digest.name());
     out.weak |= digest == Hash::Sha1 || cert.key.is_weak();
     let (scheme, hash) = signature_algorithm(&info.signature_algorithm, Some(digest))?;
+    // Some signers name one hash for the signature and digest with another.
+    // With PKCS#1 v1.5 the signature says which it used; over signed
+    // attributes that is enough.
+    let stated = scheme == Scheme::Pkcs1 && info.signed_attrs.is_some();
+    if hash != digest && !stated {
+        return Err(Fail::malformed(
+            "the digest and signature algorithms disagree",
+        ));
+    }
+    out.weak |= hash == Hash::Sha1;
     out.signature_algorithm = cert.key.algorithm_name(scheme);
     let content_digest = digest.digest(parts);
 
@@ -621,14 +651,17 @@ fn check_signer(
                     "the digest of the signed bytes does not match",
                 ));
             }
-            verify_attributes(
-                &cert.key,
-                scheme,
-                hash,
-                attrs.raw,
-                attrs.content,
-                info.signature,
-            )?
+            let verify = |hash| {
+                verify_attributes(
+                    &cert.key,
+                    scheme,
+                    hash,
+                    attrs.raw,
+                    attrs.content,
+                    info.signature,
+                )
+            };
+            verify(hash)? || (hash != digest && verify(digest)?)
         }
     };
     if verified {
@@ -878,6 +911,31 @@ impl Rules {
     }
 }
 
+/// What one signature says for itself.
+struct Checked<'s> {
+    sig: &'s SigField,
+    /// As the signed revision has it, like the claims.
+    sub_filter: Option<Vec<u8>>,
+    claims: Claims,
+    out: Outcome,
+    integrity: Integrity,
+    coverage: Option<Coverage>,
+    rules: Rules,
+    /// Where the signed bytes end, if the revision there holds this
+    /// signature.
+    signed_to: Option<usize>,
+}
+
+impl Checked<'_> {
+    fn kind(&self) -> SignatureKind {
+        if self.sub_filter.as_deref() == Some(b"ETSI.RFC3161") {
+            SignatureKind::DocumentTimestamp
+        } else {
+            SignatureKind::Signature
+        }
+    }
+}
+
 struct Run<'a> {
     data: &'a [u8],
     doc: &'a Document,
@@ -911,91 +969,111 @@ fn signer(c: &Cert) -> Signer {
 }
 
 impl Run<'_> {
-    fn report(&mut self, sig: &SigField) -> Result<SignatureReport> {
-        let doc = self.doc;
-        let sub_filter = doc.get_key(&sig.dict, b"SubFilter")?.as_name();
-        let kind = if sub_filter == Some(b"ETSI.RFC3161") {
-            SignatureKind::DocumentTimestamp
-        } else {
-            SignatureKind::Signature
-        };
-        let claims = Claims {
-            name: text(doc, &sig.dict, b"Name"),
-            reason: text(doc, &sig.dict, b"Reason"),
-            location: text(doc, &sig.dict, b"Location"),
-            contact_info: text(doc, &sig.dict, b"ContactInfo"),
-            time: match doc.get_key(&sig.dict, b"M")? {
-                Object::String(s) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
-                _ => None,
-            },
-        };
-
-        let mut out = Outcome::default();
+    /// Everything about one signature but what came after it.
+    fn examine<'s>(&self, sig: &'s SigField) -> Result<Checked<'s>> {
         let mut coverage = None;
-        let mut revision = None;
-        let verdict = match byte_range(&sig.dict, self.data) {
+        let found = match byte_range(&sig.dict, self.data) {
             Err(f) => Err(f),
             Ok(range) => {
                 coverage = Some(Coverage {
                     whole_file: range.end == self.data.len(),
                     length: range.end as u64,
                 });
-                match self.signed_revision(sig, range)? {
-                    Err(f) => Err(f),
-                    Ok(r) => {
-                        let signed = match &r {
-                            Revision::Whole => doc,
-                            Revision::Prefix(d) => d,
-                        };
-                        let verdict = self.check(signed, sig, sub_filter, range, &mut out);
-                        revision = Some((r, range));
-                        verdict
-                    }
-                }
+                self.signed_revision(sig, range)?.map(|r| (r, range))
             }
         };
-        let integrity = Integrity::from(verdict);
-        let intact = integrity.status == IntegrityStatus::Intact;
+        // What the signer saw, so that no update rewrites what a reference
+        // in the signature dictionary says.
+        let signed = match &found {
+            Ok((Revision::Prefix(d), _)) => d,
+            _ => self.doc,
+        };
+        let sub_filter = signed
+            .get_key(&sig.dict, b"SubFilter")?
+            .as_name()
+            .map(<[u8]>::to_vec);
+        let claims = Claims {
+            name: text(signed, &sig.dict, b"Name"),
+            reason: text(signed, &sig.dict, b"Reason"),
+            location: text(signed, &sig.dict, b"Location"),
+            contact_info: text(signed, &sig.dict, b"ContactInfo"),
+            time: match signed.get_key(&sig.dict, b"M")? {
+                Object::String(s) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
+                _ => None,
+            },
+        };
+        let mut out = Outcome::default();
+        let (verdict, rules, signed_to) = match &found {
+            Err(f) => (Err(f.clone()), Rules::default(), None),
+            Ok((_, range)) => (
+                self.check(signed, sig, sub_filter.as_deref(), *range, &mut out),
+                rules(signed, sig)?,
+                Some(range.end),
+            ),
+        };
+        Ok(Checked {
+            sig,
+            sub_filter,
+            claims,
+            out,
+            integrity: Integrity::from(verdict),
+            coverage,
+            rules,
+            signed_to,
+        })
+    }
 
-        let mut certification = None;
+    fn report(&mut self, checked: Checked<'_>, intact: &Intact) -> Result<SignatureReport> {
+        let kind = checked.kind();
+        let Checked {
+            sig,
+            sub_filter,
+            claims,
+            mut out,
+            integrity,
+            coverage,
+            rules,
+            signed_to,
+        } = checked;
+        let is_intact = integrity.status == IntegrityStatus::Intact;
+
         let mut changes = Changes::of(ChangeKind::Unknown);
-        let mut permitted = None;
-        if let Some((revision, range)) = &revision {
-            let old = match revision {
-                Revision::Whole => doc,
-                Revision::Prefix(d) => d,
+        if let (Some(end), true) = (signed_to, is_intact) {
+            let appended = self.data.get(end..).unwrap_or(&[]);
+            changes = if appended.iter().all(|b| is_whitespace(*b)) {
+                Changes::of(ChangeKind::None)
+            } else {
+                let old = open(self.data.get(..end).unwrap_or(self.data), self.opts)?;
+                changes::compare(
+                    &old,
+                    self.doc,
+                    end,
+                    intact,
+                    &self.opts.limits,
+                    &mut self.budget,
+                )
             };
-            let rules = rules(old, sig)?;
-            certification = rules.certification;
-            if intact {
-                let appended = self.data.get(range.end..).unwrap_or(&[]);
-                changes = if appended.iter().all(|b| is_whitespace(*b)) {
-                    Changes::of(ChangeKind::None)
-                } else {
-                    changes::compare(old, doc, range.end, &mut self.budget)
-                };
-            }
-            permitted = rules.permitted(&changes);
         }
+        let permitted = rules.permitted(&changes);
 
         let timestamp = out.token.take().map(|(token, value)| {
             let mut t = Outcome::default();
             let integrity = Integrity::from(check_token(&token, &[&value], &mut t));
             let trust = self.trust(&t, &integrity, self.opts.at, true);
+            let sound = integrity.status == IntegrityStatus::Intact;
             Timestamp {
-                time: t.time,
+                time: t.time.filter(|_| sound),
                 integrity,
+                weak: t.weak,
                 trust,
                 signer: t.signer.as_ref().map(signer),
             }
         });
-        // A timestamp that is itself intact and trusted dates the signature.
+        // A timestamp that is itself intact, trusted and not weak dates the
+        // signature.
         let at = timestamp
             .as_ref()
-            .filter(|t| {
-                t.integrity.status == IntegrityStatus::Intact
-                    && t.trust.status == TrustStatus::Trusted
-            })
+            .filter(|t| t.trust.status == TrustStatus::Trusted && !t.weak)
             .and_then(|t| t.time)
             .or(self.opts.at);
         let document_timestamp = kind == SignatureKind::DocumentTimestamp;
@@ -1004,7 +1082,7 @@ impl Run<'_> {
         Ok(SignatureReport {
             field: sig.name.clone(),
             kind,
-            sub_filter: sub_filter.map(|s| String::from_utf8_lossy(s).into_owned()),
+            sub_filter: sub_filter.map(|s| String::from_utf8_lossy(&s).into_owned()),
             claims,
             integrity,
             weak: out.weak,
@@ -1016,11 +1094,11 @@ impl Run<'_> {
                 permitted,
                 fields: changes.fields,
             },
-            certification,
+            certification: rules.certification.filter(|_| is_intact),
             signer: out.signer.as_ref().map(signer),
             trust,
             timestamp,
-            timestamp_time: out.time.filter(|_| document_timestamp),
+            timestamp_time: out.time.filter(|_| document_timestamp && is_intact),
         })
     }
 
@@ -1091,6 +1169,9 @@ impl Run<'_> {
                 keep_token(&signed, out)?;
                 if signed.content.is_some() {
                     return Err(Fail::malformed("the CMS is not detached"));
+                }
+                if arcs(signed.content_type)? != cms::DATA {
+                    return Err(Fail::malformed("the signed content type is not data"));
                 }
                 check_signer(&signed, &parts, out)
             }

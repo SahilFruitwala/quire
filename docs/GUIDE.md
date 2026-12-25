@@ -510,8 +510,10 @@ const reports = verifySignatures(bytes, {
 });
 
 for (const r of reports) {
+  // Your policy, not Quire's. Accept "signatures" too if a box that a later
+  // signer adds to a page is acceptable.
   const accepted = r.integrity.status === "intact" && !r.weak && r.trust.status === "trusted" &&
-    ["none", "signatures"].includes(r.laterChanges.kind); // your policy, not Quire's
+    r.laterChanges.kind === "none";
   console.log(r.field, r.signer?.commonName, accepted);
 }
 ```
@@ -523,25 +525,26 @@ One report per signed field, in field order; an unsigned file gives `[]`.
 | `integrity.status` | `intact`, `altered`, `malformed` or `unsupported` |
 | `trust.status` | `trusted`, `untrusted` (`reason` says why) or `not-checked` (no roots, or not intact) |
 | `coverage.wholeFile` | whether the signed bytes reach the end of the file |
-| `laterChanges` | what updates after the signed bytes did (below), the `fields` they filled or added, and whether the signature's own rules permit it (`permitted`) |
-| `signer`, `timestamp` | the certificate, and the signature timestamp if there is one |
+| `laterChanges` | what updates after the signed bytes did (below), the `fields` they filled, repainted or added, and whether the signature's own rules permit it (`permitted`) |
+| `signer`, `timestamp` | the certificate, and the signature timestamp if there is one, with its own `weak` |
 | `weak` | SHA-1, or an RSA key under 2048 bits |
 
 | `laterChanges.kind` | The greatest change after the signed bytes |
 |---|---|
 | `none` | nothing |
-| `signatures` | signatures, document timestamps, validation data |
+| `signatures` | intact signatures and document timestamps, validation data |
 | `form-filling` | form field values |
 | `annotations` | annotations |
-| `other` | anything else, page content included |
-| `unknown` | not compared: not intact, a revision needed repair, or a limit was reached |
+| `other` | anything else: page content, a signature field that is unsigned or not intact, a read-only field or push button |
+| `unknown` | not compared: not intact, reading the file or its updates took guesses, or a limit was reached |
 
 Know the limits:
 - A later signature may add a visible box anywhere on a page, over existing text too, and still counts as `signatures`.
 - A signature that an update removed isn't listed.
 - A tagged file that another tool signs twice can read `other`.
 - `claims` (name, reason, location, time) are what the signer wrote, unverified.
-- A document timestamp doesn't extend trust to earlier signatures. A signature timestamp that is intact and trusted does set the time its own signer's certificate is checked at.
+- A document timestamp doesn't extend trust to earlier signatures. A signature timestamp that is intact, trusted and not weak does set the time its own signer's certificate is checked at.
+- A certification that allows no changes (DocMDP P1) still permits validation data and document timestamps that can't be seen on a page.
 
 ### Metadata and outline
 

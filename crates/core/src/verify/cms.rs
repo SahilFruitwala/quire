@@ -9,6 +9,7 @@ use crate::der::{self, Tlv};
 /// Certificates taken from one blob.
 const MAX_CERTS: usize = 64;
 
+pub(crate) const DATA: &[u64] = &[1, 2, 840, 113549, 1, 7, 1];
 pub(crate) const TST_INFO: &[u64] = &[1, 2, 840, 113549, 1, 9, 16, 1, 4];
 const SIGNED_DATA: &[u64] = &[1, 2, 840, 113549, 1, 7, 2];
 const CONTENT_TYPE: &[u64] = &[1, 2, 840, 113549, 1, 9, 3];

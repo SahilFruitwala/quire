@@ -171,6 +171,7 @@ fn report(out: &mut String, r: &SignatureReport) {
         let mut t = Obj::open(o.key("timestamp"));
         t.opt_raw("time", v.time);
         integrity(t.key("integrity"), &v.integrity);
+        t.raw("weak", v.weak);
         trust(t.key("trust"), &v.trust);
         if let Some(s) = &v.signer {
             signer(t.key("signer"), s);

@@ -1056,3 +1056,922 @@ fn json() {
     assert!(certified.contains("\"certification\":{\"allows\":\"form-filling\"}"));
     assert_eq!(signatures_to_json(&[]), "[]");
 }
+
+// ---- what an update can't pass off as benign ----
+
+/// The last definition of object `num`, without `obj` and `endobj`.
+fn body_of(pdf: &[u8], num: u32) -> String {
+    let head = format!("\n{num} 0 obj");
+    let at = pdf
+        .windows(head.len())
+        .rposition(|w| w == head.as_bytes())
+        .unwrap()
+        + head.len();
+    let end = at + find(&pdf[at..], b"endobj").unwrap();
+    String::from_utf8(pdf[at..end].to_vec())
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// `base.pdf` with `objects` replaced or added.
+fn based(objects: &[(u32, &str)]) -> Vec<u8> {
+    let objects: Vec<(u32, Vec<u8>)> = objects
+        .iter()
+        .map(|(n, b)| (*n, b.as_bytes().to_vec()))
+        .collect();
+    append(&fixture("base"), &objects)
+}
+
+/// An update of `pdf` with one string object each.
+fn update(pdf: &[u8], objects: &[(u32, &str)]) -> Vec<u8> {
+    let objects: Vec<(u32, Vec<u8>)> = objects
+        .iter()
+        .map(|(n, b)| (*n, b.as_bytes().to_vec()))
+        .collect();
+    append(pdf, &objects)
+}
+
+const PAGE: &str =
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Annots [6 0 R 7 0 R]";
+
+fn form_xobject(resources: &str, text: &str) -> String {
+    let data = format!("BT /Helv 10 Tf 2 6 Td ({text}) Tj ET");
+    format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 180 20] {resources} /Length {} >>\nstream\n{data}\nendstream",
+        data.len()
+    )
+}
+
+/// A field's appearance that reaches what the page draws with makes those
+/// objects page content.
+#[test]
+fn resources_shared_with_an_appearance_are_page_content() {
+    let appearance = |res: &str| form_xobject(&format!("/Resources {res}"), "Alice");
+    let helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let courier = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
+    let body = form_xobject("", "Body");
+    let evil = form_xobject("", "Mallory");
+    // The page and the appearance share one /Resources dictionary, the
+    // page's own or inherited; and a resource may be named `P`.
+    for name in ["Body", "P", "Parent"] {
+        let resources = format!("<< /Font << /Helv 8 0 R >> /XObject << /{name} 21 0 R >> >>");
+        for inherited in [false, true] {
+            let (page, pages) = if inherited {
+                (
+                    format!("{PAGE} >>"),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources 20 0 R >>",
+                )
+            } else {
+                (
+                    format!("{PAGE} /Resources 20 0 R >>"),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                )
+            };
+            let signed = quire_sign(&based(&[
+                (2, pages),
+                (3, &page),
+                (9, &appearance("20 0 R")),
+                (20, &resources),
+                (21, &body),
+            ]));
+            let r = one(&update(&signed, &[(21, &evil)]));
+            assert_intact(&r);
+            assert_eq!(
+                r.later_changes.kind,
+                ChangeKind::Other,
+                "{name} {inherited}"
+            );
+        }
+    }
+    // Only the /Font subdictionary is shared.
+    let page = format!("{PAGE} /Resources << /Font 22 0 R >> >>");
+    let signed = quire_sign(&based(&[
+        (3, &page),
+        (9, &appearance("<< /Font 22 0 R >>")),
+        (22, "<< /F1 23 0 R /Helv 8 0 R >>"),
+        (23, helvetica),
+    ]));
+    let r = one(&update(&signed, &[(23, courier)]));
+    assert_eq!(r.later_changes.kind, ChangeKind::Other);
+}
+
+#[test]
+fn read_only_fields_and_push_buttons_are_not_filled() {
+    let widget = |extra: &str| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget {extra} /V (Alice) /F 4 /P 3 0 R /Rect [20 100 200 120] /DA (/Helv 10 Tf 0 g) /AP << /N 9 0 R >> >>"
+        )
+    };
+    let repaint = form_xobject("", "1000000");
+    let kind = |objects: &[(u32, &str)]| {
+        let signed = quire_sign(&based(objects));
+        let r = one(&update(&signed, &[(9, &repaint)]));
+        assert_intact(&r);
+        (r.later_changes.kind, r.later_changes.fields)
+    };
+    // Repainting alone names the field.
+    let plain = widget("/FT /Tx /T (Name)");
+    assert_eq!(
+        kind(&[(6, &plain)]),
+        (ChangeKind::FormFilling, vec!["Name".to_owned()])
+    );
+    for extra in ["/FT /Tx /T (Name) /Ff 1", "/FT /Btn /T (Name) /Ff 65536"] {
+        assert_eq!(kind(&[(6, &widget(extra))]).0, ChangeKind::Other, "{extra}");
+    }
+    // Both inherited.
+    for parent in ["/FT /Tx /Ff 1", "/FT /Btn /Ff 65536"] {
+        let parent = format!("<< /T (g) {parent} /Kids [6 0 R] >>");
+        let child = widget("/T (Name) /Parent 30 0 R");
+        let form =
+            "<< /Fields [30 0 R 7 0 R] /DR << /Font << /Helv 8 0 R >> >> /DA (/Helv 0 Tf 0 g) >>";
+        assert_eq!(
+            kind(&[(5, form), (6, &child), (30, &parent)]),
+            (ChangeKind::Other, vec!["g.Name".to_owned()])
+        );
+    }
+}
+
+/// `base.pdf` with a third, empty signature field.
+fn with_empty_field() -> Vec<u8> {
+    based(&[
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 8 0 R >> >> /Annots [6 0 R 7 0 R 30 0 R] >>",
+        ),
+        (
+            5,
+            "<< /Fields [6 0 R 7 0 R 30 0 R] /DR << /Font << /Helv 8 0 R >> >> /DA (/Helv 0 Tf 0 g) >>",
+        ),
+        (
+            30,
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Empty) /P 3 0 R /Rect [0 0 0 0] >>",
+        ),
+    ])
+}
+
+#[test]
+fn only_intact_signatures_count_as_signing() {
+    let signed = quire_sign(&with_empty_field());
+    // Really signed.
+    let o = SignOptions {
+        field: Some("Empty".into()),
+        ..sign_options("ec")
+    };
+    let all = verify(&quire_sign_with(&signed, &o));
+    let first = of(&all, "Signature1");
+    assert_eq!(first.later_changes.kind, ChangeKind::Signatures);
+    // A dictionary that signs nothing.
+    let widget = body_of(&signed, 30).replace("/FT /Sig", "/FT /Sig /V << /Type /Sig >>");
+    let all = verify(&update(&signed, &[(30, &widget)]));
+    assert_eq!(of(&all, "Signature1").later_changes.kind, ChangeKind::Other);
+
+    // A new signature field, unsigned or falsely signed, over the page.
+    for level in ["certified-p1", "certified-p2", "certified-p3", "rsa"] {
+        let pdf = fixture(level);
+        for value in ["", "/V << /Type /DocTimeStamp /SubFilter /ETSI.RFC3161 >>"] {
+            let annots = "/Annots [ 6 0 R 7 0 R 12 0 R 150 0 R ]";
+            let page = body_of(&pdf, 3);
+            let at = page.find("/Annots").unwrap();
+            let end = at + page[at..].find(']').unwrap() + 1;
+            let page = format!("{}{annots}{}", &page[..at], &page[end..]);
+            let form = body_of(&pdf, 5);
+            let at = form.find("/Fields").unwrap();
+            let end = at + form[at..].find(']').unwrap();
+            let form = format!("{} 150 0 R {}", &form[..end], &form[end..]);
+            let field = format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Extra) /P 3 0 R /Rect [0 0 300 200] {value} >>"
+            );
+            let all = verify(&update(&pdf, &[(3, &page), (5, &form), (150, &field)]));
+            let r = of(&all, "Sig1");
+            assert_eq!(r.later_changes.kind, ChangeKind::Other, "{level} {value}");
+            assert_ne!(r.later_changes.permitted, Some(true));
+        }
+    }
+}
+
+/// P1 lets a document timestamp in only if it can't be seen.
+#[test]
+fn p1_refuses_a_visible_document_timestamp() {
+    let ltv = fixture("certified-p1-ltv");
+    let widget = body_of(&ltv, 21);
+    assert!(widget.contains("/Rect [ 0 0 0 0 ]"), "{widget}");
+    for (rect, permitted) in [
+        ("/Rect [ 0 0 0 200 ]", true),
+        ("/Rect [ 0 0 300 200 ]", false),
+        ("/Rect 5", false),
+    ] {
+        let moved = widget.replace("/Rect [ 0 0 0 0 ]", rect);
+        let all = verify(&update(&ltv, &[(21, &moved)]));
+        assert_intact(of(&all, "DocTime"));
+        let r = of(&all, "Sig1");
+        assert_eq!(r.later_changes.kind, ChangeKind::Signatures, "{rect}");
+        assert_eq!(r.later_changes.permitted, Some(permitted), "{rect}");
+    }
+}
+
+#[test]
+fn a_form_may_gain_a_default_appearance() {
+    let form = "<< /Fields [6 0 R 7 0 R] /DR << /Font << /Helv 8 0 R >> >> >>";
+    let signed = quire_sign(&based(&[(5, form)]));
+    let now = body_of(&signed, 5);
+    let at = now.rfind(">>").unwrap();
+    let with = |da: &str| format!("{} /DA ({da}) >>", &now[..at]);
+    let added = update(&signed, &[(5, &with("/Helv 0 Tf 0 g"))]);
+    assert_eq!(one(&added).later_changes.kind, ChangeKind::Signatures);
+    // Changing one there was is something else.
+    let signed = fixture("rsa");
+    let changed = body_of(&signed, 5).replace("0 g)", "1 g)");
+    let r = one(&update(&signed, &[(5, &changed)]));
+    assert_eq!(r.later_changes.kind, ChangeKind::Other);
+}
+
+/// A hybrid update: object 4 is replaced, listed only by the `/XRefStm`.
+fn hybrid(pdf: &[u8], with_type: bool) -> Vec<u8> {
+    let mut out = pdf.to_vec();
+    let off = out.len();
+    out.extend_from_slice(b"4 0 obj\n");
+    out.extend_from_slice(&stream(REPLACED));
+    out.extend_from_slice(b"\nendobj\n");
+    let stm = out.len();
+    let kind = if with_type { "/Type /XRef " } else { "" };
+    out.extend_from_slice(
+        format!("198 0 obj\n<< {kind}/W [1 4 2] /Index [4 1] /Size 199 /Length 7 >>\nstream\n")
+            .as_bytes(),
+    );
+    out.push(1);
+    out.extend_from_slice(&u32::try_from(off).unwrap().to_be_bytes());
+    out.extend_from_slice(b"\0\0\nendstream\nendobj\n");
+    let at = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref\n0 0\ntrailer\n<< /Size 200 /Root 1 0 R /Prev {} /XRefStm {stm} >>\nstartxref\n{at}\n%%EOF\n",
+            startxref(pdf)
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// An update by cross-reference stream: `body` as object `num` in an object
+/// stream.
+fn append_compressed(pdf: &[u8], num: u32, body: &str) -> Vec<u8> {
+    let mut out = pdf.to_vec();
+    let header = format!("{num} 0 ");
+    let data = format!("{header}{body}");
+    let objects = out.len();
+    out.extend_from_slice(
+        format!(
+            "197 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+            header.len(),
+            data.len()
+        )
+        .as_bytes(),
+    );
+    let xref = out.len();
+    let mut rows = Vec::new();
+    for (kind, field) in [(2u8, 197), (1, objects), (1, xref)] {
+        rows.push(kind);
+        rows.extend_from_slice(&u32::try_from(field).unwrap().to_be_bytes());
+        rows.extend_from_slice(&[0, 0]);
+    }
+    out.extend_from_slice(
+        format!(
+            "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{num} 1 197 2] /Size 199 /Root 1 0 R /Prev {} /Length {} >>\nstream\n",
+            startxref(pdf),
+            rows.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
+#[test]
+fn guesses_in_an_update_make_it_unknown() {
+    let pdf = fixture("certified-p2");
+    let kind = |pdf: &[u8]| later(pdf).0;
+    // A hybrid update shows other objects to a reader without
+    // cross-reference streams.
+    assert_eq!(kind(&hybrid(&pdf, true)), ChangeKind::Unknown);
+    assert_eq!(kind(&hybrid(&pdf, false)), ChangeKind::Unknown);
+
+    // A key given twice, where readers may take either.
+    let page = body_of(&pdf, 3).replace("/Contents", "/Contents 90 0 R /Contents");
+    let dup = update(&pdf, &[(3, &page), (90, "null")]);
+    assert_eq!(kind(&dup), ChangeKind::Unknown);
+    // In an object nothing refers to, too.
+    let unused = update(&pdf, &[(150, "<< /A 1 /A 2 >>")]);
+    assert_eq!(kind(&unused), ChangeKind::Unknown);
+    assert_eq!(kind(&update(&pdf, &[(150, "[1")])), ChangeKind::Unknown);
+
+    // Through an object stream.
+    let widget = body_of(&pdf, 6);
+    let filled = widget.replace("(Alice)", "(Bob)");
+    assert_eq!(
+        kind(&append_compressed(&pdf, 6, &filled)),
+        ChangeKind::FormFilling
+    );
+    let twice = widget.replace("(Alice)", "(Bob) /V (Alice)");
+    assert_eq!(
+        kind(&append_compressed(&pdf, 6, &twice)),
+        ChangeKind::Unknown
+    );
+
+    // Two entries for the same bytes.
+    let mut shared = update(&pdf, &[(150, "null"), (151, "null")]);
+    let entry = |pdf: &[u8], num: u32| {
+        let head = format!("\n{num} 1\n");
+        let at = pdf
+            .windows(head.len())
+            .rposition(|w| w == head.as_bytes())
+            .unwrap();
+        at + head.len()
+    };
+    let (from, to) = (entry(&shared, 150), entry(&shared, 151));
+    shared.copy_within(from..from + 10, to);
+    assert_eq!(kind(&shared), ChangeKind::Unknown);
+}
+
+/// An update whose own cross-reference sections list an object twice.
+#[test]
+fn an_update_listing_an_object_twice_is_unknown() {
+    let pdf = fixture("certified-p2");
+    let good = find(&pdf, b"\n4 0 obj").unwrap() + 1;
+    let prev = startxref(&pdf);
+
+    // Two subsections of a classic table: one reader keeps the signed page
+    // content, another the new one.
+    let mut out = pdf.clone();
+    let off = out.len();
+    out.extend_from_slice(b"4 0 obj\n");
+    out.extend_from_slice(&stream(REPLACED));
+    out.extend_from_slice(b"\nendobj\n");
+    let at = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref\n4 1\n{good:010} 00000 n \n4 1\n{off:010} 00000 n \ntrailer\n<< /Size 200 /Root 1 0 R /Prev {prev} >>\nstartxref\n{at}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(later(&out), (ChangeKind::Unknown, Some(false)));
+    // Under a newer update too.
+    let under = update(&out, &[(150, "null")]);
+    assert_eq!(later(&under).0, ChangeKind::Unknown);
+
+    // Two ranges of an xref stream's `/Index`.
+    let stream_update = |index: &str, offsets: &[usize]| {
+        let mut out = pdf.clone();
+        let at = out.len();
+        let mut rows = Vec::new();
+        for &offset in offsets.iter().chain([&at]) {
+            rows.push(1);
+            rows.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+            rows.extend_from_slice(&[0, 0]);
+        }
+        out.extend_from_slice(
+            format!(
+                "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{index} 198 1] /Size 199 /Root 1 0 R /Prev {prev} /Length {} >>\nstream\n",
+                rows.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&rows);
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").as_bytes());
+        out
+    };
+    assert_eq!(later(&stream_update("4 1", &[good])).0, ChangeKind::None);
+    assert_eq!(
+        later(&stream_update("4 1 4 1", &[good, good])).0,
+        ChangeKind::Unknown
+    );
+}
+
+/// What the signed revision already had neither hides a new guess nor counts
+/// against an update.
+#[test]
+fn guesses_the_signed_revision_had_do_not_count() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 8 0 R >> >> /Annots [6 0 R 7 0 R] /X 1 /X 2 >>";
+    let signed = quire_sign(&based(&[(3, page)]));
+    assert_eq!(one(&signed).later_changes.kind, ChangeKind::None);
+    assert_eq!(
+        one(&filled(&signed)).later_changes.kind,
+        ChangeKind::FormFilling
+    );
+    // The same warning, on another object and on a replacement of that one.
+    let other = update(&signed, &[(150, "<< /A 1 /A 2 >>")]);
+    assert_eq!(one(&other).later_changes.kind, ChangeKind::Unknown);
+    let again = update(
+        &signed,
+        &[(3, &body_of(&signed, 3).replace("/X 2", "/X 3 /X 2"))],
+    );
+    assert_eq!(one(&again).later_changes.kind, ChangeKind::Unknown);
+}
+
+/// Lists and values that many share are read once: a budget far below
+/// pages times entries is enough.
+#[test]
+fn shared_lists_are_read_once() {
+    let (pages, entries) = (200, 500);
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 1000 + i)).collect();
+    let tree = format!(
+        "<< /Type /Pages /Kids [3 0 R {kids}] /Count {} >>",
+        pages + 1
+    );
+    let list = format!("[{}]", "31 0 R ".repeat(entries));
+    let names: String = (0..entries).map(|i| format!("/N{i} 8 0 R ")).collect();
+    let resources = format!("<< /Font << {names}>> >>");
+    let inherited = format!(
+        "<< /Type /Pages /Kids [3 0 R {kids}] /Count {} /Resources {resources} >>",
+        pages + 1
+    );
+    let value = format!(
+        "<< /FT /Ch /T (p) /V [{}] /Kids [{kids}] >>",
+        "(x) ".repeat(entries)
+    );
+    let form = "<< /Fields [6 0 R 7 0 R 30 0 R] /DA (/Helv 0 Tf 0 g) >>";
+    let options = VerifyOptions {
+        limits: quire_pdf::Limits {
+            max_objects: 20_000,
+            ..quire_pdf::Limits::default()
+        },
+        ..options()
+    };
+    let annot = "<< /Type /Annot /Subtype /Square /Rect [0 0 1 1] >>";
+    for (tree, page_key, field) in [
+        (&tree, "/Annots 30 0 R", false),
+        (&tree, "/Contents 30 0 R", false),
+        (&inherited, "", false),
+        (&tree, "", true),
+    ] {
+        let mut objects: Vec<(u32, Vec<u8>)> = vec![
+            (2, tree.clone().into_bytes()),
+            (31, annot.as_bytes().to_vec()),
+        ];
+        if field {
+            objects.push((5, form.as_bytes().to_vec()));
+            objects.push((30, value.clone().into_bytes()));
+        } else {
+            objects.push((30, list.clone().into_bytes()));
+        }
+        for i in 0..pages {
+            let body = if field {
+                format!("<< /Type /Page /Parent 2 0 R /T (k{i}) >>")
+            } else {
+                format!("<< /Type /Page /Parent 2 0 R {page_key} >>")
+            };
+            objects.push((1000 + i as u32, body.into_bytes()));
+        }
+        // Past the numbers above.
+        let mut base = append(&fixture("base"), &objects);
+        let at = base.windows(9).rposition(|w| w == b"/Size 200").unwrap();
+        base[at..at + 9].copy_from_slice(b"/Size 999");
+        let signed = quire_sign(&base);
+        let changed = update(&signed, &[(150, "null")]);
+        let all = verify_signatures(&changed, &options).unwrap();
+        assert_eq!(
+            all[0].later_changes.kind,
+            ChangeKind::None,
+            "{page_key} {field}"
+        );
+    }
+    // Entries read do count: one list longer than the budget stops it.
+    let long = format!("[{}]", "31 0 R ".repeat(30_000));
+    let signed = quire_sign(&based(&[
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots 30 0 R >>",
+        ),
+        (30, &long),
+        (31, annot),
+    ]));
+    let all = verify_signatures(&update(&signed, &[(150, "null")]), &options).unwrap();
+    assert_eq!(all[0].later_changes.kind, ChangeKind::Unknown);
+}
+
+// ---- CMS put together here ----
+
+/// The DER inside a PEM file of the test PKI.
+fn pem_der(name: &str) -> Vec<u8> {
+    let pem = String::from_utf8(corpus(name)).unwrap();
+    let text: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in text.bytes().take_while(|c| *c != b'=') {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        acc = (acc << 6) | A.iter().position(|a| *a == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let content = parts.concat();
+    let mut out = vec![tag];
+    if content.len() < 0x80 {
+        out.push(content.len() as u8);
+    } else {
+        let len = content.len().to_be_bytes();
+        let skip = len.iter().take_while(|b| **b == 0).count();
+        out.push(0x80 | (len.len() - skip) as u8);
+        out.extend_from_slice(&len[skip..]);
+    }
+    out.extend(content);
+    out
+}
+
+/// The content of the element `raw`.
+fn content(raw: &[u8]) -> &[u8] {
+    match raw[1] {
+        n @ 0x81.. => &raw[2 + usize::from(n & 0x7f)..],
+        _ => &raw[2..],
+    }
+}
+
+/// The elements inside `raw`, each as encoded.
+fn children(raw: &[u8]) -> Vec<&[u8]> {
+    let mut rest = content(raw);
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let len = match rest[1] {
+            n @ 0x81.. => {
+                let digits = usize::from(n & 0x7f);
+                let len = rest[2..2 + digits]
+                    .iter()
+                    .fold(0, |a, b| (a << 8) | usize::from(*b));
+                2 + digits + len
+            }
+            n => 2 + usize::from(n),
+        };
+        out.push(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// `whole` with `part`, a slice of it, replaced by bytes of the same length.
+fn patched(whole: &[u8], part: &[u8], new: &[u8]) -> Vec<u8> {
+    let at = part.as_ptr() as usize - whole.as_ptr() as usize;
+    assert_eq!(part.len(), new.len());
+    let mut out = whole.to_vec();
+    out[at..at + new.len()].copy_from_slice(new);
+    out
+}
+
+/// The `SignerInfo`'s elements.
+fn signer_info(cms: &[u8]) -> Vec<&[u8]> {
+    let signed = children(children(children(cms)[1])[0]);
+    children(children(signed[signed.len() - 1])[0])
+}
+
+const SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const PKCS1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01];
+const PKCS7: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07];
+const PKCS9: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09];
+
+fn oid(arcs: &[u8], last: &[u8]) -> Vec<u8> {
+    tlv(6, &[arcs, last])
+}
+
+fn digest(hash: &[u8], data: &[u8]) -> Vec<u8> {
+    if hash == SHA1 {
+        use sha1::Digest as _;
+        sha1::Sha1::digest(data).to_vec()
+    } else {
+        Sha256::digest(data).to_vec()
+    }
+}
+
+/// An RSASSA-PKCS1-v1_5 signature of `data` by the test key `name`.
+fn rsa_sign(name: &str, hash: &[u8], data: &[u8]) -> Vec<u8> {
+    let der = pem_der(&format!("sign/{name}.key"));
+    let inner = content(children(&der)[2]).to_vec();
+    let parts: Vec<rsa::BoxedUint> = children(&inner)
+        .iter()
+        .map(|p| {
+            let n = content(p);
+            rsa::BoxedUint::from_be_slice_vartime(&n[usize::from(n[0] == 0)..])
+        })
+        .collect();
+    let [_, n, e, d, p, q, ..] = parts.as_slice() else {
+        panic!("not an RSA key");
+    };
+    let key = rsa::PrivateKey::from_components(
+        n.clone(),
+        e.clone(),
+        d.clone(),
+        vec![p.clone(), q.clone()],
+    )
+    .unwrap();
+    let algorithm = tlv(0x30, &[&tlv(6, &[hash]), &[5, 0]]);
+    let info = tlv(0x30, &[&algorithm, &tlv(4, &[&digest(hash, data)])]);
+    key.sign(rsa::Pkcs1v15Sign::new_unprefixed(), &info)
+        .unwrap()
+}
+
+/// An RFC 3161 token by the test key `name` over `data`, dated 2026-01-01.
+fn token(name: &str, imprint: &[u8], hash: &[u8], data: &[u8]) -> Vec<u8> {
+    let algorithm = |h: &[u8]| tlv(0x30, &[&tlv(6, &[h])]);
+    let tst = tlv(
+        0x30,
+        &[
+            &[2, 1, 1],
+            &tlv(6, &[&[0x2a, 0x03]]),
+            &tlv(
+                0x30,
+                &[&algorithm(imprint), &tlv(4, &[&digest(imprint, data)])],
+            ),
+            &[2, 1, 7],
+            &tlv(0x18, &[b"20260101000000Z"]),
+        ],
+    );
+    let tst_type = oid(PKCS9, &[0x10, 0x01, 0x04]);
+    let attribute =
+        |last: u8, value: &[u8]| tlv(0x30, &[&oid(PKCS9, &[last]), &tlv(0x31, &[value])]);
+    let attributes = [
+        attribute(3, &tst_type),
+        attribute(4, &tlv(4, &[&digest(hash, &tst)])),
+    ]
+    .concat();
+    let certificate = pem_der(&format!("sign/{name}.pem"));
+    // version, serialNumber, signature, issuer
+    let tbs = children(children(&certificate)[0]);
+    let signature = rsa_sign(name, hash, &tlv(0x31, &[&attributes]));
+    let signer = tlv(
+        0x30,
+        &[
+            &[2, 1, 1],
+            &tlv(0x30, &[tbs[3], tbs[1]]),
+            &algorithm(hash),
+            &tlv(0xa0, &[&attributes]),
+            &tlv(0x30, &[&oid(PKCS1, &[1]), &[5, 0]]),
+            &tlv(4, &[&signature]),
+        ],
+    );
+    let data = tlv(
+        0x30,
+        &[
+            &[2, 1, 3],
+            &tlv(0x31, &[&algorithm(hash)]),
+            &tlv(0x30, &[&tst_type, &tlv(0xa0, &[&tlv(4, &[&tst])])]),
+            &tlv(0xa0, &[&certificate]),
+            &tlv(0x31, &[&signer]),
+        ],
+    );
+    tlv(0x30, &[&oid(PKCS7, &[2]), &tlv(0xa0, &[&data])])
+}
+
+/// The signature timestamp of `timestamp.pdf` replaced by the one `make`
+/// gives for the signature value.
+fn restamped(make: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let pdf = fixture("timestamp");
+    let blob = cms(&pdf);
+    let outer = children(&blob);
+    let signed = children(children(outer[1])[0]);
+    let (info_set, signed) = signed.split_last().unwrap();
+    let info = children(children(info_set)[0]);
+    let (old, info) = info.split_last().unwrap();
+    assert_eq!(old[0], 0xa1);
+    let value = content(info.last().unwrap());
+    let attribute = tlv(
+        0x30,
+        &[
+            &oid(PKCS9, &[0x10, 0x02, 0x0e]),
+            &tlv(0x31, &[&make(value)]),
+        ],
+    );
+    let info = tlv(0x30, &[&info.concat(), &tlv(0xa1, &[&attribute])]);
+    let data = tlv(0x30, &[&signed.concat(), &tlv(0x31, &[&info])]);
+    let blob = tlv(0x30, &[outer[0], &tlv(0xa0, &[&data])]);
+    set_cms(&pdf, &blob)
+}
+
+#[test]
+fn a_weak_or_broken_timestamp_dates_nothing() {
+    const THEN: i64 = 1_767_225_600;
+    let report = |pdf: &[u8]| {
+        let r = one(pdf);
+        assert_intact(&r);
+        r
+    };
+    let r = report(&restamped(|v| token("tsa", SHA256, SHA256, v)));
+    let t = r.timestamp.unwrap();
+    assert_eq!(t.trust.status, TrustStatus::Trusted, "{t:#?}");
+    assert_eq!((t.weak, t.time), (false, Some(THEN)));
+    assert_eq!(r.trust.checked_at, Some(THEN));
+
+    for (imprint, hash) in [(SHA1, SHA256), (SHA256, SHA1)] {
+        let r = report(&restamped(|v| token("tsa", imprint, hash, v)));
+        assert!(!r.weak);
+        let t = r.timestamp.unwrap();
+        assert_eq!(t.integrity.status, IntegrityStatus::Intact, "{t:#?}");
+        assert!(t.weak);
+        assert_eq!(t.time, Some(THEN));
+        assert_eq!(r.trust.checked_at, Some(AT));
+    }
+    let r = report(&restamped(|_| token("tsa", SHA256, SHA256, b"other")));
+    let t = r.timestamp.unwrap();
+    assert_eq!(t.integrity.status, IntegrityStatus::Altered);
+    assert_eq!(t.time, None);
+    assert_eq!(r.trust.checked_at, Some(AT));
+
+    // A supplied root that signs a timestamp still has to be allowed to.
+    let pdf = restamped(|v| token("rsa", SHA256, SHA256, v));
+    let pinned = VerifyOptions {
+        roots: vec![corpus("sign/ca.pem"), corpus("sign/rsa.pem")],
+        ..options()
+    };
+    let r = verify_signatures(&pdf, &pinned).unwrap().remove(0);
+    let t = r.timestamp.unwrap();
+    assert_eq!(t.trust.status, TrustStatus::Untrusted);
+    assert!(t.trust.reason.unwrap().contains("timestamping"));
+    assert_eq!(r.trust.checked_at, Some(AT));
+}
+
+#[test]
+fn a_broken_signature_states_no_time_or_certification() {
+    let pdf = fixture("doc-timestamp");
+    let all = verify(&replace(&pdf, b"Original page", b"Originbl page"));
+    assert_eq!(of(&all, "DocTime").timestamp_time, None);
+    let pdf = fixture("certified-p2");
+    let r = one(&replace(&pdf, b"Original page", b"Originbl page"));
+    assert_status(&r, IntegrityStatus::Altered);
+    assert_eq!(r.certification, None);
+}
+
+/// Sign `objects` as `adbe.x509.rsa_sha1` with the test RSA key; object 5 is
+/// the signature, with `entries` in it.
+fn x509_signed(entries: &str, objects: &[(u32, &str)]) -> Vec<u8> {
+    const RANGE: usize = 48;
+    let hex = |d: &[u8]| -> String { d.iter().map(|b| format!("{b:02x}")).collect() };
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = std::collections::BTreeMap::new();
+    let fixed = [
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        ),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [4 0 R] >>",
+        ),
+        (
+            4,
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig1) /V 5 0 R /Rect [0 0 0 0] >>",
+        ),
+    ];
+    for &(num, body) in fixed.iter().chain(objects) {
+        offsets.insert(num, out.len());
+        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    offsets.insert(5, out.len());
+    let certificate = hex(&pem_der("sign/rsa.pem"));
+    out.extend_from_slice(
+        format!("5 0 obj\n<< /Type /Sig {entries} /Cert <{certificate}> /ByteRange ").as_bytes(),
+    );
+    let range = out.len();
+    out.extend_from_slice(&[b' '; RANGE]);
+    out.extend_from_slice(b" /Contents ");
+    let gap = out.len();
+    let width = 2 * 260;
+    out.extend_from_slice(format!("<{}>", "0".repeat(width)).as_bytes());
+    out.extend_from_slice(b" >>\nendobj\n");
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
+    for (num, offset) in &offsets {
+        out.extend_from_slice(format!("{num} 1\n{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size 20 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    let end = gap + width + 2;
+    let numbers = format!("[0 {gap} {end} {}]", out.len() - end);
+    out[range..range + numbers.len()].copy_from_slice(numbers.as_bytes());
+    let covered = [&out[..gap], &out[end..]].concat();
+    let value = hex(&tlv(4, &[&rsa_sign("rsa", SHA256, &covered)]));
+    out[gap + 1..gap + 1 + value.len()].copy_from_slice(value.as_bytes());
+    out
+}
+
+/// Indirect claims and `/SubFilter` are what the signer saw.
+#[test]
+fn an_update_cannot_change_what_the_signature_says() {
+    let pdf = x509_signed(
+        "/SubFilter 6 0 R /Reason 7 0 R",
+        &[(6, "/adbe.x509.rsa_sha1"), (7, "(Approved)")],
+    );
+    assert_intact(&one(&pdf));
+    let changed = update(&pdf, &[(6, "/ETSI.RFC3161"), (7, "(Refused)")]);
+    let r = one(&changed);
+    assert_intact(&r);
+    assert_eq!(r.sub_filter.as_deref(), Some("adbe.x509.rsa_sha1"));
+    assert_eq!(r.kind, SignatureKind::Signature);
+    assert_eq!(r.claims.reason.as_deref(), Some("Approved"));
+    assert_eq!(r.later_changes.kind, ChangeKind::Other);
+}
+
+#[test]
+fn a_detached_signature_signs_data() {
+    let pdf = fixture("rsa");
+    let data = oid(PKCS7, &[1]);
+    let digested = oid(PKCS7, &[5]);
+    // In the content and in the signed attribute that must match it.
+    let mut other = cms(&pdf);
+    let mut found = 0;
+    while let Some(at) = find(&other, &data) {
+        other[at..at + digested.len()].copy_from_slice(&digested);
+        found += 1;
+    }
+    assert_eq!(found, 2);
+    let r = one(&set_cms(&pdf, &other));
+    assert_status(&r, IntegrityStatus::Malformed);
+    assert!(r.integrity.problem.unwrap().contains("is not data"));
+}
+
+/// Signers that name one hash and digest with another.
+#[test]
+fn pkcs1_may_name_another_hash() {
+    let pdf = fixture("rsa");
+    let der = cms(&pdf);
+    let info = signer_info(&der);
+    let [.., attributes, algorithm, value] = info.as_slice() else {
+        panic!("unexpected SignerInfo");
+    };
+    let set = tlv(0x31, &[content(attributes)]);
+    let resigned = |named: u8, hash: &[u8]| {
+        let mut other = algorithm.to_vec();
+        let at = find(&other, PKCS1).unwrap() + PKCS1.len();
+        other[at] = named;
+        let blob = patched(&der, algorithm, &other);
+        let signature = rsa_sign("rsa", hash, &set);
+        assert_eq!(content(value).len(), signature.len());
+        let old = content(signer_info(&blob).pop().unwrap());
+        set_cms(&pdf, &patched(&blob, old, &signature))
+    };
+    const SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+    // sha1WithRSA over a SHA-256 digest, with either DigestInfo.
+    for hash in [SHA1, SHA256] {
+        let r = one(&resigned(5, hash));
+        assert_intact(&r);
+        assert_eq!(r.digest_algorithm, Some("SHA-256"));
+        assert!(r.weak);
+    }
+    // sha384WithRSA, signed with the digest algorithm.
+    let r = one(&resigned(12, SHA256));
+    assert_intact(&r);
+    assert!(!r.weak);
+    // A DigestInfo with neither.
+    assert_status(&one(&resigned(5, SHA512)), IntegrityStatus::Altered);
+
+    // ECDSA and PSS must agree: name SHA-384 where the digest is SHA-256.
+    for (name, from, to) in [
+        (
+            "p256",
+            &[0x3d, 0x04, 0x03, 2][..],
+            &[0x3d, 0x04, 0x03, 3][..],
+        ),
+        (
+            "pss",
+            SHA256,
+            &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02],
+        ),
+    ] {
+        let pdf = fixture(name);
+        let der = cms(&pdf);
+        let info = signer_info(&der);
+        let algorithm = info[info.len() - 2];
+        let mut other = algorithm.to_vec();
+        while let Some(at) = find(&other, from) {
+            other[at..at + to.len()].copy_from_slice(to);
+        }
+        let r = one(&set_cms(&pdf, &patched(&der, algorithm, &other)));
+        assert_status(&r, IntegrityStatus::Malformed);
+        assert!(r.integrity.problem.unwrap().contains("disagree"), "{name}");
+    }
+}
+
+/// The same leniency needs signed attributes.
+#[test]
+fn a_mismatch_without_signed_attributes_is_malformed() {
+    let pdf = fixture("rsa");
+    let der = cms(&pdf);
+    let outer = children(&der);
+    let signed = children(children(outer[1])[0]);
+    let info = signer_info(&der);
+    // version, sid, digestAlgorithm, then no attributes.
+    let sha1_rsa = tlv(0x30, &[&oid(PKCS1, &[5]), &[5, 0]]);
+    let signature = tlv(4, &[&[0; 256]]);
+    let info = tlv(0x30, &[info[0], info[1], info[2], &sha1_rsa, &signature]);
+    let kept = signed[..signed.len() - 1].concat();
+    let data = tlv(0x30, &[&kept, &tlv(0x31, &[&info])]);
+    let blob = tlv(0x30, &[outer[0], &tlv(0xa0, &[&data])]);
+    let r = one(&set_cms(&pdf, &blob));
+    assert_status(&r, IntegrityStatus::Malformed);
+    assert!(r.integrity.problem.unwrap().contains("disagree"));
+}

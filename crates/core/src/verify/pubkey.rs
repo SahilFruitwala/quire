@@ -80,8 +80,8 @@ pub(crate) enum Scheme {
 }
 
 /// The scheme and digest of a `signatureAlgorithm`. `digest` is the
-/// SignerInfo's: `rsaEncryption` takes it, every other algorithm must agree
-/// with it.
+/// SignerInfo's, which `rsaEncryption` takes; whether another algorithm may
+/// differ from it is the caller's to say.
 pub(crate) fn signature_algorithm(
     alg: &Tlv<'_>,
     digest: Option<Hash>,
@@ -106,11 +106,6 @@ pub(crate) fn signature_algorithm(
         }
         _ => return Err(Fail::unsupported("unknown signature algorithm")),
     };
-    if digest.is_some_and(|d| d != found.1) {
-        return Err(Fail::malformed(
-            "the digest and signature algorithms disagree",
-        ));
-    }
     Ok(found)
 }
 

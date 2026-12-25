@@ -330,20 +330,25 @@ pub(crate) fn check_path(
     at: i64,
     tsa: bool,
 ) -> Result<(), String> {
-    // The caller trusts this very certificate.
+    let why = |m: &str| Err(format!("the certificate \"{}\" {m}", leaf.label()));
+    let not_tsa = tsa && !leaf.time_stamping;
+    // The caller trusts this very certificate, though not to say the time
+    // unless it may.
     if roots.iter().any(|r| r.der == leaf.der) {
+        if not_tsa {
+            return why("is not a timestamping certificate");
+        }
         return leaf.valid_at(at);
     }
     leaf.valid_at(at)?;
     leaf.check_extensions()?;
-    let why = |m: &str| Err(format!("the certificate \"{}\" {m}", leaf.label()));
     if leaf
         .key_usage
         .is_some_and(|u| u & (KU_DIGITAL_SIGNATURE | KU_NON_REPUDIATION) == 0)
     {
         return why("may not be used for signatures");
     }
-    if tsa && !leaf.time_stamping {
+    if not_tsa {
         return why("is not a timestamping certificate");
     }
     let mut search = Search {

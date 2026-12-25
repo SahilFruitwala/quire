@@ -13,7 +13,8 @@ export interface VerifyOptions {
   intermediates?: Certificate | Certificate[];
   /**
    * When the certificates must be valid. Default: now. A signature timestamp
-   * that is itself intact and trusted takes its place for the signer.
+   * that is itself intact, trusted and not weak takes its place for the
+   * signer.
    */
   at?: Date;
 }
@@ -81,7 +82,10 @@ export interface SignatureReport {
   kind: "signature" | "document-timestamp";
   /** The signature dictionary's `/SubFilter`. */
   subFilter?: string;
-  /** What the signature dictionary says about itself. None of it is verified. */
+  /**
+   * What the signature dictionary says about itself, as the signed revision
+   * has it. None of it is verified.
+   */
   claims: {
     name?: string;
     reason?: string;
@@ -91,7 +95,10 @@ export interface SignatureReport {
     time?: string;
   };
   integrity: Integrity;
-  /** SHA-1 as a digest of the document or the attributes, or an RSA key under 2048 bits. */
+  /**
+   * SHA-1 as a digest of the document or the attributes, or an RSA key under
+   * 2048 bits. A signature timestamp has its own `timestamp.weak`.
+   */
   weak: boolean;
   digestAlgorithm?: "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
   signatureAlgorithm?: "RSA-PKCS1-v1_5" | "RSA-PSS" | "ECDSA-P256" | "ECDSA-P384" | "ECDSA-P521";
@@ -105,34 +112,44 @@ export interface SignatureReport {
   /** What updates after the signed bytes did to the document. */
   laterChanges: {
     /**
-     * The greatest kind of change: `"none"`; `"signatures"` (signatures,
-     * document timestamps and validation data); `"form-filling"`;
-     * `"annotations"`; `"other"` (anything no rule explains, page content
-     * included); `"unknown"` (not compared: the signature isn't intact, a
-     * revision needed repair or a limit was reached).
+     * The greatest kind of change: `"none"`; `"signatures"` (intact
+     * signatures and document timestamps, and validation data);
+     * `"form-filling"`; `"annotations"`; `"other"` (anything no rule explains:
+     * page content, a signature field that is unsigned or not intact, a
+     * read-only field or push button); `"unknown"` (not compared: the
+     * signature isn't intact, reading the file or its updates took guesses,
+     * or a limit was reached).
      */
     kind: "none" | "signatures" | "form-filling" | "annotations" | "other" | "unknown";
     /** Whether the certification (DocMDP) and field lock (FieldMDP) rules allow them; absent without such rules. */
     permitted?: boolean;
-    /** Fields whose value changed or that were added. */
+    /** Fields whose value or appearance changed or that were added. */
     fields: string[];
   };
-  /** Set when this signature certifies the document (DocMDP): what it allows afterwards. */
+  /**
+   * Set when this signature is intact and certifies the document (DocMDP):
+   * what it allows afterwards.
+   */
   certification?: { allows: "nothing" | "form-filling" | "annotations" };
   /** Absent when no signer certificate could be read. */
   signer?: Signer;
   trust: Trust;
   /** The signature timestamp; absent for a document timestamp. */
   timestamp?: {
-    /** The time the token states; absent when the token is unreadable. */
+    /** The time the token states; absent unless the token is intact. */
     time?: Date;
     integrity: Integrity;
+    /**
+     * SHA-1 as the imprint or a digest, or an RSA key under 2048 bits. Such a
+     * timestamp doesn't set when the signer's certificate is checked.
+     */
+    weak: boolean;
     trust: Trust;
     signer?: Signer;
   };
   /**
-   * A document timestamp's time. It does not extend trust to earlier
-   * signatures.
+   * A document timestamp's time; absent unless it is intact. It does not
+   * extend trust to earlier signatures.
    */
   timestampTime?: Date;
 }

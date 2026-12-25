@@ -11,11 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::ChangeKind;
+use super::{ChangeKind, appended};
 use crate::document::Document;
-use crate::error::{Result, WarningCode};
+use crate::error::Result;
 use crate::fill::decode_text;
+use crate::limits::Limits;
 use crate::object::{Dict, ObjId, Object};
+use crate::pagetree::PageTree;
 use crate::xref::XrefEntry;
 
 /// Field nodes read from one form, and `/Kids` entries under them.
@@ -24,6 +26,9 @@ const MAX_NODES: usize = 100_000;
 const MAX_NAME: usize = 1024;
 /// Annotations written in place (not by reference) compared on one page.
 const MAX_DIRECT: usize = 1000;
+/// `/Ff` bits: read-only, and a button that is a push button.
+const FF_READ_ONLY: i64 = 1;
+const FF_PUSH_BUTTON: i64 = 1 << 16;
 
 static NULL: Object = Object::Null;
 
@@ -48,13 +53,28 @@ impl Changes {
     }
 }
 
+/// The fields of the whole file whose own signature is intact, by number;
+/// `true` for a document timestamp.
+pub(super) type Intact = BTreeMap<u32, bool>;
+
 /// Compare `old` (the first `end` bytes) with `new`. `budget` is the number
 /// of object visits left for the whole report.
-pub(super) fn compare(old: &Document, new: &Document, end: usize, budget: &mut u64) -> Changes {
+pub(super) fn compare(
+    old: &Document,
+    new: &Document,
+    end: usize,
+    intact: &Intact,
+    limits: &Limits,
+    budget: &mut u64,
+) -> Changes {
     if old.xref().reconstructed || new.xref().reconstructed {
         return Changes::of(ChangeKind::Unknown);
     }
     let _old_op = old.operation();
+    // First: it also keeps what follows off objects that share their bytes.
+    if !matches!(appended::doubtful(old, new, end, limits, budget), Ok(false)) {
+        return Changes::of(ChangeKind::Unknown);
+    }
     let mut cmp = Cmp {
         old,
         new,
@@ -62,29 +82,18 @@ pub(super) fn compare(old: &Document, new: &Document, end: usize, budget: &mut u
         out: Changes::of(ChangeKind::None),
         old_form: Form::default(),
         new_form: Form::default(),
+        intact: intact.clone(),
         changed: BTreeSet::new(),
         referrers: BTreeMap::new(),
         roles: BTreeMap::new(),
         drawn: BTreeSet::new(),
+        repainted: BTreeSet::new(),
+        owners_seen: BTreeSet::new(),
     };
     match cmp.run(end) {
-        Ok(true) if !doubtful(old, new) => cmp.out,
+        Ok(true) => cmp.out,
         _ => Changes::of(ChangeKind::Unknown),
     }
-}
-
-/// Whether reading the later revision needed guesses the signed one didn't.
-fn doubtful(old: &Document, new: &Document) -> bool {
-    let (old, new) = (old.warning_counts(), new.warning_counts());
-    new.iter().any(|(code, n)| match code {
-        WarningCode::UnreadableObject | WarningCode::XrefReconstructed => true,
-        WarningCode::DuplicateKey
-        | WarningCode::GenerationMismatch
-        | WarningCode::UnterminatedDict
-        | WarningCode::UnterminatedArray
-        | WarningCode::UnterminatedString => old.get(code).copied().unwrap_or(0) < *n,
-        _ => false,
-    })
 }
 
 /// Whose appearance or value an object is, which decides what changing it
@@ -139,6 +148,8 @@ struct Node {
     name: Rc<str>,
     sig: bool,
     signed: bool,
+    /// Read-only or a push button: nothing about it is a user's to fill in.
+    frozen: bool,
     /// `/V` as written, inherited.
     value: Rc<Object>,
     kids: Vec<ObjId>,
@@ -147,6 +158,40 @@ struct Node {
 #[derive(Default)]
 struct Form {
     nodes: BTreeMap<u32, Node>,
+}
+
+/// What a field node takes from its parents.
+#[derive(Clone)]
+struct Inherited {
+    name: Rc<str>,
+    sig: bool,
+    button: bool,
+    flags: i64,
+    value: Rc<Object>,
+}
+
+/// Whether the widget `num` can't be seen: it has no rectangle, or one
+/// without area.
+fn unseen(doc: &Document, num: u32) -> Result<bool> {
+    let id = ObjId::new(num, doc.generation(num).unwrap_or(0));
+    let Some(d) = doc.get(id)?.as_dict() else {
+        return Ok(true);
+    };
+    let rect = match doc.get_key(d, b"Rect")? {
+        Object::Null => return Ok(true),
+        Object::Array(a) if a.len() == 4 => a,
+        _ => return Ok(false),
+    };
+    let mut at = [0.0f64; 4];
+    for (to, from) in at.iter_mut().zip(rect) {
+        *to = match doc.resolve(from)? {
+            Object::Integer(i) => *i as f64,
+            Object::Real(r) => *r,
+            _ => return Ok(false),
+        };
+    }
+    let [x0, y0, x1, y1] = at;
+    Ok(x0 == x1 || y0 == y1)
 }
 
 /// Values structurally equal: references equal the same reference, streams
@@ -192,7 +237,7 @@ fn differing<'a>(od: &Document, a: &'a Dict, nd: &Document, b: &'a Dict) -> Vec<
 }
 
 /// Call `f` for every reference written in `obj`.
-fn refs(obj: &Object, f: &mut impl FnMut(ObjId)) {
+pub(super) fn refs(obj: &Object, f: &mut impl FnMut(ObjId)) {
     match obj {
         Object::Ref(id) => f(*id),
         Object::Array(a) => a.iter().for_each(|o| refs(o, f)),
@@ -211,11 +256,17 @@ fn sub_dict(doc: &Document, d: &Dict, key: &[u8]) -> Result<Dict> {
     Ok(doc.get_key(d, key)?.as_dict().cloned().unwrap_or_default())
 }
 
-fn array(doc: &Document, obj: &Object) -> Result<Vec<Object>> {
+/// The array `obj` is or refers to, or none. Borrowed: pages share these.
+fn array<'a>(doc: &'a Document, obj: &'a Object) -> Result<&'a [Object]> {
     Ok(match doc.resolve(obj)? {
-        Object::Array(a) => a.clone(),
-        _ => Vec::new(),
+        Object::Array(a) => a,
+        _ => &[],
     })
+}
+
+/// A dictionary's entries, to look up many without scanning for each.
+fn by_key(d: &Dict) -> BTreeMap<&[u8], &Object> {
+    d.iter().map(|(k, v)| (k.as_bytes(), v)).collect()
 }
 
 fn is_name(doc: &Document, d: &Dict, key: &[u8], name: &[u8]) -> Result<bool> {
@@ -229,6 +280,9 @@ struct Cmp<'a> {
     out: Changes,
     old_form: Form,
     new_form: Form,
+    /// Intact signature fields and their widgets; `true` for a document
+    /// timestamp's.
+    intact: Intact,
     /// Numbers of the signed revision whose value differs now.
     changed: BTreeSet<u32>,
     /// Who refers to each number in the signed revision; 0 is the trailer.
@@ -236,6 +290,10 @@ struct Cmp<'a> {
     roles: BTreeMap<u32, BTreeSet<Role>>,
     /// What pages of the signed revision draw with, whatever else it is.
     drawn: BTreeSet<u32>,
+    /// Names of fields whose appearance changed.
+    repainted: BTreeSet<String>,
+    /// Numbers [`Cmp::touch_owners`] has walked, for appearances or values.
+    owners_seen: BTreeSet<(u32, bool)>,
 }
 
 impl Cmp<'_> {
@@ -245,8 +303,14 @@ impl Cmp<'_> {
 
     /// Count one object visit; false when the budget is spent.
     fn spend(&mut self) -> bool {
-        let left = *self.budget > 0;
-        *self.budget = self.budget.saturating_sub(1);
+        self.charge(1)
+    }
+
+    /// Count `n` visits or array entries; false when the budget is spent.
+    fn charge(&mut self, n: usize) -> bool {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        let left = *self.budget >= n;
+        *self.budget = self.budget.saturating_sub(n);
         left
     }
 
@@ -262,11 +326,12 @@ impl Cmp<'_> {
         };
         self.old_form = before;
         self.new_form = after;
-        if !self.assign_roles()? {
+        if !self.spread_intact() || !self.assign_roles()? {
             return Ok(false);
         }
-        self.catalog()?;
-        self.annotations()?;
+        if !self.catalog()? || !self.annotations()? {
+            return Ok(false);
+        }
         self.signatures_added()?;
         let changed: Vec<u32> = self.changed.iter().copied().collect();
         for num in changed {
@@ -364,12 +429,18 @@ impl Cmp<'_> {
         let old = self.old;
         let defined =
             |doc: &Document, num: u32| !matches!(doc.xref().get(num), None | Some(XrefEntry::Free));
+        let new = self.new;
         let mut dangling = BTreeSet::new();
+        // A reference that meant what it said, and names another
+        // generation's object now.
+        let mut renamed = false;
         let mut add = |referrers: &mut BTreeMap<u32, BTreeSet<u32>>, from: u32, to: ObjId| {
             referrers.entry(to.num).or_default().insert(from);
             if !defined(old, to.num) {
                 dangling.insert(to.num);
             }
+            renamed |= new.generation(to.num).is_some_and(|g| g != to.generation)
+                && old.generation(to.num).is_none_or(|g| g == to.generation);
         };
         let trailer = old.trailer();
         for (_, value) in trailer.iter() {
@@ -386,6 +457,9 @@ impl Cmp<'_> {
             }
             refs(obj, &mut |to| add(&mut self.referrers, id.num, to));
         }
+        if renamed {
+            return Ok(false);
+        }
         for num in dangling {
             if defined(self.new, num) && *self.new.get(ObjId::new(num, 0))? != Object::Null {
                 self.note(ChangeKind::Other);
@@ -400,15 +474,25 @@ impl Cmp<'_> {
         let mut form = Form::default();
         let acro = sub_dict(doc, doc.catalog()?, b"AcroForm")?;
         let top = array(doc, entry(&acro, b"Fields"))?;
-        let none = (Rc::<str>::from(""), Rc::new(Object::Null));
-        let mut stack: Vec<(ObjId, Rc<str>, bool, Rc<Object>)> = top
+        if !self.charge(top.len()) {
+            return Ok(None);
+        }
+        // What a node inherits: name, /FT, /Ff and /V.
+        let root = Inherited {
+            name: Rc::from(""),
+            sig: false,
+            button: false,
+            flags: 0,
+            value: Rc::new(Object::Null),
+        };
+        let mut stack: Vec<(ObjId, Inherited)> = top
             .iter()
             .rev()
             .filter_map(Object::as_ref_id)
-            .map(|id| (id, none.0.clone(), false, none.1.clone()))
+            .map(|id| (id, root.clone()))
             .collect();
         let mut entries = 0usize;
-        while let Some((id, prefix, sig, value)) = stack.pop() {
+        while let Some((id, from)) = stack.pop() {
             if form.nodes.contains_key(&id.num) {
                 continue;
             }
@@ -420,45 +504,72 @@ impl Cmp<'_> {
             };
             let name: Rc<str> = match doc.get_key(d, b"T")? {
                 Object::String(t) if t.bytes.len() > MAX_NAME => return Ok(None),
-                Object::String(t) if prefix.is_empty() => decode_text(&t.bytes).into(),
-                Object::String(t) => format!("{prefix}.{}", decode_text(&t.bytes)).into(),
-                _ => prefix,
+                Object::String(t) if from.name.is_empty() => decode_text(&t.bytes).into(),
+                Object::String(t) => format!("{}.{}", from.name, decode_text(&t.bytes)).into(),
+                _ => from.name,
             };
             if name.len() > MAX_NAME {
                 return Ok(None);
             }
-            let sig = match doc.get_key(d, b"FT")? {
-                Object::Name(n) => n.as_bytes() == b"Sig",
-                _ => sig,
+            let (sig, button) = match doc.get_key(d, b"FT")? {
+                Object::Name(n) => (n.as_bytes() == b"Sig", n.as_bytes() == b"Btn"),
+                _ => (from.sig, from.button),
             };
+            let flags = doc.get_key(d, b"Ff")?.as_integer().unwrap_or(from.flags);
             let value = match d.get(b"V") {
                 Some(v) if *v != Object::Null => Rc::new(v.clone()),
-                _ => value,
+                _ => from.value,
             };
             let mut kids = Vec::new();
             if let Object::Array(k) = doc.resolve(entry(d, b"Kids"))? {
                 entries = entries.saturating_add(k.len());
-                if entries > MAX_NODES {
+                if entries > MAX_NODES || !self.charge(k.len()) {
                     return Ok(None);
                 }
                 kids = k.iter().filter_map(Object::as_ref_id).collect();
             }
+            let down = Inherited {
+                name: name.clone(),
+                sig,
+                button,
+                flags,
+                value: value.clone(),
+            };
             for k in kids.iter().rev() {
-                stack.push((*k, name.clone(), sig, value.clone()));
+                stack.push((*k, down.clone()));
             }
             let signed = *doc.resolve(&value)? != Object::Null;
+            let frozen = flags & FF_READ_ONLY != 0 || (button && flags & FF_PUSH_BUTTON != 0);
             form.nodes.insert(
                 id.num,
                 Node {
                     name,
                     sig,
                     signed,
+                    frozen,
                     value,
                     kids,
                 },
             );
         }
         Ok(Some(form))
+    }
+
+    /// An intact field's widgets are intact with it.
+    fn spread_intact(&mut self) -> bool {
+        let mut stack: Vec<(u32, bool)> = self.intact.iter().map(|(n, t)| (*n, *t)).collect();
+        while let Some((num, timestamp)) = stack.pop() {
+            let Some(node) = self.new_form.nodes.get(&num) else {
+                continue;
+            };
+            for kid in &node.kids {
+                if let std::collections::btree_map::Entry::Vacant(e) = self.intact.entry(kid.num) {
+                    e.insert(timestamp);
+                    stack.push((kid.num, timestamp));
+                }
+            }
+        }
+        self.charge(self.intact.len())
     }
 
     fn role(&mut self, obj: &Object, role: Role) {
@@ -504,8 +615,13 @@ impl Cmp<'_> {
 
     fn owner(&self, num: u32) -> Owner {
         match self.old_form.nodes.get(&num) {
-            Some(n) if !n.sig => Owner::Form,
-            Some(n) if !n.signed && self.new_form.nodes.get(&num).is_some_and(|n| n.signed) => {
+            Some(n) if !n.sig && !n.frozen => Owner::Form,
+            Some(n)
+                if n.sig
+                    && !n.signed
+                    && self.intact.contains_key(&num)
+                    && self.new_form.nodes.get(&num).is_some_and(|n| n.signed) =>
+            {
                 Owner::Signing
             }
             _ => Owner::Sealed,
@@ -543,6 +659,8 @@ impl Cmp<'_> {
             return Ok(false);
         }
 
+        // Arrays and annotations that many refer to are read once.
+        let mut read = BTreeSet::new();
         let nodes: Vec<u32> = self.old_form.nodes.keys().copied().collect();
         for num in nodes {
             let id = ObjId::new(num, old.generation(num).unwrap_or(0));
@@ -562,6 +680,14 @@ impl Cmp<'_> {
                 }
                 self.role(v, Role::Value(owner));
                 if let Object::Array(items) = old.resolve(v)? {
+                    if v.as_ref_id()
+                        .is_some_and(|id| !read.insert((id.num, Some(owner))))
+                    {
+                        continue;
+                    }
+                    if !self.charge(items.len()) {
+                        return Ok(false);
+                    }
                     for item in items {
                         self.role(item, Role::Value(owner));
                     }
@@ -572,30 +698,28 @@ impl Cmp<'_> {
             }
         }
 
+        let mut listed = BTreeSet::new();
         for page in &pages.pages {
             let Some(d) = old.get(page.id)?.as_dict() else {
                 continue;
             };
-            for key in [&b"Contents"[..], b"Resources", b"Thumb", b"Group"] {
-                let v = entry(d, key);
-                refs(v, &mut |id| {
-                    self.drawn.insert(id.num);
-                });
-                if let Object::Array(items) = old.resolve(v)? {
-                    for item in items {
-                        refs(item, &mut |id| {
-                            self.drawn.insert(id.num);
-                        });
-                    }
-                }
-            }
             let annots = entry(d, b"Annots");
             self.role(annots, Role::Annots);
-            for a in array(old, annots)? {
+            if annots
+                .as_ref_id()
+                .is_some_and(|id| !read.insert((id.num, None)))
+            {
+                continue;
+            }
+            let annots = array(old, annots)?;
+            if !self.charge(annots.len()) {
+                return Ok(false);
+            }
+            for a in annots {
                 let Some(id) = a.as_ref_id() else {
                     continue;
                 };
-                if self.old_form.nodes.contains_key(&id.num) {
+                if self.old_form.nodes.contains_key(&id.num) || !listed.insert(id.num) {
                     continue;
                 }
                 let Some(ad) = old.get(id)?.as_dict() else {
@@ -606,17 +730,68 @@ impl Cmp<'_> {
                 } else {
                     (Role::Annot, Owner::Annot)
                 };
-                self.role(&a, role);
+                self.role(a, role);
                 if !self.role_tree(entry(ad, b"AP"), Role::Appearance(owner))? {
                     return Ok(false);
                 }
+            }
+        }
+        self.find_drawn(&pages)
+    }
+
+    /// Everything reachable from what pages draw with: contents, resources
+    /// (inherited ones too), thumbnail and group. Other pages, the page tree
+    /// and the catalog end a path. No key does, `/Parent` and `/P` included,
+    /// since a resource may be named so.
+    fn find_drawn(&mut self, pages: &PageTree) -> Result<bool> {
+        let old = self.old;
+        // Nodes whose /Resources are read, for the pages that inherit them.
+        let mut holders = BTreeSet::new();
+        let mut stack = Vec::new();
+        for page in &pages.pages {
+            let Some(d) = old.get(page.id)?.as_dict() else {
+                continue;
+            };
+            for key in [&b"Contents"[..], b"Thumb", b"Group"] {
+                refs(entry(d, key), &mut |id| stack.push(id));
+            }
+            let (mut at, mut node) = (page.id, d);
+            for _ in 0..64 {
+                let resources = entry(node, b"Resources");
+                if *resources != Object::Null {
+                    if holders.insert(at.num) {
+                        refs(resources, &mut |id| stack.push(id));
+                    }
+                    break;
+                }
+                let Some(parent) = node.get(b"Parent").and_then(Object::as_ref_id) else {
+                    break;
+                };
+                let Some(d) = old.get(parent)?.as_dict() else {
+                    break;
+                };
+                (at, node) = (parent, d);
+            }
+            while let Some(id) = stack.pop() {
+                if !self.charge(1) {
+                    return Ok(false);
+                }
+                if self.drawn.contains(&id.num)
+                    || pages.nodes.contains(&id)
+                    || self.has_role(id.num, Role::Page)
+                    || self.has_role(id.num, Role::Catalog)
+                {
+                    continue;
+                }
+                self.drawn.insert(id.num);
+                refs(old.get(id)?, &mut |id| stack.push(id));
             }
         }
         Ok(true)
     }
 
     /// The catalog, the form dictionary and its field list and resources.
-    fn catalog(&mut self) -> Result<()> {
+    fn catalog(&mut self) -> Result<bool> {
         let (old, new) = (self.old, self.new);
         let (a, b) = (old.catalog()?, new.catalog()?);
         for key in differing(old, a, new, b) {
@@ -641,21 +816,32 @@ impl Cmp<'_> {
                 b"Fields" | b"DR" => {}
                 b"SigFlags" => self.note(ChangeKind::Signatures),
                 b"NeedAppearances" => self.note(ChangeKind::FormFilling),
+                // Signing libraries give a form that had none a default
+                // appearance.
+                b"DA" if *entry(&before, b"DA") == Object::Null => {
+                    self.note(ChangeKind::Signatures);
+                }
                 _ => self.note(ChangeKind::Other),
             }
         }
-        self.field_list(entry(&before, b"Fields"), entry(&after, b"Fields"))?;
-        self.resources(&before, &after)
+        if !self.field_list(entry(&before, b"Fields"), entry(&after, b"Fields"))? {
+            return Ok(false);
+        }
+        self.resources(&before, &after)?;
+        Ok(true)
     }
 
     /// Every old entry stays, in order; only signature fields are added.
-    fn field_list(&mut self, before: &Object, after: &Object) -> Result<()> {
+    fn field_list(&mut self, before: &Object, after: &Object) -> Result<bool> {
         let (old, new) = (self.old, self.new);
         let before = array(old, before)?;
         let after = array(new, after)?;
+        if !self.charge(before.len().saturating_add(after.len())) {
+            return Ok(false);
+        }
         let mut rest = after.iter();
         let mut added = Vec::new();
-        for kept in &before {
+        for kept in before {
             let mut found = false;
             for entry in rest.by_ref() {
                 if same(old, kept, new, entry) {
@@ -666,7 +852,7 @@ impl Cmp<'_> {
             }
             if !found {
                 self.note(ChangeKind::Other);
-                return Ok(());
+                return Ok(true);
             }
         }
         added.extend(rest);
@@ -681,10 +867,11 @@ impl Cmp<'_> {
                 ChangeKind::Other
             });
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// The new field `num` and everything under it are signature fields.
+    /// The new field `num` and everything under it are signature fields with
+    /// an intact signature.
     /// `seen` holds what earlier calls looked at.
     fn all_signatures(&self, num: u32, seen: &mut BTreeSet<u32>) -> bool {
         let mut stack = vec![num];
@@ -693,7 +880,9 @@ impl Cmp<'_> {
                 continue;
             }
             match self.new_form.nodes.get(&num) {
-                Some(n) if n.sig => stack.extend(n.kids.iter().map(|k| k.num)),
+                Some(n) if n.sig && (self.intact.contains_key(&num) || !n.kids.is_empty()) => {
+                    stack.extend(n.kids.iter().map(|k| k.num));
+                }
                 _ => return false,
             }
         }
@@ -713,17 +902,20 @@ impl Cmp<'_> {
         }
         let a = a.as_dict().cloned().unwrap_or_default();
         let b = b.as_dict().cloned().unwrap_or_default();
-        for (key, v) in a.iter() {
+        let (a_keys, b_keys) = (by_key(&a), by_key(&b));
+        for (key, v) in &a_keys {
             let v = old.resolve(v)?;
-            let w = new.get_key(&b, key.as_bytes())?;
+            let w = new.resolve(b_keys.get(key).copied().unwrap_or(&NULL))?;
             match (v, w) {
                 (Object::Dict(v), Object::Dict(w)) => {
-                    if v.iter()
-                        .any(|(k, x)| !same(old, x, new, entry(w, k.as_bytes())))
+                    let (v_keys, w_keys) = (by_key(v), by_key(w));
+                    if v_keys
+                        .iter()
+                        .any(|(k, x)| !same(old, x, new, w_keys.get(k).copied().unwrap_or(&NULL)))
                     {
                         self.note(ChangeKind::Other);
                     }
-                    if w.iter().any(|(k, _)| v.get(k.as_bytes()).is_none()) {
+                    if w_keys.keys().any(|k| !v_keys.contains_key(k)) {
                         self.note(ChangeKind::Signatures);
                     }
                 }
@@ -731,49 +923,59 @@ impl Cmp<'_> {
                 _ => self.note(ChangeKind::Other),
             }
         }
-        if b.iter().any(|(k, _)| a.get(k.as_bytes()).is_none()) {
+        if b_keys.keys().any(|k| !a_keys.contains_key(k)) {
             self.note(ChangeKind::Signatures);
         }
         Ok(())
     }
 
-    /// Widgets of signature fields the update added.
+    /// Widgets of intact signature fields the update added.
     fn new_widgets(&self) -> BTreeSet<u32> {
-        let mut out = BTreeSet::new();
-        for (num, node) in &self.new_form.nodes {
-            if node.sig && !self.old_form.nodes.contains_key(num) {
-                out.insert(*num);
-                out.extend(node.kids.iter().map(|k| k.num));
-            }
-        }
-        out
+        self.new_form
+            .nodes
+            .iter()
+            .filter(|(num, node)| {
+                node.sig && self.intact.contains_key(num) && !self.old_form.nodes.contains_key(num)
+            })
+            .map(|(num, _)| *num)
+            .collect()
     }
 
     /// Each page's annotation list.
-    fn annotations(&mut self) -> Result<()> {
+    fn annotations(&mut self) -> Result<bool> {
         let (old, new) = (self.old, self.new);
         let new_widgets = self.new_widgets();
+        // Pages that share both lists change the same way.
+        let mut compared = BTreeSet::new();
         for page in &old.page_tree()?.pages {
             if !self.spend() {
-                self.note(ChangeKind::Unknown);
-                return Ok(());
+                return Ok(false);
             }
             let (Some(a), Some(b)) = (old.get(page.id)?.as_dict(), new.get(page.id)?.as_dict())
             else {
                 continue;
             };
-            let a = array(old, entry(a, b"Annots"))?;
-            let b = array(new, entry(b, b"Annots"))?;
-            if a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| same(old, a, new, b)) {
+            let (a, b) = (entry(a, b"Annots"), entry(b, b"Annots"));
+            if let (Some(a), Some(b)) = (a.as_ref_id(), b.as_ref_id())
+                && !compared.insert((a, b))
+            {
+                continue;
+            }
+            let a = array(old, a)?;
+            let b = array(new, b)?;
+            if !self.charge(a.len().saturating_add(b.len())) {
+                return Ok(false);
+            }
+            if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(old, a, new, b)) {
                 continue;
             }
             let direct = |l: &[Object]| l.iter().filter(|o| o.as_ref_id().is_none()).count();
-            if direct(&a) > MAX_DIRECT || direct(&b) > MAX_DIRECT {
+            if direct(a) > MAX_DIRECT || direct(b) > MAX_DIRECT {
                 self.note(ChangeKind::Other);
                 continue;
             }
-            let (kept_a, removed) = split(old, &a, new, &b);
-            let (kept_b, added) = split(new, &b, old, &a);
+            let (kept_a, removed) = split(old, a, new, b);
+            let (kept_b, added) = split(new, b, old, a);
             // Another order paints them differently.
             if kept_a.len() != kept_b.len()
                 || kept_a
@@ -812,10 +1014,11 @@ impl Cmp<'_> {
                 });
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Whether the update signed anything but with a document timestamp.
+    /// Whether the update signed anything but with a document timestamp that
+    /// is intact and can't be seen.
     fn signatures_added(&mut self) -> Result<()> {
         for (num, node) in &self.new_form.nodes {
             if !node.sig {
@@ -828,11 +1031,8 @@ impl Cmp<'_> {
             if !added {
                 continue;
             }
-            let timestamp = match self.new.resolve(&node.value)?.as_dict() {
-                Some(d) => is_name(self.new, d, b"SubFilter", b"ETSI.RFC3161")?,
-                None => false,
-            };
-            self.out.ltv_only &= timestamp;
+            let timestamp = self.intact.get(num) == Some(&true);
+            self.out.ltv_only &= timestamp && unseen(self.new, *num)?;
         }
         Ok(())
     }
@@ -917,6 +1117,7 @@ impl Cmp<'_> {
                     }
                 }
                 Role::Value(owner) | Role::Appearance(owner) => {
+                    let painted = matches!(role, Role::Appearance(_));
                     let own = self.referred_only_by(num, |r| {
                         matches!(
                             r,
@@ -932,7 +1133,7 @@ impl Cmp<'_> {
                     } else {
                         ChangeKind::Other
                     });
-                    if !self.touch_owners(num) {
+                    if !self.touch_owners(num, painted) {
                         return Ok(false);
                     }
                 }
@@ -983,13 +1184,16 @@ impl Cmp<'_> {
         if keys.is_empty() {
             return Ok(());
         }
-        let (sig, signed) = (node.sig, node.signed);
+        let (sig, signed, frozen) = (node.sig, node.signed, node.frozen);
         self.out.touched.insert(node.name.to_string());
+        if keys.iter().any(|k| matches!(*k, b"AP" | b"AS")) {
+            self.repainted.insert(node.name.to_string());
+        }
         let kind = if !sig {
             let filled = keys
                 .iter()
                 .all(|k| matches!(*k, b"V" | b"RV" | b"I" | b"AP" | b"AS" | b"M"));
-            if filled {
+            if filled && !frozen {
                 ChangeKind::FormFilling
             } else {
                 ChangeKind::Other
@@ -1010,12 +1214,12 @@ impl Cmp<'_> {
         Ok(())
     }
 
-    /// Note the fields whose appearance or value `num` is part of.
-    fn touch_owners(&mut self, num: u32) -> bool {
+    /// Note the fields whose appearance (`painted`) or value `num` is part
+    /// of.
+    fn touch_owners(&mut self, num: u32, painted: bool) -> bool {
         let mut stack = vec![num];
-        let mut seen = BTreeSet::new();
         while let Some(at) = stack.pop() {
-            if !seen.insert(at) {
+            if !self.owners_seen.insert((at, painted)) {
                 continue;
             }
             if !self.spend() {
@@ -1023,6 +1227,9 @@ impl Cmp<'_> {
             }
             if let Some(node) = self.old_form.nodes.get(&at) {
                 self.out.touched.insert(node.name.to_string());
+                if painted {
+                    self.repainted.insert(node.name.to_string());
+                }
                 continue;
             }
             let part = self.roles.get(&at).is_some_and(|r| {
@@ -1036,9 +1243,11 @@ impl Cmp<'_> {
         true
     }
 
-    /// Fields whose value changed or that are new, by name.
+    /// Fields whose value or appearance changed or that are new, by name.
     fn field_values(&mut self) -> Result<()> {
         let before: BTreeSet<u32> = self.old.locate_fields().iter().map(|f| f.id.num).collect();
+        // Kids inherit one value, which is compared once.
+        let mut compared = BTreeMap::new();
         for f in self.new.locate_fields().iter() {
             let after = self.new_form.nodes.get(&f.id.num);
             if !before.contains(&f.id.num) {
@@ -1052,9 +1261,14 @@ impl Cmp<'_> {
                 .value
                 .as_ref_id()
                 .is_some_and(|v| self.changed.contains(&v.num));
-            if rewritten || !same(self.old, &a.value, self.new, &b.value) {
+            let differs = *compared
+                .entry((Rc::as_ptr(&a.value), Rc::as_ptr(&b.value)))
+                .or_insert_with(|| !same(self.old, &a.value, self.new, &b.value));
+            if rewritten || differs {
                 self.out.fields.push(f.name.clone());
                 self.out.touched.insert(a.name.to_string());
+            } else if self.repainted.contains(&*a.name) {
+                self.out.fields.push(f.name.clone());
             }
         }
         Ok(())
