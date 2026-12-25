@@ -1,6 +1,6 @@
 # @sahil_fruitwala/quire-pdf-codecs
 
-Optional image decoders for [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): **JBIG2**, **JPEG 2000** and **WebP**. They are a separate WASM module so the main package stays small.
+Optional image decoders for [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): **JBIG2**, **JPEG 2000** and **WebP**, and, as a module of its own, [signature verification](#verify-signatures). They are separate WASM modules so the main package stays small.
 
 You need this when:
 
@@ -46,6 +46,25 @@ registerCodecs(await loadCodecs(codecsUrl));
 With `RenderPool`, pass the package name so each worker loads it: `RenderPool.open(bytes, { codecs: "@sahil_fruitwala/quire-pdf-codecs" })`.
 
 `clearCodecs()` from the main package unregisters them.
+
+## Verify signatures
+
+The package also holds signature verification, as a separate WASM file that only `./signatures` loads:
+
+```js
+import { readFile } from "node:fs/promises";
+import { loadSignatures } from "@sahil_fruitwala/quire-pdf-codecs/signatures";
+
+const { verifySignatures } = await loadSignatures();
+const reports = verifySignatures(await readFile("signed.pdf"), {
+  trustedRoots: await readFile("root.pem", "utf8"), // Quire ships none
+});
+for (const r of reports) console.log(r.field, r.integrity.status, r.laterChanges.kind, r.trust.status);
+```
+
+In browsers, `loadSignatures(url)` takes where to fetch `quire_signatures_bg.wasm` from if it isn't next to the module (`@sahil_fruitwala/quire-pdf-codecs/quire_signatures_bg.wasm`). It doesn't need the main package.
+
+An intact signature is not a trusted one, and revocation is never checked: read [Verify signatures](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#verify-signatures) before acting on a report.
 
 ## Limits
 

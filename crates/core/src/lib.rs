@@ -65,6 +65,8 @@ pub mod textdraw;
 mod ttf;
 mod unicode;
 pub mod vectors;
+#[cfg(feature = "signatures")]
+pub mod verify;
 pub mod wire;
 pub mod writer;
 pub mod xref;
@@ -106,6 +108,8 @@ pub use target::{TARGET_LADDER, TargetOptions, TargetResult, TargetStep, target_
 pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
 pub use textdraw::{DrawFont, DrawTextLayout, DrawTextOptions, FontId, TextAlign};
 pub use unicode::CidMaps;
+#[cfg(feature = "signatures")]
+pub use verify::{SignatureReport, VerifyOptions, signatures_to_json, verify_signatures};
 pub use writer::{DEFAULT_COMPRESS_LEVEL, SaveOptions, SaveReport, Sink};
 pub use xref::{Xref, XrefEntry};
 

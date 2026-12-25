@@ -72,3 +72,18 @@ wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sig
 cp crates/codecs/js/*.js crates/codecs/js/*.d.ts crates/codecs/js/package.json crates/codecs/js/README.md crates/codecs/pkg/
 cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/codecs/pkg/
 echo "quire_codecs_bg.wasm: $(wc -c < crates/codecs/pkg/quire_codecs_bg.wasm | tr -d ' ') bytes"
+
+# The optional signature verification module (D279) into crates/codecs/pkg
+# too, so this must run after the codecs module, which empties that directory.
+# It has its own profile (opt-level "s", the hashes at 3) and -Oz, so none of
+# this reaches the other modules.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+  cargo build -p quire-signatures-wasm --profile wasm-signatures --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_signatures \
+  target/wasm32-unknown-unknown/wasm-signatures/quire_signatures_wasm.wasm
+wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+  crates/codecs/pkg/quire_signatures_bg.wasm -o crates/codecs/pkg/quire_signatures_bg.wasm
+cp crates/signatures/js/*.js crates/signatures/js/*.d.ts crates/codecs/pkg/
+size=$(wc -c < crates/codecs/pkg/quire_signatures_bg.wasm | tr -d ' ')
+echo "quire_signatures_bg.wasm: $size bytes"
+if [ "$size" -gt 680000 ]; then echo "signatures WASM exceeds its 680,000-byte budget (D279)" >&2; exit 1; fi

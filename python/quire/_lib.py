@@ -21,6 +21,7 @@ from ctypes import (
     c_double,
     c_int,
     c_int32,
+    c_int64,
     c_size_t,
     c_uint8,
     c_uint16,
@@ -428,6 +429,20 @@ class SignOptions(Structure):
         ("timestamp", c_bool),
     ]
 
+
+class VerifyOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("password", c_char_p),
+        ("roots", POINTER(CertBytes)),
+        ("root_count", c_size_t),
+        ("intermediates", POINTER(CertBytes)),
+        ("intermediate_count", c_size_t),
+        ("at", c_int64),
+        ("has_at", c_bool),
+    ]
+
+
 # name: (result, argument types)
 FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_last_error_message": (c_char_p, []),
@@ -574,6 +589,8 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
         [PreparedSigPtr, c_void_p, c_size_t, c_void_p, c_size_t, POINTER(Buffer)],
     ),
     "quire_signature_free": (None, [PreparedSigPtr]),
+    "quire_verify_options_init": (None, [POINTER(VerifyOptions)]),
+    "quire_verify_signatures_json": (Status, [c_void_p, c_size_t, POINTER(VerifyOptions), POINTER(Buffer)]),
     # Slice 4c: low-level object API (D143)
     "quire_object_wire": (Status, [Doc, c_uint32, c_uint32, POINTER(Buffer)]),
     "quire_trailer_wire": (Status, [Doc, POINTER(Buffer)]),
@@ -638,6 +655,7 @@ def _load() -> ctypes.CDLL:
         (ImagesOptions, lib.quire_images_options_init),
         (DrawTextOptions, lib.quire_draw_text_options_init),
         (SignOptions, lib.quire_sign_options_init),
+        (VerifyOptions, lib.quire_verify_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))

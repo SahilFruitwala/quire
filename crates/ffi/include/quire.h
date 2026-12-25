@@ -780,7 +780,8 @@ typedef struct QuireImposeOptions {
   double gap;
 } QuireImposeOptions;
 
-// One DER or PEM certificate in `QuireSignOptions::chain`.
+// One DER or PEM certificate in `QuireSignOptions::chain`, or one in
+// `QuireVerifyOptions` (whose PEM may hold several).
 typedef struct QuireCertBytes {
   const uint8_t *data;
   size_t len;
@@ -821,6 +822,28 @@ typedef struct QuireSignOptions {
   // Reserve room for an RFC 3161 timestamp token. Default false.
   bool timestamp;
 } QuireSignOptions;
+
+// Options for `quire_verify_signatures_json`. Fill with
+// `quire_verify_options_init`, then set fields.
+typedef struct QuireVerifyOptions {
+  // `sizeof(QuireVerifyOptions)`, set by `quire_verify_options_init`.
+  size_t struct_size;
+  // Password of an encrypted document, or NULL.
+  const char *password;
+  // Trust anchors (DER or PEM). Quire ships none: without any, trust is
+  // not checked.
+  const struct QuireCertBytes *roots;
+  size_t root_count;
+  // Certificates that may complete a path to a root (DER or PEM).
+  const struct QuireCertBytes *intermediates;
+  size_t intermediate_count;
+  // When certificates must be valid, in Unix seconds; read only when
+  // `has_at`. A signature timestamp that is itself intact and trusted
+  // takes its place for the signer.
+  int64_t at;
+  // Default false: certificates must be valid now, by the system clock.
+  bool has_at;
+} QuireVerifyOptions;
 
 // Options for `quire_page_text_with` and `quire_page_text_json`. Fill
 // with `quire_text_options_init`, then set fields.
@@ -1783,6 +1806,32 @@ enum QuireStatus quire_signature_finish(struct QuirePreparedSignature *sig,
 // # Safety
 // `sig` is NULL or a live handle from `quire_prepare_signature`, freed once.
 void quire_signature_free(struct QuirePreparedSignature *sig);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_verify_options_init(struct QuireVerifyOptions *opts);
+
+// Verify every signed signature field of the PDF file `data[0..len]` (D279),
+// writing a UTF-8 JSON array of reports, in field order, into `*out`; an
+// unsigned document gives `[]`. It takes the file's bytes, not a document
+// handle, because signatures cover bytes. `opts` NULL means the defaults.
+//
+// A report has no single "valid" answer: read `integrity`, `laterChanges`
+// and `trust` separately. `integrity.status` `intact` says nothing about who
+// signed, `trust.status` `trusted` nothing about what was changed later, and
+// revocation is never checked. The keys are those of the JS API's
+// `SignatureReport`; times are Unix seconds and `signer.certificate` is DER
+// in base64.
+//
+// # Safety
+// `data` is valid for `len` bytes; `opts` is NULL or filled by
+// `quire_verify_options_init` with valid pointers; `out` is valid for writes.
+enum QuireStatus quire_verify_signatures_json(const uint8_t *data,
+                                              size_t len,
+                                              const struct QuireVerifyOptions *opts,
+                                              struct QuireBuffer *out);
 
 // Fill `opts` with the defaults and its `struct_size`.
 //

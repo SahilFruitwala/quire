@@ -65,6 +65,10 @@ int main(void) {
 
 `quire_merge_with(inputs, count, bookmarks, &out)` merges page selections of several documents. `quire_merge_with_options` takes a `QuireMergeOptions` instead (`quire_merge_options_init` fills it; NULL means the defaults): `bookmarks` adds one outline item per input, and `drop_structure_tree` leaves the tagging (structure tree) out of the output, which is faster on tagged files. By default the tree is kept.
 
+## Verify signatures
+
+`quire_verify_signatures_json(data, len, opts, &out)` writes a JSON array with a report per signed field, with the keys of the JavaScript API (times in Unix seconds, the certificate in base64). `opts` may be NULL; `quire_verify_options_init` fills a `QuireVerifyOptions`, which takes a password, `roots` and `intermediates` (DER or PEM) and the time `at` (with `has_at`; otherwise now). An intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked: see [Verify signatures](../../docs/GUIDE.md#verify-signatures).
+
 ## Conventions
 
 - Pages are 1-based, in JSON results too.

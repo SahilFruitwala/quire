@@ -21,6 +21,15 @@ zlib-rs = { version = "0.6.8", optional = true, default-features = false, featur
 # WebP images (#143, D145); like `jpx`, the WASM core takes it from the
 # codecs module instead.
 image-webp = { version = "0.2.5", optional = true, default-features = false }
+# Signature verification: only the public-key arithmetic and SHA-1; the CMS
+# and X.509 parsing is Quire's own, since real CMS uses BER.
+rsa = { version = "0.10", optional = true, default-features = false, features = ["pkcs1v15"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+sha1 = { version = "0.11", optional = true, default-features = false }
+# The digest traits `rsa` 0.10 takes for PSS; decryption stays on 0.10.
+sha2_11 = { package = "sha2", version = "0.11", optional = true, default-features = false }
 
 [dev-dependencies]
 sha2 = { version = "0.10", default-features = false }
@@ -35,7 +44,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "bundled-fonts", "bundled-cmaps", "signatures"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -54,6 +63,8 @@ jpx = ["dep:hayro-jpeg2000"]
 # The WebP decoder (#143, D145), from image-webp; the WASM core takes it
 # from the codecs module instead.
 webp = ["dep:image-webp"]
+# Signature verification (`verify_signatures`). The WASM core leaves it out.
+signatures = ["dep:rsa", "dep:p256", "dep:p384", "dep:p521", "dep:sha1", "dep:sha2_11"]
 # Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
 zlib-rs = ["dep:zlib-rs"]
 

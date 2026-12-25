@@ -17,7 +17,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CARGO = join(root, "Cargo.toml");
 const LOCK = join(root, "Cargo.lock");
 const PKGS = [join(root, "crates/wasm/js/package.json"), join(root, "crates/codecs/js/package.json")];
-const CRATES = ["quire-pdf", "quire-pdf-wasm", "quire-codecs-wasm", "quire-ffi"];
+const CRATES = ["quire-pdf", "quire-pdf-wasm", "quire-codecs-wasm", "quire-signatures-wasm", "quire-ffi"];
 const PY_VERSION_FILE = join(root, "python/quire/_version.py");
 
 export function levelFromBody(body) {

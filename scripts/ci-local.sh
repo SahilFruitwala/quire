@@ -28,7 +28,7 @@ PYHANKO_VERSION=0.38.1
 FONTTOOLS_VERSION=4.60.1
 PYTEST_VERSION=9.1.1
 NODE_MAJOR=24
-FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire formats)
+FUZZ_TARGETS=(parse_object xref document save merge inflate content render text font draw vectors clean wire formats signatures)
 
 tools=$root/.tools
 mkdir -p "$tools/bin"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/codecs", "crates/ffi"]
+members = ["crates/core", "crates/wasm", "crates/codecs", "crates/signatures", "crates/ffi"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
@@ -27,3 +27,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo" # never `true`: it breaks wasm-opt
+
+# The signature verification module (D279): "s" is a fifth smaller, but it
+# halves the speed of hashing, which is most of the time on a large file.
+[profile.wasm-signatures]
+inherits = "wasm-release"
+opt-level = "s"
+
+[profile.wasm-signatures.package."sha2@0.10"]
+opt-level = 3
+
+[profile.wasm-signatures.package.sha1]
+opt-level = 3
