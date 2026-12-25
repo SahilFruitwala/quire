@@ -385,6 +385,69 @@ fn substitute_fonts_draw_text_that_isnt_embedded() {
     assert!(hair * 10 > one * 9, "0: {hair}, 1: {one}");
 }
 
+/// A simple font that isn't embedded, with `entries` in its dictionary.
+fn unembedded(base: &str, entries: &str) -> String {
+    format!("<</Type /Font /Subtype /Type1 /BaseFont /{base} {entries}>>")
+}
+
+/// `345lab` in an unembedded `base` font, as page content.
+fn symbol_text(base: &str, entries: &str) -> Pixmap {
+    let res = "/Resources <</Font <</S 5 0 R>>>>";
+    let content = "0 g BT /S 14 Tf 3 20 Td (345lab) Tj ET";
+    render(&doc(res, content, &[unembedded(base, entries)]))
+}
+
+/// §9.6.6, D267: Symbol and ZapfDingbats that aren't embedded start from
+/// their own encodings, whatever encoding the font names.
+#[test]
+#[cfg(feature = "bundled-fonts")]
+fn unembedded_symbol_fonts_ignore_named_encodings() {
+    for base in ["ZapfDingbats", "Symbol"] {
+        let plain = symbol_text(base, "");
+        assert!(ink(&plain) > 50, "{base}: {} dark pixels", ink(&plain));
+        for enc in [
+            "/WinAnsiEncoding",
+            "/MacRomanEncoding",
+            "/StandardEncoding",
+            "<</BaseEncoding /WinAnsiEncoding>>",
+        ] {
+            let p = symbol_text(base, &format!("/Encoding {enc}"));
+            assert!(p.data == plain.data, "{base} {enc}");
+        }
+        // `/Differences` still apply, on top of the built-in encoding.
+        let diffs = "/Differences [52 /space]";
+        let own = symbol_text(base, &format!("/Encoding <<{diffs}>>"));
+        let over = symbol_text(
+            base,
+            &format!("/Encoding <</BaseEncoding /WinAnsiEncoding {diffs}>>"),
+        );
+        assert!(own.data != plain.data && ink(&own) > 50, "{base}");
+        assert!(over.data == own.data, "{base}");
+    }
+
+    // A check box whose appearance draws (3), as common form tools write.
+    let check_box = |entries: &str| {
+        let objs = [
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R]>>"
+                .to_string(),
+            stream("", ""),
+            "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /Rect [30 10 60 40] /AP <</N <</Yes 6 0 R>>>>>>"
+                .to_string(),
+            stream(
+                "/Subtype /Form /BBox [0 0 30 30] /Resources <</Font <</ZaDb 7 0 R>>>>",
+                "0 g BT /ZaDb 24 Tf 3 6 Td (3) Tj ET",
+            ),
+            unembedded("ZapfDingbats", entries),
+        ];
+        render(&Document::open(build(&objs), OpenOptions::default()).unwrap())
+    };
+    let plain = check_box("");
+    assert!(ink(&plain) > 50, "{} dark pixels", ink(&plain));
+    assert!(check_box("/Encoding /WinAnsiEncoding").data == plain.data);
+}
+
 #[test]
 fn substitute_font_set_rejects_non_fonts() {
     let mut fonts = quire_pdf::FontSet::new();

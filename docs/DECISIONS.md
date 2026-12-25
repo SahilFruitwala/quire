@@ -3830,3 +3830,11 @@ Decided 2026-12-25. Extends D78 and D188. From ISO 32000 §11.4.7 (the page grou
 - **Speed** (native, five of those pages at 1.5×, whole process, best of three): 1.03–1.08× the time before. Other pages only pay for a pass over their operators.
 - **Not done:** a mode set only inside a tiling pattern's cell or a Type 3 glyph doesn't isolate the page. `/K` on the page group is still ignored (D196).
 - **Size:** core WASM +2.5 KB with D267, 1.3 KB under the budget.
+
+## D267 — Symbol and ZapfDingbats keep their own encoding when not embedded
+Decided 2026-12-25. Extends D66 and D96.
+- **Problem:** form tools write check boxes in `/ZapfDingbats` with `/Encoding /WinAnsiEncoding`. Quire took the names from WinAnsiEncoding, so code 0x33 was `three`: a "3" in place of ✓, with no width.
+- **Change:** when one of the two fonts isn't embedded, WinAnsiEncoding, MacRomanEncoding and StandardEncoding, as `/Encoding` or `/BaseEncoding`, are ignored, for glyphs and for widths. `/Differences` still apply, over the font's own encoding. The fonts have none of the Latin letters those encodings name (ISO 32000 Annex D gives each its own encoding). MuPDF 1.28.7 does the same, and so does PDFium for `/Type1` fonts.
+- **Embedded fonts** follow `/Encoding` as before: their program may have those names.
+- **Output:** of the same 2,627 pages, the three of `cropped-rotated-scaled.pdf` change; their check boxes show ticks.
+- **Not done:** extracted text for such a code is still "3", as in MuPDF. `SymbolMT` with a named encoding still draws Latin letters: taking it as Symbol would also change the text of embedded ones.
