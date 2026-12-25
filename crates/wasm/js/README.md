@@ -120,12 +120,15 @@ registerCodecs(await loadCodecs());
 
 Register before `Pdf.open` if you redact: without the module, `redact` removes a JBIG2 or JPEG 2000 image under a rect whole instead of painting the pixels under it.
 
-When rendering, text in fonts a PDF doesn't embed is skipped unless you supply a substitute:
+When rendering, text in fonts a PDF doesn't embed is skipped until there is a substitute. `loadMissingFonts` fetches only the ones a page needs, Chinese, Japanese and Korean included:
 
 ```js
-import { registerFont } from "@sahil_fruitwala/quire-pdf";
-registerFont("sans", await readFile("LiberationSans-Regular.ttf"));
+let image;
+do image = pdf.renderPageImage(0);
+while (await pdf.loadMissingFonts("cdn"));   // from the public CDN jsDelivr
 ```
+
+To serve them yourself, pass `loadFonts` from [`quire-pdf-fonts`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts) and [`quire-pdf-fonts-cjk`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk) instead: `pdf.loadMissingFonts([loadFonts, loadCjkFonts])`. `RenderPool.open` takes either as `loadFonts`, and `registerFont` adds your own.
 
 ## More
 

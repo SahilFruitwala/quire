@@ -556,15 +556,7 @@ pub(crate) fn wanted(
             symbolic: true,
         };
     }
-    let mono = flags & 1 != 0
-        || has(&[
-            "courier",
-            "mono",
-            "consol",
-            "fixed",
-            "typewriter",
-            "lucidaconsole",
-        ]);
+    let mono = flags & 1 != 0 || has(&["courier", "mono", "consol", "fixed", "typewriter"]);
     let sans_named = has(&["sans", "arial", "helvetica", "verdana", "tahoma", "gothic"]);
     let serif = !sans_named
         && (flags & 2 != 0
@@ -575,17 +567,14 @@ pub(crate) fn wanted(
                 "georgia",
                 "garamond",
                 "palatino",
-                "bookman",
                 "book",
                 "cambria",
                 "minion",
                 "century",
                 "bodoni",
-                "schoolbook",
                 "baskerville",
                 "caslon",
                 "cmr",
-                "lmroman",
             ]));
     let family = if mono {
         Family::Mono
@@ -594,10 +583,10 @@ pub(crate) fn wanted(
     } else {
         Family::Sans
     };
-    let bold = has(&["bold", "black", "heavy", "demi", "semibold", "extrabold"])
+    let bold = has(&["bold", "black", "heavy", "demi"])
         || int_of(doc, desc, b"FontWeight").is_some_and(|w| w >= 600.0)
         || flags & (1 << 18) != 0;
-    let italic = has(&["italic", "oblique", "ital", "slant"])
+    let italic = has(&["oblique", "ital", "slant"])
         || flags & 64 != 0
         || int_of(doc, desc, b"ItalicAngle").is_some_and(|a| a.abs() > 0.5);
     Wanted {
@@ -612,6 +601,8 @@ pub(crate) fn wanted(
 #[derive(Debug, Default)]
 pub(crate) struct Chain {
     steps: Vec<ChainStep>,
+    /// Whether the wanted slot itself holds a face.
+    pub(super) held: bool,
 }
 
 #[derive(Debug)]
@@ -619,12 +610,6 @@ enum ChainStep {
     User(Arc<Face>),
     #[cfg(feature = "bundled-fonts")]
     Bundled(FontSlot),
-}
-
-impl Chain {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.steps.is_empty()
-    }
 }
 
 /// The faces to try for a font, best first: the wanted slot, the
@@ -636,32 +621,57 @@ pub(crate) fn chain(set: &FontSet, w: Wanted) -> Chain {
         S::Mono | S::MonoBold | S::MonoItalic | S::MonoBoldItalic => S::Mono,
         _ => S::Sans,
     };
-    let mut order = vec![w.slot];
-    match w.slot {
-        // Symbol's Greek is Times-like, so the serif face goes first.
-        S::Symbol => order = vec![S::Serif, S::Symbol, S::Dingbats],
-        S::Dingbats => order.push(S::Symbol),
-        s if CJK.contains(&s) => order.extend(CJK),
-        _ => {}
-    }
-    order.extend([regular, S::Sans, S::Serif, S::Symbol, S::Dingbats]);
-    order.extend(CJK);
-    let mut seen = Vec::new();
+    // Each face is tried once, so the list may repeat one. Symbol's Greek is
+    // Times-like, so the serif face goes first.
+    let [a, b, c] = match w.slot {
+        S::Symbol => [S::Serif, S::Symbol, S::Dingbats],
+        S::Dingbats => [S::Dingbats, S::Symbol, regular],
+        s => [s; 3],
+    };
+    let [d, e, f, g] = if w.slot >= S::CjkJapanese {
+        CJK
+    } else {
+        [w.slot; 4]
+    };
+    let [h, i, j, k] = CJK;
+    let order = [
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        regular,
+        S::Sans,
+        S::Serif,
+        S::Symbol,
+        S::Dingbats,
+        h,
+        i,
+        j,
+        k,
+    ];
+    let mut seen = 0u32;
     let mut steps = Vec::new();
+    let mut held = false;
     for s in order {
-        if seen.contains(&s) {
+        let bit = 1 << s as u32;
+        if seen & bit != 0 {
             continue;
         }
-        seen.push(s);
+        seen |= bit;
         for f in set.get(s) {
+            held |= s == w.slot;
             steps.push(ChainStep::User(f.clone()));
         }
         #[cfg(feature = "bundled-fonts")]
         if set.bundled && bundled::slot_index(s).is_some() {
+            held |= s == w.slot;
             steps.push(ChainStep::Bundled(s));
         }
     }
-    Chain { steps }
+    Chain { steps, held }
 }
 
 /// Standard Unicode for the private-use values the Adobe Glyph List gives
