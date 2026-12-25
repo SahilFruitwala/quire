@@ -670,6 +670,25 @@ export class Pdf implements Disposable {
    */
   renderPageSvg(page: number, opts?: VectorOptions): string;
   /**
+   * After a render (`renderPage`, `renderPageImage`, `renderPageSvg`,
+   * `pagesToPdf`) that lacked substitute fonts, load only the slots the
+   * undrawn text needs and register them (as `registerFonts`, so for every
+   * Pdf). Resolves to true when rendering again may draw more:
+   *
+   * ```js
+   * let image;
+   * do image = pdf.renderPageImage(0);
+   * while (await pdf.loadMissingFonts([loadFonts, loadCjkFonts]));
+   * ```
+   *
+   * With an array, the loaders are called together and the first with a slot
+   * gives it. A slot no loader has is not asked for again by this Pdf.
+   * Rejects with what a loader rejects with (call again to retry), and with
+   * `invalid-argument` for something that isn't a loader or a font.
+   * Resolves to false if the Pdf was freed meanwhile.
+   */
+  loadMissingFonts(loader: FontLoader | FontLoader[]): Promise<boolean>;
+  /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
    * `format: "html"`, an HTML fragment placing each block, line and styled
@@ -772,6 +791,14 @@ export interface RenderPoolOptions extends OpenOptions {
    * imports it and registers what its `loadCodecs()` resolves to.
    */
   codecs?: string | URL;
+  /**
+   * Load substitute fonts as pages need them, as `Pdf.loadMissingFonts`
+   * takes them: such a page is rendered again with them before it resolves.
+   * Each slot is loaded once and sent to every worker; slots in `fonts` are
+   * not asked for. If a load fails, the page resolves without those fonts,
+   * with `fontError`, and a later page that needs them tries again.
+   */
+  loadFonts?: FontLoader | FontLoader[];
 }
 
 /** Options of `RenderPool.renderPage` and `RenderPool.render`. */
@@ -780,14 +807,20 @@ export interface PoolRenderOptions extends RenderOptions {
   type?: "pixels" | "png" | "jpeg";
   /** JPEG quality, 1–100; default 85. */
   quality?: number;
-  /** Drops pages still waiting for a worker; a page being rendered finishes. */
+  /** Drops pages still waiting for a worker or for fonts; a page being rendered finishes. */
   signal?: AbortSignal;
+}
+
+/** What a `RenderPool` page may carry besides its picture. */
+export interface PoolFontError {
+  /** With `loadFonts`: why fonts this page needed couldn't be loaded. */
+  fontError?: unknown;
 }
 
 /** One page from `RenderPool.render`: its result, or the error it failed with. */
 export type PoolResult =
-  | ({ page: number } & RenderedPage)
-  | ({ page: number } & RenderedImage)
+  | ({ page: number } & RenderedPage & PoolFontError)
+  | ({ page: number } & RenderedImage & PoolFontError)
   | { page: number; error: QuireError };
 
 /**
@@ -808,8 +841,8 @@ export class RenderPool implements AsyncDisposable {
   /** Workers running; 0 when pages render on this thread. */
   readonly workers: number;
   /** One page (0-based). The pixels are the caller's: no copy is kept. */
-  renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage>;
-  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage>;
+  renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage & PoolFontError>;
+  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage & PoolFontError>;
   /**
    * Pages (0-based), yielded in the order they finish. A failed page yields
    * `{ page, error }` and the others go on. Aborting `signal`, or leaving
@@ -1270,6 +1303,12 @@ export type FontSlot =
   | "mono" | "mono-bold" | "mono-italic" | "mono-bolditalic"
   | "symbol" | "dingbats"
   | "cjk-japanese" | "cjk-korean" | "cjk-simplified" | "cjk-traditional";
+
+/**
+ * Fetches substitute fonts for the slots asked for, returning those it has:
+ * `loadFonts` of @sahil_fruitwala/quire-pdf-fonts and -cjk, or your own.
+ */
+export type FontLoader = (opts: { slots: FontSlot[] }) => Promise<Partial<Record<FontSlot, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>>>;
 
 /**
  * Add a substitute font for text whose font isn't embedded: OpenType

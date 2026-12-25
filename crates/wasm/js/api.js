@@ -13,6 +13,10 @@ export { PdfName, PdfString, PdfRef, PdfStream };
 let ready = false;
 /** The instance's `WebAssembly.Memory`, for reading pixels in place (D159). */
 let wasmMemory;
+/** Moves whenever the registered substitute fonts change. */
+let fontsStamp = 0;
+/** What a Pdf's renders lacked fonts for, drained from the engine. */
+let takeMissing;
 /**
  * @internal Called by the entry points once the WASM module is initialised,
  * with the instance's exports.
@@ -580,7 +584,15 @@ function saveReport([imagesConsidered, imagesJpeg, imagesPalette, imagesLossless
 }
 
 export class Pdf {
+  static { takeMissing = (pdf) => pdf.#live().takeMissingGlyphs(); }
+
   #raw;
+  /** Engine entries for what renders had no substitute font for, until the fonts change. */
+  #missing = new Set();
+  /** `fontsStamp` at the last render: what was lacked with other fonts says nothing now. */
+  #fontsStamp = fontsStamp;
+  /** Slots a loader had nothing for. */
+  #triedSlots = new Set();
   /** Renders so far: a `renderPageView` result is valid while unchanged. */
   #renders = 0;
   constructor(raw, token) {
@@ -685,6 +697,7 @@ export class Pdf {
     const [spec, list] = pagesArgs(pages);
     const [ann, dpi] = vectorArgs(annotations, rasterDpi);
     const src = pdf.#live();
+    pdf.#syncFonts(src);
     return new Pdf(call(() => RawPdf.pagesToPdf(src, spec, list, ann, dpi)), TOKEN);
   }
 
@@ -1504,10 +1517,19 @@ export class Pdf {
     return { width: p.width, height: p.height, stride: p.stride, format: p.format, get data() { return view(); } };
   }
 
+  /** Before a render with fonts: forget what was lacked with fonts since changed. */
+  #syncFonts(r) {
+    if (this.#fontsStamp === fontsStamp) return;
+    r.takeMissingGlyphs();
+    this.#missing.clear();
+    this.#fontsStamp = fontsStamp;
+  }
+
   /** Renders into this Pdf's pixel buffer in engine memory (D159). */
   #render(page, opts, name) {
     const r = this.#live();
     const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes? }`);
+    this.#syncFonts(r);
     this.#renders++;
     const [at, len, w, h, ch] = call(() => r.renderPage(...a));
     return { at, len, width: w, height: h, stride: w * ch, format: a[5] };
@@ -1529,6 +1551,7 @@ export class Pdf {
     const quality = opts.quality ?? 85;
     if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
     if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+    this.#syncFonts(r);
     // It draws in the same pixel buffer, so earlier views end here too.
     this.#renders++;
     const out = call(() => r.renderPageImage(...a, type, quality));
@@ -1547,7 +1570,40 @@ export class Pdf {
     if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
     checkKeys(opts, ["annotations", "rasterDpi"], "renderPageSvg option");
     const [ann, dpi] = vectorArgs(opts.annotations ?? true, opts.rasterDpi ?? 150);
+    this.#syncFonts(r);
     return call(() => r.renderPageSvg(page, ann, dpi));
+  }
+
+  /**
+   * Load and register the substitute fonts that renders of this Pdf lacked:
+   * only the slots the undrawn text needs. `loader` is a function, or an
+   * array of them, called as `loader({ slots })` and resolving to
+   * `{ slot: bytes | bytes[] }`, as `loadFonts` from
+   * @sahil_fruitwala/quire-pdf-fonts and -cjk do. Resolves to true when
+   * rendering again may draw more, so
+   * `do image = pdf.renderPageImage(0); while (await pdf.loadMissingFonts(loader));`
+   * ends with the page as complete as the loaders can make it. The fonts are
+   * registered as `registerFonts` does, for every Pdf.
+   */
+  async loadMissingFonts(loader) {
+    const r = this.#live();
+    const loaders = loaderList(loader);
+    const stamp = this.#fontsStamp;
+    for (const entry of r.takeMissingGlyphs()) this.#missing.add(entry);
+    if (this.#missing.size === 0) return false;
+    // Each round registers a font, which ends it, or rules out its slots.
+    for (;;) {
+      if (fontsStamp !== stamp) return true;
+      const filled = fontSlots();
+      const slots = slotsFor(this.#missing, (s) => filled.includes(s) || this.#triedSlots.has(s));
+      if (slots.length === 0) return false;
+      const fonts = await loadSlots(loaders, slots);
+      if (!this.#raw) return false;
+      // Another load may have filled a slot meanwhile.
+      const now = fontSlots();
+      for (const [slot, data] of fonts) if (!now.includes(slot)) registerFont(slot, data);
+      for (const slot of slots) if (!fonts.some(([s]) => s === slot)) this.#triedSlots.add(slot);
+    }
   }
 
   /**
@@ -2143,6 +2199,31 @@ function renderWith(pdf, job) {
   return [r, [r.data.buffer]];
 }
 
+/** An error as a worker sends it. */
+function errorFields(e) {
+  const q = e instanceof QuireError ? e : new QuireError("internal", String(e?.message ?? e));
+  return { code: q.code, message: q.message, objId: q.objId, offset: q.offset };
+}
+
+/**
+ * A render for a pool with a font loader, on a worker or this thread:
+ * register `job.fonts`, the ones this thread hasn't had, render, and say
+ * what the page lacked, which fonts it was drawn with and which the engine
+ * refused (by their place in `job.fonts`).
+ */
+function renderLacking(pdf, job) {
+  const rejected = [];
+  // Only empty slots: this thread may have some of them.
+  const had = fontSlots();
+  job.fonts.forEach(([slot, bytes], i) => {
+    if (had.includes(slot)) return;
+    try { registerFont(slot, bytes); } catch (e) { rejected.push([i, errorFields(e)]); }
+  });
+  takeMissing(pdf);
+  const [ok, transfer] = renderWith(pdf, job);
+  return [{ ok, missing: takeMissing(pdf), filled: fontSlots(), rejected }, transfer];
+}
+
 /** @internal The work behind worker.js's render messages. */
 export async function poolWorkerMessage(state, m) {
   try {
@@ -2158,6 +2239,7 @@ export async function poolWorkerMessage(state, m) {
         state.pdf = Pdf.open(m.data, m.options);
         return [{ ok: { pageCount: state.pdf.pageCount } }, []];
       case "render": {
+        if (m.fonts !== undefined) return renderLacking(state.pdf, m);
         const [ok, transfer] = renderWith(state.pdf, m);
         return [{ ok }, transfer];
       }
@@ -2165,8 +2247,7 @@ export async function poolWorkerMessage(state, m) {
         throw new QuireError("internal", `unknown worker message '${m.op}'`);
     }
   } catch (e) {
-    const q = e instanceof QuireError ? e : new QuireError("internal", String(e?.message ?? e));
-    return [{ error: { code: q.code, message: q.message, objId: q.objId, offset: q.offset } }, []];
+    return [{ error: errorFields(e) }, []];
   }
 }
 
@@ -2228,6 +2309,16 @@ export class RenderPool {
   #running = new Set();
   #closed = false;
   #pageCount;
+  /** The `loadFonts` option as a list, or null. */
+  #loader = null;
+  /** The fonts it gave, as `[slot, bytes]`: each thread gets each once. */
+  #fonts = [];
+  /** Slots loaded, or tried with nothing for them. */
+  #have = new Set();
+  /** Slot → the load under way for it. */
+  #loading = new Map();
+  /** How to give up each wait for a load. */
+  #stops = new Set();
 
   constructor(token) {
     if (token !== TOKEN) throw new TypeError("use RenderPool.open");
@@ -2240,14 +2331,15 @@ export class RenderPool {
    * `registerFonts`, `registerCidMaps`, `registerCodecs`; `codecs` is the
    * codecs module's URL or package name, which each worker imports). Where
    * no worker starts, pages render on this thread, and those three are
-   * registered on it. Rejects as `Pdf.open` throws when the document does
-   * not open.
+   * registered on it. `loadFonts` is what `Pdf.loadMissingFonts` takes: a
+   * page that lacked fonts has them loaded and is rendered again before it
+   * resolves. Rejects as `Pdf.open` throws when the document does not open.
    */
   static async open(data, opts = {}) {
     guard();
     if (opts === null || typeof opts !== "object") throw invalid("RenderPool.open options must be an object");
-    checkKeys(opts, [...OPEN_KEYS, "workers", "fonts", "cidMaps", "codecs"], "render pool option");
-    const { workers, fonts, cidMaps, codecs, ...options } = opts;
+    checkKeys(opts, [...OPEN_KEYS, "workers", "fonts", "cidMaps", "codecs", "loadFonts"], "render pool option");
+    const { workers, fonts, cidMaps, codecs, loadFonts, ...options } = opts;
     openArgs(options);
     const n = workers === undefined ? defaultRenderWorkers() : workers;
     if (!Number.isInteger(n) || n < 0 || n > 64) throw invalid("workers must be an integer 0-64");
@@ -2257,6 +2349,7 @@ export class RenderPool {
     pool.#bytes = new Uint8Array(toBytes(data));
     pool.#options = options;
     pool.#setup = poolSetup({ fonts, cidMaps, codecs });
+    if (loadFonts !== undefined) pool.#loader = loaderList(loadFonts);
     const started = await Promise.all(Array.from({ length: n }, () => pool.#startOne()));
     const failed = started.find((s) => s?.error);
     if (failed) {
@@ -2330,12 +2423,18 @@ export class RenderPool {
       if (this.#localBusy || this.#queue.length === 0) return;
       this.#localBusy = true;
       // One page per task, so the thread can do other work between pages.
-      nextTask(() => {
-        this.#localBusy = false;
+      nextTask(async () => {
         const job = this.#next();
         if (job) {
-          try { job.resolve(renderWith(this.#local, job)[0]); } catch (e) { job.reject(e); }
+          try {
+            if (this.#loader === null) job.resolve(renderWith(this.#local, job)[0]);
+            else job.resolve(await this.#renderLocal(job));
+          } catch (e) {
+            job.reject(e);
+          }
+          this.#running.delete(job);
         }
+        this.#localBusy = false;
         this.#pump();
       });
       return;
@@ -2344,6 +2443,91 @@ export class RenderPool {
       const job = this.#next();
       if (!job) return;
       this.#dispatch(this.#idle.pop(), job);
+    }
+  }
+
+  /** `job` on this thread, with the loader: `close` rejects it while it waits. */
+  #renderLocal(job) {
+    this.#running.add(job);
+    // Every font each time: `clearFonts` here may have dropped them, and a
+    // filled slot is left alone.
+    return this.#withFonts(job, new Set(), (fonts) => {
+      if (this.#closed) throw new QuireError("freed", "this RenderPool is closed");
+      return renderLacking(this.#local, { ...job, fonts })[0];
+    });
+  }
+
+  /**
+   * A page for a pool with a font loader: `render` it and, while it lacked
+   * fonts the loader may have, load them and render it again. `sent` holds
+   * the fonts that thread has had; `render` takes the others.
+   */
+  async #withFonts(job, sent, render) {
+    const unsent = () => this.#fonts.filter((f) => !sent.has(f));
+    let fontError;
+    const draw = async () => {
+      const fonts = unsent();
+      for (const f of fonts) sent.add(f);
+      const reply = await render(fonts);
+      for (const [i, e] of reply.rejected) {
+        // Forget it, so a later page loads it again.
+        const at = this.#fonts.indexOf(fonts[i]);
+        if (at >= 0) this.#fonts.splice(at, 1);
+        this.#have.delete(fonts[i][0]);
+        fontError = errorFrom(e);
+      }
+      return reply;
+    };
+    let reply = await draw();
+    while (fontError === undefined && reply.missing.length > 0) {
+      // Fonts that arrived during the render are drawn with first.
+      if (unsent().length === 0) {
+        const slots = slotsFor(reply.missing, (s) => this.#have.has(s) || reply.filled.includes(s));
+        if (slots.length === 0) break;
+        try {
+          await this.#wait(this.#load(slots), job.signal);
+        } catch (e) {
+          if (this.#closed || job.signal?.aborted) throw e;
+          fontError = e ?? new QuireError("internal", "the font loader failed");
+        }
+      }
+      if (unsent().length > 0) reply = await draw();
+    }
+    return fontError === undefined ? reply.ok : { ...reply.ok, fontError };
+  }
+
+  /** Load `slots`, each once however many pages ask; rejects if any load fails. */
+  async #load(slots) {
+    const fresh = slots.filter((s) => !this.#loading.has(s));
+    if (fresh.length > 0) {
+      const done = () => { for (const s of fresh) this.#loading.delete(s); };
+      const load = loadSlots(this.#loader, fresh).then((fonts) => {
+        done();
+        for (const s of fresh) this.#have.add(s);
+        // Copies kept here; each worker is sent a copy of these.
+        for (const [slot, data] of fonts) this.#fonts.push([slot, new Uint8Array(data)]);
+      }, (e) => { done(); throw e; });
+      for (const s of fresh) this.#loading.set(s, load);
+    }
+    const all = await Promise.allSettled(slots.map((s) => this.#loading.get(s)));
+    const failed = all.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+
+  /** Wait for `load`, unless the pool closes or `signal` aborts: it may never end. */
+  async #wait(load, signal) {
+    let stop;
+    const stopped = new Promise((_, reject) => {
+      stop = () => reject(signal?.aborted ? signal.reason : new QuireError("freed", "this RenderPool is closed"));
+    });
+    this.#stops.add(stop);
+    signal?.addEventListener("abort", stop);
+    if (this.#closed || signal?.aborted) stop();
+    try {
+      await Promise.race([stopped, load]);
+    } finally {
+      this.#stops.delete(stop);
+      signal?.removeEventListener("abort", stop);
     }
   }
 
@@ -2357,18 +2541,36 @@ export class RenderPool {
   }
 
   async #dispatch(slot, job) {
-    let reply;
+    const { worker } = slot;
+    let lost = false;
+    const render = async (fonts) => {
+      const message = { op: "render", page: job.page, render: job.render, type: job.type };
+      // Copies, which the worker takes over.
+      if (fonts) message.fonts = fonts.map(([name, data]) => [name, new Uint8Array(data)]);
+      let reply;
+      try {
+        reply = await worker.run(message, message.fonts?.map(([, data]) => data.buffer));
+      } catch (e) {
+        lost = true;
+        throw e;
+      }
+      if (reply.error) throw errorFrom(reply.error);
+      return reply;
+    };
     this.#running.add(job);
     try {
-      reply = await slot.worker.run({ op: "render", page: job.page, render: job.render, type: job.type });
+      if (this.#loader === null) job.resolve((await render()).ok);
+      else job.resolve(await this.#withFonts(job, (worker.sent ??= new Set()), render));
     } catch (e) {
-      this.#running.delete(job);
-      if (this.#closed) return job.reject(new QuireError("freed", "this RenderPool is closed"));
-      job.reject(new QuireError("internal", `the render worker stopped: ${e?.message ?? e}`));
-      return this.#replace(slot);
+      if (this.#closed) job.reject(new QuireError("freed", "this RenderPool is closed"));
+      else if (!lost) job.reject(e);
+      else {
+        this.#running.delete(job);
+        job.reject(new QuireError("internal", `the render worker stopped: ${e?.message ?? e}`));
+        return this.#replace(slot);
+      }
     }
     this.#running.delete(job);
-    if (reply.error) job.reject(errorFrom(reply.error)); else job.resolve(reply.ok);
     if (this.#closed) return;
     this.#idle.push(slot);
     this.#pump();
@@ -2454,6 +2656,8 @@ export class RenderPool {
     // A terminated Web Worker never replies, so pages it was rendering reject here.
     for (const job of [...this.#queue.splice(0), ...this.#running]) job.reject(new QuireError("freed", "this RenderPool is closed"));
     this.#running.clear();
+    for (const stop of this.#stops) stop();
+    this.#fonts = [];
     this.#local?.free();
     this.#local = null;
   }
@@ -2495,6 +2699,7 @@ export function registerFont(slot, data) {
   if (!FONT_SLOTS.includes(slot)) throw invalid(`unknown font slot '${slot}'; one of ${FONT_SLOTS.join(", ")}`);
   const bytes = toBytes(data);
   call(() => rawRegisterFont(slot, bytes));
+  fontsStamp++;
 }
 
 /**
@@ -2509,10 +2714,81 @@ export function registerFonts(fonts) {
 }
 
 /** Remove every registered substitute font. */
-export function clearFonts() { call(() => rawClearFonts()); }
+export function clearFonts() {
+  call(() => rawClearFonts());
+  fontsStamp++;
+}
 
 /** The slots holding at least one registered font. */
 export function fontSlots() { return call(() => JSON.parse(rawFontSlots())); }
+
+// The engine records what it had no font for as `slot << 16 | block`, a
+// block being 64 code points. Which fonts a block needs goes by the scripts
+// in it, as [first, last] ranges.
+const HANGUL = [[0x1100, 0x11ff], [0x3130, 0x318f], [0xa960, 0xa97f], [0xac00, 0xd7ff]];
+const KANA = [[0x3040, 0x30ff], [0x31f0, 0x31ff], [0xff40, 0xff9f]];
+const HAN = [[0x2e80, 0x303f], [0x3100, 0x312f], [0x31a0, 0x31ef], [0x3200, 0x9fff], [0xf900, 0xfaff], [0xfe30, 0xfe4f], [0xff00, 0xffef], [0x20000, 0x323af]];
+const SYMBOLS = [[0x0370, 0x03ff], [0x2000, 0x2bff], [0x1d400, 0x1d7ff], [0x1f000, 0x1fbff], [0xf6c0, 0xf8ff]];
+const holds = (block, ranges) => ranges.some(([first, last]) => block <= last && block + 63 >= first);
+
+/**
+ * @internal The slots to load now for the engine's `missing` entries, given
+ * `has(slot)`: registered, or tried already. For each slot the fonts asked
+ * for, the text takes the first step of its kind with something left to
+ * load: a later step is only for glyphs still missing after the earlier one.
+ * No more than one CJK font of a kind at a time: each is 4.5–8 MB.
+ */
+export function slotsFor(missing, has) {
+  const wanted = new Map();
+  for (const entry of missing) {
+    const slot = FONT_SLOTS[entry >>> 16];
+    if (slot === undefined) continue;
+    if (!wanted.has(slot)) wanted.set(slot, []);
+    wanted.get(slot).push((entry & 0xffff) * 64);
+  }
+  const out = new Set();
+  const take = (...steps) => {
+    const left = steps.map((step) => step.filter((s) => !has(s))).find((step) => step.length > 0);
+    for (const s of left ?? []) out.add(s);
+  };
+  for (const [slot, blocks] of wanted) {
+    const any = (ranges) => blocks.some((b) => holds(b, ranges));
+    if (slot.startsWith("cjk-")) {
+      // Latin draws in sans: no reason to fetch a CJK font for it.
+      if (blocks.every((b) => b < 0x250)) take(["sans"]);
+      else take([slot], any(HANGUL) ? ["cjk-korean"] : []);
+      continue;
+    }
+    if (any(HANGUL)) take(["cjk-korean"]);
+    if (any(KANA)) take(["cjk-japanese"], ["cjk-simplified"], ["cjk-traditional"]);
+    else if (any(HAN)) take(["cjk-simplified"], ["cjk-traditional"], ["cjk-japanese"]);
+    if (blocks.some((b) => !holds(b, HANGUL) && !holds(b, KANA) && !holds(b, HAN))) {
+      // Symbol's Greek and text are drawn in the serif face first.
+      const own = slot === "symbol" ? ["serif", "symbol"] : [slot];
+      take(own, ...(any(SYMBOLS) ? [["symbol"], ["dingbats"]] : []));
+    }
+  }
+  return FONT_SLOTS.filter((s) => out.has(s));
+}
+
+/** `loader` as a list of functions. */
+function loaderList(loader) {
+  const list = Array.isArray(loader) ? [...loader] : [loader];
+  if (list.length === 0 || !list.every((f) => typeof f === "function")) throw invalid("the font loader must be a function, or an array of them");
+  return list;
+}
+
+/**
+ * `[slot, bytes]` for the fonts the loaders have for `slots`, asked all at
+ * once; the first with a slot gives it.
+ */
+async function loadSlots(loaders, slots) {
+  const results = await Promise.all(loaders.map(async (load) => load({ slots: [...slots] })));
+  return slots.flatMap((slot) => {
+    const found = results.map((r) => [r?.[slot] ?? []].flat()).find((v) => v.length > 0) ?? [];
+    return found.map((data) => [slot, toBytes(data)]);
+  });
+}
 
 /**
  * Add one of Adobe's CMaps, from @sahil_fruitwala/quire-pdf-cmaps: a CID →

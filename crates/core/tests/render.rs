@@ -64,6 +64,12 @@ fn render(d: &Document) -> Pixmap {
     d.render_page(0, &RenderOptions::default()).unwrap()
 }
 
+fn render_with(d: &Document, fonts: &quire_pdf::FontSet) -> Pixmap {
+    let mut o = RenderOptions::default();
+    o.fonts = fonts.clone();
+    d.render_page(0, &o).unwrap()
+}
+
 #[test]
 fn fills_strokes_and_geometry() {
     // A red box in the lower-left quarter of user space (y up).
@@ -541,6 +547,87 @@ fn text_with_no_font_to_draw_it_warns_once() {
         missing_fonts(&cjk(), quire_pdf::FontSet::default()).len(),
         1
     );
+}
+
+/// What rendering page 0 with `fonts` lacked: `slot << 16 | block`.
+fn lacking(d: &Document, fonts: &quire_pdf::FontSet) -> Vec<u32> {
+    let mut o = RenderOptions::default();
+    o.fonts = fonts.clone();
+    d.render_page(0, &o).unwrap();
+    d.take_missing_glyphs()
+}
+
+fn entry(slot: quire_pdf::FontSlot, unicode: u32) -> u32 {
+    let at = quire_pdf::FontSlot::all().position(|s| s == slot).unwrap();
+    (at as u32) << 16 | (unicode >> 6)
+}
+
+#[test]
+fn a_render_says_which_fonts_it_lacked() {
+    use quire_pdf::{FontSet, FontSlot};
+    let none = FontSet::new();
+    let mut sans = FontSet::new();
+    sans.add(FontSlot::Sans, &corpus_truetype()).unwrap();
+    let helvetica = || type3_doc("BT /H 30 Tf 5 15 Td (Hello) Tj ET");
+
+    // Nothing registered: one entry a block, and taking empties the list.
+    let d = helvetica();
+    assert!(d.take_missing_glyphs().is_empty());
+    assert_eq!(lacking(&d, &none), [entry(FontSlot::Sans, 0x40)]);
+    assert!(d.take_missing_glyphs().is_empty());
+    assert_eq!(lacking(&d, &none).len(), 1);
+    // The wanted slot holds the glyphs.
+    assert!(lacking(&d, &sans).is_empty());
+
+    // Times drawn in sans still asks for serif.
+    let res = "/Resources <</Font <</F 5 0 R>>>>";
+    let times = [unembedded("Times-Roman", "")];
+    let d = doc(res, "0 g BT /F 30 Tf 5 15 Td (Hi) Tj ET", &times);
+    assert!(ink(&render_with(&d, &sans)) > 20);
+    assert_eq!(d.take_missing_glyphs(), [entry(FontSlot::Serif, 0x40)]);
+
+    // Blanks, hidden text and embedded fonts ask for nothing.
+    for content in [
+        "BT /H 30 Tf (  \\240) Tj ET",
+        "BT /H 30 Tf 3 Tr (Hello) Tj ET",
+        "BT /H 0 Tf (Hello) Tj ET",
+        "BT /T3 30 Tf (abz) Tj ET",
+    ] {
+        assert!(lacking(&type3_doc(content), &none).is_empty(), "{content}");
+    }
+    assert!(lacking(&corpus("fonts-truetype-simple.pdf"), &none).is_empty());
+
+    // A CJK font: its collection's slot, and the hiragana block.
+    let fonts = [
+        "<</Type /Font /Subtype /Type0 /BaseFont /MS-Mincho /Encoding /UniJIS-UCS2-H \
+         /DescendantFonts [6 0 R]>>"
+            .to_string(),
+        "<</Type /Font /Subtype /CIDFontType2 /BaseFont /MS-Mincho /CIDSystemInfo \
+         <</Registry (Adobe) /Ordering (Japan1) /Supplement 6>>>>"
+            .to_string(),
+    ];
+    let res = "/Resources <</Font <</J 5 0 R>>>>";
+    let cjk = || doc(res, "BT /J 30 Tf 5 15 Td <3042> Tj ET", &fonts);
+    for set in [&none, &sans] {
+        assert_eq!(lacking(&cjk(), set), [entry(FontSlot::CjkJapanese, 0x3042)]);
+    }
+}
+
+/// A `RenderCache` keeps fonts and their glyphs, which aren't reported
+/// again until it is cleared.
+#[test]
+fn a_cleared_render_cache_reports_missing_fonts_again() {
+    let d = type3_doc("BT /H 30 Tf (Hi) Tj ET");
+    let mut o = RenderOptions::default();
+    o.fonts = quire_pdf::FontSet::new();
+    let mut cache = RenderCache::new();
+    d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(d.take_missing_glyphs().len(), 1);
+    d.render_page_with(0, &o, &mut cache).unwrap();
+    assert!(d.take_missing_glyphs().is_empty());
+    cache.clear();
+    d.render_page_with(0, &o, &mut cache).unwrap();
+    assert_eq!(d.take_missing_glyphs().len(), 1);
 }
 
 // ---- images (#117) ---------------------------------------------------------
