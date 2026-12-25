@@ -36,6 +36,7 @@ use quire_pdf::{
 mod annots;
 mod attach;
 mod forms;
+mod layers;
 mod nav;
 mod objects;
 mod open;
@@ -47,6 +48,7 @@ mod write;
 pub use annots::*;
 pub use attach::*;
 pub use forms::*;
+pub use layers::*;
 pub use nav::*;
 pub use objects::*;
 pub use open::*;
@@ -415,6 +417,8 @@ pub struct QuireDoc {
     render: RenderCell,
     /// Reusable pixel buffer backing `quire_render_page_view` (D159).
     pixels: RefCell<Vec<u8>>,
+    /// The layers every render shows or hides (`quire_set_render_layers`).
+    layers: Vec<(ObjId, bool)>,
 }
 
 /// A document's render cache, which may move to another thread with its
@@ -448,6 +452,7 @@ impl QuireDoc {
             inherited,
             render: RenderCell::default(),
             pixels: RefCell::new(Vec::new()),
+            layers: Vec::new(),
         }))
     }
 }
@@ -1223,6 +1228,36 @@ pub struct QuirePixmap {
     pub channels: u32,
 }
 
+impl QuireDoc {
+    /// `opts` (NULL for the defaults) with this handle's layer choice.
+    ///
+    /// # Safety
+    /// As `read_options`.
+    unsafe fn render_options(&self, opts: *const QuireRenderOptions) -> Result<RenderOptions> {
+        // SAFETY: per this function's contract.
+        let mut o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        o.layers.clone_from(&self.layers);
+        Ok(o)
+    }
+
+    /// Vector output options: annotations on or off, the raster resolution
+    /// (0 for the default, 150 dpi) and this handle's layer choice.
+    fn vector_options(
+        &self,
+        annotations: bool,
+        raster_dpi: f64,
+    ) -> quire_pdf::render::VectorOptions {
+        let mut o = quire_pdf::render::VectorOptions::default();
+        o.annotations = annotations;
+        if raster_dpi != 0.0 {
+            o.raster_dpi = raster_dpi;
+        }
+        o.fonts = fonts();
+        o.layers.clone_from(&self.layers);
+        o
+    }
+}
+
 /// Render page `page` (#123) into `*out`. `opts` may be NULL for the
 /// defaults (72 dpi, RGBA on white, with annotations).
 ///
@@ -1249,7 +1284,7 @@ pub unsafe extern "C" fn quire_render_page(
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         // SAFETY: per this function's contract.
-        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        let o = unsafe { d.render_options(opts) }?;
         let p = d
             .doc
             .render_page_with(page_index(page)?, &o, &mut d.render.0.borrow_mut())?;
@@ -1311,7 +1346,7 @@ pub unsafe extern "C" fn quire_render_page_view(
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         // SAFETY: per this function's contract.
-        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        let o = unsafe { d.render_options(opts) }?;
         let mut px = d.pixels.borrow_mut();
         let meta =
             d.doc
@@ -1351,7 +1386,7 @@ pub unsafe extern "C" fn quire_render_page_png(
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         // SAFETY: per this function's contract.
-        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        let o = unsafe { d.render_options(opts) }?;
         let p = d
             .doc
             .render_page_with(page_index(page)?, &o, &mut d.render.0.borrow_mut())?;
@@ -1384,7 +1419,7 @@ pub unsafe extern "C" fn quire_render_page_jpeg(
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
         // SAFETY: per this function's contract.
-        let o = unsafe { read_options(opts, QuireRenderOptions::default()) }?.engine()?;
+        let o = unsafe { d.render_options(opts) }?;
         if o.transparent {
             return Err(bad("JPEG has no transparency; render a PNG"));
         }
@@ -1397,18 +1432,6 @@ pub unsafe extern "C" fn quire_render_page_jpeg(
 }
 
 // ---- Vector output (D152) ----
-
-/// Vector output options: annotations on or off, and the raster
-/// resolution (0 for the default, 150 dpi).
-fn vector_options(annotations: bool, raster_dpi: f64) -> quire_pdf::render::VectorOptions {
-    let mut o = quire_pdf::render::VectorOptions::default();
-    o.annotations = annotations;
-    if raster_dpi != 0.0 {
-        o.raster_dpi = raster_dpi;
-    }
-    o.fonts = fonts();
-    o
-}
 
 /// Page `page` as an SVG document (#144, D152), UTF-8 into `*out`, not
 /// NUL-terminated. Paths are vectors, text glyph shapes, images embedded
@@ -1430,9 +1453,10 @@ pub unsafe extern "C" fn quire_render_page_svg(
         *out = QuireBuffer::EMPTY;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
-        let svg = d
-            .doc
-            .render_page_svg(page_index(page)?, &vector_options(annotations, raster_dpi))?;
+        let svg = d.doc.render_page_svg(
+            page_index(page)?,
+            &d.vector_options(annotations, raster_dpi),
+        )?;
         *out = QuireBuffer::from_vec(svg.into_bytes());
         Ok(())
     })
@@ -1469,7 +1493,7 @@ pub unsafe extern "C" fn quire_pages_to_pdf(
         };
         let made = d
             .doc
-            .pages_to_pdf(&pages, &vector_options(annotations, raster_dpi))?;
+            .pages_to_pdf(&pages, &d.vector_options(annotations, raster_dpi))?;
         *out = QuireDoc::new(made, Vec::new());
         Ok(())
     })

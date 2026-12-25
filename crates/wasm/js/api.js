@@ -4,6 +4,7 @@ import {
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
+  setRenderLayer as rawSetRenderLayer,
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
@@ -311,6 +312,204 @@ function engineBytes(at, len) {
   return new Uint8Array(wasmMemory.buffer, at, len);
 }
 
+/**
+ * A `layers` choice, `{ [id]: boolean }`, checked for shape only, as
+ * `[id, shown]` pairs. The ids are checked against the document later.
+ */
+function layerPairs(v, what = "layers") {
+  if (Object.prototype.toString.call(v) !== "[object Object]") throw invalid(`${what} must be an object of { [layer id]: boolean }`);
+  return Object.entries(v).map(([key, shown]) => {
+    const id = Number(key);
+    if (!/^[1-9]\d*$/.test(key) || id > 0xffffffff) throw invalid(`${what} keys must be layer ids, not '${key}'`);
+    if (typeof shown !== "boolean") throw invalid(`${what}[${key}] must be true or false`);
+    return [id, shown];
+  });
+}
+
+// As `crates/core/src/layers.rs` has them.
+const MAX_LAYER_NAME = 4096;
+const MAX_VIEW_GROUPS = 100_000;
+/** The engine's default `maxRefChainDepth`. */
+const MAX_LAYER_REFS = 64;
+
+/**
+ * `pdf`'s objects for one layer operation, each read once: a file can refer
+ * to one large object many times. Values that are the same object in the
+ * file are therefore the same value here.
+ */
+class LayerReader {
+  #pdf;
+  #read = new Map();
+  constructor(pdf) { this.#pdf = pdf; }
+  get trailer() { return this.#pdf.trailer; }
+  object(ref) {
+    const key = refKey(ref);
+    if (!this.#read.has(key)) this.#read.set(key, this.#pdf.object(ref));
+    return this.#read.get(key);
+  }
+}
+
+/** `value` with references followed, or null where they lead nowhere. */
+function follow(pdf, value) {
+  try {
+    for (let n = 0; value instanceof PdfRef; n++) {
+      if (n === MAX_LAYER_REFS) return null;
+      value = pdf.object(value);
+    }
+    return value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The dictionary `value` is or refers to, or null. A stream gives its own. */
+function dictOf(pdf, value) {
+  const v = follow(pdf, value);
+  if (v instanceof PdfStream) return v.dict;
+  return v !== null && typeof v === "object" && Object.getPrototypeOf(v) === null ? v : null;
+}
+
+/** The array `value` is or refers to, else an empty one. */
+function arrayOf(pdf, value) {
+  const v = follow(pdf, value);
+  return Array.isArray(v) ? v : [];
+}
+
+/** The name `value` is or refers to, or undefined. */
+function nameOf(pdf, value) {
+  const v = follow(pdf, value);
+  return v instanceof PdfName ? v.name : undefined;
+}
+
+/** The text string `value` is or refers to, or "" (cut where the engine cuts it). */
+function layerName(pdf, value) {
+  const v = follow(pdf, value);
+  return v instanceof PdfString ? new PdfString(v.bytes.subarray(0, MAX_LAYER_NAME)).text : "";
+}
+
+const refKey = (ref) => `${ref.num} ${ref.gen}`;
+
+/** The references in the array `value`, as keys. */
+function refKeys(pdf, value) {
+  return new Set(arrayOf(pdf, value).filter((v) => v instanceof PdfRef).map(refKey));
+}
+
+/**
+ * The layers as `Document::layers` in the engine lists them (D283), each
+ * with its reference and its undecoded name, and `/OCProperties /D` (null
+ * when there is none). `pdf` is a `LayerReader` here and below.
+ */
+function readLayers(pdf) {
+  const catalog = dictOf(pdf, pdf.trailer.Root);
+  const props = catalog && dictOf(pdf, catalog.OCProperties);
+  if (!props) return { layers: [], config: null };
+  const config = dictOf(pdf, props.D);
+  const baseOff = config !== null && nameOf(pdf, config.BaseState) === "OFF";
+  const listed = refKeys(pdf, config?.[baseOff ? "ON" : "OFF"]);
+  const locked = refKeys(pdf, config?.Locked);
+  const seen = new Set();
+  const layers = [];
+  for (const ref of arrayOf(pdf, props.OCGs)) {
+    if (!(ref instanceof PdfRef) || seen.has(ref.num)) continue;
+    seen.add(ref.num);
+    const group = follow(pdf, ref);
+    // A dictionary, and not a membership dictionary.
+    if (group === null || typeof group !== "object" || Object.getPrototypeOf(group) !== null) continue;
+    if (nameOf(pdf, group.Type) === "OCMD") continue;
+    const key = refKey(ref);
+    layers.push({
+      ref,
+      name: group.Name,
+      visible: baseOff ? listed.has(key) : !listed.has(key),
+      locked: locked.has(key),
+    });
+  }
+  return { layers, config };
+}
+
+/**
+ * `pairs` checked against the document's layers and expanded by its radio
+ * button groups (`/D /RBGroups`), as `[ref, shown]` in the layers' order:
+ * a layer chosen on turns off the other members of its groups that the
+ * caller didn't choose.
+ */
+function chooseLayers(pdf, pairs) {
+  if (pairs.length === 0) return [];
+  const { layers, config } = readLayers(pdf);
+  const byId = new Map(layers.map((l) => [l.ref.num, l]));
+  const given = new Map();
+  for (const [id, shown] of pairs) {
+    const layer = byId.get(id);
+    if (!layer) throw invalid(`object ${id} is not a layer`);
+    given.set(refKey(layer.ref), shown);
+  }
+  const out = new Map(given);
+  const keys = new Set(layers.map((l) => refKey(l.ref)));
+  const seen = new Set();
+  for (const group of arrayOf(pdf, config?.RBGroups)) {
+    // A file can name one large array many times.
+    const array = arrayOf(pdf, group);
+    if (seen.has(array)) continue;
+    seen.add(array);
+    const members = [...refKeys(pdf, group)].filter((k) => keys.has(k));
+    if (!members.some((k) => given.get(k) === true)) continue;
+    for (const k of members) if (!given.has(k)) out.set(k, false);
+  }
+  return layers.filter((l) => out.has(refKey(l.ref))).map((l) => [l.ref, out.get(refKey(l.ref))]);
+}
+
+/** `choices` (from `chooseLayers`) written into the configuration `config`. */
+function chooseInConfig(pdf, config, choices) {
+  const keys = new Set(choices.map(([ref]) => refKey(ref)));
+  const listed = (v) => v instanceof PdfRef && keys.has(refKey(v));
+  const base = nameOf(pdf, config.BaseState);
+  // A list is needed for the states `/BaseState` doesn't already give.
+  const lists = [["ON", true, base !== undefined && base !== "ON"], ["OFF", false, base !== "OFF"]];
+  for (const [key, shown, needed] of lists) {
+    const old = arrayOf(pdf, config[key]);
+    const kept = old.filter((v) => !listed(v));
+    const added = needed ? choices.filter((c) => c[1] === shown).map((c) => c[0]) : [];
+    // An unchanged list stays as it is, indirect or not.
+    if (kept.length !== old.length || added.length) config[key] = [...kept, ...added];
+  }
+  let changed = false;
+  let read = 0;
+  const seen = new Set();
+  const entries = [];
+  for (const entry of arrayOf(pdf, config.AS)) {
+    const app = dictOf(pdf, entry);
+    if (!app || nameOf(pdf, app.Event) !== "View") { entries.push(entry); continue; }
+    // A repeated entry says nothing new.
+    if (seen.has(app)) { changed = true; continue; }
+    seen.add(app);
+    const groups = arrayOf(pdf, app.OCGs);
+    read += groups.length;
+    if (read > MAX_VIEW_GROUPS) throw new QuireError("limit:objects", "/AS lists too many groups");
+    if (!groups.some(listed)) { entries.push(entry); continue; }
+    changed = true;
+    entries.push(Object.assign(Object.create(null), app, { OCGs: groups.filter((v) => !listed(v)) }));
+  }
+  if (changed) config.AS = entries;
+}
+
+/**
+ * Run `render` with `choices` (from `chooseLayers`, or none) set in the
+ * engine for it.
+ */
+function withLayers(choices, render) {
+  if (!choices?.length) return call(render);
+  try {
+    for (const [ref, shown] of choices) call(() => rawSetRenderLayer(ref.num, ref.gen, shown));
+    return call(render);
+  } finally {
+    // Object 0 drops the choices a failed render didn't take.
+    call(() => rawSetRenderLayer(0, 0, false));
+  }
+}
+
+/** Pixel formats, by the number the engine takes. */
+const PIXEL_FORMATS = ["rgba", "rgb", "gray", "graya"];
+
 /** Checked arguments for the engine's renderPage / renderPageImage. */
 /** The default `maxBytes`, as `DEFAULT_MAX_RENDER_BYTES` in the engine. */
 const MAX_BYTES = 256 * 1024 * 1024;
@@ -327,7 +526,8 @@ function renderArgs(page, opts, usage) {
   const px = (v, name) => { if (v !== undefined && !(Number.isInteger(v) && v > 0 && v <= 65535)) throw invalid(`${name} must be a whole number of pixels, 1–65535`); return v; };
   const scale = pos(opts.scale, "scale") ?? 1, dpi = pos(opts.dpi, "dpi");
   const width = px(opts.width, "width"), height = px(opts.height, "height");
-  const format = opts.format ?? "rgba";
+  const format = PIXEL_FORMATS.indexOf(opts.format ?? "rgba");
+  if (format < 0) throw invalid('format is "rgba", "rgb", "gray" or "graya"');
   let bg = [];
   if (opts.background !== undefined) {
     if (!Array.isArray(opts.background) || opts.background.length !== 3 || !opts.background.every((v) => typeof v === "number" && Number.isFinite(v))) throw invalid("background must be [r, g, b] with 0–1 components");
@@ -342,7 +542,9 @@ function renderArgs(page, opts, usage) {
     }
     region = r;
   }
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), checkMaxBytes(opts.maxBytes)];
+  const maxBytes = checkMaxBytes(opts.maxBytes);
+  if (opts.layers !== undefined) layerPairs(opts.layers);
+  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
 }
 
 /** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
@@ -704,12 +906,14 @@ export class Pdf {
   static pagesToPdf(pdf, opts) {
     guard();
     if (!(pdf instanceof Pdf)) throw invalid("pagesToPdf needs a Pdf");
-    checkKeys(opts, ["pages", "annotations", "rasterDpi"], "pagesToPdf option");
-    const { pages, annotations = true, rasterDpi = 150 } = opts ?? {};
+    checkKeys(opts, ["pages", "annotations", "rasterDpi", "layers"], "pagesToPdf option");
+    const { pages, annotations = true, rasterDpi = 150, layers } = opts ?? {};
     const [spec, list] = pagesArgs(pages);
     const [ann, dpi] = vectorArgs(annotations, rasterDpi);
+    const pairs = layers === undefined ? [] : layerPairs(layers);
     const src = pdf.#live();
-    return new Pdf(call(() => RawPdf.pagesToPdf(src, spec, list, ann, dpi)), TOKEN);
+    const choices = chooseLayers(new LayerReader(pdf), pairs);
+    return new Pdf(withLayers(choices, () => RawPdf.pagesToPdf(src, spec, list, ann, dpi)), TOKEN);
   }
 
   /**
@@ -1528,13 +1732,19 @@ export class Pdf {
     return { width: p.width, height: p.height, stride: p.stride, format: p.format, get data() { return view(); } };
   }
 
+  /** `opts.layers` checked and expanded; nothing is read without it. */
+  #chooseLayers(opts) {
+    return opts.layers === undefined ? undefined : chooseLayers(new LayerReader(this), layerPairs(opts.layers));
+  }
+
   /** Renders into this Pdf's pixel buffer in engine memory (D159). */
   #render(page, opts, name) {
     const r = this.#live();
-    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes? }`);
+    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes?, layers? }`);
+    const choices = this.#chooseLayers(opts);
     this.#renders++;
-    const [at, len, w, h, ch] = call(() => r.renderPage(...a));
-    return { at, len, width: w, height: h, stride: w * ch, format: a[5] };
+    const [at, len, w, h, ch] = withLayers(choices, () => r.renderPage(...a));
+    return { at, len, width: w, height: h, stride: w * ch, format: PIXEL_FORMATS[a[5]] };
   }
 
   /**
@@ -1547,15 +1757,16 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes?, layers? }");
     const type = opts.type ?? "png";
     if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
     const quality = opts.quality ?? 85;
     if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
     if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+    const choices = this.#chooseLayers(opts);
     // It draws in the same pixel buffer, so earlier views end here too.
     this.#renders++;
-    const out = call(() => r.renderPageImage(...a, type, quality));
+    const out = withLayers(choices, () => r.renderPageImage(...a, type === "jpeg" ? quality : 0));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };
   }
@@ -1569,10 +1780,11 @@ export class Pdf {
   renderPageSvg(page, opts = {}) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
-    checkKeys(opts, ["annotations", "rasterDpi", "maxBytes"], "renderPageSvg option");
+    checkKeys(opts, ["annotations", "rasterDpi", "maxBytes", "layers"], "renderPageSvg option");
     const [ann, dpi] = vectorArgs(opts.annotations ?? true, opts.rasterDpi ?? 150);
     const maxBytes = checkMaxBytes(opts.maxBytes) ?? MAX_BYTES;
-    return call(() => r.renderPageSvg(page, ann, dpi, maxBytes));
+    const choices = this.#chooseLayers(opts);
+    return withLayers(choices, () => r.renderPageSvg(page, ann, dpi, maxBytes));
   }
 
   /**
@@ -1845,6 +2057,65 @@ export class Pdf {
       const bytes = await this.saveAsync({ ...plan.options(step), workers });
       return { bytes, report: this.lastSaveReport };
     });
+  }
+
+  // ---- Layers (optional content, D283), over the object API. ----
+
+  /**
+   * The document's layers, in `/OCProperties /OCGs` order:
+   * `[{ id, name, visible, locked }]`, with `visible` as the default
+   * configuration shows it.
+   */
+  get layers() {
+    this.#live();
+    const pdf = new LayerReader(this);
+    return readLayers(pdf).layers.map(({ ref, name, visible, locked }) => ({ id: ref.num, name: layerName(pdf, name), visible, locked }));
+  }
+
+  /**
+   * Make `choices`, `{ [id]: boolean }`, the default the document opens
+   * with, once saved. The `layers` render option is for one render instead.
+   */
+  setDefaultLayers(choices) {
+    this.#live();
+    const pdf = new LayerReader(this);
+    const chosen = chooseLayers(pdf, layerPairs(choices, "choices"));
+    if (chosen.length === 0) return;
+    // Rewrite one object: the innermost indirect one of the catalog,
+    // `/OCProperties` and `/D`.
+    let holder = pdf.trailer.Root;
+    let path = [];
+    let dict = dictOf(pdf, holder);
+    for (const key of ["OCProperties", "D"]) {
+      const entry = dict?.[key];
+      const next = dictOf(pdf, entry);
+      if (next && entry instanceof PdfRef) {
+        for (let v = entry; v instanceof PdfRef; v = pdf.object(v)) holder = v;
+        path = [];
+      } else {
+        path.push(key);
+      }
+      dict = next;
+    }
+    const object = pdf.object(holder);
+    const stream = object instanceof PdfStream;
+    let at = stream ? object.dict : object;
+    for (const key of path.slice(0, -1)) at = at[key] instanceof PdfStream ? at[key].dict : at[key];
+    // A missing or unreadable `/D` is replaced.
+    const config = dict ?? Object.create(null);
+    chooseInConfig(pdf, config, chosen);
+    let whole = object;
+    if (path.length === 0) {
+      if (stream) object.dict = config;
+      else whole = config;
+    } else {
+      at[path[path.length - 1]] = config;
+    }
+    // By the object's own generation: a file can refer to it by another,
+    // and `setObject` wants the right one.
+    const ref = this.objectRefs().find((r) => r.num === holder.num) ?? holder;
+    if (stream) this.setStream(ref, whole.dict);
+    else this.setObject(ref, whole);
   }
 
   // ---- Object API (#142, D143). Values are copies; see objects.js. ----
@@ -2224,7 +2495,7 @@ async function runJobs(jobs, n) {
   }
 }
 
-const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "maxBytes"];
+const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "maxBytes", "layers"];
 const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
 
 /** A QuireError from its fields, as a worker sends them. */
@@ -2244,6 +2515,8 @@ function poolRenderArgs(page, opts) {
   if (signal !== undefined && !(typeof signal === "object" && signal !== null && typeof signal.aborted === "boolean")) throw invalid("signal must be an AbortSignal");
   const render = {};
   for (const k of RENDER_KEYS) if (opts[k] !== undefined) render[k] = opts[k];
+  // A copy: the page may wait, and a proxy can't be posted to a worker.
+  if (render.layers !== undefined) render.layers = { ...render.layers };
   if (type !== "pixels") Object.assign(render, { type, quality });
   return { page, render, type, signal };
 }

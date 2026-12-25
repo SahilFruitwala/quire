@@ -818,6 +818,7 @@ impl Document {
                 &mut fonts,
                 opts.annotations,
                 &opts.codecs,
+                &opts.layers,
             );
             next_id = dev.next_id();
             let err = dev.err.take();

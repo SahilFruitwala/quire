@@ -498,6 +498,18 @@ export class Pdf implements Disposable {
   pageLabel(page: number): string;
   /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
   setPageLabels(ranges: PageLabelRangeInput[]): void;
+  /**
+   * The document's layers (D283), in `/OCProperties /OCGs` order; empty
+   * when it has none. `visible` is the default, whatever a render chose.
+   */
+  readonly layers: LayerInfo[];
+  /**
+   * Change the default the document opens with (`/OCProperties /D`), for
+   * `save` to keep; to choose layers for one render, pass `layers` to the
+   * render instead. Radio button groups apply as there. The layers named
+   * also leave `/AS`'s entries for viewing, which would override them.
+   */
+  setDefaultLayers(choices: LayerChoices): void;
   /** Embedded files, file attachment annotations and catalog associated files. */
   readonly attachments: AttachmentInfo[];
   /** An attachment's bytes, by embedded-file name or by an entry of `attachments`. */
@@ -1098,6 +1110,21 @@ export interface AnnotationCloud {
   cloud?: 1 | 2;
 }
 
+/** A layer (optional content group, D283). */
+export interface LayerInfo {
+  /** Its object number: the key in `LayerChoices`. */
+  id: number;
+  /** `/Name`, or "" when it has none. */
+  name: string;
+  /** Whether the document's default configuration shows it. */
+  visible: boolean;
+  /** Listed in `/Locked`: viewers don't let the reader switch it. Choices made here are not refused. */
+  locked: boolean;
+}
+
+/** Layer id to shown (`true`) or hidden. */
+export type LayerChoices = Record<number, boolean>;
+
 export interface RenderOptions {
   scale?: number;
   dpi?: number;
@@ -1129,6 +1156,14 @@ export interface RenderOptions {
    * more than the default. At most 4294967295.
    */
   maxBytes?: number;
+  /**
+   * Layers to show (`true`) or hide for this render only (D283); layers
+   * not named keep the document's default, and the document isn't changed.
+   * A layer chosen on turns off the other members of its radio button
+   * groups that aren't named here. An id that isn't one of `pdf.layers`
+   * is `invalid-argument`. `setDefaultLayers` changes the default instead.
+   */
+  layers?: LayerChoices;
 }
 
 export interface RenderImageOptions extends RenderOptions {
@@ -1305,6 +1340,8 @@ export interface VectorOptions {
   annotations?: boolean;
   /** Resolution of shadings, tiled patterns and soft masks; default 150. */
   rasterDpi?: number;
+  /** Layers shown or hidden for this output only, as in `RenderOptions`. */
+  layers?: LayerChoices;
 }
 
 /** One-shot images → PDF (`Pdf.fromImages`, save, free). */
