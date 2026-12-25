@@ -27,11 +27,14 @@ use crate::object::{Dict, Object};
 /// those collections, with an Identity encoding (CID = code), uses the map
 /// for codes its `/ToUnicode` doesn't cover.
 ///
+/// It also holds code → CID CMaps (`90ms-RKSJ-H`, …; #268), added with
+/// [`CidMaps::add_encoding`].
+///
 /// With the `bundled-cmaps` feature (default in native builds, disabled in
-/// WASM), [`CidMaps::default`] includes all five Adobe CMaps, inflated and
-/// parsed lazily per collection on first use; caller-supplied maps added
-/// with [`CidMaps::add`] still take precedence. In WASM, callers supply them
-/// from `@sahil_fruitwala/quire-pdf-cmaps`.
+/// WASM), [`CidMaps::default`] includes all five Adobe CMaps and the
+/// predefined non-Unicode code → CID CMaps, each inflated and parsed lazily
+/// on first use; caller-supplied ones still take precedence. In WASM, callers
+/// supply them from `@sahil_fruitwala/quire-pdf-cmaps`.
 ///
 /// Cheap to clone. A map is parsed on first use, once, and shared by
 /// every clone: registering all five costs nothing for the collections a
@@ -81,12 +84,28 @@ struct LazyEncoding {
 #[cfg(feature = "bundled-cmaps")]
 mod bundled {
     use super::*;
+    use crate::font::CMap;
     use std::sync::OnceLock;
 
     /// Order must match `BUNDLED_CMAP_COLLECTIONS` in `scripts/build-fonts.py`.
     pub(super) const ORDERINGS: [&[u8]; 5] = [b"Japan1", b"GB1", b"CNS1", b"Korea1", b"KR"];
+    /// Entries 5 onwards of `cmaps.bin`; order must match
+    /// `BUNDLED_CMAP_ENCODINGS` in `scripts/build-fonts.py`.
+    #[rustfmt::skip]
+    pub(super) const ENCODINGS: [&[u8]; 41] = [
+        b"83pv-RKSJ-H", b"90ms-RKSJ-H", b"90ms-RKSJ-V", b"90msp-RKSJ-H", b"90msp-RKSJ-V",
+        b"90pv-RKSJ-H", b"Add-RKSJ-H", b"Add-RKSJ-V", b"EUC-H", b"EUC-V", b"Ext-RKSJ-H",
+        b"Ext-RKSJ-V", b"H", b"V",
+        b"GB-EUC-H", b"GB-EUC-V", b"GBpc-EUC-H", b"GBpc-EUC-V", b"GBK-EUC-H", b"GBK-EUC-V",
+        b"GBKp-EUC-H", b"GBKp-EUC-V", b"GBK2K-H", b"GBK2K-V",
+        b"B5pc-H", b"B5pc-V", b"HKscs-B5-H", b"HKscs-B5-V", b"ETen-B5-H", b"ETen-B5-V",
+        b"ETenms-B5-H", b"ETenms-B5-V", b"CNS-EUC-H", b"CNS-EUC-V",
+        b"KSC-EUC-H", b"KSC-EUC-V", b"KSCms-UHC-H", b"KSCms-UHC-V", b"KSCms-UHC-HW-H",
+        b"KSCms-UHC-HW-V", b"KSCpc-EUC-H",
+    ];
     static DATA: &[u8] = include_bytes!("cmaps.bin");
     static CACHE: [OnceLock<Option<Arc<ToUnicode>>>; 5] = [const { OnceLock::new() }; 5];
+    static ENCODING_CACHE: [OnceLock<Option<CMap>>; 41] = [const { OnceLock::new() }; 41];
 
     pub(super) fn get(registry: &[u8], ordering: &[u8]) -> Option<Arc<ToUnicode>> {
         if registry != b"Adobe" {
@@ -94,10 +113,26 @@ mod bundled {
         }
         let idx = ORDERINGS.iter().position(|o| *o == ordering)?;
         let cell = CACHE.get(idx)?;
-        cell.get_or_init(|| load_collection(idx)).clone()
+        cell.get_or_init(|| Some(Arc::new(ToUnicode::parse(&entry(idx)?))))
+            .clone()
     }
 
-    fn load_collection(target: usize) -> Option<Arc<ToUnicode>> {
+    /// The code → CID CMap `name`; its `usecmap` parent is a bundled one too.
+    pub(super) fn encoding(name: &[u8]) -> Option<CMap> {
+        let i = ENCODINGS.iter().position(|n| *n == name)?;
+        ENCODING_CACHE
+            .get(i)?
+            .get_or_init(|| {
+                let raw = entry(ORDERINGS.len().checked_add(i)?)?;
+                Some(CMap::parse_with(&raw, &|base| {
+                    encoding(base).unwrap_or_else(|| CMap::predefined(base))
+                }))
+            })
+            .clone()
+    }
+
+    /// Entry `target` of `cmaps.bin`, inflated.
+    fn entry(target: usize) -> Option<Vec<u8>> {
         if DATA.get(..4)? != b"QCM1" {
             return None;
         }
@@ -115,10 +150,7 @@ mod bundled {
                 usize::try_from(u32::from_be_bytes(entry.get(5..9)?.try_into().ok()?)).ok()?;
             let comp = DATA.get(pos..pos.checked_add(len)?)?;
             let (raw, end) = crate::flate::inflate_capped(comp, 2 * 1024 * 1024);
-            if end == crate::flate::End::Complete {
-                return Some(Arc::new(ToUnicode::parse(&raw)));
-            }
-            return None;
+            return (end == crate::flate::End::Complete).then_some(raw);
         }
         None
     }
@@ -136,7 +168,8 @@ impl CidMaps {
     }
 
     /// The bundled Adobe CID → Unicode CMaps (`Japan1`, `GB1`, `CNS1`,
-    /// `Korea1`, `KR`), inflated and parsed lazily per collection on first use.
+    /// `Korea1`, `KR`) and predefined code → CID CMaps, each inflated and
+    /// parsed lazily on first use.
     #[cfg(feature = "bundled-cmaps")]
     pub fn bundled() -> CidMaps {
         CidMaps {
@@ -236,23 +269,34 @@ impl CidMaps {
         self.maps.is_empty() && self.encodings.is_empty()
     }
 
-    /// A registered code → CID CMap by `/CMapName` (such as `90ms-RKSJ-H`,
-    /// `GBK-EUC-H`, `KSCms-UHC-H`; #268), parsed lazily on first use.
+    /// A registered or bundled code → CID CMap by `/CMapName` (such as
+    /// `90ms-RKSJ-H`, `GBK-EUC-H`, `KSCms-UHC-H`; #268), parsed lazily on
+    /// first use.
     pub(crate) fn get_encoding(&self, name: &[u8]) -> Option<crate::font::CMap> {
-        let enc = self
+        self.encoding_at(name, 0)
+    }
+
+    /// `depth` counts `usecmap` steps, so CMaps that name each other end.
+    fn encoding_at(&self, name: &[u8], depth: u8) -> Option<crate::font::CMap> {
+        let found = self
             .encodings
             .iter()
-            .find_map(|(k, m)| (k.as_ref() == name).then_some(m))?;
-        Some(
-            enc.parsed
-                .get_or_init(|| {
-                    crate::font::CMap::parse_with(&enc.data, |base| {
-                        self.get_encoding(base)
-                            .unwrap_or_else(|| crate::font::CMap::predefined(base))
-                    })
-                })
-                .clone(),
-        )
+            .find_map(|(k, m)| (k.as_ref() == name).then_some(m));
+        #[cfg(feature = "bundled-cmaps")]
+        if found.is_none() && self.bundled {
+            return bundled::encoding(name);
+        }
+        let enc = found.filter(|_| depth < 8)?;
+        if let Some(m) = enc.parsed.get() {
+            return Some(m.clone());
+        }
+        // Parsed outside the cell: a CMap that leads back to itself would
+        // wait on its own lock.
+        let m = crate::font::CMap::parse_with(&enc.data, &|base| {
+            self.encoding_at(base, depth.saturating_add(1))
+                .unwrap_or_else(|| crate::font::CMap::predefined(base))
+        });
+        Some(enc.parsed.get_or_init(|| m).clone())
     }
 
     /// The map for `registry`-`ordering`, parsed now if it wasn't yet.
@@ -586,11 +630,13 @@ impl TextMap {
                         b"GBK-EUC"
                             | b"GB-EUC"
                             | b"GBpc-EUC"
+                            | b"GBKp-EUC"
                             | b"GBK2K"
                             | b"B5pc"
                             | b"ETen-B5"
                             | b"ETenms-B5"
                             | b"HKscs-B5"
+                            | b"CNS-EUC"
                             | b"KSCms-UHC"
                             | b"KSCms-UHC-HW"
                             | b"KSC-EUC"
@@ -659,6 +705,11 @@ impl TextMap {
             if let Ok(s) = std::str::from_utf8(slice) {
                 return Some(s.to_owned());
             }
+        }
+        // A space, or a control code (notdef: drawn as a space). Adobe's
+        // maps give the half-width space's CID as U+2002.
+        if maps.ascii_single_byte && len == 1 && code <= 0x20 {
+            return Some(" ".to_owned());
         }
         let cid_key = cid.unwrap_or(code);
         if (cid.is_none() || cid_key != 0 || code == 0)
@@ -1239,6 +1290,36 @@ mod tests {
         for name in ["g123", "", ".notdef", "uniZZZZ", "f_bogus"] {
             assert_eq!(name_to_text(name.as_bytes()), None, "{name}");
         }
+    }
+
+    #[cfg(feature = "bundled-cmaps")]
+    #[test]
+    fn every_bundled_encoding_cmap_loads() {
+        let maps = CidMaps::default();
+        for name in bundled::ENCODINGS {
+            let shown = String::from_utf8_lossy(name);
+            let m = maps.get_encoding(name).expect("bundled CMap should load");
+            assert!(m.has_cid_mappings(), "{shown}");
+            assert_eq!(m.vertical, name.ends_with(b"V"), "{shown}");
+            assert!(CidMaps::new().get_encoding(name).is_none(), "{shown}");
+        }
+    }
+
+    #[test]
+    fn encoding_cmaps_that_use_each_other_end() {
+        let mut maps = CidMaps::new();
+        for (name, base, code) in [("A-H", "B-H", "41"), ("B-H", "A-H", "42")] {
+            maps.add_encoding(
+                format!(
+                    "/CMapName /{name} def /{base} usecmap \
+                     1 begincidchar <{code}> 7 endcidchar"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        let m = maps.get_encoding(b"A-H").unwrap();
+        assert_eq!([m.cid(0x41, 1), m.cid(0x42, 1)], [7, 7]);
     }
 
     #[cfg(feature = "bundled-cmaps")]

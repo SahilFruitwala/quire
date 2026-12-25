@@ -1269,6 +1269,34 @@ test("registerCidMap maps Adobe-Japan1 CIDs in fonts without /ToUnicode (#125, D
   assert.equal(cleared.pageText(0), "\uFFFD\uFFFD\n\n");
 });
 
+test("registerCidMap accepts an encoding CMap, so 90ms-RKSJ-H text extracts (#268)", async () => {
+  const bytes = buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources <</Font <</J 5 0 R>>>>>>",
+    "<</Length 44>>\nstream\nBT /J 10 Tf 5 15 Td <93FA967B8CEA41B1> Tj ET\nendstream",
+    "<</Type /Font /Subtype /Type0 /BaseFont /Ryumin-Light /Encoding /90ms-RKSJ-H /DescendantFonts [6 0 R]>>",
+    "<</Type /Font /Subtype /CIDFontType0 /BaseFont /Ryumin-Light /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 2>>>>",
+  ]);
+  // Japan1's maps as the quire-cmaps package ships them, when it has been
+  // built; minimal ones when it hasn't.
+  const built = new URL("../../../target/fonts/quire-cmaps/node.js", import.meta.url);
+  const text = (s) => new TextEncoder().encode(s);
+  const maps = existsSync(built)
+    ? await (await import(built)).loadCidMaps({ collections: ["Adobe-Japan1"] })
+    : [
+      text("/CMapName /Adobe-Japan1-UCS2 def 5 beginbfchar <0001> <65E5> <0002> <672C> <0003> <8A9E> <0022> <0041> <0147> <FF71> endbfchar"),
+      text("/CMapName /90ms-RKSJ-H def 3 begincodespacerange <00> <80> <A0> <DF> <8140> <9FFC> endcodespacerange 5 begincidchar <93FA> 1 <967B> 2 <8CEA> 3 <41> 34 <B1> 327 endcidchar"),
+    ];
+  clearCidMaps();
+  const names = registerCidMaps(maps);
+  assert.ok(names.includes("Adobe-Japan1") && names.includes("90ms-RKSJ-H"), String(names));
+  using pdf = Pdf.open(bytes);
+  assert.equal(pdf.pageText(0), "日本語Aｱ\n\n");
+  assert.equal(registerCidMap(text("/CMapName /Mine-H def 1 begincidchar <41> 1 endcidchar")), "Mine-H");
+  clearCidMaps();
+});
+
 test("saveTo streams the same bytes save returns, sized up front (#53)", () => {
   for (const name of [...valid, "image.pdf"]) {
     using pdf = Pdf.open(corpus(name));

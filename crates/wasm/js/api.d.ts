@@ -1287,17 +1287,19 @@ export function clearFonts(): void;
 /** The slots holding at least one registered font. */
 export function fontSlots(): FontSlot[];
 /**
- * Add a CID → Unicode CMap for an Adobe character collection, such as
- * `Adobe-Japan1-UCS2` (`@sahil_fruitwala/quire-pdf-cmaps` ships Adobe's five).
- * Text in a composite font of that collection with an Identity encoding then
+ * Add one of Adobe's CMaps (`@sahil_fruitwala/quire-pdf-cmaps` ships them): a
+ * CID → Unicode map for a character collection, such as `Adobe-Japan1-UCS2`, or
+ * a predefined code → CID encoding, such as `90ms-RKSJ-H`. Text in a composite
+ * font of that collection with an Identity encoding, or an added one, then
  * maps where the PDF's `/ToUnicode` doesn't. Applies to documents opened
  * later in this WASM instance; each worker registers its own. Returns the
- * collection (`"Adobe-Japan1"`). Throws `invalid-argument` for anything else.
+ * collection (`"Adobe-Japan1"`) or the encoding's name (`"90ms-RKSJ-H"`).
+ * Throws `invalid-argument` for anything else.
  */
 export function registerCidMap(data: Uint8Array | ArrayBuffer): string;
 /** `registerCidMap` for each, e.g. what `loadCidMaps()` from @sahil_fruitwala/quire-pdf-cmaps gives. */
 export function registerCidMaps(maps: (Uint8Array | ArrayBuffer)[]): string[];
-/** Remove every registered CID → Unicode map. */
+/** Remove every registered CMap. */
 export function clearCidMaps(): void;
 
 /** The decoders of @sahil_fruitwala/quire-pdf-codecs, as its `loadCodecs()` resolves them. */

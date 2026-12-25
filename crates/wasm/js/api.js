@@ -2515,12 +2515,14 @@ export function clearFonts() { call(() => rawClearFonts()); }
 export function fontSlots() { return call(() => JSON.parse(rawFontSlots())); }
 
 /**
- * Add a CID → Unicode CMap for an Adobe character collection (#125, D107),
- * such as `Adobe-Japan1-UCS2` from @sahil_fruitwala/quire-pdf-cmaps. Text in
- * a composite font of that collection with an Identity encoding and no
- * `/ToUnicode` then extracts (and draws with substitute fonts) instead of
- * giving U+FFFD. Applies to documents opened later in this WASM instance.
- * Returns the collection, e.g. `"Adobe-Japan1"`.
+ * Add one of Adobe's CMaps, from @sahil_fruitwala/quire-pdf-cmaps: a CID →
+ * Unicode map for a character collection (#125, D107), such as
+ * `Adobe-Japan1-UCS2`, or a predefined code → CID encoding, such as
+ * `90ms-RKSJ-H` (#268). Text in a composite font of that collection with no
+ * `/ToUnicode`, and an Identity encoding or an added one, then extracts (and
+ * draws with substitute fonts) instead of giving U+FFFD. Applies to documents
+ * opened later in this WASM instance. Returns the collection, e.g.
+ * `"Adobe-Japan1"`, or the encoding's name.
  */
 export function registerCidMap(data) {
   const bytes = toBytes(data);
@@ -2533,7 +2535,7 @@ export function registerCidMaps(maps) {
   return maps.map((m) => registerCidMap(m));
 }
 
-/** Remove every registered CID → Unicode map. */
+/** Remove every registered CMap. */
 export function clearCidMaps() { call(() => rawClearCidMaps()); }
 
 /**

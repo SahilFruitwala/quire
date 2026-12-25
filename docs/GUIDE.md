@@ -734,7 +734,7 @@ How text is assembled:
 
 In Rust: `Document::page_text(index, &TextOptions)` returns a `TextPage`, with `text()` and `to_json(chars)`.
 
-**CJK fonts without `/ToUnicode`.** Japanese, Chinese and Korean PDFs often use CID fonts that carry no `/ToUnicode`, only an Adobe character collection (Adobe-Japan1, -GB1, -CNS1, -Korea1, -KR). Their text needs Adobe's CID → Unicode tables, about 1.1 MB, which ship in a separate package rather than in the WASM:
+**CJK fonts without `/ToUnicode`.** Japanese, Chinese and Korean PDFs often use CID fonts that carry no `/ToUnicode`, only an Adobe character collection (Adobe-Japan1, -GB1, -CNS1, -Korea1, -KR). Older ones often name an encoding such as `90ms-RKSJ-H` (Shift-JIS), `GBK-EUC-H`, `ETen-B5-H` or `KSCms-UHC-H`. Their text needs Adobe's CID → Unicode and encoding tables, about 1.7 MB, which ship in a separate package rather than in the WASM:
 
 ```js
 import { registerCidMaps } from "@sahil_fruitwala/quire-pdf";
@@ -742,7 +742,7 @@ import { loadCidMaps } from "@sahil_fruitwala/quire-pdf-cmaps";
 registerCidMaps(await loadCidMaps());   // or loadCidMaps({ collections: ["Adobe-Japan1"] })
 ```
 
-Register them before opening the documents that need them: a document uses the maps registered when it was opened, for its text and for drawing such fonts with CJK substitutes. Each map is read the first time a font needs it, so registering all five costs little. They apply to fonts with an Identity encoding; a font's own `/ToUnicode` still wins where it maps a code. `registerCidMap(bytes)` takes one map and returns its collection, and `clearCidMaps()` removes them all. In Rust: `CidMaps::add(bytes)`, passed as `OpenOptions::cid_maps`.
+Register them before opening the documents that need them: a document uses the maps registered when it was opened, for its text and for drawing such fonts with CJK substitutes. Each map is read the first time a font needs it, so registering all of them costs little. They apply to fonts with an Identity encoding, an embedded CMap, or one of the predefined encodings (these need version 2 of the package, D269); a font's own `/ToUnicode` still wins where it maps a code. `registerCidMap(bytes)` takes one map and returns its collection or encoding name, and `clearCidMaps()` removes them all. In Rust, Python and C the maps are built in; in Rust, `CidMaps::add(bytes)` and `add_encoding(bytes)` add others, passed as `OpenOptions::cid_maps`.
 
 **Search** finds text on every page, or on one with `{ page }`:
 
@@ -757,7 +757,7 @@ Matching is case-insensitive by default. Runs of spaces and line breaks match on
 
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
 
-Known limits: CJK text in fonts without a `/ToUnicode` map that use a predefined CMap other than Identity, or Identity with an Adobe CJK collection, comes out as U+FFFD. Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
+Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
 
 ### Objects (low level)
 
