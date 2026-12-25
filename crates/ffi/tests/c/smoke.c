@@ -329,6 +329,17 @@ int main(int argc, char **argv) {
   CHECK(json.len == 5 && memcmp(json.data, "hello", 5) == 0);
   quire_buffer_free(&json);
 
+  /* Layers (D283): this file has none, so no id is one. */
+  OK(quire_layers_json(sel, &json));
+  CHECK(json.len == 2 && memcmp(json.data, "[]", 2) == 0);
+  quire_buffer_free(&json);
+  const uint32_t layer_ids[] = {1};
+  const bool layer_shown[] = {false};
+  OK(quire_set_render_layers(sel, NULL, NULL, 0));
+  OK(quire_set_default_layers(sel, NULL, NULL, 0));
+  CHECK(quire_set_render_layers(sel, layer_ids, layer_shown, 1) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(quire_set_default_layers(sel, layer_ids, NULL, 1) == QUIRE_STATUS_INVALID_ARGUMENT);
+
   /* Text as HTML and JSON, search, JPEG. */
   QuireTextOptions to2;
   quire_text_options_init(&to2);

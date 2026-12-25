@@ -1369,6 +1369,48 @@ enum QuireStatus quire_add_field(struct QuireDoc *doc,
                                  uint32_t page,
                                  const struct QuireNewField *field);
 
+// The document's layers as a UTF-8 JSON array of `{"id": ..., "name":
+// ..., "visible": ..., "locked": ...}`, in `/OCProperties /OCGs` order.
+// `id` is the group's object number, `visible` its state in the default
+// configuration (not what `quire_set_render_layers` chose) and `locked`
+// whether viewers are asked not to let the reader switch it.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_layers_json(const struct QuireDoc *doc, struct QuireBuffer *out);
+
+// Choose which layers every later render of this handle shows: pixels,
+// PNG, JPEG, SVG and `quire_pages_to_pdf`. Layer `ids[i]` (from
+// `quire_layers_json`) is shown when `visible[i]` is true and hidden when
+// false; layers not named keep the document's default. A layer chosen on
+// turns off the other members of its radio button groups that aren't
+// named. Replaces the previous choice; `count` 0 goes back to the
+// defaults. The document isn't changed and nothing is saved:
+// `quire_set_default_layers` does that. An id that isn't a layer is an
+// invalid argument, and the previous choice then stays.
+//
+// # Safety
+// `doc` is a live handle; `ids` and `visible` are each NULL (with `count`
+// 0) or valid for `count` values.
+enum QuireStatus quire_set_render_layers(struct QuireDoc *doc,
+                                         const uint32_t *ids,
+                                         const bool *visible,
+                                         size_t count);
+
+// Change the default the document opens with (`/OCProperties /D`), for a
+// save to keep: layer `ids[i]` is shown when `visible[i]` is true. Radio
+// button groups apply as for `quire_set_render_layers`, and the layers
+// named leave the `/AS` entries for viewing, which would override them.
+// `count` 0 changes nothing. A choice made with `quire_set_render_layers`
+// stays in force over the new default.
+//
+// # Safety
+// As `quire_set_render_layers`.
+enum QuireStatus quire_set_default_layers(struct QuireDoc *doc,
+                                          const uint32_t *ids,
+                                          const bool *visible,
+                                          size_t count);
+
 // The metadata (D54) as a UTF-8 JSON object: `title`, `author`,
 // `subject`, `keywords`, `creator`, `producer`, `creationDate` and
 // `modDate` (ISO 8601), each left out when absent.

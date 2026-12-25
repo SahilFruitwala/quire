@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -69,7 +69,7 @@ Using a `Pdf` after `free()` throws code `freed`.
 | Convention | Methods |
 |---|---|
 | **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
-| **0-based** (single index) | `renderPage`, `pageInfo`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
+| **0-based** (single index) | `renderPage`, `pageInfo`, `pageTables`, `pageMarkdown`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
 **Coordinates.** `redact`, `placeImage`, `drawText` and `draw` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
 
@@ -759,7 +759,53 @@ registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()`
 
 In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open, the JBIG2 and JPEG 2000 decoders for redaction (without one, such an image is removed whole) and the JPEG 2000 decoder for grayscale conversion. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+Known limits: JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+
+### Layers
+
+A PDF's layers (optional content groups) are parts of its pages that can be shown or hidden: a drawing's dimensions, a map's labels, one language of several. `pdf.layers` lists them, in the document's own order:
+
+```js
+pdf.layers;   // [{ id: 12, name: "Dimensions", visible: true, locked: false }, …]
+```
+
+`visible` is how the document opens (its default configuration, `/OCProperties /D`). `locked` layers are ones the file asks viewers not to let the reader switch; Quire doesn't enforce it.
+
+There are two ways to change what is shown, and only one of them touches the document:
+
+```js
+// For one render. The document, its caches and what save() writes don't change.
+pdf.renderPage(0, { layers: { 12: false, 15: true } });
+
+// The default the file opens with, once saved.
+pdf.setDefaultLayers({ 12: false });
+await writeFile("out.pdf", pdf.save());
+```
+
+Both take `{ [id]: boolean }`; layers not named keep the default. An id that isn't in `pdf.layers` throws `invalid-argument`. In a radio button group, such as one language of three, choosing a layer on turns the others off, unless you named them too. The `layers` option works on `renderPage`, `renderPageView`, `renderPageImage`, `renderPageSvg`, `Pdf.pagesToPdf` and `RenderPool`'s `renderPage` and `render`.
+
+A viewer keeps the reader's choices itself and passes them with every render, tiles and thumbnails included:
+
+```js
+const choices = Object.fromEntries(pdf.layers.map((l) => [l.id, l.visible]));
+for (const layer of pdf.layers) {
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = layer.visible;
+  box.disabled = layer.locked;
+  box.onchange = () => {
+    choices[layer.id] = box.checked;
+    draw(pdf.renderPage(page, { scale, layers: choices }));
+  };
+  const label = document.createElement("label");
+  label.append(box, layer.name);
+  panel.append(label);
+}
+```
+
+`choices` names every layer from the start, and a group never turns off a layer you name, so this viewer shows exactly what its boxes say. To follow radio button groups it has to clear the other boxes itself, from `/D /RBGroups` (read through the [object API](#objects-low-level)).
+
+`setDefaultLayers` rewrites one object, the configuration (or what holds it), and takes the layers you name out of its `/AS` entries for viewing, which would otherwise override your choice when the file is opened. Printing and export settings stay. Not covered: the other configurations (`/Configs`), the `/Order` tree a viewer shows the layers in, creating or deleting layers, and `pageText` and `search`, which read text in hidden layers too. In Rust: `Document::layers`, `RenderOptions::layers` (after `Document::layer_choices`, which applies the groups) and `Document::set_default_layers`; in C `quire_layers_json`, `quire_set_render_layers` and `quire_set_default_layers`; in Python `doc.layers`, `render(..., layers={12: False})` and `doc.set_default_layers`.
 
 ### Text
 
@@ -810,9 +856,109 @@ pdf.search("Quire", { caseSensitive: true, page: 0 });
 
 Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
 
+`search` also takes a regular expression, and `ignoreAccents` (JavaScript and Python only; Rust and C have plain search only):
+
+```js
+pdf.search(/invoice (no\.|number) \d+/i);      // a pattern; its i flag sets the case
+pdf.search(/^Total: .+$/m);                    // with m, ^ and $ match at lines
+pdf.search("cafe", { ignoreAccents: true });   // also finds "Café" and "CAFÉ"
+```
+
+```python
+import re
+doc.search(re.compile(r"total \d+", re.IGNORECASE))
+doc.search("cafe", ignore_accents=True)
+```
+
+- **A pattern** sees the page's text with hyphenated words joined, as `{ dehyphenate: true }` gives it, and each run of spaces and line breaks as one space. With the `m` flag (`re.MULTILINE`), a run with a line break is one `\n` instead. Another hyphen that ends a line inside a paragraph stays, and without `m` the break after it goes: `555-` / `1234` reads `555-1234` (a dash after a space keeps its space). An inline `(?m:…)` sets `^` and `$` but doesn't keep the breaks. Don't pass `caseSensitive` with a pattern. The `g` and `y` flags are ignored, and matches that are empty or only spaces are skipped.
+- **A slow pattern** takes as long as it takes, so don't run patterns from people you don't trust.
+- **`ignoreAccents`** drops accent marks from the page and from the query: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. So `й` matches `и`. Letters such as `ø`, `đ`, `ł` and `ß` have no mark to drop and stay as they are, as do Indic and Thai vowel signs and Japanese voicing marks. In a pattern, a range such as `[à-ö]` also matches its letters without their accents; an escape such as `\u00e9` is left as it is.
+
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left text isn't reordered (there is no bidi step): it comes out in the order the PDF draws it.
+
+### Extract images and fonts
+
+`images` and `fonts` list what a document's pages use. `extractImage` and `extractFont` give each one as a file:
+
+```js
+import { writeFileSync } from "node:fs";
+
+for (const image of pdf.images()) {       // or pdf.images(0) for one page
+  const { data, ext } = pdf.extractImage(image);
+  writeFileSync(`image-${image.ref.num}.${ext}`, data);
+}
+
+for (const [i, font] of pdf.fonts().entries()) {
+  if (font.format === null) continue;     // not embedded
+  const { data, ext } = pdf.extractFont(font);
+  writeFileSync(`font-${i}.${ext}`, data);
+}
+```
+
+Each entry says what it is (`width`, `height`, `colorSpace`, `filter` and `mask` for an image; `name`, `type`, `encoding` and `format` for a font) and which `pages` lead to it, from 0.
+
+A JPEG or JPEG 2000 image comes out as the file stored in the PDF when that file alone shows the picture. Anything else comes out as a PNG of the image's own pixels, with colours converted and transparency as alpha. `{ type: "png" }` always gives a PNG. JBIG2 and JPEG 2000 images need the codecs module to become PNGs ([Render](#render)).
+
+Limits:
+
+- Inline images (written inside page content) aren't listed.
+- The lists come from the pages' resources. An image or font listed there may not be drawn.
+- A PNG has 8 bits per channel. 16-bit images lose precision.
+- An image over 67 million pixels, such as a scanned A0 drawing, needs a larger `maxBytes`: `{ maxBytes: 1_000_000_000 }` allows 250 million. A noisy colour image somewhat under that can need it too.
+- A mask finer than its image gives a PNG at the mask's size.
+- In a transparent PNG, colours of faint pixels are rounded, and fully transparent pixels are black.
+- A PNG doesn't use the document's output intent, so CMYK colours can differ from a rendered page.
+- A CMYK JPEG comes out as an RGB PNG. `pdf.streamData(image.ref)` gives the stored data.
+- An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
+- Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
+
+### Tables and Markdown
+
+`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown. Both are part of the JavaScript package.
+
+```js
+const [table] = pdf.pageTables(0);
+table.rows;          // [["Name", "Qty"], ["Apple", "2"]]
+table.columnCount;   // 2
+table.borders;       // "grid", "rows" or "none"
+table.cells;         // [{ row, column, rowSpan, columnSpan, bbox, text }]
+
+const md = pdf.pageMarkdown(0);                        // "# Title\n\nA paragraph.\n\n| Name | Qty |\n…"
+pdf.pageTables(0, { borderless: true });               // also tables with no lines
+pdf.pageMarkdown(0, { borderless: true, tables: false, readingOrder: false });
+```
+
+`rows` is a full matrix: a merged cell's text is at its top left position and `""` in the others. Lines inside a cell are joined by `\n`. Boxes are in displayed-page coordinates, as `textPage` gives them. Tables are found from the lines the page draws and where its text is, so they're a good guess, not something the PDF states.
+
+| Kind of table | Found? |
+|---|---|
+| Lines around every cell, as lines, boxes or thin filled rectangles | Yes (`grid`) |
+| Shaded cells without lines | Yes, when the shaded cells meet or are at most a few points apart |
+| Merged cells across rows or columns | Yes, where the line between them is missing and the text runs across that place or stands on one side of it only |
+| No outer left or right line | Yes |
+| Horizontal rules only (LaTeX `booktabs`) | Yes (`rows`), with at least three rules of the same width; a heading over several columns becomes a merged cell |
+| Partly ruled, such as striped tables | Partly. A cell is split at a column line drawn elsewhere in the table when text stands on both sides and nothing runs across it. Rows ruled only between their columns become one row per line when they read as figures: at least four lines, text in three or more columns, mostly numbers after the first. Anything else without a line between it comes out as one cell with several lines |
+| No lines at all | Only with `borderless: true` (`none`): at least three rows of short text in aligned columns. Expect misses, and some false finds on forms, maps and diagrams |
+| Columns of prose, bulleted lists, a table of contents with two columns | Not tables, by design. With no lines between the columns, a real two-column table with ten or more full lines of prose in one column is read as prose too |
+| Inside a scanned page or a picture | No: there are no lines or text to read (an OCR text layer alone can only be found with `borderless`) |
+| Text running sideways in a cell | The table is found, but that text may be out of order |
+| Continued over two pages | Two tables: each page is read on its own |
+
+A chart or a technical drawing with a grid and labels can come out as a table.
+
+**Markdown** follows the text blocks in reading order:
+
+- **Headings.** The body size is the size with the most characters on the page. Up to three lines (200 characters) of text at least 1.15 times that size are a heading; the largest size on the page is `#`, the next `##`, down to six levels. A bold line of at most 80 characters that stands alone in its block, at body size or above, and doesn't end in `.`, `,` or `;`, is a heading one level below those (at least `##`).
+- **Paragraphs** are a block's lines joined by spaces (none between Chinese or Japanese characters). A word broken by a hyphen is joined by the rule `dehyphenate` uses (above). A new paragraph starts where a line was ended on purpose (the next word had room on it, and the next line doesn't start in lowercase), at an indented line after a finished sentence, or after a line with a dot leader and a page number, as in a table of contents.
+- **Tables** are pipe tables with the first row as the header, `<br>` between a cell's lines, and merged cells' text in their first position. They stand where their first character was.
+- **Lists:** bullets, and `1.`, `1)`, `a)` markers, nested by indent. Markdown has no lettered lists, so `a)` stays as text in a bullet.
+- **Code:** lines wholly in a monospaced font become a fenced block, with spacing taken from where the characters are. A page typed all in such a font comes out as code. A font that shows Chinese, Japanese, Korean or fullwidth characters isn't counted as monospaced.
+- **Style and links:** `**bold**`, `*italic*`, `` `code` `` and `[text](url)` for `http`, `https` and `mailto` links. Other links stay plain text. Only the first 1,000 such links of a page are kept.
+- **Escaping:** characters Markdown or HTML would act on are escaped, so text from the PDF can't add Markdown or HTML markup. GitHub Flavored Markdown viewers still turn bare `www.` and `http://` text and e-mail addresses into links by themselves. Images aren't written.
+
+Both methods draw the page to find its lines, so a page full of large pictures takes longer (up to a few seconds), and `pdf.warnings` may gain warnings from drawing, such as `missing-font`.
 
 ### Objects (low level)
 

@@ -498,6 +498,7 @@ fn render_cache_survives_between_renders() {
     unsafe { quire_free(doc) };
 }
 
+mod layers;
 mod slice2;
 mod slice3;
 mod slice4;
