@@ -43,6 +43,9 @@ pub struct VectorOptions {
     pub raster_dpi: f64,
     /// Most bytes the output and its working buffers may use.
     pub max_bytes: usize,
+    /// Layers shown or hidden for this output only, as
+    /// [`super::RenderOptions::layers`].
+    pub layers: Vec<(crate::object::ObjId, bool)>,
 }
 
 impl Default for VectorOptions {
@@ -53,6 +56,7 @@ impl Default for VectorOptions {
             codecs: crate::codecs::Codecs::default(),
             raster_dpi: DEFAULT_RASTER_DPI,
             max_bytes: super::DEFAULT_MAX_RENDER_BYTES,
+            layers: Vec::new(),
         }
     }
 }

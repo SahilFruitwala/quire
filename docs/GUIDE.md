@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Text](#text) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -704,7 +704,53 @@ registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()`
 
 In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open, the JBIG2 and JPEG 2000 decoders for redaction (without one, such an image is removed whole) and the JPEG 2000 decoder for grayscale conversion. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
 
-Known limits: optional content (layers) follows the document's default configuration, and there is no option yet to switch layers on or off. JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+Known limits: JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
+
+### Layers
+
+A PDF's layers (optional content groups) are parts of its pages that can be shown or hidden: a drawing's dimensions, a map's labels, one language of several. `pdf.layers` lists them, in the document's own order:
+
+```js
+pdf.layers;   // [{ id: 12, name: "Dimensions", visible: true, locked: false }, …]
+```
+
+`visible` is how the document opens (its default configuration, `/OCProperties /D`). `locked` layers are ones the file asks viewers not to let the reader switch; Quire doesn't enforce it.
+
+There are two ways to change what is shown, and only one of them touches the document:
+
+```js
+// For one render. The document, its caches and what save() writes don't change.
+pdf.renderPage(0, { layers: { 12: false, 15: true } });
+
+// The default the file opens with, once saved.
+pdf.setDefaultLayers({ 12: false });
+await writeFile("out.pdf", pdf.save());
+```
+
+Both take `{ [id]: boolean }`; layers not named keep the default. An id that isn't in `pdf.layers` throws `invalid-argument`. In a radio button group, such as one language of three, choosing a layer on turns the others off, unless you named them too. The `layers` option works on `renderPage`, `renderPageView`, `renderPageImage`, `renderPageSvg`, `Pdf.pagesToPdf` and `RenderPool`'s `renderPage` and `render`.
+
+A viewer keeps the reader's choices itself and passes them with every render, tiles and thumbnails included:
+
+```js
+const choices = Object.fromEntries(pdf.layers.map((l) => [l.id, l.visible]));
+for (const layer of pdf.layers) {
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = layer.visible;
+  box.disabled = layer.locked;
+  box.onchange = () => {
+    choices[layer.id] = box.checked;
+    draw(pdf.renderPage(page, { scale, layers: choices }));
+  };
+  const label = document.createElement("label");
+  label.append(box, layer.name);
+  panel.append(label);
+}
+```
+
+`choices` names every layer from the start, and a group never turns off a layer you name, so this viewer shows exactly what its boxes say. To follow radio button groups it has to clear the other boxes itself, from `/D /RBGroups` (read through the [object API](#objects-low-level)).
+
+`setDefaultLayers` rewrites one object, the configuration (or what holds it), and takes the layers you name out of its `/AS` entries for viewing, which would otherwise override your choice when the file is opened. Printing and export settings stay. Not covered: the other configurations (`/Configs`), the `/Order` tree a viewer shows the layers in, creating or deleting layers, and `pageText` and `search`, which read text in hidden layers too. In Rust: `Document::layers`, `RenderOptions::layers` (after `Document::layer_choices`, which applies the groups) and `Document::set_default_layers`; in C `quire_layers_json`, `quire_set_render_layers` and `quire_set_default_layers`; in Python `doc.layers`, `render(..., layers={12: False})` and `doc.set_default_layers`.
 
 ### Text
 

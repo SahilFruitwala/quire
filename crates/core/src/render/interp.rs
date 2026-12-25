@@ -397,6 +397,7 @@ impl GState {
 /// Fonts loaded by object, kept between renders in a `RenderCache` (D74).
 pub(crate) type FontCache = HashMap<ObjId, Rc<RenderFont>>;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_page(
     doc: &Document,
     page: &Page,
@@ -405,6 +406,7 @@ pub(crate) fn run_page(
     fonts: &mut FontCache,
     annotations: bool,
     codecs: &crate::codecs::Codecs,
+    layers: &[(ObjId, bool)],
 ) -> Result<()> {
     let ops = page_ops(doc, page);
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -418,7 +420,7 @@ pub(crate) fn run_page(
         masks: Vec::new(),
         planes: Planes::default(),
         soft: None,
-        oc: OptionalContent::of(doc).map(Rc::new),
+        oc: OptionalContent::of(doc, layers).map(Rc::new),
         hidden: 0,
         marked: Vec::new(),
         knockouts: 0,

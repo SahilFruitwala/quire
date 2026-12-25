@@ -75,6 +75,14 @@ hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
 
 Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.
 
+Layers (optional content):
+
+```python
+doc.layers                                  # [{"id": 12, "name": "Dimensions", "visible": True, "locked": False}]
+png = doc.render_png(1, layers={12: False}) # this render only
+doc.set_default_layers({12: False})         # the default that save() writes
+```
+
 ### Forms, metadata, outline
 
 ```python
