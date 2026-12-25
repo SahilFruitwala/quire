@@ -385,6 +385,69 @@ fn substitute_fonts_draw_text_that_isnt_embedded() {
     assert!(hair * 10 > one * 9, "0: {hair}, 1: {one}");
 }
 
+/// A simple font that isn't embedded, with `entries` in its dictionary.
+fn unembedded(base: &str, entries: &str) -> String {
+    format!("<</Type /Font /Subtype /Type1 /BaseFont /{base} {entries}>>")
+}
+
+/// `345lab` in an unembedded `base` font, as page content.
+fn symbol_text(base: &str, entries: &str) -> Pixmap {
+    let res = "/Resources <</Font <</S 5 0 R>>>>";
+    let content = "0 g BT /S 14 Tf 3 20 Td (345lab) Tj ET";
+    render(&doc(res, content, &[unembedded(base, entries)]))
+}
+
+/// §9.6.6, D267: Symbol and ZapfDingbats that aren't embedded start from
+/// their own encodings, whatever encoding the font names.
+#[test]
+#[cfg(feature = "bundled-fonts")]
+fn unembedded_symbol_fonts_ignore_named_encodings() {
+    for base in ["ZapfDingbats", "Symbol"] {
+        let plain = symbol_text(base, "");
+        assert!(ink(&plain) > 50, "{base}: {} dark pixels", ink(&plain));
+        for enc in [
+            "/WinAnsiEncoding",
+            "/MacRomanEncoding",
+            "/StandardEncoding",
+            "<</BaseEncoding /WinAnsiEncoding>>",
+        ] {
+            let p = symbol_text(base, &format!("/Encoding {enc}"));
+            assert!(p.data == plain.data, "{base} {enc}");
+        }
+        // `/Differences` still apply, on top of the built-in encoding.
+        let diffs = "/Differences [52 /space]";
+        let own = symbol_text(base, &format!("/Encoding <<{diffs}>>"));
+        let over = symbol_text(
+            base,
+            &format!("/Encoding <</BaseEncoding /WinAnsiEncoding {diffs}>>"),
+        );
+        assert!(own.data != plain.data && ink(&own) > 50, "{base}");
+        assert!(over.data == own.data, "{base}");
+    }
+
+    // A check box whose appearance draws (3), as common form tools write.
+    let check_box = |entries: &str| {
+        let objs = [
+            "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>".to_string(),
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Annots [5 0 R]>>"
+                .to_string(),
+            stream("", ""),
+            "<</Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /Rect [30 10 60 40] /AP <</N <</Yes 6 0 R>>>>>>"
+                .to_string(),
+            stream(
+                "/Subtype /Form /BBox [0 0 30 30] /Resources <</Font <</ZaDb 7 0 R>>>>",
+                "0 g BT /ZaDb 24 Tf 3 6 Td (3) Tj ET",
+            ),
+            unembedded("ZapfDingbats", entries),
+        ];
+        render(&Document::open(build(&objs), OpenOptions::default()).unwrap())
+    };
+    let plain = check_box("");
+    assert!(ink(&plain) > 50, "{} dark pixels", ink(&plain));
+    assert!(check_box("/Encoding /WinAnsiEncoding").data == plain.data);
+}
+
 #[test]
 fn substitute_font_set_rejects_non_fonts() {
     let mut fonts = quire_pdf::FontSet::new();
@@ -1735,7 +1798,9 @@ fn blend_modes() {
     // An array: the first mode known.
     let p = render(&gs_doc("/BM [/NoSuchMode /Difference]", "", OVERLAP, &[]));
     assert_eq!(px(&p, 50, 25), [255, 0, 255, 255]);
-    assert_eq!(px(&p, 80, 25), [255, 255, 0, 255]); // |white − blue|
+    // Over empty page the source shows: the page is an isolated group
+    // (§11.4.7, D266), so there is no white to take the difference with.
+    assert_eq!(px(&p, 80, 25), [0, 0, 255, 255]);
     // Normal and Compatible draw as before.
     let p = render(&gs_doc("/BM /Compatible", "", OVERLAP, &[]));
     assert_eq!(px(&p, 50, 25), [0, 0, 255, 255]);
@@ -1751,6 +1816,180 @@ fn blend_modes() {
         &[img],
     ));
     assert_eq!(px(&p, 50, 25), [0, 0, 0, 255]);
+}
+
+/// Every blend mode but Normal.
+const MODES: [&str; 15] = [
+    "Multiply",
+    "Screen",
+    "Overlay",
+    "Darken",
+    "Lighten",
+    "ColorDodge",
+    "ColorBurn",
+    "HardLight",
+    "SoftLight",
+    "Difference",
+    "Exclusion",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
+];
+
+/// A page is an isolated group (§11.4.7, D266): over empty page every mode
+/// gives the source colour, whatever the paper's colour, whether the page
+/// or a form of it sets the mode.
+#[test]
+fn blend_modes_over_empty_page_show_the_source() {
+    const PAINT: &str = "/GS0 gs 0.2 0.4 0.6 rg 0 0 50 50 re f";
+    const SOURCE: [u8; 4] = [51, 102, 153, 255];
+    let mut tinted = RenderOptions::default();
+    tinted.background = [1.0, 0.8, 0.4];
+    let mut clear = RenderOptions::default();
+    clear.transparent = true;
+    let papers = [
+        (RenderOptions::default(), [255, 255, 255, 255]),
+        (tinted, [255, 204, 102, 255]),
+        (clear, [0, 0, 0, 0]),
+    ];
+    let form = |group: &str, resources: &str, content: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 50] {group} {resources}"),
+            content,
+        )
+    };
+    for mode in MODES {
+        let gs = format!("/BM /{mode}");
+        let own = format!("/Resources <</ExtGState <</GS0 <<{gs}>>>>>>");
+        let mut docs = vec![("page", gs_doc(&gs, "", PAINT, &[]))];
+        for (what, group) in [
+            ("form", ""),
+            ("group", "/Group <</S /Transparency>>"),
+            ("isolated group", "/Group <</S /Transparency /I true>>"),
+        ] {
+            let f = form(group, &own, PAINT);
+            docs.push((what, gs_doc("", "/F 5 0 R", "/F Do", &[f])));
+        }
+        // A form without `/Resources` takes the page's.
+        let f = form("", "", PAINT);
+        docs.push(("inherited", gs_doc(&gs, "/F 5 0 R", "/F Do", &[f])));
+        // A form in a form, after one that draws itself.
+        let outer = form(
+            "",
+            "/Resources <</XObject <</F 5 0 R /G 6 0 R>>>>",
+            "/F Do /G Do",
+        );
+        docs.push((
+            "nested",
+            gs_doc("", "/F 5 0 R", "/F Do", &[outer, form("", &own, PAINT)]),
+        ));
+        for (what, d) in &docs {
+            for (o, paper) in &papers {
+                let p = d.render_page(0, o).unwrap();
+                assert_eq!(px(&p, 25, 25), SOURCE, "{mode} {what}");
+                assert_eq!(px(&p, 75, 25), *paper, "{mode} {what}");
+            }
+        }
+    }
+    // In a CMYK page group the content is shown as that space can, and the
+    // paper goes under it afterwards (D188).
+    let shown = |gs: &str| {
+        let d = doc(
+            &format!(
+                "/Group <</S /Transparency /CS /DeviceCMYK>> /Resources <</ExtGState <</GS0 <<{gs}>>>>>>"
+            ),
+            "/GS0 gs 0 1 0 rg 0 0 50 50 re f",
+            &[],
+        );
+        let p = d.render_page(0, &papers[1].0).unwrap();
+        (px(&p, 25, 25), px(&p, 75, 25))
+    };
+    assert_eq!(shown("/BM /Screen"), shown("/BM /Normal"));
+    assert_eq!(shown("/BM /Screen").1, papers[1].1);
+}
+
+/// Annotations are drawn after the page is on its paper (D266): one set to
+/// Screen still blends with it.
+#[test]
+fn annotations_blend_with_the_paper() {
+    let appearance = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 40 50] /Resources <</ExtGState <</S <</BM /Screen>>>>>>",
+        "/S gs 0 0 1 rg 0 0 40 50 re f",
+    );
+    let annot = "<</Type /Annot /Subtype /Stamp /Rect [60 0 100 50] /AP <</N 5 0 R>>>>";
+    let d = doc(
+        "/Annots [6 0 R] /Resources <</ExtGState <</GS0 <</BM /Screen>>>>>>",
+        "/GS0 gs 1 0 0 rg 0 0 50 50 re f",
+        &[appearance, annot.to_string()],
+    );
+    let p = render(&d);
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [255, 255, 255, 255]);
+    // It is drawn: on green paper it screens to cyan.
+    let mut green = RenderOptions::default();
+    green.background = [0.0, 1.0, 0.0];
+    let p = d.render_page(0, &green).unwrap();
+    assert_eq!(px(&p, 25, 25), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 80, 25), [0, 255, 255, 255]);
+}
+
+/// Drawing a page as an isolated group changes nothing for Normal content,
+/// and only the modes the content sets ask for it (D266).
+#[test]
+fn isolating_a_page_keeps_what_needs_none() {
+    // At most two partly covering objects meet on a pixel here: each rounds
+    // to 8 bits, over paper or over nothing.
+    const SHAPES: &str = "1 0 0 rg 5 5 m 20 60 80 -10 95 45 c f \
+        /H gs 0 0.5 1 rg 3.3 7.7 60.4 30.2 re f 0 g 2.5 w 66 0 m 100 47 l S";
+    let resources = "/H <</ca 0.5 /CA 0.3>> /M <</BM /Multiply>> /S <</BM /Screen>>";
+    let page = |resources: &str, content: &str| {
+        doc(
+            &format!("/Resources <</ExtGState <<{resources}>>>>"),
+            content,
+            &[],
+        )
+    };
+    let mut tinted = RenderOptions::default();
+    tinted.background = [0.9, 0.7, 0.2];
+    for o in [RenderOptions::default(), tinted] {
+        let at = |d: Document| d.render_page(0, &o).unwrap().data;
+        // Defined but never set: Multiply content is drawn as before.
+        let multiply = format!("/M gs {SHAPES}");
+        assert_eq!(
+            at(page(resources, &multiply)),
+            at(page(
+                "/H <</ca 0.5 /CA 0.3>> /M <</BM /Multiply>>",
+                &multiply
+            ))
+        );
+        let plain = at(page(resources, SHAPES));
+        let isolated = at(page(resources, &format!("q /S gs Q {SHAPES}")));
+        assert!(
+            plain
+                .iter()
+                .zip(&isolated)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+    }
+}
+
+/// A region of a page drawn as an isolated group is that part of the page.
+#[test]
+fn a_region_of_an_isolated_page_is_that_part_of_the_page() {
+    let d = gs_doc("/BM /Difference /ca 0.7", "", OVERLAP, &[]);
+    let mut o = RenderOptions::default();
+    o.background = [0.9, 0.7, 0.2];
+    let whole = d.render_page(0, &o).unwrap();
+    o.region = Some([33, 11, 52, 27]);
+    let part = d.render_page(0, &o).unwrap();
+    for y in 0..27 {
+        for x in 0..52 {
+            assert_eq!(px(&part, x, y), px(&whole, x + 33, y + 11), "{x} {y}");
+        }
+    }
+    // Blue at 0.7 over empty page, then on the paper.
+    assert_eq!(px(&whole, 80, 25), [69, 53, 194, 255]);
 }
 
 /// A transparency group at half opacity: its overlapping objects are
