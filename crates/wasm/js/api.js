@@ -2680,6 +2680,8 @@ export class RenderPool {
   #have = new Set();
   /** Slot → the load under way for it. */
   #loading = new Map();
+  /** Slot → why the engine refused the last font loaded for it. */
+  #refused = new Map();
   /** Pages off the queue until a load settles. */
   #waiting = new Set();
 
@@ -2772,7 +2774,7 @@ export class RenderPool {
     return new Promise((resolve, reject) => {
       if (this.#closed) throw new QuireError("freed", "this RenderPool is closed");
       if (job.signal?.aborted) throw job.signal.reason;
-      const entry = { ...job, resolve, reject };
+      const entry = { ...job, resolve, reject, asked: new Set() };
       // Aborting drops the page at once if it is still waiting.
       job.signal?.addEventListener("abort", () => {
         const i = this.#queue.indexOf(entry);
@@ -2826,13 +2828,15 @@ export class RenderPool {
 
   /** `job` was rendered by `thread` for a pool with a loader. */
   #drawn(job, thread, reply) {
-    // Refused by the engine: forget them, so a later page loads them again.
+    // Refused by the engine: forget them, so a page that needs them loads
+    // them again. This page may only have carried them.
     for (const [i, e] of reply.rejected) {
       const font = job.sent[i];
       const at = this.#fonts.indexOf(font);
-      if (at >= 0) this.#fonts.splice(at, 1);
+      if (at < 0) continue;
+      this.#fonts.splice(at, 1);
       this.#have.delete(font[0]);
-      job.fontError = errorFrom(e);
+      this.#refused.set(font[0], errorFrom(e));
     }
     job.picture = reply.ok;
     job.missing = reply.missing;
@@ -2855,8 +2859,11 @@ export class RenderPool {
    */
   #settle(job) {
     const again = !job.last && job.missing.length > 0 && this.#loaded > job.had;
-    const slots = again || job.fontError !== undefined ? [] : this.#wants(job);
+    const wants = again || job.fontError !== undefined ? [] : this.#wants(job);
+    // One load of a slot a page: what it got for the others was refused.
+    const slots = wants.filter((s) => !job.asked.has(s));
     if (!again && slots.length === 0) {
+      if (wants.length > 0) job.fontError = this.#refused.get(wants[0]);
       return job.resolve(job.fontError === undefined ? job.picture : { ...job.picture, fontError: job.fontError });
     }
     if (job.signal?.aborted) return job.reject(job.signal.reason);
@@ -2866,6 +2873,7 @@ export class RenderPool {
       this.#queue.splice(at < 0 ? this.#queue.length : at, 0, job);
       return;
     }
+    for (const s of slots) job.asked.add(s);
     this.#waiting.add(job);
     // Closing or aborting takes it from `#waiting`: the load may never end.
     const resume = () => {
@@ -2910,10 +2918,11 @@ export class RenderPool {
   }
 
   async #dispatch(slot, job) {
-    let reply;
+    let reply, had;
     this.#running.add(job);
     try {
       const message = this.#message(job, slot);
+      had = slot.had;
       if (message.fonts) {
         slot.had = job.had;
         // Copies, which the worker takes over.
@@ -2929,8 +2938,11 @@ export class RenderPool {
     this.#running.delete(job);
     // `close` has rejected the page.
     if (this.#closed) return;
-    if (reply.error) job.reject(errorFrom(reply.error));
-    else if (this.#loader === null) job.resolve(reply.ok);
+    if (reply.error) {
+      // It didn't say which fonts were refused: send them again.
+      slot.had = had;
+      job.reject(errorFrom(reply.error));
+    } else if (this.#loader === null) job.resolve(reply.ok);
     else this.#drawn(job, slot, reply);
     this.#idle.push(slot);
     this.#pump();

@@ -554,6 +554,37 @@ test("RenderPool: a failed load keeps the fonts that did load", async () => {
   }
 });
 
+test("RenderPool: a refused font is the fault of the page that asked, not the one that carries it", async () => {
+  const bytes = doc(HELVETICA, TIMES);
+  using pdf = Pdf.open(bytes);
+  registerFont("serif", TTF);
+  const want = pdf.renderPage(1);
+  for (const workers of [2, 1, 0]) {
+    clearFonts();
+    const asked = [];
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const loadFonts = async ({ slots: [slot] }) => {
+      asked.push(slot);
+      if (slot === "sans") await gate;
+      return { [slot]: slot === "sans" ? BAD : TTF };
+    };
+    await using pool = await RenderPool.open(bytes, { workers, loadFonts });
+    const stop = new AbortController();
+    const gone = pool.renderPage(0, { signal: stop.signal }).catch((e) => e);
+    while (asked.length === 0) await new Promise((r) => { setTimeout(r, 2); });
+    stop.abort();
+    release();
+    assert.equal((await gone).name, "AbortError");
+    await new Promise((r) => { setTimeout(r, 5); });
+    // Carries the refused font too, and fails before it can say so.
+    await assert.rejects(within(pool.renderPage(1, { maxBytes: 10 })), QuireError);
+    assert.deepEqual(await within(pool.renderPage(1)), want, `workers ${workers}`);
+    assert.match(String((await within(pool.renderPage(0))).fontError), /font/, `workers ${workers}`);
+    assert.deepEqual(asked, ["sans", "serif", "sans"], `workers ${workers}`);
+  }
+});
+
 test("RenderPool: after a failed load a page is drawn again only if fonts arrived", async (t) => {
   const n = counting(t);
   const offline = async ({ slots }) => { if (slots[0] !== "sans") throw new Error("offline"); return { sans: TTF }; };
