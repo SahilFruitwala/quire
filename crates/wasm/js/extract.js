@@ -46,6 +46,9 @@ function reader(pdf) {
 const FONT_TYPES = ["Type0", "Type1", "MMType1", "TrueType", "Type3", "CIDFontType0", "CIDFontType2"];
 // Far past any real page tree; also ends a /Parent loop.
 const MAX_PARENTS = 256;
+// Pages that share resources through different dictionaries make a list of
+// pages × objects from a small file. Real files stay under a million steps.
+const MAX_STEPS = 10_000_000;
 
 /** An image or font met on the walk. */
 class Found {
@@ -73,6 +76,10 @@ function walk(pdf, page) {
   // By node: a resources dictionary or an /Annots array.
   const parts = new Map();
   const closures = new Map();
+  let steps = 0;
+  const step = () => {
+    if (++steps > MAX_STEPS) throw new QuireError("limit:objects", "the pages lead to too many images and fonts to list at once; list one page at a time");
+  };
   const values = (v) => { const d = get(v); return isDict(d) ? Object.values(d) : []; };
 
   /** What a node holds, in order: things found and further nodes. */
@@ -136,6 +143,7 @@ function walk(pdf, page) {
     const seen = new Set();
     const stack = [root];
     while (stack.length) {
+      step();
       const x = stack.pop();
       if (seen.has(x)) continue;
       seen.add(x);
@@ -150,6 +158,7 @@ function walk(pdf, page) {
 
   function add(root, index) {
     for (const f of closure(root)) {
+      step();
       if (!f.listed) { f.listed = true; order.push(f); }
       if (index !== undefined && f.pages[f.pages.length - 1] !== index) f.pages.push(index);
     }
@@ -350,20 +359,49 @@ function undoFilters(pdf, { read, get }, open, filters, parms, data) {
   });
 }
 
-/** The number of components in a JPEG's frame header, or 0. */
-function jpegComponents(b) {
-  if (b[0] !== 0xff || b[1] !== 0xd8) return 0;
+/** `{ width, height, components }` from a JPEG's frame header, or null. */
+function jpegFrame(b) {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return null;
   let i = 2;
-  while (i + 3 < b.length) {
-    if (b[i] !== 0xff) return 0;
+  while (i + 9 < b.length) {
+    if (b[i] !== 0xff) return null;
     const marker = b[i + 1];
     if (marker === 0xff) { i++; continue; }
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) { i += 2; continue; }
-    if (marker === 0xda) return 0;
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return b[i + 9] ?? 0;
+    if (marker === 0xda) return null;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { width: b[i + 7] << 8 | b[i + 8], height: b[i + 5] << 8 | b[i + 6], components: b[i + 9] };
+    }
     i += 2 + (b[i + 2] << 8 | b[i + 3]);
   }
-  return 0;
+  return null;
+}
+
+/** `{ width, height, components, boxed }` from the size marker of JPEG 2000
+ * data, a JP2 file (`boxed`) or a bare codestream, or null. */
+function jpxFrame(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let i = 0;
+  const boxed = startsWith(b, [0, 0, 0, 0x0c, 0x6a, 0x50, 0x20, 0x20]);
+  if (boxed) {
+    // Boxes up to the codestream's, "jp2c".
+    for (;;) {
+      if (i + 16 > b.length) return null;
+      const size = v.getUint32(i);
+      const head = size === 1 ? 16 : 8;
+      if (v.getUint32(i + 4) === 0x6a703263) { i += head; break; }
+      const length = size === 1 ? v.getUint32(i + 8) * 2 ** 32 + v.getUint32(i + 12) : size;
+      if (length < head) return null; // 0 is "to the end of the file"
+      i += length;
+    }
+  }
+  if (i + 42 > b.length || v.getUint32(i) !== 0xff4fff51) return null;
+  return {
+    width: v.getUint32(i + 8) - v.getUint32(i + 16),
+    height: v.getUint32(i + 12) - v.getUint32(i + 20),
+    components: v.getUint16(i + 40),
+    boxed,
+  };
 }
 
 const startsWith = (b, sig) => sig.every((x, i) => b[i] === x);
@@ -381,43 +419,56 @@ function fileSpace({ get }, value) {
   return profile instanceof PdfStream ? count(get(profile.dict.N)) : null;
 }
 
-/** The image as the file stored in the PDF, when that alone shows it. */
-function storedFile(pdf, reads, open, ref, dict) {
+/** An image's data as its codec takes it, with what its header says, or
+ * null when it isn't a readable JPEG or JPEG 2000 image. */
+function codecFile(pdf, reads, open, ref, dict) {
   const { get } = reads;
   const filters = filterList(get, dict);
   const codec = nameOf(filters.at(-1));
   if (codec !== "DCTDecode" && codec !== "JPXDecode") return null;
-  if (get(dict.SMask) !== null || get(dict.Mask) !== null || get(dict.ImageMask) === true) return null;
-  const components = fileSpace(reads, dict.ColorSpace);
-  if (components === null) return null;
-  let parms = get(dict.DecodeParms);
-  parms = Array.isArray(parms) ? parms : [parms];
-  if (codec === "DCTDecode" && parms.map(get).some((p) => isDict(p) && p.ColorTransform !== undefined)) return null;
+  const parms = get(dict.DecodeParms);
+  const list = Array.isArray(parms) ? parms : [parms];
   let data = pdf.streamData(ref);
-  if (filters.length > 1) {
-    data = undoFilters(pdf, reads, open, filters.slice(0, -1), parms, data);
-    if (data === null) return null;
-  }
-  const file = (type, ext, width, height) => ({ type, ext, width, height, data, warnings: [] });
-  if (codec === "JPXDecode") {
-    const width = count(get(dict.Width)), height = count(get(dict.Height));
-    if (width === null || height === null) return null;
-    if (startsWith(data, [0, 0, 0, 0x0c, 0x6a, 0x50, 0x20, 0x20])) return file("image/jp2", "jp2", width, height);
-    if (startsWith(data, [0xff, 0x4f, 0xff, 0x51])) return file("image/j2c", "j2k", width, height);
-    return null;
-  }
-  const n = jpegComponents(data);
-  if ((n !== 1 && n !== 3) || (components !== undefined && components !== n)) return null;
+  if (filters.length > 1) data = undoFilters(pdf, reads, open, filters.slice(0, -1), list, data);
+  const frame = data && (codec === "DCTDecode" ? jpegFrame(data) : jpxFrame(data));
+  return frame ? { ...frame, codec, data, parms: list } : null;
+}
+
+/** The image as the file stored in the PDF, when that alone shows it. */
+function storedFile(reads, dict, { codec, data, parms, width, height, components, boxed }) {
+  const { get } = reads;
+  if (get(dict.SMask) !== null || get(dict.Mask) !== null || get(dict.ImageMask) === true) return null;
+  const space = fileSpace(reads, dict.ColorSpace);
+  if (space === null) return null;
+  // A PDF ignores alpha in JPEG 2000 data unless /SMaskInData says otherwise.
+  const alpha = codec === "JPXDecode" && (get(dict.SMaskInData) ?? 0) !== 0 ? 1 : 0;
+  const colours = components - alpha;
+  if ((colours !== 1 && colours !== 3) || (space !== undefined && space !== colours)) return null;
+  const file = (type, ext) => ({ type, ext, width, height, data, warnings: [] });
+  if (codec === "JPXDecode") return boxed ? file("image/jp2", "jp2") : file("image/j2c", "j2k");
+  if (parms.map(get).some((p) => isDict(p) && p.ColorTransform !== undefined)) return null;
   const decode = get(dict.Decode);
-  if (decode !== null && !(Array.isArray(decode) && decode.length === 2 * n && decode.every((v, i) => get(v) === i % 2))) return null;
+  if (decode !== null && !(Array.isArray(decode) && decode.length === 2 * colours && decode.every((v, i) => get(v) === i % 2))) return null;
   let info;
   try { info = imageInfo(data); } catch (e) {
     if (e instanceof QuireError) return null;
     throw e;
   }
   // A PDF ignores EXIF orientation; other viewers would turn the picture.
-  if (info.format !== "jpeg" || info.orientation !== 1) return null;
-  return file("image/jpeg", "jpg", info.width, info.height);
+  return info.format === "jpeg" && info.orientation === 1 ? file("image/jpeg", "jpg") : null;
+}
+
+/** Bytes of samples the image's dictionary calls for; 0 when unknown. */
+function sampleBytes({ get }, dict) {
+  const space = get(dict.ColorSpace);
+  const list = Array.isArray(space) ? space : [space];
+  const family = nameOf(get(list[0]));
+  let n = { DeviceGray: 1, CalGray: 1, Indexed: 1, Separation: 1, DeviceRGB: 3, CalRGB: 3, Lab: 3, DeviceCMYK: 4 }[family] ?? 0;
+  if (family === "ICCBased") n = fileSpace({ get }, space) ?? 0;
+  if (family === "DeviceN") { const names = get(list[1]); n = Array.isArray(names) ? names.length : 0; }
+  let bits = count(get(dict.BitsPerComponent)) ?? 0;
+  if (get(dict.ImageMask) === true) n = bits = 1;
+  return Math.ceil(count(get(dict.Width)) * n * bits / 8) * count(get(dict.Height));
 }
 
 function fromBase64(s) {
@@ -428,33 +479,40 @@ function fromBase64(s) {
   return out;
 }
 
+const SPACE_NAMES = ["DeviceGray", "DeviceRGB", "DeviceCMYK", "G", "RGB", "CMYK", "CalGray", "CalRGB", "CalCMYK"];
+const DATA_FILTERS = ["FlateDecode", "LZWDecode", "ASCII85Decode", "ASCIIHexDecode", "RunLengthDecode"];
+
 /** The image drawn on a page of its own size, taken out of that page's SVG:
- * the renderer's samples, unresampled. `masked` false leaves its own masks
- * out. */
-function pngImage(pdf, reads, open, ref, dict, maxBytes, masked = true) {
+ * the renderer's samples, unresampled. `file` is its `codecFile`. */
+function pngImage(pdf, reads, open, ref, dict, file, maxBytes) {
   const { read, follow, get } = reads;
-  const width = count(get(dict.Width)), height = count(get(dict.Height));
   const filter = nameOf(filterList(get, dict).at(-1));
-  if (!width || !height) throw unsupported("can't decode this image: its /Width or /Height is missing or zero");
+  if (!count(get(dict.Width)) || !count(get(dict.Height))) {
+    throw unsupported("can't decode this image: its /Width or /Height is missing or zero");
+  }
+  const space = nameOf(get(dict.ColorSpace));
+  if (space !== null && !SPACE_NAMES.includes(space)) {
+    throw unsupported(`can't decode this image: its colour space /${space} is only a name in some page's resources`);
+  }
+  // JPEG and JPEG 2000 data has its own size, whatever the dictionary says.
+  const width = file?.width || count(get(dict.Width)), height = file?.height || count(get(dict.Height));
   const stencil = get(dict.ImageMask) === true;
-  const [mask, maskRef] = masked && !stencil ? maskStream(follow, dict) : [null, null];
-  const w = Math.max(width, (mask && count(get(mask.dict.Width))) ?? 0);
-  const h = Math.max(height, (mask && count(get(mask.dict.Height))) ?? 0);
+  const [mask] = stencil ? [null] : maskStream(follow, dict);
+  const w = Math.max(width, count(get(dict.Width)), (mask && count(get(mask.dict.Width))) ?? 0);
+  const h = Math.max(height, count(get(dict.Height)), (mask && count(get(mask.dict.Height))) ?? 0);
   if (w * h > MAX_PIXELS) throw unsupported(`can't decode this ${w}×${h} image: it has over 268 million pixels`);
   // The renderer would halve it until it fits.
   if (w * h * 4 > maxBytes) throw invalid(`this ${w}×${h} image needs a maxBytes of at least ${w * h * 4}`);
   return scratch(open, (doc) => {
     const image = copier(pdf, doc, read)(ref, 0, true);
-    const d = doc.object(image).dict;
-    d.Subtype = PdfName.of("Image"); // a mask may leave it out
-    if (stencil || !masked) for (const k of ["SMask", "Mask", "SMaskInData", "Matte"]) delete d[k];
     if (stencil) {
       // As a gray image it comes out black where it paints.
-      delete d.ImageMask;
+      const d = doc.object(image).dict;
+      for (const k of ["ImageMask", "SMask", "Mask", "SMaskInData", "Matte"]) delete d[k];
       d.ColorSpace = PdfName.of("DeviceGray");
       d.BitsPerComponent = 1;
+      doc.setStream(image, d);
     }
-    doc.setStream(image, d);
     const pageRef = doc.pageRef(0);
     const page = doc.object(pageRef);
     page.MediaBox = [0, 0, width, height];
@@ -462,33 +520,49 @@ function pngImage(pdf, reads, open, ref, dict, maxBytes, masked = true) {
     page.Resources = { XObject: { I: image } };
     page.Contents = doc.addStream({}, new TextEncoder().encode(`${width} 0 0 ${height} 0 0 cm /I Do`));
     doc.setObject(pageRef, page);
-    let svg;
-    // A noisy image can outgrow maxBytes as an SVG: that error says so.
-    try { svg = doc.renderPageSvg(0, { maxBytes }); } catch (e) { throw own(e); }
-    const from = svg.indexOf("base64,");
-    if (from < 0) {
-      // The renderer doesn't say why: decoding directly tells a limit, or
-      // strict mode's refusal of damaged data, apart.
-      try { doc.streamData(image, { decoded: true }); } catch (e) {
+    const draw = () => {
+      let svg;
+      // A noisy image can outgrow maxBytes as an SVG: that error says so.
+      try { svg = doc.renderPageSvg(0, { maxBytes }); } catch (e) { throw own(e); }
+      const from = svg.indexOf("base64,");
+      return from < 0 ? null : fromBase64(svg.slice(from + 7, svg.indexOf('"', from)));
+    };
+    // The renderer doesn't say why it left something out: decoding it
+    // directly tells a limit, or strict mode's refusal of damaged data, apart.
+    const decoded = (stream) => {
+      try { return doc.streamData(stream, { decoded: true }); } catch (e) {
         if (e.code !== "unsupported") throw own(e);
+        return null;
       }
+    };
+    const data = draw();
+    if (data === null) {
+      decoded(image);
       const hint = filter === "JBIG2Decode" || filter === "JPXDecode"
         ? "; load the codecs module and call registerCodecs" : "";
       throw unsupported(`can't decode this ${filter ?? "unfiltered"} image${hint}`);
     }
-    const data = fromBase64(svg.slice(from + 7, svg.indexOf('"', from)));
     const head = new DataView(data.buffer, data.byteOffset);
     const pw = head.getUint32(16), ph = head.getUint32(20); // IHDR
     if (pw < width || ph < height) {
       throw unsupported(`can't extract this image at its ${width}×${height} size: it decodes to ${pw}×${ph}`);
     }
     const warnings = doc.warnings.map(({ code, msg }) => ({ code, msg }));
-    // The renderer draws the image opaque when its mask can't be decoded. A
-    // PNG with alpha (colour type 4 or 6) shows that the mask was used.
+    if (filter === null || DATA_FILTERS.includes(filter)) {
+      const need = sampleBytes(reads, dict), have = decoded(image)?.length ?? need;
+      if (have < need) warnings.push({ code: "short-image-data", msg: `the image has ${have} of its ${need} bytes; the rest reads as zeros` });
+    }
+    // The renderer draws the image opaque when it can't use the mask. An
+    // opaque PNG (colour type 0 or 2) can also come from a mask that is
+    // opaque throughout; then the same mask inverted leaves alpha.
     if (mask && data[25] < 4) {
-      try { pngImage(pdf, reads, open, maskRef, mask.dict, maxBytes, false); } catch (e) {
-        if (!(e instanceof QuireError && e.code === "unsupported")) throw e;
-        warnings.push({ code: "undecoded-mask", msg: `the image's mask was left out: ${e.message}` });
+      const [m, maskRef] = maskStream(reader(doc).follow, doc.object(image).dict);
+      const [from = 0, to = 1] = [get(mask.dict.Decode)].flat().map((v) => get(v)).filter((v) => typeof v === "number");
+      if (m) doc.setStream(maskRef, { ...m.dict, Decode: [to, from] });
+      const inverted = draw();
+      if (inverted && inverted[25] < 4) {
+        if (m) decoded(maskRef);
+        warnings.push({ code: "undecoded-mask", msg: "the image's mask couldn't be decoded and was left out" });
       }
     }
     return { type: "image/png", ext: "png", width: pw, height: ph, data, warnings };
@@ -503,8 +577,9 @@ export function extractImage(pdf, image, { type, maxBytes }, open) {
   if (!(stream instanceof PdfStream) || nameOf(reads.get(stream.dict.Subtype)) !== "Image") {
     throw invalid(`${given} is not an image XObject`);
   }
-  const stored = type === "auto" ? storedFile(pdf, reads, open, ref, stream.dict) : null;
-  return stored ?? pngImage(pdf, reads, open, ref, stream.dict, maxBytes);
+  const file = codecFile(pdf, reads, open, ref, stream.dict);
+  return (type === "auto" && file && storedFile(reads, stream.dict, file))
+    || pngImage(pdf, reads, open, ref, stream.dict, file, maxBytes);
 }
 
 // ---- fonts ----------------------------------------------------------------
@@ -515,7 +590,7 @@ function pfb(data) {
   // One char per byte, so indexes agree.
   let text = "";
   for (let i = 0; i < data.length; i += 0x8000) text += String.fromCharCode(...data.subarray(i, i + 0x8000));
-  const space = (c) => c === 32 || c === 10 || c === 13 || c === 9 || c === 12;
+  const space = (c) => c === 32 || c === 10 || c === 13 || c === 9;
   const segments = [];
   const eexec = text.indexOf("eexec");
   if (eexec < 0) segments.push([1, data]);
@@ -534,9 +609,11 @@ function pfb(data) {
       } else kind = 1;
     }
     segments.push([1, data.subarray(0, start)], [kind, body]);
-    // Files pad the end with stray bytes, which some font readers refuse.
-    const mark = text.lastIndexOf("cleartomark");
-    if (end < data.length) segments.push([1, data.subarray(end, mark + 11)]);
+    if (end < data.length) {
+      // Files pad the end with stray zeros, which some font readers refuse.
+      const mark = text.lastIndexOf("cleartomark") + 11;
+      segments.push([1, data.subarray(end, mark + text.slice(mark).replace(/[\0\s0]+$/, "").length)]);
+    }
   }
   const out = new Uint8Array(segments.reduce((n, [, b]) => n + 6 + b.length, 2));
   const view = new DataView(out.buffer);
@@ -582,6 +659,7 @@ export function extractFont(pdf, font) {
   const name = String(entry.name ?? "");
   if (entry.file === null) throw unsupported(`font "${name}" is not embedded in this PDF`);
   let data = pdf.streamData(entry.file, { decoded: true });
+  if (data.length === 0) throw unsupported(`font "${name}" has no readable font program`);
   const is = (...sig) => startsWith(data, sig);
   let ext = entry.format ?? "cff";
   if (is(0, 1, 0, 0) || is(0x74, 0x72, 0x75, 0x65)) ext = "ttf";

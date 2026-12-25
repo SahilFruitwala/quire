@@ -339,10 +339,46 @@ test("a mask that can't be decoded is reported", () => {
   const out = pdf.extractImage(image(pdf, 2, 1, [10, 20], { SMask: mask }));
   assert.deepEqual(readPng(out.data).flat, [10, 20]);
   assert.deepEqual(out.warnings.map((w) => w.code), ["undecoded-mask"]);
+  // The renderer takes one component only.
+  const colour = image(pdf, 24, 24, jpeg(), { ...rgb, Filter: N("DCTDecode") });
+  assert.deepEqual(pdf.extractImage(image(pdf, 2, 1, [10, 20], { SMask: colour })).warnings.map((w) => w.code), ["undecoded-mask"]);
   // A mask that is opaque throughout is fine, and so is one that masks itself.
   const ref = image(pdf, 2, 1, [255, 255]);
   pdf.setStream(ref, { ...pdf.object(ref).dict, SMask: ref });
   assert.deepEqual(pdf.extractImage(image(pdf, 2, 1, [10, 20], { SMask: ref })).warnings, []);
+});
+
+test("the size is the data's own, never scaled down", () => {
+  using pdf = blank();
+  const big = image(pdf, 5, 4, jpeg(), { ...rgb, Filter: N("DCTDecode") }); // 24 × 24
+  const png = pdf.extractImage(big, { type: "png" });
+  assert.deepEqual([png.width, png.height], [24, 24]);
+  throwsCode(() => pdf.extractImage(big, { type: "png", maxBytes: 24 * 24 * 4 - 1 }), "invalid-argument", /maxBytes/);
+});
+
+test("missing samples are reported", () => {
+  using pdf = blank();
+  const codes = (ref) => pdf.extractImage(ref).warnings.map((w) => w.code);
+  assert.deepEqual(codes(image(pdf, 4, 4, [9, 9, 9])), ["short-image-data"]);
+  assert.deepEqual(codes(image(pdf, 4, 4, [])), ["short-image-data"]);
+  assert.deepEqual(codes(image(pdf, 9, 2, [1, 2, 3, 4], { BitsPerComponent: 1 })), []);
+  assert.deepEqual(codes(image(pdf, 9, 2, [1, 2, 3], { BitsPerComponent: 1 })), ["short-image-data"]);
+});
+
+test("a colour space only a page can name is refused, not guessed", () => {
+  using pdf = blank();
+  const named = image(pdf, 2, 1, [0, 1], { ColorSpace: N("CS0") });
+  throwsCode(() => pdf.extractImage(named), "unsupported", /CS0/);
+});
+
+test("too many pages times objects is refused, one page is not", () => {
+  using pdf = blank(3000);
+  const xobjects = {};
+  for (let i = 0; i < 2000; i++) xobjects[`I${i}`] = image(pdf, 1, 1, [0]);
+  const shared = form(pdf, { XObject: xobjects });
+  for (let i = 0; i < 3000; i++) patch(pdf, i, { Resources: { XObject: { F: shared } } });
+  throwsCode(() => pdf.images(), "limit:objects", /one page/);
+  assert.equal(pdf.images(2999).length, 2000);
 });
 
 test("a stencil is black where it paints", () => {
@@ -414,6 +450,14 @@ test("JPEG 2000 is returned as stored; a PNG needs the codecs", async () => {
     assert.deepEqual([got.type, got.ext, got.width, got.height], [type, ext, 16, 8]);
     same(got.data, file);
     throwsCode(() => pdf.extractImage(ref, { type: "png" }), "unsupported", /JPXDecode.*registerCodecs/);
+  }
+  // The size is the file's own. Colours the dictionary overrides, and alpha it
+  // doesn't mention, need a PNG.
+  assert.equal(pdf.extractImage(jpx(jp2, { Width: 1000, Height: 3 })).width, 16);
+  const rgba = data("jpx-rgba.jp2");
+  assert.equal(pdf.extractImage(jpx(rgba, { SMaskInData: 1 })).ext, "jp2");
+  for (const ref of [jpx(rgba), jpx(jp2, { ColorSpace: N("DeviceGray") }), jpx(jp2.subarray(0, 40))]) {
+    throwsCode(() => pdf.extractImage(ref), "unsupported", /registerCodecs/);
   }
   // Neither signature: not a file of its own.
   throwsCode(() => pdf.extractImage(jpx(bytes("junk"))), "unsupported", /registerCodecs/);
@@ -567,6 +611,7 @@ test("a font that isn't embedded, or isn't a font, is refused", () => {
   assert.deepEqual([f.name, f.format, f.file], ["Helvetica", null, null]);
   throwsCode(() => pdf.extractFont(f), "unsupported", /"Helvetica" is not embedded/);
   throwsCode(() => pdf.extractFont(f.ref), "unsupported", /not embedded/);
+  throwsCode(() => pdf.extractFont({ name: "Bad", file: pdf.addStream({}, new Uint8Array(0)) }), "unsupported", /no readable/);
   const img = image(pdf, 1, 1, [0]);
   patch(pdf, 0, { Resources: { XObject: { I: img } } });
   for (const given of [img, pdf.images()[0], pdf.catalogRef, 99999, -1, null, undefined, "F", {}, { file: 3 }]) {
@@ -610,6 +655,9 @@ test("a Type 1 program becomes a PFB", () => {
     same(got[1][1], binary);
     same(got[2][1], trailer);
   }
+  // PostScript there is kept.
+  const closed = Buffer.concat([trailer, bytes("\n{restore}if")]);
+  same(extract([clear, binary, closed, bytes("\n\0" + "0")])[2][1], closed);
   const hex = bytes("D9D66F63 00FF\n3030 0A\n");
   const got = extract([clear, hex, trailer]);
   assert.deepEqual(got.map(([type]) => type), [1, 2, 1]);

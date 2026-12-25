@@ -386,7 +386,7 @@ export interface ExtractedImage {
   width: number;
   height: number;
   data: Uint8Array;
-  /** Problems met while decoding, such as damaged data partly recovered, or a mask that was left out (`undecoded-mask`). Empty for a stored file. */
+  /** Problems met while decoding, such as damaged data partly recovered, missing samples (`short-image-data`) or a mask that was left out (`undecoded-mask`). Empty for a stored file. */
   warnings: Warning[];
 }
 
@@ -824,7 +824,9 @@ export class Pdf implements Disposable {
    * form's default resources), each once, in first-seen order; or only page
    * `page`'s (0-based). A listed image need not be drawn. Inline images
    * (`BI … EI` in content) aren't objects and aren't listed. Soft and stencil
-   * masks are in `mask`, not listed on their own unless also drawn.
+   * masks are in `mask`, not listed on their own unless also drawn. Throws
+   * `limit:objects` when pages times objects is in the millions: list those
+   * page by page.
    */
   images(page?: number): PdfImage[];
   /**
@@ -855,7 +857,8 @@ export class Pdf implements Disposable {
    * stored; a Type 1 program is returned as a PFB file. A subset holds only
    * the glyphs the document uses and may lack `cmap` and `name` tables, so
    * it may not install as a font. Throws `unsupported` when the font isn't
-   * embedded.
+   * embedded or none of its program can be read; damage that was partly
+   * recovered is in `Pdf.warnings`.
    */
   extractFont(font: PdfFont | PdfRef | number): ExtractedFont;
   free(): void;
