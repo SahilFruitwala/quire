@@ -1833,16 +1833,20 @@ impl RawPdf {
         })
     }
 
-    /// Page `page` (0-based) as an SVG document (#144, D152).
+    /// Page `page` (0-based) as an SVG document (#144, D152), within
+    /// `max_bytes` for each image and for the document (D271).
     #[wasm_bindgen(js_name = renderPageSvg)]
     pub fn render_page_svg(
         &self,
         page: u32,
         annotations: bool,
         raster_dpi: f64,
+        max_bytes: usize,
     ) -> Result<String, JsValue> {
+        let mut opts = vector_options(annotations, raster_dpi);
+        opts.max_bytes = max_bytes;
         self.doc
-            .render_page_svg(page as usize, &vector_options(annotations, raster_dpi))
+            .render_page_svg(page as usize, &opts)
             .map_err(js_err)
     }
 
