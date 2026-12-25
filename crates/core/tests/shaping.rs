@@ -406,3 +406,47 @@ fn a_shaper_can_be_replaced_or_left_out() {
     let ops = content(&doc);
     assert!(ops.contains("<000100020003> Tj"), "{ops}");
 }
+
+/// A font collection of `fonts`: its header, then each font as it is but for
+/// the table offsets, which count from the start of the file.
+fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+    let mut at = 12 + 4 * fonts.len();
+    let mut out = b"ttcf\x00\x01\x00\x00".to_vec();
+    out.extend((fonts.len() as u32).to_be_bytes());
+    for f in fonts {
+        out.extend((at as u32).to_be_bytes());
+        at += f.len().next_multiple_of(4);
+    }
+    for f in fonts {
+        let base = out.len() as u32;
+        let mut member = f.clone();
+        let tables = u16::from_be_bytes([f[4], f[5]]);
+        for i in 0..usize::from(tables) {
+            let at = 12 + 16 * i + 8;
+            let offset = u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+            member[at..at + 4].copy_from_slice(&(offset + base).to_be_bytes());
+        }
+        member.resize(f.len().next_multiple_of(4), 0);
+        out.extend(member);
+    }
+    out
+}
+
+#[test]
+fn a_member_of_a_collection_is_the_one_shaped() {
+    let both = collection(&[font("text-hebrew.ttf"), arabic()]);
+    let text = "مَرحبا بيت سلام";
+    let want = shape(&arabic(), 0, text, 4000.0, 24.0).unwrap();
+    assert_eq!(shape(&both, 1, text, 4000.0, 24.0), Some(want));
+    assert_ne!(
+        shape(&both, 0, text, 4000.0, 24.0),
+        shape(&both, 1, text, 4000.0, 24.0)
+    );
+
+    let mut doc = blank();
+    let mut opts = options(&mut doc, &arabic());
+    opts.font = DrawFont::Embedded(doc.add_font(&both, 1).unwrap());
+    let r = doc.draw_text(0, text, BOX, &opts).unwrap();
+    assert_eq!((r.lines, r.missing), (1, 0));
+    assert_eq!(lines(&reopen(&doc)), [text]);
+}

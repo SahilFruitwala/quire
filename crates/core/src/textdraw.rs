@@ -121,9 +121,9 @@ pub(crate) struct Embedded {
     /// subset, so content drawn earlier stays valid as glyphs are added.
     order: Vec<u16>,
     /// (glyph in the font, whether unshaped text made it, CID), sorted by
-    /// glyph. Unshaped text has one CID per glyph; shaped text one per
-    /// glyph and text, as a glyph stands for different text in different
-    /// places.
+    /// glyph, then the CID unshaped text made, then by text. Unshaped text
+    /// has one CID per glyph; shaped text one per glyph and text, as a
+    /// glyph stands for different text in different places.
     cids: Vec<(u16, bool, u16)>,
     /// The text each CID stands for, by CID.
     text: Vec<String>,
@@ -133,26 +133,36 @@ impl Embedded {
     /// The CID for glyph `gid` standing for `text`, assigning the next one
     /// if it is new. For unshaped text the glyph's first text stays.
     fn cid(&mut self, gid: u16, text: &str, shaped: bool) -> Result<u16> {
-        let first = self.cids.partition_point(|e| e.0 < gid);
-        let mut at = first;
-        while let Some(&(g, plain, c)) = self.cids.get(at)
+        // The glyph's first entry: the CID unshaped text made, if any.
+        let mut at = self.cids.partition_point(|e| e.0 < gid);
+        if let Some(&(g, true, c)) = self.cids.get(at)
             && g == gid
         {
-            let same = if shaped {
-                self.text.get(usize::from(c)).is_some_and(|t| t == text)
-            } else {
-                plain
-            };
-            if same {
+            if !shaped || self.text.get(usize::from(c)).is_some_and(|t| t == text) {
                 return Ok(c);
             }
             at = at.saturating_add(1);
+        }
+        // Shaped text then looks among the others, a binary search that
+        // leaves `at` where a new one goes.
+        let mut end = if shaped { self.cids.len() } else { at };
+        while at < end {
+            let mid = at.midpoint(end);
+            let Some(&(g, _, c)) = self.cids.get(mid) else {
+                break;
+            };
+            let of = self.text.get(usize::from(c)).map_or("", String::as_str);
+            match g.cmp(&gid).then_with(|| of.cmp(text)) {
+                std::cmp::Ordering::Less => at = mid.saturating_add(1),
+                std::cmp::Ordering::Greater => end = mid,
+                std::cmp::Ordering::Equal => return Ok(c),
+            }
         }
         let c = u16::try_from(self.order.len())
             .map_err(|_| bad("too many different characters for one font"))?;
         self.order.push(gid);
         self.text.push(text.to_owned());
-        self.cids.insert(first, (gid, !shaped, c));
+        self.cids.insert(at, (gid, !shaped, c));
         Ok(c)
     }
 
@@ -1223,6 +1233,35 @@ mod tests {
             .into_iter()
             .map(|(a, b)| g[a..b].iter().map(|x| x.ch).collect())
             .collect()
+    }
+
+    /// The CIDs are those a search of everything assigned so far, newest
+    /// first for a glyph, would give.
+    #[test]
+    fn a_cid_stands_for_a_glyph_and_its_text() {
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/text-cjk.ttf");
+        let font = std::fs::read(font).unwrap();
+        let mut doc = Document::empty(crate::OpenOptions::default());
+        let id = doc.add_font(&font, 0).unwrap();
+        let e = &mut doc.fonts[usize::try_from(id.0).unwrap()];
+        // (glyph, whether unshaped text made it, text), by CID.
+        let mut made = vec![(0u16, true, String::new())];
+        let mut seed = 1u64;
+        for _ in 0..3000 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let gid = (seed >> 60) as u16 % 4;
+            let shaped = seed >> 59 & 1 == 1;
+            let text = ["", "a", "b", "ab", "ש", "é", "\u{2060}", "zz"][(seed >> 40) as usize % 8];
+            let same =
+                |m: &(u16, bool, String)| m.0 == gid && if shaped { m.2 == text } else { m.1 };
+            let want = made.iter().rposition(same).unwrap_or_else(|| {
+                made.push((gid, !shaped, text.to_owned()));
+                made.len() - 1
+            });
+            assert_eq!(usize::from(e.cid(gid, text, shaped).unwrap()), want);
+        }
+        assert_eq!(e.order, made.iter().map(|m| m.0).collect::<Vec<_>>());
+        assert_eq!(e.text, made.iter().map(|m| m.2.clone()).collect::<Vec<_>>());
     }
 
     #[test]

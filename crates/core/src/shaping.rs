@@ -210,13 +210,14 @@ fn lines<'f>(
         lines.push(p.line(0..text.len())?);
         return Some(lines);
     }
-    // The advance of each cluster, measured on the runs shaped whole, as
-    // running sums over the text's bytes.
+    // The advance of each grapheme cluster, the only places a line may be
+    // cut, measured on the runs shaped whole, as running sums over the
+    // text's bytes.
     let mut advances = vec![0i64; text.len()];
     let mut starts = vec![false; text.len()];
     for run in p.runs(0..text.len()) {
         let level = p.bidi.levels.get(run.start)?.is_rtl();
-        for g in p.shape_run(0..text.len(), run, level)? {
+        for g in p.shape_run(0..text.len(), run, level, ClusterLevel::MonotoneGraphemes)? {
             if let Some(a) = advances.get_mut(g.cluster) {
                 *a = a.saturating_add(i64::from(g.advance));
             }
@@ -240,69 +241,109 @@ fn lines<'f>(
         .map(|(i, _)| i)
         .collect();
 
+    // A line is cut before unit `i`, at byte `at(i)`. It starts at a byte
+    // that, after spaces at a break, may be inside a unit.
     let n = units.len();
     let at = |i: usize| units.get(i).copied().unwrap_or(text.len());
     let width = |from: usize, to: usize| {
-        let sum = |i: usize| pre.get(at(i)).copied().unwrap_or(0);
+        let sum = |i: usize| pre.get(i).copied().unwrap_or(0);
         sum(to).saturating_sub(sum(from)) as f64
     };
+    // Where the line from `from` cut at `to` ends: before its trailing
+    // spaces and the controls among them.
+    let end = |from: usize, to: usize| {
+        let t = text.get(from..to)?;
+        let t = t.trim_end_matches(|c| is_space(c) || steering(c));
+        Some(from.saturating_add(t.len()))
+    };
     let space = |i: usize| {
-        text.get(at(i)..)
+        text.get(i..)
             .and_then(|t| t.chars().next())
             .is_some_and(is_space)
     };
+    // Read off the text: the shaper removes a U+200B and gives its cluster
+    // to a neighbour, so it may be on either side of a unit's start.
     let opportunity = |i: usize| {
-        let (Some(a), Some(b)) = (text.get(..at(i)), text.get(at(i)..)) else {
+        let (Some(a), Some(b)) = (text.get(..i), text.get(i..)) else {
             return false;
         };
+        let zwsp = |c| c == '\u{200B}';
+        let at_zwsp = a.chars().rev().take_while(|&c| steering(c)).any(zwsp)
+            || b.chars().take_while(|&c| steering(c)).any(zwsp);
         match (a.chars().next_back(), b.chars().next()) {
-            (Some(a), Some(b)) => a == '\u{200B}' && !is_space(b) || may_break(a, b),
+            (Some(a), Some(b)) => at_zwsp && !is_space(b) || may_break(a, b),
             _ => false,
         }
     };
     let mut start = 0usize;
     loop {
         // Greedy: as far as the measured clusters fit.
+        let first = units.partition_point(|&u| u <= start);
         let mut brk = None;
-        let mut j = start.saturating_add(1);
+        let mut j = first;
         while j < n {
-            if opportunity(j) {
+            if opportunity(at(j)) {
                 brk = Some(j);
             }
-            if !space(j) && width(start, j.saturating_add(1)) > max {
+            if !space(at(j)) && width(start, at(j.saturating_add(1))) > max {
                 break;
             }
             j = j.saturating_add(1);
         }
         let mut cut = if j < n { brk.unwrap_or(j) } else { n };
         let line = loop {
-            let from = at(start);
-            let to = text
-                .get(from..at(cut))
-                .map(|t| from.saturating_add(t.trim_end_matches(is_space).len()))?;
-            let line = p.line(from..to)?;
+            let to = end(start, at(cut))?;
+            let line = p.line(start..to)?;
             let over = line.iter().map(|g| i64::from(g.advance)).sum::<i64>() as f64 - max;
-            if over <= 0.0 || cut <= start.saturating_add(1) {
+            if over <= 0.0 || cut <= first {
                 break line;
             }
             // Forms at the new line end can be wider than inside the word:
-            // move the break back until as much is gone as is too much.
-            let before = width(start, cut);
-            cut = cut.saturating_sub(1);
-            while cut > start.saturating_add(1) && before - width(start, cut) < over {
-                cut = cut.saturating_sub(1);
+            // move the break back until as much is gone as is too much, to
+            // an earlier opportunity (the line's first one, if none is far
+            // enough back) and inside a word only when there is none.
+            let enough = width(start, to) - over;
+            let mut back = None;
+            let mut k = cut;
+            while k > first {
+                k = k.saturating_sub(1);
+                if opportunity(at(k)) {
+                    back = Some(k);
+                    if width(start, end(start, at(k))?) <= enough {
+                        break;
+                    }
+                }
             }
+            cut = back.unwrap_or_else(|| {
+                let mut k = cut.saturating_sub(1);
+                while k > first && width(start, at(k)) > enough {
+                    k = k.saturating_sub(1);
+                }
+                k
+            });
         };
         lines.push(line);
-        start = cut;
-        while start < n && space(start) {
-            start = start.saturating_add(1);
-        }
-        if start >= n {
+        // The next line starts after the spaces and controls at the break.
+        let rest = text.get(at(cut)..)?;
+        let rest = rest.trim_start_matches(|c| is_space(c) || steering(c));
+        if rest.is_empty() {
             break;
         }
+        start = text.len().saturating_sub(rest.len());
     }
     Some(lines)
+}
+
+/// Merge out-of-order clusters: `logical`, the cluster of each glyph in
+/// reading order, is made not to descend, each taking the least of its own
+/// and all later ones. The shaper promises this order but does not always
+/// keep it (Malayalam U+0D4A U+0D4D U+200D U+0D4A).
+fn monotone<'a>(logical: impl DoubleEndedIterator<Item = &'a mut usize>) {
+    let mut least = usize::MAX;
+    for c in logical.rev() {
+        least = least.min(*c);
+        *c = least;
+    }
 }
 
 /// Each byte's script, `Common` and `Inherited` characters taking that of
@@ -364,29 +405,39 @@ impl Paragraph<'_, '_, '_> {
         out
     }
 
-    /// Shape `run`, part of `line`, to its glyphs in drawing order.
+    /// Shape `run`, part of `line`, to its glyphs in drawing order, with
+    /// clusters that do not go back.
     fn shape_run(
         &mut self,
         line: Range<usize>,
         run: Range<usize>,
         rtl: bool,
+        clusters: ClusterLevel,
     ) -> Option<Vec<Shaped>> {
         let mut buffer = self.buffer.take()?;
-        buffer.clear();
-        for (i, c) in self.text.get(run.clone())?.char_indices() {
-            buffer.push(u32::from(c), u32::try_from(run.start.checked_add(i)?).ok()?);
+        // Ignorable characters are removed, unless the run is nothing else:
+        // it then keeps their invisible glyphs, to carry its text.
+        for flags in [BufferFlags::REMOVE_DEFAULT_IGNORABLES, BufferFlags::empty()] {
+            buffer.clear();
+            let chars = self.text.get(run.clone())?;
+            for (i, c) in chars.char_indices() {
+                buffer.push(u32::from(c), u32::try_from(run.start.checked_add(i)?).ok()?);
+            }
+            buffer.set_direction(if rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
+            });
+            buffer.set_script(self.scripts.get(run.start).copied());
+            buffer.set_cluster_level(clusters);
+            buffer.set_flags(flags);
+            buffer.set_pre_context(self.text.get(line.start..run.start)?);
+            buffer.set_post_context(self.text.get(run.end..line.end)?);
+            harfrust::shape(self.font, &mut buffer, ShapeOptions::new()).ok()?;
+            if !buffer.is_empty() || chars.chars().all(steering) {
+                break;
+            }
         }
-        buffer.set_direction(if rtl {
-            Direction::RightToLeft
-        } else {
-            Direction::LeftToRight
-        });
-        buffer.set_script(self.scripts.get(run.start).copied());
-        buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
-        buffer.set_flags(BufferFlags::REMOVE_DEFAULT_IGNORABLES);
-        buffer.set_pre_context(self.text.get(line.start..run.start)?);
-        buffer.set_post_context(self.text.get(run.end..line.end)?);
-        harfrust::shape(self.font, &mut buffer, ShapeOptions::new()).ok()?;
         let mut glyphs = Vec::with_capacity(buffer.len());
         for (i, p) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
             glyphs.push(Shaped {
@@ -398,6 +449,12 @@ impl Paragraph<'_, '_, '_> {
             });
         }
         self.buffer = Some(buffer);
+        let logical = glyphs.iter_mut().map(|g| &mut g.cluster);
+        if rtl {
+            monotone(logical.rev());
+        } else {
+            monotone(logical);
+        }
         Some(glyphs)
     }
 
@@ -434,7 +491,8 @@ impl Paragraph<'_, '_, '_> {
                 parts.reverse();
             }
             for part in parts {
-                let glyphs = self.shape_run(line.clone(), part.clone(), rtl)?;
+                let level = ClusterLevel::MonotoneCharacters;
+                let glyphs = self.shape_run(line.clone(), part.clone(), rtl, level)?;
                 self.label(&glyphs, part, rtl, &mut out)?;
             }
         }
@@ -771,5 +829,175 @@ mod tests {
         let text = "مرحبا بيت سلام ".repeat(4000);
         let s = wrapped("text-arabic.ttf", &text, 20_000.0);
         assert!(s.len() > 500);
+    }
+
+    /// A single-direction line's text in reading order.
+    fn logical(glyphs: &[ShapedGlyph]) -> String {
+        let mut t = drawn(glyphs);
+        if glyphs.first().is_some_and(|g| g.rtl) {
+            t.reverse();
+        }
+        t.concat()
+    }
+
+    fn texts(font_name: &str, text: &str, max: f64) -> Vec<String> {
+        wrapped(font_name, text, max)
+            .iter()
+            .map(|l| logical(l))
+            .collect()
+    }
+
+    /// The Mn and Mc characters of the texts below.
+    fn mark(c: char) -> bool {
+        "\u{93E}\u{93F}\u{940}\u{94D}\u{9BE}\u{9BF}\u{9C0}\u{9C7}\u{9CB}\u{9CC}\u{9CD}\u{BBE}\u{BBF}\u{BC0}\u{BC6}\u{BCA}\u{BCC}\u{BCD}\u{17B6}\u{17B8}\u{17C1}\u{17C4}\u{17C6}\u{17D2}"
+            .contains(c)
+    }
+
+    #[test]
+    fn no_line_starts_with_a_combining_mark() {
+        // The font has only the Devanagari; where lines break is the
+        // shaper's clusters, whatever the glyphs.
+        for text in [
+            "काकीकाकी",
+            "किताबक्षत्रिय",
+            "কাকীকোকৌকিকে",
+            "காகீகொகௌகிகெ",
+            "កាកីកោកេកំក្ក",
+        ] {
+            let font = "text-devanagari.ttf";
+            let whole = advances(&one_line(font, text));
+            for max in (0..=whole).step_by(7) {
+                let got = texts(font, text, f64::from(max));
+                assert_eq!(got.concat(), text, "{max}");
+                assert!(got.iter().all(|l| !l.starts_with(mark)), "{max}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_spaces_break_right_to_left_text() {
+        let hebrew = "שלום\u{200B}עולם";
+        assert_eq!(texts("text-hebrew.ttf", hebrew, 3000.0), ["שלום", "עולם"]);
+        let font = "text-arabic.ttf";
+        let width = |t: &str| advances(&one_line(font, t));
+        let max = width("سلام").max(width("مرحبا")) + 100;
+        assert_eq!(
+            texts(font, "سلام\u{200B}مرحبا", f64::from(max)),
+            ["سلام", "مرحبا"]
+        );
+    }
+
+    #[test]
+    fn out_of_order_clusters_are_merged() {
+        for (from, want) in [
+            (vec![0, 0, 1, 0, 0, 0], vec![0; 6]),
+            (vec![0, 6, 3, 9], vec![0, 3, 3, 9]),
+            (vec![5, 2, 7, 4, 8], vec![2, 2, 4, 4, 8]),
+            (vec![0, 1, 1, 2], vec![0, 1, 1, 2]),
+            (vec![], vec![]),
+        ] {
+            let mut got = from.clone();
+            monotone(got.iter_mut());
+            assert_eq!(got, want, "{from:?}");
+        }
+        // Malayalam, whose clusters come out 0, 0, 1, 0, 0, 0 even without
+        // glyphs for it.
+        let text = "\u{D4A}\u{D4D}\u{200D}\u{D4A}";
+        assert_eq!(texts("text-devanagari.ttf", text, f64::INFINITY), [text]);
+        assert_eq!(texts("text-devanagari.ttf", text, 100.0).concat(), text);
+    }
+
+    /// `got`, the lines of `source`, are all of it but for ZWSP, bidi
+    /// controls and spaces at the breaks.
+    fn nothing_lost(source: &str, got: &[String], context: &str) {
+        let source: String = source.chars().filter(|c| !steering(*c)).collect();
+        let mut rest = source.as_str();
+        for (i, line) in got.iter().enumerate() {
+            if i > 0 {
+                rest = rest.trim_start_matches(is_space);
+            }
+            rest = rest
+                .strip_prefix(line.as_str())
+                .unwrap_or_else(|| panic!("{context}: {got:?}"));
+        }
+        assert!(rest.chars().all(is_space), "{context}: {got:?}");
+    }
+
+    #[test]
+    fn wrapping_loses_nothing() {
+        for max in [1500.0, 2000.0] {
+            for text in ["ם \u{FE0F}ם", "ם \u{34F}ש", "ם \u{5B0}ם", "םם  \u{5B0}ם"] {
+                nothing_lost(text, &texts("text-hebrew.ttf", text, max), text);
+            }
+        }
+        for (font, strings) in [
+            (
+                "text-hebrew.ttf",
+                &[
+                    "ם \u{FE0F}ם",
+                    "ם \u{34F}ש",
+                    "ם \u{5B0}ם",
+                    "שלום \u{5B0}\u{5B0} עולם",
+                    "שלום \u{200F} \u{200F}עולם \u{200F}",
+                    "  שָׁלוֹם   עוֹלָם  ",
+                    "שלום\u{200B} \u{200B}עולם\u{200B}",
+                    "ם \u{FE0F}",
+                    "ם \u{FE0F} ם",
+                    "ם \u{200D}",
+                    "שלום\u{202B}עולם\u{202C} שלום",
+                ][..],
+            ),
+            (
+                "text-arabic.ttf",
+                &["سلام \u{200F}", "مَرحبا \u{64E}سلام بيت", "می\u{200C}روم لا"][..],
+            ),
+            (
+                "text-devanagari.ttf",
+                &["किताब \u{93E}हिन्दी क्षत्रिय", "क \u{200D}ष \u{FE0F}क"][..],
+            ),
+        ] {
+            for text in strings {
+                for max in (0..6000).step_by(130).chain([1, 1500]) {
+                    let got = texts(font, text, f64::from(max));
+                    nothing_lost(text, &got, &format!("{text:?} {max}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_before_a_bidi_control_is_trimmed() {
+        let font = "text-arabic.ttf";
+        let want = advances(&one_line(font, "سلام"));
+        for text in ["سلام \u{200F}", "سلام \u{200F} \u{202C}"] {
+            let got = wrapped(font, text, 100_000.0);
+            assert_eq!(got.len(), 1);
+            assert_eq!(advances(&got[0]), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_too_wide_once_shaped_backs_off_to_a_word() {
+        // U+200B does not stop letters joining, so the forms at a break
+        // there differ from those measured.
+        let font = "text-arabic.ttf";
+        let words = ["بيت", "سلام", "بب", "مرحبا", "تت", "سس"];
+        for glue in ["\u{200B}", " "] {
+            let text = words.repeat(3).join(glue);
+            let widest = words
+                .iter()
+                .map(|w| advances(&one_line(font, w)))
+                .max()
+                .unwrap();
+            for max in (widest + 100..6000).step_by(11) {
+                for line in texts(font, &text, f64::from(max)) {
+                    let mut rest = line.replace(' ', "");
+                    while let Some(w) = words.iter().find(|w| rest.starts_with(**w)) {
+                        rest.drain(..w.len());
+                    }
+                    assert!(rest.is_empty(), "{glue:?} {max}: {line:?}");
+                }
+            }
+        }
     }
 }

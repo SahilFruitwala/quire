@@ -501,15 +501,17 @@ export class Pdf implements Disposable {
    * between CJK characters; `\n` starts a new line. Lines that don't fit
    * the rect's height are left out (`fits: false`).
    *
-   * `font`: a handle from `addFont` (any script the font covers that needs
-   * no shaping: Latin, Greek, Cyrillic, CJK, …), or a standard font name
+   * `font`: a handle from `addFont` (any script the font covers: Latin,
+   * Greek, Cyrillic, CJK, …; Arabic, Hebrew, Indic, Thai and other such
+   * scripts need `registerShaper`, and without it are written unshaped,
+   * left to right), or a standard font name
    * (default "Helvetica"; also "Helvetica-Bold", "Helvetica-Oblique",
    * "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic",
    * "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique",
    * "Courier-BoldOblique"), which is not embedded and covers WinAnsi
    * (Western European) characters only. `missing` counts characters the
-   * font has no glyph for. No kerning, ligatures, right-to-left or complex
-   * scripts.
+   * font has no glyph for. Latin, Greek, Cyrillic and CJK text gets no
+   * kerning or ligatures.
    */
   drawText(
     page: number,
@@ -1348,7 +1350,9 @@ export interface Shaper {
 /**
  * Use the optional shaper (D273): text written with an embedded font in Arabic, Hebrew, Indic
  * scripts, Thai and the like (`drawText`, `Drawing.text`) is then shaped (joined letters,
- * conjuncts, placed marks), ordered right to left, and extracts as written. Without it such
+ * conjuncts, placed marks) and ordered right to left. Quire extracts it as written, except that
+ * lines mixing directions may come in another word order, Nastaliq fonts may get spaces or line
+ * breaks inside words, and bidi controls and U+200B are not kept. Without a shaper such
  * text is written one glyph per character, left to right, and a console warning says so once.
  * Applies to every later draw in this WASM instance, in documents already open too.
  */
