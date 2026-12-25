@@ -22,17 +22,19 @@ document serialises its own calls with a lock.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import ctypes
 import datetime
 import json
 import math
 import os
+import re
 import struct
 import threading
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence, Union
+from typing import Any, Iterable, Iterator, Sequence, Union
 
-from . import _lib, _wire
+from . import _lib, _search, _wire
 from ._lib import lib
 from ._wire import PdfName, PdfRef, PdfStream, PdfString
 
@@ -627,6 +629,20 @@ class Document:
     def _json(self, fn: Any, *args: Any) -> Any:
         return json.loads(self._buffer(fn, *args))
 
+    @contextlib.contextmanager
+    def _choosing(self, layers: dict[int, bool] | None) -> Iterator[None]:
+        """``layers`` chosen on the handle for the renders inside, then
+        reset. Enter it with the lock held."""
+        if layers is None:
+            yield
+            return
+        ids, shown, n = _layer_arrays(layers, "layers")
+        _check(lib.quire_set_render_layers(self._handle(), ids, shown, n))
+        try:
+            yield
+        finally:
+            lib.quire_set_render_layers(self._handle(), None, None, 0)
+
     # ---- Text ----
 
     @staticmethod
@@ -681,17 +697,50 @@ class Document:
         o = self._text_options(dedupe, ligatures, reading_order)
         return self._json(lib.quire_page_text_json, page, ctypes.byref(o), chars)
 
-    def search(self, query: str, *, page: int | None = None, case_sensitive: bool = False) -> list[dict]:
+    def search(
+        self,
+        query: str | re.Pattern,
+        *,
+        page: int | None = None,
+        case_sensitive: bool = False,
+        ignore_accents: bool = False,
+    ) -> list[dict]:
         """Find ``query``: case-insensitive unless ``case_sensitive``,
         whitespace and line breaks matching a space, and a hyphen that ends a
         line optional. Searches every page, or only ``page``. Returns
         ``[{"page", "quads"}]`` in page and reading order, one quad
         (``[x0, y0, x1, y1, x2, y2, x3, y3]``, as :meth:`text_page` gives
-        them) per line a match touches."""
+        them) per line a match touches. ``ignore_accents`` lets "cafe" find
+        "Café". ``query`` may be a compiled pattern, which sees the page as
+        :meth:`text` with ``dehyphenate`` gives it, whitespace runs as one
+        space, and none after another line-end hyphen (with ``re.MULTILINE``,
+        line breaks stay); its flags, not
+        ``case_sensitive``, set its case."""
         if page is not None and not 1 <= page <= 0xFFFFFFFF:
             raise _invalid("page numbers are 1-based")
-        q = _str(query, "query")
-        return self._json(lib.quire_search, q, page or 0, case_sensitive)
+        if not isinstance(ignore_accents, bool):
+            raise _invalid("ignore_accents must be a bool")
+        if isinstance(query, re.Pattern):
+            if not isinstance(query.pattern, str):
+                raise _invalid("a pattern must be of str, not bytes")
+            if case_sensitive:
+                raise _invalid("a pattern takes its case from re.IGNORECASE, not case_sensitive")
+        elif not isinstance(query, str):
+            raise _invalid("query must be a string or a compiled pattern")
+        elif not ignore_accents:
+            return self._json(lib.quire_search, query.encode(), page or 0, case_sensitive)
+        count = self.page_count
+        if page is not None and page > count:
+            raise _invalid("page number out of range")
+        try:
+            dehyphenate, find = _search.text_search(query, case_sensitive, ignore_accents)
+        except re.error as e:
+            raise _invalid(f"the pattern can't be compiled without its accents: {e}") from None
+        out = []
+        for n in range(1, count + 1) if page is None else [page]:
+            quads = find(self.text(n, dehyphenate=dehyphenate), lambda: self.text_page(n, chars=True))
+            out += [{"page": n, "quads": q} for q in quads]
+        return out
 
     # ---- Metadata ----
 
@@ -896,6 +945,25 @@ class Document:
         arr = (_lib.PageLabelRange * len(out))(*out)
         with self._lock:
             _check(lib.quire_set_page_labels(self._handle(), arr, len(out)))
+
+    # ---- Layers ----
+
+    @property
+    def layers(self) -> list[dict]:
+        """The document's layers (optional content groups), in the order
+        ``/OCProperties`` lists them: ``{"id", "name", "visible",
+        "locked"}``, with ``visible`` as the default configuration shows
+        it. The ``layers`` argument of the render methods chooses for one
+        render; :meth:`set_default_layers` changes the default."""
+        return self._json(lib.quire_layers_json)
+
+    def set_default_layers(self, choices: dict[int, bool]) -> None:
+        """Make ``choices`` (layer id to shown) the default the document
+        opens with, for :meth:`save` to keep. A layer chosen on turns off
+        the other members of its radio button groups that aren't named."""
+        ids, shown, n = _layer_arrays(choices, "choices")
+        with self._lock:
+            _check(lib.quire_set_default_layers(self._handle(), ids, shown, n))
 
     # ---- Attachments ----
 
@@ -1887,16 +1955,20 @@ class Document:
         transparent: bool = False,
         annotations: bool = True,
         region: tuple[int, int, int, int] | None = None,
+        layers: dict[int, bool] | None = None,
     ) -> Pixmap:
         """Render page ``page`` to pixels. ``dpi`` overrides ``scale``
         (pixels per point); ``width`` and/or ``height`` fit the page into
         that many pixels and override both. ``region`` ``(x, y, width,
         height)``, in pixels of the whole page at that size from its top
         left, draws only that part: exactly the whole page's pixels there
-        (D174)."""
+        (D174). ``layers`` (layer id to shown, ids from :attr:`layers`)
+        overrides the document's default for this render only; a layer
+        chosen on turns off the other members of its radio button groups
+        that aren't named (D283)."""
         o = self._render_options(scale, dpi, width, height, format, background, transparent, annotations, region)
         pm = _lib.Pixmap()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             _check(lib.quire_render_page(self._handle(), page, ctypes.byref(o), ctypes.byref(pm)))
         samples = _take(pm.pixels)
         return Pixmap(pm.width, pm.height, pm.stride, pm.channels, format, samples)
@@ -1906,11 +1978,12 @@ class Document:
         memory (D159): returns a :class:`PixmapView` whose ``data`` is a
         :class:`memoryview` valid until the next ``render_page_view`` on this
         document or :meth:`close`. Options as for :meth:`render`."""
+        layers = options.pop("layers", None)
         kw = _render_kwargs(options)
         fmt = kw.get("format", "rgba")
         o = self._render_options(**kw)
         pv = _lib.PixmapView()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             self._renders += 1
             gen = self._renders
             _check(lib.quire_render_page_view(self._handle(), page, ctypes.byref(o), ctypes.byref(pv)))
@@ -1918,34 +1991,47 @@ class Document:
 
     def render_png(self, page: int, **options: object) -> bytes:
         """Render page ``page`` as a PNG file; options as for :meth:`render`."""
+        layers = options.pop("layers", None)
         o = self._render_options(**_render_kwargs(options))
         buf = _lib.Buffer()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             _check(lib.quire_render_page_png(self._handle(), page, ctypes.byref(o), ctypes.byref(buf)))
         return _take(buf)
 
-    def render_svg(self, page: int, *, annotations: bool = True, raster_dpi: float = 150.0) -> str:
+    def render_svg(
+        self,
+        page: int,
+        *,
+        annotations: bool = True,
+        raster_dpi: float = 150.0,
+        layers: dict[int, bool] | None = None,
+    ) -> str:
         """Page ``page`` as an SVG document: paths as vectors, text as glyph
         shapes, images as embedded PNGs, and shadings and soft masks as
-        images at ``raster_dpi``."""
+        images at ``raster_dpi``. ``layers`` as for :meth:`render`."""
         buf = _lib.Buffer()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             _check(lib.quire_render_page_svg(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
         return _take(buf).decode("utf-8")
 
     def to_vector_pdf(
-        self, pages: Iterable[int] | None = None, *, annotations: bool = True, raster_dpi: float = 150.0
+        self,
+        pages: Iterable[int] | None = None,
+        *,
+        annotations: bool = True,
+        raster_dpi: float = 150.0,
+        layers: dict[int, bool] | None = None,
     ) -> Document:
         """``pages`` (every page by default) drawn into a new document as
         plain drawing commands, each upright at its displayed size. Fonts,
         annotations, forms and links aren't carried; text becomes glyph
-        shapes."""
+        shapes. ``layers`` as for :meth:`render`."""
         if pages is None:
             arr, n = None, 0
         else:
             arr, n = _pages(pages)
         out = _lib.Doc()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             _check(lib.quire_pages_to_pdf(self._handle(), arr, n, annotations, raster_dpi, ctypes.byref(out)))
         return Document(out.value)
 
@@ -1953,11 +2039,12 @@ class Document:
         """Render page ``page`` as a JPEG file at ``quality`` 1–100; options
         as for :meth:`render`, except ``transparent``. The gray formats give
         a grayscale JPEG, the others RGB."""
+        layers = options.pop("layers", None)
         o = self._render_options(**_render_kwargs(options))
         if not 1 <= quality <= 100:
             raise _invalid("quality must be 1-100")
         buf = _lib.Buffer()
-        with self._lock:
+        with self._lock, self._choosing(layers):
             _check(lib.quire_render_page_jpeg(self._handle(), page, ctypes.byref(o), quality, ctypes.byref(buf)))
         return _take(buf)
 
@@ -2001,6 +2088,19 @@ def _render_kwargs(options: dict) -> dict:
     if unknown:
         raise TypeError(f"unexpected render options: {', '.join(sorted(unknown))}")
     return options
+
+
+def _layer_arrays(choices: dict[int, bool], name: str) -> tuple[ctypes.Array, ctypes.Array, int]:
+    """``choices`` as the C arrays of layer ids and whether each is shown."""
+    if not isinstance(choices, dict):
+        raise _invalid(f"{name} must be a dict of layer id to bool")
+    for k, v in choices.items():
+        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 0xFFFFFFFF:
+            raise _invalid(f"{name} keys must be layer ids")
+        if not isinstance(v, bool):
+            raise _invalid(f"{name}[{k}] must be True or False")
+    n = len(choices)
+    return (ctypes.c_uint32 * n)(*choices.keys()), (ctypes.c_bool * n)(*choices.values()), n
 
 
 def _u8(v: int, name: str) -> int:

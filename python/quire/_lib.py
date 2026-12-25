@@ -473,6 +473,9 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_set_page_labels": (Status, [Doc, POINTER(PageLabelRange), c_size_t]),
     "quire_attachments_json": (Status, [Doc, POINTER(Buffer)]),
     "quire_attachment_data": (Status, [Doc, c_char_p, c_uint32, c_uint32, POINTER(Buffer)]),
+    "quire_layers_json": (Status, [Doc, POINTER(Buffer)]),
+    "quire_set_render_layers": (Status, [Doc, POINTER(c_uint32), POINTER(c_bool), c_size_t]),
+    "quire_set_default_layers": (Status, [Doc, POINTER(c_uint32), POINTER(c_bool), c_size_t]),
     "quire_add_attachment": (Status, [Doc, c_char_p, c_void_p, c_size_t, POINTER(AttachOptions)]),
     "quire_remove_attachment": (Status, [Doc, c_char_p]),
     # Slice 3 (D156)

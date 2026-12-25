@@ -358,6 +358,66 @@ export class PdfStream {
   dict: PdfDict;
 }
 
+/** An image XObject, as `Pdf.images` lists it. */
+export interface PdfImage {
+  ref: PdfRef;
+  /** `/Width`, in pixels. */
+  width: number;
+  /** `/Height`, in pixels. */
+  height: number;
+  /** `/BitsPerComponent`; null when the dictionary gives none (a stencil or JPEG 2000 image may leave it out). */
+  bitsPerComponent: number | null;
+  /** The colour space's family name, such as "DeviceRGB", "ICCBased" or "Indexed"; null when the dictionary gives none. */
+  colorSpace: string | null;
+  /** The last filter, which is the image's own, such as "DCTDecode" or "FlateDecode"; null when unfiltered. */
+  filter: string | null;
+  /** A stencil mask (`/ImageMask`): it has no colour of its own. */
+  stencil: boolean;
+  /** The soft mask (`/SMask`), or else the stencil `/Mask`: an image that `extractImage` also takes. */
+  mask: PdfRef | null;
+  /** The pages (0-based) whose resources lead to it; empty when only the form's (`/AcroForm /DR`) do. */
+  pages: number[];
+}
+
+/** An image as a file, from `Pdf.extractImage`. */
+export interface ExtractedImage {
+  type: "image/jpeg" | "image/jp2" | "image/j2c" | "image/png";
+  ext: "jpg" | "jp2" | "j2k" | "png";
+  width: number;
+  height: number;
+  data: Uint8Array;
+  /** Problems met while decoding, such as damaged data partly recovered, missing samples (`short-image-data`) or a mask that was left out (`undecoded-mask`). Empty for a stored file. */
+  warnings: Warning[];
+}
+
+/** A font dictionary, as `Pdf.fonts` lists it. */
+export interface PdfFont {
+  /** Null for a font dictionary written directly in the resources. */
+  ref: PdfRef | null;
+  /** `/BaseFont` without its "ABCDEF+" subset tag. A Type3 font may have only `/Name`, or "". */
+  name: string;
+  /** The name had a subset tag: the font holds only some glyphs. */
+  subset: boolean;
+  /** `/Subtype`; for a Type0 font the descendant's ("CIDFontType0" or "CIDFontType2"). */
+  type: string;
+  /** `/Encoding` when it is a name; else null. */
+  encoding: string | null;
+  /** The embedded font program's format; null when not embedded. */
+  format: "ttf" | "otf" | "cff" | "pfb" | null;
+  /** The embedded font program's stream. */
+  file: PdfRef | null;
+  /** The pages (0-based) whose resources lead to it; empty when only the form's (`/AcroForm /DR`) do. */
+  pages: number[];
+}
+
+/** An embedded font program, from `Pdf.extractFont`. */
+export interface ExtractedFont {
+  /** As `PdfFont.name`. */
+  name: string;
+  ext: "ttf" | "otf" | "ttc" | "cff" | "pfb";
+  data: Uint8Array;
+}
+
 export class Pdf implements Disposable {
   private constructor();
   static open(data: Uint8Array | ArrayBuffer, opts?: OpenOptions): Pdf;
@@ -438,6 +498,18 @@ export class Pdf implements Disposable {
   pageLabel(page: number): string;
   /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
   setPageLabels(ranges: PageLabelRangeInput[]): void;
+  /**
+   * The document's layers (D283), in `/OCProperties /OCGs` order; empty
+   * when it has none. `visible` is the default, whatever a render chose.
+   */
+  readonly layers: LayerInfo[];
+  /**
+   * Change the default the document opens with (`/OCProperties /D`), for
+   * `save` to keep; to choose layers for one render, pass `layers` to the
+   * render instead. Radio button groups apply as there. The layers named
+   * also leave `/AS`'s entries for viewing, which would override them.
+   */
+  setDefaultLayers(choices: LayerChoices): void;
   /** Embedded files, file attachment annotations and catalog associated files. */
   readonly attachments: AttachmentInfo[];
   /** An attachment's bytes, by embedded-file name or by an entry of `attachments`. */
@@ -670,7 +742,10 @@ export class Pdf implements Disposable {
    * sized in points: paths as vectors, text as glyph shapes, images as
    * embedded PNGs, shadings and soft masks as images at `rasterDpi`.
    */
-  renderPageSvg(page: number, opts?: VectorOptions): string;
+  renderPageSvg(page: number, opts?: VectorOptions & {
+    /** The most memory, in bytes, for each image's pixels and for the SVG; default 268435456 (256 MiB). A larger image is scaled down to fit; a larger SVG is refused. At most 4294967295. */
+    maxBytes?: number;
+  }): string;
   /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
@@ -687,14 +762,31 @@ export class Pdf implements Disposable {
    * whitespace and line breaks match a space; a hyphen ending a line is
    * optional. Every page, or only `page` (0-based). One quad per line a
    * match touches, in displayed-page coordinates (as `textPage`).
+   * `ignoreAccents` lets "cafe" find "Café". A RegExp searches the page as
+   * `pageText` with `dehyphenate` gives it, whitespace runs as one space
+   * and none after another line-end hyphen (with the `m` flag, line breaks stay); its `i` flag sets its case, so
+   * don't pass `caseSensitive` with it.
    */
-  search(query: string, opts?: { page?: number; caseSensitive?: boolean }): SearchMatch[];
+  search(query: string | RegExp, opts?: { page?: number; caseSensitive?: boolean; ignoreAccents?: boolean }): SearchMatch[];
   /**
    * The structured text of page `page` (0-based, #126): blocks, lines and
    * spans with boxes in displayed-page coordinates; with `chars: true`,
    * every character with its quad.
    */
   textPage(page: number, opts?: TextOptions & { chars?: boolean }): TextPage;
+  /**
+   * The tables of page `page` (0-based), top to bottom then left to right:
+   * ruled grids, tables with horizontal rules only, and with `borderless`
+   * also columns set apart by space alone. Found from the page's drawn lines
+   * and text, so a table inside a scanned picture isn't seen.
+   */
+  pageTables(page: number, opts?: TableOptions): Table[];
+  /**
+   * Page `page` (0-based) as GitHub Flavored Markdown: headings, paragraphs,
+   * lists, tables, code blocks, bold, italic and web and mail links. Images
+   * aren't written. "" for a page with no text, else ending in one newline.
+   */
+  pageMarkdown(page: number, opts?: MarkdownOptions): string;
   /**
    * Geometry of page `page` (0-based): boxes, rotation and displayed size,
    * without rendering. Throws `invalid-argument` for an index out of range.
@@ -757,6 +849,49 @@ export class Pdf implements Disposable {
   addStream(dict: PdfDict, data: Uint8Array | ArrayBuffer, opts?: { encode?: boolean }): PdfRef;
   /** Set `/Root` or `/Info` (references) or `/ID` (two strings) in the trailer; null removes `/Info` or `/ID`. The writer owns the other keys. */
   setTrailerEntry(key: "Root" | "Info" | "ID", value: PdfValue): void;
+  /**
+   * The image XObjects that the pages' resources lead to (through forms,
+   * patterns, Type 3 fonts, soft masks, annotation appearances and the
+   * form's default resources), each once, in first-seen order; or only page
+   * `page`'s (0-based). A listed image need not be drawn. Inline images
+   * (`BI … EI` in content) aren't objects and aren't listed. Soft and stencil
+   * masks are in `mask`, not listed on their own unless also drawn. Throws
+   * `limit:objects` when pages times objects is in the millions: list those
+   * page by page.
+   */
+  images(page?: number): PdfImage[];
+  /**
+   * An image as a file. With `type: "auto"` (default), a JPEG or JPEG 2000
+   * image that the stored file alone shows (no mask, default `/Decode`, gray,
+   * RGB or ICC-based colour) is returned as stored; an ICC profile kept in
+   * the PDF isn't added to it. Everything else, and always with `type:
+   * "png"`, is a PNG at the image's size (a finer mask's size when there is
+   * one), 8 bits per channel, with colours converted and masks as alpha, as
+   * the renderer draws it (but without the document's output intent); a
+   * stencil is black where it paints, on white.
+   * Throws `unsupported` when the image can't be decoded (JBIG2 and JPEG 2000
+   * need `registerCodecs`) or has over 268 million pixels.
+   *
+   * `maxBytes` is the most memory the pixels of a PNG may take while it is
+   * made, 4 bytes each, and the most its page's SVG may; default 268435456
+   * (256 MiB, 67 million pixels), at most 4294967295. An image that needs
+   * more is refused with `invalid-argument`, as `renderPage` refuses.
+   */
+  extractImage(image: PdfImage | PdfRef | number, opts?: { type?: "auto" | "png"; maxBytes?: number }): ExtractedImage;
+  /**
+   * The fonts that the pages' resources lead to, found as `images` finds
+   * images, each once; or only page `page`'s (0-based).
+   */
+  fonts(page?: number): PdfFont[];
+  /**
+   * A font's embedded program. TrueType, OpenType and CFF programs are as
+   * stored; a Type 1 program is returned as a PFB file. A subset holds only
+   * the glyphs the document uses and may lack `cmap` and `name` tables, so
+   * it may not install as a font. Throws `unsupported` when the font isn't
+   * embedded or none of its program can be read; damage that was partly
+   * recovered is in `Pdf.warnings`.
+   */
+  extractFont(font: PdfFont | PdfRef | number): ExtractedFont;
   free(): void;
   [Symbol.dispose](): void;
 }
@@ -977,6 +1112,21 @@ export interface AnnotationCloud {
   cloud?: 1 | 2;
 }
 
+/** A layer (optional content group, D283). */
+export interface LayerInfo {
+  /** Its object number: the key in `LayerChoices`. */
+  id: number;
+  /** `/Name`, or "" when it has none. */
+  name: string;
+  /** Whether the document's default configuration shows it. */
+  visible: boolean;
+  /** Listed in `/Locked`: viewers don't let the reader switch it. Choices made here are not refused. */
+  locked: boolean;
+}
+
+/** Layer id to shown (`true`) or hidden. */
+export type LayerChoices = Record<number, boolean>;
+
 export interface RenderOptions {
   scale?: number;
   dpi?: number;
@@ -1008,6 +1158,14 @@ export interface RenderOptions {
    * more than the default. At most 4294967295.
    */
   maxBytes?: number;
+  /**
+   * Layers to show (`true`) or hide for this render only (D283); layers
+   * not named keep the document's default, and the document isn't changed.
+   * A layer chosen on turns off the other members of its radio button
+   * groups that aren't named here. An id that isn't one of `pdf.layers`
+   * is `invalid-argument`. `setDefaultLayers` changes the default instead.
+   */
+  layers?: LayerChoices;
 }
 
 export interface RenderImageOptions extends RenderOptions {
@@ -1184,6 +1342,8 @@ export interface VectorOptions {
   annotations?: boolean;
   /** Resolution of shadings, tiled patterns and soft masks; default 150. */
   rasterDpi?: number;
+  /** Layers shown or hidden for this output only, as in `RenderOptions`. */
+  layers?: LayerChoices;
 }
 
 /** One-shot images → PDF (`Pdf.fromImages`, save, free). */
@@ -1581,6 +1741,50 @@ export interface TextOptions {
   ligatures?: boolean;
   /** Order blocks by layout (columns left to right, then top to bottom); false keeps content order. Default true. */
   readingOrder?: boolean;
+}
+
+/** Options for `pageTables`. */
+export interface TableOptions {
+  /** As in `TextOptions`. */
+  dedupe?: boolean;
+  /** As in `TextOptions`. */
+  ligatures?: boolean;
+  /** Also find tables with no lines, from aligned columns of short text. Default false. */
+  borderless?: boolean;
+}
+
+/** Options for `pageMarkdown`. */
+export interface MarkdownOptions extends TextOptions {
+  /** As in `TableOptions`. Default false. */
+  borderless?: boolean;
+  /** Write tables as tables; false leaves their text as paragraphs. Default true. */
+  tables?: boolean;
+}
+
+/** A table `pageTables` found. */
+export interface Table {
+  bbox: TextBox;
+  /** What marks it: "grid" crossing lines, "rows" horizontal rules only, "none" space alone. */
+  borders: "grid" | "rows" | "none";
+  columnCount: number;
+  /**
+   * The text of every position, `rows.length` × `columnCount`. A merged
+   * cell's text is at its top left position, and "" at the others.
+   */
+  rows: string[][];
+  /** The cells, row by row. */
+  cells: TableCell[];
+}
+
+export interface TableCell {
+  /** 0-based. */
+  row: number;
+  column: number;
+  rowSpan: number;
+  columnSpan: number;
+  bbox: TextBox;
+  /** Lines joined by "\n". */
+  text: string;
 }
 
 /** `[x0, y0, x1, y1]` in displayed-page coordinates: points, origin top-left, y down, after rotation. */
