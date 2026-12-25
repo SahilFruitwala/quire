@@ -681,13 +681,19 @@ export class Pdf implements Disposable {
    * while (await pdf.loadMissingFonts([loadFonts, loadCjkFonts]));
    * ```
    *
+   * `"cdn"` needs no font package: it fetches the files of the published ones,
+   * at a fixed version and checked by hash, from the public CDN jsDelivr. That
+   * tells jsDelivr the visitor's IP address and which fonts were needed,
+   * nothing of the PDF; a Content-Security-Policy must allow
+   * `https://cdn.jsdelivr.net` in `connect-src`.
+   *
    * With an array, the loaders are called together and the first with a slot
    * gives it. A slot no loader has is not asked for again by this Pdf.
    * Rejects with what a loader rejects with (call again to retry), and with
    * `invalid-argument` for something that isn't a loader or a font.
    * Resolves to false if the Pdf was freed meanwhile.
    */
-  loadMissingFonts(loader: FontLoader | FontLoader[]): Promise<boolean>;
+  loadMissingFonts(loader: FontLoader | FontLoader[] | "cdn"): Promise<boolean>;
   /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
@@ -798,7 +804,7 @@ export interface RenderPoolOptions extends OpenOptions {
    * not asked for. If a load fails, the page resolves without those fonts,
    * with `fontError`, and a later page that needs them tries again.
    */
-  loadFonts?: FontLoader | FontLoader[];
+  loadFonts?: FontLoader | FontLoader[] | "cdn";
 }
 
 /** Options of `RenderPool.renderPage` and `RenderPool.render`. */

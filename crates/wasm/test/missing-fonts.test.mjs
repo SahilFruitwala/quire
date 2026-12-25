@@ -3,11 +3,13 @@
 // package (scripts/build-wasm.sh).
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { Worker } from "node:worker_threads";
 import { Pdf, RenderPool, QuireError, clearFonts, fontSlots, registerFont, registerFonts } from "../pkg/node.js";
 import { slotsFor } from "../pkg/api.js";
+import { CDN_FONTS } from "../pkg/cdn-fonts.js";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url));
 
@@ -470,4 +472,45 @@ test("the font packages load what a page needs", { skip: skip && "font packages 
   clearFonts();
   await using pool = await RenderPool.open(bytes, { workers: 2, loadFonts: [loadFonts, loadCjk] });
   for (let i = 0; i < 3; i++) assert.deepEqual(await pool.renderPage(i), want[i], `page ${i}`);
+});
+
+// ---- "cdn" -----------------------------------------------------------------
+
+test('"cdn" names the files of the font packages at their versions', async () => {
+  const want = {};
+  for (const [dir, built] of [["latin", "quire-fonts"], ["cjk", "quire-fonts-cjk"]]) {
+    const { name, version } = JSON.parse(read(`../../../fonts/${dir}/package.json`));
+    const { manifest } = await import(new URL(`../../../fonts/${dir}/manifest.js`, import.meta.url));
+    want[`${name}@${version}`] = manifest;
+    const files = CDN_FONTS[`${name}@${version}`] ?? {};
+    for (const [file, hash] of Object.values(files).flatMap((f) => Object.entries(f))) {
+      const url = new URL(`../../../target/fonts/${built}/${file}`, import.meta.url);
+      if (existsSync(url)) assert.equal(createHash("sha256").update(readFileSync(url)).digest("base64"), hash, file);
+    }
+  }
+  const got = Object.fromEntries(Object.entries(CDN_FONTS).map(([pkg, slots]) => [pkg, Object.fromEntries(Object.entries(slots).map(([s, files]) => [s, Object.keys(files)]))]));
+  assert.deepEqual(got, want);
+});
+
+test('"cdn" fetches only the needed files, checked by hash; a failure rejects', async (t) => {
+  const asked = [];
+  let ok = false;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    asked.push([url, opts]);
+    return ok ? new Response(TTF) : new Response("", { status: 404 });
+  });
+  using pdf = Pdf.open(doc(TIMES));
+  pdf.renderPage(0);
+  assert.equal(asked.length, 0, "nothing is fetched until asked");
+  await assert.rejects(pdf.loadMissingFonts("cdn"), /LiberationSerif-Regular.ttf from jsDelivr: 404/);
+  ok = true;
+  assert.equal(await pdf.loadMissingFonts("cdn"), true);
+  assert.deepEqual(fontSlots(), ["serif"]);
+  assert.equal(asked.length, 2);
+  const [url, opts] = asked[1];
+  assert.equal(url, "https://cdn.jsdelivr.net/npm/@sahil_fruitwala/quire-pdf-fonts@1.0.1/LiberationSerif-Regular.ttf");
+  assert.match(opts.integrity, /^sha256-/);
+  assert.equal(opts.credentials, "omit");
+  assert.equal(opts.referrerPolicy, "no-referrer");
+  await assert.rejects(pdf.loadMissingFonts("jsdelivr"), { code: "invalid-argument" });
 });

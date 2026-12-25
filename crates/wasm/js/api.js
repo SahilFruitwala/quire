@@ -6,6 +6,7 @@ import {
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
 } from "./quire.js";
 import { setCodecs } from "./codecs-hook.js";
+import { loadCdnFonts } from "./cdn-fonts.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
 
 export { PdfName, PdfString, PdfRef, PdfStream };
@@ -1576,7 +1577,8 @@ export class Pdf {
 
   /**
    * Load and register the substitute fonts that renders of this Pdf lacked:
-   * only the slots the undrawn text needs. `loader` is a function, or an
+   * only the slots the undrawn text needs. `loader` is "cdn", which fetches
+   * the published font packages' files from jsDelivr, or a function, or an
    * array of them, called as `loader({ slots })` and resolving to
    * `{ slot: bytes | bytes[] }`, as `loadFonts` from
    * @sahil_fruitwala/quire-pdf-fonts and -cjk do. Resolves to true when
@@ -2771,10 +2773,11 @@ export function slotsFor(missing, has) {
   return FONT_SLOTS.filter((s) => out.has(s));
 }
 
-/** `loader` as a list of functions. */
+/** `loader` as a list of functions; "cdn" is `loadCdnFonts`. */
 function loaderList(loader) {
+  if (loader === "cdn") return [loadCdnFonts];
   const list = Array.isArray(loader) ? [...loader] : [loader];
-  if (list.length === 0 || !list.every((f) => typeof f === "function")) throw invalid("the font loader must be a function, or an array of them");
+  if (list.length === 0 || !list.every((f) => typeof f === "function")) throw invalid("the font loader must be a function, an array of them, or \"cdn\"");
   return list;
 }
 

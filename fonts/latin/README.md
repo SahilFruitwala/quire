@@ -22,6 +22,8 @@ const page = pdf.renderPage(0, { scale: 2 });
 
 `loadFonts({ slots: ["sans", "serif"] })` loads only those slots.
 
+Or let Quire ask for only what a page turns out to need: `await pdf.loadMissingFonts(loadFonts)` after a render, then render again ([guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#render)).
+
 ## Bundlers
 
 The browser entry names each file with `new URL("./File", import.meta.url)`. Vite and webpack 5 follow this (Rollup needs a plugin such as `@web/rollup-plugin-import-meta-assets`): a build emits every file, and `loadFonts` fetches only the ones you ask for.

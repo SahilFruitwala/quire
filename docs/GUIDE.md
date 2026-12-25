@@ -625,7 +625,7 @@ for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
 }
 ```
 
-`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"` or `"jpeg"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts`, `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
+`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"` or `"jpeg"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts` (or `loadFonts`, to load them as pages need them; see below), `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
 
 **A viewer: a thumbnail first, then sharp tiles** (plan 3.3). Put a small render on screen at once, stretched to the page's place. When the user zooms, render only the tiles in view at the new scale, with `region` on a `RenderPool`, and draw each one over the stretched thumbnail as it arrives. Abort the tiles still waiting when the zoom changes again.
 
@@ -680,7 +680,30 @@ Paths stay vectors, with their fills, strokes, dashes and clips, and colours sta
 
 **Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images (up to 64 MB per document), reused at any size that decodes them the same way, so zooming in steps decodes an image only when it needs more of its detail (D177); each page's and form's parsed content (up to 32 MB, D178); and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 
-**Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped, and the render adds a `missing-font` warning naming the font to `pdf.warnings` (D268). The fonts ship separately to keep the WASM small:
+**Fonts that a PDF doesn't embed** are drawn with registered substitutes; without them that text is skipped, and the render adds a `missing-font` warning naming the font to `pdf.warnings` (D268). The fonts ship separately to keep the WASM small. The simplest way is to load what a page turns out to need, and render it again (D277):
+
+```js
+let image;
+do image = pdf.renderPageImage(0);
+while (await pdf.loadMissingFonts("cdn"));
+```
+
+`loadMissingFonts` fetches only the slots the undrawn text needs, registers them, and resolves to `true` when rendering again may draw more; a page that lacks nothing fetches nothing. Most Latin pages need one to four files of 40–420 KB. A Chinese, Japanese or Korean font is 4.5–8 MB. The argument says where the fonts come from:
+
+- `"cdn"` needs no font package. It fetches the published packages' files from jsDelivr, a public CDN, at a fixed version and checked by hash. jsDelivr sees the visitor's IP address and which fonts were asked for, and nothing of the PDF. A Content-Security-Policy must allow `https://cdn.jsdelivr.net` in `connect-src`.
+- A function, or an array of them, serves the fonts from your own site, or from disk in Node. The packages' `loadFonts` fit as they are:
+
+```js
+import { loadFonts } from "@sahil_fruitwala/quire-pdf-fonts";
+import { loadFonts as loadCjkFonts } from "@sahil_fruitwala/quire-pdf-fonts-cjk";
+await pdf.loadMissingFonts([loadFonts, loadCjkFonts]);
+```
+
+`RenderPool.open(bytes, { loadFonts: "cdn" })` takes the same and does it by itself. If a load fails, `loadMissingFonts` rejects and can be called again; a pool's page resolves without those fonts, with the error as `fontError`.
+
+Older Chinese, Japanese and Korean files can also need the [CMaps](#text) registered before `Pdf.open` (`cidMaps` for a pool) to know which characters their text is. Fonts alone don't draw those.
+
+To load fonts up front instead:
 
 ```js
 import { registerFonts } from "@sahil_fruitwala/quire-pdf";
