@@ -117,9 +117,12 @@ impl Document {
         if capacity == 0 || capacity > MAX_CONTENTS {
             return Err(invalid("contents size must be between 1 byte and 1 MB"));
         }
+        // These edits are for the signature alone: undo doesn't record them.
+        let history = self.history.take();
         let snap = self.snapshot();
         let result = self.write_signature_update(opts, &signer, capacity);
         self.restore(snap);
+        self.history = history;
         let (bytes, contents_at) = result?;
         let (bytes, covered_digest) = finish_byte_range(bytes, contents_at, capacity, opts.digest)?;
         let signed_attrs = cms::signed_attributes(opts.digest, &covered_digest, &signer);

@@ -4137,3 +4137,20 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Size:** core WASM +79 bytes (2,682,180), for the shared plain search code.
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
+
+## D297 — Undo and redo keep what each edit replaced
+Decided 2026-12-26.
+- **Problem:** an edit couldn't be taken back. A caller had to keep the file's bytes from before it and open them again, losing its handles.
+- **Change:** `Document::enable_undo(max_steps)`, off by default, with `checkpoint`, `begin_edit`/`end_edit`, `undo`, `redo`, `undo_steps` and `redo_steps`; the same in JavaScript (`edit(fn)`), C and Python (`with doc.edit()`).
+- **A step** holds, for each object it changed, what the overlay held before its first change, and the trailer before it first changed that. Undo swaps these with the current values, which makes the step its own redo. No value is cloned, and a step costs what it changed.
+- **In the bindings** each editing call is a step, `fill` included though it sets one field at a time. A group makes several calls one step, and one that is rolled back leaves no step.
+- **Redo** is forgotten when a step is committed, not at its first change, so a rolled back group leaves it.
+- **Object numbers** are never taken back: an id or font handle a caller still holds can't come to name another object. So an incremental save after undo can differ in `/Size` from one before the edit, while full saves are the same byte for byte.
+- **Not steps:** signing, whose temporary edits are kept from the history, and `add_font`: nothing uses the font yet, and undoing it would break the caller's handle.
+- **A failed edit** can leave part of its change, as before; it is a step like any other.
+- **After undo or redo** every cache is reset, as after `restore`.
+- **Size over speed:** an undo that takes objects out of the overlay rebuilds the map, moving every entry, instead of calling `BTreeMap::remove`, which alone adds 4 KB to the WASM. So such an undo costs the number of edited objects, not only of those in the step.
+- **Rejected:** a full snapshot per step, which costs the whole overlay each time; recording by default, memory spent for callers who never undo.
+- **Not done:** named steps, saving the history to a file, undoing warnings. Glyphs of undone text stay in an embedded font's later subsets, and a font added before an undo stays in an incremental save.
+- **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
+- **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.

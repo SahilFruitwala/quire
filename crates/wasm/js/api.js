@@ -818,6 +818,9 @@ export class Pdf {
   #renders = 0;
   /** `strict` and `limits` as opened, for `extractImage`'s scratch document. */
   #open;
+  /** Whether undo is on, and whether a group of edits is open. */
+  #recording = false;
+  #grouped = false;
   constructor(raw, token) {
     if (token !== TOKEN) throw new TypeError("use Pdf.open or Pdf.merge");
     this.#raw = raw;
@@ -1220,7 +1223,8 @@ export class Pdf {
   /** Set several fields: `{ name: value, … }` (see `setField`). */
   fill(values) {
     if (values === null || typeof values !== "object" || Array.isArray(values)) throw invalid("fill takes { name: value }");
-    for (const [k, v] of Object.entries(values)) this.setField(k, v);
+    const entries = Object.entries(values);
+    this.#oneStep(() => { for (const [k, v] of entries) this.setField(k, v); });
   }
 
   /**
@@ -2084,6 +2088,8 @@ export class Pdf {
   async saveAsync(opts) {
     const r = this.#live();
     const { workers, ...saveOpts } = opts ?? {};
+    // Its image jobs hold the document, so the group couldn't be ended.
+    if (this.#grouped) throw invalid("saveAsync can't be called inside edit");
     const [classic, compress, quality, maxDpi, , fonts, flate, enc, content, gray, bilevel, minSsim, minQuality, minPalettePsnr] = saveArg(saveOpts);
     const n = workers === undefined ? defaultWorkers() : workers;
     if (!Number.isInteger(n) || n < 1 || n > 64) throw invalid("workers must be an integer 1-64");
@@ -2134,6 +2140,89 @@ export class Pdf {
       const bytes = await this.saveAsync({ ...plan.options(step), workers });
       return { bytes, report: this.lastSaveReport };
     });
+  }
+
+  // ---- Undo (D297). ----
+
+  /**
+   * Record edits from now on so they can be undone, keeping at most
+   * `maxSteps` steps (default 100); the oldest are dropped. Called again, it
+   * changes the limit and keeps the newest steps; 0 turns undo off and
+   * forgets all steps. Each editing call is one step (`edit` makes several
+   * one). What a step replaced, redacted content included, stays in memory
+   * while the step does. `addFont` and `sign` are not steps.
+   */
+  enableUndo(opts) {
+    const r = this.#live();
+    checkKeys(opts, ["maxSteps"], "enableUndo option");
+    const max = opts?.maxSteps ?? 100;
+    if (!Number.isInteger(max) || max < 0 || max > 0xffffffff) throw invalid("maxSteps must be a non-negative integer");
+    call(() => r.enableUndo(max));
+    this.#recording = max > 0;
+  }
+
+  /** Undo the last step; false when there is none. */
+  undo() {
+    const r = this.#live();
+    return call(() => r.undo(false));
+  }
+
+  /** Redo the step last undone; false when there is none (a new edit forgets undone steps). */
+  redo() {
+    const r = this.#live();
+    return call(() => r.undo(true));
+  }
+
+  /** How many steps `undo` can undo. */
+  get undoSteps() { const r = this.#live(); return call(() => r.undoSteps()[0]); }
+
+  /** How many steps `redo` can redo. */
+  get redoSteps() { const r = this.#live(); return call(() => r.undoSteps()[1]); }
+
+  /**
+   * Run `fn` and make all its edits one undo step; returns what `fn`
+   * returns. If `fn` throws, its edits are reverted and the error is thrown
+   * on. `fn` must be synchronous: a returned promise is `invalid-argument`,
+   * and the edits made before it are reverted. Needs `enableUndo`. Inside
+   * `fn`, `edit`, `undo`, `redo`, `enableUndo` and `saveAsync` are refused.
+   */
+  edit(fn) {
+    const r = this.#live();
+    if (typeof fn !== "function") throw invalid("edit takes a function");
+    return this.#group(r, () => {
+      const result = fn();
+      if (typeof result?.then === "function") {
+        if (result instanceof Promise) result.catch(() => {});
+        throw invalid("edit takes a synchronous function");
+      }
+      this.#live(); // `fn` may have freed this Pdf.
+      return result;
+    }, false);
+  }
+
+  /** `fn`'s edits as one group; when it throws, they are kept only with `keepFailed`. */
+  #group(r, fn, keepFailed) {
+    call(() => r.editGroup());
+    this.#grouped = true;
+    let keep = keepFailed;
+    try {
+      const result = fn();
+      keep = true;
+      return result;
+    } finally {
+      this.#grouped = false;
+      // A Pdf freed in `fn` has no group left to end.
+      if (this.#raw === r) call(() => r.editGroup(keep));
+    }
+  }
+
+  /**
+   * A method that edits more than once, as one step. What it did before
+   * failing is kept, as without undo.
+   */
+  #oneStep(fn) {
+    const r = this.#live();
+    return this.#recording && !this.#grouped ? this.#group(r, fn, true) : fn();
   }
 
   // ---- Layers (optional content, D283), over the object API. ----
