@@ -372,6 +372,20 @@ fn mending_is_bounded_by_the_decode_budget() {
     );
 }
 
+/// Flate data without a zlib header is damaged content too, but with nothing
+/// left of the budget it is copied, not emptied.
+#[test]
+fn a_used_up_budget_leaves_headerless_flate_data_alone() {
+    let raw = miniz_oxide::deflate::compress_to_vec(&lines(), 6);
+    let file = pdf(
+        "[4 0 R 5 0 R]",
+        &[stream("", &lines()), stream(FLATE, &raw)],
+    );
+    let doc = open_with_budget(file, 100);
+    let out = open(doc.save(&SaveOptions::default()).unwrap());
+    assert_eq!(raw_streams(&out, 0), [lines(), raw]);
+}
+
 /// `file` with a broken `startxref` and `total` bytes to decode in all.
 fn open_with_budget(file: Vec<u8>, total: u64) -> Document {
     Document::open(

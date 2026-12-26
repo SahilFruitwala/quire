@@ -971,6 +971,10 @@ impl Document {
             set_flate(used.to_mut());
         }
         let cap = (*left).min(self.limits().max_stream_decoded);
+        if cap == 0 {
+            // Decoding with no room can read as damage with nothing in it.
+            return None;
+        }
         let mut diag = self.local_diag();
         let Ok(plain) = crate::filters::decode(data, &used, cap, 0, &mut diag) else {
             // It may have been decoded up to the cap for nothing.
