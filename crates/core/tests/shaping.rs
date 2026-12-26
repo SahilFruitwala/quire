@@ -455,4 +455,17 @@ fn a_member_of_a_collection_is_the_one_shaped() {
     let r = doc.draw_text(0, text, BOX, &opts).unwrap();
     assert_eq!((r.lines, r.missing), (1, 0));
     assert_eq!(lines(&reopen(&doc)), [text]);
+
+    // A member with CFF outlines, after one without (D285).
+    let both = collection(&[arabic(), font("text-cff-arabic.otf")]);
+    let mut doc = blank();
+    opts.font = DrawFont::Embedded(doc.add_font(&both, 1).unwrap());
+    let r = doc.draw_text(0, text, BOX, &opts).unwrap();
+    assert_eq!((r.lines, r.missing), (1, 0));
+    let doc = reopen(&doc);
+    assert_eq!(lines(&doc), [text]);
+    assert!(doc.object_ids().into_iter().any(|id| matches!(
+        doc.get(id),
+        Ok(Object::Dict(d)) if d.get(b"FontFile3").is_some()
+    )));
 }

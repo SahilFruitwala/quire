@@ -10,6 +10,7 @@ mod subset;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::content::{Matrix, concat, transform};
 use crate::render::path::{P, Path};
@@ -173,7 +174,10 @@ fn matrix(d: &HashMap<u16, Vec<f64>>) -> Option<Matrix> {
 /// A Private DICT's subroutines and widths.
 #[derive(Debug, Clone, Default)]
 struct Private {
-    subrs: Vec<Range<usize>>,
+    /// Where the subroutines' INDEX is, and its items, shared by the Font
+    /// DICTs that name the same one.
+    subrs_at: Option<usize>,
+    subrs: Arc<Vec<Range<usize>>>,
     /// `defaultWidthX` and `nominalWidthX` (font units).
     default_width: f64,
     nominal_width: f64,
@@ -186,17 +190,24 @@ fn private_range(d: &HashMap<u16, Vec<f64>>) -> Option<Range<usize>> {
     Some(off..off.checked_add(offset(size)?)?)
 }
 
-fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>) -> Private {
+/// The Private DICT of Font DICT `d`, after those in `others`.
+fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>, others: &[Private]) -> Private {
     let Some((r, pd)) = private_range(d).and_then(|r| Some((r.clone(), b.get(r)?))) else {
         return Private::default();
     };
     let pd = dict(pd);
-    let subrs = first(&pd, 19)
+    let subrs_at = first(&pd, 19)
         .and_then(offset)
-        .and_then(|s| index(b, r.start.checked_add(s)?))
-        .map(|(v, _)| v)
-        .unwrap_or_default();
+        .and_then(|s| r.start.checked_add(s));
+    let subrs = match others.iter().find(|p| p.subrs_at == subrs_at) {
+        Some(p) => p.subrs.clone(),
+        None => subrs_at
+            .and_then(|at| index(b, at))
+            .map(|(v, _)| Arc::new(v))
+            .unwrap_or_default(),
+    };
     Private {
+        subrs_at,
         subrs,
         default_width: first(&pd, 20).unwrap_or(0.0),
         nominal_width: first(&pd, 21).unwrap_or(0.0),
@@ -248,16 +259,18 @@ impl Cff {
         let top_m = matrix(&top).unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
         let cid_keyed = top.contains_key(&1230);
         let (fonts, privates, matrices, fd_select) = if cid_keyed {
-            let fds = first(&top, 1236)
+            let mut fds = first(&top, 1236)
                 .and_then(offset)
                 .and_then(|o| index(b, o))
                 .map(|(v, _)| v)
                 .unwrap_or_default();
+            // FDSelect reaches no further.
+            fds.truncate(256);
             let mut privates = Vec::new();
             let mut matrices = Vec::new();
             for r in &fds {
                 let fd = dict(b.get(r.clone()).unwrap_or_default());
-                privates.push(private(b, &fd));
+                privates.push(private(b, &fd, &privates));
                 // A FontDICT's matrix applies before the top one.
                 let m = match matrix(&fd) {
                     Some(m) => concat(&m, &matrix(&top).unwrap_or(crate::content::IDENTITY)),
@@ -272,7 +285,7 @@ impl Cff {
             (fds, privates, matrices, sel)
         } else {
             let fonts = vec![top_range.clone()];
-            (fonts, vec![private(b, &top)], vec![top_m], Vec::new())
+            (fonts, vec![private(b, &top, &[])], vec![top_m], Vec::new())
         };
         let matrices = matrices
             .into_iter()
@@ -598,11 +611,9 @@ impl<'a> Run<'a> {
     }
 
     fn glyph(&mut self, gid: u16, depth: usize) -> Option<()> {
-        let r = self.cff.charstrings.get(usize::from(gid))?.clone();
-        let code = self.cff.data.get(r)?.to_vec();
-        let done = self.exec(&code, depth)?;
-        let _ = done;
-        Some(())
+        let cff = self.cff;
+        let r = cff.charstrings.get(usize::from(gid))?.clone();
+        self.exec(cff.data.get(r)?, depth).map(|_| ())
     }
 
     /// Run a charstring; `Some(true)` when `endchar` ended it.
@@ -777,17 +788,18 @@ impl<'a> Run<'a> {
                 }
                 10 | 29 => {
                     let n = self.stack.pop()?;
+                    let cff = self.cff;
                     let subrs = if b0 == 10 {
-                        &self.cff.privates.get(self.fd)?.subrs
+                        &cff.privates.get(self.fd)?.subrs
                     } else {
-                        &self.cff.gsubrs
+                        &cff.gsubrs
                     };
                     let idx = (n as i64).checked_add(bias(subrs.len()))?;
                     let idx = usize::try_from(idx).ok()?;
                     let r = subrs.get(idx)?.clone();
                     self.called.push((b0 == 29, idx));
-                    let sub = self.cff.data.get(r)?.to_vec();
-                    if self.exec(&sub, depth.saturating_add(1))? {
+                    // Borrowed: a large one may be called many times.
+                    if self.exec(cff.data.get(r)?, depth.saturating_add(1))? {
                         return Some(true);
                     }
                 }

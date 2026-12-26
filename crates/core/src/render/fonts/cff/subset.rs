@@ -105,6 +105,7 @@ impl Cff {
         out.extend_from_slice(&fd_select);
         let strings = out.len();
         index(&mut out, &charstrings)?;
+        let privates = out.len();
         let mut fd_array = Vec::with_capacity(fds.len());
         for (fd, used) in &fds {
             let font = self.fonts.get(*fd).and_then(|r| self.data.get(r.clone()));
@@ -113,7 +114,10 @@ impl Cff {
             if let Some(b) = private_range(&super::dict(font)).and_then(|r| self.data.get(r)) {
                 copy(&mut private, b, &|op| op != SUBRS);
             }
-            let all = self.privates.get(*fd).map_or(&[][..], |p| &p.subrs);
+            let all = self
+                .privates
+                .get(*fd)
+                .map_or(&[][..], |p| p.subrs.as_slice());
             let subrs = self.subrs(all, used);
             if !subrs.is_empty() {
                 // They follow the DICT, which this entry of six bytes ends.
@@ -131,6 +135,11 @@ impl Cff {
             out.extend_from_slice(&private);
             if !subrs.is_empty() {
                 index(&mut out, &subrs)?;
+                // Font DICTs that share subroutines each get a copy: in a
+                // font made for it, up to 256 of nearly the whole file.
+                if out.len().checked_sub(privates)? > self.data.len().saturating_mul(4) {
+                    return None;
+                }
             }
         }
         let array = out.len();
@@ -323,6 +332,60 @@ mod tests {
         assert_eq!(at(1), at(3));
         assert!(!at(1).is_empty());
         assert!(at(2).is_empty());
+    }
+
+    /// A CID-keyed program of `dicts` Font DICTs with the same subroutines,
+    /// which the glyphs of each call the first of.
+    fn sharing(dicts: usize, subrs: &[Vec<u8>]) -> Vec<u8> {
+        let head = |at: [usize; 3]| {
+            let mut top = Vec::new();
+            entry(&mut top, &[ADOBE, IDENTITY, 0], ROS).unwrap();
+            entry(&mut top, &[at[0]], FD_SELECT).unwrap();
+            entry(&mut top, &[at[1]], CHAR_STRINGS).unwrap();
+            entry(&mut top, &[at[2]], FD_ARRAY).unwrap();
+            let mut out = vec![1, 0, 4, 4];
+            for items in [vec![b"T".to_vec()], vec![top], vec![], vec![]] {
+                index(&mut out, &items).unwrap();
+            }
+            out
+        };
+        let mut out = head([0; 3]);
+        let select = out.len();
+        out.push(0);
+        out.extend((0..256).map(|i| i as u8));
+        let strings = out.len();
+        // The first subroutine's number, less the bias.
+        let bias = super::super::bias(subrs.len()) as i16;
+        let mut call = vec![28];
+        call.extend(bias.wrapping_neg().to_be_bytes());
+        call.extend([10, ENDCHAR]);
+        index(&mut out, &vec![call; 256]).unwrap();
+        let private = out.len();
+        entry(&mut out, &[6], SUBRS).unwrap();
+        index(&mut out, subrs).unwrap();
+        let mut font = Vec::new();
+        entry(&mut font, &[6, private], PRIVATE).unwrap();
+        let array = out.len();
+        index(&mut out, &vec![font; dicts]).unwrap();
+        let head = head([select, strings, array]);
+        out[..head.len()].copy_from_slice(&head);
+        out
+    }
+
+    #[test]
+    fn font_dicts_share_their_subroutines() {
+        let cff = Cff::parse(&sharing(65535, &vec![vec![11]; 40000])).unwrap();
+        assert_eq!(cff.privates.len(), 256);
+        assert!(std::sync::Arc::ptr_eq(
+            &cff.privates[0].subrs,
+            &cff.privates[255].subrs
+        ));
+        let all: Vec<u16> = (0..256).collect();
+        // Each writes its own copy: fine for a few, refused for all when
+        // that is many times the font.
+        let big = Cff::parse(&sharing(256, &[vec![11; 60_000]])).unwrap();
+        assert!(big.subset_renumbered(&[0, 1], "T").is_some());
+        assert!(big.subset_renumbered(&all, "T").is_none());
     }
 
     #[test]

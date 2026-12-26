@@ -632,7 +632,9 @@ impl Document {
                 _ if data.get(..4) != Some(b"ttcf") && index != 0 => {
                     bad("font index must be 0 for a single font")
                 }
-                _ => unsupported("not a TrueType or OpenType font, or its tables are damaged"),
+                _ => unsupported(
+                    "not a TrueType or OpenType font, a variable one with CFF2 outlines, or its tables are damaged",
+                ),
             });
         };
         if let Some(fs) = font.table(b"OS/2").and_then(|t| u16_at(t, 8))
@@ -699,6 +701,11 @@ impl Document {
             let entry = ("Length1", Object::Integer(program.len() as i64));
             (entry, "FontFile2", "CIDFontType2")
         };
+        // Over a CIDFontType0 it names the CMap too (ISO 32000-2, 9.7.6.2).
+        let mut t0_name = base.clone();
+        if font.cff().is_some() {
+            t0_name.push_str("-Identity-H");
+        }
 
         let file = Object::Stream(Box::new(Stream {
             dict: Dict::of(vec![entry, ("Filter", name("FlateDecode"))]),
@@ -772,7 +779,7 @@ impl Document {
         let t0 = Dict::of(vec![
             ("Type", name("Font")),
             ("Subtype", name("Type0")),
-            ("BaseFont", name(&base)),
+            ("BaseFont", name(&t0_name)),
             ("Encoding", name("Identity-H")),
             ("DescendantFonts", Object::Array(vec![Object::Ref(e.cid)])),
             ("ToUnicode", Object::Ref(e.to_unicode)),

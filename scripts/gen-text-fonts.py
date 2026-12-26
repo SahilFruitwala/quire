@@ -19,7 +19,8 @@ crates/core/tests/data.
   noto-sans-devanagari and noto-sans-thai
   (node_modules/@expo-google-fonts/NAME/400Regular/*.ttf).
 - text-cff-cjk.otf, text-cff-arabic.otf: small cuts of Noto Sans JP (CID-keyed
-  CFF with a Font DICT per script, hints and subroutines) and Noto Naskh
+  CFF with a Font DICT per script, hints and subroutines, and a font matrix
+  split between the Top and Font DICTs) and Noto Naskh
   Arabic (name-keyed CFF, layout tables kept), for CFF outlines (D285). Same
   licence as the cuts above (Noto Sans JP: Copyright Adobe). Downloaded from
   the notofonts repositories.
@@ -100,7 +101,19 @@ NOTO_CFF = {
 def noto_cff(url, sha256, unicodes, features):
     data = urllib.request.urlopen(url).read()
     assert hashlib.sha256(data).hexdigest() == sha256, url
-    return cut(io.BytesIO(data), ASCII + unicodes, features, hinting=True)
+    data = cut(io.BytesIO(data), ASCII + unicodes, features, hinting=True)
+    f = TTFont(io.BytesIO(data), recalcTimestamp=False)
+    top = f["CFF "].cff[0]
+    if not hasattr(top, "ROS"):
+        return data
+    # The same 0.001 as the default, in two matrices that multiply.
+    f.ensureDecompiled()
+    top.FontMatrix = [0.002, 0, 0, 0.002, 0, 0]
+    for d in top.FDArray:
+        d.FontMatrix = [0.5, 0, 0, 0.5, 0, 0]
+    buf = io.BytesIO()
+    f.save(buf)
+    return buf.getvalue()
 
 
 def noto(root, package, unicodes):

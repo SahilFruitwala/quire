@@ -605,6 +605,8 @@ fn cff_outlines_extract_and_subset() {
     assert_eq!(program[..3], [1, 0, 4]);
     let base = name_of(&cid[0], b"BaseFont");
     assert!(base.ends_with("+NotoSansJP-Regular"), "{base}");
+    let t0 = dicts(&doc, b"Type0");
+    assert_eq!(name_of(&t0[0], b"BaseFont"), format!("{base}-Identity-H"));
     assert!(program.windows(base.len()).any(|w| w == base.as_bytes()));
     assert!(program.len() < cjk.len() / 2, "{}", program.len());
 }
