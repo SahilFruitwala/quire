@@ -8,6 +8,7 @@ export { Pdf, RenderPool, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfSt
   registerCodecs, clearCodecs,
   registerShaper, clearShaper,
 } from "./api.js";
+export { PdfDownload } from "./download.js";
 
 let pending;
 /** Initialise the WASM module once; later calls are cheap. */

@@ -29,6 +29,9 @@ let takeMissing;
  */
 export function markReady(exports) { ready = true; wasmMemory = exports.memory; }
 
+/** @internal What download.js needs of this module; the entry points don't export it. */
+export let partialPdf;
+
 export class QuireError extends Error {
   constructor(code, message, objId, offset) {
     super(message);
@@ -309,6 +312,15 @@ function imagesArgs(images, opts) {
   for (const p of parts) { data.set(p, at); at += p.length; }
   const [strict, limits] = openArgs(open);
   return [data, new Uint32Array(parts.map((p) => p.length)), pw, ph, margin, dpi, strict, limits];
+}
+
+/**
+ * What `extractImage` opens its scratch document with: the limits on
+ * decoding; the document's size and shape are ours.
+ */
+function scratchOptions(strict, limits) {
+  const decode = ["maxDecodedPerStream", "maxDecodedPerDocument", "maxNestingDepth", "maxRefChainDepth"];
+  return { strict, limits: Object.fromEntries(decode.map((k) => [k, limits?.[k]])) };
 }
 
 /** `len` bytes at `at` in engine memory, as a view (no copy). */
@@ -805,7 +817,26 @@ function saveReport([imagesConsidered, imagesJpeg, imagesPalette, imagesLossless
 }
 
 export class Pdf {
-  static { takeMissing = (pdf, clear) => pdf.#live().takeMissingGlyphs(clear); }
+  static {
+    takeMissing = (pdf, clear) => pdf.#live().takeMissingGlyphs(clear);
+    partialPdf = {
+      guard, call, invalid, checkKeys, openArgs,
+      raw: (pdf) => pdf.#live(),
+      /** A Pdf over a document of `size` bytes, none of which has arrived. */
+      open(size, strict, limits, password, decodeLimits) {
+        const pdf = new Pdf(call(() => RawPdf.openPartial(size, strict, limits, password)), TOKEN);
+        pdf.#open = scratchOptions(strict, decodeLimits);
+        return pdf;
+      },
+      /** Once it has every byte, make `pdf` an ordinary one. */
+      finish(pdf, format) {
+        const r = pdf.#live();
+        // What renders lacked stays for `loadMissingFonts`.
+        for (const entry of r.takeMissingGlyphs(false)) pdf.#missing.add(entry);
+        call(() => r.finishPartial(format));
+      },
+    };
+  }
 
   #raw;
   /** Engine entries for what renders had no substitute font for, until the fonts change. */
@@ -838,9 +869,7 @@ export class Pdf {
     const bytes = toBytes(data);
     const [strict, limits, password, format] = openArgs(opts);
     const pdf = new Pdf(call(() => RawPdf.open(bytes, strict, limits, password, format)), TOKEN);
-    // The limits on decoding; the scratch document's size and shape are ours.
-    const decode = ["maxDecodedPerStream", "maxDecodedPerDocument", "maxNestingDepth", "maxRefChainDepth"];
-    pdf.#open = { strict, limits: Object.fromEntries(decode.map((k) => [k, opts?.limits?.[k]])) };
+    pdf.#open = scratchOptions(strict, opts?.limits);
     return pdf;
   }
 

@@ -268,39 +268,82 @@ impl RawPdf {
         password: Option<String>,
         format: Option<String>,
     ) -> Result<RawPdf, JsValue> {
-        use quire_pdf::formats::{self, Format};
-        let limits = build_limits(limits.as_deref())?;
-        let opts = OpenOptions {
-            strict,
-            limits,
-            password,
-            cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
-            codecs: codecs(),
-        };
-        let format = match format.as_deref() {
-            None | Some("auto") => formats::detect(&data),
-            Some("pdf") => Format::Pdf,
-            Some("cbz") => Format::Zip,
-            Some("cbt") => Format::Tar,
-            Some("image") => Format::Image,
-            Some(_) => {
-                return Err(js_err(quire_pdf::Error::new(
-                    quire_pdf::ErrorKind::InvalidArgument,
-                    "format must be auto, pdf, cbz, cbt or image",
-                )));
-            }
-        };
-        let doc = match format {
-            Format::Pdf => Document::open(data, opts),
-            f => formats::open_as(&data, f, opts),
-        }
-        .map_err(js_err)?;
+        let opts = open_options(strict, limits, password)?;
+        let doc = open_bytes(data, opts, format.as_deref())?;
         Ok(RawPdf {
             doc: Rc::new(doc),
             inherited: Rc::from(Vec::new()),
             render: RefCell::default(),
             pixels: RefCell::default(),
         })
+    }
+
+    /// A document of `len` bytes, none of which has arrived (D292): put
+    /// them in with `supply`, read a page after `preparePage` allows it, and
+    /// `finishPartial` once every byte is there.
+    #[wasm_bindgen(js_name = openPartial)]
+    pub fn open_partial(
+        len: f64,
+        strict: bool,
+        limits: Option<Vec<f64>>,
+        password: Option<String>,
+    ) -> Result<RawPdf, JsValue> {
+        let opts = open_options(strict, limits, password)?;
+        // Saturates: a length past the address space fails as too large.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let len = len as usize;
+        let doc = Document::open_partial(len, opts).map_err(js_err)?;
+        Ok(RawPdf {
+            doc: Rc::new(doc),
+            inherited: Rc::from(Vec::new()),
+            render: RefCell::default(),
+            pixels: RefCell::default(),
+        })
+    }
+
+    /// `Document::supply`.
+    pub fn supply(&mut self, offset: u32, bytes: &[u8]) -> Result<(), JsValue> {
+        self.doc_mut()?
+            .supply(offset as usize, bytes)
+            .map_err(js_err)
+    }
+
+    /// `Document::prepare_page`, as flat `start, end` pairs.
+    #[wasm_bindgen(js_name = preparePage)]
+    pub fn prepare_page(&mut self, page: u32) -> Result<Vec<u32>, JsValue> {
+        let ranges = self.doc_mut()?.prepare_page(page as usize);
+        Ok(range_pairs(&ranges.map_err(js_err)?))
+    }
+
+    /// `Document::prepare_count`: one number is the count; otherwise `start,
+    /// end` pairs to supply first.
+    #[wasm_bindgen(js_name = prepareCount)]
+    pub fn prepare_count(&mut self) -> Result<Vec<u32>, JsValue> {
+        Ok(match self.doc_mut()?.prepare_count().map_err(js_err)? {
+            Ok(n) => vec![u32::try_from(n).unwrap_or(u32::MAX)],
+            Err(ranges) => range_pairs(&ranges),
+        })
+    }
+
+    /// `Document::take_missing`, as flat `start, end` pairs.
+    #[wasm_bindgen(js_name = takeMissing)]
+    pub fn take_missing(&mut self) -> Result<Vec<u32>, JsValue> {
+        Ok(range_pairs(&self.doc_mut()?.take_missing()))
+    }
+
+    /// Open the bytes of a partial document that has them all, as `open`
+    /// does with `format`, without copying them. This handle is then an
+    /// ordinary document; if that fails, an empty one.
+    #[wasm_bindgen(js_name = finishPartial)]
+    pub fn finish_partial(&mut self, format: Option<String>) -> Result<(), JsValue> {
+        // Its pixels and fonts are the partial document's.
+        self.render = RefCell::default();
+        self.pixels = RefCell::default();
+        let doc = self.doc_mut()?;
+        let partial = std::mem::replace(doc, Document::empty(OpenOptions::default()));
+        let (data, opts) = partial.into_partial_bytes().map_err(js_err)?;
+        *doc = open_bytes(data, opts, format.as_deref())?;
+        Ok(())
     }
 
     /// One page per image (D27). `data` is every image's bytes back to
@@ -2800,6 +2843,53 @@ impl RawPdf {
             ))
         })
     }
+}
+
+/// The options `open` and `openPartial` share.
+fn open_options(
+    strict: bool,
+    limits: Option<Vec<f64>>,
+    password: Option<String>,
+) -> Result<OpenOptions, JsValue> {
+    Ok(OpenOptions {
+        strict,
+        limits: build_limits(limits.as_deref())?,
+        password,
+        cid_maps: CID_MAPS.with(|m| m.borrow().clone()),
+        codecs: codecs(),
+    })
+}
+
+/// Open `data` as `format` says (`auto` when `None`).
+fn open_bytes(data: Vec<u8>, opts: OpenOptions, format: Option<&str>) -> Result<Document, JsValue> {
+    use quire_pdf::formats::{self, Format};
+    let format = match format {
+        None | Some("auto") => formats::detect(&data),
+        Some("pdf") => Format::Pdf,
+        Some("cbz") => Format::Zip,
+        Some("cbt") => Format::Tar,
+        Some("image") => Format::Image,
+        Some(_) => {
+            return Err(js_err(Error::new(
+                ErrorKind::InvalidArgument,
+                "format must be auto, pdf, cbz, cbt or image",
+            )));
+        }
+    };
+    match format {
+        Format::Pdf => Document::open(data, opts),
+        f => formats::open_as(&data, f, opts),
+    }
+    .map_err(js_err)
+}
+
+/// Byte ranges as flat `start, end` pairs. They lie within a buffer, so fit.
+fn range_pairs(ranges: &[std::ops::Range<usize>]) -> Vec<u32> {
+    ranges
+        .iter()
+        .flat_map(|r| [r.start, r.end])
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .collect()
 }
 
 fn no_pages() -> JsValue {

@@ -2,7 +2,7 @@
 
 export type ErrorCode =
   | "syntax" | "xref" | "unsupported" | "encrypted" | "password" | "invalid-argument" | "internal"
-  | "freed" | "not-initialized" | "stale"
+  | "freed" | "not-initialized" | "stale" | "download"
   | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections"}`
   | (string & {}); // strict mode: an escalated warning keeps its warning code
 
@@ -59,6 +59,82 @@ export interface OpenOptions {
    * any other.
    */
   format?: "auto" | "pdf" | "cbz" | "cbt" | "image";
+}
+
+/** Bytes of a file fetched on demand, for `PdfDownload.open`. */
+export interface PdfSource {
+  /** The file's length in bytes. */
+  readonly size: number;
+  /**
+   * The bytes from `start` up to, not including, `end`: exactly
+   * `end - start` of them. `signal` aborts when the download is given up.
+   */
+  read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array | ArrayBuffer>;
+}
+
+export interface PdfDownloadOptions extends OpenOptions {
+  /** Sent with every request for a URL. */
+  headers?: HeadersInit;
+  /** As `fetch`'s, for a URL. */
+  credentials?: RequestCredentials;
+  /** Used instead of the global `fetch`. */
+  fetch?: typeof fetch;
+  /** Gives everything up: pending and later calls reject with its reason. */
+  signal?: AbortSignal;
+  /**
+   * Called after bytes arrive. `total` is undefined while the length isn't
+   * known. What it throws is ignored.
+   */
+  onProgress?: (progress: { loaded: number; total: number | undefined }) => void;
+}
+
+/**
+ * A PDF read while it downloads (D292). Each method resolves once the bytes
+ * it needs have arrived, with what `Pdf` gives for the whole file.
+ *
+ * A URL is asked for in parts (`Range` requests) when the server allows; a
+ * cross-origin server must also send
+ * `Access-Control-Expose-Headers: Content-Range`. Otherwise the file is read
+ * as it streams in, and only a linearized file's first page is ready early.
+ *
+ * Until the whole file is here, pages are counted as the file itself states,
+ * so a damaged file (and a CBZ, CBT or image) shows once it has all arrived.
+ * A failed request rejects the calls waiting for it, with code `download`;
+ * calling again retries. A failed stream fails everything after.
+ */
+export class PdfDownload implements Disposable {
+  private constructor();
+  /**
+   * `source` is a URL (not a `Response`) or a `PdfSource`. Resolves once the
+   * server has answered, and for one that serves ranges, once the first
+   * 64 KiB are here.
+   */
+  static open(source: string | URL | PdfSource, opts?: PdfDownloadOptions): Promise<PdfDownload>;
+  /** The file's length in bytes, if known. */
+  readonly size: number | undefined;
+  /** The bytes that have arrived. */
+  readonly loaded: number;
+  /** Whether parts of the file can be asked for. */
+  readonly ranges: boolean;
+  pageCount(): Promise<number>;
+  pageInfo(page: number): Promise<PageInfo>;
+  renderPage(page: number, opts?: RenderOptions): Promise<RenderedPage>;
+  renderPageImage(page: number, opts?: RenderImageOptions): Promise<RenderedImage>;
+  pageText(page: number, opts?: TextOptions & { format?: "text" | "html"; dehyphenate?: boolean }): Promise<string>;
+  textPage(page: number, opts?: TextOptions & { chars?: boolean }): Promise<TextPage>;
+  /** `Pdf.loadMissingFonts`, for what the pages read here lacked. */
+  loadMissingFonts(loader: FontLoader | "cdn" | (FontLoader | "cdn")[]): Promise<boolean>;
+  /**
+   * Fetch what is left and resolve to an ordinary `Pdf`, for everything not
+   * listed above (links, outline, search, edits, save). It is then yours to
+   * free: `free()` here leaves it alone, and the page methods read from it,
+   * so they throw `freed` once you have freed it. The same promise on every
+   * call, unless it rejected.
+   */
+  document(): Promise<Pdf>;
+  /** Stop downloading. Frees the document unless `document()` has given it to you. */
+  free(): void;
+  [Symbol.dispose](): void;
 }
 
 export interface SaveOptions {
