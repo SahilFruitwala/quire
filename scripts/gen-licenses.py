@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate THIRD_PARTY_LICENSES: the full licence text of every crate compiled
-into a shipped artefact (WASM core, codecs, shaping and signatures modules, C library /
-Python wheel, command-line tool).
+into a shipped artefact (WASM core, codecs, shaping, signatures and barcodes
+modules, C library / Python wheel, command-line tool).
 
 Proc-macros and build-only crates are excluded (`no-proc-macro`, `normal` edges
 only). Run from the repo root after `cargo fetch`; `--check` fails if the file
@@ -16,6 +16,7 @@ TARGETS = [
     ("quire-codecs-wasm", "wasm32-unknown-unknown"),
     ("quire-shaping-wasm", "wasm32-unknown-unknown"),
     ("quire-signatures-wasm", "wasm32-unknown-unknown"),
+    ("quire-barcodes-wasm", "wasm32-unknown-unknown"),
     ("quire-ffi", "x86_64-unknown-linux-gnu"),
     ("quire-ffi", "aarch64-apple-darwin"),
     ("quire-ffi", "x86_64-pc-windows-msvc"),
@@ -43,8 +44,8 @@ texts = {}   # sha -> (text, [crates])
 rows = []
 for key in sorted(used):
     p = pk.get(key)
-    if not p:
-        continue  # a workspace crate
+    if not p or p["publish"] == []:
+        continue  # a workspace crate, or our stub in vendor/chrono
     d = pathlib.Path(p["manifest_path"]).parent
     files = sorted(f for f in d.iterdir()
                    if f.is_file() and re.match(r"(?i)(licen[cs]e|copying|unlicense|notice)", f.name))

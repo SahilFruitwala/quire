@@ -4181,3 +4181,21 @@ Decided 2026-12-26.
 - **Not done:** named steps, saving the history to a file, undoing warnings. Glyphs of undone text stay in an embedded font's later subsets, and a font added before an undo stays in an incremental save.
 - **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
 - **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.
+
+## D298 — Barcodes are made and read in a module of their own, with rxing
+Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_barcodes` (JS `loadBarcodes` from `quire-pdf-codecs/barcodes`, C `quire_drawing_barcode`, `quire_barcode_json`, `quire_page_barcodes_json` and `quire_read_barcodes_json`, Python `Drawing.barcode`, `Document.barcodes`, `barcode` and `read_barcodes`), behind the Cargo feature `barcodes`: on by default and in the C library, off in the WASM core.
+- **Why rxing** 0.9.4 (Apache-2.0): it is pure Rust, makes and reads the most kinds, and has no `unsafe`. It is a port of ZXing.
+  - *Rejected:* zxing-cpp's Rust crate, which compiles C++ and so can't go into a `wasm32-unknown-unknown` module. rqrr, qrcode, datamatrix and barcoders each cover one or two kinds and mostly one direction.
+- **Kinds:** 13 made and read (QR, Data Matrix, Aztec, PDF417, Code 128, 93 and 39, Codabar, ITF, EAN-13 and 8, UPC-A and E); 5 only read (DataBar, DataBar Expanded, MaxiCode, Micro QR, rMQR), as rxing has no writer for them. Telepen, UPC/EAN extensions and DX film edge are left out. Telepen's writer is all that uses `regex`: calling the other writers by name, not `MultiFormatWriter`, halves the WASM.
+- **Panics (D14):** text is checked before it reaches a writer, and each call is under `catch_unwind`, which does nothing on wasm. rxing's Data Matrix writer panics on text over the largest symbol's capacity, so its encoder, error correction and placement are called one by one (`datamatrix.rs`). The `barcode` fuzz target makes, damages and reads codes.
+- **Drawing:** vector rectangles, in black, with runs of modules joined. No background, and no digits under EAN and UPC codes.
+- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. All codes on a page are returned.
+- **False readings:** letters and 2D codes can read as a short linear code on one scan line. A linear code counts only if a strip 6 to 14 pixels above or below reads the same.
+- **chrono:** rxing stamps results with the time, and needs chrono for that alone. chrono is unmaintained (RUSTSEC-2026-0543) and its clock panics on wasm without JavaScript glue, so `vendor/chrono` is a stub whose time is 0. Rust users who take Quire as a git dependency get the real one, since patches don't reach them.
+- **Size:** the WASM core is unchanged. The new file is about 1.34 MB (450 KB in brotli), with its own limit of 1,450,000 bytes. It is built as the core is, at `opt-level = 2`: "s" is 45 KB smaller in brotli and reads 1.7 times slower.
+- **Check:** against MuPDF 1.28 (PyMuPDF's build, black box), on codes MuPDF made, on pages of text at 150 dpi:
+  - 65 pages with one code, upright and turned 15, 90 and 180 degrees: Quire read 54 and MuPDF 59, which read one of them wrongly. Of the 11 Quire missed, 8 are kinds it doesn't read (DataBar Limited, DX film edge) and 3 are Aztec, PDF417 and rMQR turned 15 degrees.
+  - 3 pages of six codes: Quire returned all six each time. MuPDF's call returns one.
+  - 267 pages of real documents: both found the same two QR codes and nothing else.
+  - MuPDF is faster: a median of 17 ms against 208 ms on the pages with codes, and 36 ms against 126 ms on average on the real ones.
+- **Not yet:** GS1 data (FNC1), light codes on dark, DataBar Limited, making the five kinds above, text under linear codes.
