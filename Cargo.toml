@@ -4,7 +4,7 @@ members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "cra
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "1.49.0"
+version = "1.50.0"
 edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Quire-Attribution"
