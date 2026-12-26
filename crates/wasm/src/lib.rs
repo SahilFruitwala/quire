@@ -1961,9 +1961,10 @@ impl RawPdf {
     }
 
     /// Render page `page` as an image file (#123): a JPEG at
-    /// `quality` 1–100, or a PNG when it is 0. Other arguments as for
+    /// `quality` 1–100, a PNG when it is 0, a PNM (PGM or PPM) when it is
+    /// 101 or a PAM when it is 102 (D294). Other arguments as for
     /// `renderPage`. Returns the 12-byte header (width, height, channels of
-    /// the pixels encoded) followed by the file.
+    /// the pixels rendered) followed by the file.
     #[wasm_bindgen(js_name = renderPageImage)]
     #[allow(clippy::too_many_arguments)]
     pub fn render_page_image(
@@ -2002,7 +2003,9 @@ impl RawPdf {
             .map_err(js_err)?;
         let p = Pixmap::from_layout(l, std::mem::take(&mut *px));
         let file = match quality {
-            0 => Ok(p.to_png()),
+            IMAGE_PNG => Ok(p.to_png()),
+            IMAGE_PNM => p.to_pnm(),
+            IMAGE_PAM => p.to_pam(),
             q => p.to_jpeg(q),
         };
         *px = p.data;
@@ -2011,6 +2014,46 @@ impl RawPdf {
         let mut out = header(l.width, l.height, channels, file.len());
         out.extend_from_slice(&file);
         Ok(out)
+    }
+
+    /// The selected pages (as for `pagesToPdf`) as a comic book archive
+    /// (D294): a JPEG a page at `quality` 1–100, or a PNG when it is 0.
+    /// Other arguments as for `renderPage`.
+    #[wasm_bindgen(js_name = renderCbz)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cbz(
+        &self,
+        spec: Option<String>,
+        list: Option<Vec<u32>>,
+        scale: f64,
+        dpi: Option<f64>,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: u8,
+        background: Vec<f64>,
+        transparent: bool,
+        annotations: bool,
+        max_bytes: Option<u32>,
+        quality: u8,
+    ) -> Result<Vec<u8>, JsValue> {
+        let pages = match selection(&self.doc, spec, list)? {
+            Some(p) => p,
+            None => (0..self.doc.page_tree().map_err(js_err)?.pages.len()).collect(),
+        };
+        let o = render_options(
+            scale,
+            dpi,
+            width,
+            height,
+            format,
+            &background,
+            transparent,
+            annotations,
+            &[],
+            max_bytes,
+        );
+        let quality = (quality != IMAGE_PNG).then_some(quality);
+        self.doc.render_cbz(&pages, &o, quality).map_err(js_err)
     }
 
     /// Page `page`'s text (#126) as plain text, or as HTML (#127).
@@ -3068,6 +3111,12 @@ fn header(width: u32, height: u32, channels: u32, room: usize) -> Vec<u8> {
     head.extend_from_slice(&channels.to_le_bytes());
     head
 }
+
+/// The values of an image's `quality` argument that pick a file type;
+/// 1–100 are a JPEG at that quality.
+const IMAGE_PNG: u8 = 0;
+const IMAGE_PNM: u8 = 101;
+const IMAGE_PAM: u8 = 102;
 
 /// The choices `setRenderLayer` left, once.
 #[inline(never)]
