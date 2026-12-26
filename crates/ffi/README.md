@@ -69,6 +69,10 @@ int main(void) {
 
 `quire_verify_signatures_json(data, len, opts, &out)` writes a JSON array with a report per signed field, with the keys of the JavaScript API (times in Unix seconds, the certificate in base64). `opts` may be NULL; `quire_verify_options_init` fills a `QuireVerifyOptions`, which takes a password, `roots` and `intermediates` (DER or PEM) and the time `at` (with `has_at`; otherwise now). An intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked: see [Verify signatures](../../docs/GUIDE.md#verify-signatures).
 
+## Barcodes
+
+`quire_drawing_barcode` adds a barcode to a drawing, and `quire_barcode_json` gives its modules to draw yourself. `quire_page_barcodes_json` finds the barcodes on a page and `quire_read_barcodes_json` those in a gray image. Kinds are named `qrcode`, `code128`, `ean13` and so on; `QuireBarcodeOptions` and `QuireBarcodeReadOptions` (NULL for the defaults) set the rest.
+
 ## Layers
 
 `quire_layers_json` lists a document's layers. `quire_set_render_layers(doc, ids, visible, count)` chooses which are shown by every later render of the handle (never saved; `count` 0 goes back to the defaults), and `quire_set_default_layers` changes the default a save writes.

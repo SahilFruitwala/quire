@@ -621,6 +621,7 @@ fn render_cache_survives_between_renders() {
     unsafe { quire_free(doc) };
 }
 
+mod barcode;
 mod extract;
 mod history;
 mod layers;

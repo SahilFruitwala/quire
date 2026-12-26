@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Show pages while a file downloads](#show-pages-while-a-file-downloads) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Show pages while a file downloads](#show-pages-while-a-file-downloads) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Barcodes](#barcodes) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -514,6 +514,34 @@ doc.draw(0, d);
 ```
 
 Coordinates are displayed-page points, like `placeImage` and `drawText`: origin at the top left of the page as shown, y down. A path is built with `moveTo`, `lineTo`, `curveTo`, `close` and `rect`, then painted with `fill`, `stroke` or `fillStroke`, or turned into a clip with `clip`. Colours are gray (a number), `[r, g, b]` or `[c, m, y, k]`. State (colours, line style, opacity, blend mode, `transform`, clip) lasts until the `restore` matching a `save`, and saves left open are closed at the end of the drawing. State can't change while a path is open, and text and images can't be drawn then either. `text` writes one line from its baseline in the fill colour. For wrapped text in a box, use `drawText`. If any command is invalid, `draw` throws and the page is unchanged.
+
+### Barcodes
+
+Making and reading barcodes is in `@sahil_fruitwala/quire-pdf-codecs` (the same version as the main package), as a WASM file of its own that only `./barcodes` loads (1.3 MB, 450 KB compressed).
+
+```js
+import { Pdf, Drawing } from "@sahil_fruitwala/quire-pdf";
+import { loadBarcodes } from "@sahil_fruitwala/quire-pdf-codecs/barcodes";
+
+const { createBarcode, readBarcodes, readPageBarcodes } = await loadBarcodes();  // browsers: loadBarcodes(wasmUrl)
+
+const code = createBarcode("qrcode", "https://example.com", { correction: "high" });
+pdf.draw(0, code.drawOn(new Drawing(), [40, 40, 140, 140]));    // points, from the top left
+
+for (const { kind, text, rect } of readPageBarcodes(pdf, 0)) console.log(kind, text, rect);
+readBarcodes({ data: gray, width, height });                    // an image, one byte per pixel
+```
+
+| Kinds | Made | Read |
+|---|---|---|
+| `qrcode`, `datamatrix`, `aztec`, `pdf417` | yes | yes |
+| `code128`, `code93`, `code39`, `codabar`, `itf`, `ean13`, `ean8`, `upca`, `upce` | yes | yes |
+| `databar`, `databarexpanded`, `maxicode`, `microqrcode`, `rmqrcode` | no | yes |
+
+- A barcode is drawn as vector shapes, in black, with its quiet zone inside the rect and no background: put it on a light part of the page. 2D kinds stay square-moduled and centred; the others fill the rect.
+- The digits under an EAN or UPC code aren't drawn: add them with `Drawing.text`, from `code.text`, which has the check digit.
+- `readPageBarcodes` renders the page at 200 dpi. Raise `dpi` (up to 600) for very small codes, and pass `kinds` when you know what to expect: it is faster and can't mistake one kind for another. It takes a few hundred milliseconds a page.
+- 2D codes at a slant, blurred photographs, and codes light on dark may be missed. `rect` is approximate.
 
 ### Redact
 
