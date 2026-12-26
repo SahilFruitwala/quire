@@ -1891,9 +1891,11 @@ impl RawPdf {
         annotations: bool,
         raster_dpi: f64,
         max_bytes: usize,
+        selectable_text: bool,
     ) -> Result<String, JsValue> {
         let mut opts = vector_options(annotations, raster_dpi);
         opts.max_bytes = max_bytes;
+        opts.selectable_text = selectable_text;
         self.doc
             .render_page_svg(page as usize, &opts)
             .map_err(js_err)

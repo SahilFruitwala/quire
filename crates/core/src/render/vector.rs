@@ -46,6 +46,11 @@ pub struct VectorOptions {
     /// Layers shown or hidden for this output only, as
     /// [`super::RenderOptions::layers`].
     pub layers: Vec<(crate::object::ObjId, bool)>,
+    /// Also write the page's text as invisible `<text>` over the drawing,
+    /// so it can be selected, copied, searched and read by screen readers;
+    /// off by default. The drawing doesn't change. SVG only:
+    /// [`crate::Document::pages_to_pdf`] ignores it.
+    pub selectable_text: bool,
 }
 
 impl Default for VectorOptions {
@@ -57,6 +62,7 @@ impl Default for VectorOptions {
             raster_dpi: DEFAULT_RASTER_DPI,
             max_bytes: super::DEFAULT_MAX_RENDER_BYTES,
             layers: Vec::new(),
+            selectable_text: false,
         }
     }
 }

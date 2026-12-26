@@ -84,6 +84,66 @@ static int text_is(const QuireDoc *doc, uint32_t page, const char *want) {
   return same;
 }
 
+/* Images and fonts listed and extracted (D296). */
+static void extract(const char *dir) {
+  QuireBuffer json = {NULL, 0};
+  QuireDoc *doc = open_file(dir, "image.pdf");
+  OK(quire_images_json(doc, 0, &json));
+  CHECK(contains(&json, "\"pages\":[1]"));
+  /* The first entry's object number. */
+  uint32_t num = 0;
+  for (size_t i = 0; i + 7 < json.len; i++) {
+    if (memcmp(json.data + i, "\"num\":", 6) == 0) {
+      for (size_t j = i + 6; j < json.len && json.data[j] >= '0' && json.data[j] <= '9'; j++) {
+        num = num * 10 + (uint32_t)(json.data[j] - '0');
+      }
+      break;
+    }
+  }
+  quire_buffer_free(&json);
+  QuireExtractImageOptions opts;
+  quire_extract_image_options_init(&opts);
+  opts.png = true;
+  QuireExtractedImage image;
+  OK(quire_extract_image(doc, num, 0, &opts, &image));
+  CHECK(image.format == QUIRE_IMAGE_FILE_PNG && image.width > 0 && image.height > 0);
+  CHECK(image.data.len > 8 && memcmp(image.data.data, "\x89PNG", 4) == 0);
+  CHECK(image.warnings.len == 2); /* [] */
+  quire_buffer_free(&image.data);
+  quire_buffer_free(&image.warnings);
+  opts.max_bytes = 1;
+  CHECK(quire_extract_image(doc, num, 0, &opts, &image) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(image.data.data == NULL && image.width == 0 && image.warnings.data == NULL);
+  CHECK(quire_extract_image(doc, 999999, 0, NULL, &image) == QUIRE_STATUS_INVALID_ARGUMENT);
+  quire_free(doc);
+
+  doc = open_file(dir, "fonts-truetype-simple.pdf");
+  OK(quire_fonts_json(doc, 1, &json));
+  CHECK(contains(&json, "\"format\":\"ttf\""));
+  /* The first entry's program stream. */
+  uint32_t file = 0;
+  for (size_t i = 0; i + 9 < json.len; i++) {
+    if (memcmp(json.data + i, "\"file\":[", 8) == 0) {
+      for (size_t j = i + 8; j < json.len && json.data[j] >= '0' && json.data[j] <= '9'; j++) {
+        file = file * 10 + (uint32_t)(json.data[j] - '0');
+      }
+      break;
+    }
+  }
+  quire_buffer_free(&json);
+  QuireExtractedFont font;
+  OK(quire_extract_font(doc, file, 0, &font));
+  CHECK(font.data.len > 0 && font.name.len == 0 && contains(&font.ext, "ttf"));
+  quire_buffer_free(&font.data);
+  quire_buffer_free(&font.name);
+  quire_buffer_free(&font.ext);
+  CHECK(quire_extract_font(doc, 999999, 0, &font) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(font.data.data == NULL && font.ext.data == NULL);
+  CHECK(quire_fonts_json(doc, 99, &json) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(json.data == NULL);
+  quire_free(doc);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s tests/corpus/generated\n", argv[0]);
@@ -158,6 +218,9 @@ int main(int argc, char **argv) {
   /* Vector output: SVG, and the pages redrawn as a new PDF. */
   QuireBuffer svg = {NULL, 0};
   OK(quire_render_page_svg(again, 1, true, 0, &svg));
+  CHECK(svg.len > 5 && memcmp(svg.data, "<?xml", 5) == 0);
+  quire_buffer_free(&svg);
+  OK(quire_render_page_svg_selectable(again, 1, true, 0, &svg));
   CHECK(svg.len > 5 && memcmp(svg.data, "<?xml", 5) == 0);
   quire_buffer_free(&svg);
   QuireDoc *redrawn = NULL;
@@ -352,6 +415,34 @@ int main(int argc, char **argv) {
   CHECK(contains(&json, "\"text\":\"Page 2\""));
   quire_buffer_free(&json);
   OK(quire_search(doc, "page", 0, false, &json));
+  CHECK(contains(&json, "{\"page\":3,\"quads\":[["));
+  quire_buffer_free(&json);
+  /* Tables and Markdown (D296). */
+  QuireTableOptions tab;
+  quire_table_options_init(&tab);
+  CHECK(tab.struct_size == sizeof tab && tab.dedupe && !tab.borderless);
+  OK(quire_page_tables_json(doc, 2, &tab, &json));
+  CHECK(json.len == 2 && contains(&json, "[]"));
+  quire_buffer_free(&json);
+  QuireMarkdownOptions mdo;
+  quire_markdown_options_init(&mdo);
+  CHECK(mdo.struct_size == sizeof mdo && mdo.reading_order && mdo.tables);
+  OK(quire_page_markdown(doc, 2, &mdo, &json));
+  CHECK(contains(&json, "Page 2"));
+  quire_buffer_free(&json);
+  QuireSearchOptions search;
+  quire_search_options_init(&search);
+  CHECK(search.struct_size == sizeof search && !search.pattern && !search.ignore_accents);
+  search.pattern = true;
+  search.multi_line = true;
+  OK(quire_search_with(doc, "^page \\d$", 0, &search, &json));
+  CHECK(contains(&json, "{\"page\":3,\"quads\":[["));
+  quire_buffer_free(&json);
+  search.pattern = false;
+  CHECK(quire_search_with(doc, "page", 0, &search, &json) == QUIRE_STATUS_INVALID_ARGUMENT);
+  search.multi_line = false;
+  search.ignore_accents = true;
+  OK(quire_search_with(doc, "p\xc3\xa1ge", 0, &search, &json));
   CHECK(contains(&json, "{\"page\":3,\"quads\":[["));
   quire_buffer_free(&json);
   QuireBuffer jpeg = {NULL, 0};
@@ -557,6 +648,7 @@ int main(int argc, char **argv) {
   quire_free(again);
   quire_free(doc);
   quire_free(NULL);
+  extract(argv[1]);
 
   if (failures) {
     fprintf(stderr, "%d check(s) failed\n", failures);

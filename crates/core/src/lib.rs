@@ -19,6 +19,7 @@ pub mod document;
 pub mod draw;
 pub mod encrypt;
 pub mod error;
+pub mod extract;
 pub mod fields;
 pub mod fill;
 pub mod filters;
@@ -41,6 +42,8 @@ pub mod layout;
 pub mod lexer;
 pub mod limits;
 pub mod links;
+#[cfg(feature = "tables")]
+mod markdown;
 mod md5;
 pub mod merge;
 pub mod metadata;
@@ -63,6 +66,8 @@ pub mod sign;
 mod sortkey;
 pub mod stamp;
 mod std14;
+#[cfg(feature = "tables")]
+pub mod tables;
 pub mod target;
 pub mod text;
 pub mod textdraw;
@@ -88,6 +93,10 @@ pub use document::{Document, OpenOptions};
 pub use draw::{Color, DrawMode, DrawResult, Drawing, FillRule};
 pub use encrypt::{EncryptMethod, Encryption, Permissions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
+pub use extract::{
+    ExtractImageOptions, ExtractedFont, ExtractedImage, FontEntry, FontFormat, ImageEntry,
+    ImageFile, ImageWarning,
+};
 pub use fields::{NewField, NewFieldKind};
 pub use fill::{FieldInfo, FieldKind, FieldValue};
 pub use flatten::{AnnotFlatten, FlattenOptions, FlattenReport, FlattenSummary};
@@ -109,7 +118,11 @@ pub use render::{
 };
 pub use sign::{PreparedSignature, SignOptions};
 pub use stamp::{ImageFit, ImageStamp, StampMode};
+#[cfg(feature = "tables")]
+pub use tables::{MarkdownOptions, Table, TableBorders, TableCell, TableOptions};
 pub use target::{TARGET_LADDER, TargetOptions, TargetResult, TargetStep, target_step_options};
+#[cfg(feature = "pattern-search")]
+pub use text::pattern::{PatternOptions, TextPattern};
 pub use text::{SearchOptions, TextBlock, TextChar, TextFont, TextLine, TextOptions, TextPage};
 pub use textdraw::{DrawFont, DrawTextLayout, DrawTextOptions, FontId, TextAlign};
 pub use unicode::CidMaps;
