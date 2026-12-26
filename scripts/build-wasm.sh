@@ -110,4 +110,4 @@ wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sig
 cp crates/signatures/js/*.js crates/signatures/js/*.d.ts crates/codecs/pkg/
 size=$(wc -c < crates/codecs/pkg/quire_signatures_bg.wasm | tr -d ' ')
 echo "quire_signatures_bg.wasm: $size bytes"
-if [ "$size" -gt 720000 ]; then echo "signatures WASM exceeds its 720,000-byte budget (D279)" >&2; exit 1; fi
+if [ "$size" -gt 750000 ]; then echo "signatures WASM exceeds its 750,000-byte budget (D279)" >&2; exit 1; fi

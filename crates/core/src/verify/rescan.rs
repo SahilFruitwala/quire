@@ -270,9 +270,25 @@ fn usable(dict: &Dict, rows: &[u8], len: usize) -> bool {
         })
 }
 
+/// Whether a linearization dictionary, read from `at` to `after`, is where
+/// readers expect it: the first object, and all that comes before the first
+/// section. Some look for that after the first `endobj` of the file, in a
+/// string or a comment too, and some only in its first 1,024 bytes.
+fn linearized_plainly(data: &[u8], scan: &Scan, at: usize, after: usize) -> bool {
+    let word = b"endobj";
+    let head = data.get(..after.min(1024)).unwrap_or_default();
+    let ends = head.windows(word.len()).position(|w| w == word);
+    let lone = data.get(after..appended::gap(data, after));
+    ends.map(|e| e.saturating_add(word.len())) == Some(after)
+        && !head.contains(&0)
+        && lone.is_some_and(|gap| gap.iter().all(|b| is_whitespace(*b)))
+        && scan.headers.iter().all(|h| h.1 >> LOW_BITS >= at as u64)
+}
+
 /// Whether the shortcuts of a linearized file (ISO 32000-2 Annex F) lead to
 /// the pages the page tree has: `/N` pages, the first one `/O`, the others
-/// counted from object 1 by how many objects the hint table gives each.
+/// counted from object 1 by how many objects the hint table gives each. A
+/// reader that takes them doesn't see what pages inherit, so nothing may be.
 fn linearized_alike(doc: &Document, dict: &Dict, budget: &mut u64) -> Result<bool> {
     let number = |key: &[u8]| dict.get(key).and_then(Object::as_integer);
     let pages = doc.page_tree()?;
@@ -287,6 +303,23 @@ fn linearized_alike(doc: &Document, dict: &Dict, budget: &mut u64) -> Result<boo
         || !matches!(dict.get(b"P"), None | Some(Object::Integer(0)))
     {
         return Ok(false);
+    }
+    let own = [&b"Resources"[..], b"MediaBox"];
+    let inheritable = [&b"Resources"[..], b"MediaBox", b"CropBox", b"Rotate"];
+    let leaves: BTreeSet<ObjId> = pages.pages.iter().map(|p| p.id).collect();
+    for id in &pages.nodes {
+        let Some(node) = doc.get(*id)?.as_dict() else {
+            return Ok(false);
+        };
+        let has = |key: &&[u8]| node.get(key).is_some();
+        let alone = if leaves.contains(id) {
+            own.iter().all(has)
+        } else {
+            !inheritable.iter().any(has)
+        };
+        if !alone {
+            return Ok(false);
+        }
     }
     let hint = match dict.get(b"H") {
         // Two more would say where the tables go on.
@@ -412,6 +445,8 @@ fn signed_containers(
                 || (whole == end
                     && stated == end
                     && appended::last_section(old.data()) == first
+                    && matches!(obj, Object::Dict(_))
+                    && linearized_plainly(data, scan, at, after)
                     && linearized_alike(old, dict, budget)?);
             if !same || !diag.counts().is_empty() {
                 return Ok(false);
@@ -679,6 +714,11 @@ mod tests {
         for (key, value) in [("N", 2), ("O", 10), ("P", 1), ("H", 570)] {
             assert!(!alike(pdf, key, value), "/{key} {value}");
         }
+        // A page that inherits.
+        let mut heir = pdf.to_vec();
+        let at = heir.windows(9).position(|w| w == b"/MediaBox");
+        heir[at.unwrap() + 1] = b'm';
+        assert!(!alike(&heir, "N", 3));
         // The least number of objects a page has.
         let mut other = pdf.to_vec();
         let table = other.windows(7).rposition(|w| w == b"stream\n");
@@ -686,5 +726,26 @@ mod tests {
         assert!(table > hint);
         other[570 + hint.unwrap() + 7 + 3] += 1;
         assert!(!alike(&other, "N", 3));
+    }
+
+    /// Some readers take the bytes after the first `endobj` for the section.
+    #[test]
+    fn linearization_that_readers_look_for_elsewhere() {
+        let plainly = |before: &str, dict: &str, gap: &str| {
+            let start = format!("%PDF-1.7\n{before}");
+            let object = format!("6 0 obj\n<< /Linearized 1 {dict}>>\nendobj");
+            let pdf = format!("{start}{object}{gap}xref");
+            let scan = Scan::new(pdf.as_bytes(), 100).unwrap();
+            let after = start.len() + object.len();
+            linearized_plainly(pdf.as_bytes(), &scan, start.len(), after)
+        };
+        assert!(plainly("%\u{e2}\n", "", "\n  \n"));
+        assert!(!plainly("%endobj xref\n", "", "\n"));
+        assert!(!plainly("", "/X (endobj xref) ", "\n"));
+        assert!(!plainly("", "%endobj\n", "\n"));
+        assert!(!plainly("", "/X (\0) ", "\n"));
+        assert!(!plainly("", "", "\n% xref\n"));
+        assert!(!plainly("5 0 obj null endobj\n", "", "\n"));
+        assert!(!plainly(&format!("%{}\n", "x".repeat(1024)), "", "\n"));
     }
 }
