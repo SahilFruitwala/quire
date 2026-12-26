@@ -1159,8 +1159,10 @@ impl Run<'_> {
             return Ok(unknown);
         };
         if appended.iter().all(|b| is_whitespace(*b)) {
+            let none = appended::Appended::default();
             let same = settled::unchanged(&old, self.doc, &mut self.budget).and_then(|same| {
-                Ok(same && rescan::same_objects(scan, &old, self.doc, end, &[], &mut self.budget)?)
+                Ok(same
+                    && rescan::same_objects(scan, &old, self.doc, end, &none, &mut self.budget)?)
             });
             return Ok(match same {
                 Ok(true) => Changes::of(ChangeKind::None),

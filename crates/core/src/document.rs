@@ -1419,6 +1419,19 @@ impl Drop for Operation<'_> {
     }
 }
 
+// At the end, so that builds without the feature stay the same bytes.
+#[cfg(feature = "signatures")]
+impl Document {
+    /// `obj`, parsed from the file's bytes as `id`, decrypted as the
+    /// document reads it.
+    pub(crate) fn decrypted(&self, id: ObjId, obj: Object) -> Object {
+        match &self.crypt {
+            Some(c) => c.decrypt_object(id, obj, &self.data),
+            None => obj,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

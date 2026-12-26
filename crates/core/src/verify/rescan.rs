@@ -1,17 +1,19 @@
 //! What a reader that rebuilds a file would see. It ignores the
-//! cross-reference table, takes every `N G obj` it comes across, in a comment
-//! or a stream too, and lets the last one of a number win. An update must not
-//! show it other objects than the table does.
+//! cross-reference table and scans for `N G obj`. Readers differ on which
+//! headers they see (in comments, strings and stream data, or oddly spelled)
+//! and on which of two wins, so nothing here depends on that: every appended
+//! header must be one they all see, and an update must not show a scanner of
+//! any kind other objects than the table does.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::appended::{Section, entry_added};
+use super::appended::{Appended, entry_added, plain_header};
 use super::{charge, reach};
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
 use crate::lexer::{Lexer, is_whitespace};
-use crate::object::{ObjId, Object, StreamData};
-use crate::objstm;
+use crate::object::{Dict, ObjId, Object, StreamData};
+use crate::objstm::{self, ObjStmEntry};
 use crate::xref::XrefEntry;
 
 /// Headers and `trailer`s that may be half read at once.
@@ -30,13 +32,15 @@ enum Pending {
     Trailer(usize),
 }
 
-/// Bits of a [`Scan`] header that hold the generation; any too large for
-/// them matches no table entry.
-const GEN_BITS: u32 = 20;
+/// Bits of a [`Scan`] header below where it starts: whether it is plain
+/// ([`plain_header`]), then the generation. Any too large for those matches
+/// no table entry.
+const LOW_BITS: u32 = 20;
+const PLAIN: u64 = 1 << (LOW_BITS - 1);
 
 /// A whole file, scanned once.
 pub(super) struct Scan {
-    /// (number, where it starts above the generation), sorted: a shape that
+    /// (number, where it starts above [`LOW_BITS`]), sorted: a shape that
     /// is sorted elsewhere already, which keeps the module small.
     headers: Vec<(u64, u64)>,
     /// Where `trailer` is followed by a dictionary.
@@ -82,12 +86,15 @@ impl Scan {
                     out.magic = Some(at);
                 }
                 commented.append(&mut open);
-            } else if is_whitespace(b) {
-            } else if word(b"obj") && !rest.get(2).is_some_and(u8::is_ascii_alphanumeric) {
+            } else if is_whitespace(b) || matches!(b, b'\x0b' | b'\xa0') {
+                // Some take a vertical tab or a no-break space for one too.
+            } else if word(b"obj") {
+                // Whatever follows: Poppler takes `obj1` as well.
                 for p in open.drain(..) {
                     if let Pending::Generation(from, num, generation) = p {
-                        let generation = generation.min((1 << GEN_BITS) - 1);
-                        let start = (from as u64) << GEN_BITS | u64::from(generation);
+                        let plain = if plain_header(data, from) { PLAIN } else { 0 };
+                        let generation = u64::from(generation).min(PLAIN - 1);
+                        let start = (from as u64) << LOW_BITS | plain | generation;
                         out.headers.push((u64::from(num), start));
                     }
                 }
@@ -114,30 +121,42 @@ impl Scan {
         Some(out)
     }
 
-    /// Where the last header of `num` starts, and its generation, passing
-    /// over those in `skip`, which is sorted.
-    fn last(&self, num: u32, skip: &[(u64, u64)]) -> Option<(usize, u32)> {
+    /// The headers of `num`, passing over those in `skip`, which is sorted:
+    /// where each starts, its generation and whether it is plain.
+    fn of<'a>(
+        &'a self,
+        num: u32,
+        skip: &'a [(u64, u64)],
+    ) -> impl DoubleEndedIterator<Item = (usize, u64, bool)> + 'a {
         let num = u64::from(num);
-        let after = self.headers.partition_point(|h| h.0 <= num);
+        let from = self.headers.partition_point(|h| h.0 < num);
+        let to = self.headers.partition_point(|h| h.0 <= num);
         let skipped = |at: u64| {
             let after = skip.partition_point(|s| s.0 <= at);
             let range = after.checked_sub(1).and_then(|i| skip.get(i));
             range.is_some_and(|s| at < s.1)
         };
-        let earlier = self.headers.get(..after)?.iter().rev();
-        earlier
-            .map(|&(n, start)| (n, start >> GEN_BITS, start))
-            .find(|&(n, at, _)| n != num || !skipped(at))
-            .filter(|h| h.0 == num)
-            .map(|(_, at, start)| (at as usize, start as u32 & ((1 << GEN_BITS) - 1)))
+        let found = self.headers.get(from..to).unwrap_or_default().iter();
+        found
+            .map(|h| h.1)
+            .filter(move |&start| !skipped(start >> LOW_BITS))
+            .map(|start| {
+                let at = (start >> LOW_BITS) as usize;
+                (at, start & (PLAIN - 1), start & PLAIN != 0)
+            })
+    }
+
+    /// Where the last header of `num` starts.
+    fn last(&self, num: u32, skip: &[(u64, u64)]) -> Option<usize> {
+        self.of(num, skip).next_back().map(|h| h.0)
     }
 
     fn has(&self, num: u32, at: usize) -> bool {
         let (num, at) = (u64::from(num), at as u64);
-        let found = self.headers.partition_point(|h| *h < (num, at << GEN_BITS));
+        let found = self.headers.partition_point(|h| *h < (num, at << LOW_BITS));
         self.headers
             .get(found)
-            .is_some_and(|h| h.0 == num && h.1 >> GEN_BITS == at)
+            .is_some_and(|h| h.0 == num && h.1 >> LOW_BITS == at)
     }
 }
 
@@ -154,19 +173,32 @@ fn ends_well(data: &[u8]) -> bool {
     tail <= MAX_TAIL && lex.pos() == data.len()
 }
 
+/// Whether an object stream's header is the plain list every reader takes
+/// apart alike: numbers and white space, offsets going up.
+fn plain_members(decoded: &[u8], dict: &Dict, members: &[ObjStmEntry]) -> bool {
+    let first = dict.get(b"First").and_then(Object::as_integer);
+    let header = first
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| decoded.get(..n));
+    header.is_some_and(|h| {
+        h.iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    }) && members.is_sorted_by(|a, b| a.offset < b.offset)
+}
+
 /// Whether a reader that rebuilds `new` sees the objects its table lists,
-/// after `old`, its first `end` bytes. `sections` are the cross-reference
-/// sections appended. Every object of `old` must be known to parse in bounded
-/// time.
+/// after `old`, its first `end` bytes. `appended` is what was read after them.
+/// Every object of `old` must be known to parse in bounded time.
 pub(super) fn same_objects(
     scan: &Scan,
     old: &Document,
     new: &Document,
     end: usize,
-    sections: &[Section],
+    appended: &Appended,
     budget: &mut u64,
 ) -> Result<bool> {
     let data = new.data();
+    let sections = &appended.sections;
     let stray = |t: &usize| *t >= end && !sections.iter().any(|s| s.trailer == Some(*t));
     if !ends_well(data)
         || scan.magic.is_some_and(|at| at >= end)
@@ -174,6 +206,21 @@ pub(super) fn same_objects(
         || !charge(budget, scan.headers.len() / 16)
     {
         return Ok(false);
+    }
+    // Every header after `end` starts an object read there, in plain sight.
+    let mut numbers = BTreeSet::new();
+    for &(num, start) in &scan.headers {
+        let at = (start >> LOW_BITS) as usize;
+        if at < end {
+            continue;
+        }
+        let read = appended.objects.get(&at).is_some_and(|(id, _)| {
+            u64::from(id.num) == num && u64::from(id.generation) == start & (PLAIN - 1)
+        });
+        if !read {
+            return Ok(false);
+        }
+        numbers.insert(u32::try_from(num).unwrap_or(u32::MAX));
     }
     // What the signed revision or the update refers to.
     let mut referred = BTreeSet::new();
@@ -205,92 +252,113 @@ pub(super) fn same_objects(
     attached.sort_unstable();
     let shift = new.xref().header_offset;
     // Some writers point at the line end before an object. Appended entries
-    // were held to the first digit above.
-    let listed_at = |offset: usize, at: usize| {
-        [Some(offset), offset.checked_add(shift)]
-            .into_iter()
-            .flatten()
-            .any(|o| {
-                at.checked_sub(o).is_some_and(|gap| gap <= 2)
-                    && data
-                        .get(o..at)
-                        .is_some_and(|g| g.iter().all(|b| is_whitespace(*b)))
-            })
+    // were held to the first digit above. With junk before `%PDF-`, offsets
+    // count from byte 0 or from there; Quire tries byte 0 first, others only
+    // the header, so the last header must be where Quire reads.
+    let near = |o: usize, at: usize| {
+        at.checked_sub(o).is_some_and(|gap| gap <= 2)
+            && data
+                .get(o..at)
+                .is_some_and(|g| g.iter().all(|b| is_whitespace(*b)))
+    };
+    let listed_at = |num: u32, offset: usize, at: usize| {
+        let there = |o: usize| scan.has(num, o) && near(offset, o);
+        near(offset, at)
+            || (!(0..=2).any(|gap| there(offset.saturating_add(gap)))
+                && near(offset.saturating_add(shift), at))
     };
     let added = || {
         let nums = new.xref().entries.keys().copied();
         nums.filter(|&num| entry_added(old, new, num))
     };
     for num in added() {
-        let Some(&entry) = new.xref().entries.get(&num) else {
-            continue;
-        };
-        let XrefEntry::InUse { offset, generation } = entry else {
+        let Some(&XrefEntry::InUse { offset, generation }) = new.xref().entries.get(&num) else {
             continue;
         };
         // On the first digit of its header.
-        let at = if scan.has(num, offset) {
-            offset
-        } else {
-            offset.saturating_add(shift)
-        };
-        if !scan.has(num, at) {
+        if !scan.has(num, offset) && !scan.has(num, offset.saturating_add(shift)) {
             return Ok(false);
         }
-        let obj = new.get(ObjId::new(num, generation))?;
-        refer(obj);
-        // A rebuilding reader takes every member of an object stream, listed
-        // or not.
+        refer(new.get(ObjId::new(num, generation))?);
+    }
+    // A rebuilding reader takes every member of an object stream, listed or
+    // not, so each must give way to the table, replaced streams' too.
+    for (&at, (id, obj)) in &appended.objects {
         let Object::Stream(s) = obj else { continue };
-        if at < end || s.dict.get(b"Type").and_then(Object::as_name) != Some(b"ObjStm") {
+        if s.dict.get(b"Type").and_then(Object::as_name) != Some(b"ObjStm") {
             continue;
         }
+        let before = new.warning_counts();
+        let decoded = new.decoded(s)?;
         let mut diag = Diagnostics::new(false, 1);
-        let members = objstm::read_header(&new.decoded(s)?, &s.dict, &mut diag)?;
-        if !charge(budget, members.len()) {
+        let members = objstm::read_header(&decoded, &s.dict, &mut diag)?;
+        if new.warning_counts() != before
+            || !diag.counts().is_empty()
+            || !plain_members(&decoded, &s.dict, &members)
+            || !charge(budget, members.len())
+        {
             return Ok(false);
         }
+        // Where the object a table entry names is.
+        let place = |num: u32| match new.xref().get(num) {
+            Some(XrefEntry::InUse { offset, .. }) if appended.objects.contains_key(&offset) => {
+                Some(offset)
+            }
+            Some(XrefEntry::InUse { offset, .. }) => Some(offset.saturating_add(shift)),
+            _ => None,
+        };
         let mut seen = BTreeSet::new();
         for member in members {
-            let later = |e: Option<XrefEntry>| match e {
-                Some(XrefEntry::InUse { offset: other, .. }) => other > offset,
+            let later = match new.xref().get(member.num) {
                 Some(XrefEntry::Compressed { stream, .. }) => {
-                    stream == num
-                        || matches!(new.xref().get(stream),
-                            Some(XrefEntry::InUse { offset: other, .. }) if other > offset)
+                    stream == id.num || place(stream).is_some_and(|other| other > at)
                 }
-                _ => false,
+                _ => place(member.num).is_some_and(|other| other > at),
             };
-            if !seen.insert(member.num) || !later(new.xref().get(member.num)) {
+            if !seen.insert(member.num) || !later {
                 return Ok(false);
             }
         }
     }
-    // The last header of each number that has one appended.
-    let appended = scan.headers.chunk_by(|a, b| a.0 == b.0);
-    let appended = appended
-        .filter_map(<[_]>::last)
-        .filter(|h| h.1 >> GEN_BITS >= end as u64)
-        .map(|h| u32::try_from(h.0).unwrap_or(u32::MAX));
-    let direct = |num: u32| {
-        let Some((at, generation)) = scan.last(num, &attached) else {
+    // Some readers take the first or the highest generation, not the last
+    // header, so appended ones all have the listed object's.
+    let appended_generation = |num: u32, generation: u16| {
+        let tail = scan.of(num, &attached).rev();
+        let mut tail = tail.take_while(|h| h.0 >= end);
+        tail.all(|h| h.1 == u64::from(generation))
+    };
+    // Whether every scanner finds the listed object `num`: the last header,
+    // and the last plain one if there is one, are where the table says. Kept
+    // by number: many objects share a stream, and a number many headers.
+    let found = |num: u32| {
+        let Some(last) = scan.of(num, &attached).next_back() else {
             return true;
         };
-        matches!(new.xref().get(num), Some(XrefEntry::InUse { offset, generation: g })
-            if u32::from(g) == generation && listed_at(offset, at))
+        let Some(XrefEntry::InUse { offset, generation }) = new.xref().get(num) else {
+            return false;
+        };
+        let plain = scan.of(num, &attached).rfind(|h| h.2).unwrap_or(last);
+        u64::from(generation) == last.1
+            && listed_at(num, offset, last.0)
+            && listed_at(num, offset, plain.0)
+            && appended_generation(num, generation)
     };
-    let mut check = added().chain(referred.iter().copied()).chain(appended);
+    let mut known = BTreeMap::new();
+    let mut direct = |num: u32| *known.entry(num).or_insert_with(|| found(num));
+    let mut check = added().chain(referred.iter().copied()).chain(numbers);
     Ok(check.all(|num| match new.xref().get(num) {
-        // Its stream comes after whatever is left of earlier copies.
+        // Its stream comes after whatever is left of earlier copies, and no
+        // copy was appended on its own: not every reader looks into streams.
         Some(XrefEntry::Compressed { stream, .. }) => {
             direct(stream)
-                && scan
-                    .last(num, &attached)
-                    .is_none_or(|(at, _)| scan.last(stream, &attached).is_some_and(|s| at < s.0))
+                && appended_generation(num, 0)
+                && scan.last(num, &attached).is_none_or(|at| {
+                    at < end && scan.last(stream, &attached).is_some_and(|s| at < s)
+                })
         }
         Some(XrefEntry::InUse { .. }) => direct(num),
         // A cross-reference stream need not list itself.
-        _ => scan.last(num, &attached).is_none_or(|(at, _)| {
+        _ => scan.last(num, &attached).is_none_or(|at| {
             at >= end
                 && !referred.contains(&num)
                 && sections.iter().any(|s| s.trailer.is_none() && s.at == at)

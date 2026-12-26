@@ -948,8 +948,9 @@ fn appended_bytes() {
     // An object the table doesn't list is one a rebuilding reader would take.
     assert_eq!(with(b"9 0 obj\n<<>>\nendobj\n"), ChangeKind::Unknown);
     // Bytes that are no revision of their own.
+    assert_eq!(with(b"% nothing\n"), ChangeKind::Other);
     let back = format!("startxref\n{}\n%%EOF\n", startxref(&pdf));
-    assert_eq!(with(back.as_bytes()), ChangeKind::Other);
+    assert_eq!(with(back.as_bytes()), ChangeKind::Unknown);
 }
 
 /// `base.pdf` with the page's resources and annotations replaced, signed.
@@ -1362,13 +1363,23 @@ fn hybrid(pdf: &[u8], with_type: bool) -> Vec<u8> {
 /// An update by cross-reference stream: `body` as object `num` in an object
 /// stream.
 fn append_compressed(pdf: &[u8], num: u32, body: &str) -> Vec<u8> {
+    append_stream(pdf, &format!("{num} 0 "), body)
+}
+
+/// [`append_compressed`] with the object stream's header given, listing
+/// every member it names.
+fn append_stream(pdf: &[u8], header: &str, body: &str) -> Vec<u8> {
     let mut out = pdf.to_vec();
-    let header = format!("{num} 0 ");
     let data = format!("{header}{body}");
+    let numbers: Vec<u32> = header
+        .split_ascii_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
     let objects = out.len();
     out.extend_from_slice(
         format!(
-            "197 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+            "197 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+            numbers.len() / 2,
             header.len(),
             data.len()
         )
@@ -1376,14 +1387,19 @@ fn append_compressed(pdf: &[u8], num: u32, body: &str) -> Vec<u8> {
     );
     let xref = out.len();
     let mut rows = Vec::new();
-    for (kind, field) in [(2u8, 197), (1, objects), (1, xref)] {
-        rows.push(kind);
+    let mut index = String::new();
+    for (i, pair) in numbers.chunks(2).enumerate() {
+        index.push_str(&format!("{} 1 ", pair[0]));
+        rows.extend_from_slice(&[2, 0, 0, 0, 197, 0, u8::try_from(i).unwrap()]);
+    }
+    for field in [objects, xref] {
+        rows.push(1);
         rows.extend_from_slice(&u32::try_from(field).unwrap().to_be_bytes());
         rows.extend_from_slice(&[0, 0]);
     }
     out.extend_from_slice(
         format!(
-            "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{num} 1 197 2] /Size 500 /Root 1 0 R /Prev {} /Length {} >>\nstream\n",
+            "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{index}197 2] /Size 500 /Root 1 0 R /Prev {} /Length {} >>\nstream\n",
             startxref(pdf),
             rows.len()
         )
@@ -2091,8 +2107,9 @@ fn an_unmoved_object_that_reads_differently_is_noticed() {
     assert_eq!(pdf.len(), draft.len());
     assert_intact(&one(&pdf));
     assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::None);
+    // What ends it there is in no listed object, so scanners may differ.
     let longer = [&pdf[..], b"\nendstream\n"].concat();
-    assert_eq!(after(&note(&longer)), ChangeKind::Other);
+    assert_eq!(after(&note(&longer)), ChangeKind::Unknown);
 }
 
 /// Naming something visible as validation data, say, lets no update change it.
@@ -3112,12 +3129,13 @@ fn a_link_to_a_page_does_not_change_with_it() {
 
 // ---- what a reader that rebuilds the file would see ----
 
-/// An update of `pdf` by one null object, as its parts: what goes before the
-/// object, between it and its table, the table, the trailer's entries, the
+/// An update of `pdf` by one object, `150 0 obj null` unless given, as its
+/// parts: what goes before the object, between it and its table, the table, the trailer's entries, the
 /// `startxref` value's prefix and what follows `%%EOF`.
 #[derive(Default)]
 struct Parts<'a> {
     before: &'a str,
+    object: Option<&'a str>,
     between: &'a str,
     table: Option<&'a str>,
     trailer: Option<&'a str>,
@@ -3130,7 +3148,8 @@ fn parts(pdf: &[u8], p: &Parts<'_>) -> Vec<u8> {
     let mut out = pdf.to_vec();
     out.extend_from_slice(p.before.as_bytes());
     let object = out.len();
-    out.extend_from_slice(b"150 0 obj\nnull\nendobj\n");
+    let null = "150 0 obj\nnull\nendobj\n";
+    out.extend_from_slice(p.object.unwrap_or(null).as_bytes());
     out.extend_from_slice(p.between.as_bytes());
     let at = out.len();
     let entry = format!("xref\n150 1\n{object:010} 00000 n \n");
@@ -3187,7 +3206,7 @@ fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
         (
             "a comment",
             Parts {
-                between: "% 4 0 objects\n",
+                between: "% 4 0 R stays\n",
                 ..d()
             },
         ),
@@ -3213,9 +3232,6 @@ fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
             },
         ),
     ];
-    for (what, p) in plain {
-        assert_eq!(later(&parts(&pdf, &p)).0, ChangeKind::None, "{what}");
-    }
     let odd = [
         (
             "an object between objects",
@@ -3304,13 +3320,249 @@ fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
             },
         ),
     ];
-    for (what, p) in odd {
-        assert_eq!(later(&parts(&pdf, &p)).0, ChangeKind::Unknown, "{what}");
+    let good = parts(&pdf, &d());
+    let prev = startxref(&pdf);
+    let at = startxref(&good);
+    // Each row on its own, so that one failing hides no other.
+    let mut rows: Vec<(String, Vec<u8>, ChangeKind)> = Vec::new();
+    let mut row = |what: &str, out: Vec<u8>, kind| rows.push((what.to_owned(), out, kind));
+    for (what, p) in plain {
+        row(what, parts(&pdf, &p), ChangeKind::None);
     }
+    for (what, p) in odd {
+        row(what, parts(&pdf, &p), ChangeKind::Unknown);
+    }
+    // The last `from` in the update, written as `to`.
+    let swap = |from: &str, to: &str| {
+        let i = good
+            .windows(from.len())
+            .rposition(|w| w == from.as_bytes())
+            .unwrap();
+        [&good[..i], to.as_bytes(), &good[i + from.len()..]].concat()
+    };
+    for (from, to) in [
+        // Syntax a strict reader gives up on, and then scans.
+        ("xref\n150", "\0xref\n150"),
+        ("xref\n150", "xxref\n150"),
+        ("xref\n150", "xref\x00150"),
+        ("150 1\n", "150\x0c1\n"),
+        ("150 1\n", "0150 1\n"),
+        ("150 1\n", "150 +1\n"),
+        ("150 1\n", "1 1\n0000000000 65535 f \n150 1\n"),
+        ("trailer\n", "trailer\x00"),
+        ("/Size 500", "/Size\x00500"),
+        ("/Size 500", "/Size\x0c500"),
+        ("/Size 500", "/Size 0500"),
+        ("/Size 500", "/Size +500"),
+        ("/Size 500", "/Size 00000000500"),
+        ("/Size 500", "/Size 9000000"),
+        ("/Size 500", "/Size 500 /Size 500"),
+        ("/Root 1 0 R", "/Root 1 0 R /Root 1 0 R"),
+        ("/Root 1 0 R", ""),
+        ("startxref\n", "startxref\x00"),
+        ("startxref\n", "startxref\x0c"),
+        ("startxref\n", "startxref "),
+        ("startxref\n", "startxref\n0"),
+        ("\n%%EOF", "\x00%%EOF"),
+        ("\n%%EOF", " %%EOF"),
+    ] {
+        row(to, swap(from, to), ChangeKind::Unknown);
+    }
+    for (from, to) in [
+        (format!("/Prev {prev}"), format!("/Prev {}", prev - 1)),
+        (format!("/Prev {prev}"), format!("/Prev {}", prev + 1)),
+        (format!("/Prev {prev}"), String::new()),
+        (format!("\n{at}\n"), format!("\n{}\n", at - 1)),
+        (format!("\n{at}\n"), format!("\n{}\n", at + 1)),
+    ] {
+        row(&to, swap(&from, &to), ChangeKind::Unknown);
+    }
+    // Objects written so that a reader may not find them, or may find more.
+    for object in [
+        "150  0 obj\nnull\nendobj\n",
+        "0150 0 obj\nnull\nendobj\n",
+        "150 0 obj\nnull\n",
+        "150 0 obj\n<< /Length 1 >>\nstream\nx\nendobj\n",
+        "150 0 obj\n<< /Length 9 >>\nstream\nx\nendstream\nendobj\n",
+        "150 0 obj\n<< /Length 1 >>\nstream\nxyz\nendstream\nendobj\n",
+        "150 0 obj\n<< /Length 11 >>\nstream\nendstream (\nendstream\nendobj\n",
+        "150 0 obj\n<< /Length 8 >>\nstream\n4\x0b0 obj\n\nendstream\nendobj\n",
+        "150 0 obj\n<< /Length 9 >>\nstream\n\n4 0 obj1\nendstream\nendobj\n",
+        "150 0 obj\n% 4 0 obj\nnull\nendobj\n",
+    ] {
+        let p = Parts {
+            object: Some(object),
+            ..d()
+        };
+        row(object, parts(&pdf, &p), ChangeKind::Unknown);
+    }
+    for (what, p) in [
+        (
+            "an object in the middle of a line",
+            Parts { before: " ", ..d() },
+        ),
+        (
+            "a string left open between objects",
+            Parts {
+                before: "(\n",
+                between: ")\n",
+                ..d()
+            },
+        ),
+    ] {
+        row(what, parts(&pdf, &p), ChangeKind::Unknown);
+    }
+    // The listed copy sits in a comment, so scanners take the one before.
+    let forged = format!("4 0 obj\n{}\nendobj\n% ", stream(REPLACED).escape_ascii());
+    let commented = Parts {
+        before: &forged,
+        object: Some("4 0 obj\nnull\nendobj\n"),
+        table: Some("xref\n4 1\nOFFSET 00000 n \n"),
+        ..d()
+    };
+    row(
+        "the listed one in a comment",
+        parts(&pdf, &commented),
+        ChangeKind::Unknown,
+    );
+    // A cross-reference stream no section uses is a trailer to some readers.
+    for (root, kind) in [(1, ChangeKind::None), (2, ChangeKind::Unknown)] {
+        let spare = format!(
+            "150 0 obj\n<< /Type /XRef /Root {root} 0 R /W [1 1 1] /Index [0 0] /Length 0 >>\nstream\n\nendstream\nendobj\n"
+        );
+        let p = Parts {
+            object: Some(&spare),
+            ..d()
+        };
+        row(&spare, parts(&pdf, &p), kind);
+    }
+    // A scanner may take the catalog from any trailer, replaced ones too.
+    let other_root = swap("/Root 1 0 R", "/Root 2 0 R");
+    row(
+        "an earlier trailer with another catalog",
+        parts(&other_root, &d()),
+        ChangeKind::Unknown,
+    );
+    // Rewriting an object in the normal way changes nothing about this.
+    row(
+        "the same object twice",
+        parts(&good, &d()),
+        ChangeKind::None,
+    );
+    let other_generation = Parts {
+        object: Some("150 1 obj\nnull\nendobj\n"),
+        table: Some("xref\n150 1\nOFFSET 00001 n \n"),
+        ..d()
+    };
+    row(
+        "an earlier generation",
+        parts(&parts(&pdf, &other_generation), &d()),
+        ChangeKind::Unknown,
+    );
+    // A field filled twice, directly and through object streams.
+    let alice = body_of(&pdf, 6);
+    let bob = alice.replace("(Alice)", "(Bob)");
+    let carol = alice.replace("(Alice)", "(Carol)");
+    let twice = update(&update(&pdf, &[(6, &bob)]), &[(6, &carol)]);
+    row("filled twice", twice, ChangeKind::FormFilling);
+    let once = append_compressed(&pdf, 6, &bob);
+    let twice = append_compressed(&once, 6, &carol);
+    row("filled twice in streams", twice, ChangeKind::FormFilling);
+    // Some readers keep the direct copy and never look into the stream.
+    let direct = update(&pdf, &[(6, &bob)]);
+    let then_packed = append_compressed(&direct, 6, &carol);
+    row("direct, then in a stream", then_packed, ChangeKind::Unknown);
+    let commented = append_stream(&pdf, "6 %\n0 ", &bob);
+    row(
+        "a comment in a stream's header",
+        commented,
+        ChangeKind::Unknown,
+    );
+    // PDF.js reads each member up to where the next one starts.
+    for (header, body) in [
+        ("6 8 151 0 ", format!("<< >>   {bob}")),
+        ("6 0 151 4 ", format!("{bob}<< >>")),
+    ] {
+        let out = append_stream(&pdf, header, &body);
+        row(header, out, ChangeKind::Unknown);
+    }
+    // A cross-reference stream whose entry types take two bytes, which not
+    // every reader takes alike.
+    for (width, kind) in [(1, ChangeKind::None), (2, ChangeKind::Unknown)] {
+        let mut out = pdf.clone();
+        let object = out.len();
+        out.extend_from_slice(b"150 0 obj\nnull\nendobj\n");
+        let xref = out.len();
+        let mut entries = Vec::new();
+        for offset in [object, xref] {
+            entries.extend_from_slice(&1u16.to_be_bytes()[2 - width..]);
+            entries.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+            entries.push(0);
+        }
+        out.extend_from_slice(
+            format!(
+                "198 0 obj\n<< /Type /XRef /W [{width} 4 1] /Index [150 1 198 1] /Size 500 /Root 1 0 R /Prev {prev} /Length {} >>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&entries);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        row(&format!("types of {width} bytes"), out, kind);
+    }
+
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter_map(|(what, out, kind)| {
+            let got = later(out).0;
+            (got != *kind).then(|| format!("{what:?}: {got:?}, not {kind:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // White space alone is held to the same length.
     let spaced = |n| [pdf.clone(), vec![b' '; n]].concat();
     assert_eq!(after(&spaced(900)), ChangeKind::None);
     assert_eq!(after(&spaced(1001)), ChangeKind::Unknown);
+}
+
+/// With junk before `%PDF-`, Quire reads an offset from byte 0 if an object
+/// is there, and other readers always from the header.
+#[test]
+fn junk_before_the_header_hides_no_second_copy() {
+    let junk = format!("{}\n", "J".repeat(199));
+    let mut pdf = format!("{junk}%PDF-1.7\n").into_bytes();
+    let mut table = String::from("xref\n0 5\n0000000000 65535 f \n");
+    for (i, body) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    .iter()
+    .enumerate()
+    {
+        table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let at = pdf.len();
+    pdf.extend_from_slice(
+        format!("{table}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n").as_bytes(),
+    );
+    let pdf = quire_sign(&pdf);
+    assert_eq!(after(&parts(&pdf, &Parts::default())), ChangeKind::None);
+
+    // As many bytes apart as the junk is long.
+    let first = "4 0 obj\nnull\nendobj\n";
+    let gap = "x".repeat(junk.len() - first.len() - 2);
+    let two = format!("{first}%{gap}\n4 0 obj\n(other)\nendobj\n");
+    let p = Parts {
+        object: Some(&two),
+        table: Some("xref\n4 1\nOFFSET 00000 n \n"),
+        ..Parts::default()
+    };
+    assert_eq!(after(&parts(&pdf, &p)), ChangeKind::Unknown);
 }
 
 /// The same for objects the signed revision refers to: what was put there

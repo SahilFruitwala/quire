@@ -1,6 +1,7 @@
 //! Whether the signed revision reads the same whatever follows it. A
 //! `/Length` past its end, or an object its end cuts short, leaves it to the
-//! reader whether bytes an update appended belong to that object.
+//! reader whether bytes an update appended belong to that object. Objects
+//! that overlap leave it to the reader which of them a scan finds.
 
 use super::changes::same;
 use super::charge;
@@ -16,11 +17,23 @@ pub(super) struct Settled<'a> {
     old: &'a Document,
     /// Bytes parsed so far, stream data aside.
     read: usize,
+    /// Where each object read starts and ends.
+    extents: Vec<(u64, u64)>,
 }
 
 impl<'a> Settled<'a> {
     pub(super) fn new(old: &'a Document) -> Self {
-        Settled { old, read: 0 }
+        Settled {
+            old,
+            read: 0,
+            extents: Vec::new(),
+        }
+    }
+
+    /// Whether the objects read so far lie apart.
+    pub(super) fn apart(&mut self) -> bool {
+        self.extents.sort_unstable();
+        self.extents.is_sorted_by(|a, b| a.1 <= b.0)
     }
 
     /// Whether the object behind `entry` ends inside the data. Also false
@@ -45,6 +58,10 @@ impl<'a> Settled<'a> {
             parsed = parser.parse_indirect(from, &mut length);
         }
         let mut lex = Lexer::new(data);
+        // Past what may come before the header: white space and comments.
+        lex.set_pos(from);
+        lex.skip_whitespace();
+        self.extents.push((lex.pos() as u64, parser.pos() as u64));
         lex.set_pos(parser.pos());
         // Something has to follow: had the data run out, the reader would
         // have made do with what it had.
@@ -92,5 +109,5 @@ pub(super) fn unchanged(old: &Document, new: &Document, budget: &mut u64) -> Res
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(settled.apart())
 }

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::appended::Section;
+use super::appended::Appended;
 use super::form::{self, FF_READ_ONLY, FieldType, Form, Node};
 use super::reach::{self, Referrers};
 use super::rescan::{self, Scan};
@@ -125,7 +125,7 @@ pub(super) fn compare(
     }
     let _old_op = old.operation();
     // First: it also keeps what follows off objects that share their bytes.
-    let Ok(Some(sections)) = appended::read(old, new, end, limits, budget) else {
+    let Ok(Some(appended)) = appended::read(old, new, end, limits, budget) else {
         return Changes::of(ChangeKind::Unknown);
     };
     let mut cmp = Cmp {
@@ -146,7 +146,7 @@ pub(super) fn compare(
         compared: BTreeMap::new(),
         viewer: Viewer::default(),
     };
-    match cmp.run(end, scan, &sections) {
+    match cmp.run(end, scan, &appended) {
         Ok(true) => cmp.out,
         _ => Changes::of(ChangeKind::Unknown),
     }
@@ -408,17 +408,17 @@ impl<'a> Cmp<'a> {
     }
 
     /// `Ok(false)` when a limit stopped the comparison.
-    fn run(&mut self, end: usize, scan: &Scan, sections: &[Section]) -> Result<bool> {
+    fn run(&mut self, end: usize, scan: &Scan, appended: &Appended) -> Result<bool> {
         // The bytes after the signature must be a revision of their own: the
         // last `startxref` points into them.
-        if sections.is_empty() {
+        if appended.sections.is_empty() {
             self.note(ChangeKind::Other);
         }
         let old = self.old;
         let Some(referrers) = self.find_changed()? else {
             return Ok(false);
         };
-        if !rescan::same_objects(scan, old, self.new, end, sections, self.budget)? {
+        if !rescan::same_objects(scan, old, self.new, end, appended, self.budget)? {
             return Ok(false);
         }
         let pages = old.page_tree()?;
@@ -497,6 +497,9 @@ impl<'a> Cmp<'a> {
             if renumbered || !same(old, a, new, b) {
                 self.changed.insert(num);
             }
+        }
+        if !settled.apart() {
+            return Ok(None);
         }
         let defined =
             |doc: &Document, num: u32| !matches!(doc.xref().get(num), None | Some(XrefEntry::Free));

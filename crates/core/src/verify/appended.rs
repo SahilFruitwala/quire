@@ -1,23 +1,25 @@
 //! Whether reading what updates appended after the signed bytes took
 //! guesses: their cross-reference sections and trailers, and every object
-//! whose entry is new or differs. What Quire had to guess at, another reader
-//! may guess differently, so no rule can then say what the update shows.
+//! appended or listed anew. What Quire had to guess at, another reader may
+//! guess differently, so no rule can then say what the update shows.
 //!
 //! Each is read again with its own [`Diagnostics`], so a warning the signed
 //! revision already had neither hides a new one nor counts against it.
 //!
 //! Some appended sections take no guess to read and still show another
 //! reader other objects: an object number listed twice, or a hybrid table.
-//! Those count as doubtful too, and so does any that isn't written the plain
-//! way, since a reader less forgiving than Quire may rebuild the file
-//! instead.
+//! Those count as doubtful too, and so does anything that isn't written the
+//! plain way, since a reader less forgiving than Quire may rebuild the file
+//! by scanning it. The appended bytes must be nothing but those sections, the
+//! objects they list, white space and comments, so that no scanner comes
+//! across a header another one passes over.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::reach::refs;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
-use crate::lexer::{Lexer, is_whitespace};
+use crate::lexer::{Lexer, Token, is_whitespace};
 use crate::limits::Limits;
 use crate::object::{Dict, ObjId, Object, StreamData};
 use crate::objstm;
@@ -75,12 +77,106 @@ fn warned(data: &[u8], end: usize, limits: &Limits) -> bool {
         })
 }
 
+/// Readers hold objects in an array, and give up on a `/Size` past this.
+const MAX_SIZE: u64 = 1 << 23;
+
 /// An appended cross-reference section.
 pub(super) struct Section {
     /// Where it starts.
     pub(super) at: usize,
     /// Where a classic one has its `trailer` keyword.
     pub(super) trailer: Option<usize>,
+    /// Where its `%%EOF` ends.
+    after: usize,
+    /// Where its own table says objects are.
+    entries: Vec<(usize, ObjId)>,
+}
+
+/// What updates appended.
+#[derive(Default)]
+pub(super) struct Appended {
+    pub(super) sections: Vec<Section>,
+    /// Every object, listed still or replaced since, by where it starts.
+    pub(super) objects: BTreeMap<usize, (ObjId, Object)>,
+}
+
+/// Whether a trailer or cross-reference stream dictionary names the signed
+/// catalog and encryption: a reader that rebuilds the file may take any.
+fn same_root(dict: &Dict, signed: &Dict) -> bool {
+    [&b"Root"[..], b"Encrypt"]
+        .iter()
+        .all(|key| dict.get(key) == signed.get(key))
+}
+
+/// White space and comments, as every reader takes them: no NUL or form
+/// feed, which some don't.
+fn gap(data: &[u8], mut at: usize) -> usize {
+    loop {
+        match data.get(at) {
+            Some(b' ' | b'\t' | b'\r' | b'\n') => at = at.saturating_add(1),
+            Some(b'%') => {
+                while data.get(at).is_some_and(|b| !matches!(b, b'\r' | b'\n')) {
+                    at = at.saturating_add(1);
+                }
+            }
+            _ => return at,
+        }
+    }
+}
+
+/// Digits without a leading zero, no more of them than an offset has.
+fn plain_number(digits: &[u8]) -> bool {
+    matches!(digits.len(), 1..=10)
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || !digits.starts_with(b"0"))
+}
+
+/// Whether `N G obj` at `at` is a header every scanner sees: at the start of
+/// a line, so in no comment, and spelled with single spaces.
+pub(super) fn plain_header(data: &[u8], at: usize) -> bool {
+    let start = at
+        .checked_sub(1)
+        .is_none_or(|i| matches!(data.get(i), Some(b'\r' | b'\n')));
+    let mut p = Plain(data, at);
+    let mut spelled = || {
+        p.number()?;
+        p.word(b" ")?;
+        p.number()?;
+        p.word(b" obj")?;
+        let next = *p.rest().first()?;
+        (is_whitespace(next) || b"<[(/".contains(&next)).then_some(())
+    };
+    start && spelled().is_some()
+}
+
+/// Whether the dictionary that follows `at` shows every reader the same
+/// numbers: each plain, and no NUL or form feed between its parts.
+fn plain_dict(data: &[u8], at: usize) -> bool {
+    let mut lex = Lexer::new(data);
+    lex.set_pos(at);
+    let mut diag = Diagnostics::new(false, 1);
+    let mut depth = 0usize;
+    loop {
+        let from = lex.pos();
+        lex.skip_whitespace();
+        let start = lex.pos();
+        let between = data.get(from..start).unwrap_or_default();
+        if between.iter().any(|b| matches!(b, b'\0' | b'\x0c')) {
+            return false;
+        }
+        match lex.next_token(&mut diag) {
+            Ok(Token::DictOpen) => depth = depth.saturating_add(1),
+            Ok(Token::DictClose) if depth <= 1 => return true,
+            Ok(Token::DictClose) => depth = depth.saturating_sub(1),
+            Ok(Token::Integer(_) | Token::Real(_)) => {
+                if !data.get(start..lex.pos()).is_some_and(plain_number) {
+                    return false;
+                }
+            }
+            Ok(Token::Eof) | Err(_) => return false,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// A place in the file, moved past what is written the plain way.
@@ -97,17 +193,28 @@ impl Plain<'_> {
         (n > 0).then_some(n)
     }
 
+    /// White space other than NUL and form feed, which some readers don't
+    /// take for it.
     fn space(&mut self) -> Option<usize> {
-        self.skip(is_whitespace)
+        self.skip(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    }
+
+    /// [`Plain::space`] with a line end in it.
+    fn line_end(&mut self) -> Option<()> {
+        let from = self.1;
+        self.space()?;
+        let found = self.0.get(from..self.1)?;
+        found
+            .iter()
+            .any(|b| matches!(b, b'\r' | b'\n'))
+            .then_some(())
     }
 
     fn number(&mut self) -> Option<u64> {
         let from = self.1;
         self.skip(|b| b.is_ascii_digit())?;
-        std::str::from_utf8(self.0.get(from..self.1)?)
-            .ok()?
-            .parse()
-            .ok()
+        let digits = self.0.get(from..self.1).filter(|d| plain_number(d))?;
+        std::str::from_utf8(digits).ok()?.parse().ok()
     }
 
     fn word(&mut self, word: &[u8]) -> Option<()> {
@@ -142,6 +249,11 @@ fn table(p: &mut Plain<'_>) -> Option<Vec<(u64, u64)>> {
         p.space()?;
         let count = p.number()?;
         p.space()?;
+        // PDF.js takes a subsection that starts at 1 with a free entry to
+        // start at 0.
+        if first == 1 && count > 0 && p.rest().get(17) == Some(&b'f') {
+            return None;
+        }
         for _ in 0..count {
             p.entry()?;
         }
@@ -168,6 +280,14 @@ fn stream_dict(
     if dict.get(b"Type").and_then(Object::as_name) != Some(b"XRef") {
         return None;
     }
+    // Widths every reader reads alike.
+    let Some(Object::Array(w)) = dict.get(b"W") else {
+        return None;
+    };
+    let widths: Vec<i64> = w.iter().filter_map(Object::as_integer).collect();
+    if !matches!(widths[..], [0 | 1, 1..=8, 0..=4]) {
+        return None;
+    }
     let number = |o: &Object| o.as_integer().and_then(|n| u64::try_from(n).ok());
     let ranges = match dict.get(b"Index") {
         None => vec![(0, number(dict.get(b"Size")?)?)],
@@ -182,24 +302,51 @@ fn stream_dict(
     Some((dict, ranges))
 }
 
+/// Whether a reader could take what is at `at` for a cross-reference
+/// section.
+fn looks_like_section(data: &[u8], at: usize) -> bool {
+    let mut lex = Lexer::new(data);
+    lex.set_pos(at);
+    lex.skip_whitespace();
+    let mut diag = Diagnostics::new(false, 1);
+    let mut next = || lex.next_token(&mut diag);
+    match next() {
+        Ok(Token::Keyword(word)) => word.starts_with(b"xref"),
+        Ok(Token::Integer(_)) => {
+            matches!(next(), Ok(Token::Integer(_))) && matches!(next(), Ok(Token::Keyword(b"obj")))
+        }
+        _ => false,
+    }
+}
+
 /// Follow the cross-reference chain through the sections that start after
 /// byte `end`, the newest first. `None` if readers may differ on what one of
 /// them says (an object listed twice; a hybrid table, which by design shows
 /// other objects to a reader without cross-reference streams), if one can't
-/// be read or isn't written the plain way, or if the chain loops.
+/// be read or isn't written the plain way, if one names another catalog or
+/// encryption than the signed trailer, or if the chain loops or doesn't end
+/// where the signed one starts.
 fn one_reading(
-    data: &[u8],
+    old: &Document,
+    new: &Document,
     end: usize,
-    shift: usize,
-    highest: u32,
     limits: &Limits,
     budget: &mut u64,
 ) -> Option<Vec<Section>> {
+    let data = new.data();
+    let shift = new.xref().header_offset;
+    let highest = old.xref().entries.keys().next_back().copied().unwrap_or(0);
+    let signed = old.trailer();
+    let max_size = signed
+        .get(b"Size")
+        .and_then(Object::as_integer)
+        .and_then(|n| u64::try_from(n).ok())
+        .map_or(MAX_SIZE, |n| n.max(MAX_SIZE));
     let mut diag = Diagnostics::new(false, KEPT);
     let keyword = b"startxref";
     let last = data.windows(keyword.len()).rposition(|w| w == keyword)?;
     let mut p = Plain(data, last.saturating_add(keyword.len()));
-    p.space()?;
+    p.line_end()?;
     let mut next = Some(p.number()?);
     let mut sections = Vec::new();
     let mut seen = BTreeSet::new();
@@ -211,8 +358,12 @@ fn one_reading(
                 d.starts_with(b"xref") || d.first().is_some_and(u8::is_ascii_digit)
             })
         };
-        // As the reader does for junk before `%PDF-`.
+        // As the reader does for junk before `%PDF-`. Others only count
+        // from the header, and must find no other section there.
         let from = if starts(offset) {
+            if shift > 0 && looks_like_section(data, offset.saturating_add(shift)) {
+                return None;
+            }
             offset
         } else {
             offset.saturating_add(shift)
@@ -224,7 +375,13 @@ fn one_reading(
         lex.skip_whitespace();
         let at = lex.pos();
         if at < end {
-            break;
+            let signed = data.get(..end)?;
+            let last = signed.windows(keyword.len()).rposition(|w| w == keyword)?;
+            let mut lex = Lexer::new(signed);
+            lex.set_pos(last.saturating_add(keyword.len()));
+            let stated = lex.next_token(&mut diag).ok()?;
+            let same = i64::try_from(offset).is_ok_and(|o| stated == Token::Integer(o));
+            return (same || sections.is_empty()).then_some(sections);
         }
         left = left.checked_sub(1)?;
         let inside = |i: usize| data.get(i).is_some_and(u8::is_ascii_digit);
@@ -246,9 +403,19 @@ fn one_reading(
                 return None;
             };
             p.1 = parser.pos();
+            if !plain_dict(data, trailer.saturating_add(7)) {
+                return None;
+            }
+            // Some readers find `<<` only after white space.
+            let mut between = Plain(data, trailer.saturating_add(7));
+            between.space();
+            between.word(b"<<")?;
             (dict, ranges, Some(trailer))
         } else {
             let (dict, ranges) = stream_dict(&mut p, limits, &mut diag)?;
+            if !plain_dict(data, at) {
+                return None;
+            }
             (dict, ranges, None)
         };
         // No number twice, and /Size above them all and those signed: a
@@ -266,32 +433,45 @@ fn one_reading(
             free_from = first.checked_add(count)?;
         }
         let size = u64::try_from(dict.get(b"Size")?.as_integer()?).ok()?;
-        if size < free_from || size <= u64::from(highest) || dict.get(b"XRefStm").is_some() {
+        if size < free_from
+            || size <= u64::from(highest)
+            || size > max_size
+            || dict.get(b"XRefStm").is_some()
+            || !same_root(&dict, signed)
+        {
             return None;
         }
         // iText puts its name in a comment here.
-        let mut lex = Lexer::new(data);
-        lex.set_pos(p.1);
-        lex.skip_whitespace();
-        p.1 = lex.pos();
+        p.1 = gap(data, p.1);
         if sections.is_empty() && p.1 != last {
             return None;
         }
         p.word(keyword)?;
-        p.space()?;
+        p.line_end()?;
         let stated = usize::try_from(p.number()?).ok()?;
-        p.space()?;
+        p.line_end()?;
         p.word(b"%%EOF")?;
         if stated != at && stated.checked_add(shift) != Some(at) {
             return None;
         }
-        sections.push(Section { at, trailer });
+        let (local, _) = xref::read_section(data, at, limits, &mut diag).ok()?;
+        let entries = local.into_iter().filter_map(|(num, entry)| match entry {
+            XrefEntry::InUse { offset, generation } => Some((offset, ObjId::new(num, generation))),
+            _ => None,
+        });
+        sections.push(Section {
+            at,
+            trailer,
+            after: p.1,
+            entries: entries.collect(),
+        });
         next = match dict.get(b"Prev") {
             None => None,
             Some(prev) => Some(u64::try_from(prev.as_integer()?).ok()?),
         };
     }
-    Some(sections)
+    // Appended sections that lead to no signed one.
+    sections.is_empty().then_some(sections)
 }
 
 /// Whether an object read with `diag` was read without guesses, and its
@@ -338,23 +518,81 @@ fn spend(budget: &mut u64) -> bool {
     left
 }
 
-/// The cross-reference sections `new` appended to `old`, its first `end`
-/// bytes. `None` if reading what they added needed guesses, or is more than
-/// `budget` lets us read.
+/// Every object appended after byte `end`. `None` unless what is there is
+/// the sections, objects their tables list, white space and comments, or if
+/// one of those objects takes guesses to read.
+fn tile(
+    old: &Document,
+    new: &Document,
+    end: usize,
+    sections: &[Section],
+    limits: &Limits,
+    budget: &mut u64,
+) -> Option<BTreeMap<usize, (ObjId, Object)>> {
+    let data = new.data();
+    let shift = new.xref().header_offset;
+    let mut listed = BTreeSet::new();
+    for &(offset, id) in sections.iter().flat_map(|s| &s.entries) {
+        listed.insert((offset, id));
+        listed.insert((offset.saturating_add(shift), id));
+    }
+    let starts: BTreeMap<usize, &Section> = sections.iter().map(|s| (s.at, s)).collect();
+    let mut objects = BTreeMap::new();
+    let mut seen = 0usize;
+    let mut at = gap(data, end);
+    while at < data.len() {
+        let section = starts.get(&at);
+        seen = seen.saturating_add(usize::from(section.is_some()));
+        if let Some(s) = section
+            && s.trailer.is_some()
+        {
+            at = gap(data, s.after);
+            continue;
+        }
+        if !spend(budget) || !plain_header(data, at) {
+            return None;
+        }
+        let mut diag = Diagnostics::new(false, KEPT);
+        let mut length = |r: ObjId| new.get(r).ok().and_then(Object::as_integer);
+        let mut parser = Parser::new(data, limits, &mut diag);
+        let (id, obj) = parser.parse_indirect(at, &mut length).ok()?;
+        let after = section.map_or(parser.pos(), |s| s.after);
+        if !(section.is_some() || listed.contains(&(at, id))) || !clean(new, &obj, &diag) {
+            return None;
+        }
+        if let Object::Stream(s) = &obj {
+            // A reader that doesn't go by `/Length` would stop there. A
+            // cross-reference stream no section uses (some signing tools
+            // write one beside a table) is a trailer to some.
+            let early = new.raw(s).ok()?.windows(9).any(|w| w == b"endstream");
+            let kind = s.dict.get(b"Type").and_then(Object::as_name);
+            if early || (kind == Some(b"XRef") && !same_root(&s.dict, old.trailer())) {
+                return None;
+            }
+        }
+        objects.insert(at, (id, new.decrypted(id, obj)));
+        at = gap(data, after);
+    }
+    (seen == sections.len()).then_some(objects)
+}
+
+/// What `new` appended to `old`, its first `end` bytes. `None` if reading it
+/// needed guesses, or is more than `budget` lets us read.
 pub(super) fn read(
     old: &Document,
     new: &Document,
     end: usize,
     limits: &Limits,
     budget: &mut u64,
-) -> Result<Option<Vec<Section>>> {
+) -> Result<Option<Appended>> {
     let shift = new.xref().header_offset;
     if warned(new.data(), end, limits) {
         return Ok(None);
     }
-    let entries = &old.xref().entries;
-    let highest = entries.keys().next_back().copied().unwrap_or(0);
-    let Some(sections) = one_reading(new.data(), end, shift, highest, limits, budget) else {
+    let Some(sections) = one_reading(old, new, end, limits, budget) else {
+        return Ok(None);
+    };
+    let Some(objects) = tile(old, new, end, &sections, limits, budget) else {
         return Ok(None);
     };
     // Entries that share bytes are a guess in themselves, and would have
@@ -370,6 +608,16 @@ pub(super) fn read(
         }
         match entry {
             XrefEntry::InUse { offset, generation } => {
+                // Appended objects were read above.
+                if offset >= end {
+                    let found = objects
+                        .get(&offset)
+                        .or_else(|| objects.get(&offset.saturating_add(shift)));
+                    if found.is_none_or(|(id, _)| *id != ObjId::new(num, generation)) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 if !spend(budget) || !offsets.insert(offset) {
                     return Ok(None);
                 }
@@ -423,6 +671,14 @@ pub(super) fn read(
                 return Ok(None);
             };
             let size = parser.pos().saturating_sub(found.offset);
+            // PDF.js reads a member no further than where the next one
+            // starts.
+            let next = usize::try_from(index)
+                .ok()
+                .and_then(|i| header.get(i.saturating_add(1)));
+            if next.is_some_and(|n| n.offset < parser.pos()) {
+                return Ok(None);
+            }
             read = read.saturating_add(size);
             unpacked = unpacked.saturating_add(size as u64);
             if read > decoded.len().saturating_mul(2)
@@ -433,5 +689,5 @@ pub(super) fn read(
             }
         }
     }
-    Ok(Some(sections))
+    Ok(Some(Appended { sections, objects }))
 }
