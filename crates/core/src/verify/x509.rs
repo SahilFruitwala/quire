@@ -18,6 +18,10 @@ const BIT_STRING: u8 = 0x03;
 
 /// Most certificates between signer and root, both included.
 const MAX_PATH: usize = 10;
+/// Bytes in a certificate, and in a name in one. A report holds both for
+/// every signature, and many can share one certificate.
+const MAX_CERT: usize = 64 << 10;
+const MAX_NAME: usize = 8 << 10;
 /// Most certificate signatures checked in one path search.
 const MAX_CHECKS: usize = 100;
 /// Most public-key operations for all the paths of one report.
@@ -66,6 +70,9 @@ fn bad() -> Fail {
 
 impl Cert {
     pub(crate) fn parse(input: &[u8]) -> Result<Cert, Fail> {
+        if input.len() > MAX_CERT {
+            return Err(Fail::malformed("a certificate is too large"));
+        }
         let (cert, rest) = der::expect(input, der::SEQUENCE)?;
         if !rest.is_empty() {
             return Err(bad());
@@ -97,6 +104,9 @@ impl Cert {
         let not_before = parse_time(from.tag, from.content).ok_or_else(bad)?;
         let not_after = parse_time(to.tag, to.content).ok_or_else(bad)?;
         let subject = next(der::SEQUENCE)?.raw.to_vec();
+        if issuer.len().max(subject.len()) > MAX_NAME {
+            return Err(Fail::malformed("a name in a certificate is too long"));
+        }
         let spki = next(der::SEQUENCE)?.raw.to_vec();
         let mut c = Cert {
             der: input.to_vec(),
@@ -772,6 +782,13 @@ mod tests {
             ))
             .contains("does not verify")
         );
+    }
+
+    #[test]
+    fn a_certificate_or_name_too_large_to_report_for_every_signature() {
+        let mut der = root().der;
+        der.resize(MAX_CERT + 1, 0);
+        assert!(Cert::parse(&der).is_err_and(|f| f.problem.contains("too large")));
     }
 
     #[test]

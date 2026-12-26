@@ -8,11 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::appended::{Appended, entry_added, plain_header};
-use super::{charge, reach};
+use super::{charge, reach, settled};
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
 use crate::lexer::{Lexer, is_whitespace};
-use crate::object::{Dict, ObjId, Object, StreamData};
+use crate::object::{Dict, ObjId, Object};
 use crate::objstm::{self, ObjStmEntry};
 use crate::parser::Parser;
 use crate::xref::XrefEntry;
@@ -175,6 +175,13 @@ fn plain_members(decoded: &[u8], dict: &Dict, members: &[ObjStmEntry]) -> bool {
     }) && members.is_sorted_by(|a, b| a.offset < b.offset)
 }
 
+/// Whether a scan takes the stream for an object stream. Few others have
+/// both keys, so a `/Type` readers may disagree on doesn't matter.
+fn holds_objects(dict: &Dict) -> bool {
+    dict.get(b"Type").and_then(Object::as_name) == Some(b"ObjStm")
+        || (dict.get(b"N").is_some() && dict.get(b"First").is_some())
+}
+
 /// Whether the trailers, catalogs and object streams a scan finds in the
 /// signed bytes, listed or not, name what the table does for the numbers in
 /// `referred`.
@@ -188,8 +195,13 @@ fn signed_containers(
 ) -> Result<bool> {
     let data = new.data();
     let root = old.trailer().get(b"Root");
-    let other_root = |d: &Dict| d.get(b"Root").is_some_and(|r| Some(r) != root);
-    // Bytes parsed, stream data aside: headers may lie in one another.
+    let other_trailer = |d: &Dict| {
+        [b"Root".as_slice(), b"Encrypt"].iter().any(|key| {
+            d.get(key)
+                .is_some_and(|v| Some(v) != old.trailer().get(key))
+        })
+    };
+    // Bytes parsed or searched: headers may lie in one another.
     let mut read = 0usize;
     for &at in scan.trailers.iter().filter(|at| **at < end) {
         let mut diag = Diagnostics::new(false, 1);
@@ -198,7 +210,7 @@ fn signed_containers(
         let found = parser.parse_object();
         read = read.saturating_add(parser.pos().saturating_sub(at));
         if read > data.len().saturating_mul(2)
-            || matches!(&found, Ok(o) if o.as_dict().is_some_and(other_root))
+            || matches!(&found, Ok(o) if o.as_dict().is_some_and(other_trailer))
         {
             return Ok(false);
         }
@@ -213,23 +225,31 @@ fn signed_containers(
         let mut parser = Parser::new(data, new.limits(), &mut diag);
         let found = parser.parse_indirect(at, &mut length);
         let mut size = parser.pos().saturating_sub(at);
-        if let Ok((_, Object::Stream(s))) = &found
-            && let StreamData::Raw { len, .. } = s.data
-        {
-            size = size.saturating_sub(len);
+        if let Ok((_, Object::Stream(s))) = &found {
+            size = size.saturating_sub(settled::stepped_over(old, s));
         }
         read = read.saturating_add(size);
         if read > data.len().saturating_mul(2) {
             return Ok(false);
         }
-        let Ok((id, obj)) = found else { continue };
+        // Some read a header or an object that Quire can't.
+        let Ok((id, obj)) = found else {
+            return Ok(false);
+        };
         let Some(dict) = obj.as_dict() else { continue };
-        match dict.get(b"Type").and_then(Object::as_name) {
-            Some(b"XRef") if other_root(dict) => return Ok(false),
-            Some(b"Catalog") if Some(&Object::Ref(id)) != root => return Ok(false),
-            Some(b"ObjStm") => {}
-            _ => continue,
+        let kind = dict.get(b"Type");
+        let misleads = match kind.and_then(Object::as_name) {
+            Some(b"XRef") => other_trailer(dict),
+            Some(b"Catalog") => Some(&Object::Ref(id)) != root,
+            _ => matches!(kind, Some(Object::Ref(_))),
+        };
+        if misleads {
+            return Ok(false);
         }
+        if !holds_objects(dict) {
+            continue;
+        }
+        let count = dict.get(b"N").and_then(Object::as_integer);
         let Object::Stream(s) = new.decrypted(id, obj) else {
             return Ok(false);
         };
@@ -240,7 +260,8 @@ fn signed_containers(
         let Ok(members) = members else {
             return Ok(false);
         };
-        if !charge(budget, members.len()) {
+        // Quire stops at a member it can't read; others go on.
+        if count != i64::try_from(members.len()).ok() || !charge(budget, members.len()) {
             return Ok(false);
         }
         // A later copy than the listed one would win.
@@ -348,7 +369,7 @@ pub(super) fn same_objects(
     // not, so each must give way to the table, replaced streams' too.
     for (&at, (id, obj)) in &appended.objects {
         let Object::Stream(s) = obj else { continue };
-        if s.dict.get(b"Type").and_then(Object::as_name) != Some(b"ObjStm") {
+        if !holds_objects(&s.dict) {
             continue;
         }
         let before = new.warning_counts();
@@ -397,8 +418,9 @@ pub(super) fn same_objects(
     // and the last plain one if there is one, are where the table says. Kept
     // by number: many objects share a stream, and a number many headers.
     let found = |num: u32| {
+        // Loading an object that isn't there sets a rebuild off.
         let Some(last) = scan.of(num).next_back() else {
-            return true;
+            return false;
         };
         let Some(XrefEntry::InUse { offset, generation }) = new.xref().get(num) else {
             return false;

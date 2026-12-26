@@ -589,8 +589,12 @@ fn tile(
             // cross-reference stream no section uses (some signing tools
             // write one beside a table) is a trailer to some.
             let early = new.raw(s).ok()?.windows(9).any(|w| w == b"endstream");
-            let kind = s.dict.get(b"Type").and_then(Object::as_name);
-            if early || (kind == Some(b"XRef") && !same_root(&s.dict, old.trailer())) {
+            let kind = s.dict.get(b"Type");
+            let is_xref = kind.and_then(Object::as_name) == Some(b"XRef");
+            if early
+                || matches!(kind, Some(Object::Ref(_)))
+                || (is_xref && !same_root(&s.dict, old.trailer()))
+            {
                 return None;
             }
         }

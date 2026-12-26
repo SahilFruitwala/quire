@@ -3583,7 +3583,16 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
         assert_eq!(spaced(&pdf), kind, "{body}");
     }
     // A number nothing refers to was deleted, for all a reader can tell.
-    assert_eq!(spaced(&signed(&[(150, "(151 0 obj)")])), ChangeKind::None);
+    assert_eq!(spaced(&signed(&[(150, "(151 0 obj 1)")])), ChangeKind::None);
+
+    // Failing to load a listed object is what sets some readers scanning.
+    let gone = based(&[(150, "[151 0 R]"), (151, "null")]);
+    let entry = format!("{:010} 00000 n", find(&gone, b"151 0 obj").unwrap());
+    let gone = replace(&gone, entry.as_bytes(), b"0000000003 00000 n");
+    let gone = replace(&gone, b"151 0 obj", b"%51 0 obj");
+    let gone = quire_sign(&gone);
+    assert_eq!(after(&gone), ChangeKind::None);
+    assert_eq!(spaced(&gone), ChangeKind::Unknown);
 
     // Those of an attached PDF count: a scan doesn't tell them apart.
     let inner = "%PDF-1.7\n4 0 obj\nnull\nendobj\n%%EOF";
@@ -3615,11 +3624,33 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
         ("(trailer << /Root 1 0 R >>)".into(), ChangeKind::None),
         (hidden("<< /Type /Catalog >>"), ChangeKind::Unknown),
         (hidden("<< /Type /XRef /Root 9 0 R >>"), ChangeKind::Unknown),
+        // However it says it is one, and whatever Quire can't read of it.
+        (of("/Type 9 0 R /N 1 /First 4", member), ChangeKind::Unknown),
+        (of("/N 1 /First 4", member), ChangeKind::Unknown),
+        (
+            of("/Type /ObjStm /N 2 /First 11", "151 0 4.0 0 null"),
+            ChangeKind::Unknown,
+        ),
+        ("(152 65536 obj null)".into(), ChangeKind::Unknown),
+        ("(trailer << /Encrypt 9 0 R >>)".into(), ChangeKind::Unknown),
     ] {
         let pdf = signed(&[(150, &body)]);
         assert_eq!(after(&pdf), ChangeKind::None);
         assert_eq!(spaced(&pdf), kind, "{body}");
     }
+}
+
+/// Each of these is searched to the same `endstream`, listed or not.
+#[test]
+fn streams_without_a_length_are_searched_a_bounded_number_of_times() {
+    let start = std::time::Instant::now();
+    let many = "151 0 obj<<>>stream\n".repeat(50_000);
+    let hidden = signed(&[(150, std::str::from_utf8(&stream(&many)).unwrap())]);
+    let listed: Vec<_> = (150..15_000).map(|n| (n, "<<>>stream\n")).collect();
+    for pdf in [hidden, signed(&listed)] {
+        assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::Unknown);
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 /// An object stream an update appends shows a rebuilding reader all it holds.

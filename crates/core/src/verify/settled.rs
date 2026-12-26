@@ -8,14 +8,31 @@ use super::charge;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result};
 use crate::lexer::Lexer;
-use crate::object::{ObjId, Object, StreamData};
+use crate::object::{ObjId, Object, Stream, StreamData};
 use crate::parser::Parser;
 use crate::xref::XrefEntry;
+
+fn stated_length(doc: &Document, stream: &Stream) -> u64 {
+    match stream.dict.get(b"Length").and_then(|v| doc.resolve(v).ok()) {
+        Some(Object::Integer(n)) => u64::try_from(*n).unwrap_or(0),
+        Some(Object::Real(r)) => *r as u64,
+        _ => 0,
+    }
+}
+
+/// How much of a parsed stream's data the parser stepped over because
+/// `/Length` was right. Otherwise it searched all of it for `endstream`.
+pub(super) fn stepped_over(doc: &Document, stream: &Stream) -> usize {
+    match stream.data {
+        StreamData::Raw { len, .. } if stated_length(doc, stream) == len as u64 => len,
+        _ => 0,
+    }
+}
 
 /// Checks the objects of a signed revision, the whole of `old`'s data.
 pub(super) struct Settled<'a> {
     old: &'a Document,
-    /// Bytes parsed so far, stream data aside.
+    /// Bytes parsed or searched so far, stream data stepped over aside.
     read: usize,
     /// Where each object read starts and ends.
     extents: Vec<(u64, u64)>,
@@ -71,16 +88,10 @@ impl<'a> Settled<'a> {
         }
         let mut size = lex.pos().saturating_sub(from);
         if let Ok((_, Object::Stream(stream))) = parsed
-            && let StreamData::Raw { offset: start, len } = stream.data
+            && let StreamData::Raw { offset: start, .. } = stream.data
         {
-            size = size.saturating_sub(len);
-            let declared = stream.dict.get(b"Length").and_then(|v| old.resolve(v).ok());
-            let declared = match declared {
-                Some(Object::Integer(n)) => u64::try_from(*n).unwrap_or(0),
-                Some(Object::Real(r)) => *r as u64,
-                _ => 0,
-            };
-            if declared > data.len().saturating_sub(start) as u64 {
+            size = size.saturating_sub(stepped_over(old, &stream));
+            if stated_length(old, &stream) > data.len().saturating_sub(start) as u64 {
                 return false;
             }
         }
