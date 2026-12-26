@@ -118,3 +118,9 @@ name = "signatures"
 path = "fuzz_targets/signatures.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "partial"
+path = "fuzz_targets/partial.rs"
+test = false
+doc = false

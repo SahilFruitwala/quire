@@ -57,7 +57,7 @@ pub struct Document {
     /// The file bytes. `Arc<Vec<u8>>` rather than `Arc<[u8]>`: taking a
     /// `Vec` by value then needs no copy (`Arc<[u8]>::from(Vec)` copies),
     /// which matters for large files in WASM, whose memory never shrinks.
-    data: Arc<Vec<u8>>,
+    pub(crate) data: Arc<Vec<u8>>,
     xref: Xref,
     limits: Limits,
     strict: bool,
@@ -67,7 +67,7 @@ pub struct Document {
     /// that isn't embedded asks for and a block of 64 characters it wanted
     /// there. Distinct, at most 1,024, until
     /// [`Document::take_missing_glyphs`] empties it.
-    missing_glyphs: RefCell<Vec<u32>>,
+    pub(crate) missing_glyphs: RefCell<Vec<u32>>,
     /// The xref's object numbers, ascending: number `slots[i]` lives in
     /// `cells[i]`. A sorted list and a binary search, not a map: no map
     /// code or collect sort in the WASM, and a cheaper lookup (D104).
@@ -140,6 +140,8 @@ pub struct Document {
     stamp: u64,
     /// What the most recent successful save wrote (D212).
     pub(crate) last_save: RefCell<Option<crate::writer::SaveReport>>,
+    /// What is present of a file still arriving (D292).
+    pub(crate) partial: Option<Box<crate::partial::Partial>>,
 }
 
 /// A value no earlier call returned (D74).
@@ -151,7 +153,10 @@ pub(crate) fn next_stamp() -> u64 {
 impl Document {
     /// Open a document: read the xref and trailer and check the catalog.
     pub fn open(data: impl Into<Vec<u8>>, opts: OpenOptions) -> Result<Document> {
-        let data: Arc<Vec<u8>> = Arc::new(data.into());
+        Document::open_shared(Arc::new(data.into()), opts)
+    }
+
+    pub(crate) fn open_shared(data: Arc<Vec<u8>>, opts: OpenOptions) -> Result<Document> {
         let mut diag = Diagnostics::new(opts.strict, opts.limits.max_warnings_per_code);
         let xref = xref::load(&data, &opts.limits, &mut diag)?;
         let mut doc =
@@ -302,7 +307,7 @@ impl Document {
 
     /// Read trailer `/Encrypt` and validate the password. Must run before
     /// any other object is loaded: objects cached earlier stay undecrypted.
-    fn setup_crypt(&mut self, opts: &OpenOptions) -> Result<()> {
+    pub(crate) fn setup_crypt(&mut self, opts: &OpenOptions) -> Result<()> {
         let Some(enc) = self.xref.trailer.get(b"Encrypt").cloned() else {
             return Ok(());
         };
@@ -383,7 +388,12 @@ impl Document {
         Ok(doc)
     }
 
-    fn build(data: Arc<Vec<u8>>, xref: Xref, opts: &OpenOptions, diag: Diagnostics) -> Document {
+    pub(crate) fn build(
+        data: Arc<Vec<u8>>,
+        xref: Xref,
+        opts: &OpenOptions,
+        diag: Diagnostics,
+    ) -> Document {
         // The xref's keys come out in order.
         let slots: Vec<u32> = xref.entries.keys().copied().collect();
         let dense_base = slots.first().copied().filter(|&first| {
@@ -442,6 +452,7 @@ impl Document {
             crypt: None,
             stamp: next_stamp(),
             last_save: RefCell::new(None),
+            partial: None,
         }
     }
 
@@ -449,7 +460,7 @@ impl Document {
     /// `pages`, an indirect catalog /Pages must also resolve to a
     /// dictionary: when it doesn't, the loaded xref usually lost part of an
     /// update chain (e.g. a damaged /Prev), and a scan can find the tree.
-    fn catalog_check(&self, pages: bool) -> Result<()> {
+    pub(crate) fn catalog_check(&self, pages: bool) -> Result<()> {
         let cat = match self.xref.root() {
             Some(id) => self.get(id)?.as_dict(),
             None => None,
@@ -524,6 +535,7 @@ impl Document {
             crypt: None,
             stamp: next_stamp(),
             last_save: RefCell::new(None),
+            partial: None,
         };
         let mut cat = Dict::new();
         cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
@@ -659,6 +671,9 @@ impl Document {
             return Ok(obj);
         }
         let Some(cell) = self.cell(id.num) else {
+            if let Some(p) = &self.partial {
+                p.not_listed(id.num, self.data.len());
+            }
             return Ok(&NULL);
         };
         if let Some(obj) = cell.get() {
@@ -687,9 +702,14 @@ impl Document {
         }
         self.depth.set(depth.saturating_add(1));
         self.in_progress.borrow_mut().insert(id.num);
+        let wanted = self.partial.as_ref().map(|p| p.hits());
         let loaded = self.load(id.num);
         self.in_progress.borrow_mut().remove(&id.num);
         self.depth.set(depth);
+        // Bytes it needed have not arrived: null for now, nothing kept.
+        if wanted != self.partial.as_ref().map(|p| p.hits()) {
+            return Ok(&NULL);
+        }
 
         let obj = match loaded {
             Ok(obj) => obj,
@@ -747,10 +767,15 @@ impl Document {
     pub fn raw<'a>(&'a self, stream: &'a Stream) -> Result<&'a [u8]> {
         match &stream.data {
             StreamData::Owned { bytes, .. } => Ok(bytes),
-            StreamData::Raw { offset, len } => offset
-                .checked_add(*len)
-                .and_then(|end| self.data.get(*offset..end))
-                .ok_or_else(|| Error::new(ErrorKind::Internal, "stream data out of bounds")),
+            StreamData::Raw { offset, len } => {
+                // Present in a partial document too: the parse that found it
+                // saw no further than the bytes that had arrived.
+                debug_assert!(self.partial.as_ref().is_none_or(|p| p.has(*offset, *len)));
+                offset
+                    .checked_add(*len)
+                    .and_then(|end| self.data.get(*offset..end))
+                    .ok_or_else(|| Error::new(ErrorKind::Internal, "stream data out of bounds"))
+            }
             StreamData::Shared { buf, offset, len } => offset
                 .checked_add(*len)
                 .and_then(|end| buf.0.get(*offset..end))
@@ -1163,6 +1188,14 @@ impl Document {
     }
 
     fn load_at_exact(&self, num: u32, offset: usize) -> Result<Object> {
+        let mut data = self.data.as_slice();
+        if let Some(p) = &self.partial {
+            match p.object_view(data, offset) {
+                Some(view) => data = view,
+                None => return Ok(Object::Null),
+            }
+        }
+        let wanted = self.partial.as_ref().map(|p| p.hits());
         let mut local = self.local_diag();
         // An indirect /Length is resolved through the document; if that
         // object is already being loaded (a cycle) or unreadable, the parser
@@ -1173,8 +1206,14 @@ impl Document {
             }
             self.get(r).ok().and_then(Object::as_integer)
         };
-        let res =
-            Parser::new(&self.data, &self.limits, &mut local).parse_indirect(offset, &mut length);
+        let res = Parser::new(data, &self.limits, &mut local).parse_indirect(offset, &mut length);
+        if let Some(p) = &self.partial
+            && (wanted != Some(p.hits())
+                || ((res.is_err() || local.damaged)
+                    && p.cut_short(self.data.len(), offset, data.len())))
+        {
+            return Ok(Object::Null);
+        }
         self.diag.borrow_mut().merge(local);
         let (id, obj) = res?;
         let obj = match &self.crypt {
