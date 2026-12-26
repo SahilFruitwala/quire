@@ -575,6 +575,37 @@ export class Pdf implements Disposable {
   /** Replace the page labels (`[]` removes them). The first range starts at page 0. */
   setPageLabels(ranges: PageLabelRangeInput[]): void;
   /**
+   * Record edits from now on so they can be undone, keeping at most
+   * `maxSteps` steps (default 100, up to 2**32 - 1); the oldest are dropped.
+   * Called again, it changes the limit and keeps the newest steps; 0 turns
+   * undo off and forgets all steps. Edits made before can't be undone.
+   *
+   * Each editing call is one step, `fill` included; `edit` makes several
+   * calls one step. What a step replaced, redacted content included, stays
+   * in memory while the step does. `addFont` and `sign` are not steps, and
+   * `warnings` are not undone. A save never writes what was undone or
+   * replaced, except that text drawn with an embedded font stays in the
+   * font subset if the font is used again.
+   */
+  enableUndo(opts?: { maxSteps?: number }): void;
+  /** Undo the last step; false when there is none or undo is off. */
+  undo(): boolean;
+  /** Redo the step last undone; false when there is none (a new edit forgets undone steps). */
+  redo(): boolean;
+  /** How many steps `undo` can undo. */
+  readonly undoSteps: number;
+  /** How many steps `redo` can redo. */
+  readonly redoSteps: number;
+  /**
+   * Run `fn` and make all its edits one undo step; returns what `fn`
+   * returns. If `fn` throws, its edits are reverted and the error is thrown
+   * on. `fn` must be synchronous: returning a promise is
+   * `invalid-argument`, and the edits made before it are reverted. Undo
+   * must be on. Inside `fn`, `edit`, `undo`, `redo`, `enableUndo` and
+   * `saveAsync` are `invalid-argument`.
+   */
+  edit<T>(fn: () => T): T;
+  /**
    * The document's layers (D283), in `/OCProperties /OCGs` order; empty
    * when it has none. `visible` is the default, whatever a render chose.
    */

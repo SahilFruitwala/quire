@@ -675,6 +675,13 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
         [Doc, c_uint32, c_uint32, POINTER(ExtractImageOptions), POINTER(ExtractedImage)],
     ),
     "quire_extract_font": (Status, [Doc, c_uint32, c_uint32, POINTER(ExtractedFont)]),
+    # Undo (D297)
+    "quire_enable_undo": (Status, [Doc, c_uint32]),
+    "quire_undo": (Status, [Doc, POINTER(c_bool)]),
+    "quire_redo": (Status, [Doc, POINTER(c_bool)]),
+    "quire_undo_steps": (Status, [Doc, POINTER(c_size_t), POINTER(c_size_t)]),
+    "quire_begin_edit": (Status, [Doc]),
+    "quire_end_edit": (Status, [Doc, c_bool]),
 }
 
 # ---- Loading ----

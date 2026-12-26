@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::crypt::{Crypt, Opened};
 use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 use crate::filters;
+use crate::history::{History, Step};
 use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::objstm;
@@ -142,6 +143,8 @@ pub struct Document {
     pub(crate) last_save: RefCell<Option<crate::writer::SaveReport>>,
     /// What is present of a file still arriving (D292).
     pub(crate) partial: Option<Box<crate::partial::Partial>>,
+    /// Undo and redo steps (D297); `None` until [`Document::enable_undo`].
+    pub(crate) history: Option<Box<History>>,
 }
 
 /// A value no earlier call returned (D74).
@@ -453,6 +456,7 @@ impl Document {
             stamp: next_stamp(),
             last_save: RefCell::new(None),
             partial: None,
+            history: None,
         }
     }
 
@@ -536,6 +540,7 @@ impl Document {
             stamp: next_stamp(),
             last_save: RefCell::new(None),
             partial: None,
+            history: None,
         };
         let mut cat = Dict::new();
         cat.insert(Name::from("Type"), Object::Name(Name::from("Catalog")));
@@ -557,6 +562,16 @@ impl Document {
 
     /// The trailer, for documents being built (e.g. setting `/Info`, `/ID`).
     pub fn trailer_mut(&mut self) -> &mut Dict {
+        self.reset_caches();
+        if let Some(h) = &mut self.history {
+            h.trailer(&self.xref.trailer);
+        }
+        &mut self.xref.trailer
+    }
+
+    /// Forget everything kept from the objects, for a change that could be
+    /// anywhere.
+    fn reset_caches(&mut self) {
         self.page_tree = RefCell::default();
         self.form = RefCell::default();
         self.struct_index = OnceCell::new();
@@ -568,7 +583,14 @@ impl Document {
         *self.contents.get_mut() = crate::render::ContentCache::default();
         self.balanced.clear();
         self.stamp = next_stamp();
-        &mut self.xref.trailer
+    }
+
+    /// Put `obj` in the overlay, noting for undo what it replaces.
+    fn put(&mut self, num: u32, obj: Object) {
+        let old = self.overlay.insert(num, obj);
+        if let Some(h) = &mut self.history {
+            h.object(num, old);
+        }
     }
 
     /// The source bytes.
@@ -950,14 +972,14 @@ impl Document {
             self.next_num = id.num.saturating_add(1);
         }
         self.forget_sources(Some(id.num));
-        self.overlay.insert(id.num, obj);
+        self.put(id.num, obj);
     }
 
     /// Add a new object without resetting caches (for a fresh document under
     /// construction, e.g. merge).
     pub(crate) fn add_raw(&mut self, obj: Object) -> Result<ObjId> {
         let id = self.reserve()?;
-        self.overlay.insert(id.num, obj);
+        self.put(id.num, obj);
         Ok(id)
     }
 
@@ -995,7 +1017,7 @@ impl Document {
             self.next_num = id.num.saturating_add(1);
         }
         self.forget_sources(Some(id.num));
-        self.overlay.insert(id.num, obj);
+        self.put(id.num, obj);
     }
 
     /// Add a new object; its number follows trailer `/Size` and every
@@ -1019,7 +1041,7 @@ impl Document {
             ));
         }
         self.next_num = num.saturating_add(1);
-        self.overlay.insert(num, obj);
+        self.put(num, obj);
         Ok(ObjId::new(num, 0))
     }
 
@@ -1035,20 +1057,17 @@ impl Document {
     }
 
     pub(crate) fn restore(&mut self, snap: (BTreeMap<u32, Object>, u32)) {
-        self.page_tree = RefCell::default();
-        self.form = RefCell::default();
-        self.struct_index = OnceCell::new();
-        self.to_unicode.get_mut().clear();
-        self.walk_fonts.get_mut().clear();
-        self.glyph_text.get_mut().clear();
-        self.icc.get_mut().clear();
-        *self.images.get_mut() = crate::render::ImageCache::default();
-        *self.contents.get_mut() = crate::render::ContentCache::default();
-        self.balanced.clear();
-        self.stamp = next_stamp();
+        self.reset_caches();
         self.forget_sources(None);
         self.overlay = snap.0;
         self.next_num = snap.1;
+    }
+
+    /// Exchange the values `step` holds with the current ones: undo or redo.
+    pub(crate) fn swap_step(&mut self, step: &mut Step) {
+        step.swap(&mut self.overlay, &mut self.xref.trailer);
+        self.reset_caches();
+        self.forget_sources(None);
     }
 
     /// The number the next [`Document::add`] will use.

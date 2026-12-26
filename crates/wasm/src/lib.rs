@@ -1011,6 +1011,38 @@ impl RawPdf {
             .map_err(js_err)
     }
 
+    /// Record edits for undo (D297), keeping `max_steps` steps; 0 is off.
+    #[wasm_bindgen(js_name = enableUndo)]
+    pub fn enable_undo(&mut self, max_steps: u32) -> Result<(), JsValue> {
+        let doc = self.doc_mut()?;
+        doc.enable_undo(max_steps as usize).map_err(js_err)
+    }
+
+    /// Undo the last step or, with `redo`, redo the step last undone.
+    pub fn undo(&mut self, redo: bool) -> Result<bool, JsValue> {
+        let doc = self.doc_mut()?;
+        if redo { doc.redo() } else { doc.undo() }.map_err(js_err)
+    }
+
+    /// The numbers of steps to undo and to redo.
+    #[wasm_bindgen(js_name = undoSteps)]
+    pub fn undo_steps(&self) -> Vec<u32> {
+        let n = |steps: usize| u32::try_from(steps).unwrap_or(u32::MAX);
+        vec![n(self.doc.undo_steps()), n(self.doc.redo_steps())]
+    }
+
+    /// Begin a group of edits (`keep` absent), or end it, keeping it as one
+    /// step or reverting it.
+    #[wasm_bindgen(js_name = editGroup)]
+    pub fn edit_group(&mut self, keep: Option<bool>) -> Result<(), JsValue> {
+        let doc = self.doc_mut()?;
+        match keep {
+            None => doc.begin_edit(),
+            Some(keep) => doc.end_edit(keep),
+        }
+        .map_err(js_err)
+    }
+
     /// Form fields as a JSON array string (D28).
     #[wasm_bindgen(js_name = fieldsJson)]
     pub fn fields_json(&self) -> Result<String, JsValue> {
@@ -1073,13 +1105,7 @@ impl RawPdf {
                 )));
             }
         };
-        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
-            js_err(Error::new(
-                ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge or saveAsync",
-            ))
-        })?;
-        doc.set_field(&name, value).map_err(js_err)
+        self.doc_mut()?.set_field(&name, value).map_err(js_err)
     }
 
     /// Add a form field (#137). `kind` is "text", "checkbox", "radio",
@@ -1222,12 +1248,7 @@ impl RawPdf {
         annots: u8,
         subtypes: Vec<String>,
     ) -> Result<String, JsValue> {
-        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
-            js_err(Error::new(
-                ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge or saveAsync",
-            ))
-        })?;
+        let doc = self.doc_mut()?;
         let mut opts = FlattenOptions::default();
         opts.fields = names;
         opts.annotations = match annots {
@@ -1648,12 +1669,7 @@ impl RawPdf {
         }
         a.cloud = cloud;
         a.callout = pts(&callout);
-        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
-            js_err(Error::new(
-                ErrorKind::InvalidArgument,
-                "this Pdf is in use by a pending merge or saveAsync",
-            ))
-        })?;
+        let doc = self.doc_mut()?;
         if update != 0 {
             let id = ObjId {
                 num: update,
@@ -2837,13 +2853,16 @@ impl RawMerge {
 
 impl RawPdf {
     /// The document for an edit; fails while a pending merge holds it.
+    /// Each edit is an undo step of its own (D297).
     fn doc_mut(&mut self) -> Result<&mut Document, JsValue> {
-        Rc::get_mut(&mut self.doc).ok_or_else(|| {
+        let doc = Rc::get_mut(&mut self.doc).ok_or_else(|| {
             js_err(Error::new(
                 ErrorKind::InvalidArgument,
                 "this Pdf is in use by a pending merge or saveAsync",
             ))
-        })
+        })?;
+        doc.checkpoint();
+        Ok(doc)
     }
 }
 

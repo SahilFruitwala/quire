@@ -515,6 +515,7 @@ fn render_cache_survives_between_renders() {
 }
 
 mod extract;
+mod history;
 mod layers;
 mod slice2;
 mod slice3;

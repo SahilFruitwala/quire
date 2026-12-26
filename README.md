@@ -18,6 +18,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Verification | Check signatures: whether the signed bytes are intact, what changed afterwards, and whether the signer chains to a root you supply (revocation isn't checked); in JavaScript with the optional `@sahil_fruitwala/quire-pdf-codecs/signatures`, and in Rust, C and Python |
 | Optimise | Lossless and lossy compression, object streams, incremental or full save, parallel `saveAsync` |
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
+| Undo | Opt-in undo and redo of edits, one step per editing call, with several calls groupable into one |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
 | Extraction | List a document's images and fonts, and extract them as files (`images`, `extractImage`, `fonts`, `extractFont`) |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file; `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |

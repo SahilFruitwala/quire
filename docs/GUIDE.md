@@ -520,6 +520,33 @@ Rects are displayed-page coordinates (top-left origin). Images that can't be dec
 
 Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file.
 
+### Undo and redo
+
+Undo is off until you turn it on. From then on each editing call is one step, and edits made earlier can't be undone.
+
+```js
+pdf.enableUndo();                 // keeps the last 100 steps; { maxSteps } changes that
+pdf.rotate([1], 90);
+pdf.fill({ name: "Ada Lovelace", agree: true });   // one step, however many fields
+pdf.undo();                       // true: the fields are as before
+pdf.redo();                       // true: filled again
+console.log(pdf.undoSteps, pdf.redoSteps);         // 2 0
+
+// Several calls as one step. If the function throws, their edits are reverted.
+pdf.edit(() => {
+  pdf.deletePages([2]);
+  pdf.insertBlankPage(2, { width: 595, height: 842 });
+});
+```
+
+`undo` and `redo` return `false` when there is nothing to do. A new edit forgets the steps that were undone. The function passed to `edit` must be synchronous. An editing call that fails can leave part of its change behind, as it does without undo, and undo removes it too.
+
+A step holds in memory the old values of what it changed, until the step is dropped. A full save writes the document as it is now, never what was undone or replaced. That content stays in memory while its step does, so after a redaction, `pdf.enableUndo({ maxSteps: 0 })` turns undo off and forgets it. Text drawn with an embedded font is the exception: if the font is used again, its subset still has the undone text's glyphs.
+
+`addFont` and `sign` are not steps: a font handle keeps working whatever you undo. Warnings are not undone.
+
+In Rust: `enable_undo`, `checkpoint` (ends a step), `begin_edit` and `end_edit`, `undo` and `redo`. In C the calls start `quire_`; in Python, `edit` is a context manager.
+
 ### Sign
 
 PAdES B-B, or B-T with a timestamp, written as an incremental update so earlier signatures stay valid. `sign()` returns the signed bytes; the `Pdf` is not modified. Quire does no networking and holds no keys: you provide the certificate and a `signer` callback.
