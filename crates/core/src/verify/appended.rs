@@ -113,7 +113,7 @@ fn same_root(dict: &Dict, signed: &Dict) -> bool {
 }
 
 /// Where the last `startxref` says a section is.
-pub(super) fn last_section(data: &[u8]) -> Option<usize> {
+fn last_section(data: &[u8]) -> Option<usize> {
     let at = data
         .windows(STARTXREF.len())
         .rposition(|w| w == STARTXREF)?;
@@ -127,7 +127,7 @@ pub(super) fn last_section(data: &[u8]) -> Option<usize> {
 
 /// White space and comments, as every reader takes them: no NUL or form
 /// feed, which some don't.
-pub(super) fn gap(data: &[u8], mut at: usize) -> usize {
+fn gap(data: &[u8], mut at: usize) -> usize {
     loop {
         match data.get(at) {
             Some(b' ' | b'\t' | b'\r' | b'\n') => at = at.saturating_add(1),

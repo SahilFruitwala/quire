@@ -574,6 +574,8 @@ One report per signed field, in field order; an unsigned file gives `[]`.
 | `other` | anything else: page content and whatever else must stay, a signature field that is unsigned or not intact, a read-only field or push button |
 | `unknown` | not compared: not intact, reading the file or its updates took guesses, the signed bytes read differently with more after them, a reader that repairs files could see other objects, or a limit was reached |
 
+`unknown` means that Quire can't tell, not that something is wrong. A linearized ("fast web view") file that was signed in one go, as Acrobat can, always gets it once anything is added, because viewers read such a file by another route after it grows.
+
 Know the limits:
 - A later signature may add a visible box anywhere on a page, over existing text too, and still counts as `signatures`.
 - A signature that an update removed isn't listed.

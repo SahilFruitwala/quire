@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::appended::{Appended, entry_added, plain_header};
-use super::{appended, charge, reach, settled, walk};
+use super::{charge, reach, settled, walk};
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
 use crate::lexer::{Lexer, is_whitespace};
@@ -270,105 +270,6 @@ fn usable(dict: &Dict, rows: &[u8], len: usize) -> bool {
         })
 }
 
-/// Whether a linearization dictionary, read from `at` to `after`, is where
-/// readers expect it: the first object, and all that comes before the first
-/// section. Some look for that after the first `endobj` of the file, in a
-/// string or a comment too, and some only in its first 1,024 bytes.
-fn linearized_plainly(data: &[u8], scan: &Scan, at: usize, after: usize) -> bool {
-    let word = b"endobj";
-    let head = data.get(..after.min(1024)).unwrap_or_default();
-    let ends = head.windows(word.len()).position(|w| w == word);
-    let lone = data.get(after..appended::gap(data, after));
-    ends.map(|e| e.saturating_add(word.len())) == Some(after)
-        && !head.contains(&0)
-        && lone.is_some_and(|gap| gap.iter().all(|b| is_whitespace(*b)))
-        && scan.headers.iter().all(|h| h.1 >> LOW_BITS >= at as u64)
-}
-
-/// Whether the shortcuts of a linearized file (ISO 32000-2 Annex F) lead to
-/// the pages the page tree has: `/N` pages, the first one `/O`, the others
-/// counted from object 1 by how many objects the hint table gives each. A
-/// reader that takes them doesn't see what pages inherit, so nothing may be.
-fn linearized_alike(doc: &Document, dict: &Dict, budget: &mut u64) -> Result<bool> {
-    let number = |key: &[u8]| dict.get(key).and_then(Object::as_integer);
-    let pages = doc.page_tree()?;
-    let count = i64::try_from(pages.pages.len()).ok();
-    let mut ids = pages.pages.iter().map(|p| p.id);
-    let Some(first) = ids.next() else {
-        return Ok(false);
-    };
-    if !charge(budget, pages.pages.len())
-        || number(b"N") != count
-        || number(b"O") != Some(i64::from(first.num))
-        || !matches!(dict.get(b"P"), None | Some(Object::Integer(0)))
-    {
-        return Ok(false);
-    }
-    let own = [&b"Resources"[..], b"MediaBox"];
-    let inheritable = [&b"Resources"[..], b"MediaBox", b"CropBox", b"Rotate"];
-    let leaves: BTreeSet<ObjId> = pages.pages.iter().map(|p| p.id).collect();
-    for id in &pages.nodes {
-        let Some(node) = doc.get(*id)?.as_dict() else {
-            return Ok(false);
-        };
-        let has = |key: &&[u8]| node.get(key).is_some();
-        let alone = if leaves.contains(id) {
-            own.iter().all(has)
-        } else {
-            !inheritable.iter().any(has)
-        };
-        if !alone {
-            return Ok(false);
-        }
-    }
-    let hint = match dict.get(b"H") {
-        // Two more would say where the tables go on.
-        Some(Object::Array(at)) if at.len() == 2 => at.first().and_then(Object::as_integer),
-        _ => None,
-    };
-    let Some(hint) = hint.and_then(|at| usize::try_from(at).ok()) else {
-        return Ok(false);
-    };
-    let mut diag = Diagnostics::new(false, 1);
-    let mut length = |r: ObjId| doc.get(r).ok().and_then(Object::as_integer);
-    let found = Parser::new(doc.data(), doc.limits(), &mut diag).parse_indirect(hint, &mut length);
-    let Ok((id, stream)) = found else {
-        return Ok(false);
-    };
-    let Object::Stream(stream) = doc.decrypted(id, stream) else {
-        return Ok(false);
-    };
-    let Some(table) = unpacked(doc, &stream, budget)? else {
-        return Ok(false);
-    };
-    // The least number of objects a page has, and the bits of what each has
-    // more, which follow a header of 36 bytes.
-    let Some(&[a, b, c, d, _, _, _, _, e, f]) = table.first_chunk::<10>() else {
-        return Ok(false);
-    };
-    let least = u64::from(u32::from_be_bytes([a, b, c, d]));
-    let width = u16::from_be_bytes([e, f]);
-    if width > 32 {
-        return Ok(false);
-    }
-    let bits = table.iter().skip(36);
-    let mut bits = bits.flat_map(|b| (0..8).rev().map(move |i| u64::from(b >> i & 1)));
-    let mut objects = || {
-        let mut more = 0u64;
-        for _ in 0..width {
-            more = more << 1 | bits.next()?;
-        }
-        least.checked_add(more)
-    };
-    objects();
-    let mut num = 1u64;
-    Ok(ids.all(|id| {
-        let same = u64::from(id.num) == num;
-        num = objects().map_or(u64::MAX, |n| num.saturating_add(n));
-        same
-    }))
-}
-
 /// Whether the trailers, catalogs and object streams a scan finds in the
 /// signed bytes, listed or not, name what the table does for the numbers in
 /// `referred`.
@@ -433,22 +334,15 @@ fn signed_containers(
         }
         let Some(dict) = obj.as_dict() else { continue };
         // Given the length of the whole file, readers start from the section
-        // after such a dictionary, not the last one.
+        // after such a dictionary, not the last one, and find pages by its
+        // hint tables. Once the file grows they don't.
         if dict.get(b"Linearized").is_some() {
             let whole = end.saturating_sub(new.xref().header_offset);
-            let stated = match dict.get(b"L") {
-                Some(Object::Integer(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
-                _ => usize::MAX,
+            let shorter = match dict.get(b"L") {
+                Some(Object::Integer(n)) => usize::try_from(*n).is_ok_and(|n| n < whole),
+                _ => false,
             };
-            let first = Some(appended::gap(data, after));
-            let same = stated < whole
-                || (whole == end
-                    && stated == end
-                    && appended::last_section(old.data()) == first
-                    && matches!(obj, Object::Dict(_))
-                    && linearized_plainly(data, scan, at, after)
-                    && linearized_alike(old, dict, budget)?);
-            if !same || !diag.counts().is_empty() {
+            if !shorter || !diag.counts().is_empty() {
                 return Ok(false);
             }
         }
@@ -684,68 +578,4 @@ pub(super) fn same_objects(
                 && sections.iter().any(|s| s.trailer.is_none() && s.at == at)
         }),
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::document::OpenOptions;
-    use crate::object::Name;
-
-    /// The shortcuts of a linearized file have to lead to its own pages.
-    #[test]
-    fn linearization_that_leads_elsewhere() {
-        let pdf = include_bytes!("../../../../tests/corpus/generated/linearized.pdf");
-        let alike = |pdf: &[u8], key: &str, value: i64| {
-            let doc = Document::open(pdf.to_vec(), OpenOptions::default()).unwrap();
-            let mut diag = Diagnostics::new(false, 1);
-            let mut parser = Parser::new(pdf, doc.limits(), &mut diag);
-            let at = pdf.windows(5).position(|w| w == b"6 0 o").unwrap();
-            let (_, obj) = parser.parse_indirect(at, &mut |_| None).unwrap();
-            let mut dict = obj.as_dict().unwrap().clone();
-            dict.insert(Name::from(key), Object::Integer(value));
-            linearized_alike(&doc, &dict, &mut 1000).unwrap()
-        };
-        assert!(alike(pdf, "N", 3));
-        let mut split = pdf.to_vec();
-        let at = split.windows(11).position(|w| w == b"[ 570 130 ]");
-        split[at.unwrap()..][..11].copy_from_slice(b"[570 9 9 9]");
-        assert!(!alike(&split, "N", 3));
-        for (key, value) in [("N", 2), ("O", 10), ("P", 1), ("H", 570)] {
-            assert!(!alike(pdf, key, value), "/{key} {value}");
-        }
-        // A page that inherits.
-        let mut heir = pdf.to_vec();
-        let at = heir.windows(9).position(|w| w == b"/MediaBox");
-        heir[at.unwrap() + 1] = b'm';
-        assert!(!alike(&heir, "N", 3));
-        // The least number of objects a page has.
-        let mut other = pdf.to_vec();
-        let table = other.windows(7).rposition(|w| w == b"stream\n");
-        let hint = other[570..].windows(7).position(|w| w == b"stream\n");
-        assert!(table > hint);
-        other[570 + hint.unwrap() + 7 + 3] += 1;
-        assert!(!alike(&other, "N", 3));
-    }
-
-    /// Some readers take the bytes after the first `endobj` for the section.
-    #[test]
-    fn linearization_that_readers_look_for_elsewhere() {
-        let plainly = |before: &str, dict: &str, gap: &str| {
-            let start = format!("%PDF-1.7\n{before}");
-            let object = format!("6 0 obj\n<< /Linearized 1 {dict}>>\nendobj");
-            let pdf = format!("{start}{object}{gap}xref");
-            let scan = Scan::new(pdf.as_bytes(), 100).unwrap();
-            let after = start.len() + object.len();
-            linearized_plainly(pdf.as_bytes(), &scan, start.len(), after)
-        };
-        assert!(plainly("%\u{e2}\n", "", "\n  \n"));
-        assert!(!plainly("%endobj xref\n", "", "\n"));
-        assert!(!plainly("", "/X (endobj xref) ", "\n"));
-        assert!(!plainly("", "%endobj\n", "\n"));
-        assert!(!plainly("", "/X (\0) ", "\n"));
-        assert!(!plainly("", "", "\n% xref\n"));
-        assert!(!plainly("5 0 obj null endobj\n", "", "\n"));
-        assert!(!plainly(&format!("%{}\n", "x".repeat(1024)), "", "\n"));
-    }
 }
