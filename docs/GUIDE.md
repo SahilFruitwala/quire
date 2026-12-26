@@ -135,7 +135,7 @@ The source is a URL, or `{ size, read(start, end, signal) }` for anything else t
 
 **What can be read early.** Only `pageCount`, `pageInfo`, `renderPage`, `renderPageImage`, `pageText`, `textPage` and `loadMissingFonts`, with the same results as `Pdf.open` on the whole file. For everything else, `await download.document()`: it fetches what is left and resolves to an ordinary `Pdf`, the same promise every time. That `Pdf` is yours to free. The page methods read from it afterwards, so they throw `freed` once you have freed it; `download.free()` does not free it.
 
-Until the whole file is here, pages are counted as the file itself states. A damaged file therefore shows once it has all arrived and been repaired, as do CBZ, CBT and image files.
+Until the whole file is here, pages are counted as the file itself states. A damaged file usually shows only once it has all arrived and been repaired, and can then have other pages than it stated. CBZ, CBT and image files always wait for the end.
 
 A request that fails rejects the reads waiting for it with code `download`, and the next call tries again. A stream that fails, when there are no ranges, fails every later call. In Rust, the same engine support is `Document::open_partial`, with `supply`, `prepare_page` and `take_missing`.
 
