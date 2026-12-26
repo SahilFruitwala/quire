@@ -1135,7 +1135,12 @@ impl Run<'_> {
         let (mut later, mut ltv_only) = (ChangeKind::None, true);
         // Latest first: the budget then runs out on the earlier ones alone.
         for end in ends.into_iter().rev() {
-            let mut changes = self.compare(end, intact)?;
+            // Nothing would make an earlier one's better than unknown.
+            let mut changes = if later == ChangeKind::Unknown {
+                Changes::of(later)
+            } else {
+                self.compare(end, intact)?
+            };
             later = later.max(changes.kind);
             ltv_only &= changes.ltv_only;
             (changes.kind, changes.ltv_only) = (later, ltv_only);

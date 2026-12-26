@@ -289,7 +289,8 @@ fn linearized_alike(doc: &Document, dict: &Dict, budget: &mut u64) -> Result<boo
         return Ok(false);
     }
     let hint = match dict.get(b"H") {
-        Some(Object::Array(at)) => at.first().and_then(Object::as_integer),
+        // Two more would say where the tables go on.
+        Some(Object::Array(at)) if at.len() == 2 => at.first().and_then(Object::as_integer),
         _ => None,
     };
     let Some(hint) = hint.and_then(|at| usize::try_from(at).ok()) else {
@@ -490,7 +491,7 @@ pub(super) fn same_objects(
     if !ends_well(data)
         || scan.magic.is_some_and(|at| at >= end)
         || scan.trailers.iter().any(stray)
-        || !charge(budget, scan.headers.len() / 16)
+        || !charge(budget, scan.headers.len())
         // Taken for a free entry: see `usable`.
         || old.warning_counts().contains_key(&WarningCode::BadXrefEntry)
     {
@@ -671,6 +672,10 @@ mod tests {
             linearized_alike(&doc, &dict, &mut 1000).unwrap()
         };
         assert!(alike(pdf, "N", 3));
+        let mut split = pdf.to_vec();
+        let at = split.windows(11).position(|w| w == b"[ 570 130 ]");
+        split[at.unwrap()..][..11].copy_from_slice(b"[570 9 9 9]");
+        assert!(!alike(&split, "N", 3));
         for (key, value) in [("N", 2), ("O", 10), ("P", 1), ("H", 570)] {
             assert!(!alike(pdf, key, value), "/{key} {value}");
         }
