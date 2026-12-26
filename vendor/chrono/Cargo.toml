@@ -1,0 +1,13 @@
+[package]
+name = "chrono"
+description = "The one call rxing makes to chrono, so that chrono itself isn't needed (D298)"
+version = "0.4.46"
+edition = "2024"
+license = "LicenseRef-Quire-Attribution"
+publish = false
+
+# The features rxing asks for.
+[features]
+clock = []
+std = []
+oldtime = []

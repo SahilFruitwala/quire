@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/signatures", "crates/ffi", "crates/cli"]
+members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/signatures", "crates/barcodes", "crates/ffi", "crates/cli"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "1.56.0"
+version = "1.57.0"
 edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Quire-Attribution"
@@ -17,6 +17,12 @@ quire-pdf = { path = "crates/core", default-features = false }
 # zune-jpeg 0.5.15 with scaled decoding added (D90); see vendor/zune-jpeg/QUIRE.md.
 [patch.crates-io]
 zune-jpeg = { path = "vendor/zune-jpeg" }
+# A stub: rxing needs only a clock from it, and chrono is unmaintained (D298).
+chrono = { path = "vendor/chrono" }
+
+# Unoptimized, encoding a long barcode takes minutes in the tests.
+[profile.dev.package.rxing]
+opt-level = 2
 
 [profile.wasm-release]
 inherits = "release"

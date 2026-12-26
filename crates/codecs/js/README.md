@@ -1,6 +1,6 @@
 # @sahil_fruitwala/quire-pdf-codecs
 
-Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, and [signature verification](#verify-signatures). They are separate WASM modules so the main package stays small.
+Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, [signature verification](#verify-signatures), and [barcodes](#barcodes). They are separate WASM modules so the main package stays small.
 
 You need this when:
 
@@ -88,6 +88,27 @@ for (const r of reports) console.log(r.field, r.integrity.status, r.laterChanges
 In browsers, `loadSignatures(url)` takes where to fetch `quire_signatures_bg.wasm` from if it isn't next to the module (`@sahil_fruitwala/quire-pdf-codecs/quire_signatures_bg.wasm`). It doesn't need the main package.
 
 An intact signature is not a trusted one, and revocation is never checked: read [Verify signatures](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#verify-signatures) before acting on a report.
+
+## Barcodes
+
+Making and reading barcodes is in a separate WASM file too, loaded only by `./barcodes`:
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { Pdf, Drawing } from "@sahil_fruitwala/quire-pdf";
+import { loadBarcodes } from "@sahil_fruitwala/quire-pdf-codecs/barcodes";
+
+const { createBarcode, readPageBarcodes } = await loadBarcodes();
+using pdf = Pdf.open(await readFile("label.pdf"));
+const code = createBarcode("qrcode", "https://example.com");
+pdf.draw(0, code.drawOn(new Drawing(), [40, 40, 140, 140])); // points, from the top left
+for (const b of readPageBarcodes(pdf, 0)) console.log(b.kind, b.text, b.rect);
+await writeFile("out.pdf", pdf.save());
+```
+
+In browsers, `loadBarcodes(url)` takes where to fetch `quire_barcodes_bg.wasm` from if it isn't next to the module (`@sahil_fruitwala/quire-pdf-codecs/quire_barcodes_bg.wasm`). Only `drawOn` and `readPageBarcodes` need the main package: `readBarcodes({ data, width, height })` reads a gray image, one byte per pixel.
+
+`databar`, `databarexpanded`, `maxicode`, `microqrcode` and `rmqrcode` are read but not made. No background is painted, so draw on a light part of the page.
 
 ## Limits
 

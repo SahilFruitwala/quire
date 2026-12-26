@@ -50,8 +50,8 @@ from pdfjs-dist 6.5.438 and written in Rust
   Copyright 2024 Mozilla Foundation
   License: Apache-2.0 (full text below)
 
-wasm-bindgen 0.2.130, wasm-bindgen-shared (crates/wasm, crates/codecs and
-crates/signatures), with unicode-ident 1.0
+wasm-bindgen 0.2.130, wasm-bindgen-shared (crates/wasm, crates/codecs,
+crates/signatures and crates/barcodes), with unicode-ident 1.0
 ((MIT OR Apache-2.0) AND Unicode-3.0; Unicode identifier tables)
   https://github.com/wasm-bindgen/wasm-bindgen
   License: MIT OR Apache-2.0
@@ -147,6 +147,16 @@ unicode-bidi 0.3.18 (crates/core behind the `shaping` feature, as harfrust;
 the Unicode Bidirectional Algorithm, D273), built with its own data tables
   https://github.com/servo/unicode-bidi
   License: MIT OR Apache-2.0
+
+rxing 0.9.4 (crates/core behind the `barcodes` feature: native builds and the
+optional barcodes module crates/barcodes, shipped in
+@sahil_fruitwala/quire-pdf-codecs; making and reading barcodes, D298), a Rust
+port of ZXing with parts of zxing-cpp (both Apache-2.0), with its dependencies,
+listed with their licences in THIRD_PARTY_LICENSES
+  https://github.com/rxing-core/rxing
+  https://github.com/zxing/zxing
+  https://github.com/zxing-cpp/zxing-cpp
+  License: Apache-2.0 (full text below)
 
 regex 1.13 (crates/core behind the `tables` and `pattern-search` features:
 native builds only; tables, Markdown and pattern search, D296), with its

@@ -274,7 +274,7 @@ pub unsafe extern "C" fn quire_drawing_free(drawing: *mut QuireDrawing) {
 
 /// # Safety
 /// `drawing` is a live `QuireDrawing` handle.
-unsafe fn drawing_mut<'a>(drawing: *mut QuireDrawing) -> Result<&'a mut Drawing> {
+pub(crate) unsafe fn drawing_mut<'a>(drawing: *mut QuireDrawing) -> Result<&'a mut Drawing> {
     // SAFETY: per the caller's contract.
     unsafe { drawing.as_mut() }
         .map(|d| &mut d.0)

@@ -141,6 +141,19 @@ for r in quire.verify_signatures(Path("signed.pdf").read_bytes(),
 
 The reports have the keys of the JavaScript API; times are aware `datetime`s and `signer["certificate"]` is bytes. `at=` (a `datetime` with a time zone, default now) is when certificates must be valid. There is no single "valid" answer: an intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked. See [Verify signatures](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#verify-signatures) for the limits.
 
+### Barcodes
+
+```python
+d = quire.Drawing().barcode("qrcode", "https://example.com", [72, 72, 172, 172])
+doc.draw(1, d)
+doc.barcodes(1)                      # [{"kind": "qrcode", "text": ..., "rect": [...]}]
+
+quire.barcode("ean13", "400638133393")   # {"width", "height", "modules", ...}
+quire.read_barcodes(gray, width, height) # gray pixels, one byte each
+```
+
+`rect` is `[x0, y0, x1, y1]` in points from the page's top left (pixels for `read_barcodes`). Kinds that can be made: `qrcode`, `datamatrix`, `aztec`, `pdf417`, `code128`, `code93`, `code39`, `codabar`, `itf`, `ean13`, `ean8`, `upca`, `upce`. Reading also finds `databar`, `databarexpanded`, `maxicode`, `microqrcode` and `rmqrcode`.
+
 ### Passwords
 
 ```python

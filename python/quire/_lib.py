@@ -473,6 +473,23 @@ class VerifyOptions(Structure):
     ]
 
 
+class BarcodeOptions(Structure):
+    _fields_ = [("struct_size", c_size_t), ("correction", c_int32), ("quiet_zone", c_int32)]
+
+
+class BarcodeReadOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("dpi", c_double),
+        ("kinds", POINTER(c_char_p)),
+        ("kind_count", c_size_t),
+        ("max", c_size_t),
+    ]
+
+
+BARCODE_CORRECTIONS = {"low": 0, "medium": 1, "quartile": 2, "high": 3}
+
+
 class ExtractImageOptions(Structure):
     _fields_ = [("struct_size", c_size_t), ("png", c_bool), ("max_bytes", c_size_t)]
 
@@ -659,6 +676,19 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_signature_free": (None, [PreparedSigPtr]),
     "quire_verify_options_init": (None, [POINTER(VerifyOptions)]),
     "quire_verify_signatures_json": (Status, [c_void_p, c_size_t, POINTER(VerifyOptions), POINTER(Buffer)]),
+    # Barcodes
+    "quire_barcode_options_init": (None, [POINTER(BarcodeOptions)]),
+    "quire_barcode_read_options_init": (None, [POINTER(BarcodeReadOptions)]),
+    "quire_drawing_barcode": (
+        Status,
+        [DrawingPtr, c_char_p, c_char_p, POINTER(c_double * 4), POINTER(BarcodeOptions)],
+    ),
+    "quire_barcode_json": (Status, [c_char_p, c_char_p, POINTER(BarcodeOptions), POINTER(Buffer)]),
+    "quire_page_barcodes_json": (Status, [Doc, c_uint32, POINTER(BarcodeReadOptions), POINTER(Buffer)]),
+    "quire_read_barcodes_json": (
+        Status,
+        [c_void_p, c_uint32, c_uint32, POINTER(BarcodeReadOptions), POINTER(Buffer)],
+    ),
     # Slice 4c: low-level object API (D143)
     "quire_object_wire": (Status, [Doc, c_uint32, c_uint32, POINTER(Buffer)]),
     "quire_trailer_wire": (Status, [Doc, POINTER(Buffer)]),
@@ -742,6 +772,8 @@ def _load() -> ctypes.CDLL:
         (DrawTextOptions, lib.quire_draw_text_options_init),
         (SignOptions, lib.quire_sign_options_init),
         (VerifyOptions, lib.quire_verify_options_init),
+        (BarcodeOptions, lib.quire_barcode_options_init),
+        (BarcodeReadOptions, lib.quire_barcode_read_options_init),
         (ExtractImageOptions, lib.quire_extract_image_options_init),
         (TableOptions, lib.quire_table_options_init),
         (MarkdownOptions, lib.quire_markdown_options_init),

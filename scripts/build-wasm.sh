@@ -111,3 +111,17 @@ cp crates/signatures/js/*.js crates/signatures/js/*.d.ts crates/codecs/pkg/
 size=$(wc -c < crates/codecs/pkg/quire_signatures_bg.wasm | tr -d ' ')
 echo "quire_signatures_bg.wasm: $size bytes"
 if [ "$size" -gt 750000 ]; then echo "signatures WASM exceeds its 750,000-byte budget (D279)" >&2; exit 1; fi
+
+# The optional barcode module (D298), into crates/codecs/pkg too. Built for
+# speed, not as signatures are: reading is 1.7 times as fast as at opt-level
+# "s", for 45 KB more compressed.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128$REMAP" \
+  cargo build -p quire-barcodes-wasm --profile wasm-release --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_barcodes \
+  target/wasm32-unknown-unknown/wasm-release/quire_barcodes_wasm.wasm
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+  crates/codecs/pkg/quire_barcodes_bg.wasm -o crates/codecs/pkg/quire_barcodes_bg.wasm
+cp crates/barcodes/js/*.js crates/barcodes/js/*.d.ts crates/codecs/pkg/
+size=$(wc -c < crates/codecs/pkg/quire_barcodes_bg.wasm | tr -d ' ')
+echo "quire_barcodes_bg.wasm: $size bytes"
+if [ "$size" -gt 1450000 ]; then echo "barcodes WASM exceeds its 1,450,000-byte budget (D298)" >&2; exit 1; fi
