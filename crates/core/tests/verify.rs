@@ -3585,19 +3585,40 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
     // A number nothing refers to was deleted, for all a reader can tell.
     assert_eq!(spaced(&signed(&[(150, "(151 0 obj)")])), ChangeKind::None);
 
-    // An attached PDF has headers of its own, which change nothing.
+    // Those of an attached PDF count: a scan doesn't tell them apart.
     let inner = "%PDF-1.7\n4 0 obj\nnull\nendobj\n%%EOF";
-    for (kind, expected) in [
-        ("/Type /EmbeddedFile ", ChangeKind::None),
-        ("", ChangeKind::Unknown),
+    // Object streams, trailers and catalogs show a scan more than a header.
+    let member = "4 0 null";
+    let of = |kind: &str, data: &str| {
+        format!(
+            "<< {kind} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let hidden = |object: &str| object.replace("<<", "null\nendobj\n152 0 obj\n<<");
+    for (body, kind) in [
+        (of("/Type /EmbeddedFile", inner), ChangeKind::Unknown),
+        (of("/Type /EmbeddedFile", "%PDF-1.7\n"), ChangeKind::None),
+        (
+            of("/Type /ObjStm /N 1 /First 4", member),
+            ChangeKind::Unknown,
+        ),
+        (
+            hidden(&of("/Type /Obj#53tm /N 1 /First 4", member)),
+            ChangeKind::Unknown,
+        ),
+        (
+            of("/Type /ObjStm /N 1 /First 6", "151 0 null"),
+            ChangeKind::None,
+        ),
+        ("(trailer << /Root 9 0 R >>)".into(), ChangeKind::Unknown),
+        ("(trailer << /Root 1 0 R >>)".into(), ChangeKind::None),
+        (hidden("<< /Type /Catalog >>"), ChangeKind::Unknown),
+        (hidden("<< /Type /XRef /Root 9 0 R >>"), ChangeKind::Unknown),
     ] {
-        let file = format!(
-            "<< {kind}/Length {} >>\nstream\n{inner}\nendstream",
-            inner.len()
-        );
-        let names = format!("<< {CATALOG} /AF [150 0 R] >>");
-        let pdf = signed(&[(1, &names), (150, &file)]);
-        assert_eq!(spaced(&pdf), expected, "{kind}");
+        let pdf = signed(&[(150, &body)]);
+        assert_eq!(after(&pdf), ChangeKind::None);
+        assert_eq!(spaced(&pdf), kind, "{body}");
     }
 }
 
@@ -3608,6 +3629,9 @@ fn an_appended_object_stream_holds_nothing_unlisted() {
     let filled = body_of(&pdf, 6).replace("(Alice)", "(Bob)");
     let listed = append_compressed(&pdf, 6, &filled);
     assert_eq!(after(&listed), ChangeKind::FormFilling);
+    // An entry of a type that doesn't exist makes some readers scan.
+    let strange = replace(&listed, &[2, 0, 0, 0, 197, 0, 0], &[3, 0, 0, 0, 197, 0, 0]);
+    assert_eq!(after(&strange), ChangeKind::Unknown);
     // The same, with a page dictionary the table doesn't list.
     let at = find(&listed, b"/N 1 /First 4 /Length ").unwrap();
     let data = format!("6 0 3 {} {filled}<< >>", filled.len());

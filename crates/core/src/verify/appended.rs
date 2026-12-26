@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::reach::refs;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
+use crate::filters;
 use crate::lexer::{Lexer, Token, is_whitespace};
 use crate::limits::Limits;
 use crate::object::{Dict, ObjId, Object, StreamData};
@@ -251,7 +252,9 @@ fn table(p: &mut Plain<'_>) -> Option<Vec<(u64, u64)>> {
         p.space()?;
         // PDF.js takes a subsection that starts at 1 with a free entry to
         // start at 0.
-        if first == 1 && count > 0 && p.rest().get(17) == Some(&b'f') {
+        // Object 0 is free, and some give up on a table that says otherwise.
+        let kind = p.rest().get(17).filter(|_| count > 0);
+        if matches!((first, kind), (1, Some(b'f')) | (0, Some(b'n'))) {
             return None;
         }
         for _ in 0..count {
@@ -296,9 +299,30 @@ fn stream_dict(
             .0
             .iter()
             .map(|[first, count]| Some((number(first)?, number(count)?)))
-            .collect::<Option<_>>()?,
+            .collect::<Option<Vec<_>>>()?,
         Some(_) => return None,
     };
+    // Every entry is of a type there is, and there are as many as said, or
+    // some readers give up on the table.
+    let StreamData::Raw { offset, len } = stream.data else {
+        return None;
+    };
+    let raw = p.0.get(offset..offset.checked_add(len)?)?;
+    let rows = filters::decode(raw, &dict, limits.max_stream_decoded, offset, diag).ok()?;
+    let row = widths.iter().sum::<i64>();
+    let rows = rows.chunks(usize::try_from(row).ok()?);
+    let count = ranges.iter().try_fold(0u64, |n, r| n.checked_add(r.1))?;
+    let typed = widths.first() == Some(&1);
+    let zero = ranges.first().is_some_and(|r| r.0 == 0 && r.1 > 0);
+    if rows.len() as u64 != count
+        || !diag.counts().is_empty()
+        || rows
+            .clone()
+            .any(|r| r.len() as i64 != row || (typed && r.first() > Some(&2)))
+        || (zero && !(typed && rows.clone().next().is_some_and(|r| r.first() == Some(&0))))
+    {
+        return None;
+    }
     Some((dict, ranges))
 }
 

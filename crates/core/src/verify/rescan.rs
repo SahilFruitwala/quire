@@ -14,6 +14,7 @@ use crate::error::{Diagnostics, Result};
 use crate::lexer::{Lexer, is_whitespace};
 use crate::object::{Dict, ObjId, Object, StreamData};
 use crate::objstm::{self, ObjStmEntry};
+use crate::parser::Parser;
 use crate::xref::XrefEntry;
 
 /// Headers and `trailer`s that may be half read at once.
@@ -121,34 +122,22 @@ impl Scan {
         Some(out)
     }
 
-    /// The headers of `num`, passing over those in `skip`, which is sorted:
-    /// where each starts, its generation and whether it is plain.
-    fn of<'a>(
-        &'a self,
-        num: u32,
-        skip: &'a [(u64, u64)],
-    ) -> impl DoubleEndedIterator<Item = (usize, u64, bool)> + 'a {
+    /// The headers of `num`: where each starts, its generation and whether it
+    /// is plain.
+    fn of(&self, num: u32) -> impl DoubleEndedIterator<Item = (usize, u64, bool)> + '_ {
         let num = u64::from(num);
         let from = self.headers.partition_point(|h| h.0 < num);
         let to = self.headers.partition_point(|h| h.0 <= num);
-        let skipped = |at: u64| {
-            let after = skip.partition_point(|s| s.0 <= at);
-            let range = after.checked_sub(1).and_then(|i| skip.get(i));
-            range.is_some_and(|s| at < s.1)
-        };
         let found = self.headers.get(from..to).unwrap_or_default().iter();
-        found
-            .map(|h| h.1)
-            .filter(move |&start| !skipped(start >> LOW_BITS))
-            .map(|start| {
-                let at = (start >> LOW_BITS) as usize;
-                (at, start & (PLAIN - 1), start & PLAIN != 0)
-            })
+        found.map(|&(_, start)| {
+            let at = (start >> LOW_BITS) as usize;
+            (at, start & (PLAIN - 1), start & PLAIN != 0)
+        })
     }
 
     /// Where the last header of `num` starts.
-    fn last(&self, num: u32, skip: &[(u64, u64)]) -> Option<usize> {
-        self.of(num, skip).next_back().map(|h| h.0)
+    fn last(&self, num: u32) -> Option<usize> {
+        self.of(num).next_back().map(|h| h.0)
     }
 
     fn has(&self, num: u32, at: usize) -> bool {
@@ -184,6 +173,95 @@ fn plain_members(decoded: &[u8], dict: &Dict, members: &[ObjStmEntry]) -> bool {
         h.iter()
             .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     }) && members.is_sorted_by(|a, b| a.offset < b.offset)
+}
+
+/// Whether the trailers, catalogs and object streams a scan finds in the
+/// signed bytes, listed or not, name what the table does for the numbers in
+/// `referred`.
+fn signed_containers(
+    scan: &Scan,
+    old: &Document,
+    new: &Document,
+    end: usize,
+    referred: &BTreeSet<u32>,
+    budget: &mut u64,
+) -> Result<bool> {
+    let data = new.data();
+    let root = old.trailer().get(b"Root");
+    let other_root = |d: &Dict| d.get(b"Root").is_some_and(|r| Some(r) != root);
+    // Bytes parsed, stream data aside: headers may lie in one another.
+    let mut read = 0usize;
+    for &at in scan.trailers.iter().filter(|at| **at < end) {
+        let mut diag = Diagnostics::new(false, 1);
+        let mut parser = Parser::new(data, new.limits(), &mut diag);
+        parser.set_pos(at.saturating_add(7));
+        let found = parser.parse_object();
+        read = read.saturating_add(parser.pos().saturating_sub(at));
+        if read > data.len().saturating_mul(2)
+            || matches!(&found, Ok(o) if o.as_dict().is_some_and(other_root))
+        {
+            return Ok(false);
+        }
+    }
+    for &(_, start) in &scan.headers {
+        let at = (start >> LOW_BITS) as usize;
+        if at >= end {
+            continue;
+        }
+        let mut diag = Diagnostics::new(false, 1);
+        let mut length = |r: ObjId| old.get(r).ok().and_then(Object::as_integer);
+        let mut parser = Parser::new(data, new.limits(), &mut diag);
+        let found = parser.parse_indirect(at, &mut length);
+        let mut size = parser.pos().saturating_sub(at);
+        if let Ok((_, Object::Stream(s))) = &found
+            && let StreamData::Raw { len, .. } = s.data
+        {
+            size = size.saturating_sub(len);
+        }
+        read = read.saturating_add(size);
+        if read > data.len().saturating_mul(2) {
+            return Ok(false);
+        }
+        let Ok((id, obj)) = found else { continue };
+        let Some(dict) = obj.as_dict() else { continue };
+        match dict.get(b"Type").and_then(Object::as_name) {
+            Some(b"XRef") if other_root(dict) => return Ok(false),
+            Some(b"Catalog") if Some(&Object::Ref(id)) != root => return Ok(false),
+            Some(b"ObjStm") => {}
+            _ => continue,
+        }
+        let Object::Stream(s) = new.decrypted(id, obj) else {
+            return Ok(false);
+        };
+        let mut diag = Diagnostics::new(false, 1);
+        let members = new
+            .decoded(&s)
+            .and_then(|decoded| objstm::read_header(&decoded, &s.dict, &mut diag));
+        let Ok(members) = members else {
+            return Ok(false);
+        };
+        if !charge(budget, members.len()) {
+            return Ok(false);
+        }
+        // A later copy than the listed one would win.
+        let earlier = |offset: usize| offset < at;
+        let hides = members.iter().any(|m| {
+            referred.contains(&m.num)
+                && match new.xref().get(m.num) {
+                    Some(XrefEntry::InUse { offset, .. }) => earlier(offset),
+                    Some(XrefEntry::Compressed { stream, .. }) if stream != id.num => {
+                        matches!(new.xref().get(stream),
+                            Some(XrefEntry::InUse { offset, .. }) if earlier(offset))
+                    }
+                    Some(XrefEntry::Compressed { .. }) => false,
+                    _ => true,
+                }
+        });
+        if hides {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether a reader that rebuilds `new` sees the objects its table lists,
@@ -232,24 +310,9 @@ pub(super) fn same_objects(
     for (_, value) in old.trailer().iter().chain(new.trailer().iter()) {
         refer(value);
     }
-    // A PDF attached uncompressed (or in stored deflate blocks, as iText
-    // writes them) has headers of its own that a rebuilding reader takes,
-    // before any update as after it.
-    let mut attached = Vec::new();
     for id in old.object_ids() {
-        let obj = old.get(id)?;
-        refer(obj);
-        if let Object::Stream(s) = obj
-            && s.dict.get(b"Type").and_then(Object::as_name) == Some(b"EmbeddedFile")
-            && let StreamData::Raw { offset, len } = s.data
-            && let Ok(raw) = old.raw(s)
-            // Past the zlib and stored block headers.
-            && raw.windows(5).take(12).any(|w| w == b"%PDF-")
-        {
-            attached.push((offset as u64, offset.saturating_add(len) as u64));
-        }
+        refer(old.get(id)?);
     }
-    attached.sort_unstable();
     let shift = new.xref().header_offset;
     // Some writers point at the line end before an object. Appended entries
     // were held to the first digit above. With junk before `%PDF-`, offsets
@@ -320,10 +383,13 @@ pub(super) fn same_objects(
             }
         }
     }
+    if !signed_containers(scan, old, new, end, &referred, budget)? {
+        return Ok(false);
+    }
     // Some readers take the first or the highest generation, not the last
     // header, so appended ones all have the listed object's.
     let appended_generation = |num: u32, generation: u16| {
-        let tail = scan.of(num, &attached).rev();
+        let tail = scan.of(num).rev();
         let mut tail = tail.take_while(|h| h.0 >= end);
         tail.all(|h| h.1 == u64::from(generation))
     };
@@ -331,13 +397,13 @@ pub(super) fn same_objects(
     // and the last plain one if there is one, are where the table says. Kept
     // by number: many objects share a stream, and a number many headers.
     let found = |num: u32| {
-        let Some(last) = scan.of(num, &attached).next_back() else {
+        let Some(last) = scan.of(num).next_back() else {
             return true;
         };
         let Some(XrefEntry::InUse { offset, generation }) = new.xref().get(num) else {
             return false;
         };
-        let plain = scan.of(num, &attached).rfind(|h| h.2).unwrap_or(last);
+        let plain = scan.of(num).rfind(|h| h.2).unwrap_or(last);
         u64::from(generation) == last.1
             && listed_at(num, offset, last.0)
             && listed_at(num, offset, plain.0)
@@ -352,13 +418,13 @@ pub(super) fn same_objects(
         Some(XrefEntry::Compressed { stream, .. }) => {
             direct(stream)
                 && appended_generation(num, 0)
-                && scan.last(num, &attached).is_none_or(|at| {
-                    at < end && scan.last(stream, &attached).is_some_and(|s| at < s)
-                })
+                && scan
+                    .last(num)
+                    .is_none_or(|at| at < end && scan.last(stream).is_some_and(|s| at < s))
         }
         Some(XrefEntry::InUse { .. }) => direct(num),
         // A cross-reference stream need not list itself.
-        _ => scan.last(num, &attached).is_none_or(|at| {
+        _ => scan.last(num).is_none_or(|at| {
             at >= end
                 && !referred.contains(&num)
                 && sections.iter().any(|s| s.trailer.is_none() && s.at == at)
