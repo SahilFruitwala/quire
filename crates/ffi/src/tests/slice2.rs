@@ -686,3 +686,68 @@ fn render_jpeg() {
     }
     free(doc);
 }
+
+#[test]
+fn search_with_patterns_and_accents() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let mut o = QuireSearchOptions::default();
+    o.struct_size = 0;
+    // SAFETY: a valid struct to fill.
+    unsafe { quire_search_options_init(&raw mut o) };
+    assert_eq!(o.struct_size, size_of::<QuireSearchOptions>());
+    assert!(!o.pattern && !o.case_sensitive && !o.ignore_accents && !o.multi_line);
+
+    let find = |query: &CStr, page: u32, o: &QuireSearchOptions| {
+        // SAFETY: live handle, a query, options and out pointer.
+        string(|b| unsafe { quire_search_with(doc, query.as_ptr(), page, o, b) })
+    };
+    // With the defaults, or none, it is `quire_search`.
+    // SAFETY: as above.
+    let plain = string(|b| unsafe { quire_search(doc, c"PAGE".as_ptr(), 0, false, b) });
+    assert_eq!(find(c"PAGE", 0, &o), plain);
+    // SAFETY: as above, with NULL options.
+    let null = string(|b| unsafe { quire_search_with(doc, c"PAGE".as_ptr(), 0, ptr::null(), b) });
+    assert_eq!(null, plain);
+    o.ignore_accents = true;
+    assert_eq!(find(c"P\u{c1}GE", 0, &o), plain);
+    o.case_sensitive = true;
+    assert_eq!(find(c"P\u{c1}GE", 0, &o), "[]");
+
+    // A pattern ignores case too, unless asked not to.
+    let mut o = QuireSearchOptions::default();
+    o.pattern = true;
+    let all = find(cr"PAGE \d", 0, &o);
+    assert_eq!(all.matches("\"page\":").count(), 3, "{all}");
+    let one = find(cr"page\s3", 3, &o);
+    // SAFETY: as above.
+    let want = string(|b| unsafe { quire_search(doc, c"page 3".as_ptr(), 3, false, b) });
+    assert_eq!(one, want);
+    o.case_sensitive = true;
+    assert_eq!(find(cr"PAGE \d", 0, &o), "[]");
+    o.ignore_accents = true;
+    assert_eq!(find(c"P\u{e1}ge 3", 3, &o), want);
+    o.multi_line = true;
+    assert_eq!(find(c"^P\u{e1}ge 3$", 3, &o), want);
+
+    let fails = |query: *const c_char, page: u32, o: &QuireSearchOptions| {
+        let mut buf = QuireBuffer {
+            data: ptr::dangling_mut(),
+            len: 7,
+        };
+        // SAFETY: live handle, a query or NULL, options and out pointer.
+        let s = unsafe { quire_search_with(doc, query, page, o, &raw mut buf) };
+        assert!(buf.data.is_null() && buf.len == 0);
+        s
+    };
+    assert_eq!(fails(ptr::null(), 0, &o), QuireStatus::InvalidArgument);
+    assert_eq!(fails(c"(".as_ptr(), 0, &o), QuireStatus::InvalidArgument);
+    assert!(last_message().unwrap().contains("unclosed group"));
+    assert_eq!(fails(c"x".as_ptr(), 4, &o), QuireStatus::InvalidArgument);
+    o.pattern = false;
+    assert_eq!(fails(c"x".as_ptr(), 0, &o), QuireStatus::InvalidArgument);
+    assert!(last_message().unwrap().contains("multi_line"));
+    o.multi_line = false;
+    o.struct_size = 0;
+    assert_eq!(fails(c"x".as_ptr(), 0, &o), QuireStatus::InvalidArgument);
+    free(doc);
+}

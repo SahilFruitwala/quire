@@ -51,7 +51,7 @@ fn main() -> quire_pdf::Result<()> {
 
 ## Features
 
-`jbig2`, `jpx` and `webp` (image decoders) are on by default. `zlib-rs` inflates with zlib-rs instead of miniz_oxide.
+`jbig2`, `jpx` and `webp` (image decoders), `tables` (`page_tables` and `page_markdown`) and `pattern-search` (`TextPattern`, `search_ignoring_accents`) are on by default. `zlib-rs` inflates with zlib-rs instead of miniz_oxide.
 
 More runnable programs are in [`examples/`](examples).
 

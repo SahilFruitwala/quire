@@ -19,11 +19,11 @@ pub struct SearchOptions {
 /// One unit of the searchable text: a character (lowercased unless case
 /// matters) and where it came from (`(block, line, char)`), or `None` for
 /// a space standing in for a line break.
-struct Unit {
-    c: char,
-    at: Option<(usize, usize, usize)>,
+pub(super) struct Unit {
+    pub(super) c: char,
+    pub(super) at: Option<(usize, usize, usize)>,
     /// A hyphen ending a line inside a block: a match may skip it.
-    soft: bool,
+    pub(super) soft: bool,
 }
 
 fn fold(c: char, case_sensitive: bool, out: &mut Vec<char>) {
@@ -34,29 +34,34 @@ fn fold(c: char, case_sensitive: bool, out: &mut Vec<char>) {
     }
 }
 
+/// The query: folded by `fold`, whitespace collapsed, trimmed.
+pub(super) fn needle(query: &str, fold: impl Fn(char, &mut Vec<char>)) -> Vec<char> {
+    let mut needle: Vec<char> = Vec::new();
+    for c in query.chars() {
+        if c.is_whitespace() {
+            if needle.last().is_some_and(|l| *l != ' ') {
+                needle.push(' ');
+            }
+        } else {
+            fold(c, &mut needle);
+        }
+    }
+    while needle.last() == Some(&' ') {
+        needle.pop();
+    }
+    needle
+}
+
 impl TextPage {
     /// Every match of `query`, in reading order, as quads: one per line a
     /// match touches, spanning its characters on that line. An empty (or
     /// all-space) query matches nothing.
     pub fn search(&self, query: &str, opts: &SearchOptions) -> Vec<Vec<Quad>> {
-        // The query: folded, whitespace collapsed, trimmed.
-        let mut needle: Vec<char> = Vec::new();
-        for c in query.chars() {
-            if c.is_whitespace() {
-                if needle.last().is_some_and(|l| *l != ' ') {
-                    needle.push(' ');
-                }
-            } else {
-                fold(c, opts.case_sensitive, &mut needle);
-            }
-        }
-        while needle.last() == Some(&' ') {
-            needle.pop();
-        }
+        let needle = needle(query, |c, out| fold(c, opts.case_sensitive, out));
         if needle.is_empty() {
             return Vec::new();
         }
-        let units = self.units(opts.case_sensitive);
+        let units = self.units(|c, out| fold(c, opts.case_sensitive, out));
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < units.len() {
@@ -72,8 +77,8 @@ impl TextPage {
         out
     }
 
-    /// The page as searchable units.
-    fn units(&self, case_sensitive: bool) -> Vec<Unit> {
+    /// The page as searchable units, each character folded by `fold`.
+    pub(super) fn units(&self, fold: impl Fn(char, &mut Vec<char>)) -> Vec<Unit> {
         let mut units: Vec<Unit> = Vec::new();
         let mut folded = Vec::new();
         for (bi, b) in self.blocks.iter().enumerate() {
@@ -90,7 +95,7 @@ impl TextPage {
                         continue;
                     }
                     folded.clear();
-                    fold(ch.c, case_sensitive, &mut folded);
+                    fold(ch.c, &mut folded);
                     for c in &folded {
                         units.push(Unit {
                             c: *c,
@@ -121,7 +126,7 @@ impl TextPage {
     }
 
     /// One quad per line among the matched characters.
-    fn quads(&self, hit: &[Option<(usize, usize, usize)>]) -> Vec<Quad> {
+    pub(super) fn quads(&self, hit: &[Option<(usize, usize, usize)>]) -> Vec<Quad> {
         let mut out: Vec<Quad> = Vec::new();
         let mut run: Option<(usize, usize, usize, usize)> = None;
         let flush = |run: Option<(usize, usize, usize, usize)>, out: &mut Vec<Quad>| {

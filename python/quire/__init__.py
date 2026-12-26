@@ -699,6 +699,56 @@ class Document:
         o = self._text_options(dedupe, ligatures, reading_order)
         return self._json(lib.quire_page_text_json, page, ctypes.byref(o), chars)
 
+    def tables(
+        self,
+        page: int,
+        *,
+        dedupe: bool = True,
+        ligatures: bool = False,
+        borderless: bool = False,
+    ) -> list[dict]:
+        """Page ``page``'s tables, top to bottom: ruled grids and tables with
+        horizontal rules only, and with ``borderless`` also columns set apart
+        by space alone. Each is ``{"bbox", "borders", "columnCount", "rows",
+        "cells"}``: ``borders`` is ``"grid"``, ``"rows"`` or ``"none"``;
+        ``rows`` holds the text of every position (a merged cell's at its top
+        left, ``""`` at the others); and each cell is ``{"row", "column",
+        "rowSpan", "columnSpan", "bbox", "text"}``, 0-based, its lines joined
+        by ``"\n"``. Boxes are in displayed-page coordinates, as
+        :meth:`text_page` gives them. ``dedupe`` and ``ligatures`` as for
+        :meth:`text`."""
+        o = _lib.TableOptions()
+        lib.quire_table_options_init(ctypes.byref(o))
+        o.dedupe = dedupe
+        o.ligatures = ligatures
+        o.borderless = borderless
+        return self._json(lib.quire_page_tables_json, page, ctypes.byref(o))
+
+    def markdown(
+        self,
+        page: int,
+        *,
+        dedupe: bool = True,
+        ligatures: bool = False,
+        reading_order: bool = True,
+        borderless: bool = False,
+        tables: bool = True,
+    ) -> str:
+        """Page ``page`` as GitHub Flavored Markdown: headings, paragraphs,
+        lists, tables, code blocks, bold, italic, and web and mail links.
+        Text is escaped so that it can't add markup. ``""`` for a page with
+        no text, else ending in one newline. ``borderless`` as for
+        :meth:`tables`; ``tables=False`` leaves the text of tables as
+        paragraphs; other options as for :meth:`text`."""
+        o = _lib.MarkdownOptions()
+        lib.quire_markdown_options_init(ctypes.byref(o))
+        o.dedupe = dedupe
+        o.ligatures = ligatures
+        o.reading_order = reading_order
+        o.borderless = borderless
+        o.tables = tables
+        return self._buffer(lib.quire_page_markdown, page, ctypes.byref(o)).decode("utf-8")
+
     def search(
         self,
         query: str | re.Pattern,
@@ -1706,6 +1756,113 @@ class Document:
                 ts_resp = timestamp_callback(prep.timestamp_request(sig))
             return prep.finish(sig, ts_resp)
 
+    # ---- Images and fonts (D296) ----
+
+    def images(self, page: int | None = None) -> list[dict]:
+        """The image XObjects the pages' resources lead to, or page
+        ``page``'s, in the order first met: ``{"ref", "width", "height",
+        "bitsPerComponent", "colorSpace", "filter", "stencil", "mask",
+        "pages"}``, ``ref`` and ``mask`` as :class:`PdfRef` (``mask`` None
+        without one). Page content isn't read, so an image that nothing
+        draws is listed and an inline image isn't. Too many to list at once
+        raises ``limit:objects``; one page at a time still lists."""
+        out = self._json(lib.quire_images_json, _listed_page(page))
+        for e in out:
+            e["ref"] = PdfRef(e.pop("num"), e.pop("gen"))
+            e["mask"] = None if e["mask"] is None else PdfRef(*e["mask"])
+        return [{"ref": e.pop("ref"), **e} for e in out]
+
+    def fonts(self, page: int | None = None) -> list[dict]:
+        """The fonts the pages' resources lead to, or page ``page``'s, in the
+        order first met: ``{"ref", "name", "subset", "type", "encoding",
+        "format", "file", "pages"}``. ``ref`` is None for a font written
+        directly in the resources; ``file``, the :class:`PdfRef` of the
+        embedded program, and ``format`` (``"pfb"``, ``"ttf"``, ``"otf"``,
+        ``"cff"``) are None for a font that isn't embedded."""
+        out = self._json(lib.quire_fonts_json, _listed_page(page))
+        for e in out:
+            num, gen = e.pop("num"), e.pop("gen")
+            e["file"] = None if e["file"] is None else PdfRef(*e["file"])
+            e["ref"] = None if num is None else PdfRef(num, gen)
+        return [{"ref": e.pop("ref"), **e} for e in out]
+
+    def extract_image(
+        self,
+        image: dict | PdfRef | tuple[int, int] | int,
+        *,
+        type: str = "auto",
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> dict:
+        """An image (an entry of :meth:`images`, or a ref) as a file:
+        ``{"type", "ext", "width", "height", "data", "warnings"}``, ``type``
+        the MIME type. With ``type="auto"`` it is the stored JPEG or JPEG
+        2000 file when that alone shows the picture; else, and with
+        ``type="png"``, a PNG of the samples, a soft or explicit mask as
+        alpha and a stencil black where it paints. ``warnings`` are dicts
+        with ``code`` and ``msg``. An image that can't be decoded raises
+        ``unsupported``; one over ``max_bytes`` (at 4 bytes a pixel) is
+        refused, never scaled down."""
+        if isinstance(image, dict):
+            image = image.get("ref")
+            if not isinstance(image, PdfRef):
+                raise _invalid("expected an entry of images(), a PdfRef or an object number")
+        num, gen = self._unpack_ref(image)
+        if type not in ("auto", "png"):
+            raise _invalid('type must be "auto" or "png"')
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= 0xFFFFFFFF:
+            raise _invalid("max_bytes must be a whole number of bytes, 1–4294967295")
+        o = _lib.ExtractImageOptions()
+        lib.quire_extract_image_options_init(ctypes.byref(o))
+        o.png = type == "png"
+        o.max_bytes = max_bytes
+        out = _lib.ExtractedImage()
+        with self._lock:
+            _check(lib.quire_extract_image(self._handle(), num, gen, ctypes.byref(o), ctypes.byref(out)))
+        data, warnings = _take(out.data), json.loads(_take(out.warnings))
+        mime, ext = _lib.IMAGE_FILES[out.format]
+        return {
+            "type": mime,
+            "ext": ext,
+            "width": out.width,
+            "height": out.height,
+            "data": data,
+            "warnings": warnings,
+        }
+
+    def extract_font(self, font: dict | PdfRef | tuple[int, int] | int) -> dict:
+        """An embedded font's program as ``{"name", "ext", "data"}``, Type 1
+        programs as PFB files. ``font`` is an entry of :meth:`fonts` (one
+        without a ``ref`` is read from its ``file``) or a ref: a font
+        dictionary, or a font program stream, which gives an empty name."""
+        name = None
+        if isinstance(font, dict):
+            ref = font.get("ref")
+            if ref is None:
+                if "file" not in font or not (font["file"] is None or isinstance(font["file"], PdfRef)):
+                    raise _invalid("expected an entry of fonts(), a PdfRef or an object number")
+                name = str(font.get("name") or "")
+                ref = font["file"]
+                if ref is None:
+                    message = f'font "{name}" is not embedded in this PDF'
+                    raise QuireError("unsupported", "unsupported", message)
+            font = ref
+        num, gen = self._unpack_ref(font)
+        out = _lib.ExtractedFont()
+        try:
+            with self._lock:
+                _check(lib.quire_extract_font(self._handle(), num, gen, ctypes.byref(out)))
+        except QuireError as e:
+            if name is None:
+                raise
+            message = e.message.replace('font ""', f'font "{name}"', 1)
+            raise QuireError(e.status, e.code, message) from None
+        data, own, ext = _take(out.data), _take(out.name), _take(out.ext)
+        return {
+            "name": own.decode("utf-8") if name is None else name,
+            "ext": ext.decode("ascii"),
+            "data": data,
+        }
+
     # ---- Low-level object API (D143) ----
 
     @staticmethod
@@ -2103,6 +2260,15 @@ def _layer_arrays(choices: dict[int, bool], name: str) -> tuple[ctypes.Array, ct
             raise _invalid(f"{name}[{k}] must be True or False")
     n = len(choices)
     return (ctypes.c_uint32 * n)(*choices.keys()), (ctypes.c_bool * n)(*choices.values()), n
+
+
+def _listed_page(page: int | None) -> int:
+    """The page ``images`` and ``fonts`` take, 0 for every page."""
+    if page is None:
+        return 0
+    if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 0xFFFFFFFF:
+        raise _invalid("page numbers are 1-based")
+    return page
 
 
 def _u8(v: int, name: str) -> int:

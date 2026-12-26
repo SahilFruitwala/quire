@@ -73,6 +73,14 @@ int main(void) {
 
 `quire_layers_json` lists a document's layers. `quire_set_render_layers(doc, ids, visible, count)` chooses which are shown by every later render of the handle (never saved; `count` 0 goes back to the defaults), and `quire_set_default_layers` changes the default a save writes.
 
+## Search, tables, Markdown
+
+`quire_search_with` takes a `QuireSearchOptions` (`quire_search_options_init` fills it): a pattern in the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, or text ignoring accents. `quire_page_tables_json` finds a page's tables and `quire_page_markdown` writes the page as GitHub Flavored Markdown.
+
+## Images and fonts
+
+`quire_images_json` and `quire_fonts_json` list what the pages use (page 0: the whole document). `quire_extract_image` and `quire_extract_font` give one, by its object number and generation, as a file. Free each buffer of the result.
+
 ## Conventions
 
 - Pages are 1-based, in JSON results too.
