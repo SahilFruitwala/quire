@@ -31,6 +31,8 @@ use crate::xref::{self, XrefEntry};
 /// first, so theirs are among them.
 const KEPT: usize = 100;
 
+const STARTXREF: &[u8] = b"startxref";
+
 /// Warnings that can't change what any reader makes of an update.
 fn harmless(code: WarningCode) -> bool {
     match code {
@@ -109,9 +111,22 @@ fn same_root(dict: &Dict, signed: &Dict) -> bool {
         .all(|key| dict.get(key) == signed.get(key))
 }
 
+/// Where the last `startxref` says a section is.
+pub(super) fn last_section(data: &[u8]) -> Option<usize> {
+    let at = data
+        .windows(STARTXREF.len())
+        .rposition(|w| w == STARTXREF)?;
+    let mut lex = Lexer::new(data);
+    lex.set_pos(at.saturating_add(STARTXREF.len()));
+    match lex.next_token(&mut Diagnostics::new(false, 1)) {
+        Ok(Token::Integer(n)) => usize::try_from(n).ok(),
+        _ => None,
+    }
+}
+
 /// White space and comments, as every reader takes them: no NUL or form
 /// feed, which some don't.
-fn gap(data: &[u8], mut at: usize) -> usize {
+pub(super) fn gap(data: &[u8], mut at: usize) -> usize {
     loop {
         match data.get(at) {
             Some(b' ' | b'\t' | b'\r' | b'\n') => at = at.saturating_add(1),
@@ -367,9 +382,10 @@ fn one_reading(
         .and_then(|n| u64::try_from(n).ok())
         .map_or(MAX_SIZE, |n| n.max(MAX_SIZE));
     let mut diag = Diagnostics::new(false, KEPT);
-    let keyword = b"startxref";
-    let last = data.windows(keyword.len()).rposition(|w| w == keyword)?;
-    let mut p = Plain(data, last.saturating_add(keyword.len()));
+    let last = data
+        .windows(STARTXREF.len())
+        .rposition(|w| w == STARTXREF)?;
+    let mut p = Plain(data, last.saturating_add(STARTXREF.len()));
     p.line_end()?;
     let mut next = Some(p.number()?);
     let mut sections = Vec::new();
@@ -399,12 +415,7 @@ fn one_reading(
         lex.skip_whitespace();
         let at = lex.pos();
         if at < end {
-            let signed = data.get(..end)?;
-            let last = signed.windows(keyword.len()).rposition(|w| w == keyword)?;
-            let mut lex = Lexer::new(signed);
-            lex.set_pos(last.saturating_add(keyword.len()));
-            let stated = lex.next_token(&mut diag).ok()?;
-            let same = i64::try_from(offset).is_ok_and(|o| stated == Token::Integer(o));
+            let same = last_section(data.get(..end)?) == Some(offset);
             return (same || sections.is_empty()).then_some(sections);
         }
         left = left.checked_sub(1)?;
@@ -470,7 +481,7 @@ fn one_reading(
         if sections.is_empty() && p.1 != last {
             return None;
         }
-        p.word(keyword)?;
+        p.word(STARTXREF)?;
         p.line_end()?;
         let stated = usize::try_from(p.number()?).ok()?;
         p.line_end()?;

@@ -6,7 +6,7 @@
 use super::changes::same;
 use super::charge;
 use crate::document::Document;
-use crate::error::{Diagnostics, Result};
+use crate::error::{Diagnostics, Result, WarningCode};
 use crate::lexer::Lexer;
 use crate::object::{ObjId, Object, Stream, StreamData};
 use crate::parser::Parser;
@@ -18,6 +18,12 @@ fn stated_length(doc: &Document, stream: &Stream) -> u64 {
         Some(Object::Real(r)) => *r as u64,
         _ => 0,
     }
+}
+
+/// Whether the parser looked for the end of a string far past the object, and
+/// went back: more was read than its position tells.
+pub(super) fn searched_for_a_bracket(diag: &Diagnostics) -> bool {
+    diag.counts().contains_key(&WarningCode::UnterminatedString)
 }
 
 /// How much of a parsed stream's data the parser stepped over because
@@ -84,6 +90,9 @@ impl<'a> Settled<'a> {
         // have made do with what it had.
         let _ = lex.next_token(&mut diag);
         if lex.pos() >= data.len() {
+            return false;
+        }
+        if searched_for_a_bracket(&diag) {
             return false;
         }
         let mut size = lex.pos().saturating_sub(from);

@@ -8,11 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::appended::{Appended, entry_added, plain_header};
-use super::{charge, reach, settled};
+use super::{appended, charge, reach, settled};
 use crate::document::Document;
-use crate::error::{Diagnostics, Result};
+use crate::error::{Diagnostics, Result, WarningCode};
 use crate::lexer::{Lexer, is_whitespace};
-use crate::object::{Dict, ObjId, Object};
+use crate::object::{Dict, ObjId, Object, Stream};
 use crate::objstm::{self, ObjStmEntry};
 use crate::parser::Parser;
 use crate::xref::XrefEntry;
@@ -175,11 +175,83 @@ fn plain_members(decoded: &[u8], dict: &Dict, members: &[ObjStmEntry]) -> bool {
     }) && members.is_sorted_by(|a, b| a.offset < b.offset)
 }
 
+fn is_type(dict: &Dict, name: &[u8]) -> bool {
+    dict.get(b"Type").and_then(Object::as_name) == Some(name)
+}
+
 /// Whether a scan takes the stream for an object stream. Few others have
 /// both keys, so a `/Type` readers may disagree on doesn't matter.
 fn holds_objects(dict: &Dict) -> bool {
-    dict.get(b"Type").and_then(Object::as_name) == Some(b"ObjStm")
-        || (dict.get(b"N").is_some() && dict.get(b"First").is_some())
+    is_type(dict, b"ObjStm") || (dict.get(b"N").is_some() && dict.get(b"First").is_some())
+}
+
+/// The data of an object or cross-reference stream, if every reader unpacks
+/// it alike: stored or deflated, with nothing about that said indirectly, in
+/// a real number or by a key only some know.
+fn unpacked(doc: &Document, s: &Stream, budget: &mut u64) -> Result<Option<Vec<u8>>> {
+    let deflate = |o: &Object| o.as_name() == Some(b"FlateDecode");
+    let plain = |o: &Object| match o {
+        Object::Null => true,
+        Object::Dict(d) => d.iter().all(|(_, v)| matches!(v, Object::Integer(_))),
+        _ => false,
+    };
+    let each = |key: &[u8], ok: &dyn Fn(&Object) -> bool| match s.dict.get(key) {
+        None => true,
+        Some(Object::Array(items)) => items.len() <= 1 && items.iter().all(ok),
+        Some(o) => ok(o),
+    };
+    let abbreviated = |key: &&[u8]| s.dict.get(key).is_some();
+    if !each(b"Filter", &deflate)
+        || !each(b"DecodeParms", &plain)
+        || [&b"F"[..], b"DP", b"FFilter"].iter().any(abbreviated)
+    {
+        return Ok(None);
+    }
+    let before = doc.warning_counts();
+    let data = doc.decoded(s)?;
+    let clean = charge(budget, data.len() / 64) && doc.warning_counts() == before;
+    Ok(clean.then(|| data.to_vec()))
+}
+
+/// The members of an object stream every reader takes apart alike.
+fn members(doc: &Document, s: &Stream, budget: &mut u64) -> Result<Option<Vec<ObjStmEntry>>> {
+    let Some(decoded) = unpacked(doc, s, budget)? else {
+        return Ok(None);
+    };
+    let mut diag = Diagnostics::new(false, 1);
+    let members = objstm::read_header(&decoded, &s.dict, &mut diag)?;
+    // Quire stops at a member it can't read; others go on.
+    let count = s.dict.get(b"N").and_then(Object::as_integer);
+    let all = count == i64::try_from(members.len()).ok() && diag.counts().is_empty();
+    Ok((all && plain_members(&decoded, &s.dict, &members)).then_some(members))
+}
+
+/// Whether Quire can use every entry of a cross-reference stream in `len`
+/// bytes. It takes the others for free ones; a reader that doesn't may set
+/// off a rebuild when it loads one.
+fn usable(dict: &Dict, rows: &[u8], len: usize) -> bool {
+    let widths = match dict.get(b"W") {
+        Some(Object::Array(w)) => w.iter().map(|o| match o {
+            Object::Integer(n) => usize::try_from(*n).ok().filter(|n| *n <= 8),
+            _ => None,
+        }),
+        _ => return false,
+    };
+    let Some(&[w0, w1, w2]) = widths.collect::<Option<Vec<_>>>().as_deref() else {
+        return false;
+    };
+    let row = w0.saturating_add(w1).saturating_add(w2);
+    let value = |b: &[u8]| b.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    row > 0
+        && rows.chunks_exact(row).all(|r| {
+            let (kind, rest) = r.split_at_checked(w0).unwrap_or_default();
+            let (at, generation) = rest.split_at_checked(w1).unwrap_or_default();
+            match value(kind) {
+                0 if w0 > 0 => true,
+                0 | 1 => value(at) < len as u64 && value(generation) <= u64::from(u16::MAX),
+                kind => kind == 2,
+            }
+        })
 }
 
 /// Whether the trailers, catalogs and object streams a scan finds in the
@@ -210,7 +282,7 @@ fn signed_containers(
         let found = parser.parse_object();
         read = read.saturating_add(parser.pos().saturating_sub(at));
         if read > data.len().saturating_mul(2)
-            || matches!(&found, Ok(o) if o.as_dict().is_some_and(other_trailer))
+            || !found.is_ok_and(|o| o.as_dict().is_some_and(|d| !other_trailer(d)))
         {
             return Ok(false);
         }
@@ -224,12 +296,15 @@ fn signed_containers(
         let mut length = |r: ObjId| old.get(r).ok().and_then(Object::as_integer);
         let mut parser = Parser::new(data, new.limits(), &mut diag);
         let found = parser.parse_indirect(at, &mut length);
-        let mut size = parser.pos().saturating_sub(at);
-        if let Ok((_, Object::Stream(s))) = &found {
+        let after = parser.pos();
+        let mut size = after.saturating_sub(at);
+        if let Ok((_, Object::Stream(s))) = &found
+            && !(is_type(&s.dict, b"XRef") || holds_objects(&s.dict))
+        {
             size = size.saturating_sub(settled::stepped_over(old, s));
         }
         read = read.saturating_add(size);
-        if read > data.len().saturating_mul(2) {
+        if read > data.len().saturating_mul(2) || settled::searched_for_a_bracket(&diag) {
             return Ok(false);
         }
         // Some read a header or an object that Quire can't.
@@ -237,7 +312,23 @@ fn signed_containers(
             return Ok(false);
         };
         let Some(dict) = obj.as_dict() else { continue };
+        // Given the length of the whole file, readers start from the section
+        // after such a dictionary, not the last one.
+        if dict.get(b"Linearized").is_some() {
+            let whole = end.saturating_sub(new.xref().header_offset);
+            let stated = match dict.get(b"L") {
+                Some(Object::Integer(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            };
+            let first = Some(appended::gap(data, after));
+            let same = stated < whole
+                || (whole == end && stated == end && appended::last_section(old.data()) == first);
+            if !same || !diag.counts().is_empty() {
+                return Ok(false);
+            }
+        }
         let kind = dict.get(b"Type");
+        let is_xref = matches!(obj, Object::Stream(_)) && is_type(dict, b"XRef");
         let misleads = match kind.and_then(Object::as_name) {
             Some(b"XRef") => other_trailer(dict),
             Some(b"Catalog") => Some(&Object::Ref(id)) != root,
@@ -246,22 +337,30 @@ fn signed_containers(
         if misleads {
             return Ok(false);
         }
-        if !holds_objects(dict) {
+        if !is_xref && !holds_objects(dict) {
             continue;
         }
-        let count = dict.get(b"N").and_then(Object::as_integer);
+        // One parsed with a guess, such as a key given twice, reads
+        // otherwise elsewhere.
         let Object::Stream(s) = new.decrypted(id, obj) else {
             return Ok(false);
         };
-        let mut diag = Diagnostics::new(false, 1);
-        let members = new
-            .decoded(&s)
-            .and_then(|decoded| objstm::read_header(&decoded, &s.dict, &mut diag));
-        let Ok(members) = members else {
+        if !diag.counts().is_empty() {
+            return Ok(false);
+        }
+        if is_xref {
+            let Some(rows) = unpacked(new, &s, budget)? else {
+                return Ok(false);
+            };
+            if !usable(&s.dict, &rows, end) {
+                return Ok(false);
+            }
+            continue;
+        }
+        let Some(members) = members(new, &s, budget)? else {
             return Ok(false);
         };
-        // Quire stops at a member it can't read; others go on.
-        if count != i64::try_from(members.len()).ok() || !charge(budget, members.len()) {
+        if !charge(budget, members.len()) {
             return Ok(false);
         }
         // A later copy than the listed one would win.
@@ -303,6 +402,8 @@ pub(super) fn same_objects(
         || scan.magic.is_some_and(|at| at >= end)
         || scan.trailers.iter().any(stray)
         || !charge(budget, scan.headers.len() / 16)
+        // Taken for a free entry: see `usable`.
+        || old.warning_counts().contains_key(&WarningCode::BadXrefEntry)
     {
         return Ok(false);
     }
@@ -372,15 +473,10 @@ pub(super) fn same_objects(
         if !holds_objects(&s.dict) {
             continue;
         }
-        let before = new.warning_counts();
-        let decoded = new.decoded(s)?;
-        let mut diag = Diagnostics::new(false, 1);
-        let members = objstm::read_header(&decoded, &s.dict, &mut diag)?;
-        if new.warning_counts() != before
-            || !diag.counts().is_empty()
-            || !plain_members(&decoded, &s.dict, &members)
-            || !charge(budget, members.len())
-        {
+        let Some(members) = members(new, s, budget)? else {
+            return Ok(false);
+        };
+        if !charge(budget, members.len()) {
             return Ok(false);
         }
         // Where the object a table entry names is.

@@ -3594,6 +3594,26 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
     assert_eq!(after(&gone), ChangeKind::None);
     assert_eq!(spaced(&gone), ChangeKind::Unknown);
 
+    // So does a generation no object has.
+    let gone = based(&[(150, "[8 0 R]")]);
+    let entry = format!("{:010} 00000 n", find(&gone, b"150 0 obj").unwrap());
+    let gone = replace(
+        &gone,
+        entry.as_bytes(),
+        &[&entry.as_bytes()[..11], b"99999 n"].concat(),
+    );
+    let gone = quire_sign(&gone);
+    assert_eq!(after(&gone), ChangeKind::None);
+    assert_eq!(spaced(&gone), ChangeKind::Unknown);
+
+    // Signed at the length it says, the section after it not the last one.
+    let length = signed(&[(150, "<< /Linearized 1 /L 10000 >>")]).len();
+    let body = format!("<< /Linearized 1 /L {length:<5} >>");
+    let whole = signed(&[(150, &body)]);
+    assert_eq!(whole.len(), length);
+    assert_eq!(after(&whole), ChangeKind::None);
+    assert_eq!(spaced(&whole), ChangeKind::Unknown);
+
     // Those of an attached PDF count: a scan doesn't tell them apart.
     let inner = "%PDF-1.7\n4 0 obj\nnull\nendobj\n%%EOF";
     // Object streams, trailers and catalogs show a scan more than a header.
@@ -3632,6 +3652,50 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
             ChangeKind::Unknown,
         ),
         ("(152 65536 obj null)".into(), ChangeKind::Unknown),
+        // Unpacked by Quire otherwise than by some.
+        (
+            of("/Type /ObjStm /N 1 /First 4 /F /AHx", member),
+            ChangeKind::Unknown,
+        ),
+        (
+            of(
+                "/Type /ObjStm /N 1 /First 6 /DecodeParms 9 0 R",
+                "151 0 null",
+            ),
+            ChangeKind::Unknown,
+        ),
+        (
+            of(
+                "/Type /ObjStm /N 1 /First 6 /DecodeParms << /Predictor 12.0 >>",
+                "151 0 null",
+            ),
+            ChangeKind::Unknown,
+        ),
+        // Nested too deep for Quire.
+        (
+            format!("(trailer << /A {}", "[".repeat(600)),
+            ChangeKind::Unknown,
+        ),
+        // A row for an object Quire takes for a free one.
+        (
+            of(
+                "/Type /XRef /Root 1 0 R /W [1 1 4] /Size 1",
+                "\x01\x09\0\0\0\0",
+            ),
+            ChangeKind::None,
+        ),
+        (
+            of(
+                "/Type /XRef /Root 1 0 R /W [1 1 4] /Size 1",
+                "\x01\x09\0\x01\0\0",
+            ),
+            ChangeKind::Unknown,
+        ),
+        // Not the length of the file, whatever is appended.
+        ("<< /Linearized 1 /L 99 >>".into(), ChangeKind::None),
+        ("<< /Linearized 1 /L 99999 >>".into(), ChangeKind::Unknown),
+        ("<< /Linearized 1 /L 99.0 >>".into(), ChangeKind::Unknown),
+        ("<< /Linearized 1 >>".into(), ChangeKind::Unknown),
         ("(trailer << /Encrypt 9 0 R >>)".into(), ChangeKind::Unknown),
     ] {
         let pdf = signed(&[(150, &body)]);
@@ -3640,14 +3704,17 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
     }
 }
 
-/// Each of these is searched to the same `endstream`, listed or not.
+/// Streams without a `/Length` share one `endstream`, listed or not.
 #[test]
-fn streams_without_a_length_are_searched_a_bounded_number_of_times() {
+fn ends_that_are_missing_are_searched_for_a_bounded_number_of_times() {
     let start = std::time::Instant::now();
     let many = "151 0 obj<<>>stream\n".repeat(50_000);
     let hidden = signed(&[(150, std::str::from_utf8(&stream(&many)).unwrap())]);
     let listed: Vec<_> = (150..15_000).map(|n| (n, "<<>>stream\n")).collect();
-    for pdf in [hidden, signed(&listed)] {
+    // Strings with no end, each looked for to the end of the file.
+    let open = "151 0 obj[1(\nendobj\n".repeat(10_000) + &"a".repeat(700_000);
+    let open = signed(&[(150, std::str::from_utf8(&stream(&open)).unwrap())]);
+    for pdf in [hidden, open, signed(&listed)] {
         assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::Unknown);
     }
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
