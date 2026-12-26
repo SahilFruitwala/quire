@@ -20,9 +20,9 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Undo | Opt-in undo and redo of edits, one step per editing call, with several calls groupable into one |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
-| Extraction | List a document's images and fonts, and extract them as files (`images`, `extractImage`, `fonts`, `extractFont`; JavaScript package only) |
+| Extraction | List a document's images and fonts, and extract them as files (`images`, `extractImage`, `fonts`, `extractFont`) |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file; `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
-| Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text (in JavaScript and Python also a regular expression, or ignoring accents) and returns its quads. In the JavaScript package, `pageTables` returns a page's tables and `pageMarkdown` writes the page as Markdown. CJK fonts without `/ToUnicode` need Adobe's CMaps from the optional `@sahil_fruitwala/quire-pdf-cmaps` (`registerCidMaps`, D107, D269) |
+| Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text, a regular expression, or text ignoring accents, and returns its quads; `pageTables` returns a page's tables and `pageMarkdown` writes the page as Markdown. CJK fonts without `/ToUnicode` need Adobe's CMaps from the optional `@sahil_fruitwala/quire-pdf-cmaps` (`registerCidMaps`, D107, D269) |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 

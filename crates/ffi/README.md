@@ -77,6 +77,14 @@ int main(void) {
 
 `quire_enable_undo(doc, max_steps)` starts recording edits; then `quire_undo`, `quire_redo` and `quire_undo_steps` work. Each editing call is one step, and `quire_begin_edit` and `quire_end_edit(doc, keep)` make several one, or revert them. See [Undo and redo](../../docs/GUIDE.md#undo-and-redo).
 
+## Search, tables, Markdown
+
+`quire_search_with` takes a `QuireSearchOptions` (`quire_search_options_init` fills it): a pattern in the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, or text ignoring accents. `quire_page_tables_json` finds a page's tables and `quire_page_markdown` writes the page as GitHub Flavored Markdown.
+
+## Images and fonts
+
+`quire_images_json` and `quire_fonts_json` list what the pages use (page 0: the whole document). `quire_extract_image` and `quire_extract_font` give one, by its object number and generation, as a file. Free each buffer of the result.
+
 ## Conventions
 
 - Pages are 1-based, in JSON results too.

@@ -130,6 +130,18 @@
 
 #define QUIRE_LINE_END_SLASH 9
 
+// `QuireExtractedImage::format`: a JPEG file, as stored in the PDF.
+#define QUIRE_IMAGE_FILE_JPEG 0
+
+// A JPEG 2000 (JP2) file, as stored.
+#define QUIRE_IMAGE_FILE_JP2 1
+
+// A bare JPEG 2000 codestream, as stored.
+#define QUIRE_IMAGE_FILE_J2K 2
+
+// A PNG of the image's samples.
+#define QUIRE_IMAGE_FILE_PNG 3
+
 // No other annotations are flattened (the default).
 #define QUIRE_FLATTEN_NO_ANNOTATIONS 0
 
@@ -566,6 +578,43 @@ typedef struct QuireAttachOptions {
   const char *relationship;
 } QuireAttachOptions;
 
+// Options for `quire_extract_image`. Fill with
+// `quire_extract_image_options_init`, then set fields.
+typedef struct QuireExtractImageOptions {
+  // `sizeof(QuireExtractImageOptions)`, set by
+  // `quire_extract_image_options_init`.
+  size_t struct_size;
+  // Give a PNG even where the stored file would do. Default false.
+  bool png;
+  // Most bytes the decoded pixels may take, at 4 a pixel; an image over
+  // it is refused, not scaled down. Default 256 MiB.
+  size_t max_bytes;
+} QuireExtractImageOptions;
+
+// An image as a file, from `quire_extract_image`. Release both buffers
+// with `quire_buffer_free`.
+typedef struct QuireExtractedImage {
+  // The file.
+  struct QuireBuffer data;
+  // A `QUIRE_IMAGE_FILE_*` value.
+  uint32_t format;
+  uint32_t width;
+  uint32_t height;
+  // What was wrong with the image, as UTF-8 JSON: `[{"code", "msg"}]`.
+  struct QuireBuffer warnings;
+} QuireExtractedImage;
+
+// A font program, from `quire_extract_font`. Release the three buffers
+// with `quire_buffer_free`.
+typedef struct QuireExtractedFont {
+  // The program's file.
+  struct QuireBuffer data;
+  // The font's name, UTF-8; empty when a program stream was asked for.
+  struct QuireBuffer name;
+  // The file extension: `pfb`, `ttf`, `otf`, `ttc` or `cff`.
+  struct QuireBuffer ext;
+} QuireExtractedFont;
+
 // A field for `quire_add_field`, as the JS `NewField`. Zeroed fields are
 // the JS defaults: a text field, auto-sized black text, a grey 1 pt
 // border, no background, aligned left. Rects are `x0 y0 x1 y1` in
@@ -845,6 +894,40 @@ typedef struct QuireVerifyOptions {
   bool has_at;
 } QuireVerifyOptions;
 
+// Options for `quire_page_tables_json`. Fill with
+// `quire_table_options_init`, then set fields.
+typedef struct QuireTableOptions {
+  // `sizeof(QuireTableOptions)`, set by `quire_table_options_init`.
+  size_t struct_size;
+  // Keep text drawn twice over itself (fake bold) once. Default true.
+  bool dedupe;
+  // Keep ligature characters (U+FB01 ...) instead of spelling them out.
+  // Default false.
+  bool ligatures;
+  // Also find tables with no lines, from aligned columns of short text.
+  // Default false.
+  bool borderless;
+} QuireTableOptions;
+
+// Options for `quire_page_markdown`. Fill with
+// `quire_markdown_options_init`, then set fields.
+typedef struct QuireMarkdownOptions {
+  // `sizeof(QuireMarkdownOptions)`, set by `quire_markdown_options_init`.
+  size_t struct_size;
+  // As in `QuireTableOptions`. Default true.
+  bool dedupe;
+  // As in `QuireTableOptions`. Default false.
+  bool ligatures;
+  // Order blocks by layout (columns) instead of the order the content
+  // draws them. Default true.
+  bool reading_order;
+  // As in `QuireTableOptions`. Default false.
+  bool borderless;
+  // Write tables as tables; false leaves their text as paragraphs.
+  // Default true.
+  bool tables;
+} QuireMarkdownOptions;
+
 // Options for `quire_page_text_with` and `quire_page_text_json`. Fill
 // with `quire_text_options_init`, then set fields.
 typedef struct QuireTextOptions {
@@ -865,6 +948,25 @@ typedef struct QuireTextOptions {
   // `QUIRE_TEXT_PLAIN`.
   uint32_t format;
 } QuireTextOptions;
+
+// Options for `quire_search_with`. Fill with `quire_search_options_init`,
+// then set fields.
+typedef struct QuireSearchOptions {
+  // `sizeof(QuireSearchOptions)`, set by `quire_search_options_init`.
+  size_t struct_size;
+  // The query is a regular expression, in the syntax of the Rust
+  // `regex` crate. Default false.
+  bool pattern;
+  // Match case exactly. Default false, for a pattern too.
+  bool case_sensitive;
+  // Take the accents off the page's text and off the query, so that
+  // "cafe" finds "Café"; a pattern's escapes stay as written. Default
+  // false.
+  bool ignore_accents;
+  // `pattern` only: keep line breaks, and let `^` and `$` match at them.
+  // Default false, when a line break reads as a space.
+  bool multi_line;
+} QuireSearchOptions;
 
 // Options for `quire_draw_text`. Fill with `quire_draw_text_options_init`,
 // then set fields.
@@ -1286,6 +1388,66 @@ enum QuireStatus quire_add_attachment(struct QuireDoc *doc,
 // # Safety
 // `doc` is a live handle; `name` is a NUL-terminated string.
 enum QuireStatus quire_remove_attachment(struct QuireDoc *doc, const char *name);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_extract_image_options_init(struct QuireExtractImageOptions *opts);
+
+// The image XObjects the resources of page `page` lead to, or of every
+// page and the AcroForm's `/DR` when `page` is 0, as a UTF-8 JSON array of
+// `{"num", "gen", "width", "height", "bitsPerComponent", "colorSpace",
+// "filter", "stencil", "mask", "pages"}`, in the order first met, as the
+// JS `images` lists them. `bitsPerComponent`, `colorSpace` and `filter`
+// may be null; `mask` is `[num, gen]` or null; `pages` is 1-based.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_images_json(const struct QuireDoc *doc,
+                                   uint32_t page,
+                                   struct QuireBuffer *out);
+
+// The fonts the resources of page `page` lead to, or of every page and the
+// AcroForm's `/DR` when `page` is 0, as a UTF-8 JSON array of `{"num",
+// "gen", "name", "subset", "type", "encoding", "format", "file",
+// "pages"}`, as the JS `fonts` lists them. `num` and `gen` are null for a
+// font dictionary written directly in the resources; `encoding`, `format`
+// (`"pfb"`, `"ttf"`, `"otf"`, `"cff"`) and `file` (`[num, gen]`) are null
+// where absent; `pages` is 1-based.
+//
+// # Safety
+// As `quire_images_json`.
+enum QuireStatus quire_fonts_json(const struct QuireDoc *doc,
+                                  uint32_t page,
+                                  struct QuireBuffer *out);
+
+// Image XObject `num generation` as a file: the stored JPEG or JPEG 2000
+// data when that alone shows the picture, else a PNG, as the JS
+// `extractImage`. `opts` may be NULL for the defaults. On failure `*out`
+// is all zero.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_extract_image_options_init`; `out` is valid for writes.
+enum QuireStatus quire_extract_image(const struct QuireDoc *doc,
+                                     uint32_t num,
+                                     uint32_t generation,
+                                     const struct QuireExtractImageOptions *opts,
+                                     struct QuireExtractedImage *out);
+
+// The program of an embedded font, as the JS `extractFont`: `num
+// generation` is a font dictionary, or a font program stream (an entry's
+// `file` in `quire_fonts_json`), which is the way to a font written
+// directly in the resources. Type 1 programs are returned as PFB files.
+// On failure `*out` is all zero.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_extract_font(const struct QuireDoc *doc,
+                                    uint32_t num,
+                                    uint32_t generation,
+                                    struct QuireExtractedFont *out);
 
 // The form fields as a UTF-8 JSON array of `{"name", "kind", "value",
 // "options", "readOnly", "required"}` and `"maxLen"` when set, as the JS
@@ -1930,6 +2092,49 @@ enum QuireStatus quire_verify_signatures_json(const uint8_t *data,
 //
 // # Safety
 // `opts` is NULL or valid for writes.
+void quire_table_options_init(struct QuireTableOptions *opts);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_markdown_options_init(struct QuireMarkdownOptions *opts);
+
+// Page `page`'s tables, top to bottom, as a UTF-8 JSON array of
+// `{"bbox", "borders", "columnCount", "rows", "cells": [{"row", "column",
+// "rowSpan", "columnSpan", "bbox", "text"}]}`. `borders` is `"grid"`
+// (crossing lines), `"rows"` (horizontal rules only) or `"none"`; `rows`
+// holds the text of every position, a merged cell's at its top left.
+// `row` and `column` are 0-based; boxes are `[x0, y0, x1, y1]` in the
+// coordinates of `quire_page_text_json`. `opts` may be NULL for the
+// defaults.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_table_options_init`; `out` is valid for writes.
+enum QuireStatus quire_page_tables_json(const struct QuireDoc *doc,
+                                        uint32_t page,
+                                        const struct QuireTableOptions *opts,
+                                        struct QuireBuffer *out);
+
+// Page `page` as GitHub Flavored Markdown, UTF-8 and not NUL-terminated:
+// headings, paragraphs, lists, tables, code blocks, bold, italic, and web
+// and mail links. Text is escaped so that it can't add markup. Empty for
+// a page with no text, else ending in one newline. `opts` may be NULL for
+// the defaults.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_markdown_options_init`; `out` is valid for writes.
+enum QuireStatus quire_page_markdown(const struct QuireDoc *doc,
+                                     uint32_t page,
+                                     const struct QuireMarkdownOptions *opts,
+                                     struct QuireBuffer *out);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
 void quire_text_options_init(struct QuireTextOptions *opts);
 
 // Page `page`'s text (#126) with options, as plain text or HTML, UTF-8
@@ -1976,6 +2181,34 @@ enum QuireStatus quire_search(const struct QuireDoc *doc,
                               uint32_t page,
                               bool case_sensitive,
                               struct QuireBuffer *out);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_search_options_init(struct QuireSearchOptions *opts);
+
+// `quire_search` with options: a regular expression as the query, or
+// accents ignored (D296). The result is the same JSON. `opts` may be NULL
+// for the defaults, which is a case-insensitive `quire_search`.
+//
+// A pattern sees the page as one string: words hyphenated across lines
+// joined, each run of whitespace one space (with `multi_line`, one `\n`
+// if it holds a line break), and none at either end. Matches of nothing,
+// or of spaces only, are skipped. Matching doesn't backtrack, so a
+// pattern can't take exponential time, and it may compile to 10 MB at
+// most; still limit the length of one from a stranger. A pattern that
+// isn't valid is an invalid-argument error, as is `multi_line` without
+// `pattern`.
+//
+// # Safety
+// As `quire_search`; `opts` is NULL or a struct filled by
+// `quire_search_options_init`.
+enum QuireStatus quire_search_with(const struct QuireDoc *doc,
+                                   const char *query,
+                                   uint32_t page,
+                                   const struct QuireSearchOptions *opts,
+                                   struct QuireBuffer *out);
 
 // Place a JPEG or PNG image on page `page` (1-based) in `rect`
 // (`[x0, y0, x1, y1]`, displayed-page coordinates, D53). `fit` is a

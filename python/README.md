@@ -1,6 +1,6 @@
 # Quire for Python
 
-The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+. Merge, split, edit, fill, redact, compress, render and extract text. It calls the native library through `ctypes`, so there are no Python dependencies.
+The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+. Merge, split, edit, fill, redact, compress, render, and extract text, tables, images and fonts. It calls the native library through `ctypes`, so there are no Python dependencies.
 
 ## Install
 
@@ -73,6 +73,24 @@ text = doc.text(1)
 hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
 doc.search(re.compile(r"total \d+"))      # a pattern (import re)
 doc.search("cafe", ignore_accents=True)   # also finds "Café"
+```
+
+Tables and Markdown ([what is found](../docs/GUIDE.md#tables-and-markdown)):
+
+```python
+for table in doc.tables(1):               # borderless=True: also tables with no lines
+    print(table["rows"])                  # [["Name", "Qty"], ["Apple", "2"]]
+md = doc.markdown(1)                      # GitHub Flavored Markdown
+```
+
+Images and fonts as files ([limits](../docs/GUIDE.md#extract-images-and-fonts)):
+
+```python
+for image in doc.images():                # or doc.images(1) for one page
+    out = doc.extract_image(image)        # {"type", "ext", "width", "height", "data", "warnings"}
+for font in doc.fonts():
+    if font["format"] is not None:        # embedded
+        out = doc.extract_font(font)      # {"name", "ext", "data"}
 ```
 
 Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.

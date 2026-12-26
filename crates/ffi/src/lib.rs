@@ -35,6 +35,7 @@ use quire_pdf::{
 
 mod annots;
 mod attach;
+mod extract;
 mod forms;
 mod history;
 mod layers;
@@ -43,11 +44,13 @@ mod objects;
 mod open;
 mod pages;
 mod sign;
+mod tables;
 mod text;
 mod write;
 
 pub use annots::*;
 pub use attach::*;
+pub use extract::*;
 pub use forms::*;
 pub use history::*;
 pub use layers::*;
@@ -56,6 +59,7 @@ pub use objects::*;
 pub use open::*;
 pub use pages::*;
 pub use sign::*;
+pub use tables::*;
 pub use text::*;
 pub use write::*;
 

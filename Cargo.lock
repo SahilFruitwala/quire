@@ -20,6 +20,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "anstyle"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -575,7 +584,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quire-cli"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "clap",
  "getrandom",
@@ -585,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "quire-codecs-wasm"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -593,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "quire-ffi"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "getrandom",
  "quire-pdf",
@@ -601,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "aes",
  "harfrust",
@@ -612,11 +621,13 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "regex",
  "rsa",
  "sha1",
  "sha2 0.10.9",
  "sha2 0.11.3",
  "unicode-bidi",
+ "unicode-normalization",
  "zlib-rs",
  "zune-core",
  "zune-jpeg",
@@ -624,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -632,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "quire-shaping-wasm"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -640,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "quire-signatures-wasm"
-version = "1.51.0"
+version = "1.52.0"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -680,6 +691,35 @@ dependencies = [
  "smallvec",
  "yoke",
 ]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rfc6979"
@@ -871,6 +911,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -887,6 +933,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "version_check"

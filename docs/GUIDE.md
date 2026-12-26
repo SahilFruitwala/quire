@@ -946,7 +946,7 @@ pdf.search("Quire", { caseSensitive: true, page: 0 });
 
 Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
 
-`search` also takes a regular expression, and `ignoreAccents` (JavaScript and Python only; Rust and C have plain search only):
+`search` also takes a regular expression, and `ignoreAccents`:
 
 ```js
 pdf.search(/invoice (no\.|number) \d+/i);      // a pattern; its i flag sets the case
@@ -960,11 +960,13 @@ doc.search(re.compile(r"total \d+", re.IGNORECASE))
 doc.search("cafe", ignore_accents=True)
 ```
 
+In Rust: `TextPage::search`, `search_ignoring_accents`, and `search_pattern` with a `TextPattern`; in C `quire_search`, and `quire_search_with` for a pattern or accents. Patterns there are in the syntax of the [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, which has no lookaround or backreferences, and no pattern can take exponential time. Its `\w` also differs a little: it includes combining marks, and not `½` or `²`.
+
 - **A pattern** sees the page's text with hyphenated words joined, as `{ dehyphenate: true }` gives it, and each run of spaces and line breaks as one space. With the `m` flag (`re.MULTILINE`), a run with a line break is one `\n` instead. Another hyphen that ends a line inside a paragraph stays, and without `m` the break after it goes: `555-` / `1234` reads `555-1234` (a dash after a space keeps its space). An inline `(?m:…)` sets `^` and `$` but doesn't keep the breaks. Don't pass `caseSensitive` with a pattern. The `g` and `y` flags are ignored, and matches that are empty or only spaces are skipped.
-- **A slow pattern** takes as long as it takes, so don't run patterns from people you don't trust.
+- **A slow pattern** takes as long as it takes, so in JavaScript and Python don't run patterns from people you don't trust.
 - **`ignoreAccents`** drops accent marks from the page and from the query: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. So `й` matches `и`. Letters such as `ø`, `đ`, `ł` and `ß` have no mark to drop and stay as they are, as do Indic and Thai vowel signs and Japanese voicing marks. In a pattern, a range such as `[à-ö]` also matches its letters without their accents; an escape such as `\u00e9` is left as it is.
 
-**HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
+**HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left lines are put in reading order from where their glyphs are, without explicit embeddings or isolates, so a line that mixes directions may come in another word order than it was written in.
 
@@ -1004,9 +1006,25 @@ Limits:
 - An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
 - Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
 
+The same calls in the other languages, with pages from 1 in Python and C:
+
+```python
+from pathlib import Path
+
+for image in doc.images():                 # or doc.images(1) for one page
+    out = doc.extract_image(image)         # type="png" always gives a PNG
+    Path(f"image-{image['ref'].num}.{out['ext']}").write_bytes(out["data"])
+for i, font in enumerate(doc.fonts()):
+    if font["format"] is not None:
+        out = doc.extract_font(font)
+        Path(f"font-{i}.{out['ext']}").write_bytes(out["data"])
+```
+
+In Rust: `Document::images`, `fonts`, `extract_image` and `extract_font`; in C `quire_images_json`, `quire_fonts_json`, `quire_extract_image` and `quire_extract_font`. They have the JBIG2 and JPEG 2000 decoders built in.
+
 ### Tables and Markdown
 
-`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown. Both are part of the JavaScript package.
+`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown.
 
 ```js
 const [table] = pdf.pageTables(0);
@@ -1049,6 +1067,8 @@ A chart or a technical drawing with a grid and labels can come out as a table.
 - **Escaping:** characters Markdown or HTML would act on are escaped, so text from the PDF can't add Markdown or HTML markup. GitHub Flavored Markdown viewers still turn bare `www.` and `http://` text and e-mail addresses into links by themselves. Images aren't written.
 
 Both methods draw the page to find its lines, so a page full of large pictures takes longer (up to a few seconds), and `pdf.warnings` may gain warnings from drawing, such as `missing-font`.
+
+In Python: `doc.tables(1, borderless=True)` and `doc.markdown(1, tables=False, reading_order=False)`, with pages from 1 and the same keys. In Rust: `Document::page_tables` and `page_markdown`, with `TableOptions` and `MarkdownOptions`; in C `quire_page_tables_json` and `quire_page_markdown`. These don't encode the page's pictures, so they are several times faster.
 
 ### Objects (low level)
 
