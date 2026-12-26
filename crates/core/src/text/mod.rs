@@ -40,6 +40,8 @@ use crate::sortkey::order_of;
 pub(crate) mod actual;
 mod bidi;
 pub mod html;
+#[cfg(feature = "pattern-search")]
+pub mod pattern;
 pub mod search;
 
 pub use search::SearchOptions;

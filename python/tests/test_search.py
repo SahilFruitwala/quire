@@ -3,12 +3,14 @@ The cases of ``crates/wasm/test/search.test.mjs``."""
 
 from __future__ import annotations
 
+import ctypes
 import re
 from pathlib import Path
 
 import pytest
 
 import quire
+from quire import _lib
 
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "corpus" / "generated"
 
@@ -237,6 +239,38 @@ def test_pattern_keeps_its_meaning_when_its_accents_go():
     assert n("caf and cafe", "cafe\u0301?") == 1
     assert n("x-y - z", "[\u0300-\u036f]") == 0
     assert n("a ≠ b", "a = b") == 0
+
+
+def search_with(doc: quire.Document, query: str, **options) -> list:
+    """The C library's own search (``quire_search_with``), which ``search``
+    doesn't use for these: the two must agree."""
+    o = _lib.SearchOptions()
+    _lib.lib.quire_search_options_init(ctypes.byref(o))
+    for name, value in options.items():
+        setattr(o, name, value)
+    return doc._json(_lib.lib.quire_search_with, query.encode(), 0, ctypes.byref(o))
+
+
+def test_c_search_agrees_with_search():
+    with build(["Caf\xe9 total: 42 and an exam-", "ple, call 555-", "1234 now"], ["cafe 7 date"]) as doc:
+        for source, multi_line, ignore_accents in (
+            (r"\d+", False, False),
+            (r"total|date", False, False),
+            (r"555-\d{4}", False, False),
+            (r"^\w+", True, False),
+            (r"[\xc0-\xd6]+|caf\xe9 ", False, False),
+            ("c[\xc0-\xd6]f|caf\xe9 ", False, True),
+            ("example|cafe", False, True),
+        ):
+            flags = re.IGNORECASE | (re.MULTILINE if multi_line else 0)
+            want = doc.search(re.compile(source, flags), ignore_accents=ignore_accents)
+            got = search_with(doc, source, pattern=True, multi_line=multi_line, ignore_accents=ignore_accents)
+            assert want, source
+            assert_same(got, want, source)
+        for query in ("cafe", "EXAMPLE", "exam-ple, call", "555-1234"):
+            want = doc.search(query, ignore_accents=True)
+            assert want, query
+            assert_same(search_with(doc, query, ignore_accents=True), want, query)
 
 
 def test_rare_scripts_keep_their_quads():

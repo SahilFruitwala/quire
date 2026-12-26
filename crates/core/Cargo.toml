@@ -26,6 +26,11 @@ image-webp = { version = "0.2.5", optional = true, default-features = false }
 harfrust = { version = "0.16.2", optional = true, default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", optional = true, default-features = false, features = ["std", "hardcoded-data"] }
 
+# Tables, Markdown and pattern search (D296), in native builds only: the
+# JavaScript binding has its own.
+regex = { version = "1.13", optional = true }
+unicode-normalization = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+
 # Signature verification: only the public-key arithmetic and SHA-1; the CMS
 # and X.509 parsing is Quire's own, since real CMS uses BER.
 rsa = { version = "0.10", optional = true, default-features = false, features = ["pkcs1v15"] }
@@ -49,7 +54,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "shaping", "signatures", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "shaping", "signatures", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -74,6 +79,12 @@ shaping = ["dep:harfrust", "dep:unicode-bidi"]
 
 # Signature verification (`verify_signatures`). The WASM core leaves it out.
 signatures = ["dep:rsa", "dep:p256", "dep:p384", "dep:p521", "dep:sha1", "dep:sha2_11"]
+# Tables and Markdown (`page_tables`, `page_markdown`, D296). The WASM core
+# leaves it out: the JavaScript binding finds them itself (D281).
+tables = ["dep:regex"]
+# Search with a regular expression or ignoring accents (D296). The WASM core
+# leaves it out: the JavaScript binding has its own (D272).
+pattern-search = ["dep:regex", "dep:unicode-normalization"]
 # Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
 zlib-rs = ["dep:zlib-rs"]
 
