@@ -1014,6 +1014,8 @@ catch (e) {
 
 Quire repairs damaged files where it can and reports what it fixed in `pdf.warnings` (`{ code, msg, objId?, offset? }`), capped per code. `Pdf.open(bytes, { strict: true })` turns warnings into errors.
 
+If a file showed damage as it was read, a full save also writes each damaged page content stream as a valid one holding what can be read of it (D275). When nothing else in the file showed damage, damaged content is copied as it is. So are damaged images and fonts. An `incremental` save keeps the original bytes.
+
 **Limits protect against hostile input.** Override them for trusted large files:
 
 ```js

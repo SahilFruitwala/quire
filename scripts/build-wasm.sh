@@ -13,11 +13,22 @@ fi
 # it (Chrome and Firefox since 2021, Safari since 16.4), and the package
 # needs it to load. The codecs module has it too since D170, for the
 # JPEG 2000 decoder's SIMD paths.
-# LLVM's inliner threshold is 150 here, not the opt-level 2 default of 225
-# (D130): the default inlines every feature into its callers' giant
-# functions, and 150 is 83 KB smaller with render, text, save and merge times
-# unchanged within noise.
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128 -C llvm-args=-inline-threshold=150" \
+# LLVM's inliner threshold is 100 here, not the opt-level 2 default of 225
+# (D130, D275): the default inlines every feature into its callers' giant
+# functions, and 100 is over 100 KB smaller with render, text, save, merge
+# and compress times unchanged within noise.
+# Panic messages name dependencies' source files by their full path. Cutting
+# the registry directory off saves 1.2 KB and keeps the builder's home
+# directory out of the published file (D275). The fetch makes sure the
+# directory is there to be found; rustflags can't hold a path with a space.
+cargo fetch --locked --target wasm32-unknown-unknown
+REMAP=""
+for dir in "${CARGO_HOME:-${HOME:-}/.cargo}"/registry/src/*/; do
+  if [[ -d $dir && $dir != *[[:space:]]* ]]; then
+    REMAP="$REMAP --remap-path-prefix=$dir="
+  fi
+done
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128 -C llvm-args=-inline-threshold=100$REMAP" \
   cargo build -p quire-pdf-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/wasm/pkg
 wasm-bindgen --target web --out-dir crates/wasm/pkg --out-name quire \
@@ -40,7 +51,7 @@ KEEP_APART=(
   '*::merge::merge_with' '*::formats::open_as' '*::xref::reconstruct' '*::xref::scan'
   '*::clean::plan' '*::fontsubset::plan' '*::recolor::plan' '*::vectors::plan'
   '*::images::placements' '*::images::matte_plan' '*::images::finish' '*::images::recompress'
-  '*::writer::trimmed_stream' '*Document>::save_incremental' '*::compress::dedup'
+  '*::writer::trimmed_stream' '*Document>::save_incremental' '*Document>::mend_*' '*::compress::dedup'
   '*::crypt::Crypt>::new' '*::encrypt::Encrypter>::new'
   '*::colour::cmyk8_to_srgb8' '*::image::masked_cmyk*' '*::image::ycck_to_cmyk'
   '*::filters::undo_row'
@@ -52,7 +63,9 @@ for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
 # --reorder-functions, after -O3, numbers the most-called functions first, so
 # most calls name theirs in one byte, not two: 22 KB smaller, with the same
 # function bodies (D244).
-wasm-opt "${NO_INLINE[@]}" -O3 --merge-similar-functions --reorder-functions --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+# The producers section says which tools built the file; nothing reads it
+# (D275). The target-features one stays: a wasm-opt run on the package does.
+wasm-opt "${NO_INLINE[@]}" -O3 --merge-similar-functions --reorder-functions --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd --strip-producers \
   crates/wasm/pkg/quire_bg.wasm -o crates/wasm/pkg/quire_bg.wasm
 cp crates/wasm/js/*.js crates/wasm/js/*.d.ts crates/wasm/js/package.json crates/wasm/js/README.md crates/wasm/pkg/
 cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/wasm/pkg/
@@ -62,7 +75,7 @@ echo "quire_bg.wasm: $size bytes"
 if [ "$size" -gt 2727321 ]; then echo "WASM exceeds 2.6 MiB budget (D6, D130, D213, D242)" >&2; exit 1; fi
 
 # The optional codecs module (D68, D112) into crates/codecs/pkg.
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128$REMAP" \
   cargo build -p quire-codecs-wasm --profile wasm-release --target wasm32-unknown-unknown
 rm -rf crates/codecs/pkg
 wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_codecs \
@@ -73,7 +86,7 @@ cp crates/codecs/js/*.js crates/codecs/js/*.d.ts crates/codecs/js/package.json c
 
 # The optional shaping module (D273), a second module of the codecs package,
 # built for size.
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128" \
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128$REMAP" \
   cargo build -p quire-shaping-wasm --profile wasm-size --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_shaping \
   target/wasm32-unknown-unknown/wasm-size/quire_shaping_wasm.wasm
