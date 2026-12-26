@@ -4173,7 +4173,7 @@ Decided 2026-12-26. Found by comparing tier C with MuPDF, PDFium and Poppler as 
   - *Not done:* cross-reference streams, whose entries can't be references, object streams read while a damaged file is rebuilt, and the filters ahead of an image codec in redaction, which refuses an image it can't decode.
 - **Gray profiles:** `kTRC` gives the achromatic channel of the connection space. That is luminance where the space is XYZ, but L* where it is L*a*b*. It was always taken as luminance (D71), so scans with such a profile were far too light: sample 16 was drawn as 71.
 - **Tier C** (first three pages of each file at 0.5×, before against after): 7 of 2,288 renders changed. They are the pages of 0000788.pdf (the profile), and page 1 of 0000339.pdf (a logo) and of 0000303, 0000310 and 0000430.pdf (a small image that was missing). All are closer to Poppler's.
-- **Size:** core WASM is 2,723,539 bytes, 3,782 under the limit.
+- **Size:** core WASM is 2,723,554 bytes, 3,767 under the limit.
 
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.
