@@ -558,11 +558,11 @@ export class Pdf implements Disposable {
    */
   placeImage(page: number, image: Uint8Array | ArrayBuffer, rect: [number, number, number, number], opts?: { fit?: "contain" | "fill"; mode?: "content" | "annotation"; opacity?: number }): void;
   /**
-   * Embed a TrueType font for `drawText`: a `.ttf`, a TrueType-flavoured
-   * `.otf`, or member `index` (default 0) of a `.ttc` collection. Only the
+   * Embed a TrueType or OpenType font for `drawText`: a `.ttf`, an `.otf`,
+   * or member `index` (default 0) of a `.ttc` or `.otc` collection. Only the
    * glyphs drawn are saved, as one subset however many calls use it.
-   * Fonts with PostScript (CFF) outlines, and fonts whose licence forbids
-   * embedding, are rejected (`unsupported`). The handle is valid for this
+   * Fonts whose licence forbids embedding, and variable fonts with
+   * PostScript outlines (`CFF2`), are rejected (`unsupported`). The handle is valid for this
    * `Pdf` only.
    */
   addFont(font: Uint8Array | ArrayBuffer, opts?: { index?: number }): FontHandle;

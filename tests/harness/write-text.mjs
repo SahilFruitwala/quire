@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Text writing gate (#138, D122). For every tier-A and tier-B file F (tier
 // C with --tier c) that Quire opens and saves, with a first page at least
-// 220 × 130 points as displayed, three boxes are written at the top of
+// 220 × 130 points as displayed, four boxes are written at the top of
 // page 1: Latin/Greek/Cyrillic in an embedded TrueType font, CJK in an
-// embedded font (a collection member), and Latin-1 in Helvetica. Then:
+// embedded font (a collection member), Latin-1 in Helvetica, and Latin and
+// Japanese in an embedded font with CFF outlines (D285). Then:
 //   - every string fits its box with no missing glyphs;
 //   - Quire (reopened) and pdf.js both extract each string from
 //     page 1 (every non-space character, with repeats);
@@ -42,14 +43,16 @@ if (args.tier === "c") {
 const excluded = JSON.parse(readFileSync(join(corpus, "exclusions.json"), "utf8"));
 const latin = new Uint8Array(readFileSync(join(fonts, "text-latin.ttf")));
 const cjk = new Uint8Array(readFileSync(join(fonts, "text-cjk.ttc")));
+const cff = new Uint8Array(readFileSync(join(fonts, "text-cff-cjk.otf")));
 
-// [text, font ("latin", "cjk" or a standard name), box top in points]
+// [text, font ("latin", "cjk", "cff" or a standard name), box top in points]
 const WRITES = [
-  ["Quire Привет Ωμέγα 1234", "latin", 10],
-  ["日本語です。한국어𠮟", "cjk", 45],
-  ["Café façade €5", "Helvetica", 80],
+  ["Quire Привет Ωμέγα 1234", "latin", 8],
+  ["日本語です。한국어𠮟", "cjk", 38],
+  ["Café façade €5", "Helvetica", 68],
+  ["OpenType, 日本語です。中文字", "cff", 98],
 ];
-const BOX_H = 30;
+const BOX_H = 28;
 // Share of pixels outside the boxes allowed to differ (none should).
 const TOLERANCE = 0.001;
 
@@ -107,7 +110,7 @@ for (const [path, key] of files) {
     stats.files++;
     const { width, height } = f.pageInfo(0);
     if (width < 220 || height < 130) { stats.tooSmall++; continue; }
-    const handles = { latin: f.addFont(latin), cjk: f.addFont(cjk, { index: 1 }) };
+    const handles = { latin: f.addFont(latin), cjk: f.addFont(cjk, { index: 1 }), cff: f.addFont(cff) };
     const boxes = [];
     let ok = true;
     for (const [text, font, top] of WRITES) {

@@ -167,7 +167,7 @@ job_fuzz() {
   step "fuzz: build all targets"
   (cd fuzz && cargo fuzz build --target "$host")
   for t in "${FUZZ_TARGETS[@]}"; do
-    mkdir -p "fuzz/corpus/$t" && cp tests/corpus/generated/*.pdf crates/core/tests/data/text-*.tt? \
+    mkdir -p "fuzz/corpus/$t" && cp tests/corpus/generated/*.pdf crates/core/tests/data/text-*.{tt?,otf} \
       crates/core/tests/data/images/*.{bmp,gif,tif,webp,cbz,cbt} "fuzz/corpus/$t/"
   done
   step "fuzz: ${#FUZZ_TARGETS[@]} targets, ${secs}s each, $jobs at a time (logs in fuzz/artifacts/logs)"

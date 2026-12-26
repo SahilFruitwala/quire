@@ -18,16 +18,25 @@ crates/core/tests/data.
   the npm packages @expo-google-fonts/noto-naskh-arabic, noto-sans-hebrew,
   noto-sans-devanagari and noto-sans-thai
   (node_modules/@expo-google-fonts/NAME/400Regular/*.ttf).
+- text-cff-cjk.otf, text-cff-arabic.otf: small cuts of Noto Sans JP (CID-keyed
+  CFF with a Font DICT per script, hints and subroutines, and a font matrix
+  split between the Top and Font DICTs) and Noto Naskh
+  Arabic (name-keyed CFF, layout tables kept), for CFF outlines (D285). Same
+  licence as the cuts above (Noto Sans JP: Copyright Adobe). Downloaded from
+  the notofonts repositories.
+- text-cff-accent.otf: a synthetic name-keyed CFF font with 2048 units to the
+  em, whose "é" is made of two other glyphs by `endchar`.
 
 Needs fontTools and /usr/share/fonts/truetype/dejavu.
 Re-run: python3 scripts/gen-text-fonts.py [NOTO_DIR]
-NOTO_DIR is the node_modules/@expo-google-fonts directory; without it only
-the first three are written.
+NOTO_DIR is the node_modules/@expo-google-fonts directory; without it the
+four TrueType cuts of Noto are not written.
 """
-import io, pathlib, sys
+import hashlib, io, pathlib, sys, urllib.request
 from fontTools.ttLib import TTFont, TTCollection
 from fontTools import subset
 from fontTools.fontBuilder import FontBuilder
+from fontTools.misc.psCharStrings import T2CharString
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/core/tests/data"
@@ -76,17 +85,51 @@ NOTO = {
     "text-thai.ttf": ("noto-sans-thai", span(0xE01, 0xE3A) + span(0xE3F, 0xE4E)),
 }
 
+RAW = "https://raw.githubusercontent.com/notofonts"
+# (source, its SHA-256, characters besides ASCII, layout features)
+NOTO_CFF = {
+    "text-cff-cjk.otf": (f"{RAW}/noto-cjk/main/Sans/SubsetOTF/JP/NotoSansJP-Regular.otf",
+                         "dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073",
+                         [ord(c) for c in "日本語ですかな中文字。、「」é"], []),
+    "text-cff-arabic.otf": (f"{RAW}/notofonts.github.io/main/fonts/NotoNaskhArabic/unhinted/otf/"
+                            "NotoNaskhArabic-Regular.otf",
+                            "06f5e69cffb92bb0e08564718cd7ac2353a6c9305782f41b07b9e6ee3e3f4583",
+                            JOINERS + NOTO["text-arabic.ttf"][1], ["*"]),
+}
+
+
+def noto_cff(url, sha256, unicodes, features):
+    data = urllib.request.urlopen(url).read()
+    assert hashlib.sha256(data).hexdigest() == sha256, url
+    data = cut(io.BytesIO(data), ASCII + unicodes, features, hinting=True)
+    f = TTFont(io.BytesIO(data), recalcTimestamp=False)
+    top = f["CFF "].cff[0]
+    if not hasattr(top, "ROS"):
+        return data
+    # The same 0.001 as the default, in two matrices that multiply.
+    f.ensureDecompiled()
+    top.FontMatrix = [0.002, 0, 0, 0.002, 0, 0]
+    for d in top.FDArray:
+        d.FontMatrix = [0.5, 0, 0, 0.5, 0, 0]
+    buf = io.BytesIO()
+    f.save(buf)
+    return buf.getvalue()
+
 
 def noto(root, package, unicodes):
     (source,) = pathlib.Path(root, package, "400Regular").glob("*.ttf")
+    return cut(source, ASCII + JOINERS + unicodes, ["*"], hinting=False)
+
+
+def cut(source, unicodes, features, hinting):
     f = TTFont(source, recalcTimestamp=False)
     opts = subset.Options()
-    opts.layout_features = ["*"]
+    opts.layout_features = features
     opts.notdef_outline = True
-    opts.hinting = False
+    opts.hinting = hinting
     opts.name_IDs = [0, 1, 2, 4, 6, 13, 14]
     s = subset.Subsetter(opts)
-    s.populate(unicodes=ASCII + JOINERS + unicodes)
+    s.populate(unicodes=unicodes)
     s.subset(f)
     buf = io.BytesIO()
     f.save(buf)
@@ -130,6 +173,36 @@ def cjk(family):
     return fb.font
 
 
+def accent():
+    """e: a box; acute: a smaller one; é: both, by `endchar` with an accent
+    (its codes are StandardEncoding's), the accent moved by (300, 1100)."""
+    square = lambda x, y, w, h: [x, y, "rmoveto", w, "hlineto", h, "vlineto", -w, "hlineto"]
+    programs = {
+        ".notdef": [1024, "endchar"],
+        "space": [512, "endchar"],
+        "e": [1229] + square(100, 0, 1000, 1000) + ["endchar"],
+        "acute": [600] + square(0, 0, 400, 300) + ["endchar"],
+        "eacute": [1229, 300, 1100, 0o145, 0o302, "endchar"],
+    }
+    fb = FontBuilder(2048, isTTF=False)
+    fb.setupGlyphOrder(list(programs))
+    fb.setupCharacterMap({0x20: "space", 0x65: "e", 0xB4: "acute", 0xE9: "eacute"})
+    fb.setupCFF("QuireTestAccent-Regular", {"FontMatrix": [1 / 2048, 0, 0, 1 / 2048, 0, 0]},
+                {n: T2CharString(program=p) for n, p in programs.items()}, {})
+    fb.setupHorizontalMetrics({n: (p[0], 0) for n, p in programs.items()})
+    fb.setupHorizontalHeader(ascent=1800, descent=-300)
+    fb.setupNameTable({"familyName": "QuireTestAccent", "styleName": "Regular",
+                       "psName": "QuireTestAccent-Regular"})
+    fb.setupOS2(sTypoAscender=1800, sTypoDescender=-300, usWinAscent=1800,
+                usWinDescent=300, fsType=0, version=4)
+    fb.setupPost()
+    fb.font["head"].created = fb.font["head"].modified = 0
+    fb.font.recalcTimestamp = False
+    buf = io.BytesIO()
+    fb.font.save(buf)
+    return buf.getvalue()
+
+
 def main():
     (OUT / "text-latin.ttf").write_bytes(latin())
     a = cjk("QuireTestCJK")
@@ -141,7 +214,11 @@ def main():
     buf = io.BytesIO()
     c.save(buf)
     (OUT / "text-cjk.ttc").write_bytes(buf.getvalue())
-    names = ["text-latin.ttf", "text-cjk.ttf", "text-cjk.ttc"]
+    (OUT / "text-cff-accent.otf").write_bytes(accent())
+    names = ["text-latin.ttf", "text-cjk.ttf", "text-cjk.ttc", "text-cff-accent.otf"]
+    for n, source in NOTO_CFF.items():
+        (OUT / n).write_bytes(noto_cff(*source))
+        names.append(n)
     if len(sys.argv) > 1:
         for n, (package, unicodes) in NOTO.items():
             (OUT / n).write_bytes(noto(sys.argv[1], package, unicodes))
