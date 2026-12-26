@@ -169,6 +169,17 @@ pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
     ops
 }
 
+/// [`write`] of [`parse`], without holding the list of operations.
+pub(crate) fn rewrite(data: &[u8]) -> Vec<u8> {
+    let mut diag = Diagnostics::new(false, 0);
+    let mut stream = OpStream::new(data, &mut diag);
+    let mut out = Vec::new();
+    while let Some(op) = stream.next_ref() {
+        write_op(&mut out, op);
+    }
+    out
+}
+
 /// What [`OpStream::step`] found: an operator, its operands in
 /// `OpStream::operands`, or an inline image.
 enum Step<'a> {
@@ -1924,6 +1935,19 @@ mod tests {
         clippy::cast_possible_truncation
     )]
     use super::*;
+
+    #[test]
+    fn rewrite_is_write_of_parse() {
+        for data in [
+            &b"q 1 0 0 1 5 5 cm BT [(a) -2 (b)] TJ ET Q"[..],
+            b"1 BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q 2 3 m ] >> S",
+            b"/P <</MCID 0>> BDC (cut",
+            b"0 0",
+            b"",
+        ] {
+            assert_eq!(rewrite(data), write(&parse(data)));
+        }
+    }
 
     fn ops_of(src: &[u8]) -> Vec<Op> {
         parse(src)

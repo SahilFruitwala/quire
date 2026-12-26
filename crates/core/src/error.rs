@@ -161,6 +161,8 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
+    // Out of line: the WASM build otherwise holds its table of names twice.
+    #[inline(never)]
     pub fn as_str(self) -> &'static str {
         match self {
             WarningCode::UnterminatedString => "unterminated-string",
@@ -263,6 +265,9 @@ pub struct Diagnostics {
     /// as free (§7.5.4), but pdf.js rejects such a section and everything
     /// older than it, so an update appended after it may be misread.
     pub(crate) object_zero_in_use: bool,
+    /// Something was recovered from: a warning that is not a notice. A full
+    /// save then mends damaged page content (D275).
+    pub(crate) damaged: bool,
 }
 
 impl Diagnostics {
@@ -273,6 +278,7 @@ impl Diagnostics {
             warnings: Vec::new(),
             counts: BTreeMap::new(),
             object_zero_in_use: false,
+            damaged: false,
         }
     }
 
@@ -287,6 +293,7 @@ impl Diagnostics {
                 msg: w.msg,
             });
         }
+        self.damaged |= !w.code.is_notice();
         let count = self.counts.entry(w.code).or_insert(0);
         *count = count.saturating_add(1);
         if *count <= self.kept_per_code {
@@ -298,6 +305,7 @@ impl Diagnostics {
     /// Fold warnings collected by a nested, short-lived `Diagnostics` into
     /// this one, keeping the per-code cap.
     pub fn merge(&mut self, other: Diagnostics) {
+        self.damaged |= other.damaged;
         for (code, n) in other.counts {
             let count = self.counts.entry(code).or_insert(0);
             let before = *count;

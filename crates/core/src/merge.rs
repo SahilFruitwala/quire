@@ -1076,6 +1076,8 @@ impl<'s> Copier<'s> {
                 out.set(new, copied);
             }
         }
+        // Merge and `insert_pages_from` both copy through here.
+        out.inherit_damage(self.src);
         Ok(())
     }
 }

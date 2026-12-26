@@ -81,6 +81,15 @@ fn document(data: &[u8]) {
     let opts = OpenOptions { strict: false, limits, password: None, ..OpenOptions::default() };
     let Ok(doc) = Document::open(data.to_vec(), opts.clone()) else { return };
     let Ok(pages) = doc.pages() else { return };
+    // Read before any save: reading records damage, and every full save of a
+    // damaged document may mend page content (D275).
+    let before: Vec<_> = pages.iter().take(32).map(|p| doc.page_ops(p).ok()).collect();
+    // The same pages after a plain save; `None` if that save fails.
+    let plain: Option<Vec<_>> = doc
+        .save(&SaveOptions::default())
+        .ok()
+        .and_then(|out| Document::open(out, opts.clone()).ok())
+        .and_then(|d| Some(d.pages().ok()?.iter().take(32).map(|p| d.page_ops(p).ok()).collect()));
     for save in [
         clean(),
         SaveOptions { compress: true, ..clean() },
@@ -91,12 +100,14 @@ fn document(data: &[u8]) {
         assert!(!back.xref().reconstructed, "cleaned output needed reconstruction");
         let back_pages = back.pages().expect("pages");
         assert_eq!(pages.len(), back_pages.len(), "page count changed");
-        // Pages clean leaves alone (shared or undecodable streams) may be
-        // unbalanced as written; only check those clean rewrote, which are
-        // the ones whose single stream differs from the input's content.
-        for (before, after) in pages.iter().zip(&back_pages).take(32) {
-            let (Ok(a), Ok(b)) = (doc.page_ops(before), back.page_ops(after)) else { continue };
-            if a != b && !b.iter().any(|o| matches!(o, Op::InlineImage(_))) {
+        // Clean leaves some pages alone (shared or undecodable streams, D142),
+        // and they may be unbalanced as written. Only check pages it rewrote.
+        // Their operations differ from the input's and from a plain save's.
+        // A plain save can differ from the input too, as it mends (D275).
+        let Some(plain) = &plain else { continue };
+        for ((a, p), after) in before.iter().zip(plain).zip(&back_pages) {
+            let (Some(a), Some(p), Ok(b)) = (a, p, back.page_ops(after)) else { continue };
+            if *a != b && *p != b && !b.iter().any(|o| matches!(o, Op::InlineImage(_))) {
                 assert_balanced(&b);
             }
         }
