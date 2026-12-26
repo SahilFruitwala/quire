@@ -551,13 +551,16 @@ class Document:
     garbage-collected.
     """
 
-    __slots__ = ("_doc", "_lock", "_renders", "__weakref__")
+    __slots__ = ("_doc", "_lock", "_renders", "_recording", "_grouped", "__weakref__")
 
     def __init__(self, handle: int):
         # Internal: wraps a QuireDoc * the library made.
         self._doc = _lib.Doc(handle)
-        self._lock = threading.Lock()
+        # Reentrant: :meth:`edit` holds it while its block calls methods.
+        self._lock = threading.RLock()
         self._renders = 0
+        self._recording = False  # undo is on
+        self._grouped = False  # inside :meth:`edit`
 
     @classmethod
     def create(cls) -> Document:
@@ -645,6 +648,91 @@ class Document:
         finally:
             lib.quire_set_render_layers(self._handle(), None, None, 0)
 
+    # ---- Undo (D297) ----
+
+    def enable_undo(self, max_steps: int = 100) -> None:
+        """Record edits from now on so they can be undone, keeping at most
+        ``max_steps`` steps; the oldest are dropped. Edits made before can't
+        be undone. Called again, it changes the limit and keeps the newest
+        steps; 0 turns undo off and forgets all steps.
+
+        Each editing method call is one step, and :meth:`edit` makes several
+        calls one. What a step replaced, redacted content included, stays in
+        memory while the step does. :meth:`add_font` and signing are not
+        steps, and :attr:`warnings` are not undone."""
+        with self._lock:
+            _check(lib.quire_enable_undo(self._handle(), _u32(max_steps, "max_steps")))
+            self._recording = max_steps > 0
+
+    def undo(self) -> bool:
+        """Undo the last step; False when there is none or undo is off."""
+        done = ctypes.c_bool()
+        with self._lock:
+            _check(lib.quire_undo(self._handle(), ctypes.byref(done)))
+        return done.value
+
+    def redo(self) -> bool:
+        """Redo the step last undone; False when there is none (a new edit
+        forgets the undone steps)."""
+        done = ctypes.c_bool()
+        with self._lock:
+            _check(lib.quire_redo(self._handle(), ctypes.byref(done)))
+        return done.value
+
+    def _steps(self) -> tuple[int, int]:
+        undo, redo = ctypes.c_size_t(), ctypes.c_size_t()
+        with self._lock:
+            _check(lib.quire_undo_steps(self._handle(), ctypes.byref(undo), ctypes.byref(redo)))
+        return undo.value, redo.value
+
+    @property
+    def undo_steps(self) -> int:
+        """How many steps :meth:`undo` can undo."""
+        return self._steps()[0]
+
+    @property
+    def redo_steps(self) -> int:
+        """How many steps :meth:`redo` can redo."""
+        return self._steps()[1]
+
+    @contextlib.contextmanager
+    def edit(self) -> Iterator[Document]:
+        """Make every edit in the ``with`` block one undo step::
+
+            with doc.edit():
+                doc.rotate([1], 90)
+                doc.delete_pages([2])
+
+        When the block raises, its edits are reverted and the exception goes
+        on. Needs :meth:`enable_undo`. Blocks don't nest, and ``undo``,
+        ``redo`` and ``enable_undo`` raise inside one. Other threads using
+        this document wait until the block ends."""
+        with self._lock:
+            _check(lib.quire_begin_edit(self._handle()))
+            self._grouped = True
+            keep = False
+            try:
+                yield self
+                keep = True
+            finally:
+                self._grouped = False
+                # Closed in the block: nothing is left to end.
+                if self._doc:
+                    _check(lib.quire_end_edit(self._doc, keep))
+
+    @contextlib.contextmanager
+    def _one_step(self) -> Iterator[None]:
+        """The edits inside as one undo step; what they did before failing
+        stays, as without undo. Enter it with the lock held."""
+        if not self._recording or self._grouped:
+            yield
+            return
+        _check(lib.quire_begin_edit(self._handle()))
+        try:
+            yield
+        finally:
+            _check(lib.quire_end_edit(self._handle(), True))
+
     # ---- Text ----
 
     @staticmethod
@@ -698,6 +786,56 @@ class Document:
         for :meth:`text`."""
         o = self._text_options(dedupe, ligatures, reading_order)
         return self._json(lib.quire_page_text_json, page, ctypes.byref(o), chars)
+
+    def tables(
+        self,
+        page: int,
+        *,
+        dedupe: bool = True,
+        ligatures: bool = False,
+        borderless: bool = False,
+    ) -> list[dict]:
+        """Page ``page``'s tables, top to bottom: ruled grids and tables with
+        horizontal rules only, and with ``borderless`` also columns set apart
+        by space alone. Each is ``{"bbox", "borders", "columnCount", "rows",
+        "cells"}``: ``borders`` is ``"grid"``, ``"rows"`` or ``"none"``;
+        ``rows`` holds the text of every position (a merged cell's at its top
+        left, ``""`` at the others); and each cell is ``{"row", "column",
+        "rowSpan", "columnSpan", "bbox", "text"}``, 0-based, its lines joined
+        by ``"\n"``. Boxes are in displayed-page coordinates, as
+        :meth:`text_page` gives them. ``dedupe`` and ``ligatures`` as for
+        :meth:`text`."""
+        o = _lib.TableOptions()
+        lib.quire_table_options_init(ctypes.byref(o))
+        o.dedupe = dedupe
+        o.ligatures = ligatures
+        o.borderless = borderless
+        return self._json(lib.quire_page_tables_json, page, ctypes.byref(o))
+
+    def markdown(
+        self,
+        page: int,
+        *,
+        dedupe: bool = True,
+        ligatures: bool = False,
+        reading_order: bool = True,
+        borderless: bool = False,
+        tables: bool = True,
+    ) -> str:
+        """Page ``page`` as GitHub Flavored Markdown: headings, paragraphs,
+        lists, tables, code blocks, bold, italic, and web and mail links.
+        Text is escaped so that it can't add markup. ``""`` for a page with
+        no text, else ending in one newline. ``borderless`` as for
+        :meth:`tables`; ``tables=False`` leaves the text of tables as
+        paragraphs; other options as for :meth:`text`."""
+        o = _lib.MarkdownOptions()
+        lib.quire_markdown_options_init(ctypes.byref(o))
+        o.dedupe = dedupe
+        o.ligatures = ligatures
+        o.reading_order = reading_order
+        o.borderless = borderless
+        o.tables = tables
+        return self._buffer(lib.quire_page_markdown, page, ctypes.byref(o)).decode("utf-8")
 
     def search(
         self,
@@ -1049,11 +1187,12 @@ class Document:
                 _check(lib.quire_set_field_choices(self._handle(), n, arr, count))
 
     def fill(self, values: dict[str, str | bool | Sequence[str]]) -> None:
-        """``set_field`` for each entry."""
+        """``set_field`` for each entry, as one undo step."""
         if not isinstance(values, dict):
             raise _invalid("values must be a dict")
-        for k, v in values.items():
-            self.set_field(k, v)
+        with self._lock, self._one_step():
+            for k, v in values.items():
+                self.set_field(k, v)
 
     def reset_fields(self, names: Sequence[str] | None = None) -> int:
         """Reset the named fields (all when None) to their defaults; how
@@ -1706,6 +1845,113 @@ class Document:
                 ts_resp = timestamp_callback(prep.timestamp_request(sig))
             return prep.finish(sig, ts_resp)
 
+    # ---- Images and fonts (D296) ----
+
+    def images(self, page: int | None = None) -> list[dict]:
+        """The image XObjects the pages' resources lead to, or page
+        ``page``'s, in the order first met: ``{"ref", "width", "height",
+        "bitsPerComponent", "colorSpace", "filter", "stencil", "mask",
+        "pages"}``, ``ref`` and ``mask`` as :class:`PdfRef` (``mask`` None
+        without one). Page content isn't read, so an image that nothing
+        draws is listed and an inline image isn't. Too many to list at once
+        raises ``limit:objects``; one page at a time still lists."""
+        out = self._json(lib.quire_images_json, _listed_page(page))
+        for e in out:
+            e["ref"] = PdfRef(e.pop("num"), e.pop("gen"))
+            e["mask"] = None if e["mask"] is None else PdfRef(*e["mask"])
+        return [{"ref": e.pop("ref"), **e} for e in out]
+
+    def fonts(self, page: int | None = None) -> list[dict]:
+        """The fonts the pages' resources lead to, or page ``page``'s, in the
+        order first met: ``{"ref", "name", "subset", "type", "encoding",
+        "format", "file", "pages"}``. ``ref`` is None for a font written
+        directly in the resources; ``file``, the :class:`PdfRef` of the
+        embedded program, and ``format`` (``"pfb"``, ``"ttf"``, ``"otf"``,
+        ``"cff"``) are None for a font that isn't embedded."""
+        out = self._json(lib.quire_fonts_json, _listed_page(page))
+        for e in out:
+            num, gen = e.pop("num"), e.pop("gen")
+            e["file"] = None if e["file"] is None else PdfRef(*e["file"])
+            e["ref"] = None if num is None else PdfRef(num, gen)
+        return [{"ref": e.pop("ref"), **e} for e in out]
+
+    def extract_image(
+        self,
+        image: dict | PdfRef | tuple[int, int] | int,
+        *,
+        type: str = "auto",
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> dict:
+        """An image (an entry of :meth:`images`, or a ref) as a file:
+        ``{"type", "ext", "width", "height", "data", "warnings"}``, ``type``
+        the MIME type. With ``type="auto"`` it is the stored JPEG or JPEG
+        2000 file when that alone shows the picture; else, and with
+        ``type="png"``, a PNG of the samples, a soft or explicit mask as
+        alpha and a stencil black where it paints. ``warnings`` are dicts
+        with ``code`` and ``msg``. An image that can't be decoded raises
+        ``unsupported``; one over ``max_bytes`` (at 4 bytes a pixel) is
+        refused, never scaled down."""
+        if isinstance(image, dict):
+            image = image.get("ref")
+            if not isinstance(image, PdfRef):
+                raise _invalid("expected an entry of images(), a PdfRef or an object number")
+        num, gen = self._unpack_ref(image)
+        if type not in ("auto", "png"):
+            raise _invalid('type must be "auto" or "png"')
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= 0xFFFFFFFF:
+            raise _invalid("max_bytes must be a whole number of bytes, 1–4294967295")
+        o = _lib.ExtractImageOptions()
+        lib.quire_extract_image_options_init(ctypes.byref(o))
+        o.png = type == "png"
+        o.max_bytes = max_bytes
+        out = _lib.ExtractedImage()
+        with self._lock:
+            _check(lib.quire_extract_image(self._handle(), num, gen, ctypes.byref(o), ctypes.byref(out)))
+        data, warnings = _take(out.data), json.loads(_take(out.warnings))
+        mime, ext = _lib.IMAGE_FILES[out.format]
+        return {
+            "type": mime,
+            "ext": ext,
+            "width": out.width,
+            "height": out.height,
+            "data": data,
+            "warnings": warnings,
+        }
+
+    def extract_font(self, font: dict | PdfRef | tuple[int, int] | int) -> dict:
+        """An embedded font's program as ``{"name", "ext", "data"}``, Type 1
+        programs as PFB files. ``font`` is an entry of :meth:`fonts` (one
+        without a ``ref`` is read from its ``file``) or a ref: a font
+        dictionary, or a font program stream, which gives an empty name."""
+        name = None
+        if isinstance(font, dict):
+            ref = font.get("ref")
+            if ref is None:
+                if "file" not in font or not (font["file"] is None or isinstance(font["file"], PdfRef)):
+                    raise _invalid("expected an entry of fonts(), a PdfRef or an object number")
+                name = str(font.get("name") or "")
+                ref = font["file"]
+                if ref is None:
+                    message = f'font "{name}" is not embedded in this PDF'
+                    raise QuireError("unsupported", "unsupported", message)
+            font = ref
+        num, gen = self._unpack_ref(font)
+        out = _lib.ExtractedFont()
+        try:
+            with self._lock:
+                _check(lib.quire_extract_font(self._handle(), num, gen, ctypes.byref(out)))
+        except QuireError as e:
+            if name is None:
+                raise
+            message = e.message.replace('font ""', f'font "{name}"', 1)
+            raise QuireError(e.status, e.code, message) from None
+        data, own, ext = _take(out.data), _take(out.name), _take(out.ext)
+        return {
+            "name": own.decode("utf-8") if name is None else name,
+            "ext": ext.decode("ascii"),
+            "data": data,
+        }
+
     # ---- Low-level object API (D143) ----
 
     @staticmethod
@@ -2031,13 +2277,17 @@ class Document:
         annotations: bool = True,
         raster_dpi: float = 150.0,
         layers: dict[int, bool] | None = None,
+        selectable_text: bool = False,
     ) -> str:
         """Page ``page`` as an SVG document: paths as vectors, text as glyph
         shapes, images as embedded PNGs, and shadings and soft masks as
-        images at ``raster_dpi``. ``layers`` as for :meth:`render`."""
+        images at ``raster_dpi``. ``layers`` as for :meth:`render`.
+        ``selectable_text`` adds the page's text, invisible, over the
+        drawing, so it can be selected, searched and read aloud."""
+        render = lib.quire_render_page_svg_selectable if selectable_text else lib.quire_render_page_svg
         buf = _lib.Buffer()
         with self._lock, self._choosing(layers):
-            _check(lib.quire_render_page_svg(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
+            _check(render(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
         return _take(buf).decode("utf-8")
 
     def to_vector_pdf(
@@ -2152,6 +2402,15 @@ def _layer_arrays(choices: dict[int, bool], name: str) -> tuple[ctypes.Array, ct
             raise _invalid(f"{name}[{k}] must be True or False")
     n = len(choices)
     return (ctypes.c_uint32 * n)(*choices.keys()), (ctypes.c_bool * n)(*choices.values()), n
+
+
+def _listed_page(page: int | None) -> int:
+    """The page ``images`` and ``fonts`` take, 0 for every page."""
+    if page is None:
+        return 0
+    if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 0xFFFFFFFF:
+        raise _invalid("page numbers are 1-based")
+    return page
 
 
 def _u8(v: int, name: str) -> int:

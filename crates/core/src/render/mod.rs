@@ -31,6 +31,8 @@ mod gamut;
 pub(crate) mod icc;
 mod image;
 mod interp;
+#[cfg(feature = "tables")]
+mod lines;
 pub(crate) mod oc;
 mod path;
 mod pdfout;

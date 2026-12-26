@@ -25,17 +25,23 @@
 
 use std::sync::Arc;
 
-use crate::content::{Rect, Visit, concat, walk_page_lenient};
+use crate::content::{
+    GraphicsState, Matrix, Rect, Visit, concat, matrix_of, parse, walk_ops, walk_page_lenient,
+};
 use crate::document::Document;
 use crate::error::Result;
 use crate::font::{Font, FontStyle};
-use crate::object::{Dict, Object};
+use crate::object::{Dict, ObjId, Object};
+use crate::pagetree::Page;
 use crate::redact::DisplayFrame;
+use crate::render::oc::OptionalContent;
 use crate::sortkey::order_of;
 
 pub(crate) mod actual;
 mod bidi;
 pub mod html;
+#[cfg(feature = "pattern-search")]
+pub mod pattern;
 pub mod search;
 
 pub use search::SearchOptions;
@@ -248,6 +254,53 @@ impl Document {
     /// The text of page `index` (0-based); see [`crate::text`].
     pub fn page_text(&self, index: usize, opts: &TextOptions) -> Result<TextPage> {
         let _op = self.operation();
+        let (page, mut c) = self.collector(index, None)?;
+        walk_page_lenient(self, &page, &mut |v| c.visit(self, v))?;
+        let blocks = layout(std::mem::take(&mut c.raws), opts);
+        Ok(c.into_page(blocks))
+    }
+
+    /// The text a drawing of page `index` shows, for the SVG text layer:
+    /// as [`Document::page_text`] with the default options, but without
+    /// text in layers hidden under `layers` (D95, D283), and with the text
+    /// of the annotations drawn when `annotations`, each one's in blocks of
+    /// its own after the page's. Characters that would take more than
+    /// `max_bytes` to gather are refused.
+    pub(crate) fn drawn_text(
+        &self,
+        index: usize,
+        annotations: bool,
+        layers: &[(ObjId, bool)],
+        max_bytes: usize,
+    ) -> Result<TextPage> {
+        let _op = self.operation();
+        let opts = TextOptions::default();
+        let oc = OptionalContent::of(self, layers);
+        let (page, mut c) = self.collector(index, oc.as_ref())?;
+        c.room = max_bytes;
+        walk_page_lenient(self, &page, &mut |v| c.visit(self, v))?;
+        let mut blocks = layout(std::mem::take(&mut c.raws), &opts);
+        if annotations {
+            // An appearance's MCIDs aren't the page's.
+            c.structs = Default::default();
+            self.appearances(&page, oc.as_ref(), &mut |ap, parent, m| {
+                c.appearance(self, ap, parent, m);
+                blocks.extend(layout(std::mem::take(&mut c.raws), &opts));
+                Ok(())
+            })?;
+        }
+        if c.room == 0 {
+            return Err(crate::render::vector::too_big(max_bytes));
+        }
+        Ok(c.into_page(blocks))
+    }
+
+    /// Page `index` and an empty collector of its text.
+    fn collector<'o>(
+        &self,
+        index: usize,
+        oc: Option<&'o OptionalContent>,
+    ) -> Result<(Page, Collector<'o>)> {
         // One page from the cached tree: `pages()` would clone them all.
         let page = self.page_tree()?.pages.get(index).cloned().ok_or_else(|| {
             crate::error::Error::new(
@@ -257,39 +310,40 @@ impl Document {
         })?;
         let frame = DisplayFrame::of(self, &page);
         let (width, height) = frame.size();
-        let mut c = Collector {
+        let c = Collector {
             frame,
-            width,
-            height,
+            area: Rect::new(0.0, 0.0, width, height),
             fonts: Vec::new(),
             raws: Vec::new(),
             marked: Vec::new(),
             structs: actual::page_actual(self, &page),
             used: Vec::new(),
+            oc,
+            skip: None,
+            room: usize::MAX,
         };
-        walk_page_lenient(self, &page, &mut |v| c.visit(self, v))?;
-        let Collector { fonts, raws, .. } = c;
-        let keep = opts.dedupe.then(|| dedupe_flags(&raws));
-        // Lines of nothing but spaces carry no text (and mustn't be
-        // merged into the gaps of others).
-        let lines: Vec<Line> = build_lines(raws, keep)
-            .into_iter()
-            .filter(|l| !l.chars.iter().all(Raw::is_space))
-            .collect();
-        let lines = merge_lines(lines);
-        let blocks = build_blocks(lines);
-        let blocks = if opts.reading_order {
-            order_blocks(blocks)
-        } else {
-            blocks
-        };
-        Ok(TextPage {
-            width,
-            height,
-            fonts,
-            blocks: blocks.into_iter().map(|b| finish_block(b, opts)).collect(),
-        })
+        Ok((page, c))
     }
+}
+
+/// Steps 2 to 5: characters laid out into blocks.
+#[inline(never)]
+fn layout(raws: Vec<Raw>, opts: &TextOptions) -> Vec<TextBlock> {
+    let keep = opts.dedupe.then(|| dedupe_flags(&raws));
+    // Lines of nothing but spaces carry no text (and mustn't be merged
+    // into the gaps of others).
+    let lines: Vec<Line> = build_lines(raws, keep)
+        .into_iter()
+        .filter(|l| !l.chars.iter().all(Raw::is_space))
+        .collect();
+    let lines = merge_lines(lines);
+    let blocks = build_blocks(lines);
+    let blocks = if opts.reading_order {
+        order_blocks(blocks)
+    } else {
+        blocks
+    };
+    blocks.into_iter().map(|b| finish_block(b, opts)).collect()
 }
 
 // ---------------------------------------------------------------------
@@ -378,10 +432,11 @@ fn frame_quad(d: (f64, f64), along: (f64, f64), across: (f64, f64)) -> Quad {
     ]
 }
 
-struct Collector {
+struct Collector<'o> {
     frame: DisplayFrame,
-    width: f64,
-    height: f64,
+    /// What can be seen, in displayed-page coordinates: the page, or the
+    /// part of it an annotation's appearance is clipped to.
+    area: Rect,
     fonts: Vec<TextFont>,
     raws: Vec<Raw>,
     /// Open marked-content sections: `None` unless the section has
@@ -391,6 +446,20 @@ struct Collector {
     structs: actual::PageActual,
     /// Structure elements whose text a section already gave.
     used: Vec<usize>,
+    /// The layers that hide content; `None` to read hidden content too.
+    oc: Option<&'o OptionalContent>,
+    /// The hidden content being passed over.
+    skip: Option<Skip>,
+    /// The bytes of characters it may still gather; 0 once over.
+    room: usize,
+}
+
+/// Hidden content (D95): a `/OC` section, or a hidden XObject's content.
+struct Skip {
+    /// The form depth of what is passed over; less means it has ended.
+    depth: usize,
+    /// For a section, how many are open inside it; `None` for an XObject.
+    open: Option<usize>,
 }
 
 /// A marked-content section with `/ActualText`.
@@ -404,10 +473,125 @@ struct Marked {
     /// Where the pen is at its start.
     pen: (f64, f64),
     size: f64,
+    /// Some of its content is hidden.
+    hid: bool,
 }
 
-impl Collector {
+impl Collector<'_> {
+    fn into_page(self, blocks: Vec<TextBlock>) -> TextPage {
+        let (width, height) = self.frame.size();
+        TextPage {
+            width,
+            height,
+            fonts: self.fonts,
+            blocks,
+        }
+    }
+
+    /// The text of one annotation's appearance, placed by `m`, as
+    /// rendering draws it: under its `/Matrix`, clipped to its `/BBox`,
+    /// with its own resources or `parent`'s. One that can't be read gives
+    /// none.
+    fn appearance(&mut self, doc: &Document, ap: &Object, parent: Option<&Dict>, m: Matrix) {
+        let Ok(Object::Stream(s)) = doc.resolve(ap) else {
+            return;
+        };
+        let get = |key: &[u8]| s.dict.get(key).and_then(|o| doc.resolve(o).ok());
+        if get(b"Subtype")
+            .and_then(Object::as_name)
+            .is_some_and(|t| t != b"Form")
+        {
+            return;
+        }
+        let Ok(data) = doc.decoded(s) else { return };
+        let start = GraphicsState {
+            ctm: concat(&matrix_of(get(b"Matrix")), &m),
+            ..GraphicsState::default()
+        };
+        let (width, height) = self.frame.size();
+        let mut area = Rect::new(0.0, 0.0, width, height);
+        if let Some(b) = Rect::from_array(get(b"BBox")) {
+            let Some(seen) = self.displayed(b.transform(&start.ctm)).intersect(&area) else {
+                return;
+            };
+            area = seen;
+        }
+        self.area = area;
+        self.marked.clear();
+        self.skip = None;
+        let res = dict_of(doc, s.dict.get(b"Resources")).or(parent);
+        walk_ops(doc, &parse(&data), res, start, &mut |v| self.visit(doc, v));
+    }
+
+    /// A rectangle of page space, in displayed-page coordinates.
+    fn displayed(&self, a: Rect) -> Rect {
+        let (x0, y0) = self.frame.to_display(a.x0, a.y0);
+        let (x1, y1) = self.frame.to_display(a.x1, a.y1);
+        Rect::new(x0, y0, x1, y1)
+    }
+
+    /// Whether this operation is in hidden content, or starts some.
+    fn hidden(&mut self, doc: &Document, v: &Visit<'_>) -> bool {
+        let Some(oc) = self.oc else { return false };
+        let depth = v.location.depth;
+        if let Some(skip) = &mut self.skip {
+            if depth >= skip.depth {
+                if depth == skip.depth
+                    && let Some(open) = skip.open
+                {
+                    match v.op.operator() {
+                        b"BMC" | b"BDC" => skip.open = Some(open.saturating_add(1)),
+                        b"EMC" => match open.checked_sub(1) {
+                            Some(n) => skip.open = Some(n),
+                            None => self.skip = None,
+                        },
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            // The form it was in has ended.
+            self.skip = None;
+        }
+        let operands = v.op.operands();
+        let skip = match v.op.operator() {
+            b"BDC" if operands.first().and_then(Object::as_name) == Some(b"OC".as_slice()) => {
+                // A group is told by its reference, so it stays unresolved.
+                let props = match operands.get(1) {
+                    Some(Object::Name(n)) => v
+                        .resources
+                        .and_then(|r| dict_of(doc, r.get(b"Properties")))
+                        .and_then(|p| p.get(n.as_bytes())),
+                    other => other,
+                };
+                props.is_some_and(|p| !oc.visible(doc, p)).then_some(Skip {
+                    depth,
+                    open: Some(0),
+                })
+            }
+            b"Do" => x_object(doc, v)
+                .and_then(|d| d.get(b"OC"))
+                .is_some_and(|o| !oc.visible(doc, o))
+                .then_some(Skip {
+                    depth: depth.saturating_add(1),
+                    open: None,
+                }),
+            _ => None,
+        };
+        if skip.is_none() {
+            return false;
+        }
+        for m in self.marked.iter_mut().flatten() {
+            m.hid = true;
+        }
+        self.skip = skip;
+        true
+    }
+
     fn visit(&mut self, doc: &Document, v: &Visit<'_>) {
+        if self.hidden(doc, v) {
+            return;
+        }
         match v.op.operator() {
             b"BMC" => self.marked.push(None),
             b"BDC" => {
@@ -475,36 +659,22 @@ impl Collector {
             drawn: None,
             pen: self.frame.to_display(m[4], m[5]),
             size: (t.size * self.frame.unit).max(0.0),
+            hid: false,
         })
     }
 
     /// Note what a painting operation covers, for the open sections.
     fn paint(&mut self, doc: &Document, v: &Visit<'_>) {
         let area = match v.op.operator() {
-            b"Do" => {
-                let is_image = match (v.op.operands().first(), v.resources) {
-                    (Some(Object::Name(n)), Some(res)) => res
-                        .get(b"XObject")
-                        .and_then(|x| doc.resolve(x).ok())
-                        .and_then(Object::as_dict)
-                        .and_then(|x| x.get(n.as_bytes()))
-                        .and_then(|x| doc.resolve(x).ok())
-                        .and_then(Object::as_dict)
-                        .is_some_and(|d| {
-                            d.get(b"Subtype").and_then(Object::as_name) == Some(b"Image")
-                        }),
-                    _ => false,
-                };
-                is_image.then(|| Rect::new(0.0, 0.0, 1.0, 1.0).transform(&v.state.ctm))
-            }
+            b"Do" => x_object(doc, v)
+                .is_some_and(|d| d.get(b"Subtype").and_then(Object::as_name) == Some(b"Image"))
+                .then(|| Rect::new(0.0, 0.0, 1.0, 1.0).transform(&v.state.ctm)),
             b"BI" => Some(Rect::new(0.0, 0.0, 1.0, 1.0).transform(&v.state.ctm)),
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => v.path,
             _ => None,
         };
         let Some(a) = area else { return };
-        let (x0, y0) = self.frame.to_display(a.x0, a.y0);
-        let (x1, y1) = self.frame.to_display(a.x1, a.y1);
-        let r = Rect::new(x0, y0, x1, y1);
+        let r = self.displayed(a);
         if !(r.x0.is_finite() && r.x1.is_finite() && r.y0.is_finite() && r.y1.is_finite()) {
             return;
         }
@@ -517,6 +687,12 @@ impl Collector {
                 None => m.drawn = Some(r),
             }
         }
+    }
+
+    /// Count `bytes` of gathered text; false once there's no room.
+    fn take(&mut self, bytes: usize) -> bool {
+        self.room = self.room.saturating_sub(bytes);
+        self.room > 0
     }
 
     fn font_id(&mut self, font: &Font) -> usize {
@@ -570,7 +746,10 @@ impl Collector {
         let stroke = matches!(t.render_mode, 1 | 5);
         let colour = rgb(if stroke { &st.stroke } else { &st.fill });
         let font_id = self.font_id(font);
-        let page = Rect::new(0.0, 0.0, self.width, self.height);
+        let page = self.area;
+        if !self.take(v.glyphs.len().saturating_mul(size_of::<Raw>())) {
+            return;
+        }
         self.raws.reserve(v.glyphs.len());
         for g in v.glyphs {
             let text = clean(char_text(font, g.code, g.source.len));
@@ -605,12 +784,16 @@ impl Collector {
     /// drew, else at the pen.
     fn replace(&mut self, m: Marked) {
         let text = clean(m.text);
-        if text.is_empty() {
+        if text.is_empty() || !self.take(text.len()) {
             self.raws.truncate(m.start);
             return;
         }
         if m.start >= self.raws.len() {
             self.raws.truncate(m.start);
+            // Text standing in for hidden content is hidden with it.
+            if m.hid && m.drawn.is_none() {
+                return;
+            }
             self.place(text, m.drawn, m.pen, m.size);
             return;
         }
@@ -642,8 +825,7 @@ impl Collector {
     /// (as high as it is, at most as wide as the text needs), else a line
     /// at the pen.
     fn place(&mut self, text: String, drawn: Option<Rect>, pen: (f64, f64), size: f64) {
-        let page = Rect::new(0.0, 0.0, self.width, self.height);
-        let (a, b, size) = match drawn.and_then(|r| r.intersect(&page)) {
+        let (a, b, size) = match drawn.and_then(|r| r.intersect(&self.area)) {
             Some(r) if r.y1 - r.y0 > 0.5 => (
                 (r.x0, r.x1.max(r.x0 + 0.5)),
                 (r.y0, r.y1),
@@ -700,6 +882,19 @@ fn char_text(font: &Font, code: u32, len: usize) -> String {
         }
         _ => "\u{FFFD}".into(),
     }
+}
+
+fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
+    doc.resolve(o?).ok()?.as_dict()
+}
+
+/// The dictionary of the XObject a `Do` draws.
+fn x_object<'a>(doc: &'a Document, v: &Visit<'a>) -> Option<&'a Dict> {
+    let Some(Object::Name(n)) = v.op.operands().first() else {
+        return None;
+    };
+    let all = dict_of(doc, v.resources?.get(b"XObject"))?;
+    dict_of(doc, all.get(n.as_bytes()))
 }
 
 /// A `BDC`'s property list (inline, or named in the stream's

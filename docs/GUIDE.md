@@ -24,7 +24,7 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 Three more optional packages hold data: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
 
-Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md).
+Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md), or the [command-line tool](../crates/cli/README.md).
 
 ## Setup: Node and browsers
 
@@ -502,6 +502,33 @@ Rects are displayed-page coordinates (top-left origin). Images that can't be dec
 
 Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file.
 
+### Undo and redo
+
+Undo is off until you turn it on. From then on each editing call is one step, and edits made earlier can't be undone.
+
+```js
+pdf.enableUndo();                 // keeps the last 100 steps; { maxSteps } changes that
+pdf.rotate([1], 90);
+pdf.fill({ name: "Ada Lovelace", agree: true });   // one step, however many fields
+pdf.undo();                       // true: the fields are as before
+pdf.redo();                       // true: filled again
+console.log(pdf.undoSteps, pdf.redoSteps);         // 2 0
+
+// Several calls as one step. If the function throws, their edits are reverted.
+pdf.edit(() => {
+  pdf.deletePages([2]);
+  pdf.insertBlankPage(2, { width: 595, height: 842 });
+});
+```
+
+`undo` and `redo` return `false` when there is nothing to do. A new edit forgets the steps that were undone. The function passed to `edit` must be synchronous. An editing call that fails can leave part of its change behind, as it does without undo, and undo removes it too.
+
+A step holds in memory the old values of what it changed, until the step is dropped. A full save writes the document as it is now, never what was undone or replaced. That content stays in memory while its step does, so after a redaction, `pdf.enableUndo({ maxSteps: 0 })` turns undo off and forgets it. Text drawn with an embedded font is the exception: if the font is used again, its subset still has the undone text's glyphs.
+
+`addFont` and `sign` are not steps: a font handle keeps working whatever you undo. Warnings are not undone.
+
+In Rust: `enable_undo`, `checkpoint` (ends a step), `begin_edit` and `end_edit`, `undo` and `redo`. In C the calls start `quire_`; in Python, `edit` is a context manager.
+
 ### Sign
 
 PAdES B-B, or B-T with a timestamp, written as an incremental update so earlier signatures stay valid. `sign()` returns the signed bytes; the `Pdf` is not modified. Quire does no networking and holds no keys: you provide the certificate and a `signer` callback.
@@ -780,9 +807,10 @@ await writeFile("page1.svg", svg);
 using flat = Pdf.pagesToPdf(pdf, { pages: "1-3" });  // a new Pdf; `pdf` is unchanged
 await writeFile("flat.pdf", flat.save());
 // both take { annotations: false, rasterDpi: 300 }
+const page = pdf.renderPageSvg(0, { selectableText: true });  // with text you can select
 ```
 
-Paths stay vectors, with their fills, strokes, dashes and clips, and colours stay in the device family they resolved to in the PDF output (gray, RGB or CMYK; SVG is sRGB). Text becomes glyph shapes: each glyph is written once and reused, but it can't be selected or searched (extract it with `pageText` instead). Images are embedded losslessly (PNG in SVG, Flate in PDF), each once however often it's drawn, so a page of JPEG photos grows. Transparency groups, blend modes and opacity carry over. Shadings, soft masks and tiling patterns of more than 4,096 cells become images at `rasterDpi` (default 150). The PDF has each page upright at its displayed size and keeps nothing else: no fonts, annotations (their appearances are drawn unless `annotations: false`), form fields, links, outline or metadata. In Rust: `Document::render_page_svg` and `Document::pages_to_pdf` with `render::VectorOptions`.
+Paths stay vectors, with their fills, strokes, dashes and clips, and colours stay in the device family they resolved to in the PDF output (gray, RGB or CMYK; SVG is sRGB). Text becomes glyph shapes: each glyph is written once and reused. The shapes can't be selected or searched; for an SVG, `selectableText: true` adds the text itself over them, invisible, so it can be selected, copied, searched and read by screen readers (in Rust `VectorOptions::selectable_text`, in C `quire_render_page_svg_selectable`, in Python `render_svg(..., selectable_text=True)`). That text is in reading order, one `<text>` a line and one `<tspan>` a word, and includes OCR text and the text of the annotations drawn, but not text in hidden layers. The drawing is the same with or without it. The PDF output has no such option (extract its source's text with `pageText`). Images are embedded losslessly (PNG in SVG, Flate in PDF), each once however often it's drawn, so a page of JPEG photos grows. Transparency groups, blend modes and opacity carry over. Shadings, soft masks and tiling patterns of more than 4,096 cells become images at `rasterDpi` (default 150). The PDF has each page upright at its displayed size and keeps nothing else: no fonts, annotations (their appearances are drawn unless `annotations: false`), form fields, links, outline or metadata. In Rust: `Document::render_page_svg` and `Document::pages_to_pdf` with `render::VectorOptions`.
 
 **Re-rendering is cheaper.** A `Pdf` keeps what it decoded for earlier renders: images (up to 64 MB per document), reused at any size that decodes them the same way, so zooming in steps decodes an image only when it needs more of its detail (D177); each page's and form's parsed content (up to 32 MB, D178); and fonts with their rasterised glyphs. Rendering the same page again, or more pages of the same document, reuses them. Editing the document or registering fonts makes the next render start afresh, and `free()` releases everything. In Rust, pass one `RenderCache` to every `Document::render_page_with` call for a document.
 
@@ -932,7 +960,7 @@ pdf.search("Quire", { caseSensitive: true, page: 0 });
 
 Matching is case-insensitive by default. Runs of spaces and line breaks match one space, and a hyphen that ends a line is optional, so `"example"` finds `exam-` / `ple`. The quads are in the same coordinates as `textPage`, so they can be drawn as highlights or passed to `redact` (take each quad's bounding box).
 
-`search` also takes a regular expression, and `ignoreAccents` (JavaScript and Python only; Rust and C have plain search only):
+`search` also takes a regular expression, and `ignoreAccents`:
 
 ```js
 pdf.search(/invoice (no\.|number) \d+/i);      // a pattern; its i flag sets the case
@@ -946,11 +974,13 @@ doc.search(re.compile(r"total \d+", re.IGNORECASE))
 doc.search("cafe", ignore_accents=True)
 ```
 
+In Rust: `TextPage::search`, `search_ignoring_accents`, and `search_pattern` with a `TextPattern`; in C `quire_search`, and `quire_search_with` for a pattern or accents. Patterns there are in the syntax of the [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, which has no lookaround or backreferences, and no pattern can take exponential time. Its `\w` also differs a little: it includes combining marks, and not `½` or `²`.
+
 - **A pattern** sees the page's text with hyphenated words joined, as `{ dehyphenate: true }` gives it, and each run of spaces and line breaks as one space. With the `m` flag (`re.MULTILINE`), a run with a line break is one `\n` instead. Another hyphen that ends a line inside a paragraph stays, and without `m` the break after it goes: `555-` / `1234` reads `555-1234` (a dash after a space keeps its space). An inline `(?m:…)` sets `^` and `$` but doesn't keep the breaks. Don't pass `caseSensitive` with a pattern. The `g` and `y` flags are ignored, and matches that are empty or only spaces are skipped.
-- **A slow pattern** takes as long as it takes, so don't run patterns from people you don't trust.
+- **A slow pattern** takes as long as it takes, so in JavaScript and Python don't run patterns from people you don't trust.
 - **`ignoreAccents`** drops accent marks from the page and from the query: those of Latin, Greek and Cyrillic, Hebrew points, and Arabic vowel marks, hamza and madda. So `й` matches `и`. Letters such as `ø`, `đ`, `ł` and `ß` have no mark to drop and stay as they are, as do Indic and Thai vowel signs and Japanese voicing marks. In a pattern, a range such as `[à-ö]` also matches its letters without their accents; an escape such as `\u00e9` is left as it is.
 
-**HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::search(query, &SearchOptions)` and `TextPage::to_html()`.
+**HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left lines are put in reading order from where their glyphs are, without explicit embeddings or isolates, so a line that mixes directions may come in another word order than it was written in.
 
@@ -990,9 +1020,25 @@ Limits:
 - An ICC profile kept in the PDF isn't in a stored JPEG. Use `{ type: "png" }` for colours as drawn.
 - Fonts may be subsets, with only the glyphs the document uses. They are subject to their licence.
 
+The same calls in the other languages, with pages from 1 in Python and C:
+
+```python
+from pathlib import Path
+
+for image in doc.images():                 # or doc.images(1) for one page
+    out = doc.extract_image(image)         # type="png" always gives a PNG
+    Path(f"image-{image['ref'].num}.{out['ext']}").write_bytes(out["data"])
+for i, font in enumerate(doc.fonts()):
+    if font["format"] is not None:
+        out = doc.extract_font(font)
+        Path(f"font-{i}.{out['ext']}").write_bytes(out["data"])
+```
+
+In Rust: `Document::images`, `fonts`, `extract_image` and `extract_font`; in C `quire_images_json`, `quire_fonts_json`, `quire_extract_image` and `quire_extract_font`. They have the JBIG2 and JPEG 2000 decoders built in.
+
 ### Tables and Markdown
 
-`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown. Both are part of the JavaScript package.
+`pageTables` returns the tables of a page, and `pageMarkdown` writes the page as GitHub Flavored Markdown.
 
 ```js
 const [table] = pdf.pageTables(0);
@@ -1035,6 +1081,8 @@ A chart or a technical drawing with a grid and labels can come out as a table.
 - **Escaping:** characters Markdown or HTML would act on are escaped, so text from the PDF can't add Markdown or HTML markup. GitHub Flavored Markdown viewers still turn bare `www.` and `http://` text and e-mail addresses into links by themselves. Images aren't written.
 
 Both methods draw the page to find its lines, so a page full of large pictures takes longer (up to a few seconds), and `pdf.warnings` may gain warnings from drawing, such as `missing-font`.
+
+In Python: `doc.tables(1, borderless=True)` and `doc.markdown(1, tables=False, reading_order=False)`, with pages from 1 and the same keys. In Rust: `Document::page_tables` and `page_markdown`, with `TableOptions` and `MarkdownOptions`; in C `quire_page_tables_json` and `quire_page_markdown`. These don't encode the page's pictures, so they are several times faster.
 
 ### Objects (low level)
 

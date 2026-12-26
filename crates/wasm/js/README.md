@@ -69,6 +69,11 @@ using part = Pdf.merge([{ pdf, pages: "5-8" }]);
 pdf.fill({ name: "Ada Lovelace", agree: true });
 pdf.flatten();
 
+// Undo and redo (opt-in): one step per call, or per edit()
+pdf.enableUndo();
+pdf.edit(() => { pdf.rotate([1], 90); pdf.deletePages([2]); });
+pdf.undo();  pdf.redo();
+
 // Compress: lossless, lossy, or to a size limit
 pdf.save({ compress: true });
 pdf.save({ compress: true, images: { quality: 75, maxDpi: 150 } });

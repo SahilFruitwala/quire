@@ -121,6 +121,9 @@ def test_svg_and_vector_pdf():
         svg = doc.render_svg(1)
         assert svg.startswith("<?xml") and "<use" in svg
         assert "<path" in doc.render_svg(1, annotations=False, raster_dpi=72)
+        assert "<text" not in svg
+        selectable = doc.render_svg(1, selectable_text=True)
+        assert 'class="quire-text"' in selectable and "<tspan " in selectable
         with doc.to_vector_pdf() as out:
             assert out.page_count == doc.page_count
             assert min(out.render(1, dpi=36, format="gray").samples) < 128

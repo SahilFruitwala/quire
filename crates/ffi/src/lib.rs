@@ -35,25 +35,31 @@ use quire_pdf::{
 
 mod annots;
 mod attach;
+mod extract;
 mod forms;
+mod history;
 mod layers;
 mod nav;
 mod objects;
 mod open;
 mod pages;
 mod sign;
+mod tables;
 mod text;
 mod write;
 
 pub use annots::*;
 pub use attach::*;
+pub use extract::*;
 pub use forms::*;
+pub use history::*;
 pub use layers::*;
 pub use nav::*;
 pub use objects::*;
 pub use open::*;
 pub use pages::*;
 pub use sign::*;
+pub use tables::*;
 pub use text::*;
 pub use write::*;
 
@@ -300,11 +306,15 @@ unsafe fn doc_ref<'a>(doc: *const QuireDoc) -> Result<&'a QuireDoc> {
     unsafe { doc.as_ref() }.ok_or_else(|| bad("doc is NULL"))
 }
 
+/// For a call that may edit: it is an undo step of its own (D297).
+///
 /// # Safety
 /// `doc` is NULL or a live handle not used elsewhere during the call.
 unsafe fn doc_mut<'a>(doc: *mut QuireDoc) -> Result<&'a mut QuireDoc> {
     // SAFETY: as `doc_ref`, and the handle is not shared during the call.
-    unsafe { doc.as_mut() }.ok_or_else(|| bad("doc is NULL"))
+    let d = unsafe { doc.as_mut() }.ok_or_else(|| bad("doc is NULL"))?;
+    d.doc.checkpoint();
+    Ok(d)
 }
 
 /// 1-based page numbers to 0-based indices.
@@ -1550,16 +1560,46 @@ pub unsafe extern "C" fn quire_render_page_svg(
     raster_dpi: f64,
     out: *mut QuireBuffer,
 ) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { render_svg(doc, page, annotations, raster_dpi, false, out) }
+}
+
+/// `quire_render_page_svg`, with the page's text also there as invisible
+/// `<text>` over the drawing, to select, copy, search and read aloud.
+///
+/// # Safety
+/// `doc` is a live handle; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_svg_selectable(
+    doc: *const QuireDoc,
+    page: u32,
+    annotations: bool,
+    raster_dpi: f64,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { render_svg(doc, page, annotations, raster_dpi, true, out) }
+}
+
+/// # Safety
+/// As `quire_render_page_svg`.
+unsafe fn render_svg(
+    doc: *const QuireDoc,
+    page: u32,
+    annotations: bool,
+    raster_dpi: f64,
+    selectable_text: bool,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
     guard(|| {
         // SAFETY: per this function's contract.
         let out = unsafe { out_ptr(out, "out") }?;
         *out = QuireBuffer::EMPTY;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
-        let svg = d.doc.render_page_svg(
-            page_index(page)?,
-            &d.vector_options(annotations, raster_dpi),
-        )?;
+        let mut o = d.vector_options(annotations, raster_dpi);
+        o.selectable_text = selectable_text;
+        let svg = d.doc.render_page_svg(page_index(page)?, &o)?;
         *out = QuireBuffer::from_vec(svg.into_bytes());
         Ok(())
     })

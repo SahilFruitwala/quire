@@ -1,6 +1,6 @@
 # Quire for Python
 
-The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+. Merge, split, edit, fill, redact, compress, render and extract text. It calls the native library through `ctypes`, so there are no Python dependencies.
+The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+. Merge, split, edit, fill, redact, compress, render, and extract text, tables, images and fonts. It calls the native library through `ctypes`, so there are no Python dependencies.
 
 ## Install
 
@@ -71,7 +71,7 @@ pnm = doc.render_pnm(1, dpi=150)          # PGM or PPM, uncompressed
 pam = doc.render_pam(1, transparent=True) # PAM, uncompressed, with alpha
 cbz = doc.render_cbz(dpi=150)             # every page, PNG
 some = doc.render_cbz([1, 2], quality=80, dpi=150)  # chosen pages, JPEG
-svg = doc.render_svg(1)
+svg = doc.render_svg(1)                   # selectable_text=True: text can be selected and searched
 
 text = doc.text(1)
 hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
@@ -80,6 +80,24 @@ doc.search("cafe", ignore_accents=True)   # also finds "Café"
 ```
 
 PNM and PAM are files that command-line image tools read directly. PNM has no transparency, and PAM keeps it. A CBZ (comic book archive) holds one PNG or JPEG a page and records each image's resolution, so its pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive.
+
+Tables and Markdown ([what is found](../docs/GUIDE.md#tables-and-markdown)):
+
+```python
+for table in doc.tables(1):               # borderless=True: also tables with no lines
+    print(table["rows"])                  # [["Name", "Qty"], ["Apple", "2"]]
+md = doc.markdown(1)                      # GitHub Flavored Markdown
+```
+
+Images and fonts as files ([limits](../docs/GUIDE.md#extract-images-and-fonts)):
+
+```python
+for image in doc.images():                # or doc.images(1) for one page
+    out = doc.extract_image(image)        # {"type", "ext", "width", "height", "data", "warnings"}
+for font in doc.fonts():
+    if font["format"] is not None:        # embedded
+        out = doc.extract_font(font)      # {"name", "ext", "data"}
+```
 
 Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.
 
@@ -100,6 +118,10 @@ doc.flatten()
 doc.metadata = {**doc.metadata, "title": "Report"}
 doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
 ```
+
+### Undo and redo
+
+`doc.enable_undo()` starts recording edits; then `doc.undo()` and `doc.redo()` work, one editing call at a time. `with doc.edit():` makes several calls one step, and reverts them if the block raises. See [Undo and redo](../docs/GUIDE.md#undo-and-redo).
 
 ### Verify signatures
 

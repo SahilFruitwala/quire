@@ -447,6 +447,100 @@ pub(crate) fn run_page(
     r
 }
 
+/// What draws an annotation's appearance: the stream, the resources it
+/// falls back on, and where it goes.
+type DrawAppearance<'a> = dyn FnMut(&Object, Option<&Dict>, Matrix) -> Result<()> + 'a;
+
+impl Document {
+    /// Call `draw(appearance, parent resources, matrix)` for what is drawn
+    /// over a page's content for its annotations (#122, D91): each
+    /// one's normal appearance, as flattening places it (D31): `/AP /N`,
+    /// or its `/AS` state, mapped from its transformed `/BBox` onto
+    /// `/Rect`. Hidden and no-view annotations, and pop-ups, aren't drawn.
+    /// Widgets whose appearance has no `/Resources` use the form's `/DR`.
+    /// Text and choice widgets without an appearance, or all of them under
+    /// `/NeedAppearances`, get one generated from their value (D94).
+    pub(crate) fn appearances(
+        &self,
+        page: &Page,
+        oc: Option<&OptionalContent>,
+        draw: &mut DrawAppearance<'_>,
+    ) -> Result<()> {
+        let doc = self;
+        let Ok(Object::Array(annots)) = doc.get_key(&page.dict, b"Annots") else {
+            return Ok(());
+        };
+        let acro = doc.acroform();
+        let dr = acro
+            .as_ref()
+            .and_then(|a| doc.get_key(a, b"DR").ok()?.as_dict().cloned());
+        let need = acro
+            .as_ref()
+            .is_some_and(|a| matches!(doc.get_key(a, b"NeedAppearances"), Ok(Object::Bool(true))));
+        let rotate = crate::redact::DisplayFrame::of(doc, page).rotate;
+        // Widget → its terminal field, built on first use.
+        let mut fields: Option<HashMap<ObjId, ObjId>> = None;
+        for a in annots {
+            let Ok(Object::Dict(d)) = doc.resolve(a) else {
+                continue;
+            };
+            let subtype = doc.get_key(d, b"Subtype").ok().and_then(Object::as_name);
+            if subtype == Some(b"Popup".as_slice()) {
+                continue;
+            }
+            if let (Some(oc), Some(o)) = (oc, d.get(b"OC"))
+                && !oc.visible(doc, o)
+            {
+                continue;
+            }
+            let widget = subtype == Some(b"Widget".as_slice());
+            let placed = doc.placement(d);
+            let generated = match (widget, a.as_ref_id()) {
+                (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
+                    let map = fields.get_or_insert_with(|| {
+                        let mut m = HashMap::new();
+                        for f in doc.locate_fields().iter() {
+                            for w in &f.widgets {
+                                m.insert(*w, f.id);
+                            }
+                        }
+                        m
+                    });
+                    match map.get(&id) {
+                        Some(field) if !hidden(doc, d) => doc
+                            .generated_appearance(*field, id)
+                            .zip(rect_origin(doc, d)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let parent = if widget { dr.as_ref() } else { None };
+            let (ap, m) = match (generated, placed) {
+                (Some((s, (x, y))), _) => (Object::Stream(Box::new(s)), [1.0, 0.0, 0.0, 1.0, x, y]),
+                (None, Some(p)) => p,
+                (None, None) => continue,
+            };
+            // NoRotate (`/F` bit 5): upright on a rotated page, turned
+            // about the rectangle's upper-left corner (§12.5.3, D96).
+            let m = match (no_rotate(doc, d), rotate, upper_left(doc, d)) {
+                (true, r @ (90 | 180 | 270), Some((px, py))) => {
+                    let (sin, cos) = (r as f64).to_radians().sin_cos();
+                    let turn = [cos, sin, -sin, cos, 0.0, 0.0];
+                    let about = concat(
+                        &concat(&[1.0, 0.0, 0.0, 1.0, -px, -py], &turn),
+                        &[1.0, 0.0, 0.0, 1.0, px, py],
+                    );
+                    concat(&m, &about)
+                }
+                _ => m,
+            };
+            draw(&ap, parent, m)?;
+        }
+        Ok(())
+    }
+}
+
 /// The blend mode an ExtGState sets: `/BM` as a name, or an array to take
 /// the first known one of (§11.6.3).
 fn blend_of(doc: &Document, ext: &Dict) -> Option<Blend> {
@@ -2414,86 +2508,13 @@ impl Interp<'_> {
         }
     }
 
-    /// Draw the page's annotations over its content (#122, D91): each
-    /// one's normal appearance, as flattening places it (D31): `/AP /N`,
-    /// or its `/AS` state, mapped from its transformed `/BBox` onto
-    /// `/Rect`. Hidden and no-view annotations, and pop-ups, aren't drawn.
-    /// Widgets whose appearance has no `/Resources` use the form's `/DR`.
-    /// Text and choice widgets without an appearance, or all of them under
-    /// `/NeedAppearances`, get one generated from their value (D94).
+    /// Draw the page's annotations over its content.
     fn annotations(&mut self, page: &Page) -> Result<()> {
-        let doc = self.doc;
-        let Ok(Object::Array(annots)) = doc.get_key(&page.dict, b"Annots") else {
-            return Ok(());
-        };
-        let acro = doc.acroform();
-        let dr = acro
-            .as_ref()
-            .and_then(|a| doc.get_key(a, b"DR").ok()?.as_dict().cloned());
-        let need = acro
-            .as_ref()
-            .is_some_and(|a| matches!(doc.get_key(a, b"NeedAppearances"), Ok(Object::Bool(true))));
-        let rotate = crate::redact::DisplayFrame::of(doc, page).rotate;
-        // Widget → its terminal field, built on first use.
-        let mut fields: Option<HashMap<ObjId, ObjId>> = None;
-        for a in annots {
-            let Ok(Object::Dict(d)) = doc.resolve(a) else {
-                continue;
-            };
-            let subtype = doc.get_key(d, b"Subtype").ok().and_then(Object::as_name);
-            if subtype == Some(b"Popup".as_slice()) {
-                continue;
-            }
-            if let (Some(oc), Some(o)) = (&self.oc, d.get(b"OC"))
-                && !oc.visible(doc, o)
-            {
-                continue;
-            }
-            let widget = subtype == Some(b"Widget".as_slice());
-            let placed = doc.placement(d);
-            let generated = match (widget, a.as_ref_id()) {
-                (true, Some(id)) if acro.is_some() && (need || placed.is_none()) => {
-                    let map = fields.get_or_insert_with(|| {
-                        let mut m = HashMap::new();
-                        for f in doc.locate_fields().iter() {
-                            for w in &f.widgets {
-                                m.insert(*w, f.id);
-                            }
-                        }
-                        m
-                    });
-                    match map.get(&id) {
-                        Some(field) if !hidden(doc, d) => doc
-                            .generated_appearance(*field, id)
-                            .zip(rect_origin(doc, d)),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let parent = if widget { dr.as_ref() } else { None };
-            let (ap, m) = match (generated, placed) {
-                (Some((s, (x, y))), _) => (Object::Stream(Box::new(s)), [1.0, 0.0, 0.0, 1.0, x, y]),
-                (None, Some(p)) => p,
-                (None, None) => continue,
-            };
-            // NoRotate (`/F` bit 5): upright on a rotated page, turned
-            // about the rectangle's upper-left corner (§12.5.3, D96).
-            let m = match (no_rotate(doc, d), rotate, upper_left(doc, d)) {
-                (true, r @ (90 | 180 | 270), Some((px, py))) => {
-                    let (sin, cos) = (r as f64).to_radians().sin_cos();
-                    let turn = [cos, sin, -sin, cos, 0.0, 0.0];
-                    let about = concat(
-                        &concat(&[1.0, 0.0, 0.0, 1.0, -px, -py], &turn),
-                        &[1.0, 0.0, 0.0, 1.0, px, py],
-                    );
-                    concat(&m, &about)
-                }
-                _ => m,
-            };
-            self.form(&ap, parent, &GState::new(m), 0)?;
-        }
-        Ok(())
+        let oc = self.oc.clone();
+        self.doc
+            .appearances(page, oc.as_deref(), &mut |ap, parent, m| {
+                self.form(ap, parent, &GState::new(m), 0)
+            })
     }
 
     /// Run a form XObject.
