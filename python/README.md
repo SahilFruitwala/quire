@@ -4,12 +4,18 @@ The [Quire](https://github.com/SahilFruitwala/quire) PDF engine for Python 3.9+.
 
 ## Install
 
-The package is **not on PyPI**. (`quire` on PyPI is an unrelated project.) Use a wheel from the [GitHub releases](https://github.com/SahilFruitwala/quire/releases), or build one:
+```sh
+pip install quire-pdf-engine
+```
+
+`quire` and `quirepdf` on PyPI are unrelated projects. Don't install `quire` beside this package: both have a module of that name. There are wheels for Linux (glibc 2.28 or later) and macOS, each on x86-64 and arm64, and for Windows on x86-64.
+
+New versions reach PyPI about once a week. Every release has its wheels on [GitHub](https://github.com/SahilFruitwala/quire/releases). To build one yourself:
 
 ```sh
 git clone https://github.com/SahilFruitwala/quire && cd quire
-scripts/build-wheel.sh            # needs Rust; writes dist/quire_pdf-*.whl
-pip install dist/quire_pdf-*.whl
+scripts/build-wheel.sh            # needs Rust; writes dist/quire_pdf_engine-*.whl
+pip install dist/quire_pdf_engine-*.whl
 ```
 
 To work from a checkout without a wheel:
@@ -81,7 +87,7 @@ doc.search("cafe", ignore_accents=True)   # also finds "Café"
 
 PNM and PAM are files that command-line image tools read directly. PNM has no transparency, and PAM keeps it. A CBZ (comic book archive) holds one PNG or JPEG a page and records each image's resolution, so its pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive.
 
-Tables and Markdown ([what is found](../docs/GUIDE.md#tables-and-markdown)):
+Tables and Markdown ([what is found](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#tables-and-markdown)):
 
 ```python
 for table in doc.tables(1):               # borderless=True: also tables with no lines
@@ -89,7 +95,7 @@ for table in doc.tables(1):               # borderless=True: also tables with no
 md = doc.markdown(1)                      # GitHub Flavored Markdown
 ```
 
-Images and fonts as files ([limits](../docs/GUIDE.md#extract-images-and-fonts)):
+Images and fonts as files ([limits](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#extract-images-and-fonts)):
 
 ```python
 for image in doc.images():                # or doc.images(1) for one page
@@ -121,7 +127,7 @@ doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
 
 ### Undo and redo
 
-`doc.enable_undo()` starts recording edits; then `doc.undo()` and `doc.redo()` work, one editing call at a time. `with doc.edit():` makes several calls one step, and reverts them if the block raises. See [Undo and redo](../docs/GUIDE.md#undo-and-redo).
+`doc.enable_undo()` starts recording edits; then `doc.undo()` and `doc.redo()` work, one editing call at a time. `with doc.edit():` makes several calls one step, and reverts them if the block raises. See [Undo and redo](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#undo-and-redo).
 
 ### Verify signatures
 
@@ -133,7 +139,7 @@ for r in quire.verify_signatures(Path("signed.pdf").read_bytes(),
     print(r["field"], r["integrity"]["status"], r["laterChanges"]["kind"], r["trust"]["status"])
 ```
 
-The reports have the keys of the JavaScript API; times are aware `datetime`s and `signer["certificate"]` is bytes. `at=` (a `datetime` with a time zone, default now) is when certificates must be valid. There is no single "valid" answer: an intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked. See [Verify signatures](../docs/GUIDE.md#verify-signatures) for the limits.
+The reports have the keys of the JavaScript API; times are aware `datetime`s and `signer["certificate"]` is bytes. `at=` (a `datetime` with a time zone, default now) is when certificates must be valid. There is no single "valid" answer: an intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked. See [Verify signatures](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#verify-signatures) for the limits.
 
 ### Passwords
 
@@ -150,4 +156,4 @@ Calls release the GIL, so separate documents can be processed in parallel thread
 
 ## Licence
 
-Quire Attribution License (see the repository [`LICENSE`](../LICENSE)).
+Quire Attribution License (see the repository [`LICENSE`](https://github.com/SahilFruitwala/quire/blob/master/LICENSE)).

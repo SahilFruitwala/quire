@@ -1,0 +1,100 @@
+# Publishes the Python package to PyPI (D299): the wheels of a GitHub release,
+# which wheel.yml built and tested. Nothing is built here. PyPI trusts this
+# file by its name and the environment's (`pypi` or `testpypi`), so renaming
+# either breaks publishing.
+#
+# Weekly, since every version counts towards PyPI's 10 GB per project; run it
+# by hand for a version that can't wait, or to try one on TestPyPI. The weekly
+# run does nothing until the project is on PyPI. A published version can't be
+# replaced, and files that are already there are skipped.
+name: Publish to PyPI
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      index:
+        description: Where to publish
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+      version:
+        description: The version, without the v; empty for the newest with every wheel
+        type: string
+        default: ""
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+env:
+  WHEELS: 5 # one per platform in version.yml, two for macOS
+
+jobs:
+  wheels:
+    name: Get the release's wheels
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.exists.outputs.publish }}
+    steps:
+      - name: Check that the project is on PyPI
+        id: exists
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=200
+          if [ "$EVENT" = schedule ]; then
+            code=$(curl -sS --retry 4 -o /dev/null -w '%{http_code}' https://pypi.org/pypi/quire-pdf-engine/json)
+          fi
+          case "$code" in
+            200) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "::notice::Not on PyPI yet: run this workflow by hand first." ;;
+            *) echo "::error::PyPI answered $code"; exit 1 ;;
+          esac
+      - name: Download
+        if: steps.exists.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$VERSION" ]; then
+            tag=v$VERSION
+          else
+            tag=$(gh api "repos/$GH_REPO/releases?per_page=50" --jq "[.[]
+              | select(.draft or .prerelease | not)
+              | select([.assets[].name | select(startswith(\"quire_pdf_engine-\"))] | length == $WHEELS)
+              ][0].tag_name // empty")
+          fi
+          [ -n "$tag" ] || { echo "::error::No release has all $WHEELS wheels"; exit 1; }
+          echo "::notice::Publishing $tag"
+          gh release download "$tag" --pattern 'quire_pdf_engine-*.whl' --dir dist
+          ls -l dist
+          [ "$(ls dist | wc -l)" -eq "$WHEELS" ] || { echo "::error::$tag doesn't have all $WHEELS wheels"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: steps.exists.outputs.publish == 'true'
+        with:
+          name: pypi-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: wheels
+    if: needs.wheels.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.index || 'pypi' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-wheels
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ inputs.index == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+          skip-existing: true

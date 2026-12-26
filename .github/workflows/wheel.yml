@@ -1,8 +1,8 @@
 # One platform's Python wheels, built and attached to a release (D157, D238).
 # Called by version.yml once per platform, after it has made the release. Each
 # wheel is tested from the installed package, except macOS x86_64, which is
-# cross-built on the arm64 runner so a release needs one Mac, not two. Not
-# published to an index: the package is private ("Do Not Upload").
+# cross-built on the arm64 runner so a release needs one Mac, not two. publish-pypi.yml
+# puts them on PyPI (D299).
 name: Wheel
 
 on:
