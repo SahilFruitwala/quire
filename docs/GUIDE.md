@@ -68,7 +68,7 @@ Using a `Pdf` after `free()` throws code `freed`.
 
 | Convention | Methods |
 |---|---|
-| **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` |
+| **1-based** (`PageSelection`: `"1-3,7"` or `[1, 2, 3, 7]`) | `rotate`, `deletePages`, `reorder`, and `pages` in `merge` and `renderCbz` |
 | **0-based** (single index) | `renderPage`, `pageInfo`, `pageTables`, `pageMarkdown`, `placeImage`, `drawText`, `draw`, `redact`, `addAnnotation`, `links`, `addLink`, `deleteLink`, `sign({ page })`, and the `page` of outline items, links and destinations |
 
 **Coordinates.** `redact`, `placeImage`, `drawText` and `draw` use *displayed-page* coordinates: points, origin top-left, y down, after rotation (like a pdf.js viewport at scale 1). `addAnnotation`, `links` and `addLink` use *PDF user space*: origin bottom-left of the media box, before rotation. `sign({ rect })` is in points (see `api.d.ts`). Use `pdf.pageInfo(i)` to get boxes, rotation and displayed size.
@@ -192,6 +192,15 @@ await writeFile("vol1.pdf", comic.save());
 Pages are sized as `fromImages` sizes them (the image at its resolution, 96 dpi when it states none). Archive members are taken in name order with case ignored and numbers compared as numbers (`p2` before `p10`); only image files count, and hidden files and `__MACOSX` are skipped. A member that isn't a readable image is skipped with warning `unreadable-image` (an error with `strict`). A GIF or animated WebP gives its first frame. The result is an ordinary document: render it, extract it, edit it and save it as PDF.
 
 WebP needs the optional codecs module, which also draws JBIG2 and JPEG 2000 images: `registerCodecs(await loadCodecs())` with `loadCodecs` from `@sahil_fruitwala/quire-pdf-codecs`. Without it, WebP files throw `unsupported`, and WebP pages of an archive are skipped with `unreadable-image`.
+
+To go the other way, `pdf.renderCbz` renders pages into a CBZ for comic and image viewers (D294):
+
+```js
+await writeFile("vol1.cbz", pdf.renderCbz({ dpi: 150 }));                        // every page, PNG
+const some = pdf.renderCbz({ pages: "1-3", type: "jpeg", quality: 80, dpi: 150 }); // chosen pages, JPEG
+```
+
+The archive holds one PNG or JPEG a page, named by position (`0001.png`). Each image records its resolution, so its pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive. `renderCbz` takes a render's options except `region`, and JPEG can't be `transparent`. An archive holds at most 65,535 pages and 4 GiB. In C it's `quire_render_cbz`, in Python `render_cbz` and in Rust `Document::render_cbz`.
 
 ### Images to PDF
 
@@ -681,7 +690,7 @@ const img = new ImageData(new Uint8ClampedArray(page.data.buffer, page.data.byte
 ctx.putImageData(img, 0, 0);
 ```
 
-**Without copying** (D159). `renderPage` copies the pixels out of engine memory into an array you own. For a viewer drawing page after page, `renderPageView` skips that copy: `data` is a view of the pixels in engine memory, valid until the next render of the same `Pdf` (`renderPage`, `renderPageView` or `renderPageImage`) or `free()`. Reading `data` after that throws a `QuireError` with code `"stale"`. Read `data` where you use it rather than keeping the array across other Quire calls, which can grow engine memory and empty arrays taken earlier.
+**Without copying** (D159). `renderPage` copies the pixels out of engine memory into an array you own. For a viewer drawing page after page, `renderPageView` skips that copy: `data` is a view of the pixels in engine memory, valid until the next render of the same `Pdf` (`renderPage`, `renderPageView`, `renderPageImage` or `renderCbz`) or `free()`. Reading `data` after that throws a `QuireError` with code `"stale"`. Read `data` where you use it rather than keeping the array across other Quire calls, which can grow engine memory and empty arrays taken earlier.
 
 ```js
 const v = pdf.renderPageView(0, { scale: 1.5 });
@@ -706,7 +715,11 @@ Or get an image file directly:
 const png = pdf.renderPageImage(0, { scale: 2 });                        // PNG in `format` (rgba by default)
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300, quality: 80 });
 await writeFile("page1.jpg", jpg.data);                                    // { width, height, type: "image/jpeg", data }
+const pnm = pdf.renderPageImage(0, { type: "pnm", format: "gray" });     // PGM; PPM for the colour formats
+const pam = pdf.renderPageImage(0, { type: "pam", transparent: true });  // PAM, with alpha
 ```
+
+PNM and PAM are uncompressed files that command-line image tools read directly (D294). Use them to pipe a page into such a tool without compressing and decompressing it. PNM has no transparency, and PAM keeps it. In C these are `quire_render_page_pnm` and `quire_render_page_pam`, and in Python `render_pnm` and `render_pam`. To put many pages in one file, see `renderCbz` under [Comic books and images](#comic-books-and-images).
 
 **On workers** (D173). `RenderPool` renders pages of one document on Web Workers (`worker_threads` in Node) that stay up, each with its own copy of the document open, so several pages render at once. Results arrive as each page finishes. On 30 multi-page tier-C files at 1.5×, 4 workers that were already up rendered 2.7 times as fast as one thread. Each worker holds the whole document and its caches, so memory grows with `workers`, which defaults to one less than the cores, at most 4. Starting a pool takes about 15 ms, so for a document of a few cheap pages `Pdf` is faster.
 
@@ -718,7 +731,7 @@ for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
 }
 ```
 
-`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"` or `"jpeg"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts` (or `loadFonts`, to load them as pages need them; see below), `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
+`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"`, `"jpeg"`, `"pnm"` or `"pam"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts` (or `loadFonts`, to load them as pages need them; see below), `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
 
 **A viewer: a thumbnail first, then sharp tiles** (plan 3.3). Put a small render on screen at once, stretched to the page's place. When the user zooms, render only the tiles in view at the new scale, with `region` on a `RenderPool`, and draw each one over the stretched thumbnail as it arrives. Abort the tiles still waiting when the zoom changes again.
 
@@ -757,7 +770,7 @@ async function showSharp(page, scale, view) {
 
 Tiles from one grid fit together without seams, because each is exactly that part of the whole page (see **Part of a page**). Keep the grid fixed for each scale, so panning asks for the same tiles again. That makes caching drawn tiles on your side easy, keyed by page, scale and tile. Each worker keeps its own decoded images, fonts and parsed content, and any worker may get any tile. So the first tiles of a page at a new zoom each pay for parsing it and decoding its images on their worker; later tiles and zooms reuse them. For a page whose whole render at the new scale is cheap, one `renderPage` without `region` can beat several tiles.
 
-PNG keeps the pixel format (gray, gray + alpha, RGB, RGBA). JPEG is gray for the gray formats and RGB otherwise; it has no transparency, so `transparent: true` with `type: "jpeg"` throws `invalid-argument`. In Rust: `Pixmap::to_png()` and `Pixmap::to_jpeg(quality)`.
+PNG and PAM keep the pixel format (gray, gray + alpha, RGB, RGBA). JPEG and PNM are gray for the gray formats and RGB otherwise; they have no transparency, so `transparent: true` with `type: "jpeg"` or `"pnm"` throws `invalid-argument`. In Rust: `Pixmap::to_png()`, `Pixmap::to_jpeg(quality)`, `Pixmap::to_pnm()` and `Pixmap::to_pam()`.
 
 **SVG, and pages redrawn as PDF** (D152). The same drawing can be written as vectors instead of pixels:
 
@@ -845,7 +858,7 @@ pdf.setDefaultLayers({ 12: false });
 await writeFile("out.pdf", pdf.save());
 ```
 
-Both take `{ [id]: boolean }`; layers not named keep the default. An id that isn't in `pdf.layers` throws `invalid-argument`. In a radio button group, such as one language of three, choosing a layer on turns the others off, unless you named them too. The `layers` option works on `renderPage`, `renderPageView`, `renderPageImage`, `renderPageSvg`, `Pdf.pagesToPdf` and `RenderPool`'s `renderPage` and `render`.
+Both take `{ [id]: boolean }`; layers not named keep the default. An id that isn't in `pdf.layers` throws `invalid-argument`. In a radio button group, such as one language of three, choosing a layer on turns the others off, unless you named them too. The `layers` option works on `renderPage`, `renderPageView`, `renderPageImage`, `renderCbz`, `renderPageSvg`, `Pdf.pagesToPdf` and `RenderPool`'s `renderPage` and `render`.
 
 A viewer keeps the reader's choices itself and passes them with every render, tiles and thumbnails included:
 

@@ -567,7 +567,7 @@ function imageArgs(type, opts, types) {
   }
   const quality = opts.quality ?? 85;
   if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
-  if ((type === "jpeg" || type === "pnm") && opts.transparent === true) throw invalid(`${type.toUpperCase()} has no transparency; use type "png"`);
+  if ((type === "jpeg" || type === "pnm") && opts.transparent === true) throw invalid(`${type.toUpperCase()} has no transparency; use type "${type === "pnm" ? "pam" : "png"}"`);
   return [quality, type === "jpeg" ? quality : type === "pnm" ? 101 : type === "pam" ? 102 : 0];
 }
 

@@ -1431,6 +1431,109 @@ pub unsafe extern "C" fn quire_render_page_jpeg(
     })
 }
 
+/// Render page `page` as a binary PNM file into `*out` (D294): a PGM
+/// (`P5`) for the gray formats, else a PPM (`P6`), uncompressed. Options as
+/// for `quire_render_page`, but not `transparent`: PNM has no transparency,
+/// so the alpha formats are composited over white.
+///
+/// # Safety
+/// As `quire_render_page`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_pnm(
+    doc: *const QuireDoc,
+    page: u32,
+    opts: *const QuireRenderOptions,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { d.render_options(opts) }?;
+        if o.transparent {
+            return Err(bad("PNM has no transparency; render a PAM or a PNG"));
+        }
+        let p = d
+            .doc
+            .render_page_with(page_index(page)?, &o, &mut d.render.0.borrow_mut())?;
+        *out = QuireBuffer::from_vec(p.to_pnm()?);
+        Ok(())
+    })
+}
+
+/// Render page `page` as a PAM file (`P7`) into `*out` (D294),
+/// uncompressed, with the channels of the chosen format: alpha is kept.
+/// Options as for `quire_render_page`.
+///
+/// # Safety
+/// As `quire_render_page`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_pam(
+    doc: *const QuireDoc,
+    page: u32,
+    opts: *const QuireRenderOptions,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { d.render_options(opts) }?;
+        let p = d
+            .doc
+            .render_page_with(page_index(page)?, &o, &mut d.render.0.borrow_mut())?;
+        *out = QuireBuffer::from_vec(p.to_pam()?);
+        Ok(())
+    })
+}
+
+/// Render pages `pages[0..count]` (1-based, in this order; a page may
+/// repeat; NULL and 0 for every page) as a comic book archive (CBZ, D294)
+/// into `*out`: a ZIP of one image a page. `quality` 0 writes PNG images,
+/// 1–100 JPEG at that quality. Each image records the resolution that gives
+/// its page its size in points back. The default scale is 72 dpi, so set
+/// `dpi` for a readable archive. Options as for `quire_render_page`, but
+/// not `region`, and not `transparent` with JPEG.
+///
+/// # Safety
+/// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+/// `opts` is NULL or a struct filled by `quire_render_options_init`; `out`
+/// is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_cbz(
+    doc: *const QuireDoc,
+    pages: *const u32,
+    count: usize,
+    opts: *const QuireRenderOptions,
+    quality: u8,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        let pages = if pages.is_null() && count == 0 {
+            (0..d.doc.page_tree()?.pages.len()).collect()
+        } else {
+            // SAFETY: per this function's contract.
+            unsafe { page_list(pages, count) }?
+        };
+        // SAFETY: per this function's contract.
+        let o = unsafe { d.render_options(opts) }?;
+        let quality = (quality != 0).then_some(quality);
+        *out = QuireBuffer::from_vec(d.doc.render_cbz(&pages, &o, quality)?);
+        Ok(())
+    })
+}
+
 // ---- Vector output (D152) ----
 
 /// Page `page` as an SVG document (#144, D152), UTF-8 into `*out`, not

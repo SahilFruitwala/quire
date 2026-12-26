@@ -78,6 +78,9 @@ def test_a_render_chooses_layers_for_itself_alone():
         assert doc.render_jpeg(1) == jpeg
         assert doc.render_svg(1, layers={6: True}) != svg
         assert doc.render_svg(1) == svg
+        for render_file in (doc.render_pnm, doc.render_pam):
+            assert render_file(1, layers={6: True}) != render_file(1)
+        assert doc.render_cbz(layers={6: True}) != doc.render_cbz()
         with doc.to_vector_pdf(layers={6: True}) as out:
             assert render(out) == CHOSEN
         with doc.to_vector_pdf() as out:

@@ -4,8 +4,10 @@ which builds libquire first."""
 from __future__ import annotations
 
 import gc
+import io
 import re
 import threading
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -128,6 +130,63 @@ def test_svg_and_vector_pdf():
             doc.render_svg(9)
         with pytest.raises(quire.QuireError):
             doc.to_vector_pdf([9])
+
+
+def test_render_pnm_and_pam(classic):
+    pm = classic.render(1, dpi=36, format="rgb")
+    pnm = classic.render_pnm(1, dpi=36, format="rgb")
+    assert pnm == b"P6\n306 396\n255\n" + pm.samples
+    gray = classic.render_pnm(1, dpi=36, format="gray")
+    assert gray.startswith(b"P5\n306 396\n255\n")
+    pam = classic.render_pam(1, dpi=36, transparent=True)
+    header = b"P7\nWIDTH 306\nHEIGHT 396\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+    assert pam == header + classic.render(1, dpi=36, transparent=True).samples
+    assert pam[len(header) + 3] == 0, "alpha is kept"
+    with pytest.raises(quire.QuireError, match="transparency"):
+        classic.render_pnm(1, transparent=True)
+    for render in (classic.render_pnm, classic.render_pam):
+        for page in (0, 4):
+            with pytest.raises(quire.QuireError):
+                render(page)
+        with pytest.raises(TypeError):
+            render(1, quality=80)
+
+
+def test_render_cbz(classic):
+    data = classic.render_cbz()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        assert z.testzip() is None
+        assert z.namelist() == ["0001.png", "0002.png", "0003.png"]
+        assert all(z.read(name).startswith(b"\x89PNG") for name in z.namelist())
+    with quire.open(data) as again:
+        assert again.page_count == 3
+        assert again.page_size(1) == pytest.approx((612.0, 792.0), abs=0.1)
+
+    jpeg = classic.render_cbz([3, 1], quality=80, dpi=36)
+    with zipfile.ZipFile(io.BytesIO(jpeg)) as z:
+        assert z.testzip() is None
+        assert z.namelist() == ["0001.jpg", "0002.jpg"]
+        assert z.read("0001.jpg") != z.read("0002.jpg")
+        assert all(z.read(name).startswith(b"\xff\xd8\xff") for name in z.namelist())
+    with quire.open(jpeg) as again:
+        assert again.page_count == 2
+        assert again.page_size(1) == pytest.approx((612.0, 792.0), abs=0.1)
+    assert classic.render_cbz([1], transparent=True).startswith(b"PK")
+
+    for pages, kwargs in [
+        ([], {}),
+        ([0], {}),
+        ([4], {}),
+        (None, {"quality": 0}),
+        (None, {"quality": 101}),
+        (None, {"quality": 80, "transparent": True}),
+        (None, {"region": (0, 0, 8, 8)}),
+    ]:
+        with pytest.raises(quire.QuireError) as e:
+            classic.render_cbz(pages, **kwargs)
+        assert e.value.code == "invalid-argument", (pages, kwargs)
+    with pytest.raises(TypeError):
+        classic.render_cbz(colour="red")
 
 
 def test_render_region_is_that_part_of_the_page(classic):

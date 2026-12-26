@@ -20,7 +20,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Security | Open encrypted documents (RC4, AES-128, AES-256), encrypt on save (AES-256 or AES-128, with permissions), true redaction that removes the underlying content |
 | Metadata | Read and write `/Info` and XMP, edit the outline (bookmarks) as a tree, read and set page labels |
 | Extraction | List a document's images and fonts, and extract them as files (`images`, `extractImage`, `fonts`, `extractFont`; JavaScript package only) |
-| Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG or JPEG file; `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
+| Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG, JPEG, PNM or PAM file; `renderCbz` writes pages as a comic book archive (CBZ), `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
 | Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text (in JavaScript and Python also a regular expression, or ignoring accents) and returns its quads. In the JavaScript package, `pageTables` returns a page's tables and `pageMarkdown` writes the page as Markdown. CJK fonts without `/ToUnicode` need Adobe's CMaps from the optional `@sahil_fruitwala/quire-pdf-cmaps` (`registerCidMaps`, D107, D269) |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
@@ -75,6 +75,9 @@ const { width, height, data } = pdf.renderPage(0, { scale: 2 });
 // …or to a PNG / JPEG file
 const thumb = pdf.renderPageImage(0, { type: "jpeg", width: 200, quality: 80 });
 
+// …or every page into a comic book archive (CBZ), one PNG a page
+const cbz = pdf.renderCbz({ dpi: 150 });
+
 for (const doc of [pdf, a, b, merged, album]) doc.free();
 ```
 
@@ -96,7 +99,7 @@ In browsers, call `await init()` once first; see the [guide](docs/GUIDE.md#setup
 
 ## Rendering
 
-`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`, layers) is applied with the document's default configuration (D95). `pdf.layers` lists the layers, the `layers` render option chooses them for one render, and `pdf.setDefaultLayers` saves a new default (D283). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `region: [x, y, width, height]` draws only that part of the page, with exactly the pixels of the whole page there (D174). A render may use 256 MiB for its pixels and layers; `maxBytes` raises or lowers that (D205). `pdf.renderPageView(page, opts)` returns the same pixels without copying them out of engine memory, valid until the next render of that `Pdf` (D159). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`) or JPEG file (D84). `RenderPool.open(bytes, { workers })` renders pages of one document on workers that stay up, each with its own copy open, and yields each page as it finishes (D173). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
+`pdf.renderPage(page, opts)` draws a page to pixels (experimental, D62–D74). Vector paths, text, images, shadings, patterns, transparency (D78) and annotations' appearances (D91; `annotations: false` leaves them out) are drawn; ICC profiles are applied and unprofiled CMYK converts as in pdf.js (D71); optional content (`/OC`, layers) is applied with the document's default configuration (D95). `pdf.layers` lists the layers, the `layers` render option chooses them for one render, and `pdf.setDefaultLayers` saves a new default (D283). A `Pdf` keeps decoded images, fonts and glyphs between renders, so re-rendering is faster (D73, D74). `region: [x, y, width, height]` draws only that part of the page, with exactly the pixels of the whole page there (D174). A render may use 256 MiB for its pixels and layers; `maxBytes` raises or lowers that (D205). `pdf.renderPageView(page, opts)` returns the same pixels without copying them out of engine memory, valid until the next render of that `Pdf` (D159). `pdf.renderPageImage(page, { type, quality, ...opts })` returns the same page as a PNG (default, in the chosen `format`), JPEG, PNM or PAM file (D84, D294). PNM and PAM are uncompressed files that command-line image tools read directly; PNM has no transparency, and PAM keeps it. `pdf.renderCbz(opts)` renders pages into a CBZ with one PNG or JPEG a page. Each image records its resolution, so the pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive. `RenderPool.open(bytes, { workers })` renders pages of one document on workers that stay up, each with its own copy open, and yields each page as it finishes (D173). `pdf.renderPageSvg(page)` writes the page as an SVG document instead, and `Pdf.pagesToPdf(pdf, { pages })` redraws pages into a new PDF of plain paths, images and glyph shapes, with no fonts or other structure (D152). Fonts that a PDF doesn't embed need substitutes, which ship separately to keep the WASM small (D66):
 
 ```js
 import { Pdf, registerFonts } from "@sahil_fruitwala/quire-pdf";
@@ -116,7 +119,7 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG or SVG or redraws pages as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, lists and chooses layers, extracts text as plain text, HTML or structured JSON, with search, handles forms and annotations, redacts, and encrypts on save.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG, PNM, PAM or SVG, renders pages into a CBZ or redraws them as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, lists and chooses layers, extracts text as plain text, HTML or structured JSON, with search, handles forms and annotations, redacts, and encrypts on save.
 
 ```c
 #include "quire.h"
@@ -155,6 +158,7 @@ with quire.open("in.pdf") as doc:
     open("out.pdf", "wb").write(doc.save(compress_level=6))
     png = doc.render_png(1, dpi=150)
     svg = doc.render_svg(1)
+    cbz = doc.render_cbz(dpi=150)       # every page; also render_pnm, render_pam
     print(doc.text(1))
 
     doc.metadata = {**doc.metadata, "title": "Report"}

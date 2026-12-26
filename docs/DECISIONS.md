@@ -4037,6 +4037,19 @@ Decided 2026-12-26. Amends D13.
   On the 311 corpus files up to 3 MB, text, save and render take the same time within 1.2%, with identical output.
 - **Size:** core WASM 2,709,722 → 2,682,015 bytes (−27,707), 45,306 under the limit. Why it shrank wasn't looked into.
 
+## D294 — Pages as PNM, PAM and comic book archives
+Decided 2026-12-26. Extends D84 (page images) and completes D145 (CBZ was only read). Written from the Netpbm format documentation, the PNG and JFIF specifications and PKWARE's APPNOTE.
+- **Problem:** Quire wrote PNG and JPEG page images. MuPDF also writes PNM, PAM, PSD and CBZ.
+- **PNM and PAM:** `Pixmap::to_pnm` and `to_pam`; types `"pnm"` and `"pam"` of `renderPageImage` and `RenderPool`; `quire_render_page_pnm` and `_pam`; Python `render_pnm` and `render_pam`. PNM is a PGM or PPM, with alpha over white as in a JPEG. PAM keeps the pixmap's channels. They are headers on the raw samples, which command-line image tools read without decompressing.
+- **CBZ:** `Document::render_cbz(pages, options, quality)`, JS `renderCbz`, C `quire_render_cbz`, Python `render_cbz`. One PNG or JPEG a page, named by position and stored, as they are compressed already. The dates are fixed, so the same pages give the same bytes. No ZIP64: at most 65,535 pages and 4 GiB.
+- **Resolution:** each image in a CBZ records the one that gives its page its size in points back (PNG `pHYs` for each axis, JFIF density in whole dots per inch), as D145 reads it and takes 96 dpi without. `renderPageImage` still records none.
+- **Default scale:** 1 (72 dpi), as every render, though it is coarse for reading. The guide says to give `dpi`.
+- *Rejected:* PSD. What it adds over PNG is CMYK and spot colour channels, and Quire renders neither (D45, D62). An RGB page in a PSD is a PNG with less support. PKM (CMYK) for the same reason.
+- *Rejected:* writing the archive in JavaScript, to spare the WASM. C and Python would need their own copies.
+- **Not done:** 1-bit output (PBM, or 1-bit PNG and fax TIFF). It needs a choice of halftone, best made once for all of them.
+- **Check:** Pillow, Netpbm's `pamtopng` and ImageMagick read the PNM and PAM files of a page in all four formats, and transparent, with the pixels of its PNG. `unzip -t`, Python's `zipfile` and Quire open the archives, and MuPDF 1.28.6 (black box) gives a Letter page back as 612 × 792 from PNG and from JPEG.
+- **Size:** core WASM 2,682,015 → 2,689,005 bytes (+6,990) on 1.50.1, 38,316 under the limit.
+
 ## D279 — Signatures are verified in a module of their own, and never called "valid"
 Decided 2026-12-25. The verifying half of D38. `quire_pdf::verify_signatures(bytes, &VerifyOptions)` (JS `verifySignatures` from `quire-pdf-codecs/signatures`, C `quire_verify_signatures_json`, Python `quire.verify_signatures`). Written from ISO 32000-2 12.8, RFC 5652, 5280, 5035, 3161, 4055, 8017, X.690 and ETSI EN 319 142-1; checked with pyHanko and MuPDF as black boxes.
 - **Three answers, no summary.** Each report has `integrity` (are the signed bytes what was signed), `laterChanges` (what updates after them did) and `trust` (does the signer chain to a root the caller gave). There is no `valid` field, since readers take one for all three. Trust is `not-checked` unless integrity is `intact`, so it can't be read alone. Quire ships no roots, and `revocation` is always reported as `not-checked`.

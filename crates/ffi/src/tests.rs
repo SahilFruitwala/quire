@@ -426,6 +426,113 @@ fn page_size_clears_the_output_it_has() {
     unsafe { quire_free(doc) };
 }
 
+#[test]
+fn pnm_and_pam() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let mut opts = QuireRenderOptions::default();
+    opts.dpi = 36.0;
+    opts.format = QUIRE_PIXELS_GRAY;
+    let mut pnm = QuireBuffer::EMPTY;
+    // SAFETY: live handle, options and out pointer.
+    let s = unsafe { quire_render_page_pnm(doc, 1, &raw const opts, &raw mut pnm) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    let pnm = take(pnm);
+    assert!(pnm.starts_with(b"P5\n306 396\n255\n"));
+    assert_eq!(pnm.len(), 15 + 306 * 396);
+
+    opts.format = QUIRE_PIXELS_RGBA;
+    opts.transparent = true;
+    let mut pam = QuireBuffer::EMPTY;
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_pam(doc, 1, &raw const opts, &raw mut pam) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    let pam = take(pam);
+    let header = b"P7\nWIDTH 306\nHEIGHT 396\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+    assert!(pam.starts_with(header));
+    assert_eq!(pam.len(), header.len() + 4 * 306 * 396);
+    // The first pixel is bare page: transparent, so alpha was kept.
+    assert_eq!(pam[header.len() + 3], 0);
+
+    let mut out = QuireBuffer::EMPTY;
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_pnm(doc, 1, &raw const opts, &raw mut out) };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    assert!(last_message().unwrap().contains("transparency"));
+    assert!(out.data.is_null() && out.len == 0);
+    for page in [0, 4] {
+        // SAFETY: NULL options are the defaults.
+        let s = unsafe { quire_render_page_pnm(doc, page, ptr::null(), &raw mut out) };
+        assert_eq!(s, QuireStatus::InvalidArgument);
+        // SAFETY: as above.
+        let s = unsafe { quire_render_page_pam(doc, page, ptr::null(), &raw mut out) };
+        assert_eq!(s, QuireStatus::InvalidArgument);
+        assert!(out.data.is_null() && out.len == 0);
+    }
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
+}
+
+#[test]
+fn cbz() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let render = |pages: *const u32, count, opts: *const QuireRenderOptions, quality| {
+        let mut out = QuireBuffer::EMPTY;
+        // SAFETY: live handle; the callers pass valid pages and options.
+        let s = unsafe { quire_render_cbz(doc, pages, count, opts, quality, &raw mut out) };
+        (s, take(out))
+    };
+    let holds = |d: &[u8], want: &[u8]| d.windows(want.len()).any(|w| w == want);
+
+    // Every page as PNG; the archive opens again at its pages' sizes.
+    let (s, all) = render(ptr::null(), 0, ptr::null(), 0);
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    assert!(all.starts_with(b"PK\x03\x04"));
+    assert!(holds(&all, b"0003.png") && !holds(&all, b"0004.png"));
+    let again = open(&all, None);
+    assert_eq!(page_count(again), 3);
+    let (mut w, mut h) = (0.0, 0.0);
+    // SAFETY: live handle and out pointers.
+    let s = unsafe { quire_page_size(again, 1, &raw mut w, &raw mut h) };
+    assert_eq!(s, QuireStatus::Ok);
+    assert!(
+        (w - 612.0).abs() < 0.1 && (h - 792.0).abs() < 0.1,
+        "{w} {h}"
+    );
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(again) };
+
+    // Chosen pages as JPEG.
+    let pages = [3u32, 1];
+    let mut opts = QuireRenderOptions::default();
+    opts.dpi = 36.0;
+    let (s, some) = render(pages.as_ptr(), 2, &raw const opts, 80);
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    assert!(holds(&some, b"0002.jpg") && !holds(&some, b"0003.jpg"));
+    assert!(holds(&some, b"JFIF"));
+
+    let refused = |pages: *const u32, count, opts: *const QuireRenderOptions, quality| {
+        let (s, out) = render(pages, count, opts, quality);
+        assert_eq!(s, QuireStatus::InvalidArgument);
+        assert!(out.is_empty());
+        last_message().unwrap()
+    };
+    for bad in [0u32, 4] {
+        refused(&raw const bad, 1, ptr::null(), 0);
+    }
+    assert!(refused(pages.as_ptr(), 0, ptr::null(), 0).contains("no pages"));
+    assert!(refused(ptr::null(), 2, ptr::null(), 0).contains("NULL"));
+    assert!(refused(ptr::null(), 0, ptr::null(), 101).contains("quality"));
+    opts.transparent = true;
+    assert!(refused(ptr::null(), 0, &raw const opts, 80).contains("transparency"));
+    let (s, _) = render(ptr::null(), 0, &raw const opts, 0);
+    assert_eq!(s, QuireStatus::Ok, "PNG keeps transparency");
+    opts.transparent = false;
+    opts.region = [0, 0, 10, 10];
+    assert!(refused(ptr::null(), 0, &raw const opts, 0).contains("region"));
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
+}
+
 /// `width` overrides `scale`, so an unused `scale` of 0 is fine.
 #[test]
 fn render_fit_ignores_scale() {
