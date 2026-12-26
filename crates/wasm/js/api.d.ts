@@ -573,15 +573,17 @@ export class Pdf implements Disposable {
    * between CJK characters; `\n` starts a new line. Lines that don't fit
    * the rect's height are left out (`fits: false`).
    *
-   * `font`: a handle from `addFont` (any script the font covers that needs
-   * no shaping: Latin, Greek, Cyrillic, CJK, …), or a standard font name
+   * `font`: a handle from `addFont` (any script the font covers: Latin,
+   * Greek, Cyrillic, CJK, …; Arabic, Hebrew, Indic, Thai and other such
+   * scripts need `registerShaper`, and without it are written unshaped,
+   * left to right), or a standard font name
    * (default "Helvetica"; also "Helvetica-Bold", "Helvetica-Oblique",
    * "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic",
    * "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique",
    * "Courier-BoldOblique"), which is not embedded and covers WinAnsi
    * (Western European) characters only. `missing` counts characters the
-   * font has no glyph for. No kerning, ligatures, right-to-left or complex
-   * scripts.
+   * font has no glyph for. Latin, Greek, Cyrillic and CJK text gets no
+   * kerning or ligatures.
    */
   drawText(
     page: number,
@@ -745,6 +747,39 @@ export class Pdf implements Disposable {
     maxBytes?: number;
   }): string;
   /**
+   * After a render (`renderPage`, `renderPageImage`, `renderPageSvg`,
+   * `pagesToPdf`) that lacked substitute fonts, load only the slots the
+   * undrawn text needs and register them (as `registerFonts`, so for every
+   * Pdf). Resolves to true when rendering again may draw more:
+   *
+   * ```js
+   * let image;
+   * do image = pdf.renderPageImage(0);
+   * while (await pdf.loadMissingFonts([loadFonts, loadCjkFonts]));
+   * ```
+   *
+   * `"cdn"` needs no font package: it fetches the files of the published ones,
+   * at a fixed version and checked by hash, from the public CDN jsDelivr. That
+   * tells jsDelivr the visitor's IP address and which fonts were needed,
+   * nothing of the PDF; a Content-Security-Policy must allow
+   * `https://cdn.jsdelivr.net` in `connect-src`.
+   *
+   * Each slot is asked for on its own, `loader({ slots: [slot] })`, and the
+   * slots at once. With an array (which may hold `"cdn"`), the loaders are
+   * asked in order, the next only for a slot the earlier ones lack, so
+   * `[mine, loadFonts, "cdn"]` puts your own fonts first. One that throws or
+   * rejects doesn't have the slot. A slot no loader has is not asked for
+   * again by this Pdf.
+   *
+   * A failure doesn't cost the other fonts: every font that can be is
+   * registered, then the promise rejects with the first error, and calling
+   * again retries only what failed. It is the loader's error if none gave a
+   * slot some failed for, a `TypeError` for a buffer that can't be copied (a
+   * detached one), or `invalid-argument` for something that isn't a loader or
+   * a font. Resolves to false if the Pdf was freed meanwhile.
+   */
+  loadMissingFonts(loader: FontLoader | "cdn" | (FontLoader | "cdn")[]): Promise<boolean>;
+  /**
    * The text of page `page` (0-based, #126) in reading order: each line
    * followed by a newline, and a blank line after each block; with
    * `format: "html"`, an HTML fragment placing each block, line and styled
@@ -907,6 +942,20 @@ export interface RenderPoolOptions extends OpenOptions {
    * imports it and registers what its `loadCodecs()` resolves to.
    */
   codecs?: string | URL;
+  /**
+   * Load substitute fonts as pages need them, as `Pdf.loadMissingFonts`
+   * takes them: such a page is rendered again with them before it resolves,
+   * and holds no worker while it waits, so other pages go on. Each slot is
+   * loaded once and sent to every worker; slots in `fonts` are not asked for.
+   * If a load fails, the page resolves with the fonts that did load, with
+   * `fontError`, and a later page that needs the others tries again.
+   *
+   * With 0 workers, the loaded fonts are registered on the caller's thread,
+   * for every Pdf there. What a page draws depends on the fonts loaded so
+   * far: a character that several fonts have (a Han character, say) is drawn
+   * from whichever of them an earlier page brought in.
+   */
+  loadFonts?: FontLoader | "cdn" | (FontLoader | "cdn")[];
 }
 
 /** Options of `RenderPool.renderPage` and `RenderPool.render`. */
@@ -915,14 +964,20 @@ export interface PoolRenderOptions extends RenderOptions {
   type?: "pixels" | "png" | "jpeg";
   /** JPEG quality, 1–100; default 85. */
   quality?: number;
-  /** Drops pages still waiting for a worker; a page being rendered finishes. */
+  /** Drops pages still waiting for a worker or for fonts; a page being rendered finishes. */
   signal?: AbortSignal;
+}
+
+/** What a `RenderPool` page may carry besides its picture. */
+export interface PoolFontError {
+  /** With `loadFonts`: why some of the fonts this page needed couldn't be loaded. */
+  fontError?: unknown;
 }
 
 /** One page from `RenderPool.render`: its result, or the error it failed with. */
 export type PoolResult =
-  | ({ page: number } & RenderedPage)
-  | ({ page: number } & RenderedImage)
+  | ({ page: number } & RenderedPage & PoolFontError)
+  | ({ page: number } & RenderedImage & PoolFontError)
   | { page: number; error: QuireError };
 
 /**
@@ -943,8 +998,8 @@ export class RenderPool implements AsyncDisposable {
   /** Workers running; 0 when pages render on this thread. */
   readonly workers: number;
   /** One page (0-based). The pixels are the caller's: no copy is kept. */
-  renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage>;
-  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage>;
+  renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage & PoolFontError>;
+  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage & PoolFontError>;
   /**
    * Pages (0-based), yielded in the order they finish. A failed page yields
    * `{ page, error }` and the others go on. Aborting `signal`, or leaving
@@ -1432,6 +1487,13 @@ export type FontSlot =
   | "cjk-japanese" | "cjk-korean" | "cjk-simplified" | "cjk-traditional";
 
 /**
+ * Fetches substitute fonts for the slots asked for, returning those it has:
+ * `loadFonts` of @sahil_fruitwala/quire-pdf-fonts and -cjk, or your own.
+ * Quire asks for one slot a call.
+ */
+export type FontLoader = (opts: { slots: FontSlot[] }) => Promise<Partial<Record<FontSlot, Uint8Array | ArrayBuffer | (Uint8Array | ArrayBuffer)[]>>>;
+
+/**
  * Add a substitute font for text whose font isn't embedded: OpenType
  * (`.ttf`/`.otf`) or Type 1 (`.pfb`/`.pfa`) bytes, any font you are licensed
  * to use (`@sahil_fruitwala/quire-pdf-fonts` is one ready-made set). A slot can
@@ -1495,6 +1557,28 @@ export interface Codecs {
 export function registerCodecs(codecs: Codecs): void;
 /** Stop using registered codecs. */
 export function clearCodecs(): void;
+
+/** The shaper of @sahil_fruitwala/quire-pdf-codecs/shaping, as its `loadShaper()` resolves it. */
+export interface Shaper {
+  /**
+   * The font file, the member's index in it, a paragraph without line breaks, the widest a
+   * line may be in font units (`Infinity` for one line) and the size in points to the shaped
+   * lines, or undefined. Their bytes are a private format between the two packages.
+   */
+  shape(font: Uint8Array, index: number, text: string, max: number, size: number): Uint8Array | undefined;
+}
+/**
+ * Use the optional shaper (D273): text written with an embedded font in Arabic, Hebrew, Indic
+ * scripts, Thai and the like (`drawText`, `Drawing.text`) is then shaped (joined letters,
+ * conjuncts, placed marks) and ordered right to left. Quire extracts it as written, except that
+ * lines mixing directions may come in another word order, Nastaliq fonts may get spaces or line
+ * breaks inside words, and bidi controls and U+200B are not kept. Without a shaper such
+ * text is written one glyph per character, left to right, and a console warning says so once.
+ * Applies to every later draw in this WASM instance, in documents already open too.
+ */
+export function registerShaper(shaper: Shaper): void;
+/** Stop using the registered shaper. */
+export function clearShaper(): void;
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

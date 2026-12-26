@@ -9,6 +9,7 @@ export { Pdf, RenderPool, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfSt
   registerFont, registerFonts, clearFonts, fontSlots,
   registerCidMap, registerCidMaps, clearCidMaps,
   registerCodecs, clearCodecs,
+  registerShaper, clearShaper,
 } from "./api.js";
 /** No-op in Node: the module is initialised synchronously at import. */
 export default async function init() {}

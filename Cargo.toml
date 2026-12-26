@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/codecs", "crates/signatures", "crates/ffi"]
+members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/signatures", "crates/ffi"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "1.46.0"
+version = "1.48.0"
 edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Quire-Attribution"
@@ -27,6 +27,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo" # never `true`: it breaks wasm-opt
+
+# The shaping module (D273) is built for size: it is mostly font tables and
+# one shaper per script, and shaping a paragraph is quick either way.
+[profile.wasm-size]
+inherits = "wasm-release"
+opt-level = "z"
 
 # The signature verification module (D279): "s" is a fifth smaller, but it
 # halves the speed of hashing, which is most of the time on a large file.

@@ -122,12 +122,23 @@ The same package verifies signatures, from a WASM file of its own: `loadSignatur
 
 Register before `Pdf.open` if you redact: without the module, `redact` removes a JBIG2 or JPEG 2000 image under a rect whole instead of painting the pixels under it.
 
-When rendering, text in fonts a PDF doesn't embed is skipped unless you supply a substitute:
+Writing Arabic, Hebrew, Indic or Thai text with `drawText` or `Drawing.text` needs the shaper, a second module of the same package. Without it such text is written unshaped, left to right:
 
 ```js
-import { registerFont } from "@sahil_fruitwala/quire-pdf";
-registerFont("sans", await readFile("LiberationSans-Regular.ttf"));
+import { registerShaper } from "@sahil_fruitwala/quire-pdf";
+import { loadShaper } from "@sahil_fruitwala/quire-pdf-codecs/shaping";
+registerShaper(await loadShaper());
 ```
+
+When rendering, text in fonts a PDF doesn't embed is skipped until there is a substitute. `loadMissingFonts` fetches only the ones a page needs, Chinese, Japanese and Korean included:
+
+```js
+let image;
+do image = pdf.renderPageImage(0);
+while (await pdf.loadMissingFonts("cdn"));   // from the public CDN jsDelivr
+```
+
+To serve them yourself, pass `loadFonts` from [`quire-pdf-fonts`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts) and [`quire-pdf-fonts-cjk`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk) instead: `pdf.loadMissingFonts([loadFonts, loadCjkFonts])`. `RenderPool.open` takes either as `loadFonts`, and `registerFont` adds your own.
 
 ## More
 

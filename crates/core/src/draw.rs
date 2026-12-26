@@ -13,7 +13,7 @@
 use crate::content::{Matrix, Op, Rect, concat};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
-use crate::object::{Dict, Name, Object, PdfString};
+use crate::object::{Dict, Name, Object};
 use crate::redact::DisplayFrame;
 use crate::stamp::{ImageFit, orientation};
 use crate::textdraw::{DrawFont, key_for};
@@ -243,7 +243,7 @@ fn real(v: f64) -> Object {
     Object::Real(v)
 }
 
-fn nums(v: &[f64]) -> Vec<Object> {
+pub(crate) fn nums(v: &[f64]) -> Vec<Object> {
     v.iter().map(|x| real(*x)).collect()
 }
 
@@ -493,23 +493,13 @@ impl Document {
                         if !(size.is_finite() && *size > 0.0 && *size <= 10_000.0) {
                             return Err(bad("size must be above 0 and at most 10000"));
                         }
-                        let s = self.shape(font, text)?;
-                        let mut line = Vec::new();
-                        for (i, p) in s.paras.iter().enumerate() {
-                            if i > 0
-                                && let Some(sp) = self.shape(font, " ")?.paras.first()
-                            {
-                                line.extend_from_slice(sp);
-                            }
-                            line.extend_from_slice(p);
-                        }
-                        if line.is_empty() || dry {
+                        // The first pass only checks the font.
+                        let text = if dry { "" } else { text };
+                        let s = self.shape(font, text, f64::INFINITY, *size)?;
+                        let Some(line) = s.lines.first().filter(|l| !l.is_empty()) else {
                             continue;
-                        }
-                        out.missing = out
-                            .missing
-                            .saturating_add(line.iter().filter(|g| g.ch == '\u{FFFD}').count());
-                        let bytes = self.encode(s.embedded, &line)?;
+                        };
+                        out.missing = out.missing.saturating_add(line.missing);
                         if let Some(id) = s.embedded
                             && !fonts.contains(&id)
                         {
@@ -519,10 +509,7 @@ impl Document {
                         ops.push(op(b"BT", vec![]));
                         ops.push(op(b"Tf", vec![Object::Name(k), real(*size)]));
                         ops.push(op(b"Tm", nums(&[1.0, 0.0, 0.0, -1.0, *x, *y])));
-                        ops.push(op(
-                            b"Tj",
-                            vec![Object::String(PdfString { bytes, hex: true })],
-                        ));
+                        self.show(s.embedded, line, &mut ops)?;
                         ops.push(op(b"ET", vec![]));
                     }
                 }

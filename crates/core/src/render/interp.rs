@@ -1350,7 +1350,7 @@ impl Interp<'_> {
             let mut tm = text.tm;
             let mut need: Option<[f64; 4]> = None;
             for g in geom.glyphs(bytes) {
-                if let Some(outline) = font.outline(g.code, g.len, g.width)
+                if let Some(outline) = font.outline(self.doc, g.code, g.len, g.width)
                     && let Some(b) = self.paint_bounds(
                         &outline,
                         &concat(&glyph_matrix(g.origin, &tm), &gs.ctm),
@@ -1380,7 +1380,7 @@ impl Interp<'_> {
                         self.type3_glyph(t3, g.code, &gm, res, depth, gs, Some(&mut text.clip))?;
                         text.clipping |= text.clip.segs.len() > before;
                     }
-                } else if let Some(outline) = font.outline(g.code, g.len, g.width) {
+                } else if let Some(outline) = font.outline(self.doc, g.code, g.len, g.width) {
                     if self.soft.is_some() && ((fill && gs.paint(false).is_some()) || stroke) {
                         let w = if stroke { Some(&text_style) } else { None };
                         if let Some(need) = self.paint_bounds(&outline, &concat(&gm, &gs.ctm), w) {

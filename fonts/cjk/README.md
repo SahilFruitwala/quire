@@ -19,6 +19,8 @@ registerFonts(await loadFonts({ slots: ["cjk-japanese"] }));
 
 Slots: `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`.
 
+Or let Quire ask for only what a page turns out to need: `await pdf.loadMissingFonts(loadFonts)` after a render, then render again ([guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#render)).
+
 ## Bundlers
 
 The browser entry names each file with `new URL("./File", import.meta.url)`. Vite and webpack 5 follow this (Rollup needs a plugin such as `@web/rollup-plugin-import-meta-assets`): a build emits every file, and `loadFonts` fetches only the ones you ask for.
