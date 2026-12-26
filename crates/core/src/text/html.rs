@@ -12,7 +12,7 @@ use std::fmt::Write;
 use super::{TextPage, json_num, spans};
 
 /// `&`, `<`, `>` and `"` escaped.
-fn escape(out: &mut String, s: &str) {
+pub(crate) fn escape(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),

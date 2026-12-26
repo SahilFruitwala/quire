@@ -160,6 +160,9 @@ int main(int argc, char **argv) {
   OK(quire_render_page_svg(again, 1, true, 0, &svg));
   CHECK(svg.len > 5 && memcmp(svg.data, "<?xml", 5) == 0);
   quire_buffer_free(&svg);
+  OK(quire_render_page_svg_selectable(again, 1, true, 0, &svg));
+  CHECK(svg.len > 5 && memcmp(svg.data, "<?xml", 5) == 0);
+  quire_buffer_free(&svg);
   QuireDoc *redrawn = NULL;
   OK(quire_pages_to_pdf(again, NULL, 0, true, 0, &redrawn));
   uint32_t redrawn_pages = 0, again_pages = 0;

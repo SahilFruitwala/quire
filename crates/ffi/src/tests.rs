@@ -321,6 +321,22 @@ fn svg_and_vector_pdf() {
     let s = unsafe { quire_render_page_svg(doc, 1, true, -1.0, &raw mut svg) };
     assert_eq!(s, QuireStatus::InvalidArgument);
 
+    let mut plain = QuireBuffer::EMPTY;
+    let mut text = QuireBuffer::EMPTY;
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_svg(doc, 1, true, 0.0, &raw mut plain) };
+    assert_eq!(s, QuireStatus::Ok);
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_svg_selectable(doc, 1, true, 0.0, &raw mut text) };
+    assert_eq!(s, QuireStatus::Ok);
+    let plain = String::from_utf8(take(plain)).unwrap();
+    let text = String::from_utf8(take(text)).unwrap();
+    assert!(
+        !plain.contains("<text") && text.contains("<tspan "),
+        "{text}"
+    );
+    assert!(text.len() > plain.len());
+
     let mut out = ptr::null_mut();
     // SAFETY: live handle; NULL pages with count 0 is every page.
     let s = unsafe { quire_pages_to_pdf(doc, ptr::null(), 0, true, 0.0, &raw mut out) };
