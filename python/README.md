@@ -67,6 +67,10 @@ result = doc.save_to_target(1_000_000)                    # {"bytes", "fit", "st
 ```python
 png = doc.render_png(1, dpi=150)
 jpg = doc.render_jpeg(1, quality=80, width=300)
+pnm = doc.render_pnm(1, dpi=150)          # PGM or PPM, uncompressed
+pam = doc.render_pam(1, transparent=True) # PAM, uncompressed, with alpha
+cbz = doc.render_cbz(dpi=150)             # every page, PNG
+some = doc.render_cbz([1, 2], quality=80, dpi=150)  # chosen pages, JPEG
 svg = doc.render_svg(1)                   # selectable_text=True: text can be selected and searched
 
 text = doc.text(1)
@@ -74,6 +78,8 @@ hits = doc.search("total")                # [{"page": 2, "quads": [...]}]
 doc.search(re.compile(r"total \d+"))      # a pattern (import re)
 doc.search("cafe", ignore_accents=True)   # also finds "Café"
 ```
+
+PNM and PAM are files that command-line image tools read directly. PNM has no transparency, and PAM keeps it. A CBZ (comic book archive) holds one PNG or JPEG a page and records each image's resolution, so its pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive.
 
 Tables and Markdown ([what is found](../docs/GUIDE.md#tables-and-markdown)):
 

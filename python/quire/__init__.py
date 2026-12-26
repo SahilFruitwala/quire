@@ -2382,6 +2382,30 @@ class Document:
             _check(lib.quire_render_page_png(self._handle(), page, ctypes.byref(o), ctypes.byref(buf)))
         return _take(buf)
 
+    def render_pnm(self, page: int, **options: object) -> bytes:
+        """Render page ``page`` as a binary PNM file, uncompressed, which
+        command-line image tools read directly: PGM for the gray formats,
+        else PPM. Options as for :meth:`render`, except ``transparent``;
+        PNM has no transparency, so alpha goes over white."""
+        # PNM and PAM files (D294).
+        layers = options.pop("layers", None)
+        o = self._render_options(**_render_kwargs(options))
+        buf = _lib.Buffer()
+        with self._lock, self._choosing(layers):
+            _check(lib.quire_render_page_pnm(self._handle(), page, ctypes.byref(o), ctypes.byref(buf)))
+        return _take(buf)
+
+    def render_pam(self, page: int, **options: object) -> bytes:
+        """Render page ``page`` as a PAM file, uncompressed like PNM, with
+        the channels of ``format``, so it keeps transparency. Options as for
+        :meth:`render`."""
+        layers = options.pop("layers", None)
+        o = self._render_options(**_render_kwargs(options))
+        buf = _lib.Buffer()
+        with self._lock, self._choosing(layers):
+            _check(lib.quire_render_page_pam(self._handle(), page, ctypes.byref(o), ctypes.byref(buf)))
+        return _take(buf)
+
     def render_svg(
         self,
         page: int,
@@ -2434,6 +2458,31 @@ class Document:
         buf = _lib.Buffer()
         with self._lock, self._choosing(layers):
             _check(lib.quire_render_page_jpeg(self._handle(), page, ctypes.byref(o), quality, ctypes.byref(buf)))
+        return _take(buf)
+
+    def render_cbz(
+        self, pages: Iterable[int] | None = None, *, quality: int | None = None, **options: object
+    ) -> bytes:
+        """``pages`` (every page by default) as a comic book archive (CBZ):
+        a ZIP of one image a page, PNG, or JPEG at ``quality`` 1–100. Each
+        image records its resolution, so the pages open at their original
+        size. The default ``scale`` of 1 is 72 dpi: give ``dpi`` for a
+        readable archive. Options as for :meth:`render`, except ``region``,
+        and ``transparent`` with JPEG."""
+        # D294. The C call takes quality 0 as PNG.
+        layers = options.pop("layers", None)
+        o = self._render_options(**_render_kwargs(options))
+        if quality is not None and not 1 <= quality <= 100:
+            raise _invalid("quality must be 1-100")
+        if pages is None:
+            arr, n = None, 0
+        else:
+            arr, n = _pages(pages)
+        buf = _lib.Buffer()
+        with self._lock, self._choosing(layers):
+            _check(
+                lib.quire_render_cbz(self._handle(), arr, n, ctypes.byref(o), quality or 0, ctypes.byref(buf))
+            )
         return _take(buf)
 
     @staticmethod

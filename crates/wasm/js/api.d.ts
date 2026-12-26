@@ -755,8 +755,8 @@ export class Pdf implements Disposable {
   renderPage(page: number, opts?: RenderOptions): RenderedPage;
   /**
    * `renderPage` without copying the pixels out of engine memory (D159):
-   * `data` is a view, valid until the next `renderPage`, `renderPageView`
-   * or `renderPageImage` of this Pdf, or `free()`; reading it after that
+   * `data` is a view, valid until the next `renderPage`, `renderPageView`,
+   * `renderPageImage` or `renderCbz` of this Pdf, or `free()`; reading it after that
    * throws a `QuireError` with code "stale". Read `data` where you use it
    * instead of keeping the array across other Quire calls (they can grow
    * engine memory, which empties arrays taken earlier). Copy to keep:
@@ -764,10 +764,18 @@ export class Pdf implements Disposable {
    */
   renderPageView(page: number, opts?: RenderOptions): RenderedPage;
   /**
-   * Render page `page` (0-based) as a PNG (default) or JPEG file (#123).
-   * PNG keeps `format`; JPEG is gray or RGB and can't be `transparent`.
+   * Render page `page` (0-based) as a PNG (default), JPEG, PNM or PAM file
+   * (#123). PNG and PAM keep `format`; JPEG and PNM (binary PGM or PPM) are
+   * gray or RGB, with alpha over white, and can't be `transparent`.
    */
   renderPageImage(page: number, opts?: RenderImageOptions): RenderedImage;
+  /**
+   * Pages as a comic book archive (CBZ): a ZIP of one PNG or JPEG a page,
+   * named by position (`0001.png`), stored without compression, each image
+   * recording the resolution that gives its page its size back. At most
+   * 65,535 pages and 4 GiB.
+   */
+  renderCbz(opts?: RenderCbzOptions): Uint8Array;
   /**
    * Page `page` (0-based) as an SVG document (#144, D152), as shown and
    * sized in points: paths as vectors, text as glyph shapes, images as
@@ -780,8 +788,8 @@ export class Pdf implements Disposable {
     maxBytes?: number;
   }): string;
   /**
-   * After a render (`renderPage`, `renderPageImage`, `renderPageSvg`,
-   * `pagesToPdf`) that lacked substitute fonts, load only the slots the
+   * After a render (`renderPage`, `renderPageImage`, `renderCbz`,
+   * `renderPageSvg`, `pagesToPdf`) that lacked substitute fonts, load only the slots the
    * undrawn text needs and register them (as `registerFonts`, so for every
    * Pdf). Resolves to true when rendering again may draw more:
    *
@@ -993,8 +1001,8 @@ export interface RenderPoolOptions extends OpenOptions {
 
 /** Options of `RenderPool.renderPage` and `RenderPool.render`. */
 export interface PoolRenderOptions extends RenderOptions {
-  /** "pixels" (default) resolves as `renderPage`; "png" and "jpeg" as `renderPageImage`. */
-  type?: "pixels" | "png" | "jpeg";
+  /** "pixels" (default) resolves as `renderPage`; "png", "jpeg", "pnm" and "pam" as `renderPageImage`. */
+  type?: "pixels" | "png" | "jpeg" | "pnm" | "pam";
   /** JPEG quality, 1–100; default 85. */
   quality?: number;
   /** Drops pages still waiting for a worker or for fonts; a page being rendered finishes. */
@@ -1032,7 +1040,7 @@ export class RenderPool implements AsyncDisposable {
   readonly workers: number;
   /** One page (0-based). The pixels are the caller's: no copy is kept. */
   renderPage(page: number, opts?: PoolRenderOptions & { type?: "pixels" }): Promise<RenderedPage & PoolFontError>;
-  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" }): Promise<RenderedImage & PoolFontError>;
+  renderPage(page: number, opts: PoolRenderOptions & { type: "png" | "jpeg" | "pnm" | "pam" }): Promise<RenderedImage & PoolFontError>;
   /**
    * Pages (0-based), yielded in the order they finish. A failed page yields
    * `{ page, error }` and the others go on. Aborting `signal`, or leaving
@@ -1255,7 +1263,17 @@ export interface RenderOptions {
 }
 
 export interface RenderImageOptions extends RenderOptions {
-  /** Default "png". */
+  /** Default "png". "pnm" is a binary PGM (gray formats) or PPM. */
+  type?: "png" | "jpeg" | "pnm" | "pam";
+  /** JPEG quality, 1–100; default 85. */
+  quality?: number;
+}
+
+/** Options of `Pdf.renderCbz`: a render's, except `region`. */
+export interface RenderCbzOptions extends Omit<RenderOptions, "region"> {
+  /** 1-based, in the order wanted (a page may repeat); default every page. */
+  pages?: PageSelection;
+  /** The images' file type; default "png". */
   type?: "png" | "jpeg";
   /** JPEG quality, 1–100; default 85. */
   quality?: number;
@@ -1264,8 +1282,16 @@ export interface RenderImageOptions extends RenderOptions {
 export interface RenderedImage {
   width: number;
   height: number;
-  /** MIME type: "image/png" or "image/jpeg". */
-  type: "image/png" | "image/jpeg";
+  /**
+   * MIME type: "image/png", "image/jpeg", "image/x-portable-graymap" or
+   * "image/x-portable-pixmap" (PNM), or "image/x-portable-arbitrarymap" (PAM).
+   */
+  type:
+    | "image/png"
+    | "image/jpeg"
+    | "image/x-portable-graymap"
+    | "image/x-portable-pixmap"
+    | "image/x-portable-arbitrarymap";
   /** The image file. */
   data: Uint8Array;
 }
