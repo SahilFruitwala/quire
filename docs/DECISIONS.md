@@ -4048,7 +4048,7 @@ Decided 2026-12-26. Extends D84 (page images) and completes D145 (CBZ was only r
 - *Rejected:* writing the archive in JavaScript, to spare the WASM. C and Python would need their own copies.
 - **Not done:** 1-bit output (PBM, or 1-bit PNG and fax TIFF). It needs a choice of halftone, best made once for all of them.
 - **Check:** Pillow, Netpbm's `pamtopng` and ImageMagick read the PNM and PAM files of a page in all four formats, and transparent, with the pixels of its PNG. `unzip -t`, Python's `zipfile` and Quire open the archives, and MuPDF 1.28.6 (black box) gives a Letter page back as 612 × 792 from PNG and from JPEG.
-- **Size:** core WASM 2,682,015 → 2,689,005 bytes (+6,990) on 1.50.1, 38,316 under the limit.
+- **Size:** core WASM 2,694,727 → 2,701,884 bytes (+7,157) on 1.54.0, 25,437 under the limit.
 
 ## D279 — Signatures are verified in a module of their own, and never called "valid"
 Decided 2026-12-25. The verifying half of D38. `quire_pdf::verify_signatures(bytes, &VerifyOptions)` (JS `verifySignatures` from `quire-pdf-codecs/signatures`, C `quire_verify_signatures_json`, Python `quire.verify_signatures`). Written from ISO 32000-2 12.8, RFC 5652, 5280, 5035, 3161, 4055, 8017, X.690 and ETSI EN 319 142-1; checked with pyHanko and MuPDF as black boxes.
