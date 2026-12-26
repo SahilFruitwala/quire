@@ -2467,3 +2467,640 @@ fn sign_fill_sign_again_and_add_a_note() {
         assert_eq!(later.kind, ChangeKind::Annotations, "{field}");
     }
 }
+
+// ---- an object used in two places is judged in both ----
+
+/// The parts of a small document that can be made to use object 150.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Catalog,
+    Tree,
+    Kids,
+    Page,
+    Resources,
+    Form,
+    Fields,
+    Fonts,
+    Dr,
+    Annots,
+    /// A fillable field.
+    Name,
+    /// Another, without a value.
+    Notes,
+    /// A read-only field.
+    Total,
+    /// A square annotation.
+    Square,
+    Trailer,
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    name: &'static str,
+    /// What a change of the object is, seen from there alone.
+    kind: ChangeKind,
+    uses: &'static [(Slot, &'static str)],
+    /// Entries a dictionary needs to be used there.
+    keys: &'static [&'static str],
+}
+
+const fn place(
+    name: &'static str,
+    kind: ChangeKind,
+    uses: &'static [(Slot, &'static str)],
+) -> Place {
+    Place {
+        name,
+        kind,
+        uses,
+        keys: &[],
+    }
+}
+
+const fn keyed(mut place: Place, keys: &'static [&'static str]) -> Place {
+    place.keys = keys;
+    place
+}
+
+/// A document using `shared` as object 150 in every one of `places`, signed.
+/// Numbers 1 and 3 in place of 150 make the catalog and the page the shared
+/// object.
+fn placed(places: &[Place], shared: &str, num: u32) -> Vec<u8> {
+    let at = |slot: Slot| -> String {
+        places
+            .iter()
+            .flat_map(|p| p.uses)
+            .filter(|(s, _)| *s == slot)
+            .map(|(_, text)| text.replace("150 0 R", &format!("{num} 0 R")) + " ")
+            .collect()
+    };
+    let widget = "/Type /Annot /Subtype /Widget /FT /Tx /F 4 /P 3 0 R";
+    let square = "/Type /Annot /Subtype /Square /Rect [0 0 9 9]";
+    let mut objects = vec![
+        (1, format!("<< {CATALOG} {} >>", at(Slot::Catalog))),
+        (
+            2,
+            format!(
+                "<< /Type /Pages /Kids [3 0 R {}] /Count 1 {} >>",
+                at(Slot::Kids),
+                at(Slot::Tree)
+            ),
+        ),
+        (
+            3,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 8 0 R >> {} >> /Annots [6 0 R 7 0 R 160 0 R 161 0 R {}] {} >>",
+                at(Slot::Resources),
+                at(Slot::Annots),
+                at(Slot::Page)
+            ),
+        ),
+        (
+            5,
+            format!(
+                "<< /Fields [6 0 R 7 0 R 160 0 R {}] /DR << /Font << /Helv 8 0 R {} >> {} >> /DA (/Helv 0 Tf 0 g) {} >>",
+                at(Slot::Fields),
+                at(Slot::Fonts),
+                at(Slot::Dr),
+                at(Slot::Form)
+            ),
+        ),
+        (
+            6,
+            format!(
+                "<< {widget} /T (Name) /V (x) /Rect [20 100 200 120] {} >>",
+                at(Slot::Name)
+            ),
+        ),
+        (
+            7,
+            format!(
+                "<< {widget} /T (Notes) /Rect [20 60 200 80] {} >>",
+                at(Slot::Notes)
+            ),
+        ),
+        (10, "<< /Type /Page /Parent 2 0 R /Annots 150 0 R >>".into()),
+        (
+            152,
+            "<< /FT /Tx /T (locked) /Ff 1 /Kids [150 0 R] >>".into(),
+        ),
+        (155, format!("<< {square} >>")),
+        (156, format!("<< {square} /C [1 0 0] >>")),
+        (
+            160,
+            format!(
+                "<< {widget} /Ff 1 /T (Total) /V (1) /Rect [20 20 200 40] {} >>",
+                at(Slot::Total)
+            ),
+        ),
+        (161, format!("<< {square} {} >>", at(Slot::Square))),
+        (
+            170,
+            "<< /Type /Pages /Parent 2 0 R /Kids 150 0 R /Count 1 >>".into(),
+        ),
+    ];
+    if num == 150 {
+        objects.push((150, shared.into()));
+    }
+    let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
+    let mut base = based(&objects);
+    let trailer = at(Slot::Trailer);
+    let prev = base.windows(5).rposition(|w| w == b"/Prev").unwrap();
+    base.splice(prev..prev, trailer.bytes());
+    quire_sign(&base)
+}
+
+/// Pair every place with every other, and require the stronger kind of the
+/// two: `other` whenever one of them allows nothing.
+fn every_pair(places: &[Place], shared: &str, change: fn(&str) -> String) {
+    let run = |used: &[Place]| {
+        let mut entries: Vec<&str> = used.iter().flat_map(|p| p.keys).copied().collect();
+        entries.sort_unstable();
+        entries.dedup();
+        let key = |e: &str| e.split(' ').next().unwrap().to_owned();
+        if entries.windows(2).any(|w| key(w[0]) == key(w[1])) {
+            return None;
+        }
+        let shared = shared.replace("KEYS", &entries.join(" "));
+        let signed = placed(used, &shared, 150);
+        let now = change(&body_of(&signed, 150));
+        Some(after(&update(&signed, &[(150, &now)])))
+    };
+    let mut wrong = Vec::new();
+    for (i, a) in places.iter().enumerate() {
+        let alone = run(&[*a]).unwrap();
+        if alone != a.kind {
+            wrong.push(format!("{}: {alone:?}", a.name));
+        }
+        for b in &places[i + 1..] {
+            // `unknown` sorts after `other`, but says nothing was compared.
+            if let Some(kind) = run(&[*a, *b])
+                && (kind < a.kind.max(b.kind) || kind == ChangeKind::Unknown)
+            {
+                wrong.push(format!("{} and {}: {kind:?}", a.name, b.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+use ChangeKind::{Annotations, FormFilling, Other, Signatures};
+
+/// Strict places that read all they refer to.
+const DEEP: [Place; 9] = [
+    place("layers", Other, &[(Slot::Catalog, "/OCProperties 150 0 R")]),
+    place("form key", Other, &[(Slot::Form, "/Q 150 0 R")]),
+    place("xfa", Other, &[(Slot::Form, "/XFA 150 0 R")]),
+    place("font", Other, &[(Slot::Fonts, "/S 150 0 R")]),
+    place("page key", Other, &[(Slot::Page, "/X 150 0 R")]),
+    place("page tree key", Other, &[(Slot::Tree, "/Y 150 0 R")]),
+    place(
+        "properties",
+        Other,
+        &[(Slot::Resources, "/Properties << /P 150 0 R >>")],
+    ),
+    place("widget key", Other, &[(Slot::Name, "/MK 150 0 R")]),
+    place(
+        "read-only appearance",
+        Other,
+        &[(Slot::Total, "/AP << /N 150 0 R >>")],
+    ),
+];
+
+#[test]
+fn a_dictionary_used_twice_is_judged_twice() {
+    const SQUARE: [&str; 3] = ["/Type /Annot", "/Subtype /Square", "/Rect [0 0 1 1]"];
+    const WIDGET: [&str; 5] = [
+        "/Type /Annot",
+        "/Subtype /Widget",
+        "/FT /Tx",
+        "/T (f)",
+        "/Rect [1 1 2 2]",
+    ];
+    let mut places = vec![
+        // Where an update may change something.
+        keyed(
+            place("field", FormFilling, &[(Slot::Fields, "150 0 R")]),
+            &["/FT /Tx", "/T (f)"],
+        ),
+        keyed(
+            place(
+                "widget",
+                FormFilling,
+                &[(Slot::Fields, "150 0 R"), (Slot::Annots, "150 0 R")],
+            ),
+            &WIDGET,
+        ),
+        place("field value", FormFilling, &[(Slot::Notes, "/V 150 0 R")]),
+        place(
+            "appearance",
+            FormFilling,
+            &[(Slot::Name, "/AP << /N 150 0 R >>")],
+        ),
+        keyed(
+            place("annotation", Annotations, &[(Slot::Annots, "150 0 R")]),
+            &SQUARE,
+        ),
+        place(
+            "annotation key",
+            Annotations,
+            &[(Slot::Square, "/BS 150 0 R")],
+        ),
+        place(
+            "annotation appearance",
+            Annotations,
+            &[(Slot::Square, "/AP << /N 150 0 R >>")],
+        ),
+        place("popup", Annotations, &[(Slot::Square, "/Popup 150 0 R")]),
+        place("dss", Signatures, &[(Slot::Catalog, "/DSS 150 0 R")]),
+        place(
+            "extensions",
+            Signatures,
+            &[(Slot::Catalog, "/Extensions 150 0 R")],
+        ),
+        place(
+            "metadata",
+            Signatures,
+            &[(Slot::Catalog, "/Metadata 150 0 R")],
+        ),
+        place("info", Signatures, &[(Slot::Trailer, "/Info 150 0 R")]),
+        // Where it may not.
+        place(
+            "catalog key",
+            Other,
+            &[(Slot::Catalog, "/PieceInfo << /X 150 0 R >>")],
+        ),
+        place(
+            "open action",
+            Other,
+            &[(Slot::Catalog, "/OpenAction 150 0 R")],
+        ),
+        place(
+            "names",
+            Other,
+            &[(Slot::Catalog, "/Names << /X 150 0 R >>")],
+        ),
+        place(
+            "outlines",
+            Other,
+            &[(Slot::Catalog, "/Outlines << /First 150 0 R >>")],
+        ),
+        place(
+            "structure tree",
+            Other,
+            &[(Slot::Catalog, "/StructTreeRoot << /K 150 0 R >>")],
+        ),
+        place(
+            "perms",
+            Other,
+            &[(Slot::Catalog, "/Perms << /X 150 0 R >>")],
+        ),
+        place("dr category", Other, &[(Slot::Dr, "/Pattern 150 0 R")]),
+        place("page action", Other, &[(Slot::Page, "/AA 150 0 R")]),
+        place("trailer key", Other, &[(Slot::Trailer, "/Z 150 0 R")]),
+        place("widget action", Other, &[(Slot::Name, "/A 150 0 R")]),
+        place("read-only value", Other, &[(Slot::Total, "/RV 150 0 R")]),
+        keyed(
+            place("read-only kid", Other, &[(Slot::Fields, "152 0 R")]),
+            &["/Parent 152 0 R"],
+        ),
+    ];
+    places.extend(DEEP);
+    every_pair(&places, "<< /V (a) KEYS >>", |body| {
+        body.replace("(a)", "(b)")
+    });
+}
+
+#[test]
+fn a_stream_used_twice_is_judged_twice() {
+    let places = [
+        place(
+            "appearance",
+            FormFilling,
+            &[(Slot::Name, "/AP << /N 150 0 R >>")],
+        ),
+        place("rich value", FormFilling, &[(Slot::Notes, "/RV 150 0 R")]),
+        place(
+            "annotation appearance",
+            Annotations,
+            &[(Slot::Square, "/AP << /N 150 0 R >>")],
+        ),
+        place(
+            "validation data",
+            Signatures,
+            &[(Slot::Catalog, "/DSS << /Certs [150 0 R] >>")],
+        ),
+        place(
+            "metadata",
+            Signatures,
+            &[(Slot::Catalog, "/Metadata 150 0 R")],
+        ),
+        place("contents", Other, &[(Slot::Page, "/Contents 150 0 R")]),
+        place("thumbnail", Other, &[(Slot::Page, "/Thumb 150 0 R")]),
+        place(
+            "xobject",
+            Other,
+            &[(Slot::Resources, "/XObject << /X 150 0 R >>")],
+        ),
+        place(
+            "inherited",
+            Other,
+            &[(Slot::Tree, "/Resources << /XObject << /Y 150 0 R >> >>")],
+        ),
+        place(
+            "dr xobject",
+            Other,
+            &[(Slot::Dr, "/XObject << /X 150 0 R >>")],
+        ),
+        place("xfa", Other, &[(Slot::Form, "/XFA 150 0 R")]),
+        place(
+            "read-only appearance",
+            Other,
+            &[(Slot::Total, "/AP << /N 150 0 R >>")],
+        ),
+        place(
+            "catalog key",
+            Other,
+            &[(Slot::Catalog, "/Names << /X 150 0 R >>")],
+        ),
+    ];
+    let shared = "<< /Length 4 >>\nstream\naaaa\nendstream";
+    every_pair(&places, shared, |body| body.replace("aaaa", "bbbb"));
+}
+
+#[test]
+fn an_array_used_twice_is_judged_twice() {
+    let places = [
+        place("annotation list", Annotations, &[(Slot::Kids, "10 0 R")]),
+        place("field value", FormFilling, &[(Slot::Notes, "/V 150 0 R")]),
+        place(
+            "validation data",
+            Signatures,
+            &[(Slot::Catalog, "/DSS << /X 150 0 R >>")],
+        ),
+        place("crop box", Other, &[(Slot::Page, "/CropBox 150 0 R")]),
+        place("contents", Other, &[(Slot::Page, "/Contents 150 0 R")]),
+        place("form key", Other, &[(Slot::Form, "/X 150 0 R")]),
+        place("calculation order", Other, &[(Slot::Form, "/CO 150 0 R")]),
+        place("procset", Other, &[(Slot::Resources, "/ProcSet 150 0 R")]),
+        place("field kids", Other, &[(Slot::Total, "/Kids 150 0 R")]),
+        place("page tree kids", Other, &[(Slot::Kids, "170 0 R")]),
+        place(
+            "catalog key",
+            Other,
+            &[(Slot::Catalog, "/PieceInfo << /X 150 0 R >>")],
+        ),
+    ];
+    every_pair(&places, "[155 0 R]", |body| {
+        body.replace("155 0 R", "155 0 R 156 0 R")
+    });
+}
+
+/// The catalog and a page change in ways an update may, and are used where
+/// that shows.
+#[test]
+fn a_catalog_or_page_used_elsewhere_is_judged_there_too() {
+    let dss = |body: &str| format!("<< /DSS << >> {}", &body[2..]);
+    let note = |body: &str| listed(body, "/Annots", "156 0 R");
+    for (num, change, alone) in [
+        (1, &dss as &dyn Fn(&str) -> String, Signatures),
+        (3, &note, Annotations),
+    ] {
+        let run = |places: &[Place]| {
+            let signed = placed(places, "", num);
+            let now = change(&body_of(&signed, num));
+            after(&update(&signed, &[(num, &now)]))
+        };
+        assert_eq!(run(&[]), alone);
+        // A link or a destination to either is fine, so only places that
+        // read what they are given.
+        for p in DEEP {
+            assert_eq!(run(&[p]), Other, "{num} {}", p.name);
+        }
+    }
+}
+
+// ---- files that once read as harmless ----
+
+/// `base.pdf` with `objects`, signed.
+fn signed(objects: &[(u32, &str)]) -> Vec<u8> {
+    quire_sign(&based(objects))
+}
+
+const WIDGET: &str = "/Type /Annot /Subtype /Widget /FT /Tx /F 4 /P 3 0 R";
+
+fn form(entries: &str) -> String {
+    format!("<< /Fields [6 0 R 7 0 R] /DR << /Font << /Helv 8 0 R >> >> {entries} >>")
+}
+
+/// The annotation list of a second page is also its box.
+#[test]
+fn an_annotation_list_that_is_also_a_page_box() {
+    let tree = "<< /Type /Pages /Kids [3 0 R 10 0 R] /Count 2 >>";
+    for key in ["/CropBox", "/MediaBox"] {
+        let page =
+            format!("<< /Type /Page /Parent 2 0 R {key} 20 0 R /Annots 20 0 R /Contents 4 0 R >>");
+        let pdf = signed(&[(2, tree), (10, &page), (20, "[0 40 300 200]")]);
+        let now = body_of(&pdf, 10).replace("/Annots 20 0 R", "/Annots 21 0 R");
+        let changed = update(
+            &pdf,
+            &[(10, &now), (20, "[0 0 300 200]"), (21, "[0 40 300 200]")],
+        );
+        assert_eq!(after(&changed), Other, "{key}");
+    }
+}
+
+/// The catalog and a page as a page's `/XObject` dictionary, so that the
+/// entries an update may change name what is drawn.
+#[test]
+fn a_catalog_or_page_used_as_resources() {
+    let text = |t: &str| form_xobject("", t);
+    let page = |x: &str| format!("{PAGE} /Resources << /XObject {x} >> >>");
+    let catalog = format!("<< {CATALOG} /DSS 40 0 R >>");
+    let pdf = signed(&[(1, &catalog), (3, &page("1 0 R")), (40, &text("100"))]);
+    let now = body_of(&pdf, 1).replace("40 0 R", "41 0 R");
+    let changed = update(&pdf, &[(1, &now), (41, &text("999"))]);
+    assert_eq!(after(&changed), Other);
+
+    let tree = "<< /Type /Pages /Kids [3 0 R 10 0 R] /Count 2 >>";
+    let other = "<< /Type /Page /Parent 2 0 R /Annots 40 0 R >>";
+    let pdf = signed(&[
+        (2, tree),
+        (3, &page("10 0 R")),
+        (10, other),
+        (40, &text("100")),
+    ]);
+    let now = body_of(&pdf, 10).replace("40 0 R", "41 0 R");
+    let changed = update(&pdf, &[(10, &now), (41, &text("999"))]);
+    assert_eq!(after(&changed), Other);
+}
+
+/// A page that is a stream, and so another page's content.
+#[test]
+fn a_page_that_is_also_page_content() {
+    let tree = "<< /Type /Pages /Kids [3 0 R 10 0 R] /Count 2 >>";
+    let page = "<< /Type /Page /Parent 2 0 R /Contents 10 0 R >>";
+    let other = "<< /Type /Page /Parent 2 0 R /Length 7 >>\nstream\nPay 100\nendstream";
+    let pdf = signed(&[(2, tree), (3, page), (10, other)]);
+    let changed = update(&pdf, &[(10, &other.replace("100", "999"))]);
+    assert_eq!(after(&changed), Other);
+}
+
+/// A read-only field's appearance draws through a resource named `P`, or
+/// takes its rectangle from an object a fillable field names too.
+#[test]
+fn what_a_read_only_field_shows_through_a_fillable_one() {
+    let total = |extra: &str| {
+        format!("<< {WIDGET} /Ff 1 /T (Total) /V (100) {extra} /AP << /N 9 0 R >> >>")
+    };
+    let name = |ap: &str| format!("<< {WIDGET} /T (Name) /Rect [20 60 200 80] /AP << {ap} >> >>");
+    let drawn = form_xobject("/Resources << /XObject << /P 20 0 R >> >>", "x");
+    let shared = form_xobject("/Resources << /XObject << /Z 20 0 R >> >>", "Alice");
+    let pdf = signed(&[
+        (6, &total("/Rect [20 100 200 120]")),
+        (7, &name("/N 21 0 R")),
+        (9, &drawn),
+        (20, &form_xobject("", "100")),
+        (21, &shared),
+    ]);
+    let changed = update(&pdf, &[(20, &form_xobject("", "999"))]);
+    assert_eq!(after(&changed), Other);
+
+    let pdf = signed(&[
+        (6, &total("/Rect 30 0 R")),
+        (7, &name("/N 10 0 R /Z 30 0 R")),
+        (30, "[20 100 200 120]"),
+    ]);
+    let changed = update(&pdf, &[(30, "[20 1000 200 1020]")]);
+    assert_eq!(after(&changed), Other);
+}
+
+/// The form moves to a copy, and the old dictionary, an annotation's border
+/// style too, changes: the annotation did.
+#[test]
+fn a_form_dictionary_left_behind_is_still_what_else_it_was() {
+    let square = "<< /Type /Annot /Subtype /Square /Rect [20 60 280 140] /C [1 1 1] /BS 5 0 R >>";
+    let page = "<< /Type /Page /Parent 2 0 R /Annots [31 0 R] >>";
+    let pdf = signed(&[(3, page), (5, "<< /Fields [] /W 0 >>"), (31, square)]);
+    let catalog = body_of(&pdf, 1).replace("5 0 R", "50 0 R");
+    let old = body_of(&pdf, 5);
+    let wide = old.replace("/W 0", "/W 80");
+    let changed = update(&pdf, &[(1, &catalog), (50, &old), (5, &wide)]);
+    assert_eq!(after(&changed), Annotations);
+}
+
+/// A kid of a read-only field that `/Fields` lists directly too.
+#[test]
+fn a_kid_of_a_read_only_field_listed_on_its_own() {
+    let kid = format!("<< {WIDGET} /T (Total) /V (100) /Parent 30 0 R >>");
+    let parent = "<< /FT /Tx /T (locked) /Ff 1 /Kids [6 0 R] >>";
+    let pdf = signed(&[
+        (5, "<< /Fields [6 0 R 7 0 R 30 0 R] >>"),
+        (6, &kid),
+        (30, parent),
+    ]);
+    let now = body_of(&pdf, 6).replace("(100)", "(999)");
+    assert_eq!(after(&update(&pdf, &[(6, &now)])), Other);
+}
+
+/// What changes how a viewer draws a field nobody may fill in.
+#[test]
+fn a_viewer_may_not_redraw_a_read_only_field() {
+    let total = |extra: &str| {
+        format!("<< {WIDGET} /Ff 1 /T (Total) /V (100) /Rect [20 100 200 120] {extra} >>")
+    };
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
+    let added = |pdf: &[u8], entry: &str| {
+        let now = body_of(pdf, 5);
+        let now = format!("<< {entry} {}", &now[2..]);
+        after(&update(pdf, &[(5, &now), (60, font)]))
+    };
+    let more_fonts = |pdf: &[u8]| {
+        let now = body_of(pdf, 5).replace("/Helv 8 0 R", "/Helv 8 0 R /Money 60 0 R");
+        after(&update(pdf, &[(5, &now), (60, font)]))
+    };
+    let drawn = form("/NeedAppearances true");
+    let pdf = signed(&[(5, &drawn), (6, &total("/DA (/Money 12 Tf 0 g)"))]);
+    assert_eq!(more_fonts(&pdf), Other);
+    assert_eq!(added(&pdf, "/DA (/Helv 12 Tf 1 g)"), Other);
+
+    // Shown from its signed appearance until the viewer is told otherwise.
+    let pdf = signed(&[(6, &total("/AP << /N 9 0 R >>"))]);
+    assert_eq!(more_fonts(&pdf), Signatures);
+    assert_eq!(added(&pdf, "/NeedAppearances true"), Other);
+
+    // A fillable field drawn from its value counts as filled.
+    let name = format!("<< {WIDGET} /T (Name) /V (a) /Rect [20 100 200 120] >>");
+    let pdf = signed(&[(6, &name)]);
+    assert_eq!(more_fonts(&pdf), FormFilling);
+    assert_eq!(added(&pdf, "/NeedAppearances true"), FormFilling);
+}
+
+/// The page tree's root is the form too, until the update moves the form
+/// away and replaces the pages.
+#[test]
+fn a_page_tree_root_that_is_also_the_form() {
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm 2 0 R >>";
+    let node = "<< /Type /Pages /Kids [3 0 R] /Count 1 /Fields [] >>";
+    let pdf = signed(&[(1, catalog), (2, node)]);
+    let catalog = body_of(&pdf, 1).replace("/AcroForm 2 0 R", "/AcroForm 50 0 R");
+    let node = body_of(&pdf, 2);
+    let moved = node.replace("3 0 R", "60 0 R");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] >>";
+    let changed = update(&pdf, &[(1, &catalog), (50, &node), (2, &moved), (60, page)]);
+    assert_eq!(after(&changed), Other);
+}
+
+/// Entries at different places that all read one large value.
+#[test]
+fn entries_that_read_the_same_bytes_are_unknown() {
+    let pdf = signed(&[]);
+    let mut out = pdf.clone();
+    let mut table = String::from("xref\n");
+    for num in 100..160 {
+        table.push_str(&format!("{num} 1\n{:010} 00000 n \n", out.len()));
+        out.extend_from_slice(format!("{num} 0 obj %").as_bytes());
+    }
+    out.extend_from_slice(format!("\n[{}]\nendobj\n", "0 ".repeat(20_000)).as_bytes());
+    let at = out.len();
+    out.extend_from_slice(table.as_bytes());
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size 200 /Root 1 0 R /Prev {} >>\nstartxref\n{at}\n%%EOF\n",
+            startxref(&pdf)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(after(&out), ChangeKind::Unknown);
+}
+
+/// Reset and hide actions name fields, which may still be filled in.
+#[test]
+fn a_reset_button_does_not_stop_filling_in() {
+    for (action, kind) in [
+        ("/S /ResetForm /Fields [6 0 R]", FormFilling),
+        ("/S /SubmitForm /F (u) /Fields [6 0 R]", FormFilling),
+        ("/S /Hide /T 6 0 R", FormFilling),
+        ("/S /GoTo /D [6 0 R /Fit]", Other),
+    ] {
+        let button = format!(
+            "<< /FT /Btn /Ff 65536 /T (Reset) /Subtype /Widget /Rect [0 0 9 9] /A << {action} >> >>"
+        );
+        let pdf = signed(&[
+            (5, "<< /Fields [6 0 R 7 0 R 30 0 R] /DA (/Helv 0 Tf 0 g) >>"),
+            (30, &button),
+        ]);
+        assert_eq!(after(&filled(&pdf)), kind, "{action}");
+    }
+}
+
+/// A link to a page leads there, not to what is on it: annotating or signing
+/// that page doesn't change the link.
+#[test]
+fn a_link_to_a_page_does_not_change_with_it() {
+    let link = "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>";
+    let page = "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 30 0 R] >>";
+    let pdf = signed(&[(3, page), (30, link)]);
+    let twice = quire_sign(&pdf);
+    assert_eq!(later_of(&twice, "Signature1").0, Signatures);
+}

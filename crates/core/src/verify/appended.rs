@@ -12,12 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::changes::refs;
+use super::reach::refs;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
 use crate::lexer::{Lexer, Token};
 use crate::limits::Limits;
-use crate::object::{Dict, ObjId, Object};
+use crate::object::{Dict, ObjId, Object, StreamData};
 use crate::objstm;
 use crate::parser::Parser;
 use crate::xref::{self, XrefEntry};
@@ -213,13 +213,16 @@ fn clean(new: &Document, obj: &Object, diag: &Diagnostics) -> bool {
     ok
 }
 
-/// Whether the object at `offset` reads cleanly as `num` `generation`.
-fn direct(new: &Document, id: ObjId, offset: usize, limits: &Limits) -> bool {
+/// The bytes it took to parse the object at `offset`, stream data aside, if
+/// it reads cleanly as `id`.
+fn direct(new: &Document, id: ObjId, offset: usize, limits: &Limits) -> Option<usize> {
     let read = |at: usize| {
         let mut diag = Diagnostics::new(false, KEPT);
         let mut length = |r: ObjId| new.get(r).ok().and_then(Object::as_integer);
-        let parsed = Parser::new(new.data(), limits, &mut diag).parse_indirect(at, &mut length);
-        parsed.map(|p| (p, diag))
+        let mut parser = Parser::new(new.data(), limits, &mut diag);
+        let parsed = parser.parse_indirect(at, &mut length);
+        let size = parser.pos().saturating_sub(at);
+        parsed.map(|p| (p, size, diag))
     };
     // As the reader does for junk before `%PDF-`.
     let shift = new.xref().header_offset;
@@ -227,7 +230,15 @@ fn direct(new: &Document, id: ObjId, offset: usize, limits: &Limits) -> bool {
         Some(at) if shift > 0 => read(at),
         _ => Err(e),
     });
-    found.is_ok_and(|((found, obj), diag)| found == id && clean(new, &obj, &diag))
+    let ((found, obj), size, diag) = found.ok()?;
+    let data = match &obj {
+        Object::Stream(s) => match s.data {
+            StreamData::Raw { len, .. } => len,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    (found == id && clean(new, &obj, &diag)).then_some(size.saturating_sub(data))
 }
 
 fn spend(budget: &mut u64) -> bool {
@@ -251,6 +262,9 @@ pub(super) fn doubtful(
     // Entries that share bytes are a guess in themselves, and would have
     // the same bytes read once for each.
     let mut offsets = BTreeSet::new();
+    // Entries at different places can still read the same bytes. Objects
+    // don't overlap, so parsing far more than there is means some do.
+    let mut read = 0usize;
     let mut streams: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
     for (&num, &entry) in &new.xref().entries {
         if !entry_added(old, new, num) {
@@ -258,10 +272,14 @@ pub(super) fn doubtful(
         }
         match entry {
             XrefEntry::InUse { offset, generation } => {
-                if !spend(budget)
-                    || !offsets.insert(offset)
-                    || !direct(new, ObjId::new(num, generation), offset, limits)
-                {
+                if !spend(budget) || !offsets.insert(offset) {
+                    return Ok(true);
+                }
+                let Some(size) = direct(new, ObjId::new(num, generation), offset, limits) else {
+                    return Ok(true);
+                };
+                read = read.saturating_add(size);
+                if read > new.data().len().saturating_mul(2) {
                     return Ok(true);
                 }
             }
@@ -271,6 +289,8 @@ pub(super) fn doubtful(
             XrefEntry::Free => {}
         }
     }
+    // Decoded bytes parsed, over all object streams.
+    let mut unpacked = 0u64;
     for (stream, members) in streams {
         let Object::Stream(s) = new.get(ObjId::new(stream, 0))? else {
             return Ok(true);
@@ -286,6 +306,7 @@ pub(super) fn doubtful(
             return Ok(true);
         }
         let mut offsets = BTreeSet::new();
+        let mut read = 0usize;
         for (num, index) in members {
             let found = usize::try_from(index)
                 .ok()
@@ -303,7 +324,13 @@ pub(super) fn doubtful(
             let Ok(obj) = parser.parse_object() else {
                 return Ok(true);
             };
-            if !clean(new, &obj, &diag) {
+            let size = parser.pos().saturating_sub(found.offset);
+            read = read.saturating_add(size);
+            unpacked = unpacked.saturating_add(size as u64);
+            if read > decoded.len().saturating_mul(2)
+                || unpacked > limits.max_total_decoded
+                || !clean(new, &obj, &diag)
+            {
                 return Ok(true);
             }
         }
