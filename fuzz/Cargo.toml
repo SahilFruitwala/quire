@@ -118,3 +118,10 @@ name = "signatures"
 path = "fuzz_targets/signatures.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "extract"
+path = "fuzz_targets/extract.rs"
+test = false
+doc = false
+bench = false

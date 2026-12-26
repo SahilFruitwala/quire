@@ -2706,6 +2706,49 @@ pub(crate) fn load(
     })
 }
 
+// For `Document::extract_image` (D296). Methods, as this module is private.
+impl Document {
+    /// The image of stream `s`, read by the dictionary `dict`, at its full
+    /// size within `budget`, as the PNG that SVG output embeds: its width,
+    /// height and file. `None` when it can't be drawn.
+    pub(crate) fn image_png(
+        &self,
+        s: &Stream,
+        dict: &Dict,
+        budget: usize,
+        codecs: &Codecs,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let _op = self.operation();
+        let intent = intent_of(dict, Intent::default());
+        let data = Data::Stream(s);
+        let r = load(
+            self, dict, data, None, None, budget, codecs, &mut None, intent,
+        )?;
+        let (w, h) = (u32::try_from(r.w).ok()?, u32::try_from(r.h).ok()?);
+        let s = super::vector::samples(&r);
+        let png = match s.alpha {
+            None => super::encode::png(&s.colour, w, h, if s.channels == 1 { 0 } else { 2 }),
+            Some(a) => {
+                let n = usize::from(s.channels);
+                let mut px = Vec::with_capacity(a.len().saturating_mul(n.saturating_add(1)));
+                for (c, al) in s.colour.chunks(n.max(1)).zip(&a) {
+                    px.extend_from_slice(c);
+                    px.push(*al);
+                }
+                super::encode::png(&px, w, h, if n == 1 { 4 } else { 6 })
+            }
+        };
+        Some((w, h, png))
+    }
+
+    /// Whether the mask image `s` (a `/Mask` stencil when `stencil`) can be
+    /// read.
+    pub(crate) fn mask_decodes(&self, s: &Stream, stencil: bool, codecs: &Codecs) -> bool {
+        let _op = self.operation();
+        plane(self, s, stencil, codecs).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

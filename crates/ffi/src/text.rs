@@ -3,10 +3,11 @@
 use std::ffi::c_char;
 use std::fmt::Write as _;
 
-use quire_pdf::{SearchOptions, TextOptions};
+use quire_pdf::text::Quad;
+use quire_pdf::{PatternOptions, SearchOptions, TextOptions, TextPage, TextPattern};
 
 use crate::{
-    QuireBuffer, QuireDoc, QuireStatus, bad, doc_ref, guard, json_num, opt_str, out_ptr,
+    QuireBuffer, QuireDoc, QuireStatus, Result, bad, doc_ref, guard, json_num, opt_str, out_ptr,
     page_index, read_options,
 };
 
@@ -181,43 +182,157 @@ pub unsafe extern "C" fn quire_search(
         let query = unsafe { opt_str(query, "query") }?.ok_or_else(|| bad("query is NULL"))?;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
-        let pages = if page == 0 {
-            0..d.doc.page_tree()?.pages.len()
-        } else {
-            let i = page_index(page)?;
-            i..i.saturating_add(1)
-        };
         let opts = SearchOptions { case_sensitive };
-        let mut s = String::from("[");
-        let mut first = true;
-        for i in pages {
-            let t = d.doc.page_text(i, &TextOptions::default())?;
-            for m in t.search(&query, &opts) {
-                if !first {
-                    s.push(',');
-                }
-                first = false;
-                let _ = write!(s, "{{\"page\":{},\"quads\":[", i.saturating_add(1));
-                for (qi, q) in m.iter().enumerate() {
-                    if qi > 0 {
-                        s.push(',');
-                    }
-                    s.push('[');
-                    for (k, (x, y)) in q.iter().enumerate() {
-                        if k > 0 {
-                            s.push(',');
-                        }
-                        json_num(&mut s, *x);
-                        s.push(',');
-                        json_num(&mut s, *y);
-                    }
-                    s.push(']');
-                }
-                s.push_str("]}");
-            }
-        }
-        s.push(']');
-        *out = QuireBuffer::from_vec(s.into_bytes());
+        *out = search_json(d, page, |t| t.search(&query, &opts))?;
         Ok(())
     })
+}
+
+/// Options for `quire_search_with`. Fill with `quire_search_options_init`,
+/// then set fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireSearchOptions {
+    /// `sizeof(QuireSearchOptions)`, set by `quire_search_options_init`.
+    pub struct_size: usize,
+    /// The query is a regular expression, in the syntax of the Rust
+    /// `regex` crate. Default false.
+    pub pattern: bool,
+    /// Match case exactly. Default false, for a pattern too.
+    pub case_sensitive: bool,
+    /// Take the accents off the page's text and off the query, so that
+    /// "cafe" finds "Café"; a pattern's escapes stay as written. Default
+    /// false.
+    pub ignore_accents: bool,
+    /// `pattern` only: keep line breaks, and let `^` and `$` match at them.
+    /// Default false, when a line break reads as a space.
+    pub multi_line: bool,
+}
+
+impl Default for QuireSearchOptions {
+    fn default() -> Self {
+        QuireSearchOptions {
+            struct_size: size_of::<QuireSearchOptions>(),
+            pattern: false,
+            case_sensitive: false,
+            ignore_accents: false,
+            multi_line: false,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_search_options_init(opts: *mut QuireSearchOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireSearchOptions::default();
+    }
+}
+
+/// `quire_search` with options: a regular expression as the query, or
+/// accents ignored (D296). The result is the same JSON. `opts` may be NULL
+/// for the defaults, which is a case-insensitive `quire_search`.
+///
+/// A pattern sees the page as one string: words hyphenated across lines
+/// joined, each run of whitespace one space (with `multi_line`, one `\n`
+/// if it holds a line break), and none at either end. Matches of nothing,
+/// or of spaces only, are skipped. Matching doesn't backtrack, so a
+/// pattern can't take exponential time, and it may compile to 10 MB at
+/// most; still limit the length of one from a stranger. A pattern that
+/// isn't valid is an invalid-argument error, as is `multi_line` without
+/// `pattern`.
+///
+/// # Safety
+/// As `quire_search`; `opts` is NULL or a struct filled by
+/// `quire_search_options_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_search_with(
+    doc: *const QuireDoc,
+    query: *const c_char,
+    page: u32,
+    opts: *const QuireSearchOptions,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let query = unsafe { opt_str(query, "query") }?.ok_or_else(|| bad("query is NULL"))?;
+        // SAFETY: per this function's contract.
+        let d = unsafe { doc_ref(doc) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireSearchOptions::default()) }?;
+        if o.multi_line && !o.pattern {
+            return Err(bad("multi_line applies to a pattern only"));
+        }
+        let plain = SearchOptions {
+            case_sensitive: o.case_sensitive,
+        };
+        *out = if o.pattern {
+            let pattern = TextPattern::new(
+                &query,
+                &PatternOptions {
+                    case_sensitive: o.case_sensitive,
+                    multi_line: o.multi_line,
+                    ignore_accents: o.ignore_accents,
+                },
+            )?;
+            search_json(d, page, |t| t.search_pattern(&pattern))?
+        } else if o.ignore_accents {
+            search_json(d, page, |t| t.search_ignoring_accents(&query, &plain))?
+        } else {
+            search_json(d, page, |t| t.search(&query, &plain))?
+        };
+        Ok(())
+    })
+}
+
+/// What `find` matches on every page, or on `page` when it is not 0, as
+/// `quire_search` gives it.
+fn search_json(
+    d: &QuireDoc,
+    page: u32,
+    find: impl Fn(&TextPage) -> Vec<Vec<Quad>>,
+) -> Result<QuireBuffer> {
+    let pages = if page == 0 {
+        0..d.doc.page_tree()?.pages.len()
+    } else {
+        let i = page_index(page)?;
+        i..i.saturating_add(1)
+    };
+    let mut s = String::from("[");
+    let mut first = true;
+    for i in pages {
+        let t = d.doc.page_text(i, &TextOptions::default())?;
+        for m in find(&t) {
+            if !first {
+                s.push(',');
+            }
+            first = false;
+            let _ = write!(s, "{{\"page\":{},\"quads\":[", i.saturating_add(1));
+            for (qi, q) in m.iter().enumerate() {
+                if qi > 0 {
+                    s.push(',');
+                }
+                s.push('[');
+                for (k, (x, y)) in q.iter().enumerate() {
+                    if k > 0 {
+                        s.push(',');
+                    }
+                    json_num(&mut s, *x);
+                    s.push(',');
+                    json_num(&mut s, *y);
+                }
+                s.push(']');
+            }
+            s.push_str("]}");
+        }
+    }
+    s.push(']');
+    Ok(QuireBuffer::from_vec(s.into_bytes()))
 }

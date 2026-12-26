@@ -3880,7 +3880,7 @@ Decided 2026-12-25. Amends D107.
 ## D271 — Listing and extracting images and fonts, in JavaScript
 Decided 2026-12-25. Extends D143.
 - **Problem:** the object API reaches a PDF's images and fonts, but the caller had to find them through every kind of resource and decode the samples. PyMuPDF has a call for each.
-- **Calls:** `images(page?)` and `fonts(page?)` list them; `extractImage` and `extractFont` give one as a file. They are written in JavaScript (`extract.js`) over the object API and the renderer. *Rejected:* engine code for it, as the core had 819 bytes left under its limit. The C and Python bindings don't have the calls yet.
+- **Calls:** `images(page?)` and `fonts(page?)` list them; `extractImage` and `extractFont` give one as a file. They are written in JavaScript (`extract.js`) over the object API and the renderer. *Rejected:* engine code for it, as the core had 819 bytes left under its limit. The C and Python bindings didn't have the calls; they and Rust do since D296.
 - **Listing** follows page resources (inherited too), forms, tiling patterns, Type 3 fonts, soft-mask groups, annotation appearances and, for the whole document, `/AcroForm /DR`. It doesn't read content, so an image that nothing draws is listed and an inline image isn't. Over 10 million steps (pages × objects, which a small file can make) it stops with `limit:objects`; one page at a time still lists.
 - **An image is the stored JPEG or JPEG 2000 file** when that file alone shows the picture: no mask, a default `/Decode`, gray, RGB or ICC-based colour with the file's own component count, no JPEG 2000 alpha that `/SMaskInData` doesn't ask for, and no EXIF rotation, which a PDF ignores and other viewers don't. Otherwise it is a PNG. A CMYK JPEG is therefore an RGB PNG; `streamData` gives the stored bytes. An ICC profile isn't added to a stored file.
 - **Pixels come from `renderPageSvg`:** the image is copied to a one-page document of its own size, and the PNG is taken out of that page's SVG. The SVG embeds the decoded samples as they are. A render of the page at 1:1 doesn't give them: the sampler's tie bias (D76) mixes in 1/256 of the next pixel, so values are 1 or 2 off.
@@ -3905,7 +3905,7 @@ Decided 2026-12-25. Extends D99.
 - **A string ignoring accents** keeps D99's rules (case, spaces, optional line-end hyphens). The tests compare it with plain search on the generated corpus and on random layouts.
 - **Speed** (100 dense generated pages, Node 24, best of 4): plain search 80 ms; a pattern with no match 80 ms; one with a match on most pages about 385 ms, nearly all of it `textPage`.
 - **Limits:** a pattern can be slow by itself, and nothing stops it; the guide says not to run untrusted ones. In JavaScript a string of several thousand characters, ignoring accents, is refused as too long for the `RegExp` engine. The quads are rounded to 3 decimals, as `textPage` gives them.
-- **Not done:** Rust and C have plain search only. They would need a pattern engine as a new dependency.
+- **Rust and C** had plain search only; D296 adds both searches, with the `regex` crate.
 - **Size:** core WASM unchanged.
 
 ## D273 — Written text is shaped and ordered right to left
@@ -3953,7 +3953,7 @@ Decided 2026-12-25. Follows D15, D133, D140 and D193.
 ## D281 — Tables and Markdown, in JavaScript
 Decided 2026-12-25. Builds on D98 (structured text) and D152 (SVG).
 - **Problem:** `textPage` gives text with positions, but nothing said which of it is a table, and there was no Markdown output. PyMuPDF has both.
-- **API:** `pdf.pageTables(page, { dedupe?, ligatures?, borderless? })` returns `[{ bbox, borders, columnCount, rows, cells }]`. `rows` is the full matrix of text, with a merged cell's text at its top left. `pdf.pageMarkdown(page, { …, readingOrder?, tables? })` returns GitHub Flavored Markdown. C, Python and Rust don't have them yet.
+- **API:** `pdf.pageTables(page, { dedupe?, ligatures?, borderless? })` returns `[{ bbox, borders, columnCount, rows, cells }]`. `rows` is the full matrix of text, with a merged cell's text at its top left. `pdf.pageMarkdown(page, { …, readingOrder?, tables? })` returns GitHub Flavored Markdown. C, Python and Rust have them since D296.
 - **Where it runs:** `tables.js` and `markdown.js`, over `textPage` with characters and `renderPageSvg` without annotations. The SVG already has every drawn path in displayed-page coordinates, with transforms, forms and crop resolved, so ruled lines need no new engine call. A page with no text isn't drawn. An SVG over its byte limit counts as no lines.
   - *Rejected:* a list of drawn lines from the core. It would avoid encoding a page's images, but the core had 819 bytes left.
 - **Lines** are straight strokes near an axis, filled shapes up to 3.2 points thick, and the edges of larger filled boxes (cell shading), each cut to its clip. White and transparent paint is ignored. Lines within 2.5 points become one, and gaps up to 3 points are closed.
@@ -4098,3 +4098,23 @@ Decided 2026-12-26, at the owner's request. The 1.50.0 comparison found that MuP
 - **`verify`** keeps D279's separate answers in its output, but an exit code is one answer. It is 0 only when there is a signature and every one is intact, has no later changes that are forbidden, `other` or `unknown`, and, with `--roots`, is trusted.
 - **Check:** `info`, `text`, `render`, `compress`, `extract`, `encrypt`, `verify`, `fields` and `redact` were run on each of the 284 files of the tier-A and tier-B corpus, without a panic or a hang. The only errors were 29 files that need a password and one redaction refused on a malformed page object. The most frequent word on page 1 was redacted in 189 files and looked for again with PyMuPDF 2.3 as a black box. It still found it in six: matches across a word gap (`dolore magna`, four files), text at font size 0 (one) and annotation text the tool had warned about (one).
 - **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries and a package name.
+
+## D296 — Tables, Markdown, extraction and pattern search in Rust, C and Python
+Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript package (and for D272 Python) had.
+- **Change:** the engine has them itself, and C and Python call it.
+  - Rust: `Document::images`, `fonts`, `extract_image`, `extract_font`, `page_tables` and `page_markdown`; `TextPage::search_pattern` with a `TextPattern`, and `search_ignoring_accents`.
+  - C: `quire_images_json`, `quire_fonts_json`, `quire_extract_image`, `quire_extract_font`, `quire_page_tables_json`, `quire_page_markdown` and `quire_search_with`, with option structs for each that takes options.
+  - Python: `images`, `fonts`, `extract_image`, `extract_font`, `tables` and `markdown`. Its `search` had patterns already and stays as it was, with Python's `re`.
+- **Two implementations:** JavaScript keeps its own. The core WASM has little room under its limit, so the engine's version is left out of it. The behaviour is D271's, D272's and D281's, and a change to one has to be made to the other. *Rejected:* a Python port, which would leave out C and Rust and be a third version.
+- **Ruled lines** come from a vector backend that keeps only straight lines, where the JavaScript reads them out of the SVG. It rounds as the SVG does, so that both find the same tables. No picture is encoded.
+- **Dependencies:** `regex` (MIT OR Apache-2.0) for patterns and the Markdown rules, and `unicode-normalization` (MIT OR Apache-2.0, and Unicode-3.0 for its data) for accents. They are behind the Cargo features `tables` and `pattern-search`, on by default and off in the WASM core.
+- **Patterns in Rust and C** have the `regex` crate's syntax: no lookaround or backreferences, and no exponential time. A compiled pattern may take 10 MB. `\w` follows Unicode's definition: it has combining marks, and not `½` or `²`, which Python counts.
+- **Check:** against the JavaScript package on the generated corpus and tier C (1,029 files). Both sides fail to open the same 11.
+  - **Tables and Markdown:** the first three pages of each file, 2,277 pages: no difference in tables, `borderless` tables or Markdown.
+  - **Lists:** all 27,421 image and 18,117 font entries are the same.
+  - **Extraction:** of 3,364 images, 26 differ, all JPEG 2000 as PNG: native builds and the codecs module already decode them slightly differently, and `render_page_svg` gives the pixels extraction does. All 2,266 fonts are the same bytes.
+  - **Search in C against Python:** 15,954 searches with patterns on 168 pages, with 465,776 matches. Nine differ, all from `\w` as above. Of 10,202 searches ignoring accents none does. On random text with soft hyphens or combining marks on their own, under 1% of pattern searches and 0.1% of the others differ.
+- **Speed** (median page, two jobs at a time): tables 5.3 ms, where the JavaScript takes 26.8, and Markdown 3.4 ms, where it takes 30.9. The slowest page takes 0.7 s, where it takes 4.5.
+- **Size:** core WASM +79 bytes (2,682,180), for the shared plain search code.
+- **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
+- **Not done:** the command-line tool (D295) doesn't have commands for them.

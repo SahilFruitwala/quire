@@ -217,6 +217,36 @@ class TextOptions(Structure):
     ]
 
 
+class TableOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("dedupe", c_bool),
+        ("ligatures", c_bool),
+        ("borderless", c_bool),
+    ]
+
+
+class MarkdownOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("dedupe", c_bool),
+        ("ligatures", c_bool),
+        ("reading_order", c_bool),
+        ("borderless", c_bool),
+        ("tables", c_bool),
+    ]
+
+
+class SearchOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("pattern", c_bool),
+        ("case_sensitive", c_bool),
+        ("ignore_accents", c_bool),
+        ("multi_line", c_bool),
+    ]
+
+
 class MergeInput(Structure):
     _fields_ = [
         ("doc", c_void_p),
@@ -443,6 +473,28 @@ class VerifyOptions(Structure):
     ]
 
 
+class ExtractImageOptions(Structure):
+    _fields_ = [("struct_size", c_size_t), ("png", c_bool), ("max_bytes", c_size_t)]
+
+
+class ExtractedImage(Structure):
+    _fields_ = [
+        ("data", Buffer),
+        ("format", c_uint32),
+        ("width", c_uint32),
+        ("height", c_uint32),
+        ("warnings", Buffer),
+    ]
+
+
+class ExtractedFont(Structure):
+    _fields_ = [("data", Buffer), ("name", Buffer), ("ext", Buffer)]
+
+
+# QUIRE_IMAGE_FILE_*: the file's MIME type and extension.
+IMAGE_FILES = (("image/jpeg", "jpg"), ("image/jp2", "jp2"), ("image/j2c", "j2k"), ("image/png", "png"))
+
+
 # name: (result, argument types)
 FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_last_error_message": (c_char_p, []),
@@ -521,6 +573,12 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_page_text_with": (Status, [Doc, c_uint32, POINTER(TextOptions), POINTER(Buffer)]),
     "quire_page_text_json": (Status, [Doc, c_uint32, POINTER(TextOptions), c_bool, POINTER(Buffer)]),
     "quire_search": (Status, [Doc, c_char_p, c_uint32, c_bool, POINTER(Buffer)]),
+    "quire_table_options_init": (None, [POINTER(TableOptions)]),
+    "quire_page_tables_json": (Status, [Doc, c_uint32, POINTER(TableOptions), POINTER(Buffer)]),
+    "quire_markdown_options_init": (None, [POINTER(MarkdownOptions)]),
+    "quire_page_markdown": (Status, [Doc, c_uint32, POINTER(MarkdownOptions), POINTER(Buffer)]),
+    "quire_search_options_init": (None, [POINTER(SearchOptions)]),
+    "quire_search_with": (Status, [Doc, c_char_p, c_uint32, POINTER(SearchOptions), POINTER(Buffer)]),
     "quire_render_page_jpeg": (Status, [Doc, c_uint32, POINTER(RenderOptions), c_uint8, POINTER(Buffer)]),
     "quire_render_page_svg": (Status, [Doc, c_uint32, c_bool, c_double, POINTER(Buffer)]),
     "quire_pages_to_pdf": (Status, [Doc, POINTER(c_uint32), c_size_t, c_bool, c_double, POINTER(Doc)]),
@@ -607,6 +665,15 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
         [Doc, c_uint32, c_uint32, c_void_p, c_size_t, c_void_p, c_size_t, c_bool, c_bool, POINTER(c_uint32)],
     ),
     "quire_set_trailer_entry": (Status, [Doc, c_char_p, c_void_p, c_size_t]),
+    # Images and fonts (D296)
+    "quire_images_json": (Status, [Doc, c_uint32, POINTER(Buffer)]),
+    "quire_fonts_json": (Status, [Doc, c_uint32, POINTER(Buffer)]),
+    "quire_extract_image_options_init": (None, [POINTER(ExtractImageOptions)]),
+    "quire_extract_image": (
+        Status,
+        [Doc, c_uint32, c_uint32, POINTER(ExtractImageOptions), POINTER(ExtractedImage)],
+    ),
+    "quire_extract_font": (Status, [Doc, c_uint32, c_uint32, POINTER(ExtractedFont)]),
 }
 
 # ---- Loading ----
@@ -652,6 +719,8 @@ def _load() -> ctypes.CDLL:
         (RenderOptions, lib.quire_render_options_init),
         (OpenOptions, lib.quire_open_options_init),
         (TextOptions, lib.quire_text_options_init),
+        (TableOptions, lib.quire_table_options_init),
+        (MarkdownOptions, lib.quire_markdown_options_init),
         (EncryptOptions, lib.quire_encrypt_options_init),
         (MergeOptions, lib.quire_merge_options_init),
         (ImposeOptions, lib.quire_impose_options_init),
@@ -659,6 +728,10 @@ def _load() -> ctypes.CDLL:
         (DrawTextOptions, lib.quire_draw_text_options_init),
         (SignOptions, lib.quire_sign_options_init),
         (VerifyOptions, lib.quire_verify_options_init),
+        (ExtractImageOptions, lib.quire_extract_image_options_init),
+        (TableOptions, lib.quire_table_options_init),
+        (MarkdownOptions, lib.quire_markdown_options_init),
+        (SearchOptions, lib.quire_search_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))
