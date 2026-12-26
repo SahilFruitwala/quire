@@ -215,6 +215,27 @@ int main(int argc, char **argv) {
   CHECK(png.len > 8 && memcmp(png.data, "\x89PNG", 4) == 0);
   quire_buffer_free(&png);
 
+  /* Netpbm files and a comic book archive (D294). */
+  QuireBuffer pnm = {NULL, 0};
+  OK(quire_render_page_pnm(again, 1, &ro, &pnm));
+  CHECK(pnm.len == 15 + 306 * 396 && memcmp(pnm.data, "P5\n306 396\n255\n", 15) == 0);
+  quire_buffer_free(&pnm);
+  QuireBuffer pam = {NULL, 0};
+  OK(quire_render_page_pam(again, 1, &ro, &pam));
+  CHECK(pam.len > 3 && memcmp(pam.data, "P7\n", 3) == 0 && contains(&pam, "TUPLTYPE GRAYSCALE\n"));
+  quire_buffer_free(&pam);
+  uint32_t two[] = {2, 1};
+  QuireBuffer cbz = {NULL, 0};
+  OK(quire_render_cbz(again, two, 2, &ro, 80, &cbz));
+  CHECK(cbz.len > 4 && memcmp(cbz.data, "PK\x03\x04", 4) == 0);
+  CHECK(contains(&cbz, "0002.jpg") && !contains(&cbz, "0003.jpg"));
+  quire_buffer_free(&cbz);
+  OK(quire_render_cbz(again, NULL, 0, NULL, 0, &cbz));
+  CHECK(contains(&cbz, "0003.png"));
+  quire_buffer_free(&cbz);
+  CHECK(quire_render_cbz(again, NULL, 0, NULL, 101, &cbz) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(cbz.data == NULL && cbz.len == 0);
+
   /* Vector output: SVG, and the pages redrawn as a new PDF. */
   QuireBuffer svg = {NULL, 0};
   OK(quire_render_page_svg(again, 1, true, 0, &svg));

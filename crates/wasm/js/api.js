@@ -552,6 +552,25 @@ function renderArgs(page, opts, usage) {
   return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
 }
 
+/** The file types `renderPageImage` and `RenderPool` write. */
+const IMAGE_TYPES = ["png", "jpeg", "pnm", "pam"];
+
+/**
+ * Check an image render's `type` (one of `types`), `quality` and
+ * `transparent` together. Returns the quality and the number the engine
+ * takes for the file: a JPEG's quality, else 0 PNG, 101 PNM or 102 PAM.
+ */
+function imageArgs(type, opts, types) {
+  if (!types.includes(type)) {
+    const names = types.map((t) => `"${t}"`);
+    throw invalid(`type must be ${names.slice(0, -1).join(", ")} or ${names.at(-1)}`);
+  }
+  const quality = opts.quality ?? 85;
+  if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
+  if ((type === "jpeg" || type === "pnm") && opts.transparent === true) throw invalid(`${type.toUpperCase()} has no transparency; use type "${type === "pnm" ? "pam" : "png"}"`);
+  return [quality, type === "jpeg" ? quality : type === "pnm" ? 101 : type === "pam" ? 102 : 0];
+}
+
 /** Checked `annotations` and `rasterDpi` for the vector outputs (D152). */
 function vectorArgs(annotations, rasterDpi) {
   if (typeof annotations !== "boolean") throw invalid("annotations must be true or false");
@@ -1733,8 +1752,8 @@ export class Pdf {
   /**
    * `renderPage` without copying the pixels (D159): `data` is a view of
    * them in engine memory. It stays valid until the next `renderPage`,
-   * `renderPageView` or `renderPageImage` of this Pdf, or `free()`; after
-   * that reading `data` throws. Read `data` when you use it rather than
+   * `renderPageView`, `renderPageImage` or `renderCbz` of this Pdf, or
+   * `free()`; after that reading `data` throws. Read `data` when you use it rather than
    * keeping the array across other Quire calls (they can grow engine
    * memory, which empties arrays taken before). To keep the pixels, copy
    * them: `data.slice()`, or `target.set(data)` into a buffer you reuse
@@ -1776,28 +1795,50 @@ export class Pdf {
   }
 
   /**
-   * Render page `page` (0-based) as a PNG or JPEG file (#123). Takes
-   * `renderPage`'s options plus `type`: "png" (default) or "jpeg", and
-   * `quality` 1–100 for JPEG (default 85). PNG keeps `format` (gray, gray
-   * and alpha, RGB, RGBA); JPEG is gray for the gray formats, else RGB, and
-   * can't be `transparent`. Returns `{ width, height, type, data }`, with
-   * `type` the MIME type and `data` the file.
+   * Render page `page` (0-based) as a PNG, JPEG, PNM or PAM file (#123,
+   * D294). Takes `renderPage`'s options plus `type`: "png" (default),
+   * "jpeg", "pnm" or "pam", and `quality` 1–100 for JPEG (default 85). PNG
+   * and PAM keep `format` (gray, gray and alpha, RGB, RGBA). JPEG and PNM
+   * (binary PGM or PPM) are gray for the gray formats, else RGB, with alpha
+   * over white, and can't be `transparent`. Returns
+   * `{ width, height, type, data }`, with `type` the MIME type and `data`
+   * the file.
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
     const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes?, layers? }");
     const type = opts.type ?? "png";
-    if (type !== "png" && type !== "jpeg") throw invalid('type must be "png" or "jpeg"');
-    const quality = opts.quality ?? 85;
-    if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
-    if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+    const [, kind] = imageArgs(type, opts, IMAGE_TYPES);
     this.#syncFonts(r);
     const choices = this.#chooseLayers(opts);
     // It draws in the same pixel buffer, so earlier views end here too.
     this.#renders++;
-    const out = withLayers(choices, () => r.renderPageImage(...a, type === "jpeg" ? quality : 0));
+    const out = withLayers(choices, () => r.renderPageImage(...a, kind));
     const head = new DataView(out.buffer, out.byteOffset, 12);
-    return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: `image/${type}`, data: out.subarray(12) };
+    // Formats 2 and 3 are the gray ones.
+    const mime = type === "pnm" ? `image/x-portable-${a[5] >= 2 ? "graymap" : "pixmap"}`
+      : type === "pam" ? "image/x-portable-arbitrarymap" : `image/${type}`;
+    return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: mime, data: out.subarray(12) };
+  }
+
+  /**
+   * Pages as a comic book archive (CBZ, D294): a ZIP holding one image a
+   * page, named `0001.png`, `0002.png` and so on, each recording the
+   * resolution that gives its page its size back. `pages` (1-based, a range
+   * string or a list in the order wanted; default every page), `type` "png"
+   * (default) or "jpeg", `quality` 1–100 for JPEG (default 85), and
+   * `renderPage`'s options except `region`. Returns the file.
+   */
+  renderCbz(opts = {}) {
+    const r = this.#live();
+    checkKeys(opts, CBZ_KEYS, "renderCbz option");
+    const [, scale, dpi, width, height, format, bg, transparent, annotations, , maxBytes] = renderArgs(0, opts, "renderCbz takes { pages?, type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, maxBytes?, layers? }");
+    const [spec, list] = pagesArgs(opts.pages);
+    const [, kind] = imageArgs(opts.type ?? "png", opts, ["png", "jpeg"]);
+    this.#syncFonts(r);
+    const choices = this.#chooseLayers(opts);
+    this.#renders++;
+    return withLayers(choices, () => r.renderCbz(spec, list, scale, dpi, width, height, format, bg, transparent, annotations, maxBytes, kind));
   }
 
   /**
@@ -2663,6 +2704,7 @@ async function runJobs(jobs, n) {
 
 const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "maxBytes", "layers"];
 const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
+const CBZ_KEYS = [...RENDER_KEYS.filter((k) => k !== "region"), "pages", "type", "quality"];
 
 /** A QuireError from its fields, as a worker sends them. */
 const errorFrom = (e) => new QuireError(e.code, e.message, e.objId, e.offset);
@@ -2673,10 +2715,7 @@ function poolRenderArgs(page, opts) {
   checkKeys(opts, POOL_RENDER_KEYS, "render option");
   renderArgs(page, opts, "");
   const type = opts.type ?? "pixels";
-  if (type !== "pixels" && type !== "png" && type !== "jpeg") throw invalid('type must be "pixels", "png" or "jpeg"');
-  const quality = opts.quality ?? 85;
-  if (!(Number.isInteger(quality) && quality >= 1 && quality <= 100)) throw invalid("quality must be a whole number, 1–100");
-  if (type === "jpeg" && opts.transparent === true) throw invalid("JPEG has no transparency; use type \"png\"");
+  const [quality] = imageArgs(type, opts, ["pixels", ...IMAGE_TYPES]);
   const signal = opts.signal;
   if (signal !== undefined && !(typeof signal === "object" && signal !== null && typeof signal.aborted === "boolean")) throw invalid("signal must be an AbortSignal");
   const render = {};
@@ -3118,8 +3157,8 @@ export class RenderPool {
 
   /**
    * Render page `page` (0-based). Takes `renderPage`'s options plus `type`:
-   * "pixels" (default, resolves as `renderPage`), "png" or "jpeg" (resolve
-   * as `renderPageImage`), `quality` for JPEG, and `signal`, an
+   * "pixels" (default, resolves as `renderPage`), "png", "jpeg", "pnm" or
+   * "pam" (resolve as `renderPageImage`), `quality` for JPEG, and `signal`, an
    * `AbortSignal` that drops the page while it waits for a worker.
    */
   renderPage(page, opts = {}) {

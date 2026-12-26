@@ -3947,3 +3947,63 @@ fn group_4_fax_image_draws() {
         assert_eq!(px(&p, x, y), [v, v, v, 255], "at {x},{y}");
     }
 }
+
+/// D294: a CBZ opened again has the pages at their sizes in points, and
+/// holds the pixels a render gives. A PNG says its resolution in whole
+/// pixels per metre, so at 72 dpi a size can be off by 1 part in 6,000.
+#[test]
+fn cbz_opens_again_at_the_same_page_sizes() {
+    let page = |extra: &str| format!("<</Type /Page /Parent 2 0 R {extra} /Contents 6 0 R>>");
+    let objs = [
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3>>".to_string(),
+        page("/MediaBox [0 0 200 300]"),
+        page("/MediaBox [0 0 250 120] /Rotate 90"),
+        page("/MediaBox [0 0 150.5 99.25]"),
+        stream("", "1 0 0 rg 10 10 60 40 re f"),
+    ];
+    let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
+    for (scale, dpi, format) in [
+        (1.0, None, PixelFormat::Rgb),
+        (2.0, None, PixelFormat::Gray),
+        (1.0, Some(150.0), PixelFormat::Rgb),
+        (0.75, None, PixelFormat::Rgb),
+    ] {
+        let mut o = RenderOptions::default();
+        o.scale = scale;
+        o.dpi = dpi;
+        o.format = format;
+        let order = [2, 0, 1];
+        let cbz = d.render_cbz(&order, &o, None).unwrap();
+        let back = quire_pdf::formats::open(cbz, OpenOptions::default()).unwrap();
+        let pages = back.pages().unwrap();
+        assert_eq!(pages.len(), 3);
+        for (i, (&from, p)) in order.iter().zip(&pages).enumerate() {
+            let (was, is) = (d.page_info(from).unwrap(), back.page_info(i).unwrap());
+            assert!(
+                (was.width - is.width).abs() < 0.05 && (was.height - is.height).abs() < 0.05,
+                "scale {scale} dpi {dpi:?} page {from}: {} × {} → {} × {}",
+                was.width,
+                was.height,
+                is.width,
+                is.height
+            );
+            let Some(quire_pdf::Object::Dict(res)) = p.dict.get(b"Resources") else {
+                panic!("resources")
+            };
+            let Some(quire_pdf::Object::Dict(xo)) = res.get(b"XObject") else {
+                panic!("xobject")
+            };
+            let im = back.resolve(xo.get(b"Im0").unwrap()).unwrap();
+            let quire_pdf::Object::Stream(s) = im else {
+                panic!("stream")
+            };
+            let want = d.render_page(from, &o).unwrap();
+            assert_eq!(
+                back.decoded(s).unwrap(),
+                want.data,
+                "scale {scale} page {from}"
+            );
+        }
+    }
+}

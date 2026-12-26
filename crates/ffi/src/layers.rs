@@ -43,9 +43,9 @@ pub unsafe extern "C" fn quire_layers_json(
 }
 
 /// Choose which layers every later render of this handle shows: pixels,
-/// PNG, JPEG, SVG and `quire_pages_to_pdf`. Layer `ids[i]` (from
-/// `quire_layers_json`) is shown when `visible[i]` is true and hidden when
-/// false; layers not named keep the document's default. A layer chosen on
+/// PNG, JPEG, PNM, PAM, CBZ, SVG and `quire_pages_to_pdf`. Layer `ids[i]`
+/// (from `quire_layers_json`) is shown when `visible[i]` is true and hidden
+/// when false; layers not named keep the document's default. A layer chosen on
 /// turns off the other members of its radio button groups that aren't
 /// named. Replaces the previous choice; `count` 0 goes back to the
 /// defaults. The document isn't changed and nothing is saved:

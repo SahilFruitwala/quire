@@ -1146,6 +1146,43 @@ test("renderPageImage writes PNG and JPEG files (#123)", () => {
   assert.throws(() => pdf.renderPageImage(1), { code: "invalid-argument" });
 });
 
+test("renderPageImage writes PNM and PAM files (D294)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R>>",
+    "<</Length 23>>\nstream\n1 0 0 rg 0 0 50 25 re f\nendstream",
+  ]));
+  const latin1 = (d) => Buffer.from(d).toString("latin1");
+  for (const [format, magic, mime, comps] of [
+    ["rgba", "P6", "image/x-portable-pixmap", 3],
+    ["rgb", "P6", "image/x-portable-pixmap", 3],
+    ["gray", "P5", "image/x-portable-graymap", 1],
+    ["graya", "P5", "image/x-portable-graymap", 1],
+  ]) {
+    const got = pdf.renderPageImage(0, { type: "pnm", format });
+    assert.deepEqual([got.width, got.height, got.type], [100, 50, mime], format);
+    const head = `${magic}\n100 50\n255\n`;
+    assert.ok(latin1(got.data).startsWith(head), format);
+    // The page is opaque: the samples are a render's without alpha.
+    assert.deepEqual(got.data.slice(head.length), new Uint8Array(pdf.renderPage(0, { format: comps === 1 ? "gray" : "rgb" }).data), format);
+  }
+  for (const [format, depth, tuple] of [["rgba", 4, "RGB_ALPHA"], ["rgb", 3, "RGB"], ["gray", 1, "GRAYSCALE"], ["graya", 2, "GRAYSCALE_ALPHA"]]) {
+    const got = pdf.renderPageImage(0, { type: "pam", format });
+    assert.equal(got.type, "image/x-portable-arbitrarymap");
+    const head = `P7\nWIDTH 100\nHEIGHT 50\nDEPTH ${depth}\nMAXVAL 255\nTUPLTYPE ${tuple}\nENDHDR\n`;
+    assert.ok(latin1(got.data).startsWith(head), format);
+    assert.deepEqual(got.data.slice(head.length), pdf.renderPage(0, { format }).data, format);
+  }
+  // Transparency is kept: the top right of the page has nothing drawn on it.
+  const clear = pdf.renderPageImage(0, { type: "pam", transparent: true }).data;
+  const first = clear.length - 100 * 50 * 4;
+  assert.equal(clear[first + 99 * 4 + 3], 0);
+  assert.throws(() => pdf.renderPageImage(0, { type: "pnm", transparent: true }), { code: "invalid-argument", message: /PNM has no transparency/ });
+  assert.throws(() => pdf.renderPageImage(0, { type: "ppm" }), { code: "invalid-argument", message: /"png", "jpeg", "pnm" or "pam"/ });
+  assert.throws(() => pdf.renderPageImage(0, { type: "pam", quality: 101 }), { code: "invalid-argument" });
+});
+
 test("renderPageSvg and Pdf.pagesToPdf write vector output (#144, #139, D152)", () => {
   using pdf = Pdf.open(buildPdf([
     "<</Type /Catalog /Pages 2 0 R>>",

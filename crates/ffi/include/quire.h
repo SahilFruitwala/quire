@@ -1224,6 +1224,48 @@ enum QuireStatus quire_render_page_jpeg(const struct QuireDoc *doc,
                                         uint8_t quality,
                                         struct QuireBuffer *out);
 
+// Render page `page` as a binary PNM file into `*out` (D294): a PGM
+// (`P5`) for the gray formats, else a PPM (`P6`), uncompressed. Options as
+// for `quire_render_page`, but not `transparent`: PNM has no transparency,
+// so the alpha formats are composited over white.
+//
+// # Safety
+// As `quire_render_page`.
+enum QuireStatus quire_render_page_pnm(const struct QuireDoc *doc,
+                                       uint32_t page,
+                                       const struct QuireRenderOptions *opts,
+                                       struct QuireBuffer *out);
+
+// Render page `page` as a PAM file (`P7`) into `*out` (D294),
+// uncompressed, with the channels of the chosen format: alpha is kept.
+// Options as for `quire_render_page`.
+//
+// # Safety
+// As `quire_render_page`.
+enum QuireStatus quire_render_page_pam(const struct QuireDoc *doc,
+                                       uint32_t page,
+                                       const struct QuireRenderOptions *opts,
+                                       struct QuireBuffer *out);
+
+// Render pages `pages[0..count]` (1-based, in this order; a page may
+// repeat; NULL and 0 for every page) as a comic book archive (CBZ, D294)
+// into `*out`: a ZIP of one image a page. `quality` 0 writes PNG images,
+// 1–100 JPEG at that quality. Each image records the resolution that gives
+// its page its size in points back. The default scale is 72 dpi, so set
+// `dpi` for a readable archive. Options as for `quire_render_page`, but
+// not `region`, and not `transparent` with JPEG.
+//
+// # Safety
+// `doc` is a live handle; `pages` is NULL or valid for `count` values;
+// `opts` is NULL or a struct filled by `quire_render_options_init`; `out`
+// is valid for writes.
+enum QuireStatus quire_render_cbz(const struct QuireDoc *doc,
+                                  const uint32_t *pages,
+                                  size_t count,
+                                  const struct QuireRenderOptions *opts,
+                                  uint8_t quality,
+                                  struct QuireBuffer *out);
+
 // Page `page` as an SVG document (#144, D152), UTF-8 into `*out`, not
 // NUL-terminated. Paths are vectors, text glyph shapes, images embedded
 // PNGs; shadings and soft masks are images at `raster_dpi` (0 for 150).
@@ -1604,9 +1646,9 @@ enum QuireStatus quire_end_edit(struct QuireDoc *doc, bool keep);
 enum QuireStatus quire_layers_json(const struct QuireDoc *doc, struct QuireBuffer *out);
 
 // Choose which layers every later render of this handle shows: pixels,
-// PNG, JPEG, SVG and `quire_pages_to_pdf`. Layer `ids[i]` (from
-// `quire_layers_json`) is shown when `visible[i]` is true and hidden when
-// false; layers not named keep the document's default. A layer chosen on
+// PNG, JPEG, PNM, PAM, CBZ, SVG and `quire_pages_to_pdf`. Layer `ids[i]`
+// (from `quire_layers_json`) is shown when `visible[i]` is true and hidden
+// when false; layers not named keep the document's default. A layer chosen on
 // turns off the other members of its radio button groups that aren't
 // named. Replaces the previous choice; `count` 0 goes back to the
 // defaults. The document isn't changed and nothing is saved:
