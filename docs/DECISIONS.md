@@ -4099,3 +4099,21 @@ Decided 2026-12-26. Builds on D152 (SVG) and D98 (structured text), at the owner
 - **Against MuPDF 1.28.7** (PyMuPDF 2.3, `text_as_path=False`, as a black box): on 13 of 191 pages with text, its text output differs from its own shapes in 1% of the pixels or more, as other fonts stand in. Text copied from its SVG of a LaTeX page has no spaces between words.
 - **Known limits:** text clipped away or painted over can be selected, as in PDF viewers. Turning a layer or annotation off removes its text, but covering text doesn't redact it. Firefox and Safari weren't tested.
 - **Size:** core WASM 2,681,841 → 2,691,248 bytes (+9,407), 36,073 under the limit.
+
+## D295 — A command-line tool
+Decided 2026-12-26, at the owner's request. The 1.50.0 comparison found that MuPDF has command-line tools and Quire had none.
+- **Change:** a crate `crates/cli` (`quire-cli`) builds one binary, `quire`, with 18 commands over the public Rust API: `info`, `text`, `search`, `render`, `merge`, `extract`, `split`, `delete`, `rotate`, `compress`, `encrypt`, `decrypt`, `redact`, `verify`, `fields`, `fill`, `from-images`, `repair`. The engine is unchanged.
+- **Names and options are Quire's own.** They don't follow `mutool` or `qpdf`, so nobody should expect a script for those to work.
+- **Dependencies:** `clap` (without colour) for the command line and `serde_json` for `--json`. Both are native only, so neither reaches the WASM.
+- **Rules every command follows:**
+  - Pages are 1-based everywhere, JSON and file names included, as in the C API (D148).
+  - `-o` is required wherever a PDF or image is written, and an output that is one of the inputs is refused. A command that fails has written nothing, except `render`, which writes each page as it is drawn, and a `split` that fails while writing.
+  - Exit code 0 is success, 1 is a negative answer (nothing found, a signature that doesn't pass, `--max-size` not reached) and 2 is an error.
+  - Passwords can come from a file, since other users can see the command line. A save writes no encryption unless asked (D118), so the tool says so when the input had some.
+- **`redact --text`** makes boxes from the search matches. The engine removes every glyph a box touches, and glyph boxes of tight lines overlap, so a match's own box would take parts of the lines around it. Each side is pulled in only as far as needed to clear the other characters, by at most a quarter of the height or a third of the outermost character's width.
+  - Where the box paints pixels of an image, the page is done again with the whole boxes: a trimmed one could leave the edges of scanned letters. Losing a neighbour is better than leaking.
+  - The saved file is opened and searched again. If the text is still found, the whole boxes are used, and if that doesn't help nothing is written.
+  - Text that is also in the metadata, bookmarks, form fields or annotations is left there with a warning, which `--quiet` doesn't hide.
+- **`verify`** keeps D279's separate answers in its output, but an exit code is one answer. It is 0 only when there is a signature and every one is intact, has no later changes that are forbidden, `other` or `unknown`, and, with `--roots`, is trusted.
+- **Check:** `info`, `text`, `render`, `compress`, `extract`, `encrypt`, `verify`, `fields` and `redact` were run on each of the 284 files of the tier-A and tier-B corpus, without a panic or a hang. The only errors were 29 files that need a password and one redaction refused on a malformed page object. The most frequent word on page 1 was redacted in 189 files and looked for again with PyMuPDF 2.3 as a black box. It still found it in six: matches across a word gap (`dolore magna`, four files), text at font size 0 (one) and annotation text the tool had warned about (one).
+- **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries and a package name.
