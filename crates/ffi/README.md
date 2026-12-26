@@ -73,6 +73,10 @@ int main(void) {
 
 `quire_layers_json` lists a document's layers. `quire_set_render_layers(doc, ids, visible, count)` chooses which are shown by every later render of the handle (never saved; `count` 0 goes back to the defaults), and `quire_set_default_layers` changes the default a save writes.
 
+## Undo and redo
+
+`quire_enable_undo(doc, max_steps)` starts recording edits; then `quire_undo`, `quire_redo` and `quire_undo_steps` work. Each editing call is one step, and `quire_begin_edit` and `quire_end_edit(doc, keep)` make several one, or revert them. See [Undo and redo](../../docs/GUIDE.md#undo-and-redo).
+
 ## Conventions
 
 - Pages are 1-based, in JSON results too.

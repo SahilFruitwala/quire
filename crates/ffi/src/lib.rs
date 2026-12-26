@@ -36,6 +36,7 @@ use quire_pdf::{
 mod annots;
 mod attach;
 mod forms;
+mod history;
 mod layers;
 mod nav;
 mod objects;
@@ -48,6 +49,7 @@ mod write;
 pub use annots::*;
 pub use attach::*;
 pub use forms::*;
+pub use history::*;
 pub use layers::*;
 pub use nav::*;
 pub use objects::*;
@@ -300,11 +302,15 @@ unsafe fn doc_ref<'a>(doc: *const QuireDoc) -> Result<&'a QuireDoc> {
     unsafe { doc.as_ref() }.ok_or_else(|| bad("doc is NULL"))
 }
 
+/// For a call that may edit: it is an undo step of its own (D297).
+///
 /// # Safety
 /// `doc` is NULL or a live handle not used elsewhere during the call.
 unsafe fn doc_mut<'a>(doc: *mut QuireDoc) -> Result<&'a mut QuireDoc> {
     // SAFETY: as `doc_ref`, and the handle is not shared during the call.
-    unsafe { doc.as_mut() }.ok_or_else(|| bad("doc is NULL"))
+    let d = unsafe { doc.as_mut() }.ok_or_else(|| bad("doc is NULL"))?;
+    d.doc.checkpoint();
+    Ok(d)
 }
 
 /// 1-based page numbers to 0-based indices.

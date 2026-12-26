@@ -551,13 +551,16 @@ class Document:
     garbage-collected.
     """
 
-    __slots__ = ("_doc", "_lock", "_renders", "__weakref__")
+    __slots__ = ("_doc", "_lock", "_renders", "_recording", "_grouped", "__weakref__")
 
     def __init__(self, handle: int):
         # Internal: wraps a QuireDoc * the library made.
         self._doc = _lib.Doc(handle)
-        self._lock = threading.Lock()
+        # Reentrant: :meth:`edit` holds it while its block calls methods.
+        self._lock = threading.RLock()
         self._renders = 0
+        self._recording = False  # undo is on
+        self._grouped = False  # inside :meth:`edit`
 
     @classmethod
     def create(cls) -> Document:
@@ -644,6 +647,91 @@ class Document:
             yield
         finally:
             lib.quire_set_render_layers(self._handle(), None, None, 0)
+
+    # ---- Undo (D297) ----
+
+    def enable_undo(self, max_steps: int = 100) -> None:
+        """Record edits from now on so they can be undone, keeping at most
+        ``max_steps`` steps; the oldest are dropped. Edits made before can't
+        be undone. Called again, it changes the limit and keeps the newest
+        steps; 0 turns undo off and forgets all steps.
+
+        Each editing method call is one step, and :meth:`edit` makes several
+        calls one. What a step replaced, redacted content included, stays in
+        memory while the step does. :meth:`add_font` and signing are not
+        steps, and :attr:`warnings` are not undone."""
+        with self._lock:
+            _check(lib.quire_enable_undo(self._handle(), _u32(max_steps, "max_steps")))
+            self._recording = max_steps > 0
+
+    def undo(self) -> bool:
+        """Undo the last step; False when there is none or undo is off."""
+        done = ctypes.c_bool()
+        with self._lock:
+            _check(lib.quire_undo(self._handle(), ctypes.byref(done)))
+        return done.value
+
+    def redo(self) -> bool:
+        """Redo the step last undone; False when there is none (a new edit
+        forgets the undone steps)."""
+        done = ctypes.c_bool()
+        with self._lock:
+            _check(lib.quire_redo(self._handle(), ctypes.byref(done)))
+        return done.value
+
+    def _steps(self) -> tuple[int, int]:
+        undo, redo = ctypes.c_size_t(), ctypes.c_size_t()
+        with self._lock:
+            _check(lib.quire_undo_steps(self._handle(), ctypes.byref(undo), ctypes.byref(redo)))
+        return undo.value, redo.value
+
+    @property
+    def undo_steps(self) -> int:
+        """How many steps :meth:`undo` can undo."""
+        return self._steps()[0]
+
+    @property
+    def redo_steps(self) -> int:
+        """How many steps :meth:`redo` can redo."""
+        return self._steps()[1]
+
+    @contextlib.contextmanager
+    def edit(self) -> Iterator[Document]:
+        """Make every edit in the ``with`` block one undo step::
+
+            with doc.edit():
+                doc.rotate([1], 90)
+                doc.delete_pages([2])
+
+        When the block raises, its edits are reverted and the exception goes
+        on. Needs :meth:`enable_undo`. Blocks don't nest, and ``undo``,
+        ``redo`` and ``enable_undo`` raise inside one. Other threads using
+        this document wait until the block ends."""
+        with self._lock:
+            _check(lib.quire_begin_edit(self._handle()))
+            self._grouped = True
+            keep = False
+            try:
+                yield self
+                keep = True
+            finally:
+                self._grouped = False
+                # Closed in the block: nothing is left to end.
+                if self._doc:
+                    _check(lib.quire_end_edit(self._doc, keep))
+
+    @contextlib.contextmanager
+    def _one_step(self) -> Iterator[None]:
+        """The edits inside as one undo step; what they did before failing
+        stays, as without undo. Enter it with the lock held."""
+        if not self._recording or self._grouped:
+            yield
+            return
+        _check(lib.quire_begin_edit(self._handle()))
+        try:
+            yield
+        finally:
+            _check(lib.quire_end_edit(self._handle(), True))
 
     # ---- Text ----
 
@@ -1049,11 +1137,12 @@ class Document:
                 _check(lib.quire_set_field_choices(self._handle(), n, arr, count))
 
     def fill(self, values: dict[str, str | bool | Sequence[str]]) -> None:
-        """``set_field`` for each entry."""
+        """``set_field`` for each entry, as one undo step."""
         if not isinstance(values, dict):
             raise _invalid("values must be a dict")
-        for k, v in values.items():
-            self.set_field(k, v)
+        with self._lock, self._one_step():
+            for k, v in values.items():
+                self.set_field(k, v)
 
     def reset_fields(self, names: Sequence[str] | None = None) -> int:
         """Reset the named fields (all when None) to their defaults; how

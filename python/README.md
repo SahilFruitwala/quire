@@ -95,6 +95,10 @@ doc.metadata = {**doc.metadata, "title": "Report"}
 doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
 ```
 
+### Undo and redo
+
+`doc.enable_undo()` starts recording edits; then `doc.undo()` and `doc.redo()` work, one editing call at a time. `with doc.edit():` makes several calls one step, and reverts them if the block raises. See [Undo and redo](../docs/GUIDE.md#undo-and-redo).
+
 ### Verify signatures
 
 ```python

@@ -623,6 +623,15 @@ impl Document {
     /// Fonts whose licence (`OS/2` `fsType`) forbids embedding are not
     /// supported, nor variable fonts with PostScript outlines (`CFF2`).
     pub fn add_font(&mut self, data: &[u8], index: u32) -> Result<FontId> {
+        // Nothing uses the font yet, and undoing it would break the handle,
+        // so undo doesn't record it (D297).
+        let history = self.history.take();
+        let id = self.embed_font(data, index);
+        self.history = history;
+        id
+    }
+
+    fn embed_font(&mut self, data: &[u8], index: u32) -> Result<FontId> {
         let unsupported = |m: &str| Error::new(ErrorKind::Unsupported, m.to_owned());
         let Some(font) = Font::parse_member(data, index) else {
             return Err(match data.get(..4) {

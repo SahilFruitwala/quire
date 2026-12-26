@@ -1369,6 +1369,57 @@ enum QuireStatus quire_add_field(struct QuireDoc *doc,
                                  uint32_t page,
                                  const struct QuireNewField *field);
 
+// Record edits from now on so they can be undone, keeping at most
+// `max_steps` steps; the oldest are dropped. Edits made before the first
+// call can't be undone. Called again, it changes the limit and keeps the
+// newest steps; 0 turns undo off and forgets all steps.
+//
+// Each editing call is one step; `quire_begin_edit` makes several one.
+// What a step replaced, redacted content included, stays in memory while
+// the step does. `quire_add_font` and signing are not steps, and warnings
+// are not undone. An invalid argument inside a group.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_enable_undo(struct QuireDoc *doc, uint32_t max_steps);
+
+// Undo the last step. `*done` is false when there is none or undo is off.
+// An invalid argument inside a group.
+//
+// # Safety
+// `doc` is a live handle; `done` is valid for writes.
+enum QuireStatus quire_undo(struct QuireDoc *doc, bool *done);
+
+// Redo the step last undone. `*done` is false when there is none (a new
+// edit forgets the undone steps) or undo is off. An invalid argument
+// inside a group.
+//
+// # Safety
+// `doc` is a live handle; `done` is valid for writes.
+enum QuireStatus quire_redo(struct QuireDoc *doc, bool *done);
+
+// How many steps `quire_undo` and `quire_redo` can take, into `*undo` and
+// `*redo`.
+//
+// # Safety
+// `doc` is a live handle; `undo` and `redo` are valid for writes.
+enum QuireStatus quire_undo_steps(const struct QuireDoc *doc, size_t *undo, size_t *redo);
+
+// Start a group of edits that undo as one step, until `quire_end_edit`.
+// An invalid argument when undo is off or a group is open.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_begin_edit(struct QuireDoc *doc);
+
+// End the group `quire_begin_edit` started. With `keep`, its changes become
+// one step; without, they are reverted and leave no step, and what could be
+// redone before still can. An invalid argument when no group is open.
+//
+// # Safety
+// `doc` is a live handle.
+enum QuireStatus quire_end_edit(struct QuireDoc *doc, bool keep);
+
 // The document's layers as a UTF-8 JSON array of `{"id": ..., "name":
 // ..., "visible": ..., "locked": ...}`, in `/OCProperties /OCGs` order.
 // `id` is the group's object number, `visible` its state in the default

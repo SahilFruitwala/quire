@@ -29,6 +29,7 @@ mod fontprog;
 mod fontsubset;
 pub mod formats;
 mod glyphnames;
+mod history;
 mod idhash;
 mod images;
 #[cfg(feature = "jbig2")]

@@ -4098,3 +4098,20 @@ Decided 2026-12-26, at the owner's request. The 1.50.0 comparison found that MuP
 - **`verify`** keeps D279's separate answers in its output, but an exit code is one answer. It is 0 only when there is a signature and every one is intact, has no later changes that are forbidden, `other` or `unknown`, and, with `--roots`, is trusted.
 - **Check:** `info`, `text`, `render`, `compress`, `extract`, `encrypt`, `verify`, `fields` and `redact` were run on each of the 284 files of the tier-A and tier-B corpus, without a panic or a hang. The only errors were 29 files that need a password and one redaction refused on a malformed page object. The most frequent word on page 1 was redacted in 189 files and looked for again with PyMuPDF 2.3 as a black box. It still found it in six: matches across a word gap (`dolore magna`, four files), text at font size 0 (one) and annotation text the tool had warned about (one).
 - **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries and a package name.
+
+## D297 — Undo and redo keep what each edit replaced
+Decided 2026-12-26.
+- **Problem:** an edit couldn't be taken back. A caller had to keep the file's bytes from before it and open them again, losing its handles.
+- **Change:** `Document::enable_undo(max_steps)`, off by default, with `checkpoint`, `begin_edit`/`end_edit`, `undo`, `redo`, `undo_steps` and `redo_steps`; the same in JavaScript (`edit(fn)`), C and Python (`with doc.edit()`).
+- **A step** holds, for each object it changed, what the overlay held before its first change, and the trailer before it first changed that. Undo swaps these with the current values, which makes the step its own redo. No value is cloned, and a step costs what it changed.
+- **In the bindings** each editing call is a step, `fill` included though it sets one field at a time. A group makes several calls one step, and one that is rolled back leaves no step.
+- **Redo** is forgotten when a step is committed, not at its first change, so a rolled back group leaves it.
+- **Object numbers** are never taken back: an id or font handle a caller still holds can't come to name another object. So an incremental save after undo can differ in `/Size` from one before the edit, while full saves are the same byte for byte.
+- **Not steps:** signing, whose temporary edits are kept from the history, and `add_font`: nothing uses the font yet, and undoing it would break the caller's handle.
+- **A failed edit** can leave part of its change, as before; it is a step like any other.
+- **After undo or redo** every cache is reset, as after `restore`.
+- **Size over speed:** an undo that takes objects out of the overlay rebuilds the map, moving every entry, instead of calling `BTreeMap::remove`, which alone adds 4 KB to the WASM. So such an undo costs the number of edited objects, not only of those in the step.
+- **Rejected:** a full snapshot per step, which costs the whole overlay each time; recording by default, memory spent for callers who never undo.
+- **Not done:** named steps, saving the history to a file, undoing warnings. Glyphs of undone text stay in an embedded font's later subsets, and a font added before an undo stays in an incremental save.
+- **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
+- **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.

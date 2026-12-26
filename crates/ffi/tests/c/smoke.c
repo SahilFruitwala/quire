@@ -551,6 +551,34 @@ int main(int argc, char **argv) {
   OK(quire_open(enc, len, "user", &none));
   free(enc);
 
+  /* Undo and redo (D297). */
+  QuireDoc *u = open_file(dir, "classic.pdf");
+  bool done = true;
+  size_t undo = 9, redo = 9;
+  uint32_t one[1] = {1};
+  OK(quire_undo(u, &done));
+  CHECK(!done);
+  OK(quire_enable_undo(u, 10));
+  OK(quire_delete_pages(u, one, 1));
+  OK(quire_begin_edit(u));
+  OK(quire_rotate_pages(u, one, 1, 90));
+  OK(quire_delete_pages(u, one, 1));
+  CHECK(quire_undo(u, &done) == QUIRE_STATUS_INVALID_ARGUMENT);
+  OK(quire_end_edit(u, true));
+  OK(quire_undo_steps(u, &undo, &redo));
+  CHECK(undo == 2 && redo == 0);
+  OK(quire_undo(u, &done));
+  CHECK(done);
+  OK(quire_undo(u, &done));
+  OK(quire_page_count(u, &pages));
+  CHECK(pages == 3);
+  CHECK(text_is(u, 1, "Page 1"));
+  OK(quire_redo(u, &done));
+  CHECK(done);
+  OK(quire_page_count(u, &pages));
+  CHECK(pages == 2);
+  quire_free(u);
+
   quire_free(none);
   quire_free(merged);
   quire_free(broken);
