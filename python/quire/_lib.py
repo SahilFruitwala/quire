@@ -581,6 +581,7 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_search_with": (Status, [Doc, c_char_p, c_uint32, POINTER(SearchOptions), POINTER(Buffer)]),
     "quire_render_page_jpeg": (Status, [Doc, c_uint32, POINTER(RenderOptions), c_uint8, POINTER(Buffer)]),
     "quire_render_page_svg": (Status, [Doc, c_uint32, c_bool, c_double, POINTER(Buffer)]),
+    "quire_render_page_svg_selectable": (Status, [Doc, c_uint32, c_bool, c_double, POINTER(Buffer)]),
     "quire_pages_to_pdf": (Status, [Doc, POINTER(c_uint32), c_size_t, c_bool, c_double, POINTER(Doc)]),
     # Slice 4a
     "quire_render_page_view": (Status, [Doc, c_uint32, POINTER(RenderOptions), POINTER(PixmapView)]),

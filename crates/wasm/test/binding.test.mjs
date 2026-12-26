@@ -1177,6 +1177,18 @@ test("renderPageSvg and Pdf.pagesToPdf write vector output (#144, #139, D152)", 
   assert.throws(() => Pdf.pagesToPdf({}), { code: "invalid-argument" });
 });
 
+test("renderPageSvg's selectableText adds invisible text over the same drawing", () => {
+  using pdf = Pdf.open(corpus("fonts-truetype-simple.pdf"));
+  const plain = pdf.renderPageSvg(0);
+  assert.ok(!plain.includes("<text"), plain);
+  assert.equal(pdf.renderPageSvg(0, { selectableText: false }), plain);
+  const svg = pdf.renderPageSvg(0, { selectableText: true });
+  assert.ok(svg.includes('<g class="quire-text" fill-opacity="0"') && svg.includes("<tspan "), svg);
+  assert.equal(svg.replace(/<style>\.quire-text .*<\/g>(?=\n<\/svg>)/, ""), plain);
+  assert.throws(() => pdf.renderPageSvg(0, { selectableText: 1 }), { code: "invalid-argument" });
+  assert.throws(() => Pdf.pagesToPdf(pdf, { selectableText: true }), { code: "invalid-argument" });
+});
+
 /** The DejaVu Sans subset embedded in the font corpus (a TrueType program). */
 function corpusTrueType() {
   const b = corpus("fonts-truetype-simple.pdf");

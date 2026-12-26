@@ -67,7 +67,7 @@ result = doc.save_to_target(1_000_000)                    # {"bytes", "fit", "st
 ```python
 png = doc.render_png(1, dpi=150)
 jpg = doc.render_jpeg(1, quality=80, width=300)
-svg = doc.render_svg(1)
+svg = doc.render_svg(1)                   # selectable_text=True: text can be selected and searched
 
 text = doc.text(1)
 hits = doc.search("total")                # [{"page": 2, "quads": [...]}]

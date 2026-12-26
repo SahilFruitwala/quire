@@ -1802,19 +1802,23 @@ export class Pdf {
 
   /**
    * Page `page` (0-based) as an SVG document string (#144, D152), as shown
-   * and sized in points: `{ annotations = true, rasterDpi = 150 }`. Paths
-   * are vectors, text is glyph shapes (each glyph defined once), images are
-   * embedded PNGs, and shadings and soft masks are images at `rasterDpi`.
+   * and sized in points: `{ annotations = true, rasterDpi = 150,
+   * selectableText = false }`. Paths are vectors, text is glyph shapes
+   * (each glyph defined once), images are embedded PNGs, and shadings and
+   * soft masks are images at `rasterDpi`. `selectableText` adds the text,
+   * invisible, to select, search and read aloud.
    */
   renderPageSvg(page, opts = {}) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0 || page > 0xffffffff) throw invalid("page must be a non-negative integer");
-    checkKeys(opts, ["annotations", "rasterDpi", "maxBytes", "layers"], "renderPageSvg option");
+    checkKeys(opts, ["annotations", "rasterDpi", "maxBytes", "layers", "selectableText"], "renderPageSvg option");
     const [ann, dpi] = vectorArgs(opts.annotations ?? true, opts.rasterDpi ?? 150);
+    const text = opts.selectableText ?? false;
+    if (typeof text !== "boolean") throw invalid("selectableText must be true or false");
     this.#syncFonts(r);
     const maxBytes = checkMaxBytes(opts.maxBytes) ?? MAX_BYTES;
     const choices = this.#chooseLayers(opts);
-    return withLayers(choices, () => r.renderPageSvg(page, ann, dpi, maxBytes));
+    return withLayers(choices, () => r.renderPageSvg(page, ann, dpi, maxBytes, text));
   }
 
   /**
