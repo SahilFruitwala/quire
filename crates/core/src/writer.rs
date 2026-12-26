@@ -239,6 +239,12 @@ impl Document {
         sink: &mut dyn Sink,
         images: Option<&HashMap<ObjId, Vec<u8>>>,
     ) -> Result<u64> {
+        if self.partial.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "a partial document cannot be saved; finish_partial it first",
+            ));
+        }
         let _op = self.operation();
         if opts.incremental {
             if opts.encrypt.is_some() {

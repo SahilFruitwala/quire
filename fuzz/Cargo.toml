@@ -132,3 +132,9 @@ path = "fuzz_targets/extract.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "partial"
+path = "fuzz_targets/partial.rs"
+test = false
+doc = false

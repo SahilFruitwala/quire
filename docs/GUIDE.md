@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Barcodes](#barcodes) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Show pages while a file downloads](#show-pages-while-a-file-downloads) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Barcodes](#barcodes) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -111,6 +111,33 @@ closeSync(fd);
 ```
 
 Chunks are views into engine memory and are valid only during the `write` call; copy them if you keep them.
+
+### Show pages while a file downloads
+
+`PdfDownload` reads pages of a PDF before all of it has arrived, for a viewer of large or remote files.
+
+```js
+import { PdfDownload } from "@sahil_fruitwala/quire-pdf";   // browsers: `await init()` first
+
+using download = await PdfDownload.open("https://example.com/big.pdf", {
+  onProgress: ({ loaded, total }) => console.log(loaded, total),
+});
+const count = await download.pageCount();
+const image = await download.renderPageImage(0, { width: 800 });
+const text = await download.pageText(0);
+
+using pdf = await download.document();   // fetches the rest: links, search, edits, save
+```
+
+The source is a URL, or `{ size, read(start, end, signal) }` for anything else that can give a part of a file (`end` is not included). A `Response` is not accepted. The options are `Pdf.open`'s (`password`, `strict`, `limits`, `format`), `headers`, `credentials` and `fetch` for URLs, `signal` (aborts everything) and `onProgress`.
+
+**What the server needs.** Support for `Range` requests. Cross-origin, it must also send `Access-Control-Expose-Headers: Content-Range`. A change of `ETag` or `Last-Modified` part way is reported only where the headers are visible; a change of length always is. Without ranges (`download.ranges` is false) the file is read as it streams in: a linearized ("fast web view") file shows its first page early, and every other page waits for the end. Without a `Content-Length`, or with a `Content-Encoding`, so does the first.
+
+**What can be read early.** Only `pageCount`, `pageInfo`, `renderPage`, `renderPageImage`, `pageText`, `textPage` and `loadMissingFonts`, with the same results as `Pdf.open` on the whole file. For everything else, `await download.document()`: it fetches what is left and resolves to an ordinary `Pdf`, the same promise every time. That `Pdf` is yours to free. The page methods read from it afterwards, so they throw `freed` once you have freed it; `download.free()` does not free it.
+
+Until the whole file is here, pages are counted as the file itself states. A damaged file usually shows only once it has all arrived and been repaired, and can then have other pages than it stated. CBZ, CBT and image files always wait for the end.
+
+A request that fails rejects the reads waiting for it with code `download`, and the next call tries again. A stream that fails, when there are no ranges, fails every later call. In Rust, the same engine support is `Document::open_partial`, with `supply`, `prepare_page` and `take_missing`.
 
 ### Page operations
 
@@ -1148,6 +1175,7 @@ Failures throw `QuireError` with a stable `code`, and where known `objId` and `o
 | `invalid-argument` | Bad input from your code (page out of range, unknown field, …) |
 | `limit:*` | A resource limit was hit (`file-size`, `objects`, `decoded-per-stream`, `decoded-per-document`, `nesting-depth`, `ref-chain-depth`, `xref-sections`) |
 | `freed`, `not-initialized` | Use after `free()`; browser used before `init()` |
+| `download` | `PdfDownload` could not get the bytes: a network error (in `cause`), an HTTP status, or a file that changed |
 | `internal` | A bug. Please report it |
 
 ```js

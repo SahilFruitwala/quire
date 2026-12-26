@@ -11,5 +11,6 @@ export { Pdf, RenderPool, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfSt
   registerCodecs, clearCodecs,
   registerShaper, clearShaper,
 } from "./api.js";
+export { PdfDownload } from "./download.js";
 /** No-op in Node: the module is initialised synchronously at import. */
 export default async function init() {}

@@ -86,6 +86,8 @@ for (const doc of [pdf, a, b, merged, album]) doc.free();
 
 In browsers, call `await init()` once first; see the [guide](docs/GUIDE.md#setup-node-and-browsers).
 
+A viewer doesn't have to wait for the whole file: `PdfDownload.open(url)` renders and reads pages while a PDF [downloads](docs/GUIDE.md#show-pages-while-a-file-downloads), fetching only what they need from a server that supports `Range` requests.
+
 `Pdf` implements `Disposable`, so `using pdf = Pdf.open(bytes)` frees it automatically. Errors are `QuireError` with a stable `code` (`syntax`, `xref`, `password`, `encrypted`, `limit:*`, …). Non-fatal problems are collected as warnings, and `strict: true` turns them into errors. See [`docs/GUIDE.md`](docs/GUIDE.md) for every task; the full API is typed in `crates/wasm/js/api.d.ts`.
 
 ## Layout
