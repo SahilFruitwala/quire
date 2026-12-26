@@ -504,3 +504,4 @@ mod slice3;
 mod slice4;
 mod slice4b;
 mod slice4c;
+mod verify;

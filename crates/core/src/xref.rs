@@ -223,10 +223,10 @@ fn find_startxref(data: &[u8], diag: &mut Diagnostics) -> Result<usize> {
     }
 }
 
-type Section = (BTreeMap<u32, XrefEntry>, Dict);
+pub(crate) type Section = (BTreeMap<u32, XrefEntry>, Dict);
 
 /// Read one section (classic table + trailer, or xref stream) at `offset`.
-fn read_section(
+pub(crate) fn read_section(
     data: &[u8],
     offset: usize,
     limits: &Limits,

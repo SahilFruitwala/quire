@@ -182,6 +182,29 @@ int main(int argc, char **argv) {
   CHECK(json.len >= 2 && json.data[0] == '[');
   quire_buffer_free(&json);
 
+  /* Signature verification (D279). */
+  size_t siglen, rootlen;
+  unsigned char *sigpdf = read_file(dir, "../sign/verify/rsa.pdf", &siglen);
+  unsigned char *rootpem = read_file(dir, "../sign/ca.pem", &rootlen);
+  QuireVerifyOptions vo;
+  quire_verify_options_init(&vo);
+  CHECK(vo.struct_size == sizeof vo && !vo.has_at && vo.root_count == 0);
+  QuireBuffer reports = {NULL, 0};
+  OK(quire_verify_signatures_json(sigpdf, siglen, NULL, &reports));
+  CHECK(contains(&reports, "\"integrity\":{\"status\":\"intact\"}"));
+  CHECK(contains(&reports, "\"trust\":{\"status\":\"not-checked\""));
+  quire_buffer_free(&reports);
+  QuireCertBytes anchor = {rootpem, rootlen};
+  vo.roots = &anchor;
+  vo.root_count = 1;
+  vo.at = 1798761600; /* 2027-01-01 */
+  vo.has_at = true;
+  OK(quire_verify_signatures_json(sigpdf, siglen, &vo, &reports));
+  CHECK(contains(&reports, "\"trust\":{\"status\":\"trusted\",\"checkedAt\":1798761600"));
+  quire_buffer_free(&reports);
+  free(sigpdf);
+  free(rootpem);
+
   /* Slice 2 (D151). Open with options: strict mode refuses a repair. */
   size_t blen;
   unsigned char *bad = read_file(dir, "bad-startxref.pdf", &blen);

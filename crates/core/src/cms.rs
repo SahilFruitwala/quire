@@ -200,7 +200,7 @@ fn pem_to_der(input: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
         .ok_or_else(|| invalid("bad base64 in PEM certificate"))
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len());
     let mut acc = 0u32;
     let mut bits = 0u32;

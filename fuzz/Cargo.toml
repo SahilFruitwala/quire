@@ -112,3 +112,9 @@ name = "formats"
 path = "fuzz_targets/formats.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "signatures"
+path = "fuzz_targets/signatures.rs"
+test = false
+doc = false

@@ -2,7 +2,7 @@
   "name": "@sahil_fruitwala/quire-pdf-codecs",
   "license": "SEE LICENSE IN LICENSE",
   "version": "1.49.0",
-  "description": "Optional image decoders (JBIG2, JPEG 2000) for @sahil_fruitwala/quire-pdf",
+  "description": "Optional image decoders (JBIG2, JPEG 2000), text shaping and signature verification for @sahil_fruitwala/quire-pdf",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
   "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
@@ -12,7 +12,9 @@
     ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
     "./quire_codecs_bg.wasm": "./quire_codecs_bg.wasm",
     "./shaping": { "types": "./shaping.d.ts", "node": "./shaping-node.js", "default": "./shaping.js" },
-    "./quire_shaping_bg.wasm": "./quire_shaping_bg.wasm"
+    "./quire_shaping_bg.wasm": "./quire_shaping_bg.wasm",
+    "./signatures": { "types": "./signatures.d.ts", "node": "./signatures-node.js", "default": "./signatures.js" },
+    "./quire_signatures_bg.wasm": "./quire_signatures_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "quire_shaping_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "quire_shaping_bg.wasm", "quire_signatures_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

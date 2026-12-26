@@ -95,6 +95,18 @@ doc.metadata = {**doc.metadata, "title": "Report"}
 doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
 ```
 
+### Verify signatures
+
+```python
+from pathlib import Path
+
+for r in quire.verify_signatures(Path("signed.pdf").read_bytes(),
+                                 trusted_roots=Path("root.pem").read_bytes()):
+    print(r["field"], r["integrity"]["status"], r["laterChanges"]["kind"], r["trust"]["status"])
+```
+
+The reports have the keys of the JavaScript API; times are aware `datetime`s and `signer["certificate"]` is bytes. `at=` (a `datetime` with a time zone, default now) is when certificates must be valid. There is no single "valid" answer: an intact signature is not a trusted one, Quire ships no root certificates, and revocation isn't checked. See [Verify signatures](../docs/GUIDE.md#verify-signatures) for the limits.
+
 ### Passwords
 
 ```python

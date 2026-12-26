@@ -1,10 +1,14 @@
-//! Digital signatures (D38): PAdES baseline B-B and B-T, two-step signing
-//! so the private key never enters Quire.
+//! Digital signatures: PAdES baseline B-B and B-T signing in two steps, so
+//! the private key never enters Quire (D38), and verification (D279).
 
 use std::ffi::{CString, c_char};
 use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use quire_pdf::{DigestAlgorithm, PreparedSignature, SignOptions};
+use quire_pdf::{
+    DigestAlgorithm, PreparedSignature, SignOptions, VerifyOptions, signatures_to_json,
+    verify_signatures,
+};
 
 use crate::{
     QuireBuffer, QuireDoc, QuireStatus, Result, bad, bytes, c_string, doc_mut, guard, opt_str,
@@ -16,7 +20,8 @@ pub const QUIRE_DIGEST_SHA256: u32 = 0;
 pub const QUIRE_DIGEST_SHA384: u32 = 1;
 pub const QUIRE_DIGEST_SHA512: u32 = 2;
 
-/// One DER or PEM certificate in `QuireSignOptions::chain`.
+/// One DER or PEM certificate in `QuireSignOptions::chain`, or one in
+/// `QuireVerifyOptions` (whose PEM may hold several).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QuireCertBytes {
@@ -99,6 +104,31 @@ pub unsafe extern "C" fn quire_sign_options_init(opts: *mut QuireSignOptions) {
     }
 }
 
+/// Copies of the `count` certificates at `certs`.
+///
+/// # Safety
+/// `certs` is NULL or valid for `count` entries, each entry's `data` valid
+/// for its `len` bytes.
+unsafe fn cert_list(
+    certs: *const QuireCertBytes,
+    count: usize,
+    what: &str,
+) -> Result<Vec<Vec<u8>>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if certs.is_null() {
+        return Err(bad(&format!("{what} is NULL")));
+    }
+    // SAFETY: non-null and valid for `count` entries per the contract.
+    let entries = unsafe { std::slice::from_raw_parts(certs, count) };
+    entries
+        .iter()
+        // SAFETY: per the contract.
+        .map(|c| Ok(unsafe { bytes(c.data, c.len) }?.to_vec()))
+        .collect()
+}
+
 /// A prepared signature waiting for its signature bytes (D38). Opaque to C.
 /// Release with `quire_signature_free`.
 pub struct QuirePreparedSignature {
@@ -133,18 +163,8 @@ pub unsafe extern "C" fn quire_prepare_signature(
         let o = unsafe { read_options(opts, QuireSignOptions::default()) }?;
         // SAFETY: per this function's contract.
         let certificate = unsafe { bytes(o.certificate, o.certificate_len) }?.to_vec();
-        let mut chain = Vec::with_capacity(o.chain_count);
-        if o.chain_count > 0 {
-            if o.chain.is_null() {
-                return Err(bad("chain is NULL"));
-            }
-            // SAFETY: non-null and valid for `chain_count` entries per the contract.
-            let entries = unsafe { std::slice::from_raw_parts(o.chain, o.chain_count) };
-            for c in entries {
-                // SAFETY: per the contract.
-                chain.push(unsafe { bytes(c.data, c.len) }?.to_vec());
-            }
-        }
+        // SAFETY: per this function's contract.
+        let chain = unsafe { cert_list(o.chain, o.chain_count, "chain") }?;
         let digest = match o.digest {
             QUIRE_DIGEST_SHA256 => DigestAlgorithm::Sha256,
             QUIRE_DIGEST_SHA384 => DigestAlgorithm::Sha384,
@@ -330,4 +350,112 @@ pub unsafe extern "C" fn quire_signature_free(sig: *mut QuirePreparedSignature) 
         // SAFETY: came from `Box::into_raw` in `quire_prepare_signature`.
         drop(unsafe { Box::from_raw(sig) });
     }
+}
+
+/// Options for `quire_verify_signatures_json`. Fill with
+/// `quire_verify_options_init`, then set fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuireVerifyOptions {
+    /// `sizeof(QuireVerifyOptions)`, set by `quire_verify_options_init`.
+    pub struct_size: usize,
+    /// Password of an encrypted document, or NULL.
+    pub password: *const c_char,
+    /// Trust anchors (DER or PEM). Quire ships none: without any, trust is
+    /// not checked.
+    pub roots: *const QuireCertBytes,
+    pub root_count: usize,
+    /// Certificates that may complete a path to a root (DER or PEM).
+    pub intermediates: *const QuireCertBytes,
+    pub intermediate_count: usize,
+    /// When certificates must be valid, in Unix seconds; read only when
+    /// `has_at`. A signature timestamp that is itself intact and trusted
+    /// takes its place for the signer.
+    pub at: i64,
+    /// Default false: certificates must be valid now, by the system clock.
+    pub has_at: bool,
+}
+
+impl Default for QuireVerifyOptions {
+    fn default() -> Self {
+        QuireVerifyOptions {
+            struct_size: size_of::<QuireVerifyOptions>(),
+            password: ptr::null(),
+            roots: ptr::null(),
+            root_count: 0,
+            intermediates: ptr::null(),
+            intermediate_count: 0,
+            at: 0,
+            has_at: false,
+        }
+    }
+}
+
+/// Fill `opts` with the defaults and its `struct_size`.
+///
+/// # Safety
+/// `opts` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_verify_options_init(opts: *mut QuireVerifyOptions) {
+    // SAFETY: per this function's contract.
+    if let Some(o) = unsafe { opts.as_mut() } {
+        *o = QuireVerifyOptions::default();
+    }
+}
+
+/// The system clock in Unix seconds.
+fn now() -> i64 {
+    let seconds = |d: std::time::Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => seconds(since),
+        Err(before) => -seconds(before.duration()),
+    }
+}
+
+/// Verify every signed signature field of the PDF file `data[0..len]` (D279),
+/// writing a UTF-8 JSON array of reports, in field order, into `*out`; an
+/// unsigned document gives `[]`. It takes the file's bytes, not a document
+/// handle, because signatures cover bytes. `opts` NULL means the defaults.
+///
+/// A report has no single "valid" answer: read `integrity`, `laterChanges`
+/// and `trust` separately. `integrity.status` `intact` says nothing about who
+/// signed, `trust.status` `trusted` nothing about what was changed later, and
+/// revocation is never checked. The keys are those of the JS API's
+/// `SignatureReport`; times are Unix seconds and `signer.certificate` is DER
+/// in base64.
+///
+/// # Safety
+/// `data` is valid for `len` bytes; `opts` is NULL or filled by
+/// `quire_verify_options_init` with valid pointers; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_verify_signatures_json(
+    data: *const u8,
+    len: usize,
+    opts: *const QuireVerifyOptions,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    guard(|| {
+        // SAFETY: per this function's contract.
+        let out = unsafe { out_ptr(out, "out") }?;
+        *out = QuireBuffer::EMPTY;
+        // SAFETY: per this function's contract.
+        let data = unsafe { bytes(data, len) }?;
+        // SAFETY: per this function's contract.
+        let o = unsafe { read_options(opts, QuireVerifyOptions::default()) }?;
+        let eng = VerifyOptions {
+            // SAFETY: per this function's contract.
+            password: unsafe { opt_str(o.password, "password") }?,
+            // SAFETY: per this function's contract.
+            roots: unsafe { cert_list(o.roots, o.root_count, "roots") }?,
+            // SAFETY: per this function's contract.
+            intermediates: unsafe {
+                cert_list(o.intermediates, o.intermediate_count, "intermediates")
+            }?,
+            at: Some(if o.has_at { o.at } else { now() }),
+            ..VerifyOptions::default()
+        };
+        let reports = verify_signatures(data, &eng)?;
+        *out = QuireBuffer::from_vec(signatures_to_json(&reports).into_bytes());
+        Ok(())
+    })
 }

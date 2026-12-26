@@ -118,6 +118,8 @@ import { loadCodecs } from "@sahil_fruitwala/quire-pdf-codecs";
 registerCodecs(await loadCodecs());
 ```
 
+The same package verifies signatures, from a WASM file of its own: `loadSignatures` from `@sahil_fruitwala/quire-pdf-codecs/signatures` resolves to `{ verifySignatures }` (see [its README](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs)).
+
 Register before `Pdf.open` if you redact: without the module, `redact` removes a JBIG2 or JPEG 2000 image under a rect whole instead of painting the pixels under it.
 
 Writing Arabic, Hebrew, Indic or Thai text with `drawText` or `Drawing.text` needs the shaper, a second module of the same package. Without it such text is written unshaped, left to right:

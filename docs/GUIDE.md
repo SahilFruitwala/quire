@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -15,7 +15,8 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 
 ```sh
 npm install @sahil_fruitwala/quire-pdf
-# optional image decoders: JBIG2 and JPEG 2000 (see "Render"), WebP (see "Comic books and images")
+# optional image decoders: JBIG2 and JPEG 2000 (see "Render"), WebP (see "Comic books and images");
+# also signature verification (see "Verify signatures")
 npm install @sahil_fruitwala/quire-pdf-codecs
 ```
 
@@ -526,6 +527,62 @@ Notes:
 - To use a non-WebCrypto key (HSM, KMS), write your own `signer(data, { digestAlgorithm, keyType })` returning the raw signature. You hash `data` yourself unless your API hashes for you, as WebCrypto does.
 - `field: "Sig1"` signs an existing empty signature field instead of adding one.
 - Encrypted or repaired files throw `unsupported`; save a clean copy first.
+
+### Verify signatures
+
+**An intact signature is not a trusted one.** `integrity` says the signed bytes haven't changed, not who signed them. Quire ships no root certificates, so trust is checked only against the ones you pass. Revocation (CRL/OCSP) isn't checked. There is no single "valid" answer: read `integrity`, `laterChanges` and `trust` separately.
+
+Verification is in `@sahil_fruitwala/quire-pdf-codecs` (the same version as the main package), as a WASM file of its own that only `./signatures` loads. It takes the file's bytes, not a `Pdf`, because signatures cover bytes.
+
+```js
+import { loadSignatures } from "@sahil_fruitwala/quire-pdf-codecs/signatures";
+
+const { verifySignatures } = await loadSignatures();    // browsers: loadSignatures(wasmUrl)
+const reports = verifySignatures(bytes, {
+  trustedRoots: rootPem,               // PEM strings or DER/PEM bytes, one or an array
+  intermediates: [intermediatePem],    // besides those the signature embeds
+  password: "secret",                  // of an encrypted file
+  at: new Date(),                      // when certificates must be valid; default now
+});
+
+for (const r of reports) {
+  // Your policy, not Quire's. Accept "signatures" too if a box that a later
+  // signer adds to a page is acceptable.
+  const accepted = r.integrity.status === "intact" && !r.weak && r.trust.status === "trusted" &&
+    r.laterChanges.kind === "none";
+  console.log(r.field, r.signer?.commonName, accepted);
+}
+```
+
+One report per signed field, in field order; an unsigned file gives `[]`.
+
+| Field | Says |
+|---|---|
+| `integrity.status` | `intact`, `altered`, `malformed` or `unsupported` |
+| `trust.status` | `trusted`, `untrusted` (`reason` says why) or `not-checked` (no roots, or not intact) |
+| `coverage.wholeFile` | whether the signed bytes reach the end of the file |
+| `laterChanges` | what updates after the signed bytes did (below), the `fields` they filled, repainted or added, and whether the signature's own rules permit it (`permitted`) |
+| `signer`, `timestamp` | the certificate, and the signature timestamp if there is one, with its own `weak` |
+| `weak` | SHA-1, or an RSA key under 2048 bits |
+
+| `laterChanges.kind` | The greatest change after the signed bytes |
+|---|---|
+| `none` | nothing |
+| `signatures` | intact signatures and document timestamps, validation data |
+| `form-filling` | form field values |
+| `annotations` | annotations |
+| `other` | anything else: page content and whatever else must stay, a signature field that is unsigned or not intact, a read-only field or push button |
+| `unknown` | not compared: not intact, reading the file or its updates took guesses, the signed bytes read differently with more after them, a reader that repairs files could see other objects, or a limit was reached |
+
+`unknown` means that Quire can't tell, not that something is wrong. A linearized ("fast web view") file that was signed in one go, as Acrobat can, always gets it once anything is added, because viewers read such a file by another route after it grows.
+
+Know the limits:
+- A later signature may add a visible box anywhere on a page, over existing text too, and still counts as `signatures`.
+- A signature that an update removed isn't listed.
+- A tagged file that another tool signs twice can read `other`.
+- `claims` (name, reason, location, time) are what the signer wrote, unverified.
+- A document timestamp doesn't extend trust to earlier signatures. A signature timestamp that is intact, trusted and not weak does set the time its own signer's certificate is checked at.
+- A certification that allows no changes (DocMDP P1) still permits validation data and document timestamps that can't be seen on a page.
 
 ### Metadata and outline
 

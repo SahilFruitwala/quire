@@ -21,6 +21,7 @@ document serialises its own calls with a lock.
 
 from __future__ import annotations
 
+import base64
 import builtins
 import contextlib
 import ctypes
@@ -55,6 +56,7 @@ __all__ = [
     "open",
     "register_font",
     "target_ladder",
+    "verify_signatures",
     "version",
 ]
 
@@ -2213,6 +2215,114 @@ def from_images(
     out = _lib.Doc()
     _check(lib.quire_from_images(arr, len(items), ctypes.byref(io), ctypes.byref(oo), ctypes.byref(out)))
     return Document(out.value)
+
+
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _utc(seconds: int) -> datetime.datetime:
+    """Unix seconds as an aware datetime. A file can claim a time outside
+    what datetime holds (year 0): that is the nearest one it holds."""
+    try:
+        return _EPOCH + datetime.timedelta(seconds=seconds)
+    except OverflowError:
+        end = datetime.datetime.max if seconds > 0 else datetime.datetime.min
+        return end.replace(tzinfo=datetime.timezone.utc)
+
+
+def _certs(value: Any, name: str, keep: list[Any]) -> tuple[Any, int]:
+    """One certificate or a sequence of them as a C array and its length."""
+    one = (str, bytes, bytearray, memoryview)
+    if isinstance(value, one):
+        value = [value]
+    elif not isinstance(value, (list, tuple)):
+        raise _invalid(f"{name} must be bytes, a PEM string or a sequence of them")
+    items = []
+    for cert in value:
+        if not isinstance(cert, one):
+            raise _invalid(f"{name} must be bytes, a PEM string or a sequence of them")
+        raw = cert.encode() if isinstance(cert, str) else bytes(cert)
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        keep.append(buf)
+        items.append(_lib.CertBytes(ctypes.cast(buf, ctypes.c_void_p), len(raw)))
+    if not items:
+        return None, 0
+    return (_lib.CertBytes * len(items))(*items), len(items)
+
+
+def _revive_signer(signer: dict) -> None:
+    signer["notBefore"] = _utc(signer["notBefore"])
+    signer["notAfter"] = _utc(signer["notAfter"])
+    signer["certificate"] = base64.b64decode(signer["certificate"])
+
+
+def _revive_report(report: dict) -> None:
+    """Times to datetimes and the certificate to bytes. ``claims["time"]``
+    is the signer's own string and stays one."""
+    timestamp = report.get("timestamp")
+    for part in (report, timestamp):
+        if part is None:
+            continue
+        if "signer" in part:
+            _revive_signer(part["signer"])
+        trust = part["trust"]
+        if "checkedAt" in trust:
+            trust["checkedAt"] = _utc(trust["checkedAt"])
+    if timestamp is not None and "time" in timestamp:
+        timestamp["time"] = _utc(timestamp["time"])
+    if "timestampTime" in report:
+        report["timestampTime"] = _utc(report["timestampTime"])
+
+
+def verify_signatures(
+    data: bytes | bytearray | memoryview,
+    *,
+    password: str | None = None,
+    trusted_roots: bytes | str | Sequence[bytes | str] = (),
+    intermediates: bytes | str | Sequence[bytes | str] = (),
+    at: datetime.datetime | None = None,
+) -> list[dict]:
+    """Verify every signed signature field of a PDF file (D279), in field
+    order; an unsigned document gives ``[]``. It takes the file's bytes, not a
+    :class:`Document`, because signatures cover bytes.
+
+    Each report is a dict with the keys of the JS API's ``SignatureReport``
+    (``field``, ``integrity``, ``laterChanges``, ``trust``, ``signer``, ...);
+    absent values have no key. Times are aware datetimes in UTC and
+    ``signer["certificate"]`` is DER bytes.
+
+    There is no single "valid" answer: read ``integrity``, ``laterChanges``
+    and ``trust`` separately. ``integrity["status"] == "intact"`` says nothing
+    about who signed, ``trust["status"] == "trusted"`` nothing about what was
+    changed later, and revocation is never checked.
+
+    ``trusted_roots`` and ``intermediates`` take DER or PEM certificates.
+    Quire ships no roots: without any, trust is not checked. ``at`` is the
+    aware datetime at which certificates must be valid (default: now)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise _invalid("data must be bytes")
+    data = bytes(data)
+    keep: list[Any] = []
+    o = _lib.VerifyOptions()
+    lib.quire_verify_options_init(ctypes.byref(o))
+    o.password = _str(password, "password")
+    roots, count = _certs(trusted_roots, "trusted_roots", keep)
+    if count:
+        o.roots, o.root_count = roots, count
+    others, count = _certs(intermediates, "intermediates", keep)
+    if count:
+        o.intermediates, o.intermediate_count = others, count
+    if at is not None:
+        if not isinstance(at, datetime.datetime) or at.utcoffset() is None:
+            raise _invalid("at must be a datetime with a time zone")
+        o.at = (at - _EPOCH) // datetime.timedelta(seconds=1)
+        o.has_at = True
+    buf = _lib.Buffer()
+    _check(lib.quire_verify_signatures_json(data, len(data), ctypes.byref(o), ctypes.byref(buf)))
+    reports = json.loads(_take(buf))
+    for report in reports:
+        _revive_report(report)
+    return reports
 
 
 class _locked:

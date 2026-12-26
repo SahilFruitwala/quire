@@ -26,6 +26,16 @@ image-webp = { version = "0.2.5", optional = true, default-features = false }
 harfrust = { version = "0.16.2", optional = true, default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", optional = true, default-features = false, features = ["std", "hardcoded-data"] }
 
+# Signature verification: only the public-key arithmetic and SHA-1; the CMS
+# and X.509 parsing is Quire's own, since real CMS uses BER.
+rsa = { version = "0.10", optional = true, default-features = false, features = ["pkcs1v15"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+sha1 = { version = "0.11", optional = true, default-features = false }
+# The digest traits `rsa` 0.10 takes for PSS; decryption stays on 0.10.
+sha2_11 = { package = "sha2", version = "0.11", optional = true, default-features = false }
+
 [dev-dependencies]
 sha2 = { version = "0.10", default-features = false }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
@@ -39,7 +49,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "shaping", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "shaping", "signatures", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -61,6 +71,9 @@ webp = ["dep:image-webp"]
 # Shaping and bidi for text written with an embedded font (D273), from
 # harfrust and unicode-bidi; the WASM core takes it from the shaping module.
 shaping = ["dep:harfrust", "dep:unicode-bidi"]
+
+# Signature verification (`verify_signatures`). The WASM core leaves it out.
+signatures = ["dep:rsa", "dep:p256", "dep:p384", "dep:p521", "dep:sha1", "dep:sha2_11"]
 # Inflate with zlib-rs instead of miniz_oxide (deflate stays on miniz).
 zlib-rs = ["dep:zlib-rs"]
 
