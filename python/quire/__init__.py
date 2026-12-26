@@ -1542,7 +1542,7 @@ class Document:
             )
 
     def add_font(self, data: bytes | bytearray | memoryview, *, index: int = 0) -> int:
-        """Embed TrueType font ``data`` (collection member ``index``) for
+        """Embed TrueType or OpenType font ``data`` (collection member ``index``) for
         :meth:`draw_text` and :meth:`Drawing.text` (#138); returns its font id."""
         raw = bytes(data)
         out_id = ctypes.c_uint32()

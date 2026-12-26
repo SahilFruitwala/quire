@@ -3921,7 +3921,7 @@ Decided 2026-12-25. Amends D122 ("one glyph per character") and adds an optional
   - Lines use `TJ` for positions and `Ts` (to four decimals) for vertical offsets.
 - **WASM:** the core had no room, so the npm package shapes through a second module of `@sahil_fruitwala/quire-pdf-codecs` (`./shaping`, `loadShaper`; `registerShaper` in the core package), built for size (`opt-level = "z"`, profile `wasm-size`). Without it, text is written as before and the console says so once. The font's bytes cross the module boundary once a paragraph.
 - **Room in the core:** the feature as first written was 6,350 bytes over the core before it. Besides the contract above, savings in the same files pay for the rest: `write_font` borrows the font instead of copying it, `draw_text` no longer keeps a list of the lines that fit, and paragraphs, `/ToUnicode`, the PostScript name and a few operand lists are built with less code.
-- **Not done:** kerning and ligatures for Latin, the standard fonts, form field and FreeText appearances, CFF fonts, vertical text.
+- **Not done:** kerning and ligatures for Latin, the standard fonts, form field and FreeText appearances, vertical text. (CFF fonts: D285.)
 - **Limits:** Quire extracts shaped text as written, except that bidi controls and U+200B are not kept, and:
   - lines that mix directions may come in another word order, as its reading-order rules (D182) may reorder their runs ("abc مرحبا (123) def" comes back as "abc )123( مرحبا def");
   - Nastaliq fonts, which stack letters diagonally, may get spaces or line breaks inside words.
@@ -3977,3 +3977,21 @@ Decided 2026-12-25. Follows D66 and D268; amends D66's packaging for JavaScript.
 - **Pool:** a page waiting for fonts holds no worker, so pages that need none aren't delayed. What a page draws depends on the fonts loaded so far: Han text shown before any Japanese font has loaded is drawn in the Simplified Chinese one.
 - **Limits:** CMaps (D107, D269) are fixed when a document opens, so they aren't loaded on demand; text whose characters aren't known asks for no font. No script outside the packages' coverage (Arabic, Indic, Thai) is added.
 - **Size:** core WASM +616 bytes, 2,726,371.
+
+## D285 — Written text can use fonts with CFF outlines
+Decided 2026-12-26. Amends D122, which rejected them, and D273. Written from Adobe TN 5176 (CFF) and TN 5177 (Type 2 charstrings), the OpenType specification and ISO 32000-2 (9.7.4, 9.9).
+- **Problem:** `add_font` refused OpenType fonts with CFF outlines, which is most `.otf` files: Adobe's fonts, Noto and Source Han CJK, and many commercial ones. MuPDF embeds them.
+- **Change:** `add_font` takes them, alone or in a collection, with no new API. Everything read from the other tables (`cmap`, `hmtx`, `OS/2`, `name`) is shared with TrueType, and shaped text (D273) works the same, as the shaper reads either kind.
+- **In the file:** a `CIDFontType0` with a bare CFF program (`/FontFile3`, `/Subtype /CIDFontType0C`), not the whole OpenType font: the PDF has the widths and the text, so the other tables would only add bytes.
+- **The subset** (`render/fonts/cff/subset.rs`, on the renderer's CFF reader) is always CID-keyed with CID = glyph index, renumbered in the order glyphs are first drawn as in D122. A name-keyed font becomes one with a single Font DICT, so there are no glyph names to keep unique when shaped text repeats a glyph.
+  - Charstrings, hints and Private DICTs are copied as they are. The Font DICTs no drawn glyph uses are left out.
+  - The renderer's charstring interpreter runs each glyph to see which subroutines it calls. The others become empty but keep their place, since a call's number depends on how many there are; the run of equal offsets compresses to almost nothing.
+  - *Rejected:* writing charstrings again from their outlines. It needs no subroutines, but loses the hints, and small text looks worse in viewers that use them.
+  - The exception is a glyph `endchar` builds from two others (the old `seac`), which names them by glyph name. It is written as one outline without hints.
+  - A glyph that can't be read is empty, as in D122.
+- **Rejected fonts (`unsupported`):** `CFF2` (variable fonts), which PDF has no way to embed, and programs that can't be read.
+- **Checked in other readers** (black box) with Source Sans 3, Source Serif 4, Noto Sans JP, Noto Naskh Arabic, Noto Sans Thai and the synthetic accent font: MuPDF, PDFium and Poppler draw the same glyphs, qpdf finds no error, and the text extracts, but for the spaces D273 notes in Arabic. A line of Latin and Japanese from the 4.5 MB Noto Sans JP gives a 5.7 KB file.
+- **Gate:** `write-text.mjs` writes a fourth box in a CFF font on every file, so the boxes are 28 points high instead of 30.
+- **Tests:** every glyph of three fonts keeps its outline and width, alone and with all the others; only the Font DICTs and subroutines used are kept; repeated and out-of-range glyphs; the objects written; an accented glyph in a font of 2048 units to the em; shaped Arabic. Fixtures are cuts of Noto Sans JP and Noto Naskh Arabic (OFL-1.1) and a synthetic font, from `scripts/gen-text-fonts.py`, which also seed the fuzz targets.
+- **Not done:** subsetting CFF fonts a file already holds (D41).
+- **Size:** core WASM SIZE_HERE

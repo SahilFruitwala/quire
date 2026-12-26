@@ -1894,7 +1894,7 @@ enum QuireStatus quire_place_image(struct QuireDoc *doc,
                                    uint32_t mode,
                                    double opacity);
 
-// Embed a TrueType font (collection member `index`) for `quire_draw_text`
+// Embed a TrueType or OpenType font (collection member `index`) for `quire_draw_text`
 // and `quire_drawing_text` (#138); writes its font id into `*out_id`.
 //
 // # Safety

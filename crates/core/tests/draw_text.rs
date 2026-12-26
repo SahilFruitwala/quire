@@ -338,8 +338,14 @@ fn missing_glyphs_and_collections() {
 fn rejected_fonts_and_arguments() {
     let mut doc = blank();
     let kind = |r: quire_pdf::Result<quire_pdf::FontId>| r.unwrap_err().kind;
+    // CFF outlines that aren't there, and a program that can't be read.
     let mut cff = b"OTTO".to_vec();
     cff.resize(64, 0);
+    assert_eq!(kind(doc.add_font(&cff, 0)), ErrorKind::Unsupported);
+    let mut cff = font("text-cff-accent.otf");
+    let at = cff.windows(4).position(|w| w == b"CFF ").unwrap();
+    let program = u32::from_be_bytes(cff[at + 8..at + 12].try_into().unwrap()) as usize;
+    cff[program..program + 16].fill(0);
     assert_eq!(kind(doc.add_font(&cff, 0)), ErrorKind::Unsupported);
     assert_eq!(kind(doc.add_font(b"not a font", 0)), ErrorKind::Unsupported);
     assert_eq!(
@@ -559,4 +565,66 @@ fn the_page_keeps_its_content_stream() {
         assert_eq!(doc.raw(s).unwrap(), body);
         assert_eq!(text(doc).trim(), "Hello");
     }
+}
+
+/// CFF outlines (D285): the program is a CID-keyed `FontFile3`.
+#[test]
+fn cff_outlines_extract_and_subset() {
+    let cjk = font("text-cff-cjk.otf");
+    let mut doc = blank();
+    let f = doc.add_font(&cjk, 0).unwrap();
+    let o = DrawTextOptions {
+        size: 20.0,
+        ..with(DrawFont::Embedded(f))
+    };
+    for (t, y) in [("Hello, café", 10.0), ("日本語です。", 50.0)] {
+        let r = doc
+            .draw_text(0, t, Rect::new(10.0, y, 290.0, y + 30.0), &o)
+            .unwrap();
+        assert_eq!((r.lines, r.fits, r.missing), (1, true, 0), "{t}");
+    }
+    let doc = reopen(&doc, false);
+    assert_eq!(text(&doc).trim(), "Hello, café\n\n日本語です。");
+    assert!(dark(&doc, Rect::new(10.0, 10.0, 290.0, 40.0)) > 200);
+    assert!(dark(&doc, Rect::new(10.0, 50.0, 290.0, 80.0)) > 400);
+    assert_eq!(dark(&doc, Rect::new(0.0, 90.0, 300.0, 200.0)), 0);
+
+    assert!(programs(&doc).is_empty());
+    let cid = dicts(&doc, b"CIDFontType0");
+    assert_eq!(cid.len(), 1);
+    assert!(cid[0].get(b"CIDToGIDMap").is_none());
+    let desc = doc.get_key(&cid[0], b"FontDescriptor").unwrap();
+    let file = doc.get_key(desc.as_dict().unwrap(), b"FontFile3").unwrap();
+    let Object::Stream(s) = file else {
+        panic!("{file:?}")
+    };
+    assert_eq!(name_of(&s.dict, b"Subtype"), "CIDFontType0C");
+    assert!(s.dict.get(b"Length1").is_none());
+    let program = doc.decoded(s).unwrap();
+    // A bare CFF program named like the font.
+    assert_eq!(program[..3], [1, 0, 4]);
+    let base = name_of(&cid[0], b"BaseFont");
+    assert!(base.ends_with("+NotoSansJP-Regular"), "{base}");
+    assert!(program.windows(base.len()).any(|w| w == base.as_bytes()));
+    assert!(program.len() < cjk.len() / 2, "{}", program.len());
+}
+
+/// A font whose glyphs have 2048 units to the em, one made of two others.
+#[test]
+fn cff_accents_and_font_matrix() {
+    let mut doc = blank();
+    let f = doc.add_font(&font("text-cff-accent.otf"), 0).unwrap();
+    let o = DrawTextOptions {
+        size: 102.4,
+        ..with(DrawFont::Embedded(f))
+    };
+    doc.draw_text(0, "é", Rect::new(10.0, 10.0, 290.0, 190.0), &o)
+        .unwrap();
+    let doc = reopen(&doc, false);
+    assert_eq!(text(&doc).trim(), "é");
+    // 0.05 points a unit: a 50 × 50 box and a 20 × 15 one over it. The
+    // renderer smooths edges, so allow a pixel around.
+    let page = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let n = dark(&doc, page) as i32;
+    assert!((n - (50 * 50 + 20 * 15)).abs() <= 170, "{n}");
 }

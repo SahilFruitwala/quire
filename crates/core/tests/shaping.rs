@@ -127,6 +127,12 @@ fn shaped_text_extracts_as_written_and_is_found() {
             ],
             &["سلام", "مَرحبا", "abc 123", "می\u{200C}روم"],
         ),
+        // The same with CFF outlines (D285).
+        (
+            "text-cff-arabic.otf",
+            &["بيت لا سلام", "مَرحبا", "مرحبا ١٢٣ سلام"],
+            &["سلام", "مَرحبا", "١٢٣"],
+        ),
         (
             "text-hebrew.ttf",
             &["שָׁלוֹם עולם", "(שלום) 123"],

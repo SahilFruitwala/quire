@@ -6,7 +6,7 @@
 //! none is registered. Type 3 glyphs are content streams, run by the
 //! interpreter.
 
-mod cff;
+pub(crate) mod cff;
 mod substitute;
 mod truetype;
 mod type1;

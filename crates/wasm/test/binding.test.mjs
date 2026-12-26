@@ -1671,6 +1671,9 @@ test("addFont and drawText write wrapped text that extracts (#138)", () => {
   assert.ok(text.includes("日本語です。𠮟"), text);
   assert.ok(text.includes("one"), text);
 
+  const cff = pdf.addFont(data("text-cff-cjk.otf")); // CFF outlines (D285)
+  assert.deepEqual(pdf.drawText(0, "café 日本語", [20, 170, 400, 190], { font: cff }), { lines: 1, fits: true, missing: 0 });
+  assert.match(pdf.pageText(0), /café 日本語/);
   throwsCode(() => pdf.addFont(new Uint8Array([1, 2, 3])), "unsupported");
   throwsCode(() => pdf.addFont(data("text-cjk.ttf"), { index: 1 }), "invalid-argument");
   throwsCode(() => pdf.drawText(0, "x", [0, 0, 10, 10], { font: "Symbol" }), "invalid-argument");

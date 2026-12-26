@@ -33,46 +33,64 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     ))
 }
 
-/// A parsed TrueType (glyf-based) font program.
+/// What a font is parsed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// Subsetting a font a file holds.
+    Subset,
+    /// Embedding a new font, whose outlines may be CFF.
+    Embed,
+    /// Drawing: damage is tolerated.
+    Draw,
+}
+
+/// A parsed TrueType (glyf-based) font program, or an OpenType font with CFF
+/// outlines.
 pub(crate) struct Font<'a> {
     data: &'a [u8],
     /// Where the table directory starts: 0, or a collection member's offset.
     header: usize,
     tables: BTreeMap<[u8; 4], &'a [u8]>,
     num_glyphs: u16,
-    /// Glyph `g` spans `loca[g]..loca[g + 1]` in `glyf`.
+    /// Glyph `g` spans `loca[g]..loca[g + 1]` in `glyf`. Empty in a font
+    /// with CFF outlines.
     loca: Vec<u32>,
 }
 
 impl<'a> Font<'a> {
     /// `None` for anything but a well-formed glyf-based sfnt.
     pub(crate) fn parse(data: &'a [u8]) -> Option<Font<'a>> {
-        Self::parse_with(data, 0, true)
+        Self::parse_with(data, 0, Use::Subset)
     }
 
     /// Like [`Font::parse`], for member `index` of a font collection
-    /// (`ttcf`); a plain sfnt is member 0.
+    /// (`ttcf`), and for fonts with CFF outlines too ([`Font::cff`]); a
+    /// plain sfnt is member 0.
     pub(crate) fn parse_member(data: &'a [u8], index: u32) -> Option<Font<'a>> {
         if data.get(..4) != Some(b"ttcf") {
-            return (index == 0).then(|| Self::parse(data)).flatten();
+            return (index == 0)
+                .then(|| Self::parse_with(data, 0, Use::Embed))
+                .flatten();
         }
         if index >= u32_at(data, 8)? {
             return None;
         }
         let at = 12usize.checked_add(usize::try_from(index).ok()?.checked_mul(4)?)?;
-        Self::parse_with(data, usize::try_from(u32_at(data, at)?).ok()?, true)
+        Self::parse_with(data, usize::try_from(u32_at(data, at)?).ok()?, Use::Embed)
     }
 
     /// Like [`Font::parse`], but for drawing: tables that overrun their
     /// headers are tolerated, and `loca` entries past `glyf` or out of
     /// order make those glyphs empty instead of rejecting the font.
     pub(crate) fn parse_lenient(data: &'a [u8]) -> Option<Font<'a>> {
-        Self::parse_with(data, 0, false)
+        Self::parse_with(data, 0, Use::Draw)
     }
 
-    fn parse_with(data: &'a [u8], header: usize, strict: bool) -> Option<Font<'a>> {
+    fn parse_with(data: &'a [u8], header: usize, usage: Use) -> Option<Font<'a>> {
+        let strict = usage != Use::Draw;
         let version = u32_at(data, header)?;
-        if version != 0x0001_0000 && version != u32::from_be_bytes(*b"true") {
+        let cff = usage == Use::Embed && version == u32::from_be_bytes(*b"OTTO");
+        if !cff && version != 0x0001_0000 && version != u32::from_be_bytes(*b"true") {
             return None;
         }
         let n = usize::from(u16_at(data, header.checked_add(4)?)?);
@@ -94,8 +112,12 @@ impl<'a> Font<'a> {
         }
         let head = *tables.get(b"head")?;
         let maxp = *tables.get(b"maxp")?;
-        let glyf = *tables.get(b"glyf")?;
-        let loca_raw = *tables.get(b"loca")?;
+        let (glyf, loca_raw): (&[u8], &[u8]) = if cff {
+            tables.get(b"CFF ")?;
+            (&[], &[])
+        } else {
+            (tables.get(b"glyf")?, tables.get(b"loca")?)
+        };
         if head.len() < 54 {
             return None;
         }
@@ -105,7 +127,11 @@ impl<'a> Font<'a> {
             _ => return None,
         };
         let num_glyphs = u16_at(maxp, 4)?;
-        let count = usize::from(num_glyphs).checked_add(1)?;
+        let count = if cff {
+            0
+        } else {
+            usize::from(num_glyphs).checked_add(1)?
+        };
         let mut loca = Vec::with_capacity(count);
         for i in 0..count {
             let v = if long {
@@ -195,6 +221,11 @@ impl<'a> Font<'a> {
     /// A table's bytes.
     pub(crate) fn table(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
         self.tables.get(tag).copied()
+    }
+
+    /// The CFF program, in a font with CFF outlines.
+    pub(crate) fn cff(&self) -> Option<&'a [u8]> {
+        self.loca.is_empty().then(|| self.table(b"CFF ")).flatten()
     }
 
     /// Glyph offsets into `glyf` (`num_glyphs + 1` entries).

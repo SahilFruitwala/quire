@@ -1,8 +1,10 @@
 //! Write text onto a page (#138): with one of the standard fonts for Latin
-//! text, or with an embedded TrueType font for any script it covers.
+//! text, or with an embedded TrueType or OpenType font for any script it
+//! covers.
 //!
 //! Embedded fonts are written as a Type 0 font (`Identity-H`) over a
-//! `CIDFontType2` (`CIDToGIDMap /Identity`), with `/W` widths and a
+//! `CIDFontType2` (`CIDToGIDMap /Identity`), or for CFF outlines a
+//! `CIDFontType0` whose program is CID-keyed (D285), with `/W` widths and a
 //! `/ToUnicode` map so text extracts and searches. The program is subset
 //! with its glyphs renumbered in the order they are first drawn, so a CID
 //! never changes once used. The full program stays in memory and every draw
@@ -32,6 +34,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::flatten::owned_stream;
 use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream, StreamData};
 use crate::redact::DisplayFrame;
+use crate::render::fonts::cff::Cff;
 use crate::std14::{FONTS, NONE, Std14, WIN_ANSI};
 use crate::ttf::Font;
 
@@ -326,6 +329,14 @@ fn postscript_name(font: &Font) -> String {
     }
 }
 
+/// The program to embed for `font`: glyph `i` is its glyph `order[i]`.
+fn program(font: &Font, order: &[u16], base: &str) -> Option<Vec<u8>> {
+    match font.cff() {
+        Some(cff) => Cff::parse(cff)?.subset_renumbered(order, base),
+        None => font.subset_renumbered(order),
+    }
+}
+
 /// A six-letter subset tag from the glyph set.
 fn tag(glyphs: &[u16]) -> String {
     let mut h: u32 = 0x811C_9DC5;
@@ -605,26 +616,23 @@ pub(crate) fn key_for(d: &mut Dict, prefix: &str, obj: Object) -> Name {
 }
 
 impl Document {
-    /// Embed a TrueType font (`.ttf`, or a TrueType-flavoured `.otf`; in a
+    /// Embed a TrueType or OpenType font (`.ttf` or `.otf`; in a
     /// collection, member `index`) for [`Document::draw_text`]. Only the
     /// glyphs drawn are kept in the saved file.
     ///
-    /// Fonts with PostScript (CFF) outlines are not supported yet, nor
-    /// fonts whose licence (`OS/2` `fsType`) forbids embedding.
+    /// Fonts whose licence (`OS/2` `fsType`) forbids embedding are not
+    /// supported, nor variable fonts with PostScript outlines (`CFF2`).
     pub fn add_font(&mut self, data: &[u8], index: u32) -> Result<FontId> {
         let unsupported = |m: &str| Error::new(ErrorKind::Unsupported, m.to_owned());
         let Some(font) = Font::parse_member(data, index) else {
             return Err(match data.get(..4) {
-                Some(b"OTTO") => unsupported(
-                    "fonts with PostScript (CFF) outlines are not supported; use a TrueType font",
-                ),
                 Some(b"ttcf") if u32_at(data, 8).is_some_and(|n| index >= n) => {
                     bad("font index is past the end of the collection")
                 }
                 _ if data.get(..4) != Some(b"ttcf") && index != 0 => {
                     bad("font index must be 0 for a single font")
                 }
-                _ => unsupported("not a TrueType font, or its tables are damaged"),
+                _ => unsupported("not a TrueType or OpenType font, or its tables are damaged"),
             });
         };
         if let Some(fs) = font.table(b"OS/2").and_then(|t| u16_at(t, 8))
@@ -639,6 +647,9 @@ impl Document {
             if !has_unicode {
                 return Err(unsupported("the font has no Unicode character map"));
             }
+        }
+        if program(&font, &[0], "").is_none() {
+            return Err(unsupported("the font's glyphs can't be read"));
         }
         let name = postscript_name(&font);
         let (type0, cid, descriptor, file, to_unicode) = (
@@ -676,16 +687,21 @@ impl Document {
             .ok_or_else(|| Error::new(ErrorKind::Internal, "embedded font no longer parses"))?;
         let upm = font.units_per_em();
         let em = |v: f64| (v * 1000.0 / upm).round();
-        let program = font
-            .subset_renumbered(&e.order)
-            .ok_or_else(|| Error::new(ErrorKind::Internal, "font subsetting failed"))?;
         let base = format!("{}+{}", tag(&e.order), e.name);
+        let program = program(&font, &e.order, &base)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "font subsetting failed"))?;
+        // The program's own entry in its stream, its key in the descriptor,
+        // and the CIDFont's type.
+        let (entry, file_key, subtype) = if font.cff().is_some() {
+            let entry = ("Subtype", name("CIDFontType0C"));
+            (entry, "FontFile3", "CIDFontType0")
+        } else {
+            let entry = ("Length1", Object::Integer(program.len() as i64));
+            (entry, "FontFile2", "CIDFontType2")
+        };
 
         let file = Object::Stream(Box::new(Stream {
-            dict: Dict::of(vec![
-                ("Length1", Object::Integer(program.len() as i64)),
-                ("Filter", name("FlateDecode")),
-            ]),
+            dict: Dict::of(vec![entry, ("Filter", name("FlateDecode"))]),
             data: StreamData::Owned {
                 bytes: crate::flate::deflate_zlib(&program),
                 encoded: true,
@@ -717,7 +733,7 @@ impl Document {
             ("Descent", real(descent)),
             ("CapHeight", real(cap)),
             ("StemV", Object::Integer(80)),
-            ("FontFile2", Object::Ref(e.file)),
+            (file_key, Object::Ref(e.file)),
         ]);
 
         // /W: every CID, in one run.
@@ -741,16 +757,18 @@ impl Document {
             ("Ordering", string(b"Identity")),
             ("Supplement", Object::Integer(0)),
         ]);
-        let cid = Dict::of(vec![
+        let mut cid = Dict::of(vec![
             ("Type", name("Font")),
-            ("Subtype", name("CIDFontType2")),
+            ("Subtype", name(subtype)),
             ("BaseFont", name(&base)),
             ("CIDSystemInfo", Object::Dict(sys)),
             ("FontDescriptor", Object::Ref(e.descriptor)),
             ("DW", Object::Integer(1000)),
             ("W", Object::Array(w)),
-            ("CIDToGIDMap", name("Identity")),
         ]);
+        if font.cff().is_none() {
+            cid.insert(Name::from("CIDToGIDMap"), name("Identity"));
+        }
         let t0 = Dict::of(vec![
             ("Type", name("Font")),
             ("Subtype", name("Type0")),

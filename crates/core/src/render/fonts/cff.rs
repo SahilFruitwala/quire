@@ -6,6 +6,8 @@
 //! is drawn as its two curves. `endchar` with four arguments composes an
 //! accented glyph from StandardEncoding names, as `seac` did.
 
+mod subset;
+
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -74,8 +76,18 @@ fn index(b: &[u8], at: usize) -> Option<(Vec<Range<usize>>, usize)> {
 /// DICT operands by operator (`12 x` as `1200 + x`).
 fn dict(b: &[u8]) -> HashMap<u16, Vec<f64>> {
     let mut out = HashMap::new();
+    dict_entries(b, &mut |op, operands, _| {
+        out.insert(op, operands);
+    });
+    out
+}
+
+/// Calls `each` with a DICT's entries: the operator, its operands, and the
+/// bytes of both.
+fn dict_entries(b: &[u8], each: &mut dyn FnMut(u16, Vec<f64>, Range<usize>)) {
     let mut ops: Vec<f64> = Vec::new();
     let mut i = 0usize;
+    let mut start = 0usize;
     let at = |i: usize| b.get(i).map_or(0.0, |v| f64::from(*v));
     while let Some(&b0) = b.get(i) {
         match b0 {
@@ -86,8 +98,9 @@ fn dict(b: &[u8]) -> HashMap<u16, Vec<f64>> {
                 } else {
                     u16::from(b0)
                 };
-                out.insert(op, std::mem::take(&mut ops));
                 i = i.saturating_add(1);
+                each(op, std::mem::take(&mut ops), start..i);
+                start = i;
             }
             28 => {
                 ops.push(f64::from(i16::from_be_bytes([
@@ -138,7 +151,6 @@ fn dict(b: &[u8]) -> HashMap<u16, Vec<f64>> {
             _ => i = i.saturating_add(1),
         }
     }
-    out
 }
 
 fn first(d: &HashMap<u16, Vec<f64>>, op: u16) -> Option<f64> {
@@ -167,24 +179,21 @@ struct Private {
     nominal_width: f64,
 }
 
+/// Where a Font DICT (or a name-keyed font's Top DICT) has its Private DICT.
+fn private_range(d: &HashMap<u16, Vec<f64>>) -> Option<Range<usize>> {
+    let [size, off] = <[f64; 2]>::try_from(d.get(&18)?.as_slice()).ok()?;
+    let off = offset(off)?;
+    Some(off..off.checked_add(offset(size)?)?)
+}
+
 fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>) -> Private {
-    let Some([size, off]) = d
-        .get(&18)
-        .map(Vec::as_slice)
-        .and_then(|v| <[f64; 2]>::try_from(v).ok())
-    else {
-        return Private::default();
-    };
-    let (Some(size), Some(off)) = (offset(size), offset(off)) else {
-        return Private::default();
-    };
-    let Some(pd) = b.get(off..off.saturating_add(size)) else {
+    let Some((r, pd)) = private_range(d).and_then(|r| Some((r.clone(), b.get(r)?))) else {
         return Private::default();
     };
     let pd = dict(pd);
     let subrs = first(&pd, 19)
         .and_then(offset)
-        .and_then(|s| index(b, off.checked_add(s)?))
+        .and_then(|s| index(b, r.start.checked_add(s)?))
         .map(|(v, _)| v)
         .unwrap_or_default();
     Private {
@@ -198,6 +207,11 @@ fn private(b: &[u8], d: &HashMap<u16, Vec<f64>>) -> Private {
 #[derive(Debug, Clone)]
 pub(crate) struct Cff {
     data: Vec<u8>,
+    /// The Top DICT.
+    top: Range<usize>,
+    /// The Font DICTs: one per FDArray entry for a CID font, else the Top
+    /// DICT.
+    fonts: Vec<Range<usize>>,
     charstrings: Vec<Range<usize>>,
     gsubrs: Vec<Range<usize>>,
     /// One for a name-keyed font; one per FDArray entry for a CID font.
@@ -226,13 +240,14 @@ impl Cff {
         let (tops, after_tops) = index(b, after_names)?;
         let (strings, after_strings) = index(b, after_tops)?;
         let (gsubrs, _) = index(b, after_strings).unwrap_or((Vec::new(), 0));
-        let top = dict(b.get(tops.first()?.clone())?);
+        let top_range = tops.first()?.clone();
+        let top = dict(b.get(top_range.clone())?);
         let cs_off = first(&top, 17).and_then(offset)?;
         let (charstrings, _) = index(b, cs_off)?;
         let n = charstrings.len();
         let top_m = matrix(&top).unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
         let cid_keyed = top.contains_key(&1230);
-        let (privates, matrices, fd_select) = if cid_keyed {
+        let (fonts, privates, matrices, fd_select) = if cid_keyed {
             let fds = first(&top, 1236)
                 .and_then(offset)
                 .and_then(|o| index(b, o))
@@ -240,8 +255,8 @@ impl Cff {
                 .unwrap_or_default();
             let mut privates = Vec::new();
             let mut matrices = Vec::new();
-            for r in fds {
-                let fd = dict(b.get(r).unwrap_or_default());
+            for r in &fds {
+                let fd = dict(b.get(r.clone()).unwrap_or_default());
                 privates.push(private(b, &fd));
                 // A FontDICT's matrix applies before the top one.
                 let m = match matrix(&fd) {
@@ -254,9 +269,10 @@ impl Cff {
                 .and_then(offset)
                 .and_then(|o| fd_select(b, o, n))
                 .unwrap_or_default();
-            (privates, matrices, sel)
+            (fds, privates, matrices, sel)
         } else {
-            (vec![private(b, &top)], vec![top_m], Vec::new())
+            let fonts = vec![top_range.clone()];
+            (fonts, vec![private(b, &top)], vec![top_m], Vec::new())
         };
         let matrices = matrices
             .into_iter()
@@ -285,6 +301,8 @@ impl Cff {
         }
         Some(Cff {
             data: data.to_vec(),
+            top: top_range,
+            fonts,
             charstrings,
             gsubrs,
             privates,
@@ -321,6 +339,13 @@ impl Cff {
         !self.charset.is_empty()
     }
 
+    /// The index of glyph `gid`'s Font DICT.
+    fn fd(&self, gid: u16) -> usize {
+        self.fd_select
+            .get(usize::from(gid))
+            .map_or(0, |v| usize::from(*v))
+    }
+
     /// Glyph `gid` as a path in 1000-unit glyph space.
     pub(crate) fn outline(&self, gid: u16) -> Option<Path> {
         self.outline_and_advance(gid).map(|(p, _)| p)
@@ -334,10 +359,7 @@ impl Cff {
     /// Glyph `gid` as a path and its advance width (the charstring's
     /// width, else `defaultWidthX`), both in 1000-unit glyph space.
     pub(crate) fn outline_and_advance(&self, gid: u16) -> Option<(Path, Option<f64>)> {
-        let fd = self
-            .fd_select
-            .get(usize::from(gid))
-            .map_or(0, |v| usize::from(*v));
+        let fd = self.fd(gid);
         let m = self.matrices.get(fd).or(self.matrices.first())?;
         let mut path = Path::default();
         let mut run = Run::new(self, fd);
@@ -477,6 +499,10 @@ struct Run<'a> {
     /// The leading width operand, when the charstring has one.
     width_arg: Option<f64>,
     segs: Vec<Seg>,
+    /// The subroutines called: whether global, and the index.
+    called: Vec<(bool, usize)>,
+    /// Whether `endchar` put an accent on another glyph.
+    accented: bool,
     ops: usize,
     transient: [f64; 32],
 }
@@ -504,6 +530,8 @@ impl<'a> Run<'a> {
             seen_width: false,
             width_arg: None,
             segs: Vec::new(),
+            called: Vec::new(),
+            accented: false,
             ops: 0,
             transient: [0.0; 32],
         }
@@ -755,7 +783,9 @@ impl<'a> Run<'a> {
                         &self.cff.gsubrs
                     };
                     let idx = (n as i64).checked_add(bias(subrs.len()))?;
-                    let r = subrs.get(usize::try_from(idx).ok()?)?.clone();
+                    let idx = usize::try_from(idx).ok()?;
+                    let r = subrs.get(idx)?.clone();
+                    self.called.push((b0 == 29, idx));
                     let sub = self.cff.data.get(r)?.to_vec();
                     if self.exec(&sub, depth.saturating_add(1))? {
                         return Some(true);
@@ -815,6 +845,7 @@ impl<'a> Run<'a> {
         };
         let base = self.cff.gid_for_name(name(bchar)?)?;
         let accent = self.cff.gid_for_name(name(achar)?)?;
+        self.accented = true;
         let mut b = Run::new(self.cff, self.fd);
         b.glyph(base, depth.saturating_add(1))?;
         b.close();
@@ -1019,6 +1050,8 @@ mod tests {
         ];
         let cff = Cff {
             data: cs.clone(),
+            top: 0..0,
+            fonts: Vec::new(),
             charstrings: std::iter::once(0..cs.len()).collect(),
             gsubrs: Vec::new(),
             privates: vec![Private::default()],
