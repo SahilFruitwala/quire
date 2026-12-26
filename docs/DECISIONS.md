@@ -44,7 +44,7 @@ Product name "Quire". Unscoped `quire` is taken on both crates.io and npm, so: c
 - **Input:** `Document` owns the file bytes (`Arc<[u8]>`); streams reference them by `(offset, len)`. No lifetime parameters in the public types.
 - **Loading:** `open` parses only xref + trailer. Objects are parsed on first resolve and cached (`OnceCell`, `get(&self)`).
 - **Identity & edits:** objects keep their file `(num, gen)`. Edits and new objects live in an overlay that shadows the cache; new numbers start after trailer `/Size`. The overlay is the dirty set for a future incremental save (needed by v1 signing).
-- **Values:** owned `Object` enum — `Null, Bool, Integer(i64), Real(f64), Name(Box<[u8]>), String(bytes + hex flag), Array, Dict (ordered Vec of pairs), Stream, Ref(ObjId)`. Ordered dicts keep output deterministic.
+- **Values:** owned `Object` enum — `Null, Bool, Integer(i64), Real(f64), Name(Box<[u8]>), String(bytes + hex flag), Array, Dict (ordered Vec of pairs, indexed when long: D286), Stream, Ref(ObjId)`. Ordered dicts keep output deterministic.
 - **Streams:** raw (encoded) by default; `doc.decoded(&stream)` decodes on demand (on `Document`, since a stream holds only offsets into the source) with the D10 size cap, uncached. A bounded decode cache can be added behind `decoded()` later (redaction/text extraction) without API change. Writer copies raw bytes unless the stream is overridden.
 - **Resolver safety:** an in-progress set detects reference cycles (typed error; lenient mode falls back to `endstream` scan for `/Length`, or `Null` + warning); depth cap plus D10 limits bound the rest. Graph walkers keep their own visited sets.
 - **Threading:** single-threaded for now (`OnceCell`/`RefCell`), and **must stay parallelism-ready**: no global or static mutable state, every document fully independent, so later we can (a) swap to thread-safe types (`OnceLock`/`Mutex`) for native bindings, and (b) add an optional threaded WASM build or per-object parallel work (e.g. image recompression in compress) without redesign. Today, callers get parallelism by running several Web Workers, one document each (D9).
@@ -4016,6 +4016,26 @@ Decided 2026-12-26. Amends D122, which rejected them, and D273. Written from Ado
 - **Tests:** every glyph of three fonts keeps its outline and width, alone and with all the others; only the Font DICTs and subroutines used are kept; Font DICTs sharing subroutines; a font matrix split between the Top and Font DICTs; a collection member; repeated and out-of-range glyphs; the objects written; an accented glyph in a font of 2048 units to the em; shaped Arabic. Fixtures are cuts of Noto Sans JP and Noto Naskh Arabic (OFL-1.1) and a synthetic font, from `scripts/gen-text-fonts.py`, which also seed the fuzz targets.
 - **Not done:** subsetting CFF fonts a file already holds (D41).
 - **Size:** core WASM 2,701,379 → 2,709,548 bytes (+8,169) on 1.48.1, 17,773 under the limit.
+
+## D286 — Dictionaries with more than 64 entries are indexed
+Decided 2026-12-26. Amends D13.
+- **Problem:** a dictionary was a list of pairs, searched from the start for every lookup and for every entry the parser added. One with 40,000 entries (a 465 KB file) took 1.1 s to open and save in WASM, and growing with the square of the number. Reading the text of a page that uses each of 40,000 graphics states once took 2.2 s. A small file could stall a server.
+- **Change:** past 64 entries `Dict` also keeps a map from key to position. Order, "last value wins" and equality are as before. The list is still what is iterated and written, so output doesn't change.
+- **In `Dict`, not the parser:** checking for duplicate keys with a set while parsing would leave lookups quadratic.
+- **A `BTreeMap`:** keys are untrusted, and std's hasher has fixed keys on `wasm32-unknown-unknown`, so a file could be made whose keys collide.
+- **Short dictionaries** are still scanned, and `Dict` and `Object` are no larger. The index holds a second copy of each key.
+- **Still linear:** `remove`, once per call. The removals in the engine that were checked use short fixed lists of keys.
+- **Speed** (WASM, Node 24, MuPDF 1.28.6 as a black box):
+
+  | Case | Before | After | MuPDF |
+  |---|---|---|---|
+  | Open and save, 10,000 entries | 79 ms | 9 ms | 8 ms |
+  | Open and save, 40,000 entries | 1,136 ms | 41 ms | 20 ms |
+  | Text, 10,000 graphics states used | 132 ms | 8 ms | 12 ms |
+  | Text, 40,000 graphics states used | 2,218 ms | 35 ms | 41 ms |
+
+  On the 311 corpus files up to 3 MB, text, save and render take the same time within 1.2%, with identical output.
+- **Size:** core WASM 2,709,722 → 2,682,015 bytes (−27,707), 45,306 under the limit. Why it shrank wasn't looked into.
 
 ## D279 — Signatures are verified in a module of their own, and never called "valid"
 Decided 2026-12-25. The verifying half of D38. `quire_pdf::verify_signatures(bytes, &VerifyOptions)` (JS `verifySignatures` from `quire-pdf-codecs/signatures`, C `quire_verify_signatures_json`, Python `quire.verify_signatures`). Written from ISO 32000-2 12.8, RFC 5652, 5280, 5035, 3161, 4055, 8017, X.690 and ETSI EN 319 142-1; checked with pyHanko and MuPDF as black boxes.

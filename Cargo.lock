@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "quire-codecs-wasm"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "quire-ffi"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "getrandom",
  "quire-pdf",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "aes",
  "harfrust",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "quire-pdf-wasm"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "quire-shaping-wasm"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "quire-signatures-wasm"
-version = "1.50.0"
+version = "1.50.1"
 dependencies = [
  "quire-pdf",
  "wasm-bindgen",
