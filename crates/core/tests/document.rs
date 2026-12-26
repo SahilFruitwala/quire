@@ -731,3 +731,44 @@ fn object_running_into_the_next_is_an_error_in_strict_mode() {
     let err = doc.get(ObjId::new(3, 0)).unwrap_err();
     assert!(err.message().contains("runs into the next object"));
 }
+
+#[test]
+fn huge_dictionary_parses_and_resaves_in_order() {
+    let mut big = String::from("<<");
+    for i in 0..1000 {
+        big.push_str(&format!("/K{i} {i} "));
+    }
+    big.push_str("/K7 -1>>");
+    let doc = open(build(&[
+        b"<</Type /Catalog /Pages 2 0 R /Big 3 0 R>>",
+        PAGES,
+        big.as_bytes(),
+    ]));
+    let expected: Vec<(String, i64)> = (0..1000)
+        .map(|i| (format!("K{i}"), if i == 7 { -1 } else { i }))
+        .collect();
+    let entries = |doc: &Document| -> Vec<(String, i64)> {
+        let big = doc.get_key(doc.catalog().unwrap(), b"Big").unwrap();
+        let dict = big.as_dict().unwrap();
+        assert_eq!(dict.get(b"K999"), Some(&Object::Integer(999)));
+        dict.iter()
+            .map(|(k, v)| {
+                let key = String::from_utf8_lossy(k.as_bytes()).into_owned();
+                (key, v.as_integer().unwrap())
+            })
+            .collect()
+    };
+    let duplicates = |doc: &Document| {
+        doc.warnings()
+            .iter()
+            .filter(|w| w.code == WarningCode::DuplicateKey)
+            .count()
+    };
+    assert_eq!(entries(&doc), expected);
+    assert_eq!(duplicates(&doc), 1);
+
+    let out = doc.save(&quire_pdf::SaveOptions::default()).unwrap();
+    let saved = open(out);
+    assert_eq!(entries(&saved), expected);
+    assert_eq!(duplicates(&saved), 0);
+}
