@@ -46,8 +46,9 @@ thread_local! {
     static WEBP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// The codecs module's decoders, registered on the JS side
-// (`registerCodecs`) and called synchronously from here (D68).
+// The codecs module's decoders and the shaping module's shaper, registered
+// on the JS side (`registerCodecs`, `registerShaper`) and called
+// synchronously from here (D68, D273).
 #[wasm_bindgen(raw_module = "./codecs-hook.js")]
 extern "C" {
     /// The page as `[width u32 LE, height u32 LE, rows…]`, or undefined.
@@ -59,6 +60,9 @@ extern "C" {
     /// The image as [`JpxImage::to_bytes`] writes it, or undefined.
     #[wasm_bindgen(js_name = webpDecode)]
     fn js_webp(data: &[u8], max: f64) -> Option<Vec<u8>>;
+    /// The lines as [`quire_pdf::Shaper`] gives them, or undefined.
+    #[wasm_bindgen(js_name = shapeText)]
+    fn js_shape(font: &[u8], index: u32, text: &str, max: f64, size: f64) -> Option<Vec<u8>>;
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -79,9 +83,11 @@ pub fn set_webp_codec(on: bool) {
     WEBP.with(|j| j.set(on));
 }
 
-/// The codecs to open and render with: the registered module's, if any.
+/// The codecs to open and render with: the registered modules', if any.
+/// The shaper is looked for when text is written, so one registered later
+/// reaches documents already open.
 fn codecs() -> Codecs {
-    let mut c = Codecs::none();
+    let mut c = Codecs::none().with_shaper(js_shape);
     if WEBP.with(std::cell::Cell::get) {
         // `max` as f64: exact up to 2^53, far past any limit.
         #[allow(clippy::cast_precision_loss)]
@@ -2103,6 +2109,17 @@ impl RawPdf {
     pub fn page_count(&self) -> Result<u32, JsValue> {
         let n = self.doc.page_tree().map_err(js_err)?.pages.len();
         u32::try_from(n).map_err(|_| js_err(Error::new(ErrorKind::Internal, "page count overflow")))
+    }
+
+    /// `Document::take_missing_glyphs`, for `loadMissingFonts`. A kept glyph
+    /// isn't reported again: `clear` drops the render cache, so that the next
+    /// render says all it lacks.
+    #[wasm_bindgen(js_name = takeMissingGlyphs)]
+    pub fn take_missing_glyphs(&mut self, clear: bool) -> Vec<u32> {
+        if clear {
+            self.render.get_mut().clear();
+        }
+        self.doc.take_missing_glyphs()
     }
 
     /// Warnings as a JSON array string.

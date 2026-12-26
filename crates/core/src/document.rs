@@ -62,6 +62,12 @@ pub struct Document {
     limits: Limits,
     strict: bool,
     diag: RefCell<Diagnostics>,
+    /// The substitute fonts renders lacked, for a caller that loads fonts on
+    /// demand: each entry is `slot << 16 | (Unicode >> 6)`, the slot a font
+    /// that isn't embedded asks for and a block of 64 characters it wanted
+    /// there. Distinct, at most 1,024, until
+    /// [`Document::take_missing_glyphs`] empties it.
+    missing_glyphs: RefCell<Vec<u32>>,
     /// The xref's object numbers, ascending: number `slots[i]` lives in
     /// `cells[i]`. A sorted list and a binary search, not a map: no map
     /// code or collect sort in the WASM, and a cheaper lookup (D104).
@@ -406,6 +412,7 @@ impl Document {
             strict: opts.strict,
             limits: opts.limits.clone(),
             diag: RefCell::new(diag),
+            missing_glyphs: RefCell::default(),
             slots,
             dense_base,
             all_gen_zero,
@@ -485,6 +492,7 @@ impl Document {
                 opts.strict,
                 opts.limits.max_warnings_per_code,
             )),
+            missing_glyphs: RefCell::default(),
             strict: opts.strict,
             limits: opts.limits,
             slots: Vec::new(),
@@ -1056,6 +1064,28 @@ impl Document {
             // Notices never fail, even in strict mode.
             let _ = diag.warn(w);
         }
+    }
+
+    /// Add to [`Document::take_missing_glyphs`]' list.
+    pub(crate) fn want_glyph(&self, entry: u32) {
+        let mut v = self.missing_glyphs.borrow_mut();
+        // Bounded: the input chooses the characters.
+        if let Err(at) = v.binary_search(&entry)
+            && v.len() < 1024
+        {
+            v.insert(at, entry);
+        }
+    }
+
+    /// What renders since the last call lacked a substitute font for, and
+    /// forget it. Each entry is `slot << 16 | (Unicode >> 6)`: the position
+    /// in [`FontSlot::all`](crate::FontSlot::all) of the slot a font that
+    /// isn't embedded asks for, and the block of 64 characters of one it
+    /// showed that no face had, or that another slot's face stood in for.
+    /// A [`RenderCache`](crate::RenderCache) keeps glyphs, which aren't
+    /// reported again until it is cleared.
+    pub fn take_missing_glyphs(&self) -> Vec<u32> {
+        self.missing_glyphs.take()
     }
 
     /// Lenient mode recovers from everything except limits, unsupported
