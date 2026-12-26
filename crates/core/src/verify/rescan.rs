@@ -19,7 +19,7 @@ use crate::xref::XrefEntry;
 
 /// Headers and `trailer`s that may be half read at once.
 const MAX_PENDING: usize = 64;
-/// Bytes a reader may have to step over to find the last `%%EOF`.
+/// Bytes a reader may have to step over to find the last `startxref`.
 const MAX_TAIL: usize = 1000;
 
 /// What may be the start of a header or a trailer, by where it starts.
@@ -51,7 +51,8 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    /// `None` when there is too much to tell apart. White space and comments
+    /// `None` when there is too much to tell apart, or a header readers may
+    /// see different numbers in. White space and comments
     /// may separate the parts of a header, and a header may be in a comment,
     /// so what a comment interrupts is kept apart until its line ends.
     pub(super) fn new(data: &[u8], max: u64) -> Option<Scan> {
@@ -62,13 +63,26 @@ impl Scan {
         };
         let max = usize::try_from(max).unwrap_or(usize::MAX);
         let (mut open, mut commented) = (Vec::new(), Vec::new());
+        // The last number written with a sign, a point or an exponent. Some
+        // take `4.0 +0 obj` for a header, of a number others don't see.
+        let mut odd = None;
         let mut at = 0usize;
         while let Some((&b, rest)) = data.get(at..).and_then(<[u8]>::split_first) {
             let mut len = 1usize;
             let word = |w: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(w));
-            if b.is_ascii_digit() {
-                len = len.saturating_add(rest.iter().take_while(|b| b.is_ascii_digit()).count());
-                let value = data.iter().skip(at).take(len).fold(0u32, |n, d| {
+            if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+                let part = |b: &&u8| b.is_ascii_digit() || b"+-.eE".contains(b);
+                len = len.saturating_add(rest.iter().take_while(part).count());
+                let number = data.iter().skip(at).take(len);
+                if !number.clone().all(u8::is_ascii_digit) {
+                    odd = Some(at);
+                    // Some skip a line end between a sign and its number.
+                    if !number.clone().any(u8::is_ascii_digit) {
+                        at = at.saturating_add(len);
+                        continue;
+                    }
+                }
+                let value = number.fold(0u32, |n, d| {
                     n.saturating_mul(10)
                         .saturating_add(u32::from(d.saturating_sub(b'0')))
                 });
@@ -93,6 +107,9 @@ impl Scan {
                 // Whatever follows: Poppler takes `obj1` as well.
                 for p in open.drain(..) {
                     if let Pending::Generation(from, num, generation) = p {
+                        if odd >= Some(from) {
+                            return None;
+                        }
                         let plain = if plain_header(data, from) { PLAIN } else { 0 };
                         let generation = u64::from(generation).min(PLAIN - 1);
                         let start = (from as u64) << LOW_BITS | plain | generation;
@@ -149,17 +166,16 @@ impl Scan {
     }
 }
 
-/// Readers look for `%%EOF` near the end of the file.
+/// Readers look for `startxref` and `%%EOF` near the end of the file.
 fn ends_well(data: &[u8]) -> bool {
-    let eof = b"%%EOF";
-    let Some(at) = data.windows(eof.len()).rposition(|w| w == eof) else {
+    let last = |word: &[u8]| data.windows(word.len()).rposition(|w| w == word);
+    let (Some(start), Some(eof)) = (last(b"startxref"), last(b"%%EOF")) else {
         return false;
     };
     let mut lex = Lexer::new(data);
-    lex.set_pos(at.saturating_add(eof.len()));
-    let tail = data.len().saturating_sub(lex.pos());
+    lex.set_pos(eof.saturating_add(5));
     lex.skip_whitespace();
-    tail <= MAX_TAIL && lex.pos() == data.len()
+    data.len().saturating_sub(start) <= MAX_TAIL && start < eof && lex.pos() == data.len()
 }
 
 /// Whether an object stream's header is the plain list every reader takes

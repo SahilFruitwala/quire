@@ -3368,6 +3368,9 @@ fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
     ] {
         row(to, swap(from, to), ChangeKind::Unknown);
     }
+    // Too far from the end for some to find.
+    let far = format!("{}%%EOF", "\n".repeat(1000));
+    row("far", swap("\n%%EOF", &far), ChangeKind::Unknown);
     for (from, to) in [
         (format!("/Prev {prev}"), format!("/Prev {}", prev - 1)),
         (format!("/Prev {prev}"), format!("/Prev {}", prev + 1)),
@@ -3575,6 +3578,13 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
     for (body, kind) in [
         ("(4)", ChangeKind::None),
         ("(4 0 obj)", ChangeKind::Unknown),
+        ("(4 +0 obj)", ChangeKind::Unknown),
+        ("(4.0 0 obj)", ChangeKind::Unknown),
+        ("(4 0.0 obj)", ChangeKind::Unknown),
+        ("(4 0e0 obj)", ChangeKind::Unknown),
+        ("(4 -\n0 obj)", ChangeKind::Unknown),
+        ("(4.0 -1 5 obj)", ChangeKind::Unknown),
+        ("(-1 0 rg 1.5 0 0)", ChangeKind::None),
         ("% 4 0 obj\nnull", ChangeKind::Unknown),
         (second, ChangeKind::Unknown),
     ] {
