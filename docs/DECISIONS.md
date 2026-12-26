@@ -4165,6 +4165,16 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
 
+## D300 — Filter entries may be references, and a gray profile's curve can give L*
+Decided 2026-12-26. Found by comparing tier C with MuPDF, PDFium and Poppler as black boxes.
+- **Filter entries:** `/DecodeParms 3028 0 R` was taken as no parameters, so the predictor wasn't undone. The data came out as noise with no warning, and a lossy save wrote that noise as the new image. Any value may be a reference (ISO 32000-1 §7.3.10), and `/Filter`, `/DecodeParms`, their array elements and the values in a parameter dictionary are now resolved in `Document::decode_checked`, which decodes every stream the document reads.
+  - A dictionary with no reference there, which is nearly every one, isn't copied. Otherwise only what decoding reads is: names, and the five integer parameters. So many references to one large object don't multiply it. A parameter added to `filters.rs` has to be added there too.
+  - While a file is still arriving (D292), parameters that haven't arrived fail the decode instead of reading as null.
+  - *Not done:* cross-reference streams, whose entries can't be references, object streams read while a damaged file is rebuilt, and the filters ahead of an image codec in redaction, which refuses an image it can't decode.
+- **Gray profiles:** `kTRC` gives the achromatic channel of the connection space. That is luminance where the space is XYZ, but L* where it is L*a*b*. It was always taken as luminance (D71), so scans with such a profile were far too light: sample 16 was drawn as 71.
+- **Tier C** (first three pages of each file at 0.5×, before against after): 7 of 2,288 renders changed. They are the pages of 0000788.pdf (the profile), and page 1 of 0000339.pdf (a logo) and of 0000303, 0000310 and 0000430.pdf (a small image that was missing). All are closer to Poppler's.
+- **Size:** core WASM is 2,723,554 bytes, 3,767 under the limit.
+
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.
 - **Problem:** an edit couldn't be taken back. A caller had to keep the file's bytes from before it and open them again, losing its handles.
