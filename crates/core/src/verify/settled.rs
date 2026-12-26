@@ -26,6 +26,15 @@ pub(super) fn searched_for_a_bracket(diag: &Diagnostics) -> bool {
     diag.counts().contains_key(&WarningCode::UnterminatedString)
 }
 
+/// Past the white space and comments at `at`, where a parser at `at` has
+/// looked for what comes next.
+pub(super) fn looked_ahead(data: &[u8], at: usize) -> usize {
+    let mut lex = Lexer::new(data);
+    lex.set_pos(at);
+    lex.skip_whitespace();
+    lex.pos()
+}
+
 /// How much of a parsed stream's data the parser stepped over because
 /// `/Length` was right. Otherwise it searched all of it for `endstream`.
 pub(super) fn stepped_over(doc: &Document, stream: &Stream) -> usize {

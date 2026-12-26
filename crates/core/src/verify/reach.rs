@@ -70,3 +70,18 @@ pub(super) fn reaching(
     out.retain(|num| !ends.contains(num));
     out
 }
+
+/// Whether a name in `obj` holds a NUL, where some readers end it.
+pub(super) fn has_nul(obj: &Object) -> bool {
+    let dict = |d: &Dict| {
+        d.iter()
+            .any(|(key, value)| key.as_bytes().contains(&0) || has_nul(value))
+    };
+    match obj {
+        Object::Name(n) => n.as_bytes().contains(&0),
+        Object::Array(items) => items.iter().any(has_nul),
+        Object::Dict(d) => dict(d),
+        Object::Stream(s) => dict(&s.dict),
+        _ => false,
+    }
+}

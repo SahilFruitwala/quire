@@ -2106,8 +2106,7 @@ fn an_unmoved_object_that_reads_differently_is_noticed() {
     let pdf = signed(&format!("{:06}", draft.len() - data), &[]);
     assert_eq!(pdf.len(), draft.len());
     assert_intact(&one(&pdf));
-    assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::None);
-    // What ends it there is in no listed object, so scanners may differ.
+    assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::Unknown);
     let longer = [&pdf[..], b"\nendstream\n"].concat();
     assert_eq!(after(&note(&longer)), ChangeKind::Unknown);
 }
@@ -3359,6 +3358,10 @@ fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
         ("/Size 500", "/Size 500 /Size 500"),
         ("/Root 1 0 R", "/Root 1 0 R /Root 1 0 R"),
         ("/Root 1 0 R", ""),
+        ("xref\n150 1\n", "xref 150 1\n"),
+        ("xref\n150 1\n", "xref\n150\t1\n"),
+        ("xref\n150 1\n", "xref\n150  1\n"),
+        ("xref\n150 1\n", "xref\n150 1 "),
         ("startxref\n", "startxref\x00"),
         ("startxref\n", "startxref\x0c"),
         ("startxref\n", "startxref "),
@@ -3616,6 +3619,20 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
     assert_eq!(after(&gone), ChangeKind::None);
     assert_eq!(spaced(&gone), ChangeKind::Unknown);
 
+    // A listed object in stream data, where some don't look.
+    let inner = stream("\n151 0 obj\nnull\nendobj");
+    let inside = based(&[
+        (150, "[151 0 R]"),
+        (151, "null"),
+        (152, std::str::from_utf8(&inner).unwrap()),
+    ]);
+    let entry = |at: Option<usize>| format!("{:010} 00000 n", at.unwrap());
+    let whole = entry(find(&inside, b"\n151 0 obj").map(|at| at + 1));
+    let last = inside.windows(9).rposition(|w| w == b"151 0 obj");
+    let inside = quire_sign(&replace(&inside, whole.as_bytes(), entry(last).as_bytes()));
+    assert_eq!(after(&inside), ChangeKind::None);
+    assert_eq!(spaced(&inside), ChangeKind::Unknown);
+
     // Signed at the length it says, the section after it not the last one.
     let length = signed(&[(150, "<< /Linearized 1 /L 10000 >>")]).len();
     let body = format!("<< /Linearized 1 /L {length:<5} >>");
@@ -3706,6 +3723,12 @@ fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
         ("<< /Linearized 1 /L 99999 >>".into(), ChangeKind::Unknown),
         ("<< /Linearized 1 /L 99.0 >>".into(), ChangeKind::Unknown),
         ("<< /Linearized 1 >>".into(), ChangeKind::Unknown),
+        // Names end at a NUL for some.
+        ("<< /Linearized#00 1 /L 99 >>".into(), ChangeKind::Unknown),
+        ("[<< /A /B#00 >>]".into(), ChangeKind::Unknown),
+        // Open brackets, which hide what follows from some.
+        ("null\nendobj\n(\n".into(), ChangeKind::Unknown),
+        ("null\nendobj\n<< /A (\n".into(), ChangeKind::Unknown),
         ("(trailer << /Encrypt 9 0 R >>)".into(), ChangeKind::Unknown),
     ] {
         let pdf = signed(&[(150, &body)]);
@@ -3724,7 +3747,9 @@ fn ends_that_are_missing_are_searched_for_a_bounded_number_of_times() {
     // Strings with no end, each looked for to the end of the file.
     let open = "151 0 obj[1(\nendobj\n".repeat(10_000) + &"a".repeat(700_000);
     let open = signed(&[(150, std::str::from_utf8(&stream(&open)).unwrap())]);
-    for pdf in [hidden, open, signed(&listed)] {
+    // Comments, read again from every object in them.
+    let line = signed(&[(150, &format!("({})", "151 0 obj[]%".repeat(80_000)))]);
+    for pdf in [hidden, open, line, signed(&listed)] {
         assert_eq!(after(&[&pdf[..], b"\n"].concat()), ChangeKind::Unknown);
     }
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());

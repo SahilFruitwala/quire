@@ -17,6 +17,7 @@ mod pubkey;
 mod reach;
 mod rescan;
 mod settled;
+mod walk;
 mod x509;
 
 use std::collections::{BTreeMap, BTreeSet};

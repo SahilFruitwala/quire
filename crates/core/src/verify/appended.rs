@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::reach::refs;
+use super::settled::looked_ahead;
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
 use crate::filters;
@@ -259,12 +260,12 @@ impl Plain<'_> {
 fn table(p: &mut Plain<'_>) -> Option<Vec<(u64, u64)>> {
     let mut ranges = Vec::new();
     p.word(b"xref")?;
-    p.space()?;
+    p.line_end()?;
     while !p.rest().starts_with(b"trailer") {
         let first = p.number()?;
-        p.space()?;
+        p.word(b" ")?;
         let count = p.number()?;
-        p.space()?;
+        p.line_end()?;
         // PDF.js takes a subsection that starts at 1 with a free entry to
         // start at 0.
         // Object 0 is free, and some give up on a table that says otherwise.
@@ -527,7 +528,7 @@ fn direct(new: &Document, id: ObjId, offset: usize, limits: &Limits) -> Option<u
         let mut length = |r: ObjId| new.get(r).ok().and_then(Object::as_integer);
         let mut parser = Parser::new(new.data(), limits, &mut diag);
         let parsed = parser.parse_indirect(at, &mut length);
-        let size = parser.pos().saturating_sub(at);
+        let size = looked_ahead(new.data(), parser.pos()).saturating_sub(at);
         parsed.map(|p| (p, size, diag))
     };
     // As the reader does for junk before `%PDF-`.

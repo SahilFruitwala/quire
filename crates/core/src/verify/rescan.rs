@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::appended::{Appended, entry_added, plain_header};
-use super::{appended, charge, reach, settled};
+use super::{appended, charge, reach, settled, walk};
 use crate::document::Document;
 use crate::error::{Diagnostics, Result, WarningCode};
 use crate::lexer::{Lexer, is_whitespace};
@@ -270,6 +270,71 @@ fn usable(dict: &Dict, rows: &[u8], len: usize) -> bool {
         })
 }
 
+/// Whether the shortcuts of a linearized file (ISO 32000-2 Annex F) lead to
+/// the pages the page tree has: `/N` pages, the first one `/O`, the others
+/// counted from object 1 by how many objects the hint table gives each.
+fn linearized_alike(doc: &Document, dict: &Dict, budget: &mut u64) -> Result<bool> {
+    let number = |key: &[u8]| dict.get(key).and_then(Object::as_integer);
+    let pages = doc.page_tree()?;
+    let count = i64::try_from(pages.pages.len()).ok();
+    let mut ids = pages.pages.iter().map(|p| p.id);
+    let Some(first) = ids.next() else {
+        return Ok(false);
+    };
+    if !charge(budget, pages.pages.len())
+        || number(b"N") != count
+        || number(b"O") != Some(i64::from(first.num))
+        || !matches!(dict.get(b"P"), None | Some(Object::Integer(0)))
+    {
+        return Ok(false);
+    }
+    let hint = match dict.get(b"H") {
+        Some(Object::Array(at)) => at.first().and_then(Object::as_integer),
+        _ => None,
+    };
+    let Some(hint) = hint.and_then(|at| usize::try_from(at).ok()) else {
+        return Ok(false);
+    };
+    let mut diag = Diagnostics::new(false, 1);
+    let mut length = |r: ObjId| doc.get(r).ok().and_then(Object::as_integer);
+    let found = Parser::new(doc.data(), doc.limits(), &mut diag).parse_indirect(hint, &mut length);
+    let Ok((id, stream)) = found else {
+        return Ok(false);
+    };
+    let Object::Stream(stream) = doc.decrypted(id, stream) else {
+        return Ok(false);
+    };
+    let Some(table) = unpacked(doc, &stream, budget)? else {
+        return Ok(false);
+    };
+    // The least number of objects a page has, and the bits of what each has
+    // more, which follow a header of 36 bytes.
+    let Some(&[a, b, c, d, _, _, _, _, e, f]) = table.first_chunk::<10>() else {
+        return Ok(false);
+    };
+    let least = u64::from(u32::from_be_bytes([a, b, c, d]));
+    let width = u16::from_be_bytes([e, f]);
+    if width > 32 {
+        return Ok(false);
+    }
+    let bits = table.iter().skip(36);
+    let mut bits = bits.flat_map(|b| (0..8).rev().map(move |i| u64::from(b >> i & 1)));
+    let mut objects = || {
+        let mut more = 0u64;
+        for _ in 0..width {
+            more = more << 1 | bits.next()?;
+        }
+        least.checked_add(more)
+    };
+    objects();
+    let mut num = 1u64;
+    Ok(ids.all(|id| {
+        let same = u64::from(id.num) == num;
+        num = objects().map_or(u64::MAX, |n| num.saturating_add(n));
+        same
+    }))
+}
+
 /// Whether the trailers, catalogs and object streams a scan finds in the
 /// signed bytes, listed or not, name what the table does for the numbers in
 /// `referred`.
@@ -298,7 +363,9 @@ fn signed_containers(
         let found = parser.parse_object();
         read = read.saturating_add(parser.pos().saturating_sub(at));
         if read > data.len().saturating_mul(2)
-            || !found.is_ok_and(|o| o.as_dict().is_some_and(|d| !other_trailer(d)))
+            || !found.is_ok_and(|o| {
+                !reach::has_nul(&o) && o.as_dict().is_some_and(|d| !other_trailer(d))
+            })
         {
             return Ok(false);
         }
@@ -313,7 +380,7 @@ fn signed_containers(
         let mut parser = Parser::new(data, new.limits(), &mut diag);
         let found = parser.parse_indirect(at, &mut length);
         let after = parser.pos();
-        let mut size = after.saturating_sub(at);
+        let mut size = settled::looked_ahead(data, after).saturating_sub(at);
         if let Ok((_, Object::Stream(s))) = &found
             && !(is_type(&s.dict, b"XRef") || holds_objects(&s.dict))
         {
@@ -327,6 +394,9 @@ fn signed_containers(
         let Ok((id, obj)) = found else {
             return Ok(false);
         };
+        if reach::has_nul(&obj) {
+            return Ok(false);
+        }
         let Some(dict) = obj.as_dict() else { continue };
         // Given the length of the whole file, readers start from the section
         // after such a dictionary, not the last one.
@@ -338,7 +408,10 @@ fn signed_containers(
             };
             let first = Some(appended::gap(data, after));
             let same = stated < whole
-                || (whole == end && stated == end && appended::last_section(old.data()) == first);
+                || (whole == end
+                    && stated == end
+                    && appended::last_section(old.data()) == first
+                    && linearized_alike(old, dict, budget)?);
             if !same || !diag.counts().is_empty() {
                 return Ok(false);
             }
@@ -449,7 +522,11 @@ pub(super) fn same_objects(
         refer(value);
     }
     for id in old.object_ids() {
-        refer(old.get(id)?);
+        let object = old.get(id)?;
+        if reach::has_nul(object) {
+            return Ok(false);
+        }
+        refer(object);
     }
     let shift = new.xref().header_offset;
     // Some writers point at the line end before an object. Appended entries
@@ -526,8 +603,12 @@ pub(super) fn same_objects(
         let mut tail = tail.take_while(|h| h.0 >= end);
         tail.all(|h| h.1 == u64::from(generation))
     };
+    let Some(walked) = walk::objects(old) else {
+        return Ok(false);
+    };
     // Whether every scanner finds the listed object `num`: the last header,
-    // and the last plain one if there is one, are where the table says. Kept
+    // and the last plain one if there is one, are where the table says, and
+    // the first is in sight of those that skip strings and streams. Kept
     // by number: many objects share a stream, and a number many headers.
     let found = |num: u32| {
         // Loading an object that isn't there sets a rebuild off.
@@ -538,7 +619,10 @@ pub(super) fn same_objects(
             return false;
         };
         let plain = scan.of(num).rfind(|h| h.2).unwrap_or(last);
-        u64::from(generation) == last.1
+        // Some take the highest generation, wherever it is.
+        scan.of(num).all(|h| h.1 <= u64::from(generation))
+            && u64::from(generation) == last.1
+            && (last.0 >= end || walked.contains(&last.0))
             && listed_at(num, offset, last.0)
             && listed_at(num, offset, plain.0)
             && appended_generation(num, generation)
@@ -564,4 +648,38 @@ pub(super) fn same_objects(
                 && sections.iter().any(|s| s.trailer.is_none() && s.at == at)
         }),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::OpenOptions;
+    use crate::object::Name;
+
+    /// The shortcuts of a linearized file have to lead to its own pages.
+    #[test]
+    fn linearization_that_leads_elsewhere() {
+        let pdf = include_bytes!("../../../../tests/corpus/generated/linearized.pdf");
+        let alike = |pdf: &[u8], key: &str, value: i64| {
+            let doc = Document::open(pdf.to_vec(), OpenOptions::default()).unwrap();
+            let mut diag = Diagnostics::new(false, 1);
+            let mut parser = Parser::new(pdf, doc.limits(), &mut diag);
+            let at = pdf.windows(5).position(|w| w == b"6 0 o").unwrap();
+            let (_, obj) = parser.parse_indirect(at, &mut |_| None).unwrap();
+            let mut dict = obj.as_dict().unwrap().clone();
+            dict.insert(Name::from(key), Object::Integer(value));
+            linearized_alike(&doc, &dict, &mut 1000).unwrap()
+        };
+        assert!(alike(pdf, "N", 3));
+        for (key, value) in [("N", 2), ("O", 10), ("P", 1), ("H", 570)] {
+            assert!(!alike(pdf, key, value), "/{key} {value}");
+        }
+        // The least number of objects a page has.
+        let mut other = pdf.to_vec();
+        let table = other.windows(7).rposition(|w| w == b"stream\n");
+        let hint = other[570..].windows(7).position(|w| w == b"stream\n");
+        assert!(table > hint);
+        other[570 + hint.unwrap() + 7 + 3] += 1;
+        assert!(!alike(&other, "N", 3));
+    }
 }
