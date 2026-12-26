@@ -397,7 +397,7 @@ const { width, height, format, orientation } = imageInfo(bytes);   // JPEG, PNG,
 // A standard font: nothing embedded, Western European (WinAnsi) characters only.
 pdf.drawText(0, "Approved", [40, 30, 300, 60], { font: "Helvetica-Bold", size: 18, color: [0, 0.5, 0] });
 
-// Any TrueType font: embedded, with only the glyphs you draw.
+// Any TrueType or OpenType font (.ttf, .otf): embedded, with only the glyphs you draw.
 const noto = pdf.addFont(await readFile("NotoSansJP-Regular.ttf"));   // .ttc: { index: n }
 const r = pdf.drawText(0, "請求書 — Invoice №42\nThank you!", [40, 80, 300, 160], {
   font: noto,
@@ -449,7 +449,7 @@ Quire's own text extraction and search give shaped text back as written, with th
 
 Other readers may split or reorder Arabic and Hebrew words, as they do for PDFs printed from Chrome (measured with Noto Naskh Arabic, Noto Sans Arabic, Noto Nastaliq Urdu and Noto Sans Hebrew in pdf.js, Poppler and MuPDF). Hindi and Thai came out exact in all of them.
 
-Limits: TrueType outlines only, so fonts with PostScript (CFF) outlines, often `.otf`, are rejected, as are fonts whose licence forbids embedding. Latin, Greek, Cyrillic and CJK text has one glyph per character, with no kerning or ligatures. The standard fonts, form fields and FreeText annotations are not shaped, and there is no vertical text.
+Limits: fonts whose licence forbids embedding are rejected, as are variable fonts with PostScript outlines (`CFF2`). Latin, Greek, Cyrillic and CJK text has one glyph per character, with no kerning or ligatures. The standard fonts, form fields and FreeText annotations are not shaped, and there is no vertical text.
 
 ### Draw
 
@@ -1068,6 +1068,8 @@ catch (e) {
 ```
 
 Quire repairs damaged files where it can and reports what it fixed in `pdf.warnings` (`{ code, msg, objId?, offset? }`), capped per code. `Pdf.open(bytes, { strict: true })` turns warnings into errors.
+
+If a file showed damage as it was read, a full save also writes each damaged page content stream as a valid one holding what can be read of it (D275). When nothing else in the file showed damage, damaged content is copied as it is. So are damaged images and fonts. An `incremental` save keeps the original bytes.
 
 **Limits protect against hostile input.** Override them for trusted large files:
 

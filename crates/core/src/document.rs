@@ -1033,7 +1033,18 @@ impl Document {
 
     // ---- internals -------------------------------------------------------
 
-    fn local_diag(&self) -> Diagnostics {
+    /// The document's warnings, for save (D275).
+    pub(crate) fn diag(&self) -> &RefCell<Diagnostics> {
+        &self.diag
+    }
+
+    /// A save of this document, given pages of `src`, mends what a save of
+    /// `src` would (D275).
+    pub(crate) fn inherit_damage(&mut self, src: &Document) {
+        self.diag.get_mut().damaged |= src.diag.try_borrow().is_ok_and(|d| d.damaged);
+    }
+
+    pub(crate) fn local_diag(&self) -> Diagnostics {
         Diagnostics::new(self.strict, self.limits.max_warnings_per_code)
     }
 

@@ -24,7 +24,7 @@ mod blend;
 pub(crate) mod colour;
 mod draw;
 mod encode;
-mod fonts;
+pub(crate) mod fonts;
 pub(crate) mod function;
 mod gamut;
 pub(crate) mod icc;

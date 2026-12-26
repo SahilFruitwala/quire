@@ -1283,7 +1283,7 @@ impl RawPdf {
         Ok(())
     }
 
-    /// Embed TrueType font `data` (collection member `index`) for
+    /// Embed TrueType or OpenType font `data` (collection member `index`) for
     /// `drawText` (#138); returns its handle.
     #[wasm_bindgen(js_name = addFont)]
     pub fn add_font(&mut self, data: &[u8], index: u32) -> Result<u32, JsValue> {
