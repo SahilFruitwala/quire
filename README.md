@@ -37,6 +37,7 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 | `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
 | Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |
 | `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
+| `quire` | The command line | build from source | [README](crates/cli/README.md) |
 | `libquire` | C and anything with a C FFI | build from source | [README](crates/ffi/README.md) |
 
 How it compares with MuPDF, measured: <https://quire.simplystupidapps.com/>
@@ -89,6 +90,7 @@ In browsers, call `await init()` once first; see the [guide](docs/GUIDE.md#setup
 | `crates/core` | `quire-pdf`, the engine |
 | `crates/wasm` | `quire-pdf-wasm`, the npm binding (`@sahil_fruitwala/quire-pdf`); `js/` holds the hand-written entries |
 | `crates/ffi` | `quire-ffi`, the C ABI (`libquire`, `include/quire.h`; D148) |
+| `crates/cli` | `quire-cli`, the `quire` command-line tool (D295) |
 | `python` | the `quire` Python package over the C ABI (D149) |
 | `fonts` | optional substitute-font packages for rendering (`@sahil_fruitwala/quire-pdf-fonts`, `-cjk`; D66) |
 | `fuzz` | `cargo fuzz` targets (nightly, outside the workspace) |
@@ -113,6 +115,16 @@ registerFont("mono", await readFile("/usr/share/fonts/…/cour.ttf"));
 ```
 
 Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `symbol`, `dingbats`, `cjk-japanese`, `cjk-korean`, `cjk-simplified`, `cjk-traditional`. Several fonts in one slot are tried in the order registered.
+
+## Command line
+
+`crates/cli` builds `quire`, a command-line tool over the engine (D295): `info`, `text`, `search`, `render`, `merge`, `extract`, `split`, `delete`, `rotate`, `compress`, `encrypt`, `decrypt`, `redact`, `verify`, `fields`, `fill`, `from-images` and `repair`. See its [README](crates/cli/README.md).
+
+```sh
+cargo install --git https://github.com/SahilFruitwala/quire quire-cli
+quire merge a.pdf b.pdf:1-3 -o out.pdf
+quire redact in.pdf --text "Ada Lovelace" -o out.pdf
+```
 
 ## C
 

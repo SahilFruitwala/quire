@@ -24,7 +24,7 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 Three more optional packages hold data: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
 
-Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md).
+Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md), or the [command-line tool](../crates/cli/README.md).
 
 ## Setup: Node and browsers
 

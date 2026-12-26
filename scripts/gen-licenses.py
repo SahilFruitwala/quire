@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate THIRD_PARTY_LICENSES: the full licence text of every crate compiled
 into a shipped artefact (WASM core, codecs, shaping and signatures modules, C library /
-Python wheel).
+Python wheel, command-line tool).
 
 Proc-macros and build-only crates are excluded (`no-proc-macro`, `normal` edges
 only). Run from the repo root after `cargo fetch`; `--check` fails if the file
@@ -19,6 +19,9 @@ TARGETS = [
     ("quire-ffi", "x86_64-unknown-linux-gnu"),
     ("quire-ffi", "aarch64-apple-darwin"),
     ("quire-ffi", "x86_64-pc-windows-msvc"),
+    ("quire-cli", "x86_64-unknown-linux-gnu"),
+    ("quire-cli", "aarch64-apple-darwin"),
+    ("quire-cli", "x86_64-pc-windows-msvc"),
 ]
 
 def sh(*a):
