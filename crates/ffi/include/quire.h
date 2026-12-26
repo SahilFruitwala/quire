@@ -578,6 +578,38 @@ typedef struct QuireAttachOptions {
   const char *relationship;
 } QuireAttachOptions;
 
+// Options for `quire_drawing_barcode` and `quire_barcode_json`. Fill with
+// `quire_barcode_options_init`, then set fields.
+typedef struct QuireBarcodeOptions {
+  // `sizeof(QuireBarcodeOptions)`, set by `quire_barcode_options_init`.
+  size_t struct_size;
+  // Error correction, for qrcode, aztec and pdf417 only: 0 low, 1 medium,
+  // 2 quartile, 3 high, or -1 for the default (medium). Default -1.
+  int32_t correction;
+  // Blank margin in modules, 0–100 (linear kinds: left and right only),
+  // or -1 for what the symbology recommends. Default -1.
+  int32_t quiet_zone;
+} QuireBarcodeOptions;
+
+// Options for `quire_page_barcodes_json` and `quire_read_barcodes_json`.
+// Fill with `quire_barcode_read_options_init`, then set fields.
+typedef struct QuireBarcodeReadOptions {
+  // `sizeof(QuireBarcodeReadOptions)`, set by
+  // `quire_barcode_read_options_init`.
+  size_t struct_size;
+  // Resolution `quire_page_barcodes_json` renders at, 36–600.
+  // `quire_read_barcodes_json` doesn't use it, but it must be in range.
+  // Default 200.
+  double dpi;
+  // `kind_count` kind names to look for; NULL and 0 (the default) for
+  // every kind. An EAN-13 number starting with 0 is reported as upca when
+  // both are looked for.
+  const char *const *kinds;
+  size_t kind_count;
+  // Most barcodes returned. Default 256.
+  size_t max;
+} QuireBarcodeReadOptions;
+
 // Options for `quire_extract_image`. Fill with
 // `quire_extract_image_options_init`, then set fields.
 typedef struct QuireExtractImageOptions {
@@ -1399,6 +1431,85 @@ enum QuireStatus quire_add_attachment(struct QuireDoc *doc,
 // # Safety
 // `doc` is a live handle; `name` is a NUL-terminated string.
 enum QuireStatus quire_remove_attachment(struct QuireDoc *doc, const char *name);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_barcode_options_init(struct QuireBarcodeOptions *opts);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_barcode_read_options_init(struct QuireBarcodeReadOptions *opts);
+
+// Add a barcode of `kind` holding `text` (UTF-8) to `drawing`, as black
+// bars in `rect` (`[x0, y0, x1, y1]`). 2D kinds keep square modules and are
+// centred in it; linear kinds fill it. No background is painted, so put it
+// on a light part of the page. `opts` may be NULL for the defaults. A
+// failed call adds nothing.
+//
+// Text the kind can't hold is `QUIRE_STATUS_INVALID_ARGUMENT`; a kind that
+// can only be read (databar, databarexpanded, maxicode, microqrcode,
+// rmqrcode) is `QUIRE_STATUS_UNSUPPORTED`.
+//
+// # Safety
+// `drawing` is a live `QuireDrawing` handle; `kind` and `text` are
+// NUL-terminated strings; `rect` is valid for 4 doubles; `opts` is NULL or
+// filled by `quire_barcode_options_init`.
+enum QuireStatus quire_drawing_barcode(struct QuireDrawing *drawing,
+                                       const char *kind,
+                                       const char *text,
+                                       const double (*rect)[4],
+                                       const struct QuireBarcodeOptions *opts);
+
+// The modules of a barcode of `kind` holding `text`, to draw it yourself, as
+// UTF-8 JSON: `{"kind", "text", "width", "height", "modules"}`. `modules` is
+// `width` × `height` characters, row by row, `1` for dark and `0` for light,
+// quiet zone included; `height` is 1 for linear kinds. `text` is as encoded,
+// with any check digit or start and stop letters added. `opts` and the
+// errors are as for `quire_drawing_barcode`.
+//
+// # Safety
+// `kind` and `text` are NUL-terminated strings; `opts` is NULL or filled by
+// `quire_barcode_options_init`; `out` is valid for writes.
+enum QuireStatus quire_barcode_json(const char *kind,
+                                    const char *text,
+                                    const struct QuireBarcodeOptions *opts,
+                                    struct QuireBuffer *out);
+
+// The barcodes on page `page`, annotations included, found by rendering it
+// in gray at `opts->dpi` (less for a very large page). The page is rendered
+// with the layers `quire_set_render_layers` chose and only the fonts it embeds
+// or Quire bundles.
+// `opts` may be NULL for the defaults. The result is a UTF-8 JSON array of
+// `{"kind", "text", "rect": [x0, y0, x1, y1]}`, top to bottom then left to
+// right, `rect` approximate, in points of the page as shown, origin top
+// left.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or filled by
+// `quire_barcode_read_options_init` with valid pointers; `out` is valid for
+// writes.
+enum QuireStatus quire_page_barcodes_json(const struct QuireDoc *doc,
+                                          uint32_t page,
+                                          const struct QuireBarcodeReadOptions *opts,
+                                          struct QuireBuffer *out);
+
+// The barcodes in a gray image: `gray` is `width` × `height` bytes, row by
+// row, 0 for black, at most 64 million pixels. The result is as for
+// `quire_page_barcodes_json`, with `rect` in pixels.
+//
+// # Safety
+// `gray` is valid for `width` × `height` bytes; `opts` is NULL or filled by
+// `quire_barcode_read_options_init` with valid pointers; `out` is valid for
+// writes.
+enum QuireStatus quire_read_barcodes_json(const uint8_t *gray,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          const struct QuireBarcodeReadOptions *opts,
+                                          struct QuireBuffer *out);
 
 // Fill `opts` with the defaults and its `struct_size`.
 //

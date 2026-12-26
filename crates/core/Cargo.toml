@@ -40,6 +40,8 @@ p521 = { version = "0.14", optional = true, default-features = false, features =
 sha1 = { version = "0.11", optional = true, default-features = false }
 # The digest traits `rsa` 0.10 takes for PSS; decryption stays on 0.10.
 sha2_11 = { package = "sha2", version = "0.11", optional = true, default-features = false }
+# Barcode writing and reading (`barcode`). The WASM core leaves it out.
+rxing = { version = "=0.9.4", optional = true, default-features = false, features = ["encoders", "decoders", "multi_barcode_readers", "full_barcode_format_support", "encoding_rs"] }
 
 [dev-dependencies]
 sha2 = { version = "0.10", default-features = false }
@@ -54,7 +56,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "shaping", "signatures", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "shaping", "signatures", "barcodes", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -79,6 +81,8 @@ shaping = ["dep:harfrust", "dep:unicode-bidi"]
 
 # Signature verification (`verify_signatures`). The WASM core leaves it out.
 signatures = ["dep:rsa", "dep:p256", "dep:p384", "dep:p521", "dep:sha1", "dep:sha2_11"]
+# Barcode writing and reading, from rxing. The WASM core leaves it out.
+barcodes = ["dep:rxing"]
 # Tables and Markdown (`page_tables`, `page_markdown`, D296). The WASM core
 # leaves it out: the JavaScript binding finds them itself (D281).
 tables = ["dep:regex"]

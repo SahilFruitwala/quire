@@ -35,6 +35,7 @@ use quire_pdf::{
 
 mod annots;
 mod attach;
+mod barcode;
 mod extract;
 mod forms;
 mod history;
@@ -50,6 +51,7 @@ mod write;
 
 pub use annots::*;
 pub use attach::*;
+pub use barcode::*;
 pub use extract::*;
 pub use forms::*;
 pub use history::*;

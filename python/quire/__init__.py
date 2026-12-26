@@ -50,10 +50,12 @@ __all__ = [
     "PixmapView",
     "PreparedSignature",
     "QuireError",
+    "barcode",
     "clear_fonts",
     "from_images",
     "merge",
     "open",
+    "read_barcodes",
     "register_font",
     "target_ladder",
     "verify_signatures",
@@ -219,6 +221,88 @@ def _page_target(page: Any, view: dict | None, what: str) -> _lib.Target:
     t.view = kind
     t.view_nums[:] = nums
     return t
+
+
+def _c_text(v: Any, name: str) -> bytes:
+    """``v`` as a C string, which a NUL would cut short."""
+    if not isinstance(v, str) or "\0" in v:
+        raise _invalid(f"{name} must be a string without NUL characters")
+    return v.encode()
+
+
+def _barcode_options(correction: str | None, quiet_zone: int | None) -> _lib.BarcodeOptions:
+    o = _lib.BarcodeOptions()
+    lib.quire_barcode_options_init(ctypes.byref(o))
+    if correction is not None:
+        if correction not in _lib.BARCODE_CORRECTIONS:
+            raise _invalid('correction is "low", "medium", "quartile" or "high"')
+        o.correction = _lib.BARCODE_CORRECTIONS[correction]
+    if quiet_zone is not None:
+        if isinstance(quiet_zone, bool) or not isinstance(quiet_zone, int) or not 0 <= quiet_zone <= 100:
+            raise _invalid("quiet_zone is 0 to 100 modules")
+        o.quiet_zone = quiet_zone
+    return o
+
+
+def _barcode_read_options(
+    kinds: Sequence[str] | None, max: int, keep: list[Any], dpi: float | None = None
+) -> _lib.BarcodeReadOptions:
+    o = _lib.BarcodeReadOptions()
+    lib.quire_barcode_read_options_init(ctypes.byref(o))
+    arr, count = _strs(kinds, "kinds")
+    if count:
+        if any("\0" in k for k in kinds):
+            raise _invalid("kinds must be barcode kind names")
+        keep.append(arr)
+        o.kinds, o.kind_count = arr, count
+    if isinstance(max, bool) or not isinstance(max, int) or not 0 <= max <= 0xFFFFFFFF:
+        raise _invalid("max must be a non-negative integer")
+    o.max = max
+    if dpi is not None:
+        if isinstance(dpi, bool) or not isinstance(dpi, (int, float)):
+            raise _invalid("dpi must be a number")
+        o.dpi = dpi
+    return o
+
+
+def barcode(kind: str, text: str, *, correction: str | None = None, quiet_zone: int | None = None) -> dict:
+    """The modules of a barcode, to draw it yourself (to put one on a page,
+    use :meth:`Drawing.barcode`): ``{"kind", "text", "width", "height",
+    "modules"}``. ``modules`` is ``width * height`` characters, row by row,
+    ``"1"`` for dark and ``"0"`` for light, quiet zone included; ``height``
+    is 1 for linear kinds. ``text`` is as encoded, with any check digit or
+    start and stop letters added. Arguments are as for
+    :meth:`Drawing.barcode`."""
+    o = _barcode_options(correction, quiet_zone)
+    buf = _lib.Buffer()
+    _check(lib.quire_barcode_json(_c_text(kind, "kind"), _c_text(text, "text"), ctypes.byref(o), ctypes.byref(buf)))
+    return json.loads(_take(buf))
+
+
+def read_barcodes(
+    gray: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    *,
+    kinds: Sequence[str] | None = None,
+    max: int = 256,
+) -> list[dict]:
+    """The barcodes in a gray image of ``width * height`` bytes, row by row,
+    0 for black. Returns ``[{"kind", "text", "rect"}]`` top to bottom, then
+    left to right, with ``rect`` ``[x0, y0, x1, y1]`` in pixels and
+    approximate. ``kinds`` names the kinds to look for (default: all) and
+    ``max`` is the most returned."""
+    if not isinstance(gray, (bytes, bytearray, memoryview)):
+        raise _invalid("gray must be bytes")
+    data = bytes(gray)
+    width, height = _u32(width, "width"), _u32(height, "height")
+    if len(data) != width * height:
+        raise _invalid("gray must be width * height bytes")
+    keep: list[Any] = []
+    o = _barcode_read_options(kinds, max, keep)
+    buf = _lib.Buffer()
+    _check(lib.quire_read_barcodes_json(data, width, height, ctypes.byref(o), ctypes.byref(buf)))
+    return json.loads(_take(buf))
 
 
 def version() -> str:
@@ -450,6 +534,33 @@ class Drawing:
         nums = _nums(rect, 4, "rect")
         r = (ctypes.c_double * 4)(*nums)
         _check(lib.quire_drawing_image(self._handle(), raw, len(raw), ctypes.byref(r), _lib.IMAGE_FITS[fit]))
+        return self
+
+    def barcode(
+        self,
+        kind: str,
+        text: str,
+        rect: Sequence[float],
+        *,
+        correction: str | None = None,
+        quiet_zone: int | None = None,
+    ) -> Drawing:
+        """A barcode holding ``text``, as black bars in ``rect`` ``[x0, y0,
+        x1, y1]``. 2D kinds keep square modules and are centred in it; linear
+        kinds fill it. No background is painted. ``kind`` is ``"qrcode"``,
+        ``"datamatrix"``, ``"aztec"``, ``"pdf417"``, ``"code128"``,
+        ``"code93"``, ``"code39"``, ``"codabar"``, ``"itf"``, ``"ean13"``,
+        ``"ean8"``, ``"upca"`` or ``"upce"``. ``correction`` (``"low"``,
+        ``"medium"``, ``"quartile"`` or ``"high"``) is for QR, Aztec and
+        PDF417; ``quiet_zone`` is the margin in modules, 0 to 100. Both
+        default to what suits the kind."""
+        o = _barcode_options(correction, quiet_zone)
+        r = (ctypes.c_double * 4)(*_nums(rect, 4, "rect"))
+        _check(
+            lib.quire_drawing_barcode(
+                self._handle(), _c_text(kind, "kind"), _c_text(text, "text"), ctypes.byref(r), ctypes.byref(o)
+            )
+        )
         return self
 
     def text(
@@ -881,6 +992,31 @@ class Document:
             quads = find(self.text(n, dehyphenate=dehyphenate), lambda: self.text_page(n, chars=True))
             out += [{"page": n, "quads": q} for q in quads]
         return out
+
+    # ---- Barcodes ----
+
+    def barcodes(
+        self,
+        page: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        dpi: float = 200,
+        max: int = 256,
+        layers: dict[int, bool] | None = None,
+    ) -> list[dict]:
+        """The barcodes on page ``page``, annotations included, found by
+        rendering it in gray at ``dpi`` (36 to 600). Returns ``[{"kind",
+        "text", "rect"}]`` top to bottom, then left to right, with ``rect``
+        ``[x0, y0, x1, y1]`` approximate, in points of the page as shown,
+        origin top left. ``kinds`` names the kinds to look for (default: all)
+        and ``max`` is the most returned. ``layers`` is as for
+        :meth:`render`."""
+        keep: list[Any] = []
+        o = _barcode_read_options(kinds, max, keep, dpi)
+        n, buf = _u32(page, "page"), _lib.Buffer()
+        with self._lock, self._choosing(layers):
+            _check(lib.quire_page_barcodes_json(self._handle(), n, ctypes.byref(o), ctypes.byref(buf)))
+        return json.loads(_take(buf))
 
     # ---- Metadata ----
 

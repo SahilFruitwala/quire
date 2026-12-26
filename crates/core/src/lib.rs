@@ -5,6 +5,8 @@ pub mod annot_edit;
 mod annot_ext;
 pub mod annots;
 pub mod attachments;
+#[cfg(feature = "barcodes")]
+pub mod barcode;
 mod ccitt;
 mod clean;
 pub mod cms;
@@ -83,6 +85,11 @@ pub mod xref;
 pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
 pub use attachments::{AttachOptions, Attachment, AttachmentSource};
+#[cfg(feature = "barcodes")]
+pub use barcode::{
+    Barcode, BarcodeCorrection, BarcodeKind, BarcodeOptions, BarcodeReadOptions, FoundBarcode,
+    read_barcodes,
+};
 pub use cms::{DigestAlgorithm, KeyType};
 pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace, Shaper};
 pub use content::Rect;
