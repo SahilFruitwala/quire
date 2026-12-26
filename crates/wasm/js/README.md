@@ -47,6 +47,18 @@ const blob = new Blob([pdf.save({ compress: true })], { type: "application/pdf" 
 
 Run it in a Web Worker for large files so the page stays responsive.
 
+## Show pages while a file downloads
+
+```js
+import { PdfDownload } from "@sahil_fruitwala/quire-pdf";   // after init() in browsers
+
+using download = await PdfDownload.open("/files/big.pdf");
+const image = await download.renderPageImage(0, { width: 800 });
+using pdf = await download.document();   // the rest, as an ordinary Pdf
+```
+
+Only the bytes a page needs are fetched when the server supports `Range` requests (cross-origin, it must also expose `Content-Range`). See the [guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#show-pages-while-a-file-downloads).
+
 ## Page numbers
 
 | 1-based | 0-based |

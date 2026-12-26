@@ -58,7 +58,7 @@ impl PageTree {
 }
 
 /// Fill in the attributes `page` lacks from `from`.
-fn inherit(page: &mut Dict, from: &Dict) {
+pub(crate) fn inherit(page: &mut Dict, from: &Dict) {
     for key in INHERITABLE {
         if page.get(key).is_none()
             && let Some(v) = from.get(key)
@@ -646,7 +646,7 @@ impl KeptTree {
 }
 
 /// Whether a walk takes `dict` for a node of the tree, not a page.
-fn is_node(dict: &Dict) -> bool {
+pub(crate) fn is_node(dict: &Dict) -> bool {
     let ty = dict.get(b"Type").and_then(Object::as_name);
     ty == Some(b"Pages") || (ty != Some(b"Page") && dict.get(b"Kids").is_some())
 }

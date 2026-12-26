@@ -8,6 +8,7 @@
 //! scanning the file for `N G obj` (lenient mode only: strict fails).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
 use crate::filters;
@@ -16,6 +17,7 @@ use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, StreamData};
 use crate::objstm;
 use crate::parser::Parser;
+use crate::partial;
 
 /// Where an object lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +76,11 @@ pub fn load(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xref
     }
     let header_offset = find_header(data, diag)?;
 
-    let mut xref = match load_chain(data, limits, diag) {
+    let chain = find_startxref(data, diag).and_then(|start| {
+        let mut read = |at, diag: &mut Diagnostics| read_section(data, at, limits, diag);
+        load_chain(start, &mut read, limits, diag)
+    });
+    let mut xref = match chain {
         Ok(x) if x.root().is_some() => x,
         Ok(_) => {
             diag.warn(Warning::new(
@@ -150,8 +156,13 @@ fn find_header(data: &[u8], diag: &mut Diagnostics) -> Result<usize> {
     }
 }
 
-fn load_chain(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xref> {
-    let start = find_startxref(data, diag)?;
+/// Follow the chain of sections from `start`, reading each with `read`.
+pub(crate) fn load_chain(
+    start: usize,
+    read: &mut dyn FnMut(usize, &mut Diagnostics) -> Result<Section>,
+    limits: &Limits,
+    diag: &mut Diagnostics,
+) -> Result<Xref> {
     let mut entries = BTreeMap::new();
     let mut trailer = Dict::new();
     let mut visited = BTreeSet::new();
@@ -177,7 +188,7 @@ fn load_chain(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xr
                 ),
             ));
         }
-        let (local, dict) = read_section(data, offset, limits, diag)?;
+        let (local, dict) = read(offset, diag)?;
         for (num, entry) in local {
             entries.entry(num).or_insert(entry);
         }
@@ -209,7 +220,7 @@ fn load_chain(data: &[u8], limits: &Limits, diag: &mut Diagnostics) -> Result<Xr
 }
 
 /// Offset given by the last `startxref` in the file.
-fn find_startxref(data: &[u8], diag: &mut Diagnostics) -> Result<usize> {
+pub(crate) fn find_startxref(data: &[u8], diag: &mut Diagnostics) -> Result<usize> {
     let kw = rfind(data, b"startxref")
         .ok_or_else(|| Error::new(ErrorKind::Xref, "no 'startxref' found"))?;
     let mut lex = Lexer::new(data);
@@ -232,17 +243,33 @@ pub(crate) fn read_section(
     limits: &Limits,
     diag: &mut Diagnostics,
 ) -> Result<Section> {
+    let all = 0..data.len();
+    read_section_in(data, std::slice::from_ref(&all), offset, limits, diag)
+}
+
+/// [`read_section`] of a file of which only the ranges `have` are present:
+/// each part is read no further than the bytes there.
+pub(crate) fn read_section_in(
+    file: &[u8],
+    have: &[Range<usize>],
+    offset: usize,
+    limits: &Limits,
+    diag: &mut Diagnostics,
+) -> Result<Section> {
+    let cut = |at| file.get(..partial::upto(have, at)).unwrap_or(file);
+    let data = cut(offset);
     let mut lex = Lexer::new(data);
     lex.set_pos(offset);
     lex.skip_whitespace();
     if lex.starts_with(b"xref") {
-        let (mut local, dict) = read_classic(data, lex.pos().saturating_add(4), limits, diag)?;
+        let pos = lex.pos().saturating_add(4);
+        let (mut local, dict) = read_classic(data, file.len(), pos, limits, diag)?;
         if let Some(stm) = dict
             .get(b"XRefStm")
             .and_then(Object::as_integer)
             .and_then(|o| usize::try_from(o).ok())
         {
-            match read_xref_stream(data, stm, limits, diag) {
+            match read_xref_stream(cut(stm), file.len(), stm, limits, diag) {
                 Ok((hidden, _)) => {
                     // Hybrid file: the stream fills gaps and free slots of this table.
                     for (num, entry) in hidden {
@@ -262,12 +289,13 @@ pub(crate) fn read_section(
         }
         Ok((local, dict))
     } else {
-        read_xref_stream(data, lex.pos(), limits, diag)
+        read_xref_stream(data, file.len(), lex.pos(), limits, diag)
     }
 }
 
 fn read_classic(
     data: &[u8],
+    file_len: usize,
     pos: usize,
     limits: &Limits,
     diag: &mut Diagnostics,
@@ -311,7 +339,7 @@ fn read_classic(
                     let entry = match kind {
                         Token::Keyword(b"n") => {
                             match (usize::try_from(off), u16::try_from(generation)) {
-                                (Ok(offset), Ok(generation)) if offset < data.len() => {
+                                (Ok(offset), Ok(generation)) if offset < file_len => {
                                     XrefEntry::InUse { offset, generation }
                                 }
                                 _ => {
@@ -368,6 +396,7 @@ fn read_classic(
 
 fn read_xref_stream(
     data: &[u8],
+    file_len: usize,
     offset: usize,
     limits: &Limits,
     diag: &mut Diagnostics,
@@ -451,7 +480,7 @@ fn read_xref_stream(
             let kind = if w0 == 0 { 1 } else { f0 };
             let entry = match kind {
                 1 => match (usize::try_from(f1), u16::try_from(f2)) {
-                    (Ok(offset), Ok(generation)) if offset < data.len() => {
+                    (Ok(offset), Ok(generation)) if offset < file_len => {
                         XrefEntry::InUse { offset, generation }
                     }
                     _ => XrefEntry::Free,
