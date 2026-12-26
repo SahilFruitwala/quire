@@ -9,7 +9,8 @@
 //     (pixelmatch at 2×, threshold 0.2, under TOLERANCE of the pixels), so
 //     the PDF is checked by a renderer other than Quire's. Text is glyph
 //     shapes and images are re-encoded, so anti-aliasing differs a little.
-//   - renderPageSvg(0) must give a document whose elements are balanced.
+//   - renderPageSvg(0) must give a document whose elements are balanced, and
+//     selectableText must only add its layer to it (D293).
 // A page over TOLERANCE in pdf.js is drawn again by Quire on both sides and
 // fails only when it is over it there too (as D150 does): the redrawn page
 // follows how Quire reads the original, so where pdf.js and Quire draw the
@@ -122,6 +123,8 @@ for (const [path, key] of files) {
         const opened = svg.split(`<${tag}`).length - 1, closed = svg.split(`</${tag}>`).length - 1;
         if (opened !== closed) fails.push(`${name}: SVG opens ${opened} <${tag}> and closes ${closed}`);
       }
+      const layered = f.renderPageSvg(0, { selectableText: true });
+      if (layered.replace(/<style>\.quire-text .*?<\/style><g class="quire-text".*?<\/g>/s, "") !== svg) fails.push(`${name}: selectableText changes the drawing`);
       stats.svgs++;
     } catch (e) {
       report.push(`${name}: renderPageSvg: ${e.code ?? ""} ${e.message}`);

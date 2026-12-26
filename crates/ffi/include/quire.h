@@ -1236,6 +1236,17 @@ enum QuireStatus quire_render_page_svg(const struct QuireDoc *doc,
                                        double raster_dpi,
                                        struct QuireBuffer *out);
 
+// `quire_render_page_svg`, with the page's text also there as invisible
+// `<text>` over the drawing, to select, copy, search and read aloud.
+//
+// # Safety
+// `doc` is a live handle; `out` is valid for writes.
+enum QuireStatus quire_render_page_svg_selectable(const struct QuireDoc *doc,
+                                                  uint32_t page,
+                                                  bool annotations,
+                                                  double raster_dpi,
+                                                  struct QuireBuffer *out);
+
 // Pages `pages[0..count]` (1-based; NULL and 0 for every page) drawn into
 // a new document as plain drawing commands (#139, D152), each upright at
 // its displayed size. `annotations` and `raster_dpi` as for

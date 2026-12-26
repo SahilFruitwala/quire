@@ -743,6 +743,8 @@ export class Pdf implements Disposable {
    * embedded PNGs, shadings and soft masks as images at `rasterDpi`.
    */
   renderPageSvg(page: number, opts?: VectorOptions & {
+    /** Also write the page's text as invisible `<text>` over the drawing, so it can be selected, copied, searched and read by screen readers; default false. The drawing doesn't change. Text in hidden layers is left out; the text of the annotations drawn is included. */
+    selectableText?: boolean;
     /** The most memory, in bytes, for each image's pixels and for the SVG; default 268435456 (256 MiB). A larger image is scaled down to fit; a larger SVG is refused. At most 4294967295. */
     maxBytes?: number;
   }): string;

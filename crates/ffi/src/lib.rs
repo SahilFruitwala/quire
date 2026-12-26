@@ -1451,16 +1451,46 @@ pub unsafe extern "C" fn quire_render_page_svg(
     raster_dpi: f64,
     out: *mut QuireBuffer,
 ) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { render_svg(doc, page, annotations, raster_dpi, false, out) }
+}
+
+/// `quire_render_page_svg`, with the page's text also there as invisible
+/// `<text>` over the drawing, to select, copy, search and read aloud.
+///
+/// # Safety
+/// `doc` is a live handle; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_render_page_svg_selectable(
+    doc: *const QuireDoc,
+    page: u32,
+    annotations: bool,
+    raster_dpi: f64,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { render_svg(doc, page, annotations, raster_dpi, true, out) }
+}
+
+/// # Safety
+/// As `quire_render_page_svg`.
+unsafe fn render_svg(
+    doc: *const QuireDoc,
+    page: u32,
+    annotations: bool,
+    raster_dpi: f64,
+    selectable_text: bool,
+    out: *mut QuireBuffer,
+) -> QuireStatus {
     guard(|| {
         // SAFETY: per this function's contract.
         let out = unsafe { out_ptr(out, "out") }?;
         *out = QuireBuffer::EMPTY;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_ref(doc) }?;
-        let svg = d.doc.render_page_svg(
-            page_index(page)?,
-            &d.vector_options(annotations, raster_dpi),
-        )?;
+        let mut o = d.vector_options(annotations, raster_dpi);
+        o.selectable_text = selectable_text;
+        let svg = d.doc.render_page_svg(page_index(page)?, &o)?;
         *out = QuireBuffer::from_vec(svg.into_bytes());
         Ok(())
     })

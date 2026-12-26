@@ -2164,13 +2164,17 @@ class Document:
         annotations: bool = True,
         raster_dpi: float = 150.0,
         layers: dict[int, bool] | None = None,
+        selectable_text: bool = False,
     ) -> str:
         """Page ``page`` as an SVG document: paths as vectors, text as glyph
         shapes, images as embedded PNGs, and shadings and soft masks as
-        images at ``raster_dpi``. ``layers`` as for :meth:`render`."""
+        images at ``raster_dpi``. ``layers`` as for :meth:`render`.
+        ``selectable_text`` adds the page's text, invisible, over the
+        drawing, so it can be selected, searched and read aloud."""
+        render = lib.quire_render_page_svg_selectable if selectable_text else lib.quire_render_page_svg
         buf = _lib.Buffer()
         with self._lock, self._choosing(layers):
-            _check(lib.quire_render_page_svg(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
+            _check(render(self._handle(), page, annotations, raster_dpi, ctypes.byref(buf)))
         return _take(buf).decode("utf-8")
 
     def to_vector_pdf(

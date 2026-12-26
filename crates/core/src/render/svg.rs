@@ -7,6 +7,10 @@
 //! Clips are chained `<clipPath>`s, soft masks `<mask>`s over a raster of
 //! the mask, and transparency groups `<g>` with `opacity` and
 //! `mix-blend-mode`. Shadings and pattern tiles are drawn as rasters.
+//!
+//! With [`VectorOptions::selectable_text`], the page's text ([`crate::text`])
+//! follows as invisible `<text>` over the drawing: one element a line, in
+//! reading order, and one `<tspan>` a word, stretched to the word's width.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -23,6 +27,8 @@ use super::{Blend, FillRule, Mask, Paint, Path, Raster, StrokeStyle};
 use crate::content::{Matrix, concat};
 use crate::document::Document;
 use crate::error::Result;
+use crate::text::html::escape;
+use crate::text::{TextLine, TextPage};
 
 /// A body being written: the page's, or an open group's.
 #[derive(Default)]
@@ -46,6 +52,8 @@ pub(crate) struct Svg {
     clips: HashSet<u64>,
     next: u32,
     max_bytes: usize,
+    /// The invisible text, which goes after the drawing.
+    text: String,
 }
 
 impl Svg {
@@ -59,6 +67,7 @@ impl Svg {
             clips: HashSet::new(),
             next: 1,
             max_bytes,
+            text: String::new(),
         }
     }
 
@@ -70,7 +79,8 @@ impl Svg {
 
     fn check(&self) -> Result<()> {
         let body: usize = self.levels.iter().map(|l| l.body.len()).sum();
-        if self.defs.len().saturating_add(body) > self.max_bytes {
+        let other = self.defs.len().saturating_add(self.text.len());
+        if other.saturating_add(body) > self.max_bytes {
             return Err(too_big(self.max_bytes));
         }
         Ok(())
@@ -207,6 +217,92 @@ impl Svg {
         }
     }
 
+    /// The page's text, invisible, over what is drawn.
+    fn text_layer(&mut self, page: &TextPage) -> Result<()> {
+        for l in page.lines() {
+            self.text_line(l)?;
+        }
+        if !self.text.is_empty() {
+            self.text.insert_str(0, "<style>.quire-text ::selection{fill:none;background:rgba(0,90,255,.3)}</style><g class=\"quire-text\" fill-opacity=\"0\" font-family=\"sans-serif\">");
+            self.text.push_str("</g>");
+        }
+        self.check()
+    }
+
+    /// A `<text>` for a line, with a `<tspan>` for each word: where it
+    /// starts on the line's direction, on the baseline, and as long as it
+    /// is on the page.
+    fn text_line(&mut self, l: &TextLine) -> Result<()> {
+        let upright = (l.dir.0 - 1.0).abs() <= 1e-6 && l.dir.1.abs() <= 1e-6;
+        let d = if upright { (1.0, 0.0) } else { l.dir };
+        // Along the line, and across it towards the next one.
+        let along = |p: (f64, f64)| p.0 * d.0 + p.1 * d.1;
+        let across = |p: (f64, f64)| p.1 * d.0 - p.0 * d.1;
+        let size = l.chars.iter().fold(0.0, |s, c| c.size.max(s));
+        let mut open = false;
+        for word in l.chars.split(|c| c.c.is_whitespace()) {
+            // XML has no place for U+FFFE and U+FFFF (control characters
+            // are gone already).
+            let text: String = word
+                .iter()
+                .map(|c| c.c)
+                .filter(|c| !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+                .collect();
+            let Some(first) = word.first().filter(|_| !text.is_empty()) else {
+                continue;
+            };
+            let (mut x0, mut x1, mut own) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+            for c in word {
+                own = own.max(c.size);
+                for p in c.quad {
+                    x0 = x0.min(along(p));
+                    x1 = x1.max(along(p));
+                }
+            }
+            let y = if l.vertical {
+                // Vertical glyphs stand upright in their column: a fifth
+                // of the size in from the side the next column is on.
+                let side = first.quad.map(across);
+                side.into_iter().fold(f64::NEG_INFINITY, f64::max) - 0.2 * first.size
+            } else {
+                across(first.origin)
+            };
+            let out = &mut self.text;
+            if open {
+                out.push(' ');
+            } else {
+                out.push_str("<text");
+                if !upright {
+                    out.push_str(" transform=\"matrix(");
+                    matrix(out, &[d.0, d.1, -d.1, d.0, 0.0, 0.0], ' ');
+                    out.push_str(")\"");
+                }
+                attribute(out, "font-size", size);
+                out.push('>');
+                open = true;
+            }
+            out.push_str("<tspan");
+            attribute(out, "x", x0);
+            attribute(out, "y", y);
+            let width = x1 - x0;
+            if width > 0.0 && width.is_finite() {
+                attribute(out, "textLength", width);
+                out.push_str(" lengthAdjust=\"spacingAndGlyphs\"");
+            }
+            if (own - size).abs() > 0.01 {
+                attribute(out, "font-size", own);
+            }
+            out.push('>');
+            escape(out, &text);
+            out.push_str("</tspan>");
+            self.check()?;
+        }
+        if open {
+            self.text.push_str("</text>");
+        }
+        Ok(())
+    }
+
     /// The document: everything written, groups left open closed.
     fn finish(mut self, w: f64, h: f64) -> String {
         while self.levels.len() > 1 {
@@ -225,6 +321,7 @@ impl Svg {
             self.defs
                 .len()
                 .saturating_add(lv.body.len())
+                .saturating_add(self.text.len())
                 .saturating_add(300),
         );
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" version=\"1.1\" width=\"");
@@ -242,9 +339,17 @@ impl Svg {
             out.push_str("</defs>\n");
         }
         out.push_str(&lv.body);
+        out.push_str(&self.text);
         out.push_str("\n</svg>\n");
         out
     }
+}
+
+/// ` name="v"`, to a thousandth.
+fn attribute(out: &mut String, name: &str, v: f64) {
+    let _ = write!(out, " {name}=\"");
+    num(out, v, 3);
+    out.push('"');
 }
 
 /// `#rrggbb` for a paint's colour.
@@ -551,7 +656,10 @@ impl Document {
     /// after `/Rotate`, scaled by `/UserUnit`, in points (D152). Paths and
     /// glyph outlines are vectors and images are embedded PNGs; shadings,
     /// tiling patterns drawn as tiles, and soft masks are rasters at
-    /// [`VectorOptions::raster_dpi`]. Text is drawn as glyph shapes.
+    /// [`VectorOptions::raster_dpi`]. Text is drawn as glyph shapes; with
+    /// [`VectorOptions::selectable_text`] it is also there as invisible
+    /// `<text>`, to select, copy, search and read aloud. That text leaves
+    /// out hidden layers, and includes the text of the annotations drawn.
     pub fn render_page_svg(&self, index: usize, opts: &VectorOptions) -> Result<String> {
         let _op = self.operation();
         let (page, to_disp, (w, h)) = super::vector_page(self, index, opts)?;
@@ -577,6 +685,10 @@ impl Document {
         )?;
         if let Some(e) = dev.err.take() {
             return Err(e);
+        }
+        if opts.selectable_text {
+            let text = self.drawn_text(index, opts.annotations, &opts.layers, opts.max_bytes)?;
+            dev.b.text_layer(&text)?;
         }
         Ok(dev.b.finish(w, h))
     }
