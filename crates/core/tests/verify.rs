@@ -358,9 +358,18 @@ fn startxref(pdf: &[u8]) -> usize {
         .unwrap()
 }
 
+/// The newest trailer's `/Size`.
+fn last_size(pdf: &[u8]) -> u32 {
+    let at = pdf.windows(6).rposition(|w| w == b"/Size ").unwrap();
+    let digits = pdf[at + 6..].iter().take_while(|b| b.is_ascii_digit());
+    digits.fold(0, |n, d| n * 10 + u32::from(d - b'0'))
+}
+
 /// An incremental update defining `objects`, with a classic table.
 fn append(pdf: &[u8], objects: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = pdf.to_vec();
+    let used = objects.iter().map(|(num, _)| *num + 1).max().unwrap_or(0);
+    let size = last_size(pdf).max(used).max(200);
     let mut table = String::from("xref\n");
     for (num, body) in objects {
         table.push_str(&format!("{num} 1\n{:010} 00000 n \n", out.len()));
@@ -372,7 +381,7 @@ fn append(pdf: &[u8], objects: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(table.as_bytes());
     out.extend_from_slice(
         format!(
-            "trailer\n<< /Size 200 /Root 1 0 R /Prev {} >>\nstartxref\n{at}\n%%EOF\n",
+            "trailer\n<< /Size {size} /Root 1 0 R /Prev {} >>\nstartxref\n{at}\n%%EOF\n",
             startxref(pdf)
         )
         .as_bytes(),
@@ -513,7 +522,7 @@ fn a_reference_filled_with_another_generation_is_not_benign() {
     let xref = out.len();
     out.extend_from_slice(
         format!(
-            "xref\n190 1\n{at:010} 00001 n \ntrailer\n<< /Size 200 /Root 1 0 R /Prev {} >>\nstartxref\n{xref}\n%%EOF\n",
+            "xref\n190 1\n{at:010} 00001 n \ntrailer\n<< /Size 500 /Root 1 0 R /Prev {} >>\nstartxref\n{xref}\n%%EOF\n",
             startxref(&pdf)
         )
         .as_bytes(),
@@ -936,8 +945,9 @@ fn appended_bytes() {
         later(&out).0
     };
     assert_eq!(with(b" \r\n\0\n"), ChangeKind::None);
+    // An object the table doesn't list is one a rebuilding reader would take.
+    assert_eq!(with(b"9 0 obj\n<<>>\nendobj\n"), ChangeKind::Unknown);
     // Bytes that are no revision of their own.
-    assert_eq!(with(b"9 0 obj\n<<>>\nendobj\n"), ChangeKind::Other);
     let back = format!("startxref\n{}\n%%EOF\n", startxref(&pdf));
     assert_eq!(with(back.as_bytes()), ChangeKind::Other);
 }
@@ -1332,7 +1342,7 @@ fn hybrid(pdf: &[u8], with_type: bool) -> Vec<u8> {
     let stm = out.len();
     let kind = if with_type { "/Type /XRef " } else { "" };
     out.extend_from_slice(
-        format!("198 0 obj\n<< {kind}/W [1 4 2] /Index [4 1] /Size 199 /Length 7 >>\nstream\n")
+        format!("198 0 obj\n<< {kind}/W [1 4 2] /Index [4 1] /Size 500 /Length 7 >>\nstream\n")
             .as_bytes(),
     );
     out.push(1);
@@ -1341,7 +1351,7 @@ fn hybrid(pdf: &[u8], with_type: bool) -> Vec<u8> {
     let at = out.len();
     out.extend_from_slice(
         format!(
-            "xref\n0 0\ntrailer\n<< /Size 200 /Root 1 0 R /Prev {} /XRefStm {stm} >>\nstartxref\n{at}\n%%EOF\n",
+            "xref\n0 0\ntrailer\n<< /Size 500 /Root 1 0 R /Prev {} /XRefStm {stm} >>\nstartxref\n{at}\n%%EOF\n",
             startxref(pdf)
         )
         .as_bytes(),
@@ -1373,7 +1383,7 @@ fn append_compressed(pdf: &[u8], num: u32, body: &str) -> Vec<u8> {
     }
     out.extend_from_slice(
         format!(
-            "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{num} 1 197 2] /Size 199 /Root 1 0 R /Prev {} /Length {} >>\nstream\n",
+            "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{num} 1 197 2] /Size 500 /Root 1 0 R /Prev {} /Length {} >>\nstream\n",
             startxref(pdf),
             rows.len()
         )
@@ -1447,7 +1457,7 @@ fn an_update_listing_an_object_twice_is_unknown() {
     let at = out.len();
     out.extend_from_slice(
         format!(
-            "xref\n4 1\n{good:010} 00000 n \n4 1\n{off:010} 00000 n \ntrailer\n<< /Size 200 /Root 1 0 R /Prev {prev} >>\nstartxref\n{at}\n%%EOF\n"
+            "xref\n4 1\n{good:010} 00000 n \n4 1\n{off:010} 00000 n \ntrailer\n<< /Size 500 /Root 1 0 R /Prev {prev} >>\nstartxref\n{at}\n%%EOF\n"
         )
         .as_bytes(),
     );
@@ -1468,7 +1478,7 @@ fn an_update_listing_an_object_twice_is_unknown() {
         }
         out.extend_from_slice(
             format!(
-                "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{index} 198 1] /Size 199 /Root 1 0 R /Prev {prev} /Length {} >>\nstream\n",
+                "198 0 obj\n<< /Type /XRef /W [1 4 2] /Index [{index} 198 1] /Size 500 /Root 1 0 R /Prev {prev} /Length {} >>\nstream\n",
                 rows.len()
             )
             .as_bytes(),
@@ -1559,10 +1569,7 @@ fn shared_lists_are_read_once() {
             };
             objects.push((1000 + i as u32, body.into_bytes()));
         }
-        // Past the numbers above.
-        let mut base = append(&fixture("base"), &objects);
-        let at = base.windows(9).rposition(|w| w == b"/Size 200").unwrap();
-        base[at..at + 9].copy_from_slice(b"/Size 999");
+        let base = append(&fixture("base"), &objects);
         let signed = quire_sign(&base);
         let changed = update(&signed, &[(150, "null")]);
         let all = verify_signatures(&changed, &options).unwrap();
@@ -2227,9 +2234,7 @@ fn locks_are_read_within_the_budget() {
             objects.push((200 + i, field));
         }
         let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
-        let mut base = based(&objects);
-        let at = base.windows(9).rposition(|w| w == b"/Size 200").unwrap();
-        base[at..at + 9].copy_from_slice(b"/Size 999");
+        let base = based(&objects);
         let pdf = filled(&quire_sign(&base));
         let all = verify_signatures(&pdf, &options).unwrap();
         let later = &of(&all, "Signature1").later_changes;
@@ -3066,7 +3071,7 @@ fn entries_that_read_the_same_bytes_are_unknown() {
     out.extend_from_slice(table.as_bytes());
     out.extend_from_slice(
         format!(
-            "trailer\n<< /Size 200 /Root 1 0 R /Prev {} >>\nstartxref\n{at}\n%%EOF\n",
+            "trailer\n<< /Size 500 /Root 1 0 R /Prev {} >>\nstartxref\n{at}\n%%EOF\n",
             startxref(&pdf)
         )
         .as_bytes(),
@@ -3103,4 +3108,430 @@ fn a_link_to_a_page_does_not_change_with_it() {
     let pdf = signed(&[(3, page), (30, link)]);
     let twice = quire_sign(&pdf);
     assert_eq!(later_of(&twice, "Signature1").0, Signatures);
+}
+
+// ---- what a reader that rebuilds the file would see ----
+
+/// An update of `pdf` by one null object, as its parts: what goes before the
+/// object, between it and its table, the table, the trailer's entries, the
+/// `startxref` value's prefix and what follows `%%EOF`.
+#[derive(Default)]
+struct Parts<'a> {
+    before: &'a str,
+    between: &'a str,
+    table: Option<&'a str>,
+    trailer: Option<&'a str>,
+    prefix: &'a str,
+    comment: &'a str,
+    after: &'a str,
+}
+
+fn parts(pdf: &[u8], p: &Parts<'_>) -> Vec<u8> {
+    let mut out = pdf.to_vec();
+    out.extend_from_slice(p.before.as_bytes());
+    let object = out.len();
+    out.extend_from_slice(b"150 0 obj\nnull\nendobj\n");
+    out.extend_from_slice(p.between.as_bytes());
+    let at = out.len();
+    let entry = format!("xref\n150 1\n{object:010} 00000 n \n");
+    let table = p
+        .table
+        .map_or(entry, |t| t.replace("OFFSET", &format!("{object:010}")));
+    let entries = p.trailer.unwrap_or("/Size 500");
+    out.extend_from_slice(
+        format!(
+            "{table}trailer\n<< {entries} /Root 1 0 R /Prev {} >>\n{}startxref\n{}{at}\n%%EOF\n{}",
+            startxref(pdf),
+            p.comment,
+            p.prefix,
+            p.after
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// A reader ignores objects past the newest `/Size`, signed ones too.
+#[test]
+fn a_size_below_a_signed_object_is_unknown() {
+    let signed = quire_sign(&append(&fixture("base"), &[(300, b"null".to_vec())]));
+    for (size, kind) in [
+        ("/Size 151", ChangeKind::Unknown),
+        ("/Size 500", ChangeKind::None),
+    ] {
+        let parts = parts(
+            &signed,
+            &Parts {
+                trailer: Some(size),
+                ..Parts::default()
+            },
+        );
+        assert_eq!(one(&parts).later_changes.kind, kind, "{size}");
+    }
+}
+
+/// Whatever would show a reader that scans the file, or that gives up on its
+/// cross-reference table, other objects is not judged.
+#[test]
+fn what_a_rebuilding_reader_would_see_otherwise_is_unknown() {
+    let pdf = fixture("certified-p2");
+    let hidden = format!("4 0 obj\n{}\nendobj\n", stream(REPLACED).escape_ascii());
+    let in_comment = "% 4 0 obj << >>\n";
+    let split_by_comments = "4 % a\n0 %\n obj null\n";
+    let in_stream = "151 0 obj\n<< /Length 9 >>\nstream\n4 0 obj 1\nendstream\nendobj\n";
+    let long = " ".repeat(1001);
+    let near = " ".repeat(900);
+    let d = Parts::default;
+    let plain = [
+        ("as it is", d()),
+        (
+            "a comment",
+            Parts {
+                between: "% 4 0 objects\n",
+                ..d()
+            },
+        ),
+        (
+            "a comment before startxref",
+            Parts {
+                comment: "%iText-5.5.8\n",
+                ..d()
+            },
+        ),
+        (
+            "some padding",
+            Parts {
+                after: &near,
+                ..d()
+            },
+        ),
+        (
+            "two subsections",
+            Parts {
+                table: Some("xref\r\n0 1\r\n0000000000 65535 f\r\n150 1\r\nOFFSET 00000 n\r\n"),
+                ..d()
+            },
+        ),
+    ];
+    for (what, p) in plain {
+        assert_eq!(later(&parts(&pdf, &p)).0, ChangeKind::None, "{what}");
+    }
+    let odd = [
+        (
+            "an object between objects",
+            Parts {
+                before: &hidden,
+                ..d()
+            },
+        ),
+        (
+            "a header in a comment",
+            Parts {
+                between: in_comment,
+                ..d()
+            },
+        ),
+        (
+            "a header split by comments",
+            Parts {
+                between: split_by_comments,
+                ..d()
+            },
+        ),
+        (
+            "a header in stream data",
+            Parts {
+                before: in_stream,
+                ..d()
+            },
+        ),
+        ("a sign in startxref", Parts { prefix: "+", ..d() }),
+        (
+            "no /Size",
+            Parts {
+                trailer: Some(""),
+                ..d()
+            },
+        ),
+        (
+            "a /Size too small",
+            Parts {
+                trailer: Some("/Size 150"),
+                ..d()
+            },
+        ),
+        (
+            "short entries",
+            Parts {
+                table: Some("xref\n150 1\nOFFSET 00000 n\n"),
+                ..d()
+            },
+        ),
+        (
+            "tabs",
+            Parts {
+                table: Some("xref\n150 1\nOFFSET\t00000\tn\r\n"),
+                ..d()
+            },
+        ),
+        (
+            "a comment in the table",
+            Parts {
+                table: Some("xref\n%\n150 1\nOFFSET 00000 n \n"),
+                ..d()
+            },
+        ),
+        (
+            "padding",
+            Parts {
+                after: &long,
+                ..d()
+            },
+        ),
+        ("text after the end", Parts { after: "x", ..d() }),
+        (
+            "a second trailer",
+            Parts {
+                between: "trailer\n<< /Root 2 0 R >>\n",
+                ..d()
+            },
+        ),
+        (
+            "a second file header",
+            Parts {
+                between: "%PDF-1.7\n",
+                ..d()
+            },
+        ),
+    ];
+    for (what, p) in odd {
+        assert_eq!(later(&parts(&pdf, &p)).0, ChangeKind::Unknown, "{what}");
+    }
+    // White space alone is held to the same length.
+    let spaced = |n| [pdf.clone(), vec![b' '; n]].concat();
+    assert_eq!(after(&spaced(900)), ChangeKind::None);
+    assert_eq!(after(&spaced(1001)), ChangeKind::Unknown);
+}
+
+/// The same for objects the signed revision refers to: what was put there
+/// before signing shows once anything follows.
+#[test]
+fn a_header_hidden_before_signing_is_noticed_once_anything_follows() {
+    let spaced = |pdf: &[u8]| after(&[pdf, b" \n"].concat());
+    let second = stream("4 0 obj null");
+    let second = std::str::from_utf8(&second).unwrap();
+    for (body, kind) in [
+        ("(4)", ChangeKind::None),
+        ("(4 0 obj)", ChangeKind::Unknown),
+        ("% 4 0 obj\nnull", ChangeKind::Unknown),
+        (second, ChangeKind::Unknown),
+    ] {
+        let pdf = signed(&[(150, body)]);
+        assert_eq!(after(&pdf), ChangeKind::None);
+        assert_eq!(spaced(&pdf), kind, "{body}");
+    }
+    // A number nothing refers to was deleted, for all a reader can tell.
+    assert_eq!(spaced(&signed(&[(150, "(151 0 obj)")])), ChangeKind::None);
+
+    // An attached PDF has headers of its own, which change nothing.
+    let inner = "%PDF-1.7\n4 0 obj\nnull\nendobj\n%%EOF";
+    for (kind, expected) in [
+        ("/Type /EmbeddedFile ", ChangeKind::None),
+        ("", ChangeKind::Unknown),
+    ] {
+        let file = format!(
+            "<< {kind}/Length {} >>\nstream\n{inner}\nendstream",
+            inner.len()
+        );
+        let names = format!("<< {CATALOG} /AF [150 0 R] >>");
+        let pdf = signed(&[(1, &names), (150, &file)]);
+        assert_eq!(spaced(&pdf), expected, "{kind}");
+    }
+}
+
+/// An object stream an update appends shows a rebuilding reader all it holds.
+#[test]
+fn an_appended_object_stream_holds_nothing_unlisted() {
+    let pdf = fixture("certified-p2");
+    let filled = body_of(&pdf, 6).replace("(Alice)", "(Bob)");
+    let listed = append_compressed(&pdf, 6, &filled);
+    assert_eq!(after(&listed), ChangeKind::FormFilling);
+    // The same, with a page dictionary the table doesn't list.
+    let at = find(&listed, b"/N 1 /First 4 /Length ").unwrap();
+    let data = format!("6 0 3 {} {filled}<< >>", filled.len());
+    let stream = format!(
+        "/N 2 /First {} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+        data.len() - filled.len() - 5,
+        data.len()
+    );
+    let start = find(&listed, b"198 0 obj").unwrap();
+    let mut hidden = [&listed[..at], stream.as_bytes()].concat();
+    let moved = hidden.len();
+    hidden.extend_from_slice(&listed[start..]);
+    // Put the cross-reference stream's own entry and `startxref` right.
+    let row = [&[1], &u32::try_from(start).unwrap().to_be_bytes()[..]].concat();
+    let row_at = find(&hidden, &row).unwrap();
+    hidden[row_at + 1..row_at + 5].copy_from_slice(&u32::try_from(moved).unwrap().to_be_bytes());
+    let hidden = replace(
+        &hidden,
+        format!("startxref\n{start}\n").as_bytes(),
+        format!("startxref\n{moved}\n").as_bytes(),
+    );
+    assert_eq!(after(&hidden), ChangeKind::Unknown);
+}
+
+/// What readers disagree about is nobody's to fill in.
+#[test]
+fn what_readers_differ_on_is_not_filled_in() {
+    let filled = |objects: &[(u32, &str)], num: u32, from: &str| {
+        let pdf = signed(objects);
+        let to = body_of(&pdf, num).replace(from, &from.replace("Alice", "Bob"));
+        after(&update(&pdf, &[(num, &to)]))
+    };
+    let kid = |entries: &str| {
+        format!("<< /Parent 30 0 R /V (Alice) {WIDGET} {entries} >>").replace("/FT /Tx ", "")
+    };
+    let parent = |entries: &str| format!("<< /T (Name) /Kids [6 0 R] {entries} >>");
+    let top = "<< /Fields [30 0 R 7 0 R] /DA (/Helv 0 Tf 0 g) >>";
+    for (above, entries, kind) in [
+        ("/FT /Tx", "", ChangeKind::FormFilling),
+        ("/FT /Tx", "/Ff 0", ChangeKind::FormFilling),
+        ("/FT /Tx /Ff 1", "/Ff 0", ChangeKind::Other),
+        ("/FT /Tx", "/FT /Btn", ChangeKind::Other),
+        ("/FT /Tx", "/Ff 1.0", ChangeKind::Other),
+        ("/FT /Tx /Ff 1.0", "", ChangeKind::Other),
+        // A parent the form doesn't reach, with a read-only one above.
+        ("/FT /Tx /Parent 31 0 R", "", ChangeKind::Other),
+    ] {
+        let objects = [
+            (5, top),
+            (6, &kid(entries)[..]),
+            (30, &parent(above)),
+            (31, "<< /T (locked) /Ff 1 >>"),
+        ];
+        assert_eq!(filled(&objects, 6, "(Alice)"), kind, "{above}; {entries}");
+    }
+}
+
+/// A writer may put 20 for 20.0 where only a real number is meant.
+#[test]
+fn a_whole_real_may_be_written_as_an_integer() {
+    // On the page tree node, which signing leaves as it is.
+    let tree = |entries: &str| format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {entries} >>");
+    for (before, now, kind) in [
+        (
+            "/CropBox [0 0 300 200]",
+            "/CropBox [0.0 0.0 300.0 200.0]",
+            ChangeKind::None,
+        ),
+        ("/UserUnit 2", "/UserUnit 2.0", ChangeKind::None),
+        ("/X << /CA 1 >>", "/X << /CA 1.0 >>", ChangeKind::None),
+        (
+            "/CropBox [0 0 300 200]",
+            "/CropBox [0.5 0 300 200]",
+            ChangeKind::Other,
+        ),
+        ("/UserUnit 2", "/UserUnit 2.5", ChangeKind::Other),
+        ("/Rotate 90", "/Rotate 90.0", ChangeKind::Other),
+    ] {
+        let pdf = signed(&[(2, &tree(before))]);
+        let changed = update(&pdf, &[(2, &tree(now))]);
+        assert_eq!(after(&changed), kind, "{before} to {now}");
+    }
+    // Quire's own note on a page it writes back without the `.0`, which
+    // signing left alone.
+    let second = "<< /Type /Page /Parent 2 0 R /MediaBox [0.0 0.0 612.0 792.0] >>";
+    let pdf = signed(&[
+        (2, "<< /Type /Pages /Kids [3 0 R 10 0 R] /Count 2 >>"),
+        (10, second),
+    ]);
+    let mut doc = open(&pdf);
+    let note = Annotation::new(AnnotKind::Square([10.0, 10.0, 90.0, 40.0]));
+    doc.add_annotation(1, &note).unwrap();
+    let noted = save(&mut doc);
+    assert!(body_of(&noted, 10).contains("612 792"));
+    assert_eq!(after(&noted), ChangeKind::Annotations);
+}
+
+/// ISO/TS 32004 puts a MAC over each revision in its trailer.
+#[test]
+fn a_new_auth_code_is_no_change() {
+    let pdf = signed(&[]);
+    let out = parts(
+        &pdf,
+        &Parts {
+            trailer: Some("/Size 500 /AuthCode << /MACLocation /AttachedToSig >>"),
+            ..Parts::default()
+        },
+    );
+    assert_eq!(after(&out), ChangeKind::None);
+}
+
+// ---- work that shared references multiply ----
+
+/// A value many refer to is compared once.
+#[test]
+fn values_behind_many_references_are_compared_once() {
+    let value = format!("[[{}]]", "1 ".repeat(30_000));
+    // As /DR categories, and as the /Kids of many fields.
+    let categories: String = (0..100).map(|i| format!("/C{i} 40 0 R ")).collect();
+    let resources = form(&format!("/DR << /Font << /Helv 8 0 R >> {categories}>>"))
+        .replace("/DR << /Font << /Helv 8 0 R >> >> ", "");
+    let kids = (0..100).map(|i| 100 + i).collect::<Vec<u32>>();
+    let fields: String = kids.iter().map(|n| format!("{n} 0 R ")).collect();
+    let many = format!("<< /Fields [6 0 R 7 0 R {fields}] >>");
+    let limited = |max_objects| VerifyOptions {
+        limits: quire_pdf::Limits {
+            max_objects,
+            ..quire_pdf::Limits::default()
+        },
+        ..options()
+    };
+    let shared = kids
+        .iter()
+        .map(|&n| (n, "<< /T (k) /Kids 40 0 R >>"))
+        .collect::<Vec<_>>();
+    for (i, (acro, fields)) in [(&resources, &[][..]), (&many, &shared[..])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut objects = vec![(5, &acro[..]), (40, &value[..])];
+        objects.extend_from_slice(fields);
+        let pdf = signed(&objects);
+        let changed = update(&pdf, &[(41, "null")]);
+        // Once is within the first limit, and every value of it counts
+        // against the second.
+        for (max, kind) in [(200_000, ChangeKind::None), (40_000, ChangeKind::Unknown)] {
+            let all = verify_signatures(&changed, &limited(max)).unwrap();
+            assert_eq!(all[0].later_changes.kind, kind, "{i} {max}");
+        }
+    }
+}
+
+/// Looking a field up in every lock costs more the longer and deeper its name.
+#[test]
+fn locks_are_charged_by_the_names_looked_up() {
+    let deep = ".".repeat(900);
+    let lock = "/Lock << /Action /Include /Fields [(Other)] >>";
+    let field = "<< /Fields [6 0 R 7 0 R 30 0 R 31 0 R] /DA (/Helv 0 Tf 0 g) >>";
+    for (name, permitted) in [("Name2", true), (&deep[..], false)] {
+        let value = format!("<< /T ({name}) {WIDGET} /V (Alice) /Rect [0 0 9 9] >>");
+        // A lock is read where its field is signed, if only in name.
+        let locked = format!(
+            "<< /FT /Sig /T (Locker) /V << /Type /Sig >> /Subtype /Widget /Rect [0 0 0 0] {lock} >>"
+        );
+        let pdf = signed(&[(5, field), (30, &value), (31, &locked)]);
+        let changed = update(&pdf, &[(30, &value.replace("Alice", "Bob"))]);
+        let options = VerifyOptions {
+            limits: quire_pdf::Limits {
+                max_objects: 10_000,
+                ..quire_pdf::Limits::default()
+            },
+            ..options()
+        };
+        let all = verify_signatures(&changed, &options).unwrap();
+        let later = &of(&all, "Signature1").later_changes;
+        assert_eq!(later.kind, ChangeKind::FormFilling);
+        assert_eq!(later.permitted, Some(permitted), "{}", name.len());
+    }
 }

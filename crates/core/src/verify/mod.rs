@@ -15,6 +15,7 @@ mod form;
 mod json;
 mod pubkey;
 mod reach;
+mod rescan;
 mod settled;
 mod x509;
 
@@ -25,7 +26,6 @@ use changes::{Changes, Intact};
 use pubkey::{Hash, Key, Scheme, signature_algorithm};
 use x509::Cert;
 
-use crate::cms::DigestAlgorithm;
 use crate::der;
 use crate::document::{Document, OpenOptions};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
@@ -421,6 +421,8 @@ pub fn verify_signatures(bytes: &[u8], opts: &VerifyOptions) -> Result<Vec<Signa
         intermediates,
         budget: opts.limits.max_objects,
         rules: BTreeMap::new(),
+        scan: None,
+        paths: x509::Checks::default(),
     };
     // Every signature is checked before any revisions are compared: a
     // signature an update added counts as one only if it is intact.
@@ -878,7 +880,11 @@ fn lock_of(doc: &Document, d: &Dict, budget: &mut u64) -> Result<Option<Lock>> {
 }
 
 /// The `/TransformParams` of the signature's references using `method`.
-fn transforms<'a>(doc: &'a Document, sig: &'a Dict, method: &[u8]) -> Result<Vec<Dict>> {
+fn transforms<'a>(
+    doc: &'a Document,
+    sig: &'a Dict,
+    method: &[u8],
+) -> Result<Vec<Option<&'a Dict>>> {
     let mut out = Vec::new();
     if let Object::Array(refs) = doc.get_key(sig, b"Reference")? {
         for r in refs.iter().take(16) {
@@ -886,8 +892,7 @@ fn transforms<'a>(doc: &'a Document, sig: &'a Dict, method: &[u8]) -> Result<Vec
                 continue;
             };
             if doc.get_key(r, b"TransformMethod")?.as_name() == Some(method) {
-                let params = doc.get_key(r, b"TransformParams")?;
-                out.push(params.as_dict().cloned().unwrap_or_default());
+                out.push(doc.get_key(r, b"TransformParams")?.as_dict());
             }
         }
     }
@@ -903,9 +908,9 @@ fn rules(doc: &Document, budget: &mut u64) -> Result<Rules> {
         && let Some(certifying) = doc.resolve(entry)?.as_dict()
         && let Some(params) = transforms(doc, certifying, b"DocMDP")?.first()
     {
-        let level = match doc.get_key(params, b"P")? {
-            Object::Null => 2,
-            Object::Integer(p @ 1..=3) => *p as u8,
+        let level = match params.map(|d| doc.get_key(d, b"P")).transpose()? {
+            None | Some(Object::Null) => 2,
+            Some(Object::Integer(p @ 1..=3)) => *p as u8,
             _ => 1,
         };
         out.doc_mdp = Some(level);
@@ -918,14 +923,15 @@ fn rules(doc: &Document, budget: &mut u64) -> Result<Rules> {
         if field.value.as_ref_id().is_none_or(|id| values.insert(id)) {
             found = transforms(doc, &field.dict, b"FieldMDP")?;
         }
-        if let Some(lock) = inherited_entry(doc, field.id, b"Lock")?
+        let lock = inherited_entry(doc, field.id, b"Lock")?;
+        if let Some(lock) = &lock
             && lock.as_ref_id().is_none_or(|id| locks.insert(id))
-            && let Some(d) = doc.resolve(&lock)?.as_dict()
+            && let Some(d) = doc.resolve(lock)?.as_dict()
         {
-            found.push(d.clone());
+            found.push(Some(d));
         }
         for d in found {
-            let Some(lock) = lock_of(doc, &d, budget)? else {
+            let Some(lock) = lock_of(doc, d.unwrap_or(&Dict::new()), budget)? else {
                 out.locks.insert(Lock::everything());
                 return Ok(out);
             };
@@ -967,12 +973,14 @@ impl Rules {
             Some(2) => kind <= ChangeKind::FormFilling,
             _ => true,
         };
-        // Every field is tried against every lock; without the budget for
+        // Every field is tried against every lock, under each name it
+        // descends from, which costs its length again. Without the budget for
         // that, any field counts as locked.
-        let locked = if charge(
-            budget,
-            changes.touched.len().saturating_mul(self.locks.len()),
-        ) {
+        let lookups = changes.touched.iter().fold(0usize, |sum, f| {
+            let names = f.bytes().filter(|&b| b == b'.').count().saturating_add(1);
+            sum.saturating_add((f.len() / 64).saturating_add(1).saturating_mul(names))
+        });
+        let locked = if charge(budget, lookups.saturating_mul(self.locks.len())) {
             changes
                 .touched
                 .iter()
@@ -1019,6 +1027,10 @@ struct Run<'a> {
     budget: u64,
     /// By where the signed revision ends.
     rules: BTreeMap<usize, Rc<Rules>>,
+    /// The whole file, scanned when first needed.
+    scan: Option<Option<rescan::Scan>>,
+    /// Certificate signatures checked so far.
+    paths: x509::Checks,
 }
 
 fn text(doc: &Document, d: &Dict, key: &[u8]) -> Option<String> {
@@ -1036,7 +1048,7 @@ fn signer(c: &Cert) -> Signer {
         serial: hex(&c.serial),
         not_before: c.not_before,
         not_after: c.not_after,
-        sha256: hex(&DigestAlgorithm::Sha256.digest(&[&c.der])),
+        sha256: hex(&c.sha256),
         key_type: c.key.type_name(),
         key_bits: c.key.bits(),
         certificate: c.der.clone(),
@@ -1138,17 +1150,28 @@ impl Run<'_> {
             return Ok(Changes::of(ChangeKind::None));
         }
         let old = open(self.data.get(..end).unwrap_or(self.data), self.opts)?;
+        let unknown = Changes::of(ChangeKind::Unknown);
+        let max = self.opts.limits.max_objects;
+        let scan = self
+            .scan
+            .get_or_insert_with(|| rescan::Scan::new(self.data, max));
+        let Some(scan) = scan else {
+            return Ok(unknown);
+        };
         if appended.iter().all(|b| is_whitespace(*b)) {
-            let same = settled::unchanged(&old, self.doc, &mut self.budget);
-            return Ok(Changes::of(match same {
-                Ok(true) => ChangeKind::None,
-                _ => ChangeKind::Unknown,
-            }));
+            let same = settled::unchanged(&old, self.doc, &mut self.budget).and_then(|same| {
+                Ok(same && rescan::same_objects(scan, &old, self.doc, end, &[], &mut self.budget)?)
+            });
+            return Ok(match same {
+                Ok(true) => Changes::of(ChangeKind::None),
+                _ => unknown,
+            });
         }
         Ok(changes::compare(
             &old,
             self.doc,
             end,
+            scan,
             intact,
             &self.opts.limits,
             &mut self.budget,
@@ -1311,7 +1334,7 @@ impl Run<'_> {
         }
     }
 
-    fn trust(&self, out: &Outcome, integrity: &Integrity, at: Option<i64>, tsa: bool) -> Trust {
+    fn trust(&mut self, out: &Outcome, integrity: &Integrity, at: Option<i64>, tsa: bool) -> Trust {
         let trust = |status, reason: Option<String>, checked_at| Trust {
             status,
             reason,
@@ -1328,7 +1351,7 @@ impl Run<'_> {
         };
         let mut pool = self.intermediates.clone();
         pool.extend(out.embedded.iter().cloned());
-        match x509::check_path(cert, &self.roots, &pool, at, tsa) {
+        match x509::check_path(cert, &self.roots, &pool, at, tsa, &mut self.paths) {
             Ok(()) => trust(TrustStatus::Trusted, None, Some(at)),
             Err(why) => trust(TrustStatus::Untrusted, Some(why), Some(at)),
         }

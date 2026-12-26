@@ -36,13 +36,15 @@ pub(super) struct Node {
     pub(super) signed: bool,
     /// `/Ff`, inherited.
     pub(super) flags: i64,
+    /// A widget of a frozen field, whatever its own `/Ff` says.
+    held: bool,
     /// `/V` as written, inherited.
     pub(super) value: Rc<Object>,
     pub(super) kids: Vec<ObjId>,
     /// The node this one was first reached from.
     from: Option<u32>,
-    /// Reached from that place alone, and `/Parent` names it, so that what
-    /// it inherits is what was read here.
+    /// Reached from that place alone, and `/Parent` names it, as for every
+    /// node above, so that what it inherits is what was read here.
     pub(super) placed: bool,
 }
 
@@ -53,7 +55,8 @@ impl Node {
 
     /// Read-only or a push button: nothing about it is a user's to fill in.
     pub(super) fn frozen(&self) -> bool {
-        self.flags & FF_READ_ONLY != 0
+        self.held
+            || self.flags & FF_READ_ONLY != 0
             || (self.kind == FieldType::Button && self.flags & FF_PUSH_BUTTON != 0)
     }
 }
@@ -67,6 +70,7 @@ struct Inherited {
     kind: FieldType,
     flags: i64,
     value: Rc<Object>,
+    frozen: bool,
 }
 
 /// The field tree of `doc`, or `None` when it is too large to compare. Nodes
@@ -89,6 +93,7 @@ pub(super) fn read(doc: &Document, budget: &mut u64) -> Result<Option<Form>> {
         kind: FieldType::None,
         flags: 0,
         value: Rc::new(Object::Null),
+        frozen: false,
     };
     let mut stack: Vec<(ObjId, Option<u32>, Inherited)> = top
         .iter()
@@ -108,7 +113,10 @@ pub(super) fn read(doc: &Document, budget: &mut u64) -> Result<Option<Form>> {
         let Some(d) = doc.get(id)?.as_dict() else {
             continue;
         };
-        let name: Rc<str> = match doc.get_key(d, b"T")? {
+        let title = doc.get_key(d, b"T")?;
+        // Without a `/T` of its own a kid is a widget of its parent.
+        let widget = from.is_some() && !matches!(title, Object::String(_));
+        let name: Rc<str> = match title {
             Object::String(t) if t.bytes.len() > MAX_NAME => return Ok(None),
             Object::String(t) if inherited.name.is_empty() => decode_text(&t.bytes).into(),
             Object::String(t) => format!("{}.{}", inherited.name, decode_text(&t.bytes)).into(),
@@ -117,7 +125,7 @@ pub(super) fn read(doc: &Document, budget: &mut u64) -> Result<Option<Form>> {
         if name.len() > MAX_NAME {
             return Ok(None);
         }
-        let kind = match doc.get_key(d, b"FT")? {
+        let mut kind = match doc.get_key(d, b"FT")? {
             Object::Name(n) => match n.as_bytes() {
                 b"Btn" => FieldType::Button,
                 b"Ch" => FieldType::Choice,
@@ -126,10 +134,15 @@ pub(super) fn read(doc: &Document, budget: &mut u64) -> Result<Option<Form>> {
             },
             _ => inherited.kind,
         };
-        let flags = doc
-            .get_key(d, b"Ff")?
-            .as_integer()
-            .unwrap_or(inherited.flags);
+        if widget && inherited.kind != FieldType::None && kind != inherited.kind {
+            kind = FieldType::None;
+        }
+        // One reader takes 1.0 as 1 where another takes it as nothing.
+        let flags = match doc.get_key(d, b"Ff")? {
+            Object::Null => inherited.flags,
+            Object::Integer(flags) => *flags,
+            _ => inherited.flags | FF_READ_ONLY,
+        };
         let value = match d.get(b"V") {
             Some(v) if *v != Object::Null => Rc::new(v.clone()),
             _ => inherited.value,
@@ -142,29 +155,44 @@ pub(super) fn read(doc: &Document, budget: &mut u64) -> Result<Option<Form>> {
             }
             kids = k.iter().filter_map(Object::as_ref_id).collect();
         }
-        let down = Inherited {
+        let node = Node {
             name: name.clone(),
             kind,
+            signed: *doc.resolve(&value)? != Object::Null,
             flags,
+            held: widget && inherited.frozen,
             value: value.clone(),
+            kids,
+            from,
+            placed: names_parent(d, from),
         };
-        for kid in kids.iter().rev() {
+        let down = Inherited {
+            name,
+            kind,
+            flags,
+            value,
+            frozen: node.frozen(),
+        };
+        for kid in node.kids.iter().rev() {
             stack.push((*kid, Some(id.num), down.clone()));
         }
-        let signed = *doc.resolve(&value)? != Object::Null;
-        form.insert(
-            id.num,
-            Node {
-                name,
-                kind,
-                signed,
-                flags,
-                value,
-                kids,
-                from,
-                placed: names_parent(d, from),
-            },
-        );
+        form.insert(id.num, node);
+    }
+    // What is below a node out of place is out of place with it.
+    let mut unplaced: Vec<u32> = form
+        .iter()
+        .filter(|(_, n)| !n.placed)
+        .map(|(num, _)| *num)
+        .collect();
+    while let Some(num) = unplaced.pop() {
+        let kids = form.get(&num).map(|n| n.kids.clone()).unwrap_or_default();
+        for kid in kids {
+            if let Some(node) = form.get_mut(&kid.num)
+                && std::mem::replace(&mut node.placed, false)
+            {
+                unplaced.push(kid.num);
+            }
+        }
     }
     Ok(Some(form))
 }

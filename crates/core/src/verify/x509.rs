@@ -9,6 +9,7 @@ use std::cell::OnceCell;
 
 use super::pubkey::{Hash, Key, signature_algorithm, small_uint};
 use super::{Fail, arcs};
+use crate::cms::DigestAlgorithm;
 use crate::der::{self, Tlv};
 
 pub(crate) const UTC_TIME: u8 = 0x17;
@@ -19,6 +20,13 @@ const BIT_STRING: u8 = 0x03;
 const MAX_PATH: usize = 10;
 /// Most certificate signatures checked in one path search.
 const MAX_CHECKS: usize = 100;
+/// Most public-key operations for all the paths of one report.
+const MAX_RUN_CHECKS: usize = 4000;
+
+/// Certificate signatures checked so far, by the SHA-256 of the certificate
+/// and then of the issuer: signatures mostly share their paths.
+#[derive(Default)]
+pub(crate) struct Checks(Vec<(Vec<u8>, Result<(), String>)>);
 
 const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
 const KU_NON_REPUDIATION: u16 = 1 << 1;
@@ -28,6 +36,7 @@ const EKU_TIME_STAMPING: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 3, 8];
 #[derive(Debug, Clone)]
 pub(crate) struct Cert {
     pub(crate) der: Vec<u8>,
+    pub(crate) sha256: Vec<u8>,
     tbs: Vec<u8>,
     /// Outer `signatureAlgorithm`, equal to the one inside the TBS.
     signature_algorithm: Vec<u8>,
@@ -91,6 +100,7 @@ impl Cert {
         let spki = next(der::SEQUENCE)?.raw.to_vec();
         let mut c = Cert {
             der: input.to_vec(),
+            sha256: DigestAlgorithm::Sha256.digest(&[input]),
             tbs: tbs.raw.to_vec(),
             signature_algorithm: alg.raw.to_vec(),
             signature,
@@ -239,6 +249,7 @@ struct Search<'a> {
     pool: &'a [Cert],
     at: i64,
     checks: usize,
+    done: &'a mut Checks,
     /// The first specific thing that went wrong.
     reason: Option<String>,
 }
@@ -283,7 +294,20 @@ impl<'a> Search<'a> {
                 return false;
             }
             self.checks = self.checks.saturating_add(1);
-            if let Err(why) = child.signed_by(issuer, &digest) {
+            let pair = [child.sha256.as_slice(), &issuer.sha256].concat();
+            let verified = match self.done.0.iter().find(|done| done.0 == pair) {
+                Some((_, known)) => known.clone(),
+                None if self.done.0.len() >= MAX_RUN_CHECKS => {
+                    self.reason = Some("too many certificate signatures in this file".into());
+                    return false;
+                }
+                None => {
+                    let found = child.signed_by(issuer, &digest);
+                    self.done.0.push((pair, found.clone()));
+                    found
+                }
+            };
+            if let Err(why) = verified {
                 self.fail(why);
                 continue;
             }
@@ -318,6 +342,9 @@ fn may_issue(ca: &Cert, is_root: bool, below: usize, at: i64) -> Result<(), Stri
     if ca.key_usage.is_some_and(|u| u & KU_KEY_CERT_SIGN == 0) {
         return why("may not sign certificates");
     }
+    if !is_root && ca.key.is_weak() {
+        return why("has an RSA key under 2048 bits");
+    }
     ca.valid_at(at)?;
     ca.check_extensions()
 }
@@ -331,6 +358,7 @@ pub(crate) fn check_path(
     pool: &[Cert],
     at: i64,
     tsa: bool,
+    done: &mut Checks,
 ) -> Result<(), String> {
     let why = |m: &str| Err(format!("the certificate \"{}\" {m}", leaf.label()));
     let not_tsa = tsa && !leaf.time_stamping;
@@ -358,6 +386,7 @@ pub(crate) fn check_path(
         pool,
         at,
         checks: 0,
+        done,
         reason: None,
     };
     if search.extend(&mut vec![leaf]) {
@@ -656,27 +685,117 @@ mod tests {
     fn paths() {
         let (root, leaf, tsa) = (root(), leaf(), tsa());
         let roots = std::slice::from_ref(&root);
-        check_path(&leaf, roots, &[], AT, false).unwrap();
-        check_path(&tsa, roots, &[], AT, true).unwrap();
+        check_path(&leaf, roots, &[], AT, false, &mut Checks::default()).unwrap();
+        check_path(&tsa, roots, &[], AT, true, &mut Checks::default()).unwrap();
         // A supplied root that signs itself.
-        check_path(&leaf, std::slice::from_ref(&leaf), &[], AT, false).unwrap();
+        check_path(
+            &leaf,
+            std::slice::from_ref(&leaf),
+            &[],
+            AT,
+            false,
+            &mut Checks::default(),
+        )
+        .unwrap();
         let err = |r: Result<(), String>| r.unwrap_err();
-        assert!(err(check_path(&leaf, roots, &[], 0, false)).contains("not yet valid"));
-        assert!(err(check_path(&leaf, roots, &[], i64::MAX, false)).contains("expired"));
-        assert!(err(check_path(&leaf, roots, &[], AT, true)).contains("timestamping"));
+        assert!(
+            err(check_path(
+                &leaf,
+                roots,
+                &[],
+                0,
+                false,
+                &mut Checks::default()
+            ))
+            .contains("not yet valid")
+        );
+        assert!(
+            err(check_path(
+                &leaf,
+                roots,
+                &[],
+                i64::MAX,
+                false,
+                &mut Checks::default()
+            ))
+            .contains("expired")
+        );
+        assert!(
+            err(check_path(
+                &leaf,
+                roots,
+                &[],
+                AT,
+                true,
+                &mut Checks::default()
+            ))
+            .contains("timestamping")
+        );
         assert_eq!(
-            err(check_path(&leaf, &[], &[], AT, false)),
+            err(check_path(
+                &leaf,
+                &[],
+                &[],
+                AT,
+                false,
+                &mut Checks::default()
+            )),
             "no path to a trusted root"
         );
         // An intermediate is not an anchor, and a signer is not a CA.
-        assert!(check_path(&leaf, &[], roots, AT, false).is_err());
-        assert!(check_path(&tsa, std::slice::from_ref(&leaf), roots, AT, false).is_err());
+        assert!(check_path(&leaf, &[], roots, AT, false, &mut Checks::default()).is_err());
+        assert!(
+            check_path(
+                &tsa,
+                std::slice::from_ref(&leaf),
+                roots,
+                AT,
+                false,
+                &mut Checks::default()
+            )
+            .is_err()
+        );
         // A certificate repeated many times neither loops nor helps.
         let pool = vec![root.clone(); 500];
-        assert!(check_path(&leaf, &[], &pool, AT, false).is_err());
+        assert!(check_path(&leaf, &[], &pool, AT, false, &mut Checks::default()).is_err());
         // A damaged certificate signature is refused.
         let mut forged = leaf.clone();
         forged.signature[10] ^= 1;
-        assert!(err(check_path(&forged, roots, &[], AT, false)).contains("does not verify"));
+        assert!(
+            err(check_path(
+                &forged,
+                roots,
+                &[],
+                AT,
+                false,
+                &mut Checks::default()
+            ))
+            .contains("does not verify")
+        );
+    }
+
+    #[test]
+    fn weak_issuers_and_the_limit_of_a_run() {
+        let (mut weak, leaf) = (root(), leaf());
+        let Key::Rsa { bits, .. } = &mut weak.key else {
+            panic!("an RSA root");
+        };
+        *bits = 1024;
+        // Only a supplied root may issue with such a key.
+        may_issue(&weak, true, 0, AT).unwrap();
+        let why = may_issue(&weak, false, 0, AT).unwrap_err();
+        assert!(why.contains("under 2048 bits"), "{why}");
+
+        let root = root();
+        let roots = std::slice::from_ref(&root);
+        let check = |done: &mut Checks| check_path(&leaf, roots, &[], AT, false, done);
+        // A check made before is not made again, whatever it found.
+        let pair = [leaf.sha256.as_slice(), &root.sha256].concat();
+        let mut done = Checks(vec![(pair, Err("seen".into()))]);
+        assert_eq!(check(&mut done), Err("seen".into()));
+        // A run makes only so many.
+        let mut done = Checks(vec![(Vec::new(), Ok(())); MAX_RUN_CHECKS]);
+        let why = check(&mut done).unwrap_err();
+        assert!(why.contains("too many certificate signatures"), "{why}");
     }
 }

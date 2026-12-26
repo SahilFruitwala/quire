@@ -11,12 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::appended::Section;
 use super::form::{self, FF_READ_ONLY, FieldType, Form, Node};
 use super::reach::{self, Referrers};
+use super::rescan::{self, Scan};
 use super::settled::Settled;
 use super::{ChangeKind, appended, charge};
 use crate::document::Document;
-use crate::error::Result;
+use crate::error::{Error, LimitKind, Result};
 use crate::limits::Limits;
 use crate::object::{Dict, ObjId, Object};
 use crate::pagetree::PageTree;
@@ -33,8 +35,37 @@ const XMP_STAMPS: [&[u8]; 6] = [
     b"pdf:Producer=\"",
     b"<pdf:Producer>",
 ];
+/// Keys whose value is a real number (ISO 32000-2), where a writer may put 20
+/// for 20.0, as Quire's does.
+const REAL_KEYS: [&[u8]; 23] = [
+    b"CA",
+    b"ca",
+    b"W",
+    b"UserUnit",
+    b"Dur",
+    b"LW",
+    b"ML",
+    b"FL",
+    b"SM",
+    b"LL",
+    b"LLE",
+    b"LLO",
+    b"ItalicAngle",
+    b"Ascent",
+    b"Descent",
+    b"Leading",
+    b"CapHeight",
+    b"XHeight",
+    b"StemV",
+    b"StemH",
+    b"AvgWidth",
+    b"MaxWidth",
+    b"MissingWidth",
+];
 /// Trailer keys that say how the file is put together.
-const FILE_KEYS: [&[u8]; 12] = [
+const FILE_KEYS: [&[u8]; 13] = [
+    // ISO/TS 32004: a MAC over the revision, new with every save.
+    b"AuthCode",
     b"DocChecksum",
     b"Prev",
     b"Size",
@@ -84,6 +115,7 @@ pub(super) fn compare(
     old: &Document,
     new: &Document,
     end: usize,
+    scan: &Scan,
     intact: &Intact,
     limits: &Limits,
     budget: &mut u64,
@@ -93,9 +125,9 @@ pub(super) fn compare(
     }
     let _old_op = old.operation();
     // First: it also keeps what follows off objects that share their bytes.
-    if !matches!(appended::doubtful(old, new, end, limits, budget), Ok(false)) {
+    let Ok(Some(sections)) = appended::read(old, new, end, limits, budget) else {
         return Changes::of(ChangeKind::Unknown);
-    }
+    };
     let mut cmp = Cmp {
         old,
         new,
@@ -111,9 +143,10 @@ pub(super) fn compare(
         stamped: false,
         repainted: BTreeSet::new(),
         judged: BTreeSet::new(),
+        compared: BTreeMap::new(),
         viewer: Viewer::default(),
     };
-    match cmp.run(end) {
+    match cmp.run(end, scan, &sections) {
         Ok(true) => cmp.out,
         _ => Changes::of(ChangeKind::Unknown),
     }
@@ -156,12 +189,21 @@ struct Viewer {
 /// by dictionary and raw data. One document's data is a prefix of the other's,
 /// so stream data at the same place needs no comparing.
 pub(super) fn same(od: &Document, a: &Object, nd: &Document, b: &Object) -> bool {
+    same_value(od, a, nd, b, false)
+}
+
+/// [`same`], where with `real` an integer is the real number of its value: in
+/// arrays, and under [`REAL_KEYS`]. Elsewhere a reader may ignore a real.
+fn same_value(od: &Document, a: &Object, nd: &Document, b: &Object, real: bool) -> bool {
     if a == b {
         return true;
     }
     match (a, b) {
         (Object::Array(a), Object::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(od, a, nd, b))
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(od, a, nd, b, true))
+        }
+        (Object::Integer(i), Object::Real(r)) | (Object::Real(r), Object::Integer(i)) => {
+            real && r.fract() == 0.0 && *r as i64 == *i
         }
         (Object::Dict(a), Object::Dict(b)) => same_dict(od, a, nd, b),
         (Object::Stream(a), Object::Stream(b)) => {
@@ -176,7 +218,9 @@ pub(super) fn same(od: &Document, a: &Object, nd: &Document, b: &Object) -> bool
 
 /// Whether two dictionaries are the same; an absent key is null.
 pub(super) fn same_dict(od: &Document, a: &Dict, nd: &Document, b: &Dict) -> bool {
-    pairs(a, b).values().all(|(a, b)| same(od, a, nd, b))
+    pairs(a, b)
+        .into_iter()
+        .all(|(key, (a, b))| same_value(od, a, nd, b, REAL_KEYS.contains(&key)))
 }
 
 /// Every key of either dictionary with its value in both.
@@ -284,6 +328,9 @@ struct Cmp<'a> {
     repainted: BTreeSet<String>,
     /// Annotations compared, by number: pages may share them.
     judged: BTreeSet<u32>,
+    /// Whether two values behind references differ, so that a pair many refer
+    /// to is read once.
+    compared: BTreeMap<(*const Object, *const Object), bool>,
     viewer: Viewer,
 }
 
@@ -328,15 +375,29 @@ impl<'a> Cmp<'a> {
         !same(self.old, a, self.new, b) || self.leads(a, reach)
     }
 
+    /// [`Cmp::altered`] for the value of the dictionary key `key`.
+    fn altered_at(&self, key: &[u8], a: &Object, b: &Object, reach: Reach) -> bool {
+        !same_value(self.old, a, self.new, b, REAL_KEYS.contains(&key)) || self.leads(a, reach)
+    }
+
     /// Whether a list of fields differs. Its fields are judged as fields;
     /// anything else in it must stay as it is.
-    fn list_altered(&self, a: &Object, b: &Object) -> Result<bool> {
+    fn list_altered(&mut self, a: &Object, b: &Object) -> Result<bool> {
         let (a, b) = (self.old.resolve(a)?, self.new.resolve(b)?);
+        let pair = (std::ptr::from_ref(a), std::ptr::from_ref(b));
+        if let Some(&known) = self.compared.get(&pair) {
+            return Ok(known);
+        }
+        if !self.charge(values(a).saturating_add(values(b))) {
+            return Err(Error::limit(LimitKind::ObjectCount, "too much to compare"));
+        }
         let other = match a {
             Object::Array(items) => items.iter().any(|o| self.not_a_field_and_altered(o)),
             a => self.leads(a, Reach::Deep),
         };
-        Ok(other || !same(self.old, a, self.new, b))
+        let altered = other || !same(self.old, a, self.new, b);
+        self.compared.insert(pair, altered);
+        Ok(altered)
     }
 
     fn not_a_field_and_altered(&self, o: &Object) -> bool {
@@ -347,12 +408,19 @@ impl<'a> Cmp<'a> {
     }
 
     /// `Ok(false)` when a limit stopped the comparison.
-    fn run(&mut self, end: usize) -> Result<bool> {
-        self.check_appended(end);
+    fn run(&mut self, end: usize, scan: &Scan, sections: &[Section]) -> Result<bool> {
+        // The bytes after the signature must be a revision of their own: the
+        // last `startxref` points into them.
+        if sections.is_empty() {
+            self.note(ChangeKind::Other);
+        }
         let old = self.old;
         let Some(referrers) = self.find_changed()? else {
             return Ok(false);
         };
+        if !rescan::same_objects(scan, old, self.new, end, sections, self.budget)? {
+            return Ok(false);
+        }
         let pages = old.page_tree()?;
         // Pages found by searching aren't the ones `/Pages` leads to.
         if pages.recovered {
@@ -393,31 +461,6 @@ impl<'a> Cmp<'a> {
         }
         self.field_values()?;
         Ok(true)
-    }
-
-    /// The bytes after the signature must be a revision of their own: the
-    /// last `startxref` points into them.
-    fn check_appended(&mut self, end: usize) {
-        let data = self.new.data();
-        let kw = b"startxref";
-        let offset = data
-            .windows(kw.len())
-            .rposition(|w| w == kw)
-            .and_then(|at| {
-                let rest = data.get(at.saturating_add(kw.len())..)?;
-                let start = rest.iter().position(u8::is_ascii_digit)?;
-                rest.get(start..)?
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit())
-                    .try_fold(0usize, |a, b| {
-                        a.checked_mul(10)?
-                            .checked_add(usize::from(b.saturating_sub(b'0')))
-                    })
-            });
-        let shift = self.new.xref().header_offset;
-        if offset.is_none_or(|o| o.saturating_add(shift) < end) {
-            self.note(ChangeKind::Other);
-        }
     }
 
     /// Fill [`Cmp::changed`] with the objects of the signed revision that
@@ -784,6 +827,7 @@ impl<'a> Cmp<'a> {
             }
             return Ok(true);
         };
+        let mut read = BTreeSet::new();
         for (_, (u, v)) in pairs(x, y) {
             if *u == Object::Null {
                 if *v != Object::Null {
@@ -792,23 +836,21 @@ impl<'a> Cmp<'a> {
                 continue;
             }
             let (u, v) = (old.resolve(u)?, new.resolve(v)?);
+            // Categories may share what they refer to, and what a pair shows
+            // was noted when it was first read.
+            let pair = (std::ptr::from_ref(u), std::ptr::from_ref(v));
+            if !read.insert(pair) {
+                continue;
+            }
+            if !self.charge(values(u).saturating_add(values(v))) {
+                return Ok(false);
+            }
             let (Object::Dict(u), Object::Dict(v)) = (u, v) else {
-                let len = match u {
-                    Object::Array(a) => a.len(),
-                    _ => 1,
-                };
-                if !self.charge(len) {
-                    return Ok(false);
-                }
                 if self.altered(u, v, Reach::Deep) {
                     self.note(ChangeKind::Other);
                 }
                 continue;
             };
-            // Categories may share one dictionary.
-            if !self.charge(u.len().saturating_add(v.len())) {
-                return Ok(false);
-            }
             for (_, (u, v)) in pairs(u, v) {
                 if *u == Object::Null && *v != Object::Null {
                     self.new_resources();
@@ -864,7 +906,7 @@ impl<'a> Cmp<'a> {
                     {
                         self.altered(x, y, Reach::Linked)
                     }
-                    _ => self.altered(x, y, Reach::Deep),
+                    _ => self.altered_at(key, x, y, Reach::Deep),
                 };
                 if altered {
                     self.note(ChangeKind::Other);
@@ -1025,7 +1067,7 @@ impl<'a> Cmp<'a> {
                         }
                         _ => Reach::Deep,
                     };
-                    self.altered(x, y, reach)
+                    self.altered_at(key, x, y, reach)
                 }) {
                     self.note(ChangeKind::Annotations);
                 }
@@ -1080,7 +1122,7 @@ impl<'a> Cmp<'a> {
                 b"V" if right != Right::Fill && matches!(old.resolve(x)?, Object::Dict(_)) => {
                     self.altered(x, y, Reach::Linked)
                 }
-                _ => self.altered(x, y, Reach::Deep),
+                _ => self.altered_at(key, x, y, Reach::Deep),
             };
             if !altered {
                 continue;
