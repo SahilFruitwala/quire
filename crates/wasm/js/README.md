@@ -63,7 +63,7 @@ Only the bytes a page needs are fetched when the server supports `Range` request
 
 | 1-based | 0-based |
 |---|---|
-| `rotate`, `deletePages`, `reorder`, `merge` page selections | `renderPage`, `pageText`, `pageInfo`, `drawText`, `redact`, `addAnnotation`, `links` |
+| `rotate`, `deletePages`, `reorder`, `merge` and `renderCbz` page selections | `renderPage`, `pageText`, `pageInfo`, `drawText`, `redact`, `addAnnotation`, `links` |
 
 ## Common tasks
 
@@ -108,6 +108,8 @@ const md = pdf.pageMarkdown(0);
 // Render the first page
 const { width, height, data } = pdf.renderPage(0, { scale: 2 });   // RGBA pixels
 const jpg = pdf.renderPageImage(0, { type: "jpeg", width: 300 });  // jpg.data
+const pam = pdf.renderPageImage(0, { type: "pam" });               // uncompressed; also "pnm"
+const cbz = pdf.renderCbz({ dpi: 150 });                           // every page as a comic book archive
 
 // Images to PDF, or a picture's size before placing it (EXIF orientation applied)
 const { width, height } = imageInfo(jpegBytes);
@@ -120,6 +122,8 @@ locked.save({ encrypt: { userPassword: "new-secret" } });   // saves are decrypt
 // Remove content for good (not just cover it)
 pdf.redact(0, [[72, 100, 300, 130]]);
 ```
+
+PNM and PAM are uncompressed image files that command-line image tools read directly. PNM has no transparency, and PAM keeps it. A CBZ holds one PNG or JPEG (`type: "jpeg"`) a page and records each image's resolution, so its pages open at their original size. The default `scale` of 1 is 72 dpi, so give `dpi` for a readable archive.
 
 ## Errors
 

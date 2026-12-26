@@ -55,7 +55,7 @@ async function sameAsPdf(workers) {
     assert.deepEqual(await pool.renderPage(0, { scale: 0.5 }), pdf.renderPage(0, { scale: 0.5 }));
     const region = { scale: 1.5, region: [10, 20, 30, 40] };
     assert.deepEqual(await pool.renderPage(0, region), pdf.renderPage(0, region));
-    for (const type of ["png", "jpeg"]) {
+    for (const type of ["png", "jpeg", "pnm", "pam"]) {
       const got = await pool.renderPage(0, { type, quality: 70 });
       const want = pdf.renderPageImage(0, { type, quality: 70 });
       assert.deepEqual({ ...got, data: Array.from(got.data) }, { ...want, data: Array.from(want.data) });

@@ -1,11 +1,15 @@
-//! PNG and JPEG files from a rendered page (#123).
+//! PNG, JPEG, PNM and PAM files from a rendered page (#123, D294).
 //!
 //! PNG is written here: 8 bits per channel in the pixmap's own layout,
 //! each row filtered with whichever of the five PNG filters gives the
 //! smallest sum of absolute differences (the usual heuristic), then
 //! zlib-compressed with the engine's deflate. JPEG goes through
 //! `jpeg-encoder`, already used by compress (D8); it has no alpha, so
-//! formats with alpha are composited over white first.
+//! formats with alpha are composited over white first. PNM (binary PGM or
+//! PPM) has none either and takes the same samples; PAM keeps every
+//! channel as it is.
+
+use std::borrow::Cow;
 
 use super::{PixelFormat, Pixmap};
 use crate::error::{Error, ErrorKind, Result};
@@ -32,7 +36,7 @@ const CRC_TABLE: [u32; 256] = {
     t
 };
 
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut c = 0xFFFF_FFFFu32;
     for b in parts.iter().flat_map(|p| p.iter()) {
         let i = usize::from((c as u8) ^ b);
@@ -211,13 +215,39 @@ pub(crate) fn png(data: &[u8], width: u32, height: u32, colour_type: u8) -> Vec<
     };
     let w = width as usize;
     let raw = png_rows(data, w, height as usize, w.saturating_mul(bpp), bpp);
+    png_file(&raw, width, height, colour_type, None)
+}
+
+/// `pHYs` pixels per metre for `dpi`, when the chunk can say it.
+fn per_metre(dpi: f64) -> Option<u32> {
+    let v = (dpi / 0.0254).round();
+    (v.is_finite() && v >= 1.0).then(|| v.min(f64::from(i32::MAX)) as u32)
+}
+
+/// A PNG file of the filtered rows `raw` (see [`png_rows`]), with its
+/// resolution in a `pHYs` chunk when `density` (dots per inch across and
+/// down) is given and usable.
+fn png_file(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    colour_type: u8,
+    density: Option<(f64, f64)>,
+) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, colour_type, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", &deflate_samples(&raw));
+    if let Some((Some(x), Some(y))) = density.map(|(x, y)| (per_metre(x), per_metre(y))) {
+        let mut phys = Vec::with_capacity(9);
+        phys.extend_from_slice(&x.to_be_bytes());
+        phys.extend_from_slice(&y.to_be_bytes());
+        phys.push(1); // unit: metre
+        chunk(&mut out, b"pHYs", &phys);
+    }
+    chunk(&mut out, b"IDAT", &deflate_samples(raw));
     chunk(&mut out, b"IEND", &[]);
     out
 }
@@ -240,6 +270,12 @@ impl Pixmap {
     /// The page as a PNG file, in this pixmap's format (gray, gray and
     /// alpha, RGB or RGBA; 8 bits per channel).
     pub fn to_png(&self) -> Vec<u8> {
+        self.to_png_at(None)
+    }
+
+    /// [`Pixmap::to_png`], recording `density` (dots per inch across and
+    /// down) when given.
+    pub(super) fn to_png_at(&self, density: Option<(f64, f64)>) -> Vec<u8> {
         let bpp = self.format.channels();
         let colour_type: u8 = match self.format {
             PixelFormat::Gray => 0,
@@ -254,22 +290,68 @@ impl Pixmap {
             self.stride,
             bpp,
         );
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&self.width.to_be_bytes());
-        ihdr.extend_from_slice(&self.height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, colour_type, 0, 0, 0]);
-        chunk(&mut out, b"IHDR", &ihdr);
-        chunk(&mut out, b"IDAT", &deflate_samples(&raw));
-        chunk(&mut out, b"IEND", &[]);
-        out
+        png_file(&raw, self.width, self.height, colour_type, density)
     }
 
     /// The page as a baseline JPEG file at `quality` (1–100; values out of
     /// range are clamped). Gray formats give a grayscale JPEG, the others
     /// RGB; alpha is composited over white, since JPEG has none.
-    #[allow(clippy::arithmetic_side_effects)] // byte products in u32
     pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+        let (px, comps) = self.flattened()?;
+        let (w, h) = (self.width as usize, self.height as usize);
+        crate::images::encode_jpeg(&px, w, h, comps, quality.clamp(1, 100))
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "page too large for JPEG"))
+    }
+
+    /// The page as a binary PNM file (D294): a PGM (`P5`) for the gray
+    /// formats, else a PPM (`P6`). Alpha is composited over white, as in
+    /// [`Pixmap::to_jpeg`], since PNM has none.
+    pub fn to_pnm(&self) -> Result<Vec<u8>> {
+        let (px, comps) = self.flattened()?;
+        let magic = if comps == 1 { "P5" } else { "P6" };
+        let mut out = format!("{magic}\n{} {}\n255\n", self.width, self.height).into_bytes();
+        out.extend_from_slice(&px);
+        Ok(out)
+    }
+
+    /// The page as a PAM file (`P7`, D294) holding this pixmap's own
+    /// channels: gray, gray and alpha, RGB or RGBA, with alpha not
+    /// premultiplied, as in [`Pixmap::to_png`].
+    pub fn to_pam(&self) -> Result<Vec<u8>> {
+        let depth = self.format.channels();
+        let kind = match self.format {
+            PixelFormat::Gray => "GRAYSCALE",
+            PixelFormat::GrayAlpha => "GRAYSCALE_ALPHA",
+            PixelFormat::Rgb => "RGB",
+            PixelFormat::Rgba => "RGB_ALPHA",
+        };
+        let mut out = format!(
+            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {depth}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n",
+            self.width, self.height
+        )
+        .into_bytes();
+        let row_len = (self.width as usize).saturating_mul(depth);
+        let h = self.height as usize;
+        out.reserve(row_len.saturating_mul(h).min(self.data.len()));
+        for y in 0..h {
+            out.extend_from_slice(self.row(y, row_len)?);
+        }
+        Ok(out)
+    }
+
+    /// The first `row_len` bytes of row `y`.
+    fn row(&self, y: usize, row_len: usize) -> Result<&[u8]> {
+        let start = y.saturating_mul(self.stride);
+        self.data
+            .get(start..start.saturating_add(row_len))
+            .ok_or_else(short)
+    }
+
+    /// The samples of an image without alpha, rows packed, and their
+    /// components: gray (1) for the gray formats, else RGB (3), with alpha
+    /// composited over white. JPEG and PNM take these.
+    #[allow(clippy::arithmetic_side_effects)] // byte products in u32
+    fn flattened(&self) -> Result<(Cow<'_, [u8]>, usize)> {
         let (w, h) = (self.width as usize, self.height as usize);
         let bpp = self.format.channels();
         let (comps, alpha) = match self.format {
@@ -279,23 +361,18 @@ impl Pixmap {
             PixelFormat::Rgba => (3, true),
         };
         let row_len = w.saturating_mul(bpp);
-        // Packed rows without alpha are already what the encoder takes: no
-        // copy (D233).
+        // Packed rows without alpha are already what's wanted: no copy
+        // (D233).
         if !alpha && self.stride == row_len {
             let px = self
                 .data
                 .get(..row_len.saturating_mul(h))
-                .ok_or_else(|| Error::new(ErrorKind::Internal, "pixmap shorter than its size"))?;
-            return crate::images::encode_jpeg(px, w, h, comps, quality.clamp(1, 100))
-                .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "page too large for JPEG"));
+                .ok_or_else(short)?;
+            return Ok((Cow::Borrowed(px), comps));
         }
         let mut px = Vec::with_capacity(w.saturating_mul(h).saturating_mul(comps));
         for y in 0..h {
-            let start = y.saturating_mul(self.stride);
-            let row = self
-                .data
-                .get(start..start.saturating_add(row_len))
-                .ok_or_else(|| Error::new(ErrorKind::Internal, "pixmap shorter than its size"))?;
+            let row = self.row(y, row_len)?;
             if !alpha {
                 px.extend_from_slice(row);
                 continue;
@@ -316,9 +393,12 @@ impl Pixmap {
                 );
             }
         }
-        crate::images::encode_jpeg(&px, w, h, comps, quality.clamp(1, 100))
-            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "page too large for JPEG"))
+        Ok((Cow::Owned(px), comps))
     }
+}
+
+fn short() -> Error {
+    Error::new(ErrorKind::Internal, "pixmap shorter than its size")
 }
 
 #[cfg(test)]
@@ -590,6 +670,114 @@ mod tests {
                     &p.data[y * p.stride..y * p.stride + row]
                 );
             }
+        }
+    }
+
+    /// The samples of `p`'s rows without their padding.
+    fn packed(p: &Pixmap) -> Vec<u8> {
+        let row = p.width as usize * p.format.channels();
+        p.data
+            .chunks(p.stride)
+            .flat_map(|r| r[..row].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn pam_holds_every_format_as_it_is() {
+        for (format, depth, kind) in [
+            (PixelFormat::Gray, 1, "GRAYSCALE"),
+            (PixelFormat::GrayAlpha, 2, "GRAYSCALE_ALPHA"),
+            (PixelFormat::Rgb, 3, "RGB"),
+            (PixelFormat::Rgba, 4, "RGB_ALPHA"),
+        ] {
+            let p = pixmap(format, 7, 3);
+            let mut want = format!(
+                "P7\nWIDTH 7\nHEIGHT 3\nDEPTH {depth}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n"
+            )
+            .into_bytes();
+            want.extend(packed(&p));
+            assert_eq!(p.to_pam().unwrap(), want, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn pnm_is_a_pgm_or_ppm_with_alpha_over_white() {
+        for (format, header) in [
+            (PixelFormat::Gray, "P5\n7 3\n255\n"),
+            (PixelFormat::Rgb, "P6\n7 3\n255\n"),
+        ] {
+            let p = pixmap(format, 7, 3);
+            let mut want = header.as_bytes().to_vec();
+            want.extend(packed(&p));
+            assert_eq!(p.to_pnm().unwrap(), want, "{format:?}");
+        }
+        // Alpha 0 is white, 255 the colour, between them the rounded mix.
+        let data = vec![0, 0, 0, 0, 10, 20, 30, 255, 0, 100, 200, 128, 9, 9, 9];
+        let rgba = Pixmap {
+            width: 3,
+            height: 1,
+            stride: 15,
+            format: PixelFormat::Rgba,
+            data,
+        };
+        let mut want = b"P6\n3 1\n255\n".to_vec();
+        want.extend([255, 255, 255, 10, 20, 30, 127, 177, 227]);
+        assert_eq!(rgba.to_pnm().unwrap(), want);
+        let gray = Pixmap {
+            width: 1,
+            height: 2,
+            stride: 3,
+            format: PixelFormat::GrayAlpha,
+            data: vec![0, 0, 7, 100, 128],
+        };
+        let mut want = b"P5\n1 2\n255\n".to_vec();
+        want.extend([255, 177]);
+        assert_eq!(gray.to_pnm().unwrap(), want);
+    }
+
+    #[test]
+    fn a_short_pixmap_is_an_error() {
+        for format in [
+            PixelFormat::Gray,
+            PixelFormat::GrayAlpha,
+            PixelFormat::Rgb,
+            PixelFormat::Rgba,
+        ] {
+            let mut p = pixmap(format, 7, 3);
+            p.data.truncate(p.stride);
+            for r in [p.to_pam(), p.to_pnm(), p.to_jpeg(80)] {
+                assert_eq!(r.unwrap_err().kind, ErrorKind::Internal, "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn phys_gives_the_density_in_pixels_per_metre() {
+        let p = pixmap(PixelFormat::Rgb, 4, 2);
+        let plain = p.to_png();
+        assert!(!plain.windows(4).any(|w| w == b"pHYs"));
+        let with = p.to_png_at(Some((72.0, 300.0)));
+        // Signature and IHDR, then the chunk, then the rest unchanged.
+        let ihdr = 8 + 25;
+        assert_eq!(with[..ihdr], plain[..ihdr]);
+        assert_eq!(with[ihdr..ihdr + 8], [0, 0, 0, 9, b'p', b'H', b'Y', b's']);
+        let mut body = Vec::new();
+        body.extend(2835u32.to_be_bytes());
+        body.extend(11811u32.to_be_bytes());
+        body.push(1);
+        assert_eq!(with[ihdr + 8..ihdr + 17], body[..]);
+        assert_eq!(
+            with[ihdr + 17..ihdr + 21],
+            crc32(&[b"pHYs", &body]).to_be_bytes()
+        );
+        assert_eq!(with[ihdr + 21..], plain[ihdr..]);
+        for d in [
+            (0.0, 72.0),
+            (72.0, 0.0),
+            (f64::NAN, 72.0),
+            (72.0, f64::INFINITY),
+        ] {
+            assert_eq!(p.to_png_at(Some(d)), plain, "{d:?}");
         }
     }
 

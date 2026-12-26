@@ -85,3 +85,104 @@ for (const [name, make] of [
     }
   });
 }
+
+// Three pages, each of its own size and colour; the last has an annotation
+// and the first a layer (object 7).
+const book = () => {
+  const stream = (dict, data) => `<<${dict} /Length ${data.length}>>\nstream\n${data}\nendstream`;
+  const objects = [
+    "<</Type /Catalog /Pages 2 0 R /OCProperties <</OCGs [7 0 R] /D <<>>>>>>",
+    "<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 6 0 R /Resources <</Properties <</L 7 0 R>>>>>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 250 120] /Rotate 90 /Contents 8 0 R>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 150 100] /Annots [9 0 R]>>",
+    stream("", "/OC /L BDC 1 0 0 rg 10 10 60 40 re f EMC"),
+    "<</Type /OCG /Name (Box)>>",
+    stream("", "0 1 0 rg 10 10 60 40 re f"),
+    "<</Type /Annot /Subtype /Square /Rect [10 10 90 90] /AP <</N 10 0 R>>>>",
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 80 80]", "0 0 1 rg 0 0 80 80 re f"),
+  ];
+  let out = "%PDF-1.7\n";
+  objects.forEach((o, i) => { out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  return new TextEncoder().encode(out + "trailer\n<</Root 1 0 R>>\n%%EOF\n");
+};
+
+// The members of a stored ZIP, in archive order.
+const members = (zip) => {
+  const v = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  const out = [];
+  let at = 0;
+  while (v.getUint32(at, true) === 0x04034b50) {
+    assert.equal(v.getUint16(at + 8, true), 0, "stored");
+    const size = v.getUint32(at + 18, true);
+    const start = at + 30 + v.getUint16(at + 26, true) + v.getUint16(at + 28, true);
+    out.push({ name: new TextDecoder().decode(zip.subarray(at + 30, start)), data: zip.subarray(start, start + size) });
+    at = start + size;
+  }
+  assert.equal(v.getUint32(at, true), 0x02014b50);
+  return out;
+};
+const size = (pdf, i) => { const p = pdf.pageInfo(i); return [p.width, p.height]; };
+
+test("renderCbz writes a CBZ that opens with the same page sizes (D294)", () => {
+  using pdf = Pdf.open(book());
+  for (const opts of [{}, { scale: 2 }, { dpi: 150, format: "rgb" }]) {
+    const cbz = pdf.renderCbz(opts);
+    assert.ok(cbz instanceof Uint8Array);
+    assert.equal(detectFormat(cbz), "cbz");
+    assert.deepEqual(members(cbz).map((m) => m.name), ["0001.png", "0002.png", "0003.png"]);
+    using back = Pdf.open(cbz);
+    assert.equal(back.pageCount, 3);
+    for (let i = 0; i < 3; i++) {
+      size(back, i).forEach((v, k) => assert.ok(Math.abs(v - size(pdf, i)[k]) < 0.05, `${JSON.stringify(opts)} page ${i}: ${v}`));
+    }
+  }
+});
+
+test("renderCbz takes pages in the order given, as JPEG too", () => {
+  using pdf = Pdf.open(book());
+  const want = (page, opts) => Array.from(pdf.renderPageImage(page, opts).data);
+  // PNG members are renderPageImage's files with a pHYs chunk after IHDR.
+  const noPhys = (png) => [...png.subarray(0, 33), ...png.subarray(33 + 21)];
+  for (const pages of [[3, 1, 3], "3,1,3"]) {
+    const got = members(pdf.renderCbz({ pages }));
+    assert.deepEqual(got.map((m) => m.name), ["0001.png", "0002.png", "0003.png"]);
+    [2, 0, 2].forEach((page, i) => assert.deepEqual(noPhys(got[i].data), want(page)));
+  }
+  const jpg = members(pdf.renderCbz({ pages: "2-3", type: "jpeg", quality: 60, dpi: 150 }));
+  assert.deepEqual(jpg.map((m) => m.name), ["0001.jpg", "0002.jpg"]);
+  // JPEG members differ from renderPageImage's only in the JFIF density.
+  jpg.forEach((m, i) => {
+    const plain = want(i + 1, { type: "jpeg", quality: 60, dpi: 150 });
+    assert.deepEqual(Array.from(m.data.subarray(18)), plain.slice(18));
+    assert.deepEqual(Array.from(m.data.subarray(13, 18)), [1, 0, 150, 0, 150]);
+  });
+  using back = Pdf.open(pdf.renderCbz({ type: "jpeg", dpi: 144 }));
+  assert.deepEqual(size(back, 1), size(pdf, 1));
+});
+
+test("renderCbz passes render options on", () => {
+  using pdf = Pdf.open(book());
+  const first = (opts) => Array.from(members(pdf.renderCbz(opts))[0].data);
+  const layer = pdf.layers[0].id;
+  assert.notDeepEqual(first({ pages: [1], layers: { [layer]: false } }), first({ pages: [1] }));
+  // The choice was for that call only.
+  assert.deepEqual(first({ pages: [1] }), first({ pages: [1] }));
+  assert.notDeepEqual(first({ pages: [3], annotations: false }), first({ pages: [3] }));
+  assert.notDeepEqual(first({ pages: [1], background: [0, 0, 0] }), first({ pages: [1] }));
+  const view = pdf.renderPageView(0);
+  pdf.renderCbz({ pages: [1] });
+  throwsCode(() => view.data, "stale");
+});
+
+test("renderCbz refuses what it can't write", () => {
+  using pdf = Pdf.open(book());
+  for (const opts of [
+    { region: [0, 0, 10, 10] }, { colour: "red" }, { type: "pnm" }, { type: "pixels" }, { quality: 0 }, { quality: 101 },
+    { type: "jpeg", transparent: true }, { pages: [] }, { pages: "" }, { pages: [0] }, { pages: [4] }, { pages: 1 },
+    { scale: 0 }, { layers: { 999: true } }, { maxBytes: 100 }, null,
+  ]) {
+    throwsCode(() => pdf.renderCbz(opts), "invalid-argument");
+  }
+  assert.ok(pdf.renderCbz({ transparent: true }).length > 0);
+});
