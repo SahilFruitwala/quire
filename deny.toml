@@ -20,6 +20,10 @@ allow = [
   # Independent JPEG Group licence: permissive, requires attribution
   # (THIRD_PARTY_NOTICES). jpeg-encoder's forward DCT is IJG-derived (D8, D23).
   "IJG",
+  # The FreeType Project licence: permissive, asks for credit
+  # (THIRD_PARTY_NOTICES). skrifa's TrueType interpreter is in part a port of
+  # FreeType (D303).
+  "FTL",
 ]
 
 [licenses.private]

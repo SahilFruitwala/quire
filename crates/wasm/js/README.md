@@ -151,6 +151,8 @@ import { loadShaper } from "@sahil_fruitwala/quire-pdf-codecs/shaping";
 registerShaper(await loadShaper());
 ```
 
+Some TrueType fonts (DFKaiShu, MingLiU and such) are only drawn right with their instructions run, by a third module of the package: `registerFontInstructions(await loadFontInstructions())`, with `loadFontInstructions` from `@sahil_fruitwala/quire-pdf-codecs/instructions`.
+
 When rendering, text in fonts a PDF doesn't embed is skipped until there is a substitute. `loadMissingFonts` fetches only the ones a page needs, Chinese, Japanese and Korean included:
 
 ```js
