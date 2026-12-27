@@ -4165,6 +4165,17 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
 
+## D305 — One work limit for a glyph and all its parts
+Decided 2026-12-27.
+- **Problem:** the depth of nested glyphs was limited, but not how many there were in all. One letter in a crafted font could take minutes, or all memory: a TrueType composite of 1,000 parts nested 8 deep (a 49 KB PDF), or a Type 1 or CFF accented glyph that names itself as its base and accent, which ran up to 2^10 times with 200,000 operators each. Calling a large Type 1 subroutine many times was slow too, as each call copied it.
+- **TrueType:** a glyph has 65,535 to spend: 1 for each component, and for each simple part its points (or contours, if more). A single simple glyph had that limit already.
+- **Type 1 and CFF:** the base and accent count against the glyph's 200,000 operators. Type 1 subroutines are no longer copied.
+- **Past the limit:** the glyph isn't drawn, as for other glyphs that are too large. *Rejected:* drawing the parts that fit, which costs the time and shows a wrong glyph.
+- **Measured** (native, one page at 72 dpi): the TrueType file ran out of memory at 4 GB and now takes 0.01 s; the Type 1 and CFF ones took over 12 s and 3 GB, and now 0.01 s; 60,000 calls of a 2 MB subroutine, 9 s to 0.02 s.
+- **Not done:** a limit across the glyphs of a page. Each distinct glyph can still cost up to its own limit.
+- **Tests:** in `truetype.rs`, `type1.rs` and `cff.rs` of `crates/core/src/render/fonts`.
+- **Size:** core WASM 2,725,345 → 2,725,406 bytes (+61).
+
 ## D303 — Fonts that need their TrueType instructions are drawn with skrifa
 Decided 2026-12-26. Adds an optional module beside D68, D112 and D273's.
 - **Problem:** some TrueType fonts (DFKaiShu, MingLiU and such, "tricky" in FreeType's word) store the parts of composite glyphs out of place, and their instructions move them. Quire runs no instructions, so strokes were missing or misplaced. 8 of the 1,000 tier-C files hold such fonts.
