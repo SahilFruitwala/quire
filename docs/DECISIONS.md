@@ -207,7 +207,7 @@ Amends D28.
   - Circles are four Béziers.
   - Free text uses the D28 Helvetica/WinAnsi layout with word wrap, clipped to the box. `/DA` is set and `/Contents` defaults to the text.
   - The note icon is a small filled square with three lines. It is not a copy of any viewer's icon.
-- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations. *Editing and deleting: D104. Popups, replies, line endings, clouds, stamps, callouts, carets and file attachments: D186.*
+- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations. *Editing and deleting: D104. Popups, replies, line endings, clouds, stamps, callouts, carets and file attachments: D186. Squiggly underlines and dashed borders: D301.*
 - **Limits:** numbers must be finite. Colours and opacity are clamped to 0–1, the width to 0–1000 and the font size to 1–500. At most 100,000 points per annotation. An empty quad list, or a polygon with fewer than two points, throws `invalid-argument`.
 - **Check:** every type drawn over a corpus page passes qpdf. pdf.js renders them all as expected, checked by eye.
 
@@ -3554,7 +3554,7 @@ Decided 2026-12-22. Amends D157. `wheels-release` waited for all five wheels, so
 - **Order:** the wheels start after the package job, which makes the release they are attached to. A release takes that much longer (about 2.5 minutes).
 - **Re-runs:** the upload replaces files of the same name, so re-running failed jobs works after a partial upload.
 - **Permissions:** the build job stays read-only; only the attach job can write to the release.
-- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release.
+- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release. *Amended by D304:* they are built on Linux.
 
 ## D239 — Drawing on a page keeps its content streams
 Decided 2026-12-23. Amends D53, D122 and D128; follows D124.
@@ -4196,6 +4196,18 @@ Decided 2026-12-26. Found by comparing tier C with MuPDF, PDFium and Poppler as 
 - **Tier C** (first three pages of each file at 0.5×, before against after): 7 of 2,288 renders changed. They are the pages of 0000788.pdf (the profile), and page 1 of 0000339.pdf (a logo) and of 0000303, 0000310 and 0000430.pdf (a small image that was missing). All are closer to Poppler's.
 - **Size:** core WASM is 2,723,554 bytes, 3,767 under the limit.
 
+## D301 — Squiggly underlines and dashed borders
+Decided 2026-12-27. Amends D32 and D186. ISO 32000-1 §12.5.4 and §12.5.6.10 only.
+- **Squiggly:** `type: "squiggly"` (`/Squiggly`) takes quads or rects like the other text markup. The appearance is one zigzag along each quad's bottom edge, from 3% to 15% of its height, at about 45°, 5% of the height thick. All quads together take at most about 125,000 points, so a flat, very wide quad can't make a huge stream.
+- **Dashes:** `Annotation::dash` (`dash: [6, 3]`) on squares, circles, lines, polygons, polylines, ink and callouts writes `/BS << /S /D /D [6 3] >>` and the `d` operator. Other types refuse it.
+  - Dashes have butt caps, because the round ones that solid borders have lengthen each dash by the width and close the gaps. A pattern with a zero length keeps round caps: `[0, 4]` is dots.
+  - Line endings stay solid, and so does a dot in dashed ink.
+- **Reading:** `/BS /S /D` (3 when it has no `/D`), or `/Border`'s dash array when there is no `/BS`. Changing another property of such an annotation used to make it solid; now its dashes stay.
+- **Unknown keys:** JavaScript's `addAnnotation` ignored them, so a misspelt option did nothing. They now throw `invalid-argument`, as in `updateAnnotation` and Python. The keys only `annotations()` gives are still ignored, so a listed entry can be added again as a copy.
+- **C:** `QuireAnnotation` has no `struct_size`, so the dash comes through new functions, `quire_add_annotation_with_dash` and `quire_update_annotation_with_dash`, not a new field.
+- **Not done:** beveled, inset and underlined borders, a dash phase (`/BS` has none), and a dashed frame on stamps.
+- **Size:** core WASM 2,725,345 → 2,726,013 bytes (+668), 1,308 under the limit. The feature alone added 3,727. Setting dictionary keys in `annots.rs` through one function kept out of line took 3,150 back.
+
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.
 - **Problem:** an edit couldn't be taken back. A caller had to keep the file's bytes from before it and open them again, losing its handles.
@@ -4216,9 +4228,9 @@ Decided 2026-12-26.
 ## D299 — The Python package is published on PyPI
 Decided 2026-12-26, at the owner's go-ahead. Amends D157, which kept the package private.
 - **Name:** `quire-pdf-engine`, still imported as `quire`. PyPI refuses a name that differs from an existing project's only by punctuation, and `quirepdf` is a client for an unrelated PDF service. `quire` is taken too, by a project with a module of the same name, so the two can't be installed together.
-- **`publish-pypi.yml`** takes the wheels from a GitHub release, where `wheel.yml` has tested them, and builds nothing. It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
+- **`publish-pypi.yml`** takes the wheels from a GitHub release, and builds nothing. `wheel.yml` has tested them, except the macOS ones, which `wheel-macos-test.yml` tries two hours before each weekly run (D304). It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
 - **Once a week, not on every release.** A version is about 38 MB of wheels and PyPI gives a project 10 GB, about 270 versions. December 2026 had days with ten releases, which would use that up in a month or two. A run by hand can publish any version, or try one on TestPyPI.
-- **Only whole releases:** the default is the newest release with all five wheels, since GitHub sometimes has no Mac for the macOS ones.
+- **Only whole releases:** the default is the newest release with all five wheels, since one platform can fail without holding back the others (D238).
 - **The weekly run does nothing until the project exists**, which the first run by hand makes.
 - **Not done:** an sdist, musllinux and Windows arm64 wheels, as in D157.
 
@@ -4251,3 +4263,11 @@ Decided 2026-12-27, at the owner's go-ahead. Closes D295's "prebuilt binaries".
 - **Windows fix:** an output that is a hard link to an input was not recognised there, so the input was overwritten. `same-file` compares them, as std can't on stable Rust. It is a dependency on Windows only.
 - **Licences:** `THIRD_PARTY_NOTICES` now has the full text of the OFL and of Adobe's BSD licence. The fonts and CMaps compiled into native builds need them with every copy, and neither these downloads nor the wheels had them.
 - **Not done:** signing with an Apple or Microsoft certificate, so macOS blocks a copy downloaded with a browser until its quarantine mark is removed; musl and Windows arm64 builds; Homebrew, winget and other package managers.
+
+## D304 — The macOS wheels are built on Linux
+Decided 2026-12-27, at the owner's go-ahead. Amends D157 and D238. v1.57.0 and v1.57.1 have no macOS wheels, because GitHub had no Mac free within 15 minutes and cancelled the job, and a waiting job also held back the next release.
+- **Change:** `version.yml` builds both macOS wheels on an Ubuntu runner. `scripts/build-wheel.sh --target <arch>-apple-darwin` does it on Linux; on a Mac it works as before. The tags are unchanged: macOS 11.0 for arm64, 10.12 for x86_64.
+- **Linker:** the `lld` that comes with rustup. All it lacks is an SDK, and that needs only stubs of the system libraries: libSystem's comes from the `ziglang` package, pinned in `wheel.yml`, and libiconv's is empty, as nothing in it is used. Any other library fails to link.
+- *Rejected:* `cargo-zigbuild`, which D302 uses for the command-line tool. Zig's linker ignores the list of symbols to export, so the x86_64 library exported 8,858 instead of the C API's 154, and was 10.4 MB in gzip instead of 8.8 MB.
+- **Signing:** lld signs the arm64 library ad hoc, as Apple's linker does. macOS wouldn't load it otherwise.
+- **Tests:** a release no longer tests the arm64 wheel; x86_64 never was. `wheel-macos-test.yml` tests both from the newest release on a Mac, once a week or by hand, apart from releases so that its wait holds nothing back.

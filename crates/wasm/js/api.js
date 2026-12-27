@@ -81,6 +81,15 @@ const ENCRYPT_KEYS = ["userPassword", "ownerPassword", "method", "permissions"];
 // Permission names and their bits in RawEncrypt (D118).
 const PERMISSIONS = ["print", "printHighQuality", "modify", "copy", "annotate", "fillForms", "accessibility", "assemble"];
 const IMAGE_KEYS = ["quality", "maxDpi", "grayscale", "bilevel", "minSsim", "minQuality", "minPalettePsnr"];
+// `addAnnotation` spec keys (D32, D186): those `updateAnnotation` changes,
+// those only a new annotation takes, and those `annotations()` adds to an
+// entry, which are ignored so that it can be passed back as a copy.
+const ANNOT_GEOM_KEYS = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize", "name", "paragraph", "callout"];
+const ANNOT_STYLE_KEYS = ["color", "fill", "opacity", "width", "lineEnds", "cloud", "dash"];
+const ANNOT_TEXT_KEYS = ["contents", "author", "date"];
+const ANNOT_CHANGE_KEYS = [...ANNOT_GEOM_KEYS, ...ANNOT_STYLE_KEYS, ...ANNOT_TEXT_KEYS];
+const ANNOT_NEW_KEYS = ["type", "mode", "image", "fit", "parent", "open", "replyTo", "group", "file", "fileName", "icon", "mime"];
+const ANNOT_LISTED_KEYS = ["id", "subtype", "flags", "modified", "created", "popup"];
 const SIGN_KEYS = [
   "certificate", "chain", "signer", "timestamp", "field", "fieldName", "page", "rect",
   "digest", "date", "name", "reason", "location", "contactInfo", "contentsSize",
@@ -651,7 +660,7 @@ function annotationArgs(spec) {
   const id = (v, name) => { if (!Number.isInteger(v) || v <= 0 || v > 0xffffffff) throw invalid(`${name} must be an annotation id`); return v; };
   switch (type) {
     case "note": geom = pt(spec.at); break;
-    case "highlight": case "underline": case "strikeout": {
+    case "highlight": case "underline": case "strikeout": case "squiggly": {
       if (spec.quads !== undefined) geom = spec.quads.flatMap((q) => nums(q, 8));
       else if (Array.isArray(spec.rects)) geom = spec.rects.flatMap((q) => { const [x0, y0, x1, y1] = nums(q, 4); return [x0, y1, x1, y1, x0, y0, x1, y0]; });
       else throw invalid(`${type} needs quads or rects`);
@@ -694,6 +703,8 @@ function annotationArgs(spec) {
   if (cloud !== 0 && cloud !== 1 && cloud !== 2) throw invalid("cloud is 1 or 2");
   const callout = spec.callout === undefined ? [] : pts(spec.callout);
   if (callout.length !== 0 && type !== "freetext") throw invalid("callout is for freetext");
+  const dash = spec.dash === undefined ? [] : spec.dash;
+  if (!Array.isArray(dash)) throw invalid("dash must be an array of lengths");
   const str = (v, name) => { if (v !== undefined && typeof v !== "string") throw invalid(`${name} must be a string`); return v; };
   let date = spec.date;
   if (date instanceof Date) {
@@ -710,7 +721,7 @@ function annotationArgs(spec) {
     str(spec.author, "author"), str(spec.contents, "contents"), date,
     type === "attachment" ? spec.fileName : spec.text, spec.fontSize === undefined ? 12 : num(spec.fontSize),
     // After `content` and `update`.
-    parent, data, label, mime, flag, Uint8Array.from(ends), cloud, Float64Array.from(callout),
+    parent, data, label, mime, flag, Uint8Array.from(ends), cloud, Float64Array.from(callout), Float64Array.from(dash.map(num)),
   ];
 }
 
@@ -1500,10 +1511,14 @@ export class Pdf {
    * appearance into the page content and leaves no annotation (D61).
    * Returns the new annotation's id (`annotations` lists it too), which a
    * pop-up (`parent`) or reply (`replyTo`) takes; 0 in "content" mode.
+   * An unknown key in `spec` is `invalid-argument`. The keys `annotations`
+   * adds to an entry (`id`, `subtype`, `flags`, `modified`, `created`,
+   * `popup`) are ignored, so a listed entry can be passed back as a copy.
    */
   addAnnotation(page, spec) {
     const r = this.#live();
     if (!Number.isInteger(page) || page < 0) throw invalid("page must be a non-negative integer");
+    checkKeys(spec, [...ANNOT_CHANGE_KEYS, ...ANNOT_NEW_KEYS, ...ANNOT_LISTED_KEYS], "annotation");
     const mode = spec.mode ?? "annotation";
     if (mode !== "annotation" && mode !== "content") throw invalid('mode is "annotation" or "content"');
     return addAnnotationCall(r, page, spec, mode === "content", 0);
@@ -1513,9 +1528,9 @@ export class Pdf {
    * The annotations of page `page` (0-based, #135), in order: `{ id,
    * subtype, rect, flags, contents?, author?, modified?, created?, popup?,
    * replyTo? }`. For the types Quire draws, also the `addAnnotation` spec
-   * fields (`type`, geometry, `color`, `fill`, `opacity`, `width`), so an
-   * entry can be edited and passed to `updateAnnotation`. Coordinates are
-   * PDF user space; dates are ISO 8601.
+   * fields (`type`, geometry, `color`, `fill`, `opacity`, `width`,
+   * `dash`), so an entry can be edited and passed to `updateAnnotation`.
+   * Coordinates are PDF user space; dates are ISO 8601.
    */
   annotations(page) {
     const r = this.#live();
@@ -1533,7 +1548,7 @@ export class Pdf {
       const pairs = (v) => { const out = []; for (let i = 0; i + 1 < v.length; i += 2) out.push([v[i], v[i + 1]]); return out; };
       switch (a.type) {
         case "note": a.at = [g[0], g[1]]; break;
-        case "highlight": case "underline": case "strikeout":
+        case "highlight": case "underline": case "strikeout": case "squiggly":
           a.quads = []; for (let i = 0; i + 7 < g.length; i += 8) a.quads.push(g.slice(i, i + 8)); break;
         case "ink": { a.paths = []; let at = 0; for (const n of lens ?? []) { a.paths.push(pairs(g.slice(at, at + 2 * n))); at += 2 * n; } break; }
         case "line": a.from = [g[0], g[1]]; a.to = [g[2], g[3]]; break;
@@ -1548,21 +1563,19 @@ export class Pdf {
    * Change annotation `id` on page `page`. `changes` takes `addAnnotation`
    * spec fields. `contents`, `author` and `date` work on any annotation
    * (an empty string removes contents or author). Geometry, colours,
-   * opacity, width and free text's `text` and `fontSize` work on the types
-   * Quire draws, and regenerate the appearance; the type can't change.
+   * opacity, width, `dash` (empty for solid) and free text's `text` and
+   * `fontSize` work on the types Quire draws, and regenerate the
+   * appearance; the type can't change.
    */
   updateAnnotation(page, id, changes) {
     const r = this.#live();
     if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw invalid("annotation id must be a positive integer");
     if (changes === null || typeof changes !== "object") throw invalid("changes must be an object");
-    const GEOM = ["at", "quads", "rects", "paths", "rect", "from", "to", "points", "text", "fontSize", "name", "paragraph", "callout"];
-    const STYLE = ["color", "fill", "opacity", "width", "lineEnds", "cloud"];
-    const TEXT = ["contents", "author", "date"];
-    checkKeys(changes, [...GEOM, ...STYLE, ...TEXT], "annotation change");
+    checkKeys(changes, ANNOT_CHANGE_KEYS, "annotation change");
     const cur = this.annotations(page).find((a) => a.id === id);
     if (!cur) throw invalid("no annotation with that id on this page");
     const keys = Object.keys(changes).filter((k) => changes[k] !== undefined);
-    if (keys.every((k) => TEXT.includes(k)) && cur.type !== "freetext") {
+    if (keys.every((k) => ANNOT_TEXT_KEYS.includes(k)) && cur.type !== "freetext") {
       for (const k of ["contents", "author"]) if (changes[k] !== undefined && typeof changes[k] !== "string") throw invalid(`${k} must be a string`);
       const date = changes.date === undefined ? undefined : pdfDate(changes.date);
       call(() => r.setAnnotationText(page, id, changes.contents, changes.author, date));
@@ -1570,7 +1583,7 @@ export class Pdf {
     }
     if (!cur.type) throw invalid(`only contents, author and date can change on a ${cur.subtype} annotation`);
     const spec = { ...cur, ...changes };
-    for (const k of ["id", "subtype", "flags", "modified", "created", "popup", "replyTo"]) delete spec[k];
+    for (const k of [...ANNOT_LISTED_KEYS, "replyTo"]) delete spec[k];
     if (changes.rects !== undefined) delete spec.quads;
     // Free text draws its contents: they change together.
     if (cur.type === "freetext") {

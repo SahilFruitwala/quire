@@ -959,3 +959,49 @@ fn target_size_saves() {
     );
     free(doc);
 }
+
+#[test]
+fn squiggly_and_dashed_borders() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let rects = [10.0, 10.0, 110.0, 24.0];
+    let mut squiggly = zeroed_annot(QUIRE_ANNOT_SQUIGGLY);
+    squiggly.rects = rects.as_ptr();
+    squiggly.rect_count = 1;
+    let (s, _) = add(doc, &squiggly);
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+
+    let dash = [6.0, 3.0];
+    let mut sq = zeroed_annot(QUIRE_ANNOT_SQUARE);
+    sq.rect = [20.0, 40.0, 80.0, 90.0];
+    let mut id = 0;
+    // SAFETY: live handle, spec, `dash` of 2 and out pointer.
+    let s = unsafe {
+        quire_add_annotation_with_dash(doc, 1, &sq, dash.as_ptr(), 2, false, &raw mut id)
+    };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    let list = annotations(doc, 1);
+    assert!(list.contains("\"type\":\"squiggly\""), "{list}");
+    assert!(list.contains("\"dash\":[6,3]}"), "{list}");
+
+    // SAFETY: live handle, spec and `dash` of 1.
+    let s = unsafe { quire_update_annotation_with_dash(doc, 1, id, &sq, dash.as_ptr(), 1) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    assert!(annotations(doc, 1).contains("\"dash\":[6]}"));
+    // Without a dash the border is solid.
+    // SAFETY: live handle and spec.
+    let s = unsafe { quire_update_annotation(doc, 1, id, &sq) };
+    assert_eq!(s, QuireStatus::Ok, "{:?}", last_message());
+    assert!(!annotations(doc, 1).contains("\"dash\""));
+
+    // NULL with a count, and a kind without a border.
+    // SAFETY: live handle and spec; NULL is refused.
+    let s =
+        unsafe { quire_add_annotation_with_dash(doc, 1, &sq, ptr::null(), 1, false, &raw mut id) };
+    assert_eq!((s, id), (QuireStatus::InvalidArgument, 0));
+    // SAFETY: live handle, spec and `dash` of 2.
+    let s = unsafe {
+        quire_add_annotation_with_dash(doc, 1, &squiggly, dash.as_ptr(), 2, false, ptr::null_mut())
+    };
+    assert_eq!(s, QuireStatus::InvalidArgument);
+    free(doc);
+}

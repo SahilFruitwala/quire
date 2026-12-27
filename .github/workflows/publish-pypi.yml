@@ -1,5 +1,5 @@
 # Publishes the Python package to PyPI (D299): the wheels of a GitHub release,
-# which wheel.yml built and tested. Nothing is built here. PyPI trusts this
+# which wheel.yml built. Nothing is built here. PyPI trusts this
 # file by its name and the environment's (`pypi` or `testpypi`), so renaming
 # either breaks publishing.
 #

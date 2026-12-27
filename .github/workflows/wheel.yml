@@ -1,8 +1,9 @@
 # One platform's Python wheels, built and attached to a release (D157, D238).
 # Called by version.yml once per platform, after it has made the release. Each
-# wheel is tested from the installed package, except macOS x86_64, which is
-# cross-built on the arm64 runner so a release needs one Mac, not two. publish-pypi.yml
-# puts them on PyPI (D299).
+# wheel is tested from the installed package, except the macOS ones: those are
+# built on Linux, so that a release doesn't wait for a Mac (D304), and
+# wheel-macos-test.yml tests them once a week. publish-pypi.yml puts the
+# wheels on PyPI (D299).
 name: Wheel
 
 on:
@@ -20,6 +21,10 @@ on:
         description: Image to build in; empty for none
         type: string
         default: ""
+      macos:
+        description: Build the macOS wheels instead of the runner's own
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -48,17 +53,23 @@ jobs:
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Build and test the wheel
+        if: ${{ !inputs.macos }}
         run: |
           if [ -z "${PYTHON:-}" ]; then export PYTHON=python; fi
           scripts/build-wheel.sh
-      - name: Cross-build the macOS x86_64 wheel
-        if: runner.os == 'macOS'
+      - name: Cross-build the macOS wheels
+        if: inputs.macos
+        env:
+          PYTHON: python
         run: |
-          rustup target add x86_64-apple-darwin
-          PYTHON=python scripts/build-wheel.sh --target x86_64-apple-darwin --no-test
+          pip install --quiet ziglang==0.17.1
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "$target"
+            scripts/build-wheel.sh --target "$target"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: quire-wheel-${{ inputs.os }}
+          name: quire-wheel-${{ inputs.macos && 'macos' || inputs.os }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -71,7 +82,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: quire-wheel-${{ inputs.os }}
+          name: quire-wheel-${{ inputs.macos && 'macos' || inputs.os }}
           path: dist
       # --clobber: a re-run replaces what an earlier attempt attached.
       - name: Upload

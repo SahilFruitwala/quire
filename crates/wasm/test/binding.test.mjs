@@ -664,6 +664,35 @@ test("annotations: list, update, delete (#135)", () => {
   throwsCode(() => pdf.deleteAnnotation(0, 4), "invalid-argument");
 });
 
+test("squiggly underlines, dashed borders and unknown spec keys (D301)", () => {
+  using pdf = Pdf.open(buildPdf([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]>>",
+  ]));
+  pdf.addAnnotation(0, { type: "squiggly", rects: [[10, 10, 110, 24]] });
+  pdf.addAnnotation(0, { type: "square", rect: [20, 40, 80, 90], dash: [6, 3] });
+  using back = Pdf.open(pdf.save(), { strict: true });
+  const [sq, box] = back.annotations(0);
+  assert.deepEqual([sq.subtype, sq.type, sq.quads], ["Squiggly", "squiggly", [[10, 24, 110, 24, 10, 10, 110, 10]]]);
+  assert.equal(sq.dash, undefined);
+  assert.deepEqual(box.dash, [6, 3]);
+
+  // A listed entry can be passed back as a copy.
+  back.addAnnotation(0, { ...box, popup: 1, created: "2025-01-01T00:00:00Z", modified: undefined });
+  back.addAnnotation(0, sq);
+  assert.deepEqual(back.annotations(0).map((a) => [a.type, a.dash]), [["squiggly", undefined], ["square", [6, 3]], ["square", [6, 3]], ["squiggly", undefined]]);
+
+  back.updateAnnotation(0, box.id, { color: [1, 0, 0] });
+  assert.deepEqual(back.annotations(0)[1].dash, [6, 3]);
+  back.updateAnnotation(0, box.id, { dash: [] });
+  assert.equal(back.annotations(0)[1].dash, undefined);
+
+  assert.throws(() => back.addAnnotation(0, { type: "square", rect: [0, 0, 9, 9], colour: [1, 0, 0] }), { code: "invalid-argument", message: /colour/ });
+  for (const dash of [3, [-1], [0, 0], [NaN]]) throwsCode(() => back.addAnnotation(0, { type: "square", rect: [0, 0, 9, 9], dash }), "invalid-argument");
+  throwsCode(() => back.addAnnotation(0, { type: "highlight", rects: [[0, 0, 9, 9]], dash: [3] }), "invalid-argument");
+});
+
 test("form fields: list, set, fill (D28)", () => {
   const w = "/Type /Annot /Subtype /Widget /Rect [10 10 200 40] /P 3 0 R";
   using pdf = Pdf.open(buildPdf([

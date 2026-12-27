@@ -927,11 +927,15 @@ impl RawPdf {
                         flat(&[*p]);
                         "note"
                     }
-                    AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
+                    AnnotKind::Highlight(q)
+                    | AnnotKind::Underline(q)
+                    | AnnotKind::StrikeOut(q)
+                    | AnnotKind::Squiggly(q) => {
                         q.iter().for_each(|q| flat(q));
                         match &m.kind {
                             AnnotKind::Highlight(_) => "highlight",
                             AnnotKind::Underline(_) => "underline",
+                            AnnotKind::Squiggly(_) => "squiggly",
                             _ => "strikeout",
                         }
                     }
@@ -999,6 +1003,10 @@ impl RawPdf {
                 }
                 if m.cloud > 0 {
                     let _ = write!(s, ",\"cloud\":{}", m.cloud);
+                }
+                if !m.dash.is_empty() {
+                    s.push_str(",\"dash\":");
+                    nums(&mut s, &m.dash);
                 }
                 if !lens.is_empty() {
                     let l: Vec<f64> = lens.iter().map(|n| *n as f64).collect();
@@ -1570,7 +1578,8 @@ impl RawPdf {
     /// take `parent` (the annotation a pop-up or reply belongs to), `data`
     /// (an image or a file), `label` (a stamp's name, an attachment's
     /// icon), `mime`, `flag` (open, group, paragraph, stretch), `ends`
-    /// (line ending indexes), `cloud` and `callout` (flat points).
+    /// (line ending indexes), `cloud`, `callout` (flat points) and `dash`
+    /// (border dash lengths).
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addAnnotation)]
     pub fn add_annotation(
@@ -1598,6 +1607,7 @@ impl RawPdf {
         ends: Vec<u8>,
         cloud: u8,
         callout: Vec<f64>,
+        dash: Vec<f64>,
     ) -> Result<u32, JsValue> {
         let bad = |m: &str| js_err(Error::new(ErrorKind::InvalidArgument, m.to_owned()));
         let link = ObjId {
@@ -1627,6 +1637,7 @@ impl RawPdf {
             "highlight" => AnnotKind::Highlight(quads(&geom)?),
             "underline" => AnnotKind::Underline(quads(&geom)?),
             "strikeout" => AnnotKind::StrikeOut(quads(&geom)?),
+            "squiggly" => AnnotKind::Squiggly(quads(&geom)?),
             "ink" => {
                 let all = pts(&geom);
                 let mut strokes = Vec::new();
@@ -1715,6 +1726,7 @@ impl RawPdf {
         }
         a.cloud = cloud;
         a.callout = pts(&callout);
+        a.dash = dash;
         let doc = self.doc_mut()?;
         if update != 0 {
             let id = ObjId {

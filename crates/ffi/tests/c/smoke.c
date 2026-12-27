@@ -607,6 +607,28 @@ int main(int argc, char **argv) {
   quire_buffer_free(&json);
   (void)stamp;
 
+  /* Squiggly underline and a dashed border (D301). */
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_SQUIGGLY;
+  an.rects = quad_rect;
+  an.rect_count = 1;
+  OK(quire_add_annotation(f3, 1, &an, false, NULL));
+  memset(&an, 0, sizeof an);
+  an.kind = QUIRE_ANNOT_SQUARE;
+  an.rect[0] = 20; an.rect[1] = 20; an.rect[2] = 80; an.rect[3] = 60;
+  double dash[2] = {6, 3};
+  uint32_t dashed = 0;
+  OK(quire_add_annotation_with_dash(f3, 1, &an, dash, 2, false, &dashed));
+  CHECK(dashed > 0);
+  OK(quire_annotations_json(f3, 1, &json));
+  CHECK(contains(&json, "\"type\":\"squiggly\""));
+  CHECK(contains(&json, "\"dash\":[6,3]"));
+  quire_buffer_free(&json);
+  OK(quire_update_annotation_with_dash(f3, 1, dashed, &an, NULL, 0));
+  OK(quire_annotations_json(f3, 1, &json));
+  CHECK(!contains(&json, "\"dash\""));
+  quire_buffer_free(&json);
+
   double everything[4] = {0, 0, 10000, 10000};
   double red[3] = {1, 0, 0};
   OK(quire_redact(f3, 2, everything, 1, red, false, &report));

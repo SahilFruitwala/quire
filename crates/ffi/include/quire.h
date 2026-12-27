@@ -96,6 +96,9 @@
 // A file attachment: `data` embedded as `text`, icon `name` at the point.
 #define QUIRE_ANNOT_ATTACHMENT 15
 
+// Text with a zigzag underline (D301): quads or rects.
+#define QUIRE_ANNOT_SQUIGGLY 16
+
 // `flags`: a pop-up starts open.
 #define QUIRE_ANNOT_FLAG_OPEN 1
 
@@ -502,9 +505,9 @@ typedef struct QuirePixmapView {
 // Geometry by `kind`:
 // - note: `points` holds 1 point; line: 2 (from, to); polygon and
 //   polyline: the vertices.
-// - highlight, underline, strikeout: `points` holds quads, 4 points each
-//   (upper-left, upper-right, lower-left, lower-right), or `rects` holds
-//   axis-aligned rects, `x0 y0 x1 y1` each; not both.
+// - highlight, underline, strikeout, squiggly: `points` holds quads, 4
+//   points each (upper-left, upper-right, lower-left, lower-right), or
+//   `rects` holds axis-aligned rects, `x0 y0 x1 y1` each; not both.
 // - ink: `points` holds every stroke's points in turn, `stroke_lens` the
 //   point count of each stroke.
 // - square, circle, freetext, stamp, caret, popup: `rect`.
@@ -512,6 +515,9 @@ typedef struct QuirePixmapView {
 //   (2 points, or 3 with a knee).
 // - attachment: `points` holds 1 point, the icon's lower-left corner.
 // - popup and reply: `parent` is the annotation's id (on the same page).
+//
+// A dashed border (D301) is not a field here: pass it to
+// `quire_add_annotation_with_dash`.
 typedef struct QuireAnnotation {
   // A `QUIRE_ANNOT_*` value.
   uint32_t kind;
@@ -1360,11 +1366,29 @@ enum QuireStatus quire_add_annotation(struct QuireDoc *doc,
                                       bool content,
                                       uint32_t *id);
 
+// As `quire_add_annotation`, with a dashed border (D301): `dash_count`
+// lengths in points from `dash`, on and off in turn (`/BS /D`), none
+// negative and not all zero; `dash_count` 0 is solid. For squares,
+// circles, lines, polygons, polylines, ink and free text callouts.
+//
+// # Safety
+// As `quire_add_annotation`; `dash` is valid for `dash_count` reads when
+// that is not 0.
+enum QuireStatus quire_add_annotation_with_dash(struct QuireDoc *doc,
+                                                uint32_t page,
+                                                const struct QuireAnnotation *spec,
+                                                const double *dash,
+                                                size_t dash_count,
+                                                bool content,
+                                                uint32_t *id);
+
 // Replace annotation `id`'s geometry and style on page `page` with
 // `spec`, regenerating its appearance. Only for the types Quire draws
 // (those `quire_annotations_json` gives a `"type"`), and the type can't
 // change. `spec` is complete: read the annotation with
-// `quire_annotations_json`, change what you need and pass all of it.
+// `quire_annotations_json`, change what you need and pass all of it. It
+// has no dash, so the border is drawn solid: to keep or set a dash, use
+// `quire_update_annotation_with_dash`.
 //
 // # Safety
 // As `quire_add_annotation`.
@@ -1372,6 +1396,19 @@ enum QuireStatus quire_update_annotation(struct QuireDoc *doc,
                                          uint32_t page,
                                          uint32_t id,
                                          const struct QuireAnnotation *spec);
+
+// As `quire_update_annotation`, with the border dashed as
+// `quire_add_annotation_with_dash` takes it (D301); `dash_count` 0 makes
+// it solid.
+//
+// # Safety
+// As `quire_add_annotation_with_dash`.
+enum QuireStatus quire_update_annotation_with_dash(struct QuireDoc *doc,
+                                                   uint32_t page,
+                                                   uint32_t id,
+                                                   const struct QuireAnnotation *spec,
+                                                   const double *dash,
+                                                   size_t dash_count);
 
 // Set annotation `id`'s contents, author and modification date (a PDF
 // date string), on any annotation type: NULL keeps a field, an empty
@@ -1401,8 +1438,9 @@ enum QuireStatus quire_delete_annotation(struct QuireDoc *doc, uint32_t page, ui
 // annotation's `/Rect`, as in the JS objects), `from` and `to` or
 // `points`, `color`, `fill`, `opacity`, `width`, a free text's `text`,
 // `fontSize` and `callout`, a stamp's `name`, a caret's `paragraph`, and
-// `lineEnds` (names) and `cloud`), in default user space as
-// `quire_add_annotation` takes them.
+// `lineEnds` (names), `cloud` and `dash`), in default user space as
+// `quire_add_annotation` (and, for `dash`,
+// `quire_add_annotation_with_dash`) takes them.
 //
 // # Safety
 // `doc` is a live handle; `out` is valid for writes.

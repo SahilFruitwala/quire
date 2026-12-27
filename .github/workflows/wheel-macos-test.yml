@@ -1,0 +1,42 @@
+# Tests the macOS wheels of the newest release on a Mac (D304). They are built
+# on Linux, where they can't run. Its own workflow, once a week or by hand, so
+# that waiting for a Mac runner never holds back a release.
+name: Test the macOS wheels
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+          - arch: x86_64
+            os: macos-15-intel
+    steps:
+      - name: Newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download the wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*-macosx_*_${{ matrix.arch }}.whl' --dir dist
+      - name: Test the wheel
+        run: PYTHON=python scripts/build-wheel.sh --test-only dist/*.whl
