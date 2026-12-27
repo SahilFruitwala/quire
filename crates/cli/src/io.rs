@@ -207,7 +207,12 @@ fn same_inode(a: &Path, b: &Path) -> bool {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_inode(_: &Path, _: &Path) -> bool {
     false
 }

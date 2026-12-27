@@ -4,7 +4,28 @@ Work with PDF files from a terminal, on the [Quire](https://github.com/SahilFrui
 
 ## Install
 
-There are no prebuilt binaries yet. With Rust 1.99 or later:
+Download it, unpack it and put `quire` somewhere on your `PATH`. Each file holds that one program and its licences; nothing else needs installing.
+
+| System | Newest release |
+|---|---|
+| macOS 11 or later, Apple silicon | [`quire-cli-macos-arm64.tar.gz`](https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-macos-arm64.tar.gz) |
+| macOS 10.12 or later, Intel | [`quire-cli-macos-x86_64.tar.gz`](https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-macos-x86_64.tar.gz) |
+| Linux with glibc 2.28 or later, x86-64 | [`quire-cli-linux-x86_64.tar.gz`](https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-linux-x86_64.tar.gz) |
+| Linux with glibc 2.28 or later, arm64 | [`quire-cli-linux-arm64.tar.gz`](https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-linux-arm64.tar.gz) |
+| Windows, x86-64 | [`quire-cli-windows-x86_64.zip`](https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-windows-x86_64.zip) |
+
+For example, on a Mac with Apple silicon:
+
+```sh
+curl -fL https://github.com/SahilFruitwala/quire/releases/latest/download/quire-cli-macos-arm64.tar.gz | tar xz
+sudo mkdir -p /usr/local/bin
+sudo mv quire-cli-macos-arm64/quire /usr/local/bin/
+quire --version
+```
+
+The programs aren't signed by Apple or Microsoft. macOS refuses to open one downloaded with a browser until you run `xattr -d com.apple.quarantine quire`; `curl` doesn't cause that. Windows may ask you to confirm the first run. Downloads are attached a few minutes after a release appears, so if a link is missing, take the file from the [release before](https://github.com/SahilFruitwala/quire/releases). Alpine and other systems without glibc need a build from source.
+
+With Rust 1.99 or later you can build it instead:
 
 ```sh
 cargo install --git https://github.com/SahilFruitwala/quire quire-cli
@@ -76,4 +97,4 @@ The text is removed from the file, not covered, and the result is searched again
 
 ## Licence
 
-Quire Attribution License (see [`LICENSE`](../../LICENSE)).
+Quire Attribution License (see [`LICENSE`](https://github.com/SahilFruitwala/quire/blob/master/LICENSE)).
