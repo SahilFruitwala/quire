@@ -1065,6 +1065,11 @@ export interface RenderPoolOptions extends OpenOptions {
    */
   codecs?: string | URL;
   /**
+   * The URL or package name of @sahil_fruitwala/quire-pdf-codecs/instructions: each worker
+   * imports it and registers what its `loadFontInstructions()` resolves to.
+   */
+  fontInstructions?: string | URL;
+  /**
    * Load substitute fonts as pages need them, as `Pdf.loadMissingFonts`
    * takes them: such a page is rendered again with them before it resolves,
    * and holds no worker while it waits, so other pages go on. Each slot is
@@ -1113,7 +1118,7 @@ export class RenderPool implements AsyncDisposable {
   /**
    * Start the workers and open `data` in each. Rejects as `Pdf.open` throws
    * when the document does not open. Where no worker starts, `fonts`,
-   * `cidMaps` and `codecs` are registered on this thread.
+   * `cidMaps`, `codecs` and `fontInstructions` are registered on this thread.
    */
   static open(data: Uint8Array | ArrayBuffer, opts?: RenderPoolOptions): Promise<RenderPool>;
   readonly pageCount: number;
@@ -1729,6 +1734,32 @@ export interface Shaper {
 export function registerShaper(shaper: Shaper): void;
 /** Stop using the registered shaper. */
 export function clearShaper(): void;
+
+/**
+ * The TrueType instructions of @sahil_fruitwala/quire-pdf-codecs/instructions, as its
+ * `loadFontInstructions()` resolves them.
+ */
+export interface FontInstructions {
+  /** A TrueType font file to its glyphs, or undefined for a font that draws right without its instructions. */
+  open(font: Uint8Array): {
+    /**
+     * A glyph as a simple `glyf` entry without instructions, empty for no outline, or
+     * undefined to draw the outline the font stores.
+     */
+    glyph(gid: number): Uint8Array | undefined;
+    /** Release the font. */
+    free(): void;
+  } | undefined;
+}
+/**
+ * Use the optional TrueType instructions (D303): some fonts (DFKaiShu, MingLiU and such) are
+ * only drawn right by running their instructions, which put the parts of glyphs in place.
+ * Without them such text has strokes missing or misplaced. Applies to every later render in
+ * this WASM instance, in documents already open too. Each worker registers its own.
+ */
+export function registerFontInstructions(instructions: FontInstructions): void;
+/** Stop using the registered TrueType instructions. */
+export function clearFontInstructions(): void;
 
 /** Initialise the WASM module (no-op in Node). Call once before anything else. */
 export default function init(module?: RequestInfo | URL | BufferSource | WebAssembly.Module): Promise<void>;

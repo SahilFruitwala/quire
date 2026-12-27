@@ -97,6 +97,17 @@ cp LICENSE THIRD_PARTY_NOTICES THIRD_PARTY_LICENSES crates/codecs/pkg/
 echo "quire_codecs_bg.wasm: $(wc -c < crates/codecs/pkg/quire_codecs_bg.wasm | tr -d ' ') bytes"
 echo "quire_shaping_bg.wasm: $(wc -c < crates/codecs/pkg/quire_shaping_bg.wasm | tr -d ' ') bytes"
 
+# The optional TrueType instructions module (D303), into crates/codecs/pkg
+# too, built for size as the shaping module is.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128$REMAP" \
+  cargo build -p quire-instructions-wasm --profile wasm-size --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_instructions \
+  target/wasm32-unknown-unknown/wasm-size/quire_instructions_wasm.wasm
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+  crates/codecs/pkg/quire_instructions_bg.wasm -o crates/codecs/pkg/quire_instructions_bg.wasm
+cp crates/instructions/js/*.js crates/instructions/js/*.d.ts crates/codecs/pkg/
+echo "quire_instructions_bg.wasm: $(wc -c < crates/codecs/pkg/quire_instructions_bg.wasm | tr -d ' ') bytes"
+
 # The optional signature verification module (D279) into crates/codecs/pkg
 # too, so this must run after the codecs module, which empties that directory.
 # It has its own profile (opt-level "s", the hashes at 3) and -Oz, so none of

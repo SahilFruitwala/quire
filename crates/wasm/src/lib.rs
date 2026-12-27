@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use quire_pdf::{
     AnnotFlatten, AnnotKind, Annotation, DigestAlgorithm, Document, Error, ErrorKind, FieldValue,
@@ -17,7 +18,7 @@ use quire_pdf::{
 use quire_pdf::{AttachOptions, AttachmentSource};
 use quire_pdf::{
     Bilevel, CidMaps, Codecs, FontSet, FontSlot, JpxImage, LabelStyle, PageLabelRange, PixelFormat,
-    RenderCache, RenderOptions,
+    PlacedGlyphs, RenderCache, RenderOptions,
 };
 use quire_pdf::{EncryptMethod, Encryption, ImposeOptions, PageBox, Permissions, Rect, Resize};
 use wasm_bindgen::prelude::*;
@@ -44,11 +45,14 @@ thread_local! {
     static JPX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether a WebP decoder from the codecs module is registered (D145).
     static WEBP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the TrueType instructions module is registered (D303).
+    static INSTRUCTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// The codecs module's decoders and the shaping module's shaper, registered
-// on the JS side (`registerCodecs`, `registerShaper`) and called
-// synchronously from here (D68, D273).
+// The codecs module's decoders, the shaping module's shaper and the
+// instructions module, registered on the JS side (`registerCodecs`,
+// `registerShaper`, `registerFontInstructions`) and called synchronously
+// from here (D68, D273, D303).
 #[wasm_bindgen(raw_module = "./codecs-hook.js")]
 extern "C" {
     /// The page as `[width u32 LE, height u32 LE, rows…]`, or undefined.
@@ -63,6 +67,39 @@ extern "C" {
     /// The lines as [`quire_pdf::Shaper`] gives them, or undefined.
     #[wasm_bindgen(js_name = shapeText)]
     fn js_shape(font: &[u8], index: u32, text: &str, max: f64, size: f64) -> Option<Vec<u8>>;
+    /// The id the instructions module's glyphs of `font` are asked for by,
+    /// or 0.
+    #[wasm_bindgen(js_name = openFont)]
+    fn js_open_font(font: &[u8]) -> u32;
+    /// A glyph as [`quire_pdf::PlacedGlyphs`] gives it, or undefined.
+    #[wasm_bindgen(js_name = placeGlyph)]
+    fn js_place_glyph(id: u32, gid: u16) -> Option<Vec<u8>>;
+    #[wasm_bindgen(js_name = freeFont)]
+    fn js_free_font(id: u32);
+}
+
+/// A font the instructions module has open, closed with the renderer's font.
+struct OpenFont(u32);
+
+impl OpenFont {
+    fn glyph(&self, gid: u16) -> Option<Vec<u8>> {
+        js_place_glyph(self.0, gid)
+    }
+}
+
+impl Drop for OpenFont {
+    fn drop(&mut self) {
+        js_free_font(self.0);
+    }
+}
+
+fn font_instructions(font: &[u8]) -> Option<Arc<PlacedGlyphs>> {
+    let id = js_open_font(font);
+    if id == 0 {
+        return None;
+    }
+    let font = OpenFont(id);
+    Some(Arc::new(move |gid| font.glyph(gid)))
 }
 
 /// Whether renders use the registered codecs module's JBIG2 decoder.
@@ -83,11 +120,20 @@ pub fn set_webp_codec(on: bool) {
     WEBP.with(|j| j.set(on));
 }
 
+/// Whether renders use the registered instructions module.
+#[wasm_bindgen(js_name = setFontInstructions)]
+pub fn set_font_instructions(on: bool) {
+    INSTRUCTIONS.with(|i| i.set(on));
+}
+
 /// The codecs to open and render with: the registered modules', if any.
 /// The shaper is looked for when text is written, so one registered later
 /// reaches documents already open.
 fn codecs() -> Codecs {
     let mut c = Codecs::none().with_shaper(js_shape);
+    if INSTRUCTIONS.with(std::cell::Cell::get) {
+        c = c.with_font_instructions(font_instructions);
+    }
     if WEBP.with(std::cell::Cell::get) {
         // `max` as f64: exact up to 2^53, far past any limit.
         #[allow(clippy::cast_precision_loss)]

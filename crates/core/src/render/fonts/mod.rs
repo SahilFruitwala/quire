@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 pub use substitute::{FontSet, FontSlot};
 
+use crate::codecs::Codecs;
 use crate::document::Document;
 use crate::error::{Warning, WarningCode};
 use crate::font::{Font, FontKind};
@@ -114,8 +115,10 @@ fn unpfb(data: &[u8]) -> Vec<u8> {
 }
 
 /// Read the embedded program from a font descriptor, by its content
-/// rather than its key (fonts are often filed under the wrong one).
-fn program(doc: &Document, desc: &Dict) -> (Program, Option<Vec<u8>>) {
+/// rather than its key (fonts are often filed under the wrong one). The
+/// data returned is the file's, also when the outlines come from `codecs`
+/// running its instructions (D303).
+fn program(doc: &Document, desc: &Dict, codecs: &Codecs) -> (Program, Option<Vec<u8>>) {
     let stream = [b"FontFile2".as_slice(), b"FontFile3", b"FontFile"]
         .iter()
         .find_map(|k| match desc.get(k).map(|o| doc.resolve(o)) {
@@ -132,7 +135,12 @@ fn program(doc: &Document, desc: &Dict) -> (Program, Option<Vec<u8>>) {
     let head = data.get(..4).unwrap_or_default();
     let prog = if head == [0, 1, 0, 0] || head == b"true" {
         crate::ttf::Font::parse_lenient(&data)
-            .map(|f| Program::TrueType(truetype::TrueType::new(&f)))
+            .map(|f| {
+                let placed = f
+                    .table(b"fpgm")
+                    .and_then(|_| codecs.font_instructions(&data));
+                Program::TrueType(truetype::TrueType::new(&f).with_placed(placed))
+            })
             .unwrap_or(Program::None)
     } else if head == b"OTTO" || head.first() == Some(&1) {
         cff::Cff::parse(&data).map_or(Program::None, Program::Cff)
@@ -260,7 +268,12 @@ fn truetype_gids(data: &[u8], names: &[Option<String>], symbolic: bool) -> Vec<O
 }
 
 impl RenderFont {
-    pub(crate) fn load(doc: &Document, dict: &Dict, fonts: &FontSet) -> RenderFont {
+    pub(crate) fn load(
+        doc: &Document,
+        dict: &Dict,
+        fonts: &FontSet,
+        codecs: &Codecs,
+    ) -> RenderFont {
         let geom = Font::load(doc, dict);
         let mut f = RenderFont {
             geom,
@@ -290,7 +303,8 @@ impl RenderFont {
             }
             FontKind::Simple => {
                 let desc = dict_of(doc, dict.get(b"FontDescriptor"));
-                let (program, data) = desc.map_or((Program::None, None), |d| program(doc, d));
+                let (program, data) =
+                    desc.map_or((Program::None, None), |d| program(doc, d, codecs));
                 // A TrueType font that isn't embedded still defaults to
                 // WinAnsi, as viewers do.
                 let truetype = match program {
@@ -337,7 +351,7 @@ impl RenderFont {
                     _ => None,
                 };
                 let desc = desc_font.and_then(|d| dict_of(doc, d.get(b"FontDescriptor")));
-                f.program = desc.map_or(Program::None, |d| program(doc, d).0);
+                f.program = desc.map_or(Program::None, |d| program(doc, d, codecs).0);
                 if matches!(f.program, Program::None) {
                     let ordering = desc_font
                         .and_then(|d| dict_of(doc, d.get(b"CIDSystemInfo")))
@@ -604,7 +618,7 @@ mod tests {
                 Object::Dict(dict(vec![("Differences", differences)])),
             ),
         ]);
-        let f = RenderFont::load(&d, &font, &fonts);
+        let f = RenderFont::load(&d, &font, &fonts, &Codecs::default());
         assert!(f.outline(&d, 65, 1, 0.0).is_some());
         assert!(d.take_missing_glyphs().is_empty());
         assert!(f.outline(&d, 66, 1, 0.0).is_some());
@@ -638,7 +652,7 @@ mod tests {
                 Object::Array(vec![Object::Dict(cidfont)]),
             ),
         ]);
-        let f = RenderFont::load(&d, &font, &FontSet::new());
+        let f = RenderFont::load(&d, &font, &FontSet::new(), &Codecs::default());
         assert!(matches!(f.program, Program::Cff(_)));
         let h = f
             .outline(&d, 0x41, 2, 600.0)

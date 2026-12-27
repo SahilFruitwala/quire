@@ -35,6 +35,8 @@ mod glyphnames;
 mod history;
 mod idhash;
 mod images;
+#[cfg(feature = "font-instructions")]
+pub mod instructions;
 #[cfg(feature = "jbig2")]
 pub mod jbig2;
 #[cfg(feature = "jpx")]
@@ -92,7 +94,9 @@ pub use barcode::{
     read_barcodes,
 };
 pub use cms::{DigestAlgorithm, KeyType};
-pub use codecs::{Bilevel, Codecs, JpxImage, JpxOptions, JpxSpace, Shaper};
+pub use codecs::{
+    Bilevel, Codecs, FontInstructions, JpxImage, JpxOptions, JpxSpace, PlacedGlyphs, Shaper,
+};
 pub use content::Rect;
 pub use create::{
     ImageFormat, ImageInfo, ImagesOptions, PageSize, image_info, image_info_with, images_to_pdf,

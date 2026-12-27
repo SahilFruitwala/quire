@@ -25,6 +25,9 @@ image-webp = { version = "0.2.5", optional = true, default-features = false }
 # takes them from the codecs package's shaping module instead.
 harfrust = { version = "0.16.2", optional = true, default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", optional = true, default-features = false, features = ["std", "hardcoded-data"] }
+# TrueType instructions, for the fonts that can't be drawn without them
+# (D303); the WASM core takes it from the codecs package's module instead.
+skrifa = { version = "0.50", optional = true, default-features = false, features = ["std"] }
 
 # Tables, Markdown and pattern search (D296), in native builds only: the
 # JavaScript binding has its own.
@@ -56,7 +59,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "shaping", "signatures", "barcodes", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "signatures", "barcodes", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -78,6 +81,10 @@ webp = ["dep:image-webp"]
 # Shaping and bidi for text written with an embedded font (D273), from
 # harfrust and unicode-bidi; the WASM core takes it from the shaping module.
 shaping = ["dep:harfrust", "dep:unicode-bidi"]
+# Running the TrueType instructions of fonts that need them to be drawn
+# right (D303), from skrifa; the WASM core takes it from the instructions
+# module.
+font-instructions = ["dep:skrifa"]
 
 # Signature verification (`verify_signatures`). The WASM core leaves it out.
 signatures = ["dep:rsa", "dep:p256", "dep:p384", "dep:p521", "dep:sha1", "dep:sha2_11"]

@@ -10,6 +10,7 @@ export { Pdf, RenderPool, Drawing, QuireError, PdfName, PdfString, PdfRef, PdfSt
   registerCidMap, registerCidMaps, clearCidMaps,
   registerCodecs, clearCodecs,
   registerShaper, clearShaper,
+  registerFontInstructions, clearFontInstructions,
 } from "./api.js";
 export { PdfDownload } from "./download.js";
 /** No-op in Node: the module is initialised synchronously at import. */

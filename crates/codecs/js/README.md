@@ -1,6 +1,6 @@
 # @sahil_fruitwala/quire-pdf-codecs
 
-Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, [signature verification](#verify-signatures), and [barcodes](#barcodes). They are separate WASM modules so the main package stays small.
+Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, [TrueType instructions](#truetype-instructions) for fonts that need them, [signature verification](#verify-signatures), and [barcodes](#barcodes). They are separate WASM modules so the main package stays small.
 
 You need this when:
 
@@ -8,6 +8,7 @@ You need this when:
 - opening WebP files, or WebP pages inside a CBZ/CBT archive
 - redacting part of a JBIG2 or JPEG 2000 image (without it `redact` removes the whole image)
 - writing right-to-left or complex-script text with an embedded font (the shaper, below)
+- rendering PDFs whose text has strokes missing or misplaced, as with DFKaiShu and MingLiU ([TrueType instructions](#truetype-instructions))
 
 ## Install
 
@@ -69,6 +70,19 @@ In browsers, `loadShaper(url)` takes where to fetch `quire_shaping_bg.wasm` from
 Quire extracts shaped text as written, except that lines mixing directions may come in another word order, and Nastaliq fonts, which stack letters diagonally, may get spaces or line breaks inside words; bidi controls and U+200B are not kept. Other readers may split or reorder Arabic and Hebrew words, as they do for PDFs printed from Chrome (measured with Noto Naskh Arabic, Noto Sans Arabic, Noto Nastaliq Urdu and Noto Sans Hebrew in pdf.js, Poppler and MuPDF); Hindi and Thai came out exact in all of them.
 
 The font must be a TrueType font that covers the script. Thai, Lao, Khmer and Myanmar text has no spaces between words and no dictionary is used, so lines break only at spaces and zero-width spaces (U+200B): add those where a line may break. Latin-only paragraphs are written as before, without kerning or ligatures.
+
+## TrueType instructions
+
+Some TrueType fonts (DFKaiShu, MingLiU and such) are only drawn right by running their instructions, which put the parts of glyphs in place. A module of its own does that:
+
+```js
+import { registerFontInstructions } from "@sahil_fruitwala/quire-pdf";
+import { loadFontInstructions } from "@sahil_fruitwala/quire-pdf-codecs/instructions";
+
+registerFontInstructions(await loadFontInstructions());
+```
+
+In browsers, `loadFontInstructions(url)` takes where to fetch `quire_instructions_bg.wasm` from (`@sahil_fruitwala/quire-pdf-codecs/quire_instructions_bg.wasm`) if it isn't next to the module. With `RenderPool`, pass `fontInstructions: "@sahil_fruitwala/quire-pdf-codecs/instructions"`. Without it such fonts are drawn as they are stored, with no warning. `clearFontInstructions()` unregisters it. Instructions run for the glyphs drawn, and a font gets 2 seconds of them each time it is loaded: after that its glyphs are drawn as stored, so what a crafted font draws can depend on the machine's speed.
 
 ## Verify signatures
 

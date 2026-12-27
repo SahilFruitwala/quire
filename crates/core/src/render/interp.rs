@@ -1350,12 +1350,13 @@ impl Interp<'_> {
             num: 0,
             generation: 65535,
         };
-        let (doc, sub) = (self.doc, self.sub_fonts);
+        let (doc, sub, codecs) = (self.doc, self.sub_fonts, self.codecs);
         let f = self.fonts.entry(key).or_insert_with(|| {
             Rc::new(RenderFont::load(
                 doc,
                 &crate::font::Font::missing_font_dict(),
                 sub,
+                codecs,
             ))
         });
         Rc::clone(f)
@@ -1367,8 +1368,8 @@ impl Interp<'_> {
             return Rc::clone(f);
         }
         let f = Rc::new(match dict_of(self.doc, Some(o)) {
-            Some(d) => RenderFont::load(self.doc, d, self.sub_fonts),
-            None => RenderFont::load(self.doc, &Dict::new(), self.sub_fonts),
+            Some(d) => RenderFont::load(self.doc, d, self.sub_fonts, self.codecs),
+            None => RenderFont::load(self.doc, &Dict::new(), self.sub_fonts, self.codecs),
         });
         if let Some(id) = id {
             self.fonts.insert(id, Rc::clone(&f));
