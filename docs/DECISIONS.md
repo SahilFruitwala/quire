@@ -4256,6 +4256,8 @@ Decided 2026-12-27. Changes how D298 reads a page; its API, kinds and false-read
 | First pages of 125 real documents | 532 ms | 71 ms | 19 ms |
 
 - **Reading as well as before:** on 143 generated pages, 146 codes are read where 136 were, all 136 among them, with no false reading. On the first pages of 996 real documents (tier C) the same 30 results come back.
+- **In WASM** (Node, the released 1.60.1 against this): 140 → 20 ms on 19 of the pages with one code, 1,370 → 87 ms on 19 like scans, 633 → 59 ms on the 4 without.
+- **Size:** core WASM 2,725,406 → 2,726,181 bytes (+775); the barcode module is 1,324,668.
 - **What is left:** on real pages, mostly decoders run over logos, headings and photos.
 - *Not done:* a stricter test for what looks like code. It would save more time, at the risk of missing small or damaged codes.
 
