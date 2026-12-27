@@ -3554,7 +3554,7 @@ Decided 2026-12-22. Amends D157. `wheels-release` waited for all five wheels, so
 - **Order:** the wheels start after the package job, which makes the release they are attached to. A release takes that much longer (about 2.5 minutes).
 - **Re-runs:** the upload replaces files of the same name, so re-running failed jobs works after a partial upload.
 - **Permissions:** the build job stays read-only; only the attach job can write to the release.
-- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release.
+- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release. *Amended by D304:* they are built on Linux.
 
 ## D239 — Drawing on a page keeps its content streams
 Decided 2026-12-23. Amends D53, D122 and D128; follows D124.
@@ -4230,3 +4230,11 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
   - 267 pages of real documents: both found the same two QR codes and nothing else.
   - MuPDF is faster: a median of 17 ms against 208 ms on the pages with codes, and 36 ms against 126 ms on average on the real ones.
 - **Not yet:** GS1 data (FNC1), light codes on dark, DataBar Limited, making the five kinds above, text under linear codes.
+
+## D304 — The macOS wheels are built on Linux
+Decided 2026-12-27, at the owner's go-ahead. Amends D157 and D238. v1.57.0 and v1.57.1 have no macOS wheels, because GitHub had no Mac free within 15 minutes and cancelled the job, and a waiting job also held back the next release.
+- **Change:** `version.yml` builds both macOS wheels on an Ubuntu runner. `scripts/build-wheel.sh --target <arch>-apple-darwin` does it on Linux; on a Mac it works as before. The tags are unchanged: macOS 11.0 for arm64, 10.12 for x86_64.
+- **Linker:** the `lld` that comes with rustup. All it lacks is an SDK, and that needs only stubs of the system libraries: libSystem's comes from the `ziglang` package, pinned in `wheel.yml`, and libiconv's is empty, as nothing in it is used. Any other library fails to link.
+- *Rejected:* `cargo-zigbuild`, which D302 uses for the command-line tool. Zig's linker ignores the list of symbols to export, so the arm64 library had 8,742 instead of the C API's own and was 9.9 MB compressed instead of about 8.5 MB.
+- **Signing:** lld signs the arm64 library ad hoc, as Apple's linker does. macOS wouldn't load it otherwise.
+- **Tests:** a release no longer tests the arm64 wheel; x86_64 never was. `wheel-macos-test.yml` tests both from the newest release on a Mac, once a week or by hand, apart from releases so that its wait holds nothing back.
