@@ -792,19 +792,24 @@ fn convert_in_place(buf: &mut Vec<u8>, fmt: PixelFormat) {
         PixelFormat::Gray | PixelFormat::GrayAlpha => {
             let alpha = fmt == PixelFormat::GrayAlpha;
             let mut w = 0;
+            // Most pixels are the same as the one before: its gray is kept.
+            let (mut last, mut gray) = ([0; 4], 0);
             for i in 0..n {
-                let Some(&[r, g, b, a]) = buf.get(i * 4..i * 4 + 4).and_then(|p| p.as_array())
-                else {
+                let Some(&px) = buf.get(i * 4..i * 4 + 4).and_then(|p| p.as_array()) else {
                     break;
                 };
-                let gray =
-                    (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5)
-                        as u8;
+                if px != last {
+                    let [r, g, b, _] = px;
+                    gray =
+                        (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5)
+                            as u8;
+                    last = px;
+                }
                 if let Some(d) = buf.get_mut(w) {
                     *d = gray;
                 }
                 if alpha && let Some(d) = buf.get_mut(w + 1) {
-                    *d = a;
+                    *d = px[3];
                 }
                 w += if alpha { 2 } else { 1 };
             }
@@ -920,7 +925,7 @@ mod tests {
         for n in [
             0usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 1000, 1003, 65_537,
         ] {
-            let rgba: Vec<u8> = (0..n * 4)
+            let mut rgba: Vec<u8> = (0..n * 4)
                 .map(|_| {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
@@ -928,6 +933,9 @@ mod tests {
                     seed as u8
                 })
                 .collect();
+            // A run of one colour, as most of a page is.
+            let run = rgba.as_chunks_mut::<4>().0.iter_mut().skip(n / 3);
+            run.take(n / 3).for_each(|p| *p = [200, 100, 50, 255]);
             for fmt in [
                 PixelFormat::Rgba,
                 PixelFormat::Rgb,
