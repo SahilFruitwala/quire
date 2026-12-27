@@ -813,7 +813,7 @@ for await (const r of pool.render([1, 2, 3, 4], { width: 200, type: "jpeg" })) {
 }
 ```
 
-`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"`, `"jpeg"`, `"pnm"` or `"pam"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts` (or `loadFonts`, to load them as pages need them; see below), `cidMaps` and `codecs` (the codecs module's URL or package name, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those three are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
+`renderPage` and `render` take `renderPage`'s options, plus `type` (`"pixels"`, the default, or `"png"`, `"jpeg"`, `"pnm"` or `"pam"`, as `renderPageImage`), `quality` and `signal`. Aborting the `signal` drops pages still waiting for a worker; a page being rendered finishes. Leaving a `for await` loop early drops the rest of its pages too. Workers don't share this thread's registrations, so pass `fonts` (or `loadFonts`, to load them as pages need them; see below), `cidMaps`, `codecs` and `fontInstructions` (the URL or package name of the codecs module and of its `./instructions` entry, which each worker imports) to `RenderPool.open`. With `workers: 0`, or where workers can't start, pages render on this thread with the same output, and those four are registered on it. The output is byte-identical to `Pdf.renderPage`. To render an edited `Pdf`, open the pool from its `save()`.
 
 **A viewer: a thumbnail first, then sharp tiles** (plan 3.3). Put a small render on screen at once, stretched to the page's place. When the user zooms, render only the tiles in view at the new scale, with `region` on a `RenderPool`, and draw each one over the stretched thumbnail as it arrives. Abort the tiles still waiting when the zoom changes again.
 
@@ -917,6 +917,16 @@ registerCodecs(await loadCodecs());   // once per WASM instance; `clearCodecs()`
 ```
 
 In browsers, `loadCodecs(url)` takes where to fetch `quire_codecs_bg.wasm` from if it isn't next to the module. The two packages are released together; use the same version of each. In Rust the decoders are built in behind the `jbig2`, `jpx` and `webp` Cargo features, all on by default; `OpenOptions::codecs` chooses the WebP decoder for an open, the JBIG2 and JPEG 2000 decoders for redaction (without one, such an image is removed whole) and the JPEG 2000 decoder for grayscale conversion. `RenderOptions::codecs` chooses the decoders for a render: `Codecs::none()` leaves such images blank, and `Codecs::none().with_jbig2(f)` or `.with_jpx(f)` uses your own. A decoded image is kept with the document, so a later render with other codecs may still draw it.
+
+**Fonts that need their TrueType instructions** (DFKaiShu, MingLiU and such, common in Traditional Chinese documents) put the parts of a glyph in place by running them. In JavaScript that is in the codecs package too, and without it such text is drawn with strokes missing or misplaced, with no warning. In Rust (the `font-instructions` feature, on by default), C and Python it is built in; `Codecs::with_font_instructions` and `without_font_instructions` replace or drop it.
+
+```js
+import { registerFontInstructions } from "@sahil_fruitwala/quire-pdf";
+import { loadFontInstructions } from "@sahil_fruitwala/quire-pdf-codecs/instructions";
+registerFontInstructions(await loadFontInstructions());   // `clearFontInstructions()` undoes it
+```
+
+In browsers, `loadFontInstructions(url)` takes where to fetch `quire_instructions_bg.wasm` from if it isn't next to the module. With `RenderPool`, pass `fontInstructions: "@sahil_fruitwala/quire-pdf-codecs/instructions"`. Instructions run only for the glyphs drawn. A font gets 2 seconds of them each time it is loaded, after which its glyphs are drawn as stored; a program already running is finished, so a crafted font can take a few seconds. Such a font is the one case where the machine's speed can change what is drawn. A Rust program built for `wasm32-unknown-unknown` has no clock for this: give `instructions::Placer::with_clock` one.
 
 Known limits: JBIG2 data that uses the extended generic template (EXTTEMPLATE: no reference decoder reads it, so its layout can't be checked; D197), or Huffman-coded text regions with refinement or custom tables (unconfirmed by any reference decoder; D198), isn't decoded (none of the 15 JBIG2 files in our 1,000-file web sample does); halftone and refinement regions, intermediate regions, symbol dictionaries that reuse contexts (D197) and other Huffman-coded data (D198) are.
 

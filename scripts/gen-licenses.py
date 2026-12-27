@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate THIRD_PARTY_LICENSES: the full licence text of every crate compiled
-into a shipped artefact (WASM core, codecs, shaping, signatures and barcodes
-modules, C library / Python wheel, command-line tool).
+into a shipped artefact (WASM core, codecs, shaping, instructions, signatures
+and barcodes modules, C library / Python wheel, command-line tool).
 
 Proc-macros and build-only crates are excluded (`no-proc-macro`, `normal` edges
 only). Run from the repo root after `cargo fetch`; `--check` fails if the file
@@ -15,6 +15,7 @@ TARGETS = [
     ("quire-pdf-wasm", "wasm32-unknown-unknown"),
     ("quire-codecs-wasm", "wasm32-unknown-unknown"),
     ("quire-shaping-wasm", "wasm32-unknown-unknown"),
+    ("quire-instructions-wasm", "wasm32-unknown-unknown"),
     ("quire-signatures-wasm", "wasm32-unknown-unknown"),
     ("quire-barcodes-wasm", "wasm32-unknown-unknown"),
     ("quire-ffi", "x86_64-unknown-linux-gnu"),

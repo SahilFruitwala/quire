@@ -595,14 +595,15 @@ pub(crate) fn vector_page(
 /// What rendering keeps between pages and renders of one document (D74):
 /// its fonts, with their glyph outlines, and rasterised glyphs. Pass the
 /// same cache to [`Document::render_page_with`] for every render of a
-/// document; it empties itself when the document is edited or the
-/// substitute fonts change. Decoded images are kept on the document
+/// document; it empties itself when the document is edited, the
+/// substitute fonts change or [`Codecs`](crate::Codecs) gains or loses font
+/// instructions. Decoded images are kept on the document
 /// itself (D73).
 #[derive(Default)]
 pub struct RenderCache {
-    /// The document's stamp, and the substitute fonts' identity and stamp,
-    /// that the contents were made with.
-    key: Option<(u64, usize, u64)>,
+    /// The document's stamp, the substitute fonts' identity and stamp, and
+    /// whether instructions ran, that the contents were made with.
+    key: Option<(u64, usize, u64, bool)>,
     fonts: interp::FontCache,
     glyphs: draw::GlyphCache,
 }
@@ -665,7 +666,12 @@ impl Document {
         buf: &mut Vec<u8>,
     ) -> Result<PixmapLayout> {
         let _op = self.operation();
-        let key = (self.stamp(), opts.fonts.identity(), opts.fonts.stamp());
+        let key = (
+            self.stamp(),
+            opts.fonts.identity(),
+            opts.fonts.stamp(),
+            opts.codecs.has_font_instructions(),
+        );
         if cache.key != Some(key) || cache.fonts.len() > RenderCache::MAX_FONTS {
             cache.clear();
             cache.key = Some(key);
