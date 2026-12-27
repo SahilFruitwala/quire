@@ -8,7 +8,7 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 
 ## Facts
 
-- Version: 1.41.11
+- Version: 1.60.4
 - Licence: Quire Attribution License (credit required unless waived)
 - Language: Rust, with JavaScript/TypeScript, Python, and C bindings
 - Browser download: 2.7 MB of WebAssembly (about 0.9 MB with Brotli)
@@ -40,23 +40,35 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 
 ## Comparison with MuPDF
 
-Head-to-head, Quire vs MuPDF 1.28.6, both as WebAssembly, December 2026. Two machines with different Quire versions: Quire 1.41.11 on a linux-x64 cloud VM (4-core Intel Xeon 2.10 GHz, 15 GB, Node 22.24.0) and Quire 1.39.4 on an Apple M2 (Node 26.13.0, not rerun). Ratios transfer; milliseconds do not. Full table with a machine control: https://quire.simplystupidapps.com/#honest
+Head-to-head on a linux-x64 cloud virtual machine (Intel Xeon 2.10 GHz, 4 cores, 15 GB memory, Node 22.24.0), December 2026. WebAssembly runs: Quire 1.60.4 against MuPDF 1.28.6. Native runs: Quire's Python wheel 1.60.4 against PyMuPDF 2.3 (MuPDF 1.28.7). Ratios carry over to other machines better than milliseconds. "Typical" is the geometric mean of per-file ratios; "total" compares summed time. Full table: https://quire.simplystupidapps.com/compare.html#honest
 
-- Download: 2.7 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli)
-- Start and save a first page: 12 ms vs 21 ms on M2; 26 ms vs 41 ms on linux-x64
-- Peak memory, best case: 5.6× less on M2 (203 MB vs 1,141 MB merging a 52 MB scan); 5.8× less on linux-x64 (274 MB vs 1,600 MB extracting the odd pages of a 258 MB scan)
-- Damaged files, valid output: 4,887 of 6,180 vs 3,886 on M2 (one oversized source skipped); 4,823 of 6,180 vs 3,834 on linux-x64. No crashes. One oversized source was skipped on each machine.
-- Tagged merge with the tree kept: MuPDF ahead on M2 (1.29× typical); even on linux-x64 (0.96× / 1.01×). Not like-for-like — MuPDF’s graftPage drops tags.
-- Like-for-like tagged merge (both drop tags): Quire 0.52× typical on M2, 0.42× on linux-x64
-- Lossy scans: PSNR 34.1 dB on both machines after a matching box-filter resample
-- MuPDF is ahead: XPS and EPUB; fewer invalid files when recovery fails (740 vs 996 on M2; 792 vs 1,060 on linux-x64)
+- Download: 2.7 MB vs 10.4 MB (0.9 MB vs 3.6 MB with Brotli). MuPDF's figure includes fonts and image decoders that Quire ships as optional packages.
+- Start and save a first page: 32 ms vs 52 ms. The first operation alone is slower: 7.7 ms vs 5.8 ms.
+- Peak memory: 1.3 to 6.1 times less on large files (best case 273 MB vs 1,672 MB extracting the odd pages of a 258 MB scan)
+- Damaged files, valid output: 5,794 of 6,300 vs 3,950. No crashes. One 130 MB source was skipped.
+- Invalid output when recovery fails: 209 cases vs 792 for MuPDF
+- Tagged merge with the tree kept: even (0.94× typical, 0.95× total). Not like for like, because MuPDF's graftPage drops tags.
+- Like-for-like tagged merge (both drop tags): 0.43× typical
+- Lossy scans: 34.1 dB from both; MuPDF's scan files are about 8% smaller and Quire is faster
+- Barcodes: Quire reads more codes and takes three to four times as long
+- MuPDF still has: more input formats, OCR, more languages, creating layers, approximate search
 - Licence: Quire Attribution License; MuPDF AGPL unless commercially licensed
 
-Method notes live at https://quire.simplystupidapps.com/#method
+## Features against MuPDF
+
+34 areas, Quire 1.60.4 against MuPDF 1.28.6 and PyMuPDF 2.3. Details: https://quire.simplystupidapps.com/compare.html#features
+
+- Ahead (9): Opening and repairing PDFs; Text extraction; Merging; Compression; Redaction; Signing; Checking signatures; Download and memory; Licence
+- Level (16): Page rendering; Image output; SVG output; Showing pages while downloading; Comics and images; Tables and Markdown; Barcodes; Page operations; Bookmarks, links, labels, metadata and attachments; Undo and redo; Low-level objects; Drawing and placing images; Writing text; Annotations; Forms; Encryption
+- Behind (5): Languages and tools; Fonts the PDF doesn’t include; Layers; Search; Extracting images, fonts and shapes
+- Left out on purpose (4): E-books, Office, HTML and other formats; OCR; HTML and CSS to PDF; CMYK output, spot colours and overprint
+
+Method notes live at https://quire.simplystupidapps.com/compare.html#method
 
 ## Docs
 
-- [Overview](https://quire.simplystupidapps.com/): what Quire is, measured comparison with MuPDF
+- [Overview](https://quire.simplystupidapps.com/): what Quire is, key figures, packages and questions
+- [Compare](https://quire.simplystupidapps.com/compare.html): benchmarks and 34 areas against MuPDF, with method
 - [Using Quire](https://quire.simplystupidapps.com/docs.html): install and common tasks for JavaScript, Python, Rust and C
 - [GitHub](https://github.com/SahilFruitwala/quire)
 - [Full API guide](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md)
