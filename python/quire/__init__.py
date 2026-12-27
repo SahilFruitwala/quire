@@ -1465,7 +1465,18 @@ class Document:
         # D186
         "name", "image", "fit", "paragraph", "parent", "open", "replyTo", "group", "file", "fileName", "icon",
         "mime", "lineEnds", "callout", "cloud",
+        # D301
+        "dash",
     )
+
+    @staticmethod
+    def _dash(spec: dict) -> tuple[Any, int]:
+        """``spec``'s dash lengths as the C array and count."""
+        dash = spec.get("dash")
+        if dash is None:
+            return None, 0
+        values = _nums(dash, None, "dash")
+        return _doubles(values), len(values)
 
     @staticmethod
     def _annotation(spec: dict, keep: list[Any]) -> _lib.Annotation:
@@ -1484,7 +1495,7 @@ class Document:
         lens: list[int] = []
         if kind == "note":
             flat = _nums(spec.get("at", ()), 2, "at")
-        elif kind in ("highlight", "underline", "strikeout"):
+        elif kind in ("highlight", "underline", "strikeout", "squiggly"):
             if spec.get("quads") is not None and spec.get("rects") is not None:
                 raise _invalid(f"{kind} takes quads or rects, not both")
             if spec.get("quads") is not None:
@@ -1589,17 +1600,20 @@ class Document:
         """Add a markup annotation with a generated appearance to page
         ``page`` (1-based), as the JS ``addAnnotation`` spec (default user
         space, origin bottom-left). Returns its id; with ``mode="content"``
-        it is drawn into the page instead and 0 is returned."""
+        it is drawn into the page instead and 0 is returned. ``dash`` is
+        a list of border dash lengths."""
         _check_keys(spec, self._ANNOT_KEYS, "annotation")
         if mode not in ("annotation", "content"):
             raise _invalid('mode is "annotation" or "content"')
         keep: list[Any] = []
         a = self._annotation(spec, keep)
+        dash, count = self._dash(spec)
         ident = ctypes.c_uint32()
         with self._lock:
             _check(
-                lib.quire_add_annotation(
-                    self._handle(), _u32(page, "page"), ctypes.byref(a), mode == "content", ctypes.byref(ident)
+                lib.quire_add_annotation_with_dash(
+                    self._handle(), _u32(page, "page"), ctypes.byref(a), dash, count, mode == "content",
+                    ctypes.byref(ident),
                 )
             )
         return ident.value
@@ -1608,8 +1622,9 @@ class Document:
         """Change annotation ``id``, as the JS ``updateAnnotation``:
         ``contents``, ``author`` and ``date`` work on any annotation (an
         empty string removes contents or author); geometry, colours,
-        opacity, width and a free text's ``text`` and ``fontSize`` work on
-        the types Quire draws, and regenerate the appearance."""
+        opacity, width, ``dash`` (empty for solid) and a free text's
+        ``text`` and ``fontSize`` work on the types Quire draws, and
+        regenerate the appearance."""
         _check_keys(changes, self._ANNOT_KEYS[1:], "annotation change")
         ident = _u32(id, "id")
         cur = next((a for a in self.annotations(page) if a["id"] == ident), None)
@@ -1641,8 +1656,13 @@ class Document:
             del spec["author"]
         keep: list[Any] = []
         a = self._annotation(spec, keep)
+        dash, count = self._dash(spec)
         with self._lock:
-            _check(lib.quire_update_annotation(self._handle(), _u32(page, "page"), ident, ctypes.byref(a)))
+            _check(
+                lib.quire_update_annotation_with_dash(
+                    self._handle(), _u32(page, "page"), ident, ctypes.byref(a), dash, count
+                )
+            )
 
     def delete_annotation(self, page: int, id: int) -> None:
         """Delete annotation ``id`` with its pop-up and replies."""

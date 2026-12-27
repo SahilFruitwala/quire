@@ -124,6 +124,26 @@ def test_annotations_d186(classic, tmp_path):
         classic.add_annotation(1, {"type": "reply", "replyTo": note}, mode="content")
 
 
+def test_squiggly_and_dash(classic):
+    classic.add_annotation(1, {"type": "squiggly", "rects": [[10, 10, 110, 24]]})
+    classic.add_annotation(1, {"type": "square", "rect": [20, 40, 80, 90], "dash": [6, 3]})
+    with quire.open(classic.save()) as back:
+        by = {a["type"]: a for a in back.annotations(1) if "type" in a}
+        assert len(by["squiggly"]["quads"]) == 1
+        assert by["square"]["dash"] == [6, 3]
+
+        def square():
+            return next(a for a in back.annotations(1) if a.get("type") == "square")
+
+        back.update_annotation(1, square()["id"], {"color": [1, 0, 0]})
+        assert square()["dash"] == [6, 3]
+        back.update_annotation(1, square()["id"], {"dash": []})
+        assert "dash" not in square()
+    for dash in (3, [-1], [0, 0], [float("nan")]):
+        with pytest.raises(quire.QuireError):
+            classic.add_annotation(1, {"type": "square", "rect": [0, 0, 9, 9], "dash": dash})
+
+
 def _png(w, h):
     """An opaque black RGB PNG (CRCs aren't checked)."""
     import struct

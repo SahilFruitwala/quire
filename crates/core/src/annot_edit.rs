@@ -2,7 +2,7 @@
 //! the appearance of the types [`Document::add_annotation`] draws), and
 //! delete them with their popups and replies.
 
-use crate::annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
+use crate::annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES, dash_ok, takes_dash};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fill::{decode_text, text_string};
@@ -114,6 +114,7 @@ impl Document {
             b"Highlight" => AnnotKind::Highlight(quads()),
             b"Underline" => AnnotKind::Underline(quads()),
             b"StrikeOut" => AnnotKind::StrikeOut(quads()),
+            b"Squiggly" => AnnotKind::Squiggly(quads()),
             b"Ink" => AnnotKind::Ink(match self.get_key(d, b"InkList") {
                 Ok(Object::Array(a)) => a.iter().map(|s| pts(self.numbers_of(Some(s)))).collect(),
                 _ => Vec::new(),
@@ -206,6 +207,29 @@ impl Document {
             .and_then(|b| self.number_of(b.get(b"W")))
             .or_else(|| self.numbers_of(d.get(b"Border")).get(2).copied())
             .unwrap_or(1.0);
+        // `/BS /S /D` and its `/D` (3 when absent); without a `/BS`, the
+        // dash array of `/Border`.
+        if takes_dash(&a) {
+            a.dash = match bs {
+                Some(bs) => {
+                    let style = bs.get(b"S").and_then(|o| self.resolve(o).ok());
+                    if style.and_then(Object::as_name) != Some(b"D") {
+                        Vec::new()
+                    } else if bs.get(b"D").is_some() {
+                        self.numbers_of(bs.get(b"D"))
+                    } else {
+                        vec![3.0]
+                    }
+                }
+                None => match self.get_key(d, b"Border") {
+                    Ok(Object::Array(b)) => self.numbers_of(b.get(3)),
+                    _ => Vec::new(),
+                },
+            };
+            if !dash_ok(&a.dash) {
+                a.dash.clear();
+            }
+        }
         a.author = text(b"T");
         a.contents = text(b"Contents");
         a.modified = text(b"M");
