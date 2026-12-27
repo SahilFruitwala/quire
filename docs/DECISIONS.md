@@ -3554,7 +3554,7 @@ Decided 2026-12-22. Amends D157. `wheels-release` waited for all five wheels, so
 - **Order:** the wheels start after the package job, which makes the release they are attached to. A release takes that much longer (about 2.5 minutes).
 - **Re-runs:** the upload replaces files of the same name, so re-running failed jobs works after a partial upload.
 - **Permissions:** the build job stays read-only; only the attach job can write to the release.
-- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release.
+- **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release. *Amended by D304:* they are built on Linux.
 
 ## D239 — Drawing on a page keeps its content streams
 Decided 2026-12-23. Amends D53, D122 and D128; follows D124.
@@ -4254,3 +4254,11 @@ Decided 2026-12-27, at the owner's go-ahead. Closes D295's "prebuilt binaries".
 - **Windows fix:** an output that is a hard link to an input was not recognised there, so the input was overwritten. `same-file` compares them, as std can't on stable Rust. It is a dependency on Windows only.
 - **Licences:** `THIRD_PARTY_NOTICES` now has the full text of the OFL and of Adobe's BSD licence. The fonts and CMaps compiled into native builds need them with every copy, and neither these downloads nor the wheels had them.
 - **Not done:** signing with an Apple or Microsoft certificate, so macOS blocks a copy downloaded with a browser until its quarantine mark is removed; musl and Windows arm64 builds; Homebrew, winget and other package managers.
+
+## D304 — The macOS wheels are built on Linux
+Decided 2026-12-27, at the owner's go-ahead. Amends D157 and D238. v1.57.0 and v1.57.1 have no macOS wheels, because GitHub had no Mac free within 15 minutes and cancelled the job, and a waiting job also held back the next release.
+- **Change:** `version.yml` builds both macOS wheels on an Ubuntu runner. `scripts/build-wheel.sh --target <arch>-apple-darwin` does it on Linux; on a Mac it works as before. The tags are unchanged: macOS 11.0 for arm64, 10.12 for x86_64.
+- **Linker:** the `lld` that comes with rustup. All it lacks is an SDK, and that needs only stubs of the system libraries: libSystem's comes from the `ziglang` package, pinned in `wheel.yml`, and libiconv's is empty, as nothing in it is used. Any other library fails to link.
+- *Rejected:* `cargo-zigbuild`, which D302 uses for the command-line tool. Zig's linker ignores the list of symbols to export, so the x86_64 library exported 8,858 instead of the C API's 154, and was 10.4 MB in gzip instead of 8.8 MB.
+- **Signing:** lld signs the arm64 library ad hoc, as Apple's linker does. macOS wouldn't load it otherwise.
+- **Tests:** a release no longer tests the arm64 wheel; x86_64 never was. `wheel-macos-test.yml` tests both from the newest release on a Mac, once a week or by hand, apart from releases so that its wait holds nothing back.
