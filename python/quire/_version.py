@@ -1,2 +1,2 @@
 # Bumped with the workspace by scripts/version.mjs.
-__version__ = "1.57.1"
+__version__ = "1.58.0"
