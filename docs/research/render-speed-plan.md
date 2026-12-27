@@ -1,6 +1,6 @@
 # Render speed plan: closing the gap with MuPDF
 
-Status: plan, nothing implemented yet. Written 2026-12-07 from four parallel investigations on master v1.30.0.
+Status: a plan, whose outcomes are recorded in [`DECISIONS.md`](../DECISIONS.md) from D162 on. Written 2026-12-07 from four parallel investigations on master v1.30.0.
 
 ## Where we are
 

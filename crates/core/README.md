@@ -8,11 +8,13 @@ It is not on crates.io, so depend on the repository. Quire uses a patched `zune-
 
 ```toml
 [dependencies]
-quire-pdf = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.37.4" }
+quire-pdf = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.60.5" }
 
 [patch.crates-io]
-zune-jpeg = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.37.4" }
+zune-jpeg = { git = "https://github.com/SahilFruitwala/quire", tag = "v1.60.5" }
 ```
+
+Newer tags are on the [releases page](https://github.com/SahilFruitwala/quire/releases); use the same tag in both places.
 
 ## Use
 
@@ -51,7 +53,19 @@ fn main() -> quire_pdf::Result<()> {
 
 ## Features
 
-`jbig2`, `jpx` and `webp` (image decoders), `tables` (`page_tables` and `page_markdown`) and `pattern-search` (`TextPattern`, `search_ignoring_accents`) are on by default. `zlib-rs` inflates with zlib-rs instead of miniz_oxide.
+On by default:
+
+- `jbig2`, `jpx`, `webp`: JBIG2, JPEG 2000 and WebP image decoders.
+- `shaping`: shaping and right-to-left order for text written with an embedded font.
+- `font-instructions`: TrueType instructions, for fonts that need them to draw right.
+- `signatures`: `verify_signatures`.
+- `barcodes`: making and reading barcodes.
+- `tables`: `page_tables` and `page_markdown`.
+- `pattern-search`: `TextPattern` and `search_ignoring_accents`.
+- `bundled-fonts`: substitute fonts for the 14 standard PDF fonts.
+- `bundled-cmaps`: Adobe's CID maps for CJK text.
+
+Off by default: `zlib-rs` inflates with zlib-rs instead of miniz_oxide.
 
 More runnable programs are in [`examples/`](examples).
 

@@ -99,11 +99,11 @@
       <div class="split">
         <ul class="jobs">
           <li><h3>Organize</h3><p>Merge, split, extract, reorder, rotate, resize and N-up. Merging keeps bookmarks, links, form fields and tagging.</p></li>
-          <li><h3>Forms and markup</h3><p>Create, fill and flatten fields. Add highlights, notes, ink, shapes and free text.</p></li>
-          <li><h3>Sign and protect</h3><p>PAdES signatures with optional timestamps, AES encryption, and redaction that removes the content underneath.</p></li>
+          <li><h3>Forms and markup</h3><p>Create, fill and flatten fields. Add highlights, notes, ink, shapes, free text and barcodes, with undo and redo.</p></li>
+          <li><h3>Sign and protect</h3><p>PAdES signatures with optional timestamps, signature checks, AES encryption, and redaction that removes the content underneath.</p></li>
           <li><h3>Compress</h3><p>Lossless repacking, image recompression, 1-bit scans, font subsetting and saving to a target size, on a worker pool for big files.</p></li>
           <li><h3>Render</h3><p>Pages to pixels, PNG, JPEG or SVG, with its own renderer. Still marked experimental.</p></li>
-          <li><h3>Read</h3><p>Text in reading order, as plain text, HTML or structured blocks, with search. Tables and Markdown in JavaScript.</p></li>
+          <li><h3>Read</h3><p>Text in reading order, as plain text, HTML or structured blocks, with search. Finds tables, writes Markdown and reads barcodes.</p></li>
         </ul>
         <div>
 <pre tabindex="0"><span class="c">// npm install @sahil_fruitwala/quire-pdf</span>
@@ -195,10 +195,11 @@ pdf.deletePages([5]);
       <p>The npm packages are published under <code>@sahil_fruitwala/</code>. Extras are separate so the main download stays small.</p>
       <ul class="pkgs">
         <li><h3 translate="no">quire-pdf</h3><p>The engine for Node and browsers. Start here.</p><span>On npm</span><a href="docs.html#install" aria-label="How to use quire-pdf">How to use</a></li>
-        <li><h3 translate="no">quire-pdf-codecs</h3><p>Adds JBIG2, JPEG 2000 and WebP images.</p><span>On npm</span><a href="docs.html#codecs" aria-label="How to use quire-pdf-codecs">How to use</a></li>
+        <li><h3 translate="no">quire-pdf-codecs</h3><p>JBIG2, JPEG 2000 and WebP images, text shaping, TrueType instructions, signature checks and barcodes.</p><span>On npm</span><a href="docs.html#codecs" aria-label="How to use quire-pdf-codecs">How to use</a></li>
         <li><h3 translate="no">quire-pdf-fonts</h3><p>Latin and symbol substitutes for rendering.</p><span>On npm</span><a href="docs.html#fonts" aria-label="How to use quire-pdf-fonts">How to use</a></li>
         <li><h3 translate="no">quire-pdf-fonts-cjk</h3><p>Chinese, Japanese and Korean substitutes.</p><span>On npm</span><a href="docs.html#fonts-cjk" aria-label="How to use quire-pdf-fonts-cjk">How to use</a></li>
         <li><h3 translate="no">quire-pdf-cmaps</h3><p>Text extraction from CJK fonts with no Unicode map.</p><span>On npm</span><a href="docs.html#cmaps" aria-label="How to use quire-pdf-cmaps">How to use</a></li>
+        <li><h3>Command line</h3><p>The <code>quire</code> tool for macOS, Linux and Windows.</p><span>On GitHub releases</span><a href="docs.html#cli" aria-label="How to use the command-line tool">How to use</a></li>
         <li><h3 translate="no">Python</h3><p><code>import quire</code>, Python 3.9 and newer.</p><span>Wheels, not on PyPI</span><a href="docs.html#python" aria-label="How to use Python">How to use</a></li>
         <li><h3 translate="no">Rust</h3><p>The <code>quire-pdf</code> crate everything else is built on.</p><span>Git dependency</span><a href="docs.html#rust" aria-label="How to use Rust">How to use</a></li>
         <li><h3 translate="no">C</h3><p><code>libquire</code> and one header.</p><span>Build from source</span><a href="docs.html#c" aria-label="How to use C">How to use</a></li>
@@ -215,7 +216,7 @@ pdf.deletePages([5]);
         <dt>Is this the Quire project-management app, or Quire PDF?</dt>
         <dd>No. This Quire is a PDF library. It is not the Quire project-management app, and it is not the hosted JSON-to-PDF API at quirepdf.dev.</dd>
         <dt>How do I install it?</dt>
-        <dd>From npm: <code>npm install @sahil_fruitwala/quire-pdf</code>. Python wheels and a C library are on GitHub releases. The Rust crate is a git dependency. See <a href="docs.html">Using Quire</a>.</dd>
+        <dd>From npm: <code>npm install @sahil_fruitwala/quire-pdf</code>. Python wheels and the command-line tool are on GitHub releases. The C library is built from source, and the Rust crate is a git dependency. See <a href="docs.html">Using Quire</a>.</dd>
         <dt>How does it compare with MuPDF?</dt>
         <dd>On a linux-x64 cloud virtual machine, Quire 1.60.4 against MuPDF 1.28.6, both WebAssembly: the download is 2.7&nbsp;MB against 10.4&nbsp;MB, and start-up with a first save takes 32&nbsp;ms against 52 ms. Across 34 areas Quire is ahead in 9, level in 16 and behind in 5, and 4 are left out on purpose. MuPDF still has more input formats, OCR, more languages, creating layers and approximate search. See the <a href="compare.html">full comparison</a>.</dd>
         <dt>Does it run in the browser?</dt>
@@ -351,7 +352,7 @@ pdf.deletePages([5]);
           "name": "How do I install it?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "From npm: npm install @sahil_fruitwala/quire-pdf. Python wheels and a C library are on GitHub releases. The Rust crate is a git dependency. See Using Quire."
+            "text": "From npm: npm install @sahil_fruitwala/quire-pdf. Python wheels and the command-line tool are on GitHub releases. The C library is built from source, and the Rust crate is a git dependency. See Using Quire."
           }
         },
         {

@@ -30,7 +30,7 @@ a { color: var(--pen); text-underline-offset: 3px; }
 a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 3px solid var(--pen); outline-offset: 3px; }
 [hidden] { display: none !important; }
-code, pre { font-family: var(--mono); }
+code, pre { font-family: var(--mono); font-variant-ligatures: none; }
 code { font-size: .86em; overflow-wrap: anywhere; }
 .wrap { width: min(1200px, 100% - 2 * var(--gutter)); margin-inline: auto; }
 .lede { margin-top: 20px; font-size: clamp(19px, 1.8vw, 22px); line-height: 1.45; max-width: 46ch; }

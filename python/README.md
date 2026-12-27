@@ -99,7 +99,7 @@ for font in doc.fonts():
         out = doc.extract_font(font)      # {"name", "ext", "data"}
 ```
 
-Text in fonts the PDF doesn't embed is drawn only if you register a substitute: `quire.register_font("sans", font_bytes)`.
+Substitutes for Latin text and symbols are built in. Chinese, Japanese and Korean text in fonts the PDF doesn't embed is drawn only if you register one: `quire.register_font("cjk-japanese", font_bytes)`.
 
 Layers (optional content):
 
@@ -117,6 +117,69 @@ doc.flatten()
 
 doc.metadata = {**doc.metadata, "title": "Report"}
 doc.outline = [{"title": "Intro", "page": 1}, {"title": "Results", "page": 2}]
+```
+
+### Pages
+
+```python
+doc.insert_blank_page(1, 595, 842)        # the new page 1, A4; without a size, the neighbour's
+with quire.open("other.pdf") as other:
+    doc.insert_pages(2, other, "1-2")     # its pages 1-2 become pages 2-3
+doc.resize_pages([2], width=595, height=842)   # content scaled to fit; or scale=0.5
+doc.set_page_box([3], "crop", [36, 36, 576, 756])  # PDF user space; None removes it
+```
+
+### Annotations and links
+
+Rects are in PDF points from the bottom left of the page.
+
+```python
+doc.add_annotation(1, {"type": "highlight", "rects": [[72, 600, 300, 620]]})
+note = doc.add_annotation(1, {"type": "note", "at": [72, 700], "contents": "Check this"})
+doc.update_annotation(1, note, {"contents": "Checked"})
+print(doc.annotations(1))                 # [{"id", "subtype", "rect", ...}]
+doc.delete_annotation(1, note)
+
+doc.add_link(1, [72, 560, 200, 574], uri="https://example.com/")
+link = doc.add_link(1, [72, 540, 200, 554], to_page=2)
+print(doc.links(1))
+doc.delete_link(1, link)
+```
+
+### Attachments and page labels
+
+```python
+doc.add_attachment("data.csv", b"name,qty\nApple,2\n", mime="text/csv")
+for a in doc.attachments:
+    print(a["kind"], a["name"], len(doc.attachment(a)))
+doc.remove_attachment("data.csv")
+
+doc.set_page_labels([{"page": 1, "style": "r"}, {"page": 2, "style": "D"}])  # i, 1, 2, …
+doc.page_label(2)                         # "1"
+```
+
+### Text, images and drawing
+
+Rects are `[x0, y0, x1, y1]` in points from the top left of the page as shown.
+
+```python
+from pathlib import Path
+
+doc.draw_text(1, "Approved", [40, 30, 300, 60], font="Helvetica-Bold", size=18, color=(0, 0.5, 0))
+font = doc.add_font(Path("NotoSans-Regular.ttf").read_bytes())  # embedded, subset
+doc.draw_text(1, "Grüße", [40, 70, 300, 100], font=font)
+doc.place_image(1, Path("logo.png").read_bytes(), [400, 30, 500, 90])
+
+d = quire.Drawing().fill_color([0.95, 0.95, 1]).rect(40, 120, 220, 80).fill()  # x, y, width, height
+doc.draw(1, d, mode="behind")             # or "append" (default), "replace"
+```
+
+### New form fields
+
+```python
+doc.add_field(1, {"type": "text", "name": "email", "rect": [72, 72, 300, 92]})
+doc.add_field(1, {"type": "checkbox", "name": "news", "rect": [72, 100, 86, 114], "checked": True})
+doc.add_field(1, {"type": "combo", "name": "country", "rect": [72, 130, 200, 150], "options": ["FR", "IN"]})
 ```
 
 ### Undo and redo

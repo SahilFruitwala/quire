@@ -134,7 +134,7 @@ quire redact in.pdf --text "Ada Lovelace" -o out.pdf
 
 ## C
 
-`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG, PNM, PAM or SVG, renders pages into a CBZ or redraws them as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, lists and chooses layers, extracts text as plain text, HTML or structured JSON, with search, handles forms and annotations, redacts, and encrypts on save.
+`crates/ffi` builds `libquire` (shared and static) with the header `crates/ffi/include/quire.h` (D148, D151, D152). It opens documents (with strict mode, limits and a format), edits, inserts and copies pages, merges page selections, saves, renders to pixels, PNG, JPEG, PNM, PAM or SVG, renders pages into a CBZ or redraws them as a new PDF, reads and writes metadata, the outline, links, page labels and attachments, lists and chooses layers, extracts text as plain text, HTML or structured JSON, with search (plain, by pattern or ignoring accents), finds tables and writes Markdown, extracts images and fonts, handles forms and annotations, makes and reads barcodes, checks signatures, undoes and redoes edits, redacts, and encrypts on save.
 
 ```c
 #include "quire.h"
