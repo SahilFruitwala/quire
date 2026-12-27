@@ -4240,4 +4240,5 @@ Decided 2026-12-27, at the owner's go-ahead. Closes D295's "prebuilt binaries".
 - **`scripts/build-cli.sh`** builds and packs a download, then unpacks and tries it. The macOS ones aren't tried on a release, as that would need a Mac.
 - **Tried before the merge**, on GitHub's runners: the tool's tests on macOS arm64, Windows and Linux arm64, where it had not been run before, and both macOS downloads on a macOS 15 arm64 machine (the x86-64 one under Rosetta).
 - **Windows fix:** an output that is a hard link to an input was not recognised there, so the input was overwritten. `same-file` compares them, as std can't on stable Rust. It is a dependency on Windows only.
+- **Licences:** `THIRD_PARTY_NOTICES` now has the full text of the OFL and of Adobe's BSD licence. The fonts and CMaps compiled into native builds need them with every copy, and neither these downloads nor the wheels had them.
 - **Not done:** signing with an Apple or Microsoft certificate, so macOS blocks a copy downloaded with a browser until its quarantine mark is removed; musl and Windows arm64 builds; Homebrew, winget and other package managers.
