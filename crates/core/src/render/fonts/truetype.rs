@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 /// Deepest composite nesting followed.
 const MAX_DEPTH: usize = 8;
-/// Most points in one simple glyph.
+/// Most points in one glyph, and the budget for drawing it: each component
+/// of a composite costs 1, and each simple part its points (or contours).
 const MAX_POINTS: usize = 65_535;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -78,12 +79,20 @@ impl TrueType {
         }
         let mut path = Path::default();
         let s = self.scale;
-        self.add(gid, &[s, 0.0, 0.0, s, 0.0, 0.0], 0, &mut path)?;
+        let mut left = MAX_POINTS;
+        self.add(gid, &[s, 0.0, 0.0, s, 0.0, 0.0], 0, &mut path, &mut left)?;
         Some(path)
     }
 
     /// Append glyph `gid` under `m` (font units → glyph space).
-    fn add(&self, gid: u16, m: &[f64; 6], depth: usize, path: &mut Path) -> Option<()> {
+    fn add(
+        &self,
+        gid: u16,
+        m: &[f64; 6],
+        depth: usize,
+        path: &mut Path,
+        left: &mut usize,
+    ) -> Option<()> {
         // The instructions' glyph is drawn whole, in place of the stored one.
         let asked = self.placed.as_ref().filter(|_| depth == 0);
         let placed = asked.and_then(|p| (p.0)(gid));
@@ -93,17 +102,25 @@ impl TrueType {
         }
         let contours = i16_at(g, 0)?;
         if contours >= 0 {
-            simple(g, usize::try_from(contours).ok()?, m, path)
+            simple(g, usize::try_from(contours).ok()?, m, path, left)
         } else if depth < MAX_DEPTH {
-            self.composite(g, m, depth, path)
+            self.composite(g, m, depth, path, left)
         } else {
             Some(())
         }
     }
 
-    fn composite(&self, g: &[u8], m: &[f64; 6], depth: usize, path: &mut Path) -> Option<()> {
+    fn composite(
+        &self,
+        g: &[u8],
+        m: &[f64; 6],
+        depth: usize,
+        path: &mut Path,
+        left: &mut usize,
+    ) -> Option<()> {
         let mut at = 10usize;
         loop {
+            *left = left.checked_sub(1)?;
             let flags = u16_at(g, at)?;
             let index = u16_at(g, at.checked_add(2)?)?;
             at = at.checked_add(4)?;
@@ -146,7 +163,7 @@ impl TrueType {
             };
             let local = [a, b, c, d, dx, dy];
             let full = crate::content::concat(&local, m);
-            self.add(index, &full, depth.saturating_add(1), path)?;
+            self.add(index, &full, depth.saturating_add(1), path, left)?;
             if flags & 0x0020 == 0 {
                 return Some(());
             }
@@ -155,7 +172,13 @@ impl TrueType {
 }
 
 /// Append a simple glyph's contours.
-fn simple(g: &[u8], contours: usize, m: &[f64; 6], path: &mut Path) -> Option<()> {
+fn simple(
+    g: &[u8],
+    contours: usize,
+    m: &[f64; 6],
+    path: &mut Path,
+    left: &mut usize,
+) -> Option<()> {
     let mut ends = Vec::with_capacity(contours);
     for i in 0..contours {
         ends.push(usize::from(u16_at(
@@ -167,9 +190,8 @@ fn simple(g: &[u8], contours: usize, m: &[f64; 6], path: &mut Path) -> Option<()
         Some(e) => e.checked_add(1)?,
         None => return Some(()),
     };
-    if n > MAX_POINTS {
-        return None;
-    }
+    // Contours too: `ends` is read in full even when `n` is small.
+    *left = left.checked_sub(n.max(contours))?;
     let ins_at = 10usize.checked_add(contours.checked_mul(2)?)?;
     let ins_len = usize::from(u16_at(g, ins_at)?);
     let mut at = ins_at.checked_add(2)?.checked_add(ins_len)?;
@@ -331,5 +353,46 @@ mod tests {
             4
         );
         assert!(matches!(c.segs.last(), Some(Seg::Close)));
+    }
+
+    /// Glyph 0 is a square; glyph k up to `levels` is `parts` copies of
+    /// glyph k - 1.
+    fn nested(levels: u16, parts: usize) -> TrueType {
+        // One contour, no box, ends at point 3, no instructions, 4 on-curve
+        // points: x deltas, then y deltas.
+        let mut glyf = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1, 1, 1, 1];
+        for d in [0i16, 100, 0, -100, 0, 0, 100, 0] {
+            glyf.extend_from_slice(&d.to_be_bytes());
+        }
+        let mut loca = vec![0, glyf.len() as u32];
+        for k in 1..=levels {
+            glyf.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for p in 1..=parts {
+                // Byte x/y offsets; MORE_COMPONENTS on all but the last.
+                let flags: u16 = if p < parts { 0x0022 } else { 0x0002 };
+                glyf.extend_from_slice(&flags.to_be_bytes());
+                glyf.extend_from_slice(&(k - 1).to_be_bytes());
+                glyf.extend_from_slice(&[0, 0]);
+            }
+            loca.push(glyf.len() as u32);
+        }
+        TrueType {
+            glyf,
+            loca,
+            scale: 1.0,
+            placed: None,
+        }
+    }
+
+    #[test]
+    fn composite_work_is_bounded() {
+        let contours = |levels, parts| {
+            let p = nested(levels, parts).outline(levels)?;
+            Some(p.segs.iter().filter(|s| matches!(s, Seg::Close)).count())
+        };
+        assert_eq!(contours(2, 2), Some(4));
+        assert_eq!(contours(1, 1000), Some(1000));
+        // 5^8 squares.
+        assert_eq!(contours(8, 5), None);
     }
 }

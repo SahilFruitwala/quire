@@ -3556,6 +3556,15 @@ Decided 2026-12-22. Amends D157. `wheels-release` waited for all five wheels, so
 - **Permissions:** the build job stays read-only; only the attach job can write to the release.
 - **Limits:** the macOS wheels still wait for a runner. The workflow's `concurrency` group is unchanged, so a run left waiting also holds back the next release. *Amended by D304:* they are built on Linux.
 
+## D299 — The Python package is published on PyPI
+Decided 2026-12-26, at the owner's go-ahead. Amends D157, which kept the package private.
+- **Name:** `quire-pdf-engine`, still imported as `quire`. PyPI refuses a name that differs from an existing project's only by punctuation, and `quirepdf` is a client for an unrelated PDF service. `quire` is taken too, by a project with a module of the same name, so the two can't be installed together.
+- **`publish-pypi.yml`** takes the wheels from a GitHub release, and builds nothing. `wheel.yml` has tested them, except the macOS ones, which `wheel-macos-test.yml` tries two hours before each weekly run (D304). It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
+- **Once a week, not on every release.** A version is about 38 MB of wheels and PyPI gives a project 10 GB, about 270 versions. December 2026 had days with ten releases, which would use that up in a month or two. A run by hand can publish any version, or try one on TestPyPI.
+- **Only whole releases:** the default is the newest release with all five wheels, since one platform can fail without holding back the others (D238).
+- **The weekly run does nothing until the project exists**, which the first run by hand makes.
+- **Not done:** an sdist, musllinux and Windows arm64 wheels, as in D157.
+
 ## D239 — Drawing on a page keeps its content streams
 Decided 2026-12-23. Amends D53, D122 and D128; follows D124.
 - **Problem:** `draw` (in `Append` mode), `draw_text` and `place_image` (in `content` mode) parsed the page's content and wrote all of it back as one new stream. The save then had to compress it again.
@@ -4165,6 +4174,17 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
 
+## D305 — One work limit for a glyph and all its parts
+Decided 2026-12-27.
+- **Problem:** the depth of nested glyphs was limited, but not how many there were in all. One letter in a crafted font could take minutes, or all memory: a TrueType composite of 1,000 parts nested 8 deep (a 49 KB PDF), or a Type 1 or CFF accented glyph that names itself as its base and accent, which ran up to 2^10 times with 200,000 operators each. Calling a large Type 1 subroutine many times was slow too, as each call copied it.
+- **TrueType:** a glyph has 65,535 to spend: 1 for each component, and for each simple part its points (or contours, if more). A single simple glyph had that limit already.
+- **Type 1 and CFF:** the base and accent count against the glyph's 200,000 operators. Type 1 subroutines are no longer copied.
+- **Past the limit:** the glyph isn't drawn, as for other glyphs that are too large. *Rejected:* drawing the parts that fit, which costs the time and shows a wrong glyph.
+- **Measured** (native, one page at 72 dpi): the TrueType file ran out of memory at 4 GB and now takes 0.01 s; the Type 1 and CFF ones took over 12 s and 3 GB, and now 0.01 s; 60,000 calls of a 2 MB subroutine, 9 s to 0.02 s.
+- **Not done:** a limit across the glyphs of a page. Each distinct glyph can still cost up to its own limit.
+- **Tests:** in `truetype.rs`, `type1.rs` and `cff.rs` of `crates/core/src/render/fonts`.
+- **Size:** core WASM 2,725,345 → 2,725,406 bytes (+61).
+
 ## D303 — Fonts that need their TrueType instructions are drawn with skrifa
 Decided 2026-12-26. Adds an optional module beside D68, D112 and D273's.
 - **Problem:** some TrueType fonts (DFKaiShu, MingLiU and such, "tricky" in FreeType's word) store the parts of composite glyphs out of place, and their instructions move them. Quire runs no instructions, so strokes were missing or misplaced. 8 of the 1,000 tier-C files hold such fonts.
@@ -4225,14 +4245,30 @@ Decided 2026-12-26.
 - **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
 - **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.
 
-## D299 — The Python package is published on PyPI
-Decided 2026-12-26, at the owner's go-ahead. Amends D157, which kept the package private.
-- **Name:** `quire-pdf-engine`, still imported as `quire`. PyPI refuses a name that differs from an existing project's only by punctuation, and `quirepdf` is a client for an unrelated PDF service. `quire` is taken too, by a project with a module of the same name, so the two can't be installed together.
-- **`publish-pypi.yml`** takes the wheels from a GitHub release, and builds nothing. `wheel.yml` has tested them, except the macOS ones, which `wheel-macos-test.yml` tries two hours before each weekly run (D304). It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
-- **Once a week, not on every release.** A version is about 38 MB of wheels and PyPI gives a project 10 GB, about 270 versions. December 2026 had days with ten releases, which would use that up in a month or two. A run by hand can publish any version, or try one on TestPyPI.
-- **Only whole releases:** the default is the newest release with all five wheels, since one platform can fail without holding back the others (D238).
-- **The weekly run does nothing until the project exists**, which the first run by hand makes.
-- **Not done:** an sdist, musllinux and Windows arm64 wheels, as in D157.
+## D306 — Only places that look like a barcode are decoded
+Decided 2026-12-27. Changes how D298 reads a page; its API, kinds and false-reading check stay.
+- **Problem:** 85 to 98 % of the reading time went on running rxing's decoders over ordinary text: over each blob at three cell sizes, then over the whole page.
+- **Looking first (`locate.rs`):** the image is gone over once in cells of 8 × 8 pixels, split into dark and light by the contrast around each. A window of 40 × 40 pixels looks like code if it is 33 to 90 % dark, or has 3 times more changes between dark and light one way than the other. At 200 dpi, 9 point text is under 31 % dark, and codes are about 45 %. Bold and large type passes too, which costs time but no code.
+- **What is decoded:** the blobs that hold such windows or look like code as a whole; then, instead of the whole page, the groups of windows left. These are codes that touch text or a frame, or are too faint for the fixed threshold.
+- **Which decoders:** where the changes go mostly one way, the linear ones come first; elsewhere the 2D ones, with the linear ones only if some of it looks like bars. The order is fixed (rxing's own is random).
+- **Several codes in one place:** each one found is painted out and the place is read again. rxing's `GenericMultipleBarcodeReader` cuts the image up around a code instead, and often read the same bars many times.
+- **Limits:** 2,048 blobs, 64 groups and 3 times the image's area in groups.
+- **Gray rendering:** turning a drawn page from RGBA to gray was over half of what drawing it for this took. A pixel the same as the one before it now keeps its gray, with the same output (17 → 7 ms on a page of text).
+- **Measured** (native, 1.60.1 against this, one thread, drawing included), with PyMuPDF 1.28.7 as a black box:
+
+| Median a page | Before | After | MuPDF |
+|---|---|---|---|
+| 76 pages of text with one code | 338 ms | 25 ms | 7 ms |
+| 38 like scans | 843 ms | 58 ms | 18 ms |
+| 4 without a code | 374 ms | 32 ms | 20 ms |
+| 3 with six codes (MuPDF returns one) | 416 ms | 44 ms | 4 ms |
+| First pages of 125 real documents | 532 ms | 71 ms | 19 ms |
+
+- **Reading as well as before:** on 143 generated pages, 146 codes are read where 136 were, all 136 among them, with no false reading. On the first pages of 996 real documents (tier C) the same 30 results come back.
+- **In WASM** (Node, the released 1.60.1 against this): 140 → 20 ms on 19 of the pages with one code, 1,370 → 87 ms on 19 like scans, 633 → 59 ms on the 4 without.
+- **Size:** core WASM 2,725,406 → 2,726,181 bytes (+775); the barcode module is 1,324,668.
+- **What is left:** on real pages, mostly decoders run over logos, headings and photos.
+- *Not done:* a stricter test for what looks like code. It would save more time, at the risk of missing small or damaged codes.
 
 ## D298 — Barcodes are made and read in a module of their own, with rxing
 Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_barcodes` (JS `loadBarcodes` from `quire-pdf-codecs/barcodes`, C `quire_drawing_barcode`, `quire_barcode_json`, `quire_page_barcodes_json` and `quire_read_barcodes_json`, Python `Drawing.barcode`, `Document.barcodes`, `barcode` and `read_barcodes`), behind the Cargo feature `barcodes`: on by default and in the C library, off in the WASM core.
@@ -4241,7 +4277,7 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
 - **Kinds:** 13 made and read (QR, Data Matrix, Aztec, PDF417, Code 128, 93 and 39, Codabar, ITF, EAN-13 and 8, UPC-A and E); 5 only read (DataBar, DataBar Expanded, MaxiCode, Micro QR, rMQR), as rxing has no writer for them. Telepen, UPC/EAN extensions and DX film edge are left out. Telepen's writer is all that uses `regex`: calling the other writers by name, not `MultiFormatWriter`, halves the WASM.
 - **Panics (D14):** text is checked before it reaches a writer, and each call is under `catch_unwind`, which does nothing on wasm. rxing's Data Matrix writer panics on text over the largest symbol's capacity, so its encoder, error correction and placement are called one by one (`datamatrix.rs`). The `barcode` fuzz target makes, damages and reads codes.
 - **Drawing:** vector rectangles, in black, with runs of modules joined. No background, and no digits under EAN and UPC codes.
-- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. All codes on a page are returned.
+- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 changes what is decoded.) All codes on a page are returned.
 - **False readings:** letters and 2D codes can read as a short linear code on one scan line. A linear code counts only if a strip 6 to 14 pixels above or below reads the same.
 - **chrono:** rxing stamps results with the time, and needs chrono for that alone. chrono is unmaintained (RUSTSEC-2026-0543) and its clock panics on wasm without JavaScript glue, so `vendor/chrono` is a stub whose time is 0. Rust users who take Quire as a git dependency get the real one, since patches don't reach them.
 - **Size:** the WASM core is unchanged. The new file is about 1.34 MB (450 KB in brotli), with its own limit of 1,450,000 bytes. It is built as the core is, at `opt-level = 2`: "s" is 45 KB smaller in brotli and reads 1.7 times slower.
