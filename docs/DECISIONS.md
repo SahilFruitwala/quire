@@ -207,7 +207,7 @@ Amends D28.
   - Circles are four Béziers.
   - Free text uses the D28 Helvetica/WinAnsi layout with word wrap, clipped to the box. `/DA` is set and `/Contents` defaults to the text.
   - The note icon is a small filled square with three lines. It is not a copy of any viewer's icon.
-- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations. *Editing and deleting: D104. Popups, replies, line endings, clouds, stamps, callouts, carets and file attachments: D186.*
+- **Not in v1:** popups (`/Popup`), replies (`/IRT`), line endings (`/LE`), clouds, stamps, editing or deleting existing annotations. *Editing and deleting: D104. Popups, replies, line endings, clouds, stamps, callouts, carets and file attachments: D186. Squiggly underlines and dashed borders: D301.*
 - **Limits:** numbers must be finite. Colours and opacity are clamped to 0–1, the width to 0–1000 and the font size to 1–500. At most 100,000 points per annotation. An empty quad list, or a polygon with fewer than two points, throws `invalid-argument`.
 - **Check:** every type drawn over a corpus page passes qpdf. pdf.js renders them all as expected, checked by eye.
 
@@ -4174,6 +4174,18 @@ Decided 2026-12-26. Found by comparing tier C with MuPDF, PDFium and Poppler as 
 - **Gray profiles:** `kTRC` gives the achromatic channel of the connection space. That is luminance where the space is XYZ, but L* where it is L*a*b*. It was always taken as luminance (D71), so scans with such a profile were far too light: sample 16 was drawn as 71.
 - **Tier C** (first three pages of each file at 0.5×, before against after): 7 of 2,288 renders changed. They are the pages of 0000788.pdf (the profile), and page 1 of 0000339.pdf (a logo) and of 0000303, 0000310 and 0000430.pdf (a small image that was missing). All are closer to Poppler's.
 - **Size:** core WASM is 2,723,554 bytes, 3,767 under the limit.
+
+## D301 — Squiggly underlines and dashed borders
+Decided 2026-12-27. Amends D32 and D186. ISO 32000-1 §12.5.4 and §12.5.6.10 only.
+- **Squiggly:** `type: "squiggly"` (`/Squiggly`) takes quads or rects like the other text markup. The appearance is one zigzag along each quad's bottom edge, from 3% to 15% of its height, at about 45°, 5% of the height thick. All quads together take at most about 125,000 points, so a flat, very wide quad can't make a huge stream.
+- **Dashes:** `Annotation::dash` (`dash: [6, 3]`) on squares, circles, lines, polygons, polylines, ink and callouts writes `/BS << /S /D /D [6 3] >>` and the `d` operator. Other types refuse it.
+  - Dashes have butt caps, because the round ones that solid borders have lengthen each dash by the width and close the gaps. A pattern with a zero length keeps round caps: `[0, 4]` is dots.
+  - Line endings stay solid, and so does a dot in dashed ink.
+- **Reading:** `/BS /S /D` (3 when it has no `/D`), or `/Border`'s dash array when there is no `/BS`. Changing another property of such an annotation used to make it solid; now its dashes stay.
+- **Unknown keys:** JavaScript's `addAnnotation` ignored them, so a misspelt option did nothing. They now throw `invalid-argument`, as in `updateAnnotation` and Python. The keys only `annotations()` gives are still ignored, so a listed entry can be added again as a copy.
+- **C:** `QuireAnnotation` has no `struct_size`, so the dash comes through new functions, `quire_add_annotation_with_dash` and `quire_update_annotation_with_dash`, not a new field.
+- **Not done:** beveled, inset and underlined borders, a dash phase (`/BS` has none), and a dashed frame on stamps.
+- **Size:** core WASM 2,723,554 → 2,724,131 bytes. The feature alone added 3,727, 40 under the limit. Setting dictionary keys in `annots.rs` through one function kept out of line took 3,150 back.
 
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.

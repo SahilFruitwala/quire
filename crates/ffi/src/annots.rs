@@ -43,6 +43,8 @@ pub const QUIRE_ANNOT_POPUP: u32 = 13;
 pub const QUIRE_ANNOT_REPLY: u32 = 14;
 /// A file attachment: `data` embedded as `text`, icon `name` at the point.
 pub const QUIRE_ANNOT_ATTACHMENT: u32 = 15;
+/// Text with a zigzag underline (D301): quads or rects.
+pub const QUIRE_ANNOT_SQUIGGLY: u32 = 16;
 
 /// `flags`: a pop-up starts open.
 pub const QUIRE_ANNOT_FLAG_OPEN: u32 = 1;
@@ -66,7 +68,7 @@ pub const QUIRE_LINE_END_ROPEN_ARROW: u32 = 7;
 pub const QUIRE_LINE_END_RCLOSED_ARROW: u32 = 8;
 pub const QUIRE_LINE_END_SLASH: u32 = 9;
 
-const TYPES: [&str; 16] = [
+const TYPES: [&str; 17] = [
     "note",
     "highlight",
     "underline",
@@ -83,6 +85,7 @@ const TYPES: [&str; 16] = [
     "popup",
     "reply",
     "attachment",
+    "squiggly",
 ];
 
 /// A markup annotation for `quire_add_annotation` and
@@ -93,9 +96,9 @@ const TYPES: [&str; 16] = [
 /// Geometry by `kind`:
 /// - note: `points` holds 1 point; line: 2 (from, to); polygon and
 ///   polyline: the vertices.
-/// - highlight, underline, strikeout: `points` holds quads, 4 points each
-///   (upper-left, upper-right, lower-left, lower-right), or `rects` holds
-///   axis-aligned rects, `x0 y0 x1 y1` each; not both.
+/// - highlight, underline, strikeout, squiggly: `points` holds quads, 4
+///   points each (upper-left, upper-right, lower-left, lower-right), or
+///   `rects` holds axis-aligned rects, `x0 y0 x1 y1` each; not both.
 /// - ink: `points` holds every stroke's points in turn, `stroke_lens` the
 ///   point count of each stroke.
 /// - square, circle, freetext, stamp, caret, popup: `rect`.
@@ -103,6 +106,9 @@ const TYPES: [&str; 16] = [
 ///   (2 points, or 3 with a knee).
 /// - attachment: `points` holds 1 point, the icon's lower-left corner.
 /// - popup and reply: `parent` is the annotation's id (on the same page).
+///
+/// A dashed border (D301) is not a field here: pass it to
+/// `quire_add_annotation_with_dash`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct QuireAnnotation {
@@ -210,7 +216,10 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
     };
     let markup = matches!(
         k,
-        QUIRE_ANNOT_HIGHLIGHT | QUIRE_ANNOT_UNDERLINE | QUIRE_ANNOT_STRIKEOUT
+        QUIRE_ANNOT_HIGHLIGHT
+            | QUIRE_ANNOT_UNDERLINE
+            | QUIRE_ANNOT_STRIKEOUT
+            | QUIRE_ANNOT_SQUIGGLY
     );
     let boxed = matches!(
         k,
@@ -308,7 +317,7 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
     };
     only(
         rects.is_empty() || markup,
-        "rects are for highlight, underline and strikeout",
+        "rects are for highlight, underline, strikeout and squiggly",
     )?;
     only(
         lens.is_empty() || k == QUIRE_ANNOT_INK,
@@ -354,6 +363,7 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
         QUIRE_ANNOT_HIGHLIGHT => AnnotKind::Highlight(quads()?),
         QUIRE_ANNOT_UNDERLINE => AnnotKind::Underline(quads()?),
         QUIRE_ANNOT_STRIKEOUT => AnnotKind::StrikeOut(quads()?),
+        QUIRE_ANNOT_SQUIGGLY => AnnotKind::Squiggly(quads()?),
         QUIRE_ANNOT_INK => {
             let mut strokes = Vec::with_capacity(lens.len());
             let mut at = 0usize;
@@ -450,6 +460,25 @@ unsafe fn annotation(a: &QuireAnnotation) -> Result<Annotation> {
     Ok(out)
 }
 
+/// `spec` with the dash pattern of `dash_count` lengths from `dash`.
+///
+/// # Safety
+/// `spec` is NULL or points to a `QuireAnnotation` valid as its fields
+/// describe; `dash` is valid for `dash_count` reads when that is not 0.
+unsafe fn dashed(
+    spec: *const QuireAnnotation,
+    dash: *const f64,
+    dash_count: usize,
+) -> Result<Annotation> {
+    // SAFETY: per this function's contract.
+    let s = unsafe { spec.as_ref() }.ok_or_else(|| bad("spec is NULL"))?;
+    // SAFETY: per this function's contract.
+    let mut a = unsafe { annotation(s) }?;
+    // SAFETY: per this function's contract.
+    a.dash = unsafe { nums(dash, dash_count, 1, "dash") }?.to_vec();
+    Ok(a)
+}
+
 /// Add a markup annotation with a generated appearance to page `page`
 /// (1-based); its id goes to `*id` (which may be NULL). With `content`,
 /// the same appearance is drawn into the page content instead and no
@@ -467,15 +496,49 @@ pub unsafe extern "C" fn quire_add_annotation(
     content: bool,
     id: *mut u32,
 ) -> QuireStatus {
+    // SAFETY: per this function's contract; no dash.
+    unsafe { add(doc, page, spec, std::ptr::null(), 0, content, id) }
+}
+
+/// As `quire_add_annotation`, with a dashed border (D301): `dash_count`
+/// lengths in points from `dash`, on and off in turn (`/BS /D`), none
+/// negative and not all zero; `dash_count` 0 is solid. For squares,
+/// circles, lines, polygons, polylines, ink and free text callouts.
+///
+/// # Safety
+/// As `quire_add_annotation`; `dash` is valid for `dash_count` reads when
+/// that is not 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_add_annotation_with_dash(
+    doc: *mut QuireDoc,
+    page: u32,
+    spec: *const QuireAnnotation,
+    dash: *const f64,
+    dash_count: usize,
+    content: bool,
+    id: *mut u32,
+) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { add(doc, page, spec, dash, dash_count, content, id) }
+}
+
+/// The body of both `quire_add_annotation`s, with their contract.
+unsafe fn add(
+    doc: *mut QuireDoc,
+    page: u32,
+    spec: *const QuireAnnotation,
+    dash: *const f64,
+    dash_count: usize,
+    content: bool,
+    id: *mut u32,
+) -> QuireStatus {
     guard(|| {
         // SAFETY: per this function's contract.
         if let Some(i) = unsafe { id.as_mut() } {
             *i = 0;
         }
         // SAFETY: per this function's contract.
-        let s = unsafe { spec.as_ref() }.ok_or_else(|| bad("spec is NULL"))?;
-        // SAFETY: per this function's contract.
-        let a = unsafe { annotation(s) }?;
+        let a = unsafe { dashed(spec, dash, dash_count) }?;
         let page = page_index(page)?;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_mut(doc) }?;
@@ -496,7 +559,9 @@ pub unsafe extern "C" fn quire_add_annotation(
 /// `spec`, regenerating its appearance. Only for the types Quire draws
 /// (those `quire_annotations_json` gives a `"type"`), and the type can't
 /// change. `spec` is complete: read the annotation with
-/// `quire_annotations_json`, change what you need and pass all of it.
+/// `quire_annotations_json`, change what you need and pass all of it. It
+/// has no dash, so the border is drawn solid: to keep or set a dash, use
+/// `quire_update_annotation_with_dash`.
 ///
 /// # Safety
 /// As `quire_add_annotation`.
@@ -507,11 +572,41 @@ pub unsafe extern "C" fn quire_update_annotation(
     id: u32,
     spec: *const QuireAnnotation,
 ) -> QuireStatus {
+    // SAFETY: per this function's contract; no dash.
+    unsafe { update(doc, page, id, spec, std::ptr::null(), 0) }
+}
+
+/// As `quire_update_annotation`, with the border dashed as
+/// `quire_add_annotation_with_dash` takes it (D301); `dash_count` 0 makes
+/// it solid.
+///
+/// # Safety
+/// As `quire_add_annotation_with_dash`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quire_update_annotation_with_dash(
+    doc: *mut QuireDoc,
+    page: u32,
+    id: u32,
+    spec: *const QuireAnnotation,
+    dash: *const f64,
+    dash_count: usize,
+) -> QuireStatus {
+    // SAFETY: per this function's contract.
+    unsafe { update(doc, page, id, spec, dash, dash_count) }
+}
+
+/// The body of both `quire_update_annotation`s, with their contract.
+unsafe fn update(
+    doc: *mut QuireDoc,
+    page: u32,
+    id: u32,
+    spec: *const QuireAnnotation,
+    dash: *const f64,
+    dash_count: usize,
+) -> QuireStatus {
     guard(|| {
         // SAFETY: per this function's contract.
-        let s = unsafe { spec.as_ref() }.ok_or_else(|| bad("spec is NULL"))?;
-        // SAFETY: per this function's contract.
-        let a = unsafe { annotation(s) }?;
+        let a = unsafe { dashed(spec, dash, dash_count) }?;
         let page = page_index(page)?;
         // SAFETY: per this function's contract.
         let d = unsafe { doc_mut(doc) }?;
@@ -637,6 +732,10 @@ fn spec_json(s: &mut String, m: &Annotation) {
             quads(s, q);
             "strikeout"
         }
+        AnnotKind::Squiggly(q) => {
+            quads(s, q);
+            "squiggly"
+        }
         AnnotKind::Ink(paths) => {
             s.push_str(",\"paths\":[");
             for (i, p) in paths.iter().enumerate() {
@@ -722,6 +821,10 @@ fn spec_json(s: &mut String, m: &Annotation) {
     if m.cloud > 0 {
         let _ = write!(s, ",\"cloud\":{}", m.cloud);
     }
+    if !m.dash.is_empty() {
+        s.push_str(",\"dash\":");
+        json_nums(s, &m.dash);
+    }
 }
 
 /// Page `page`'s annotations (1-based) as a UTF-8 JSON array, as the JS
@@ -732,8 +835,9 @@ fn spec_json(s: &mut String, m: &Annotation) {
 /// annotation's `/Rect`, as in the JS objects), `from` and `to` or
 /// `points`, `color`, `fill`, `opacity`, `width`, a free text's `text`,
 /// `fontSize` and `callout`, a stamp's `name`, a caret's `paragraph`, and
-/// `lineEnds` (names) and `cloud`), in default user space as
-/// `quire_add_annotation` takes them.
+/// `lineEnds` (names), `cloud` and `dash`), in default user space as
+/// `quire_add_annotation` (and, for `dash`,
+/// `quire_add_annotation_with_dash`) takes them.
 ///
 /// # Safety
 /// `doc` is a live handle; `out` is valid for writes.

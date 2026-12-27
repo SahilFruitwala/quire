@@ -743,6 +743,11 @@ export class Pdf implements Disposable {
    * number, which `annotations`, `updateAnnotation` and `deleteAnnotation`
    * use; 0 in "content" mode, where nothing is left on the page (pop-ups,
    * replies and attachments can't be drawn into the content).
+   *
+   * Squiggly underlines and dashed borders (`dash`) too (D301). An unknown
+   * key in `spec` throws `invalid-argument`; the keys `annotations` adds
+   * to an entry (`id`, `subtype`, `flags`, `modified`, `created`, `popup`)
+   * are ignored, so a listed entry can be passed back as a copy.
    */
   addAnnotation(page: number, spec: AnnotationSpec): number;
   /** A page's annotations (#135); drawn types also carry their `addAnnotation` spec fields. */
@@ -1282,6 +1287,16 @@ export interface AnnotationCloud {
   cloud?: 1 | 2;
 }
 
+/** Options for the shapes, lines and ink whose border can be dashed (D301). */
+export interface AnnotationDash {
+  /**
+   * Border dash lengths in points, on and off in turn (`/BS /D`): `[6, 3]`.
+   * None negative and not all zero; `[0, 4]` draws dots. Default solid.
+   * Line endings stay solid. On free text it needs a `callout`.
+   */
+  dash?: number[];
+}
+
 /** A layer (optional content group, D283). */
 export interface LayerInfo {
   /** Its object number: the key in `LayerChoices`. */
@@ -1420,13 +1435,13 @@ export interface RedactionReport {
 export type AnnotationSpec = AnnotationCommon & (
   | { type: "note"; at: Pt }
   /** `quads`: 8 numbers each (upper-left, upper-right, lower-left, lower-right), or axis-aligned `rects`. */
-  | { type: "highlight" | "underline" | "strikeout"; quads?: number[][]; rects?: Rect[] }
-  | { type: "ink"; paths: Pt[][] }
-  | ({ type: "square" | "circle"; rect: Rect } & AnnotationCloud)
+  | { type: "highlight" | "underline" | "strikeout" | "squiggly"; quads?: number[][]; rects?: Rect[] }
+  | ({ type: "ink"; paths: Pt[][] } & AnnotationDash)
+  | ({ type: "square" | "circle"; rect: Rect } & AnnotationCloud & AnnotationDash)
   /** `lineEnds`: `/LE` styles for the start and end; closed ones are filled with `fill`. */
-  | { type: "line"; from: Pt; to: Pt; lineEnds?: [LineEnding?, LineEnding?] }
-  | { type: "polyline"; points: Pt[]; lineEnds?: [LineEnding?, LineEnding?] }
-  | ({ type: "polygon"; points: Pt[] } & AnnotationCloud)
+  | ({ type: "line"; from: Pt; to: Pt; lineEnds?: [LineEnding?, LineEnding?] } & AnnotationDash)
+  | ({ type: "polyline"; points: Pt[]; lineEnds?: [LineEnding?, LineEnding?] } & AnnotationDash)
+  | ({ type: "polygon"; points: Pt[] } & AnnotationCloud & AnnotationDash)
   /**
    * Helvetica, wrapped to the box; `fontSize` default 12. With `callout`
    * (2 points, or 3 with a knee: from, to the box) it is a callout
@@ -1435,7 +1450,7 @@ export type AnnotationSpec = AnnotationCommon & (
    * point. `rect` stays the text box; the annotation's rectangle grows to
    * hold the line.
    */
-  | { type: "freetext"; rect: Rect; text: string; fontSize?: number; callout?: Pt[]; lineEnds?: [LineEnding?, LineEnding?] }
+  | ({ type: "freetext"; rect: Rect; text: string; fontSize?: number; callout?: Pt[]; lineEnds?: [LineEnding?, LineEnding?] } & AnnotationDash)
   /**
    * A standard stamp: a bordered box with its words in Helvetica-Bold, as
    * large as fit (colour default red, green or blue by name), or an
@@ -1880,7 +1895,7 @@ export interface AnnotationInfo {
   /** Object number of the annotation it replies to. */
   replyTo?: number;
   /** For drawn types: the `addAnnotation` type and its fields. */
-  type?: "note" | "highlight" | "underline" | "strikeout" | "ink" | "square" | "circle" | "line" | "polygon" | "polyline" | "freetext" | "stamp" | "caret";
+  type?: "note" | "highlight" | "underline" | "strikeout" | "squiggly" | "ink" | "square" | "circle" | "line" | "polygon" | "polyline" | "freetext" | "stamp" | "caret";
   at?: [number, number];
   quads?: number[][];
   paths?: [number, number][][];
@@ -1896,6 +1911,8 @@ export interface AnnotationInfo {
   lineEnds?: [LineEnding, LineEnding];
   callout?: [number, number][];
   cloud?: 1 | 2;
+  /** Border dash lengths (`/BS /D`), absent when solid (D301). */
+  dash?: number[];
   color?: [number, number, number];
   fill?: [number, number, number];
   opacity?: number;
@@ -1922,6 +1939,8 @@ export interface AnnotationChanges {
   lineEnds?: [LineEnding?, LineEnding?];
   callout?: [number, number][];
   cloud?: 0 | 1 | 2;
+  /** Border dash lengths; `[]` makes the border solid (D301). */
+  dash?: number[];
   color?: [number, number, number];
   fill?: [number, number, number];
   opacity?: number;
