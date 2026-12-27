@@ -626,3 +626,132 @@ fn options_out_of_range_are_errors() {
     }
     assert!(d.is_empty());
 }
+
+/// Each code is read from the image `d` draws, at 200 dpi, and nothing
+/// else.
+fn assert_reads(d: Drawing, codes: &[&Barcode]) {
+    let mut doc = blank(612.0, 792.0);
+    doc.draw(0, &d, DrawMode::Append).unwrap();
+    let found = find(&doc);
+    let mut got: Vec<(BarcodeKind, &str)> = texts(&found);
+    let mut expected: Vec<(BarcodeKind, &str)> =
+        codes.iter().map(|c| (c.kind(), c.text())).collect();
+    got.sort_by_key(|&(kind, text)| (kind.as_str(), text));
+    expected.sort_by_key(|&(kind, text)| (kind.as_str(), text));
+    assert_eq!(got, expected);
+}
+
+/// Lines of small type from `y` down to `end`.
+fn text_lines(d: &mut Drawing, x: f64, y: f64, end: f64) {
+    let mut at = y;
+    while at < end {
+        d.text(
+            x,
+            at,
+            "The quick brown fox |||| jumps over the lazy dog 0123456789",
+            DrawFont::Standard("Helvetica".to_owned()),
+            9.0,
+        );
+        at += 12.0;
+    }
+}
+
+#[test]
+fn modules_larger_than_the_search_cells() {
+    // Modules of 48 pixels, wider than a whole window of cells.
+    for kind in [BarcodeKind::QrCode, BarcodeKind::DataMatrix] {
+        let code = make(kind, "large modules");
+        let (gray, w, h) = raster(&code, 48);
+        let found = read_barcodes(&gray, w, h, &BarcodeReadOptions::default()).unwrap();
+        assert_eq!(texts(&found), [(kind, "large modules")]);
+    }
+    let bars = make(BarcodeKind::UpcE, "0123456");
+    let (gray, w, h) = raster(&bars, 12);
+    let found = read_barcodes(&gray, w, h, &BarcodeReadOptions::default()).unwrap();
+    assert_eq!(texts(&found), [(BarcodeKind::UpcE, "01234565")]);
+}
+
+#[test]
+fn codes_among_text_and_rules() {
+    let qr = make(BarcodeKind::QrCode, "framed by text");
+    let bars = make(BarcodeKind::Code128, "RULED-128");
+    let mut d = Drawing::new();
+    text_lines(&mut d, 40.0, 60.0, 180.0);
+    // A frame 4 points from the symbol, and text against the frame.
+    for (x, y, w, h) in [
+        (196.0, 196.0, 148.0, 1.5),
+        (196.0, 342.5, 148.0, 1.5),
+        (196.0, 196.0, 1.5, 148.0),
+        (342.5, 196.0, 1.5, 148.0),
+    ] {
+        d.rect(x, y, w, h);
+    }
+    // Rules touching the ends of the bars.
+    d.rect(40.0, 498.0, 532.0, 2.0);
+    d.rect(40.0, 550.0, 532.0, 2.0);
+    d.fill(quire_pdf::FillRule::NonZero);
+    qr.draw(&mut d, Rect::new(200.0, 200.0, 340.0, 340.0))
+        .unwrap();
+    text_lines(&mut d, 348.0, 205.0, 340.0);
+    text_lines(&mut d, 40.0, 356.0, 490.0);
+    bars.draw(&mut d, Rect::new(120.0, 500.0, 420.0, 550.0))
+        .unwrap();
+    text_lines(&mut d, 40.0, 562.0, 700.0);
+    assert_reads(d, &[&qr, &bars]);
+}
+
+#[test]
+fn a_faint_code() {
+    // Nothing darker than 150, on paper of 230.
+    for kind in [
+        BarcodeKind::QrCode,
+        BarcodeKind::DataMatrix,
+        BarcodeKind::Code128,
+    ] {
+        let code = make(kind, "faint");
+        let (mut gray, w, h) = raster(&code, 4);
+        for p in &mut gray {
+            *p = if *p == 0 { 150 } else { 230 };
+        }
+        let found = read_barcodes(&gray, w, h, &BarcodeReadOptions::default()).unwrap();
+        assert_eq!(texts(&found), [(kind, "faint")]);
+    }
+}
+
+#[test]
+fn codes_close_together() {
+    let bars = make(BarcodeKind::Code128, "NEAR-A-QR");
+    let qr = make(BarcodeKind::QrCode, "near some bars");
+    let mut d = Drawing::new();
+    bars.draw(&mut d, Rect::new(80.0, 200.0, 300.0, 280.0))
+        .unwrap();
+    qr.draw(&mut d, Rect::new(302.0, 190.0, 402.0, 290.0))
+        .unwrap();
+    assert_reads(d, &[&bars, &qr]);
+
+    // Two linear codes, one 5 points under the other. The row where the
+    // lower one starts is faint, and may be the first one read.
+    let upper = make(BarcodeKind::UpcA, "03600029145");
+    let lower = make(BarcodeKind::UpcE, "0123456");
+    let mut d = Drawing::new();
+    for (code, y) in [(&upper, 225.0), (&lower, 280.0)] {
+        let half = f64::from(code.width()) * 0.55;
+        code.draw(&mut d, Rect::new(306.0 - half, y, 306.0 + half, y + 50.0))
+            .unwrap();
+    }
+    assert_reads(d, &[&upper, &lower]);
+}
+
+#[test]
+fn the_rows_of_a_pdf417_are_not_linear_codes() {
+    let pdf = make(BarcodeKind::Pdf417, "Quire PDF417 payload");
+    let qr = make(BarcodeKind::QrCode, "under a PDF417");
+    let mut d = Drawing::new();
+    let height = 220.0 * f64::from(pdf.height()) / f64::from(pdf.width());
+    pdf.draw(&mut d, Rect::new(196.0, 200.0, 416.0, 200.0 + height))
+        .unwrap();
+    let top = 205.0 + height;
+    qr.draw(&mut d, Rect::new(276.0, top, 336.0, top + 60.0))
+        .unwrap();
+    assert_reads(d, &[&pdf, &qr]);
+}

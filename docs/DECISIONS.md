@@ -4236,6 +4236,31 @@ Decided 2026-12-26.
 - **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
 - **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.
 
+## D306 — Only places that look like a barcode are decoded
+Decided 2026-12-27. Changes how D298 reads a page; its API, kinds and false-reading check stay.
+- **Problem:** 85 to 98 % of the reading time went on running rxing's decoders over ordinary text: over each blob at three cell sizes, then over the whole page.
+- **Looking first (`locate.rs`):** the image is gone over once in cells of 8 × 8 pixels, split into dark and light by the contrast around each. A window of 40 × 40 pixels looks like code if it is 33 to 90 % dark, or has 3 times more changes between dark and light one way than the other. At 200 dpi, 9 point text is under 31 % dark, and codes are about 45 %. Bold and large type passes too, which costs time but no code.
+- **What is decoded:** the blobs that hold such windows or look like code as a whole; then, instead of the whole page, the groups of windows left. These are codes that touch text or a frame, or are too faint for the fixed threshold.
+- **Which decoders:** where the changes go mostly one way, the linear ones come first; elsewhere the 2D ones, with the linear ones only if some of it looks like bars. The order is fixed (rxing's own is random).
+- **Several codes in one place:** each one found is painted out and the place is read again. rxing's `GenericMultipleBarcodeReader` cuts the image up around a code instead, and often read the same bars many times.
+- **Limits:** 2,048 blobs, 64 groups and 3 times the image's area in groups.
+- **Gray rendering:** turning a drawn page from RGBA to gray was over half of what drawing it for this took. A pixel the same as the one before it now keeps its gray, with the same output (17 → 7 ms on a page of text).
+- **Measured** (native, 1.60.1 against this, one thread, drawing included), with PyMuPDF 1.28.7 as a black box:
+
+| Median a page | Before | After | MuPDF |
+|---|---|---|---|
+| 76 pages of text with one code | 338 ms | 25 ms | 7 ms |
+| 38 like scans | 843 ms | 58 ms | 18 ms |
+| 4 without a code | 374 ms | 32 ms | 20 ms |
+| 3 with six codes (MuPDF returns one) | 416 ms | 44 ms | 4 ms |
+| First pages of 125 real documents | 532 ms | 71 ms | 19 ms |
+
+- **Reading as well as before:** on 143 generated pages, 146 codes are read where 136 were, all 136 among them, with no false reading. On the first pages of 996 real documents (tier C) the same 30 results come back.
+- **In WASM** (Node, the released 1.60.1 against this): 140 → 20 ms on 19 of the pages with one code, 1,370 → 87 ms on 19 like scans, 633 → 59 ms on the 4 without.
+- **Size:** core WASM 2,725,406 → 2,726,181 bytes (+775); the barcode module is 1,324,668.
+- **What is left:** on real pages, mostly decoders run over logos, headings and photos.
+- *Not done:* a stricter test for what looks like code. It would save more time, at the risk of missing small or damaged codes.
+
 ## D298 — Barcodes are made and read in a module of their own, with rxing
 Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_barcodes` (JS `loadBarcodes` from `quire-pdf-codecs/barcodes`, C `quire_drawing_barcode`, `quire_barcode_json`, `quire_page_barcodes_json` and `quire_read_barcodes_json`, Python `Drawing.barcode`, `Document.barcodes`, `barcode` and `read_barcodes`), behind the Cargo feature `barcodes`: on by default and in the C library, off in the WASM core.
 - **Why rxing** 0.9.4 (Apache-2.0): it is pure Rust, makes and reads the most kinds, and has no `unsafe`. It is a port of ZXing.
@@ -4243,7 +4268,7 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
 - **Kinds:** 13 made and read (QR, Data Matrix, Aztec, PDF417, Code 128, 93 and 39, Codabar, ITF, EAN-13 and 8, UPC-A and E); 5 only read (DataBar, DataBar Expanded, MaxiCode, Micro QR, rMQR), as rxing has no writer for them. Telepen, UPC/EAN extensions and DX film edge are left out. Telepen's writer is all that uses `regex`: calling the other writers by name, not `MultiFormatWriter`, halves the WASM.
 - **Panics (D14):** text is checked before it reaches a writer, and each call is under `catch_unwind`, which does nothing on wasm. rxing's Data Matrix writer panics on text over the largest symbol's capacity, so its encoder, error correction and placement are called one by one (`datamatrix.rs`). The `barcode` fuzz target makes, damages and reads codes.
 - **Drawing:** vector rectangles, in black, with runs of modules joined. No background, and no digits under EAN and UPC codes.
-- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. All codes on a page are returned.
+- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 changes what is decoded.) All codes on a page are returned.
 - **False readings:** letters and 2D codes can read as a short linear code on one scan line. A linear code counts only if a strip 6 to 14 pixels above or below reads the same.
 - **chrono:** rxing stamps results with the time, and needs chrono for that alone. chrono is unmaintained (RUSTSEC-2026-0543) and its clock panics on wasm without JavaScript glue, so `vendor/chrono` is a stub whose time is 0. Rust users who take Quire as a git dependency get the real one, since patches don't reach them.
 - **Size:** the WASM core is unchanged. The new file is about 1.34 MB (450 KB in brotli), with its own limit of 1,450,000 bytes. It is built as the core is, at `opt-level = 2`: "s" is 45 KB smaller in brotli and reads 1.7 times slower.

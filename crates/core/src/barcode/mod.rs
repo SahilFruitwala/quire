@@ -9,6 +9,7 @@
 
 mod create;
 mod datamatrix;
+mod locate;
 mod read;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
