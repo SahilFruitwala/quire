@@ -1,12 +1,25 @@
-//! Optional parts that may live elsewhere (D68, D112, D273): the image
-//! decoders the renderer can call and the shaper for written text. Each is
-//! built in behind a Cargo feature, supplied by the caller (the WASM build
-//! takes them from the optional codecs package), or left out. Without a
-//! decoder, images in that codec aren't drawn; without a shaper, text is
-//! written one glyph per character.
+//! Optional parts that may live elsewhere (D68, D112, D273, D303): the image
+//! decoders the renderer can call, the shaper for written text and the
+//! runner of TrueType instructions. Each is built in behind a Cargo feature,
+//! supplied by the caller (the WASM build takes them from the optional codecs
+//! package), or left out. Without a decoder, images in that codec aren't
+//! drawn; without a shaper, text is written one glyph per character; without
+//! the instructions, fonts that need them are drawn as they are stored.
 
 use std::fmt;
 use std::sync::Arc;
+
+/// The glyphs of one font as its instructions place them: a glyph ID to a
+/// simple `glyf` entry without instructions, empty for no outline, or `None`
+/// to draw the outline the font stores (D303).
+pub type PlacedGlyphs = dyn Fn(u16) -> Option<Vec<u8>> + Send + Sync;
+
+/// The runner of TrueType instructions: an embedded font file to its glyphs,
+/// `None` when the font doesn't need its instructions. The built-in one is
+/// `instructions::Placer`, behind the `font-instructions` feature (D303). It
+/// is asked about TrueType fonts with a font program (`fpgm`), when rendering
+/// loads them, and the answer for each glyph as that glyph is drawn.
+pub type FontInstructions = dyn Fn(&[u8]) -> Option<Arc<PlacedGlyphs>> + Send + Sync;
 
 /// A decoded 1-bit image: `height` rows of `width.div_ceil(8)` bytes, most
 /// significant bit first, 0 for black (DeviceGray samples, ISO 32000-1
@@ -181,20 +194,23 @@ pub struct Codecs {
     jpx: Option<Arc<JpxDecoder>>,
     webp: Option<Arc<WebpDecoder>>,
     shaper: Option<Arc<Shaper>>,
+    font_instructions: Option<Arc<FontInstructions>>,
 }
 
 impl Codecs {
-    /// Nothing optional: such images aren't drawn, and text isn't shaped.
+    /// Nothing optional: such images aren't drawn, text isn't shaped and no
+    /// TrueType instructions run.
     pub const fn none() -> Codecs {
         Codecs {
             jbig2: None,
             jpx: None,
             webp: None,
             shaper: None,
+            font_instructions: None,
         }
     }
 
-    /// The decoders and shaper built into this crate (see [`Codecs`]).
+    /// The decoders, shaper and instructions built into this crate (see [`Codecs`]).
     pub fn builtin() -> Codecs {
         // One shared instance, so default options compare equal.
         #[cfg(feature = "jbig2")]
@@ -235,12 +251,49 @@ impl Codecs {
         };
         #[cfg(not(feature = "shaping"))]
         let shaper = None;
+        #[cfg(feature = "font-instructions")]
+        let font_instructions: Option<Arc<FontInstructions>> = {
+            static PLACE: std::sync::OnceLock<Arc<FontInstructions>> = std::sync::OnceLock::new();
+            Some(Arc::clone(PLACE.get_or_init(|| {
+                Arc::new(|font: &[u8]| {
+                    let placer = crate::instructions::Placer::new(font)?;
+                    Some(Arc::new(move |gid| placer.glyph(gid)) as Arc<PlacedGlyphs>)
+                })
+            })))
+        };
+        #[cfg(not(feature = "font-instructions"))]
+        let font_instructions = None;
         Codecs {
             jbig2,
             jpx,
             webp,
             shaper,
+            font_instructions,
         }
+    }
+
+    /// Use `f` to run TrueType instructions, in place of any other.
+    pub fn with_font_instructions(
+        mut self,
+        f: impl Fn(&[u8]) -> Option<Arc<PlacedGlyphs>> + Send + Sync + 'static,
+    ) -> Codecs {
+        self.font_instructions = Some(Arc::new(f));
+        self
+    }
+
+    /// Draw every TrueType font from the outlines it stores.
+    pub fn without_font_instructions(mut self) -> Codecs {
+        self.font_instructions = None;
+        self
+    }
+
+    /// Whether TrueType instructions can run.
+    pub fn has_font_instructions(&self) -> bool {
+        self.font_instructions.is_some()
+    }
+
+    pub(crate) fn font_instructions(&self, font: &[u8]) -> Option<Arc<PlacedGlyphs>> {
+        self.font_instructions.as_ref().and_then(|f| f(font))
     }
 
     /// Use `f` to shape written text, in place of any other.
@@ -362,12 +415,13 @@ impl fmt::Debug for Codecs {
             .field("jpx", &self.jpx.is_some())
             .field("webp", &self.webp.is_some())
             .field("shaper", &self.shaper.is_some())
+            .field("font_instructions", &self.font_instructions.is_some())
             .finish()
     }
 }
 
 impl PartialEq for Codecs {
-    /// Equal when they use the same decoders and shaper.
+    /// Equal when they use the same decoders, shaper and instructions.
     fn eq(&self, other: &Codecs) -> bool {
         let jbig2 = match (&self.jbig2, &other.jbig2) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -389,7 +443,12 @@ impl PartialEq for Codecs {
             (None, None) => true,
             _ => false,
         };
-        jbig2 && jpx && webp && shaper
+        let font_instructions = match (&self.font_instructions, &other.font_instructions) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        jbig2 && jpx && webp && shaper && font_instructions
     }
 }
 

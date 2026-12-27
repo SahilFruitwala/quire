@@ -2,13 +2,35 @@
 //! add_font → draw_text → save → reopen (#138): an untrusted font file never
 //! panics, and anything drawn saves to a file that reopens strictly with its
 //! text extractable. A font the shaper takes is given shaped text too (D273).
+//! The instructions of fonts that need them (D303) are run on the file, and
+//! on one such font damaged by it.
 use libfuzzer_sys::fuzz_target;
+use quire_pdf::instructions::Placer;
 use quire_pdf::{Document, DrawFont, DrawTextOptions, OpenOptions, Rect, SaveOptions, TextOptions};
+
+/// Run the instructions of the first glyphs of `font`, if it needs them.
+fn place(font: &[u8]) {
+    if let Some(placer) = Placer::new(font) {
+        for gid in 0..64 {
+            let _ = placer.glyph(gid);
+        }
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     let Some((&index, font)) = data.split_first() else {
         return;
     };
+    place(font);
+    // Three bytes each: where in the font, and the byte to put there.
+    let mut tricky = include_bytes!("../../crates/core/tests/data/tricky.ttf").to_vec();
+    for &[hi, lo, v] in font.as_chunks::<3>().0 {
+        let at = usize::from(u16::from_be_bytes([hi, lo])) % tricky.len();
+        if let Some(b) = tricky.get_mut(at) {
+            *b = v;
+        }
+    }
+    place(&tricky);
     let mut doc = Document::empty(OpenOptions::default());
     if doc.insert_blank_page(0, Some((300.0, 200.0))).is_err() {
         return;

@@ -1,8 +1,10 @@
 //! TrueType outlines (`glyf`, quadratic B-splines; OpenType spec, "glyf"),
 //! simple and composite glyphs, as paths in 1000-unit glyph space.
 
+use crate::codecs::PlacedGlyphs;
 use crate::render::path::{P, Path};
 use crate::ttf;
+use std::sync::Arc;
 
 /// Deepest composite nesting followed.
 const MAX_DEPTH: usize = 8;
@@ -19,6 +21,16 @@ fn i16_at(b: &[u8], at: usize) -> Option<i16> {
     u16_at(b, at).map(|v| v as i16)
 }
 
+/// Glyphs as the font's instructions place them (D303).
+#[derive(Clone)]
+struct Placed(Arc<PlacedGlyphs>);
+
+impl std::fmt::Debug for Placed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Placed")
+    }
+}
+
 /// The outline data of a TrueType program, owned.
 #[derive(Debug, Clone)]
 pub(crate) struct TrueType {
@@ -26,6 +38,8 @@ pub(crate) struct TrueType {
     loca: Vec<u32>,
     /// Font units → 1000-unit glyph space.
     scale: f64,
+    /// Asked for each glyph before `glyf` is.
+    placed: Option<Placed>,
 }
 
 impl TrueType {
@@ -34,7 +48,14 @@ impl TrueType {
             glyf: f.table(b"glyf").unwrap_or_default().to_vec(),
             loca: f.loca().to_vec(),
             scale: 1000.0 / f.units_per_em(),
+            placed: None,
         }
+    }
+
+    /// Draw the glyphs `placed` gives in place of the stored ones.
+    pub(crate) fn with_placed(mut self, placed: Option<Arc<PlacedGlyphs>>) -> TrueType {
+        self.placed = placed.map(Placed);
+        self
     }
 
     pub(crate) fn num_glyphs(&self) -> usize {
@@ -63,7 +84,10 @@ impl TrueType {
 
     /// Append glyph `gid` under `m` (font units → glyph space).
     fn add(&self, gid: u16, m: &[f64; 6], depth: usize, path: &mut Path) -> Option<()> {
-        let g = self.glyph(gid);
+        // The instructions' glyph is drawn whole, in place of the stored one.
+        let asked = self.placed.as_ref().filter(|_| depth == 0);
+        let placed = asked.and_then(|p| (p.0)(gid));
+        let g = placed.as_deref().unwrap_or_else(|| self.glyph(gid));
         if g.is_empty() {
             return Some(());
         }
