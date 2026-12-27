@@ -103,6 +103,12 @@ line and JSON output, D295)
   (MIT OR Apache-2.0); strsim, zmij (MIT); memchr (Unlicense OR MIT). At
   build time only: clap_derive, heck (MIT OR Apache-2.0).
 
+same-file 1.0 (crates/cli on Windows only; finds hard links to an input, D302)
+  https://github.com/BurntSushi/same-file
+  License: Unlicense OR MIT
+  With its dependencies: winapi-util (Unlicense OR MIT); windows-sys,
+  windows-link (MIT OR Apache-2.0).
+
 zune-jpeg 0.5, zune-core 0.5 (crates/core; JPEG decoding, D23)
   https://github.com/etemesi254/zune-image
   License: MIT OR Apache-2.0 OR Zlib

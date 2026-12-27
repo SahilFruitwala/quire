@@ -4143,7 +4143,7 @@ Decided 2026-12-26, at the owner's request. The 1.50.0 comparison found that MuP
   - Text that is also in the metadata, bookmarks, form fields or annotations is left there with a warning, which `--quiet` doesn't hide.
 - **`verify`** keeps D279's separate answers in its output, but an exit code is one answer. It is 0 only when there is a signature and every one is intact, has no later changes that are forbidden, `other` or `unknown`, and, with `--roots`, is trusted.
 - **Check:** `info`, `text`, `render`, `compress`, `extract`, `encrypt`, `verify`, `fields` and `redact` were run on each of the 284 files of the tier-A and tier-B corpus, without a panic or a hang. The only errors were 29 files that need a password and one redaction refused on a malformed page object. The most frequent word on page 1 was redacted in 189 files and looked for again with PyMuPDF 2.3 as a black box. It still found it in six: matches across a word gap (`dolore magna`, four files), text at font size 0 (one) and annotation text the tool had warned about (one).
-- **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries and a package name.
+- **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries (*added in D302*) and a package name.
 
 ## D296 — Tables, Markdown, extraction and pattern search in Rust, C and Python
 Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript package (and for D272 Python) had.
@@ -4209,3 +4209,14 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
   - 267 pages of real documents: both found the same two QR codes and nothing else.
   - MuPDF is faster: a median of 17 ms against 208 ms on the pages with codes, and 36 ms against 126 ms on average on the real ones.
 - **Not yet:** GS1 data (FNC1), light codes on dark, DataBar Limited, making the five kinds above, text under linear codes.
+
+## D302 — The command-line tool as downloads
+Decided 2026-12-27, at the owner's go-ahead. Closes D295's "prebuilt binaries".
+- **Five downloads on every release:** macOS and Linux on arm64 and x86-64, and Windows on x86-64. Each has `quire`, its README and the licences. `version.yml` calls the new `cli.yml` once per kind of machine, after the package job, so that one failing doesn't hold back the others (as D238).
+- **The macOS ones are built on Linux**, with `cargo-zigbuild` and Zig, which carry what the linker needs. Releases often wait for a Mac runner and are cancelled without one, and a waiting run holds back the next release. Zig is a build tool only. Its linker signs the arm64 program ad hoc, without which macOS wouldn't start it.
+- **No version in the file names**, so `releases/latest/download/<name>` is a link that stays right. The version is in `quire --version`.
+- **Runs without anything installed:** Linux needs glibc 2.28 (the manylinux image, as for the wheels), macOS 11.0 on arm64 and 10.12 on x86-64, and the C runtime is linked into the Windows program.
+- **`scripts/build-cli.sh`** builds and packs a download, then unpacks and tries it. The macOS ones aren't tried on a release, as that would need a Mac.
+- **Tried before the merge**, on GitHub's runners: the tool's tests on macOS arm64, Windows and Linux arm64, where it had not been run before, and both macOS downloads on a macOS 15 arm64 machine (the x86-64 one under Rosetta).
+- **Windows fix:** an output that is a hard link to an input was not recognised there, so the input was overwritten. `same-file` compares them, as std can't on stable Rust. It is a dependency on Windows only.
+- **Not done:** signing with an Apple or Microsoft certificate, so macOS blocks a copy downloaded with a browser until its quarantine mark is removed; musl and Windows arm64 builds; Homebrew, winget and other package managers.

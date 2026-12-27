@@ -42,18 +42,24 @@ fn merge_takes_ranges_and_adds_bookmarks() {
     assert!(!dir.exists("no.pdf"));
 }
 
+/// A file whose name looks like a file with ranges.
 #[cfg(unix)]
 #[test]
-fn odd_file_names() {
+fn file_name_with_a_colon() {
+    let dir = Dir::new("colon");
+    dir.write("a:1", numbered(2));
+    dir.ok(&["merge", "a:1", "-o", "m.pdf"]);
+    assert_eq!(page_count(&dir.open("m.pdf")), 2);
+}
+
+/// Not on macOS, whose file system refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn file_names_that_are_not_utf8() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
     let dir = Dir::new("names");
-    // A file of this very name is not a file with ranges.
-    dir.write("a:1", numbered(2));
-    dir.ok(&["merge", "a:1", "-o", "m.pdf"]);
-    assert_eq!(page_count(&dir.open("m.pdf")), 2);
-
     let odd = OsString::from_vec(b"odd\xff.pdf".to_vec());
     std::fs::write(dir.path(&odd), numbered(2)).unwrap();
     let out = OsString::from("o.pdf");
