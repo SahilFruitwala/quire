@@ -24,10 +24,15 @@ jobs:
           - arch: x86_64
             os: macos-15-intel
     steps:
-      - name: Newest release
+      # The wheels are attached some minutes after a release is made.
+      - name: Newest release with macOS wheels
         env:
           GH_TOKEN: ${{ github.token }}
-        run: echo "TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" >> "$GITHUB_ENV"
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq \
+            '[.[] | select([.assets[].name | select(contains("-macosx_"))] | length == 2)][0].tag_name // empty')
+          [ -n "$tag" ]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
