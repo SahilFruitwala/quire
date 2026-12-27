@@ -366,7 +366,7 @@ ANNOT_KINDS = {
     for i, name in enumerate(
         (
             "note", "highlight", "underline", "strikeout", "ink", "square", "circle", "line", "polygon", "polyline",
-            "freetext", "stamp", "caret", "popup", "reply", "attachment",
+            "freetext", "stamp", "caret", "popup", "reply", "attachment", "squiggly",
         )
     )
 }
@@ -577,6 +577,14 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_annotations_json": (Status, [Doc, c_uint32, POINTER(Buffer)]),
     "quire_add_annotation": (Status, [Doc, c_uint32, POINTER(Annotation), c_bool, POINTER(c_uint32)]),
     "quire_update_annotation": (Status, [Doc, c_uint32, c_uint32, POINTER(Annotation)]),
+    "quire_add_annotation_with_dash": (
+        Status,
+        [Doc, c_uint32, POINTER(Annotation), POINTER(c_double), c_size_t, c_bool, POINTER(c_uint32)],
+    ),
+    "quire_update_annotation_with_dash": (
+        Status,
+        [Doc, c_uint32, c_uint32, POINTER(Annotation), POINTER(c_double), c_size_t],
+    ),
     "quire_set_annotation_text": (Status, [Doc, c_uint32, c_uint32, c_char_p, c_char_p, c_char_p]),
     "quire_delete_annotation": (Status, [Doc, c_uint32, c_uint32]),
     "quire_redact": (Status, [Doc, c_uint32, POINTER(c_double), c_size_t, POINTER(c_double), c_bool, POINTER(Buffer)]),

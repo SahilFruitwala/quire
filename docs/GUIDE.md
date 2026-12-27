@@ -362,7 +362,16 @@ pdf.addAnnotation(0, { type: "ink", paths: [[[10, 10], [40, 60], [80, 20]]] });
 pdf.addAnnotation(0, { type: "freetext", rect: [72, 400, 300, 440], text: "Draft", fontSize: 14 });
 ```
 
-Types: `note`, `highlight`, `underline`, `strikeout`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`, `stamp`, `caret`, `popup`, `reply`, `attachment`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left (not for pop-ups, replies and attachments, which are annotations by nature). `addAnnotation` returns the new annotation's id (0 in content mode).
+Types: `note`, `highlight`, `underline`, `strikeout`, `squiggly`, `ink`, `square`, `circle`, `line`, `polygon`, `polyline`, `freetext`, `stamp`, `caret`, `popup`, `reply`, `attachment`. With `mode: "content"` the appearance is drawn straight into the page and no annotation object is left (not for pop-ups, replies and attachments, which are annotations by nature). `addAnnotation` returns the new annotation's id (0 in content mode). A key it doesn't know is an `invalid-argument` error; the ones `annotations()` adds to an entry (`id`, `subtype`, `flags`, `modified`, `created`, `popup`) are ignored, so a listed entry can be passed back as a copy.
+
+Squiggly underlines take `quads` or `rects` like the other text markup. `dash` sets a border's dash lengths in points, on and off in turn (`/BS /D`), on squares, circles, lines, polygons, polylines, ink and free text callouts. `[0, 4]` draws dots, and line endings stay solid:
+
+```js
+pdf.addAnnotation(0, { type: "squiggly", rects: [[72, 560, 300, 574]], color: [1, 0, 0] });
+pdf.addAnnotation(0, { type: "square", rect: [320, 100, 420, 160], width: 2, dash: [6, 3] });
+```
+
+In `updateAnnotation`, `dash` is kept unless you change it, and `dash: []` makes the border solid. In C the dash is not a field of `QuireAnnotation`: use `quire_add_annotation_with_dash` and `quire_update_annotation_with_dash` (`quire_update_annotation` draws a solid border).
 
 Stamps, pop-ups, replies, attachments, line endings, callouts, carets and clouds (D186):
 
@@ -404,7 +413,7 @@ pdf.updateAnnotation(0, list[0].id, { contents: "Reviewed", author: "Bob" }); //
 pdf.deleteAnnotation(0, hl.id);                    // with its popup and replies
 ```
 
-Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Standard stamps (with a `/C`) and carets are among them, and so are `lineEnds`, `callout` and `cloud`. Other types (image stamps, pop-ups, replies, attachments, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
+Annotations of the types above carry their `addAnnotation` fields (`type`, geometry, `color`, …), so you can edit an entry and pass the changes back. Standard stamps (with a `/C`) and carets are among them, and so are `lineEnds`, `callout`, `cloud` and `dash`. Other types (image stamps, pop-ups, replies, attachments, links, widgets, …) only have `contents`, `author` and `date` changed. A type can't be changed, and form widgets can't be deleted.
 
 ### Place images
 

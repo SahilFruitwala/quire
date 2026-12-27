@@ -32,6 +32,8 @@ pub enum AnnotKind {
     Highlight(Vec<[Point; 4]>),
     Underline(Vec<[Point; 4]>),
     StrikeOut(Vec<[Point; 4]>),
+    /// A zigzag underline along the bottom edge of each quad (D301).
+    Squiggly(Vec<[Point; 4]>),
     /// Freehand strokes.
     Ink(Vec<Vec<Point>>),
     /// Rectangle `[x0 y0 x1 y1]`.
@@ -202,6 +204,8 @@ pub struct Annotation {
     /// Cloudy border (`/BE /S /C`) on squares, circles and polygons: the
     /// intensity 1 or 2, or 0 for none.
     pub cloud: u8,
+    /// Border dash lengths, on and off in turn (`/BS /D`); empty for solid.
+    pub dash: Vec<f64>,
 }
 
 impl Annotation {
@@ -226,6 +230,7 @@ impl Annotation {
             line_ends: [LineEnd::None; 2],
             callout: Vec::new(),
             cloud: 0,
+            dash: Vec::new(),
         }
     }
 }
@@ -242,6 +247,13 @@ fn nums(v: &[f64]) -> Object {
 #[inline(never)]
 fn name(s: &str) -> Object {
     Object::Name(Name::from(s))
+}
+
+/// Set `k` in `d`. Kept out of line: inlined at every key, it takes
+/// kilobytes of the WASM budget (D301).
+#[inline(never)]
+fn put(d: &mut Dict, k: &str, v: Object) {
+    d.insert(Name::from(k), v);
 }
 
 #[inline(never)]
@@ -331,13 +343,63 @@ pub(crate) fn ellipse(out: &mut String, r: [f64; 4]) {
 #[inline(never)]
 fn font_res(base: &str) -> Object {
     let mut font = Dict::new();
-    font.insert(Name::from("Type"), name("Font"));
-    font.insert(Name::from("Subtype"), name("Type1"));
-    font.insert(Name::from("BaseFont"), name(base));
-    font.insert(Name::from("Encoding"), name("WinAnsiEncoding"));
+    put(&mut font, "Type", name("Font"));
+    put(&mut font, "Subtype", name("Type1"));
+    put(&mut font, "BaseFont", name(base));
+    put(&mut font, "Encoding", name("WinAnsiEncoding"));
     let mut fonts = Dict::new();
-    fonts.insert(Name::from("Helv"), Object::Dict(font));
+    put(&mut fonts, "Helv", Object::Dict(font));
     Object::Dict(fonts)
+}
+
+/// Whether `a` has a border or line that can be dashed (D301).
+pub(crate) fn takes_dash(a: &Annotation) -> bool {
+    matches!(
+        a.kind,
+        AnnotKind::Square(_)
+            | AnnotKind::Circle(_)
+            | AnnotKind::Line(..)
+            | AnnotKind::Polygon(_)
+            | AnnotKind::PolyLine(_)
+            | AnnotKind::Ink(_)
+    ) || (matches!(a.kind, AnnotKind::FreeText { .. }) && !a.callout.is_empty())
+}
+
+/// Whether `d` can be a dash pattern: no negative length, and not all
+/// zero in the 3 decimals numbers are written with.
+pub(crate) fn dash_ok(d: &[f64]) -> bool {
+    d.iter().all(|v| v.is_finite() && *v >= 0.0) && d.iter().any(|v| *v >= 0.001)
+}
+
+/// Refuse a dash on a kind without one, or one that can't be drawn.
+fn check_dash(a: &Annotation) -> Result<()> {
+    if a.dash.is_empty() {
+        return Ok(());
+    }
+    if !takes_dash(a) {
+        return Err(invalid("dash is for shapes, lines, ink and callouts"));
+    }
+    if !dash_ok(&a.dash) {
+        return Err(invalid("dash lengths can't be negative or all zero"));
+    }
+    Ok(())
+}
+
+/// A zigzag along the bottom edge of `q`, inside it, in at most `max`
+/// steps. It runs from 3% to 15% of the way up, at about 45 degrees.
+fn squiggle(out: &mut String, q: &[Point; 4], hgt: f64, max: usize) {
+    let [ul, ur, ll, lr] = *q;
+    // Weighted sums can't overflow where differences of the ends can.
+    let lerp = |a: Point, b: Point, t: f64| (a.0 * (1.0 - t) + b.0 * t, a.1 * (1.0 - t) + b.1 * t);
+    let len = (lr.0 - ll.0).hypot(lr.1 - ll.1);
+    let n = ((len / (hgt * 0.12).max(0.001)).ceil() as usize).clamp(1, max);
+    let mut pts = Vec::new();
+    for i in 0..=n {
+        let s = i as f64 / n as f64;
+        let t = if i % 2 == 0 { 0.03 } else { 0.15 };
+        pts.push(lerp(lerp(ll, lr, s), lerp(ul, ur, s), t));
+    }
+    path(out, &pts, false);
 }
 
 /// The scallop size of a cloudy border of intensity `i` on a shape whose
@@ -353,11 +415,15 @@ fn finite(a: &Annotation) -> bool {
         .chain(a.fill.iter().flatten())
         .all(|v| v.is_finite())
         && a.opacity.is_finite()
-        && a.width.is_finite();
+        && a.width.is_finite()
+        && a.dash.iter().all(|v| v.is_finite());
     let mut pt = |p: &Point| ok &= p.0.is_finite() && p.1.is_finite();
     match &a.kind {
         AnnotKind::Note(p) => pt(p),
-        AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
+        AnnotKind::Highlight(q)
+        | AnnotKind::Underline(q)
+        | AnnotKind::StrikeOut(q)
+        | AnnotKind::Squiggly(q) => {
             q.iter().flatten().for_each(pt);
         }
         AnnotKind::Ink(s) => s.iter().flatten().for_each(pt),
@@ -388,9 +454,10 @@ fn finite(a: &Annotation) -> bool {
 
 fn count(k: &AnnotKind) -> usize {
     match k {
-        AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
-            q.len().saturating_mul(4)
-        }
+        AnnotKind::Highlight(q)
+        | AnnotKind::Underline(q)
+        | AnnotKind::StrikeOut(q)
+        | AnnotKind::Squiggly(q) => q.len().saturating_mul(4),
         AnnotKind::Ink(s) => s.iter().map(Vec::len).fold(0, usize::saturating_add),
         AnnotKind::Polygon(p) | AnnotKind::PolyLine(p) => p.len(),
         _ => 2,
@@ -430,6 +497,7 @@ impl Document {
             AnnotKind::Reply { to, .. } => (*to, false),
             _ => return Err(invalid("not a pop-up or reply")),
         };
+        check_dash(annot)?;
         let (_, pr, mut parent) = self.find_annot(page, to)?;
         let sub = self
             .get_key(&parent, b"Subtype")
@@ -441,17 +509,17 @@ impl Document {
             ));
         }
         let mut d = Dict::new();
-        d.insert(Name::from("Type"), name("Annot"));
-        d.insert(Name::from("P"), Object::Ref(pg));
+        put(&mut d, "Type", name("Annot"));
+        put(&mut d, "P", Object::Ref(pg));
         match &annot.kind {
             AnnotKind::Popup { rect, open, .. } => {
                 if parent.get(b"Popup").is_some() {
                     return Err(invalid("that annotation already has a pop-up"));
                 }
-                d.insert(Name::from("Subtype"), name("Popup"));
-                d.insert(Name::from("Rect"), nums(&norm(*rect)));
-                d.insert(Name::from("Open"), Object::Bool(*open));
-                d.insert(Name::from("Parent"), Object::Ref(pr));
+                put(&mut d, "Subtype", name("Popup"));
+                put(&mut d, "Rect", nums(&norm(*rect)));
+                put(&mut d, "Open", Object::Bool(*open));
+                put(&mut d, "Parent", Object::Ref(pr));
             }
             _ => {
                 let group = matches!(annot.kind, AnnotKind::Reply { group: true, .. });
@@ -461,21 +529,18 @@ impl Document {
                     Ok(r) => r.clone(),
                     Err(_) => nums(&[0.0; 4]),
                 };
-                d.insert(Name::from("Subtype"), name("Text"));
-                d.insert(Name::from("F"), Object::Integer(4));
-                d.insert(Name::from("Rect"), rect);
-                d.insert(Name::from("IRT"), Object::Ref(pr));
-                d.insert(Name::from("RT"), name(if group { "Group" } else { "R" }));
-                d.insert(
-                    Name::from("C"),
-                    nums(&annot.color.map(|v| v.clamp(0.0, 1.0))),
-                );
+                put(&mut d, "Subtype", name("Text"));
+                put(&mut d, "F", Object::Integer(4));
+                put(&mut d, "Rect", rect);
+                put(&mut d, "IRT", Object::Ref(pr));
+                put(&mut d, "RT", name(if group { "Group" } else { "R" }));
+                put(&mut d, "C", nums(&annot.color.map(|v| v.clamp(0.0, 1.0))));
                 self.text_keys(&mut d, annot);
             }
         }
         let id = self.add(Object::Dict(d))?;
         if popup {
-            parent.insert(Name::from("Popup"), Object::Ref(id));
+            put(&mut parent, "Popup", Object::Ref(id));
             self.set(pr, Object::Dict(parent));
         }
         let (_, mut annots) = self.page_annots(page)?;
@@ -488,12 +553,13 @@ impl Document {
     fn text_keys(&self, d: &mut Dict, annot: &Annotation) {
         for (key, v) in [("T", &annot.author), ("Contents", &annot.contents)] {
             if let Some(v) = v {
-                d.insert(Name::from(key), text_string(v));
+                put(d, key, text_string(v));
             }
         }
         if let Some(m) = &annot.modified {
-            d.insert(
-                Name::from("M"),
+            put(
+                d,
+                "M",
                 Object::String(PdfString {
                     bytes: m.as_bytes().to_vec(),
                     hex: false,
@@ -508,7 +574,10 @@ impl Document {
         if !finite(annot) {
             return Err(invalid("annotation numbers must be finite"));
         }
-        if count(&annot.kind).saturating_add(annot.callout.len()) > MAX_POINTS {
+        let points = count(&annot.kind)
+            .saturating_add(annot.callout.len())
+            .saturating_add(annot.dash.len());
+        if points > MAX_POINTS {
             return Err(invalid("too many points in one annotation"));
         }
         if matches!(
@@ -517,6 +586,7 @@ impl Document {
         ) {
             return Err(invalid("pop-ups and replies are added, not built"));
         }
+        check_dash(annot)?;
         let color = annot.color.map(|v| v.clamp(0.0, 1.0));
         let fill = annot.fill.map(|c| c.map(|v| v.clamp(0.0, 1.0)));
         let opacity = annot.opacity.clamp(0.0, 1.0);
@@ -532,13 +602,35 @@ impl Document {
         };
 
         let mut d = Dict::new();
-        d.insert(Name::from("Type"), name("Annot"));
-        d.insert(Name::from("F"), Object::Integer(4));
-        d.insert(Name::from("P"), Object::Ref(pg));
-        d.insert(Name::from("C"), nums(&color));
+        put(&mut d, "Type", name("Annot"));
+        put(&mut d, "F", Object::Integer(4));
+        put(&mut d, "P", Object::Ref(pg));
+        put(&mut d, "C", nums(&color));
         let mut body = String::new();
         let mut res = Dict::new();
-        let stroke = format!("{} RG {} w 1 J 1 j\n", rgb(color), fmt(w));
+        let dashed = !annot.dash.is_empty();
+        // Round caps lengthen each dash by the width and close the gaps,
+        // so a dash has butt caps, unless a length is zero: that is a dot
+        // only with round ones.
+        let butt = dashed && annot.dash.iter().all(|v| *v >= 0.001);
+        let cap = u8::from(!butt);
+        let mut stroke = format!("{} RG {} w {cap} J 1 j\n", rgb(color), fmt(w));
+        if dashed {
+            stroke.push('[');
+            for (i, v) in annot.dash.iter().enumerate() {
+                if i > 0 {
+                    stroke.push(' ');
+                }
+                stroke.push_str(&fmt(*v));
+            }
+            stroke.push_str("] 0 d\n");
+        }
+        // Line endings are drawn solid.
+        let solid = |b: &mut String| {
+            if dashed {
+                b.push_str("[] 0 d\n");
+            }
+        };
         let fill_op = |b: &mut String| match fill {
             Some(f) => {
                 b.push_str(&format!("{} rg\n", rgb(f)));
@@ -550,8 +642,8 @@ impl Document {
 
         let rect = match &annot.kind {
             AnnotKind::Note((x, y)) => {
-                d.insert(Name::from("Subtype"), name("Text"));
-                d.insert(Name::from("Name"), name("Note"));
+                put(&mut d, "Subtype", name("Text"));
+                put(&mut d, "Name", name("Note"));
                 let r = [*x, *y, x + 20.0, y + 20.0];
                 body.push_str(&format!(
                     "{} rg 0 G 1 w {} {} 19 19 re B\n0 G 0.8 w\n",
@@ -570,25 +662,31 @@ impl Document {
                 }
                 r
             }
-            AnnotKind::Highlight(q) | AnnotKind::Underline(q) | AnnotKind::StrikeOut(q) => {
+            AnnotKind::Highlight(q)
+            | AnnotKind::Underline(q)
+            | AnnotKind::StrikeOut(q)
+            | AnnotKind::Squiggly(q) => {
                 need(!q.is_empty(), "text markup needs at least one quad")?;
                 let sub = match &annot.kind {
                     AnnotKind::Highlight(_) => "Highlight",
                     AnnotKind::Underline(_) => "Underline",
+                    AnnotKind::Squiggly(_) => "Squiggly",
                     _ => "StrikeOut",
                 };
-                d.insert(Name::from("Subtype"), name(sub));
+                put(&mut d, "Subtype", name(sub));
                 let flat: Vec<f64> = q.iter().flatten().flat_map(|(x, y)| [*x, *y]).collect();
-                d.insert(Name::from("QuadPoints"), nums(&flat));
+                put(&mut d, "QuadPoints", nums(&flat));
                 if sub == "Highlight" {
                     let mut gs = Dict::new();
-                    gs.insert(Name::from("BM"), name("Multiply"));
+                    put(&mut gs, "BM", name("Multiply"));
                     let mut ext = Dict::new();
-                    ext.insert(Name::from("M0"), Object::Dict(gs));
-                    res.insert(Name::from("ExtGState"), Object::Dict(ext));
+                    put(&mut ext, "M0", Object::Dict(gs));
+                    put(&mut res, "ExtGState", Object::Dict(ext));
                     body.push_str(&format!("/M0 gs {} rg\n", rgb(color)));
                 }
-                for [ul, ur, ll, lr] in q {
+                // Zigzag steps per quad, so that all of them stay bounded.
+                let max = MAX_POINTS.checked_div(q.len()).unwrap_or(0).max(4);
+                for quad @ [ul, ur, ll, lr] in q {
                     let hgt = ((ul.0 - ll.0).powi(2) + (ul.1 - ll.1).powi(2)).sqrt();
                     match sub {
                         "Highlight" => {
@@ -596,15 +694,21 @@ impl Document {
                             body.push_str("f\n");
                         }
                         _ => {
+                            let zigzag = sub == "Squiggly";
                             let t = if sub == "Underline" { 0.07 } else { 0.5 };
+                            let thick = if zigzag { 0.05 } else { 0.07 };
                             let lerp =
                                 |a: Point, b: Point| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
                             body.push_str(&format!(
                                 "{} RG {} w\n",
                                 rgb(color),
-                                fmt((hgt * 0.07).max(0.5))
+                                fmt((hgt * thick).clamp(0.5, 1e6))
                             ));
-                            path(&mut body, &[lerp(*ll, *ul), lerp(*lr, *ur)], false);
+                            if zigzag {
+                                squiggle(&mut body, quad, hgt, max);
+                            } else {
+                                path(&mut body, &[lerp(*ll, *ul), lerp(*lr, *ur)], false);
+                            }
                             body.push_str("S\n");
                         }
                     }
@@ -616,9 +720,10 @@ impl Document {
                     strokes.iter().any(|s| !s.is_empty()),
                     "ink needs at least one point",
                 )?;
-                d.insert(Name::from("Subtype"), name("Ink"));
-                d.insert(
-                    Name::from("InkList"),
+                put(&mut d, "Subtype", name("Ink"));
+                put(
+                    &mut d,
+                    "InkList",
                     Object::Array(
                         strokes
                             .iter()
@@ -630,21 +735,24 @@ impl Document {
                 );
                 body.push_str(&stroke);
                 for s in strokes.iter().filter(|s| !s.is_empty()) {
-                    if s.len() == 1 {
-                        let p = s.first().copied().unwrap_or_default();
+                    if let [p] = s[..] {
+                        // A dot shows only with round caps.
+                        body.push_str(if dashed { "q 1 J [] 0 d\n" } else { "" });
                         path(&mut body, &[p, p], false);
+                        body.push_str(if dashed { "S Q\n" } else { "S\n" });
                     } else {
                         path(&mut body, s, false);
+                        body.push_str("S\n");
                     }
-                    body.push_str("S\n");
                 }
                 bounds(strokes.iter().flatten().copied(), half + 1.0).unwrap_or_default()
             }
             AnnotKind::Square(r) | AnnotKind::Circle(r) => {
                 let r = norm(*r);
                 let circle = matches!(annot.kind, AnnotKind::Circle(_));
-                d.insert(
-                    Name::from("Subtype"),
+                put(
+                    &mut d,
+                    "Subtype",
                     name(if circle { "Circle" } else { "Square" }),
                 );
                 body.push_str(&stroke);
@@ -682,11 +790,12 @@ impl Document {
                 r
             }
             AnnotKind::Line(a, b) => {
-                d.insert(Name::from("Subtype"), name("Line"));
-                d.insert(Name::from("L"), nums(&[a.0, a.1, b.0, b.1]));
+                put(&mut d, "Subtype", name("Line"));
+                put(&mut d, "L", nums(&[a.0, a.1, b.0, b.1]));
                 body.push_str(&stroke);
                 path(&mut body, &[*a, *b], false);
                 body.push_str("S\n");
+                solid(&mut body);
                 ext::line_ends(&mut body, &[*a, *b], ends, ext::end_size(w), w, fill);
                 bounds([*a, *b].into_iter(), half + 1.0 + le_pad).unwrap_or_default()
             }
@@ -696,12 +805,14 @@ impl Document {
                     "polygons and polylines need two points or more",
                 )?;
                 let closed = matches!(annot.kind, AnnotKind::Polygon(_));
-                d.insert(
-                    Name::from("Subtype"),
+                put(
+                    &mut d,
+                    "Subtype",
                     name(if closed { "Polygon" } else { "PolyLine" }),
                 );
-                d.insert(
-                    Name::from("Vertices"),
+                put(
+                    &mut d,
+                    "Vertices",
                     nums(&p.iter().flat_map(|(x, y)| [*x, *y]).collect::<Vec<_>>()),
                 );
                 body.push_str(&stroke);
@@ -717,6 +828,7 @@ impl Document {
                 }
                 body.push_str(op);
                 if !closed {
+                    solid(&mut body);
                     ext::line_ends(&mut body, p, ends, ext::end_size(w), w, fill);
                 }
                 bounds(p.iter().copied(), pad).unwrap_or_default()
@@ -724,18 +836,19 @@ impl Document {
             AnnotKind::FreeText { rect, text, size } => {
                 let r = norm(*rect);
                 let size = size.clamp(1.0, 500.0);
-                d.insert(Name::from("Subtype"), name("FreeText"));
-                d.insert(
-                    Name::from("DA"),
+                put(&mut d, "Subtype", name("FreeText"));
+                put(
+                    &mut d,
+                    "DA",
                     Object::String(PdfString {
                         bytes: format!("/Helv {} Tf {} rg", fmt(size), rgb(color)).into_bytes(),
                         hex: false,
                     }),
                 );
                 if annot.contents.is_none() {
-                    d.insert(Name::from("Contents"), text_string(text));
+                    put(&mut d, "Contents", text_string(text));
                 }
-                res.insert(Name::from("Font"), font_res("Helvetica"));
+                put(&mut res, "Font", font_res("Helvetica"));
                 need(
                     matches!(annot.callout.len(), 0 | 2 | 3),
                     "a callout line has 2 or 3 points",
@@ -764,6 +877,7 @@ impl Document {
                     }
                     path(&mut body, callout, false);
                     body.push_str("S\n");
+                    solid(&mut body);
                     ext::line_ends(
                         &mut body,
                         callout,
@@ -835,9 +949,10 @@ impl Document {
                         };
                     let all = callout.iter().copied().chain([(r[0], r[1]), (r[2], r[3])]);
                     let o = bounds(all, pad).unwrap_or(r);
-                    d.insert(Name::from("IT"), name("FreeTextCallout"));
-                    d.insert(
-                        Name::from("CL"),
+                    put(&mut d, "IT", name("FreeTextCallout"));
+                    put(
+                        &mut d,
+                        "CL",
                         nums(
                             &callout
                                 .iter()
@@ -845,8 +960,9 @@ impl Document {
                                 .collect::<Vec<_>>(),
                         ),
                     );
-                    d.insert(
-                        Name::from("RD"),
+                    put(
+                        &mut d,
+                        "RD",
                         nums(&[r[0] - o[0], o[3] - r[3], o[2] - r[2], r[1] - o[1]]),
                     );
                     o
@@ -857,9 +973,9 @@ impl Document {
                     return Err(invalid("unknown stamp name"));
                 };
                 let r = norm(*rect);
-                d.insert(Name::from("Subtype"), name("Stamp"));
-                d.insert(Name::from("Name"), name(n));
-                res.insert(Name::from("Font"), font_res("Helvetica-Bold"));
+                put(&mut d, "Subtype", name("Stamp"));
+                put(&mut d, "Name", name(n));
+                put(&mut res, "Font", font_res("Helvetica-Bold"));
                 body.push_str(&ext::stamp(r, label, color, w, fill));
                 r
             }
@@ -871,10 +987,10 @@ impl Document {
                 )?;
                 let (im, fr, orient) =
                     self.fitted_image(image, Rect::new(r[0], r[1], r[2], r[3]), *fit)?;
-                d.insert(Name::from("Subtype"), name("Stamp"));
+                put(&mut d, "Subtype", name("Stamp"));
                 let mut xo = Dict::new();
-                xo.insert(Name::from("Im0"), Object::Ref(im));
-                res.insert(Name::from("XObject"), Object::Dict(xo));
+                put(&mut xo, "Im0", Object::Ref(im));
+                put(&mut res, "XObject", Object::Dict(xo));
                 let place = [fr.x1 - fr.x0, 0.0, 0.0, fr.y1 - fr.y0, fr.x0, fr.y0];
                 let ctm = concat(&orientation(orient), &place);
                 let ctm: Vec<String> = ctm.iter().map(|v| fmt(*v)).collect();
@@ -883,11 +999,8 @@ impl Document {
             }
             AnnotKind::Caret { rect, paragraph } => {
                 let r = norm(*rect);
-                d.insert(Name::from("Subtype"), name("Caret"));
-                d.insert(
-                    Name::from("Sy"),
-                    name(if *paragraph { "P" } else { "None" }),
-                );
+                put(&mut d, "Subtype", name("Caret"));
+                put(&mut d, "Sy", name(if *paragraph { "P" } else { "None" }));
                 body.push_str(&format!("{} rg\n", rgb(color)));
                 body.push_str(&ext::caret(r));
                 r
@@ -909,9 +1022,9 @@ impl Document {
                     ..AttachOptions::default()
                 };
                 let fs = self.new_filespec(file_name, data, &opts)?;
-                d.insert(Name::from("Subtype"), name("FileAttachment"));
-                d.insert(Name::from("Name"), name(icon));
-                d.insert(Name::from("FS"), Object::Ref(fs));
+                put(&mut d, "Subtype", name("FileAttachment"));
+                put(&mut d, "Name", name(icon));
+                put(&mut d, "FS", Object::Ref(fs));
                 body.push_str(&ext::icon(icon, *x, *y, color));
                 [*x, *y, x + 20.0, y + 20.0]
             }
@@ -934,16 +1047,17 @@ impl Document {
                     | AnnotKind::Stamp { .. }
             ),
         ) {
-            d.insert(Name::from("IC"), nums(&f));
+            put(&mut d, "IC", nums(&f));
         }
         let has_le = matches!(annot.kind, AnnotKind::Line(..) | AnnotKind::PolyLine(_));
         if has_le && ends.iter().any(|e| *e != LineEnd::None) {
-            d.insert(
-                Name::from("LE"),
+            put(
+                &mut d,
+                "LE",
                 Object::Array(ends.iter().map(|e| name(e.name())).collect()),
             );
         } else if ends[0] != LineEnd::None && !annot.callout.is_empty() {
-            d.insert(Name::from("LE"), name(ends[0].name()));
+            put(&mut d, "LE", name(ends[0].name()));
         }
         if cloud > 0
             && matches!(
@@ -952,47 +1066,41 @@ impl Document {
             )
         {
             let mut be = Dict::new();
-            be.insert(Name::from("S"), name("C"));
-            be.insert(Name::from("I"), Object::Integer(i64::from(cloud)));
-            d.insert(Name::from("BE"), Object::Dict(be));
+            put(&mut be, "S", name("C"));
+            put(&mut be, "I", Object::Integer(i64::from(cloud)));
+            put(&mut d, "BE", Object::Dict(be));
         }
-        if matches!(
-            annot.kind,
-            AnnotKind::Square(_)
-                | AnnotKind::Circle(_)
-                | AnnotKind::Line(..)
-                | AnnotKind::Polygon(_)
-                | AnnotKind::PolyLine(_)
-                | AnnotKind::Ink(_)
-                | AnnotKind::Stamp { .. }
-        ) || (matches!(annot.kind, AnnotKind::FreeText { .. }) && !annot.callout.is_empty())
-        {
+        if takes_dash(annot) || matches!(annot.kind, AnnotKind::Stamp { .. }) {
             let mut bs = Dict::new();
-            bs.insert(Name::from("W"), Object::Real(w));
-            d.insert(Name::from("BS"), Object::Dict(bs));
+            put(&mut bs, "W", Object::Real(w));
+            if dashed {
+                put(&mut bs, "S", name("D"));
+                put(&mut bs, "D", nums(&annot.dash));
+            }
+            put(&mut d, "BS", Object::Dict(bs));
         }
-        d.insert(Name::from("Rect"), nums(&rect));
+        put(&mut d, "Rect", nums(&rect));
         if opacity < 1.0 {
-            d.insert(Name::from("CA"), Object::Real(opacity));
+            put(&mut d, "CA", Object::Real(opacity));
             let ext = match res.get(b"ExtGState") {
                 Some(Object::Dict(e)) => e.clone(),
                 _ => Dict::new(),
             };
             let mut ext = ext;
             let mut gs = Dict::new();
-            gs.insert(Name::from("CA"), Object::Real(opacity));
-            gs.insert(Name::from("ca"), Object::Real(opacity));
-            ext.insert(Name::from("A0"), Object::Dict(gs));
-            res.insert(Name::from("ExtGState"), Object::Dict(ext));
+            put(&mut gs, "CA", Object::Real(opacity));
+            put(&mut gs, "ca", Object::Real(opacity));
+            put(&mut ext, "A0", Object::Dict(gs));
+            put(&mut res, "ExtGState", Object::Dict(ext));
             body.insert_str(0, "/A0 gs\n");
         }
         self.text_keys(&mut d, annot);
 
         let mut sd = Dict::new();
-        sd.insert(Name::from("Type"), name("XObject"));
-        sd.insert(Name::from("Subtype"), name("Form"));
-        sd.insert(Name::from("BBox"), nums(&rect));
-        sd.insert(Name::from("Resources"), Object::Dict(res));
+        put(&mut sd, "Type", name("XObject"));
+        put(&mut sd, "Subtype", name("Form"));
+        put(&mut sd, "BBox", nums(&rect));
+        put(&mut sd, "Resources", Object::Dict(res));
         let ap = self.add(Object::Stream(Box::new(Stream {
             dict: sd,
             data: StreamData::Owned {
@@ -1001,8 +1109,8 @@ impl Document {
             },
         })))?;
         let mut apd = Dict::new();
-        apd.insert(Name::from("N"), Object::Ref(ap));
-        d.insert(Name::from("AP"), Object::Dict(apd));
+        put(&mut apd, "N", Object::Ref(ap));
+        put(&mut d, "AP", Object::Dict(apd));
         Ok(d)
     }
 }
