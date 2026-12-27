@@ -15,6 +15,7 @@
 //! `OnceCell`/`RefCell`/`Cell` would be swapped for `OnceLock`/`Mutex`/atomics
 //! in a thread-safe build without changing this API.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -889,6 +890,8 @@ impl Document {
         offset: usize,
         whole: bool,
     ) -> Result<Vec<u8>> {
+        // First: what this loads counts against the budget too.
+        let dict = self.direct_filters(dict)?;
         let remaining = self
             .limits
             .max_total_decoded
@@ -896,7 +899,7 @@ impl Document {
         let per_stream = self.limits.max_stream_decoded;
         let cap = per_stream.min(remaining);
         let mut local = self.local_diag();
-        let mut res = filters::decode(raw, dict, cap, offset, &mut local);
+        let mut res = filters::decode(raw, &dict, cap, offset, &mut local);
         if whole && res.is_ok() && local.counts().keys().any(|c| !c.is_notice()) {
             res = Err(Error::new(ErrorKind::Syntax, "stream data is damaged"));
         }
@@ -936,6 +939,69 @@ impl Document {
                 .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX)),
         );
         Ok(out)
+    }
+
+    /// `dict`'s filter entries made direct (ISO 32000-1 §7.3.10), for
+    /// [`filters::decode`], which sees only the dictionary. `dict` itself
+    /// when they hold no reference, as is nearly always so.
+    fn direct_filters<'a>(&self, dict: &'a Dict) -> Result<Cow<'a, Dict>> {
+        let entry = |full: &'static [u8], short: &'static [u8]| {
+            let of = |key: &'static [u8]| dict.get(key).map(|v| (key, v));
+            of(full).or_else(|| of(short))
+        };
+        let entries = [entry(b"Filter", b"F"), entry(b"DecodeParms", b"DP")];
+        if !entries.iter().flatten().any(|(_, v)| holds_ref(v, true)) {
+            return Ok(Cow::Borrowed(dict));
+        }
+        let wanted = self.partial.as_ref().map(|p| p.hits());
+        let mut out = Dict::new();
+        for (key, value) in entries.into_iter().flatten() {
+            out.insert(Name::new(key), self.direct_filter(value, true)?);
+        }
+        // Decoding by what reads as null for now would give wrong data, which
+        // an expanded object stream would keep.
+        if wanted != self.partial.as_ref().map(|p| p.hits()) {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                "filter parameters have not arrived",
+            ));
+        }
+        Ok(Cow::Owned(out))
+    }
+
+    /// One `/Filter` or `/DecodeParms` value, or with `array` false one of
+    /// its array elements, resolved. Only what decoding reads is copied, so
+    /// that many references to one large object don't multiply it.
+    fn direct_filter(&self, value: &Object, array: bool) -> Result<Object> {
+        Ok(match self.resolve(value)? {
+            Object::Null => Object::Null,
+            // No filter's name is longer.
+            Object::Name(n) if n.as_bytes().len() <= 15 => Object::Name(n.clone()),
+            Object::Array(a) if array => Object::Array(
+                a.iter()
+                    .map(|o| self.direct_filter(o, false))
+                    .collect::<Result<_>>()?,
+            ),
+            Object::Dict(d) => {
+                let mut out = Dict::new();
+                // The parameters `filters::decode` reads, all integers.
+                for key in [
+                    &b"Predictor"[..],
+                    b"Colors",
+                    b"BitsPerComponent",
+                    b"Columns",
+                    b"EarlyChange",
+                ] {
+                    if let Some(v) = d.get(key)
+                        && let &Object::Integer(i) = self.resolve(v)?
+                    {
+                        out.insert(Name::new(key), Object::Integer(i));
+                    }
+                }
+                Object::Dict(out)
+            }
+            _ => value.clone(),
+        })
     }
 
     /// The cache cell of object `num`, if the xref has it.
@@ -1338,6 +1404,17 @@ impl Document {
             let _ = cell.set(obj);
         }
         Ok(())
+    }
+}
+
+/// Whether a `/Filter` or `/DecodeParms` value, or with `array` false one of
+/// its array elements, holds a reference where decoding would read it.
+fn holds_ref(value: &Object, array: bool) -> bool {
+    match value {
+        Object::Ref(_) => true,
+        Object::Array(a) => array && a.iter().any(|o| holds_ref(o, false)),
+        Object::Dict(d) => d.iter().any(|(_, v)| matches!(v, Object::Ref(_))),
+        _ => false,
     }
 }
 

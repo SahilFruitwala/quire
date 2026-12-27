@@ -34,12 +34,12 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 | Package | For | Get it | Docs |
 |---|---|---|---|
 | `@sahil_fruitwala/quire-pdf` | JavaScript and TypeScript, Node and browsers | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf) | [README](crates/wasm/js/README.md), [guide](docs/GUIDE.md) |
-| `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images; text shaping (`/shaping`); signature verification (`/signatures`); barcodes (`/barcodes`) | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
+| `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images; text shaping (`/shaping`); TrueType instructions for fonts such as DFKaiShu and MingLiU (`/instructions`); signature verification (`/signatures`); barcodes (`/barcodes`) | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
 | `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | npm | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
 | `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
 | Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |
 | `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
-| `quire` | The command line | build from source | [README](crates/cli/README.md) |
+| `quire` | The command line, on macOS, Linux and Windows | [download](crates/cli/README.md#install) | [README](crates/cli/README.md) |
 | `libquire` | C and anything with a C FFI | build from source | [README](crates/ffi/README.md) |
 
 How it compares with MuPDF, measured: <https://quire.simplystupidapps.com/>
@@ -125,10 +125,9 @@ Slots: `sans`, `serif`, `mono` (each also `-bold`, `-italic`, `-bolditalic`), `s
 
 ## Command line
 
-`crates/cli` builds `quire`, a command-line tool over the engine (D295): `info`, `text`, `search`, `render`, `merge`, `extract`, `split`, `delete`, `rotate`, `compress`, `encrypt`, `decrypt`, `redact`, `verify`, `fields`, `fill`, `from-images` and `repair`. See its [README](crates/cli/README.md).
+`crates/cli` builds `quire`, a command-line tool over the engine (D295): `info`, `text`, `search`, `render`, `merge`, `extract`, `split`, `delete`, `rotate`, `compress`, `encrypt`, `decrypt`, `redact`, `verify`, `fields`, `fill`, `from-images` and `repair`. Every release has [downloads](crates/cli/README.md#install) for macOS, Linux and Windows. See its [README](crates/cli/README.md).
 
 ```sh
-cargo install --git https://github.com/SahilFruitwala/quire quire-cli
 quire merge a.pdf b.pdf:1-3 -o out.pdf
 quire redact in.pdf --text "Ada Lovelace" -o out.pdf
 ```
@@ -196,6 +195,7 @@ cargo deny check                # license / ban / advisory gate
 ./scripts/build-wasm.sh         # builds crates/wasm/pkg, fails above 2.6 MiB
 ./scripts/ffi-test.sh           # C ABI: header current, C smoke test (--update regenerates quire.h)
 ./scripts/python-test.sh        # Python package tests (needs pytest)
+./scripts/build-cli.sh          # the command-line tool as a download, in dist/ (--macos: both Mac ones, from Linux)
 python3 scripts/build-fonts.py  # builds the font packages into target/fonts (needs fonttools, dpkg-deb); the Publish fonts workflow publishes them
 node scripts/smoke.mjs          # Node calls into the built package
 (cd tests/harness && node content.mjs)   # content rewriter gate: pdf.js text + pixels (D46)

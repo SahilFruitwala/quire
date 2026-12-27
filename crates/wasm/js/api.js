@@ -4,9 +4,9 @@ import {
   registerFont as rawRegisterFont, clearFonts as rawClearFonts, fontSlotsJson as rawFontSlots, targetLadderJson as rawTargetLadder,
   registerCidMap as rawRegisterCidMap, clearCidMaps as rawClearCidMaps,
   setJbig2Codec as rawSetJbig2Codec, setJpxCodec as rawSetJpxCodec, setWebpCodec as rawSetWebpCodec,
-  setRenderLayer as rawSetRenderLayer,
+  setRenderLayer as rawSetRenderLayer, setFontInstructions as rawSetFontInstructions,
 } from "./quire.js";
-import { setCodecs, setShaper } from "./codecs-hook.js";
+import { setCodecs, setShaper, setInstructions } from "./codecs-hook.js";
 import { loadCdnFonts } from "./cdn-fonts.js";
 import { PdfName, PdfString, PdfRef, PdfStream, toRef, decodeValue, encodeValue } from "./objects.js";
 import * as extract from "./extract.js";
@@ -2801,6 +2801,7 @@ export async function poolWorkerMessage(state, m) {
         for (const [slot, bytes] of m.fonts) registerFont(slot, bytes);
         for (const map of m.cidMaps) registerCidMap(map);
         if (m.codecs !== null) registerCodecs(await (await import(m.codecs)).loadCodecs());
+        if (m.fontInstructions !== null) registerFontInstructions(await (await import(m.fontInstructions)).loadFontInstructions());
         return [{ ok: true }, []];
       case "open":
         state.pdf?.free();
@@ -2836,7 +2837,7 @@ function defaultRenderWorkers() {
   return Math.max(1, Math.min(4, cores - 1));
 }
 
-/** Checked `fonts`, `cidMaps` and `codecs` of `RenderPool.open`, as sent to each worker. */
+/** Checked `fonts`, `cidMaps`, `codecs` and `fontInstructions` of `RenderPool.open`, as sent to each worker. */
 function poolSetup(opts) {
   const fonts = [];
   if (opts.fonts !== undefined) {
@@ -2848,12 +2849,14 @@ function poolSetup(opts) {
   }
   if (opts.cidMaps !== undefined && !Array.isArray(opts.cidMaps)) throw invalid("cidMaps takes an array of Uint8Array");
   const cidMaps = (opts.cidMaps ?? []).map(toBytes);
-  let codecs = null;
-  if (opts.codecs !== undefined) {
-    if (typeof opts.codecs !== "string" && !(typeof URL !== "undefined" && opts.codecs instanceof URL)) throw invalid("codecs must be the codecs module's URL or package name");
-    codecs = String(opts.codecs);
-  }
-  return { op: "setup", fonts, cidMaps, codecs };
+  const module = (value, name, what) => {
+    if (value === undefined) return null;
+    if (typeof value !== "string" && !(typeof URL !== "undefined" && value instanceof URL)) throw invalid(`${name} must be ${what}'s URL or package name`);
+    return String(value);
+  };
+  const codecs = module(opts.codecs, "codecs", "the codecs module");
+  const fontInstructions = module(opts.fontInstructions, "fontInstructions", "the instructions module");
+  return { op: "setup", fonts, cidMaps, codecs, fontInstructions };
 }
 
 /**
@@ -2905,11 +2908,12 @@ export class RenderPool {
   /**
    * Start the workers and open `data` in each. Takes `Pdf.open`'s options
    * plus `workers` (default: one less than the cores, 1–4; 0 renders on
-   * this thread), and `fonts`, `cidMaps` and `codecs` for the workers (see
-   * `registerFonts`, `registerCidMaps`, `registerCodecs`; `codecs` is the
-   * codecs module's URL or package name, which each worker imports). Where
-   * no worker starts, pages render on this thread, and those three are
-   * registered on it. `loadFonts` is what `Pdf.loadMissingFonts` takes: a
+   * this thread), and `fonts`, `cidMaps`, `codecs` and `fontInstructions` for
+   * the workers (see `registerFonts`, `registerCidMaps`, `registerCodecs`,
+   * `registerFontInstructions`; the last two are the URL or package name of
+   * the codecs module and of its `./instructions` entry, which each worker
+   * imports). Where no worker starts, pages render on this thread, and those
+   * four are registered on it. `loadFonts` is what `Pdf.loadMissingFonts` takes: a
    * page that lacked fonts waits for them, holding no worker, and is
    * rendered again before it resolves. With no worker, the loaded fonts are
    * registered on this thread. What a page draws depends on the fonts loaded
@@ -2918,8 +2922,8 @@ export class RenderPool {
   static async open(data, opts = {}) {
     guard();
     if (opts === null || typeof opts !== "object") throw invalid("RenderPool.open options must be an object");
-    checkKeys(opts, [...OPEN_KEYS, "workers", "fonts", "cidMaps", "codecs", "loadFonts"], "render pool option");
-    const { workers, fonts, cidMaps, codecs, loadFonts, ...options } = opts;
+    checkKeys(opts, [...OPEN_KEYS, "workers", "fonts", "cidMaps", "codecs", "fontInstructions", "loadFonts"], "render pool option");
+    const { workers, fonts, cidMaps, codecs, fontInstructions, loadFonts, ...options } = opts;
     openArgs(options);
     const n = workers === undefined ? defaultRenderWorkers() : workers;
     if (!Number.isInteger(n) || n < 0 || n > 64) throw invalid("workers must be an integer 0-64");
@@ -2928,7 +2932,7 @@ export class RenderPool {
     // Buffer's is a view.
     pool.#bytes = new Uint8Array(toBytes(data));
     pool.#options = options;
-    pool.#setup = poolSetup({ fonts, cidMaps, codecs });
+    pool.#setup = poolSetup({ fonts, cidMaps, codecs, fontInstructions });
     if (loadFonts !== undefined) pool.#loader = loaderList(loadFonts);
     const started = await Promise.all(Array.from({ length: n }, () => pool.#startOne()));
     const failed = started.find((s) => s?.error);
@@ -2969,10 +2973,11 @@ export class RenderPool {
   /** Render on this thread from now on. */
   async #goLocal() {
     if (this.#local !== null) return;
-    const { fonts, cidMaps, codecs } = this.#setup;
+    const { fonts, cidMaps, codecs, fontInstructions } = this.#setup;
     for (const [slot, bytes] of fonts) registerFont(slot, bytes);
     for (const map of cidMaps) registerCidMap(map);
     if (codecs !== null) registerCodecs(await (await import(codecs)).loadCodecs());
+    if (fontInstructions !== null) registerFontInstructions(await (await import(fontInstructions)).loadFontInstructions());
     this.#local = Pdf.open(this.#bytes, this.#options);
     this.#pageCount = this.#local.pageCount;
   }
@@ -3462,6 +3467,31 @@ export function registerShaper(shaper) {
 export function clearShaper() {
   guard();
   setShaper(null);
+}
+
+/**
+ * Run the TrueType instructions of fonts that can't be drawn without them
+ * (DFKaiShu, MingLiU and such), with the optional
+ * @sahil_fruitwala/quire-pdf-codecs package (D303): what
+ * `loadFontInstructions()` from its `./instructions` entry resolves to.
+ * Without it those fonts are drawn as they are stored, with parts of glyphs
+ * missing or out of place. Applies to every later render in this WASM
+ * instance.
+ */
+export function registerFontInstructions(instructions) {
+  guard();
+  if (typeof instructions?.open !== "function") {
+    throw invalid("registerFontInstructions takes what loadFontInstructions() from @sahil_fruitwala/quire-pdf-codecs/instructions resolves to");
+  }
+  setInstructions(instructions);
+  rawSetFontInstructions(true);
+}
+
+/** Stop using the registered TrueType instructions. */
+export function clearFontInstructions() {
+  guard();
+  setInstructions(null);
+  rawSetFontInstructions(false);
 }
 /**
  * The size of an image as `placeImage` draws it (D220, D229): a JPEG's or

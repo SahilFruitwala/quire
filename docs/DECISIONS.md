@@ -4143,7 +4143,7 @@ Decided 2026-12-26, at the owner's request. The 1.50.0 comparison found that MuP
   - Text that is also in the metadata, bookmarks, form fields or annotations is left there with a warning, which `--quiet` doesn't hide.
 - **`verify`** keeps D279's separate answers in its output, but an exit code is one answer. It is 0 only when there is a signature and every one is intact, has no later changes that are forbidden, `other` or `unknown`, and, with `--roots`, is trusted.
 - **Check:** `info`, `text`, `render`, `compress`, `extract`, `encrypt`, `verify`, `fields` and `redact` were run on each of the 284 files of the tier-A and tier-B corpus, without a panic or a hang. The only errors were 29 files that need a password and one redaction refused on a malformed page object. The most frequent word on page 1 was redacted in 189 files and looked for again with PyMuPDF 2.3 as a black box. It still found it in six: matches across a word gap (`dolore magna`, four files), text at font size 0 (one) and annotation text the tool had warned about (one).
-- **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries and a package name.
+- **Not yet:** signing (the engine takes a signature made elsewhere, and there is no key handling in Rust), adding text, annotations or attachments, page layout, prebuilt binaries (*added in D302*) and a package name.
 
 ## D296 — Tables, Markdown, extraction and pattern search in Rust, C and Python
 Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript package (and for D272 Python) had.
@@ -4165,6 +4165,37 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
 
+## D303 — Fonts that need their TrueType instructions are drawn with skrifa
+Decided 2026-12-26. Adds an optional module beside D68, D112 and D273's.
+- **Problem:** some TrueType fonts (DFKaiShu, MingLiU and such, "tricky" in FreeType's word) store the parts of composite glyphs out of place, and their instructions move them. Quire runs no instructions, so strokes were missing or misplaced. 8 of the 1,000 tier-C files hold such fonts.
+- **Change:** skrifa 0.50.0 (MIT OR Apache-2.0), behind the Cargo feature `font-instructions`: on by default, in the C library (and so Python) and the command-line tool, off in the WASM core. `Codecs` takes it as it takes decoders (`with_font_instructions`, `without_font_instructions`, `has_font_instructions`).
+- **How:** when rendering loads an embedded TrueType font with an `fpgm` table, `instructions::Placer` asks skrifa whether the font needs its instructions (by family name or table checksums). If so, each glyph the renderer draws is asked of it first: it runs the glyph at one pixel per font unit, monochrome, and answers with a simple glyph without instructions, which the renderer draws as any other, or with nothing, for the stored outline. In WASM the module keeps the font open, by an id the core closes when it drops the font. For all 1,151 non-empty glyphs of one DFKaiShu font, skrifa's bounding boxes, before rounding to font units, are exactly FreeType's (black box). *Rejected:* placing every glyph when the font is loaded and writing a new font, which took 1 s for one of 22,134 glyphs, and hours for a crafted one.
+- **Why skrifa:** it is a maintained, permissively licensed TrueType interpreter in safe Rust, and its `read-fonts` came with harfrust already. *Rejected:* an interpreter of our own.
+- **FreeType:** skrifa's interpreter is in part a port of FreeType, whose licence (FTL) is permissive and asks for credit: it is in `deny.toml`'s allowlist, and the credit is in `THIRD_PARTY_NOTICES`. Quire has no FreeType code of its own.
+- **Limits:**
+  - A font gets 2 seconds for its instructions, its setup programs included, each time it is loaded. After that its glyphs keep their stored outlines. **This is the one place where a clock can change what is drawn:** skrifa stops a program at a fixed number of instructions, about a million, neither says how many one took nor lets the number be lowered, and an instruction may visit 4,096 points, so no count of glyphs or programs bounds the time without cutting off real fonts.
+  - A program that is running can't be stopped, and one call draws a composite with all its parts. So each part is run alone first, and the composite only if the parts' times fit in what is left. A font can so take the 2 seconds and the program then running (`fpgm` and `prep` together, when it is the setup). A program with a fault isn't run a second time, in the mode that passes it over, once the time is gone.
+  - A glyph keeps its stored outline when its program, or a part's, runs past skrifa's budget, or the result doesn't fit a `glyf` entry. After 8 such programs the rest of the font isn't hinted. Other faults in a program are passed over, as FreeType does. skrifa reports the budget only in its pedantic mode, so glyphs run in it first, and again without it after another fault.
+  - Instructions run for glyphs of up to 4,096 points and 128 parts (itself and its components). A glyph of more than 65,535 points or 1,024 parts, or of composites nested more than 8 deep, is empty. A font is left alone when it asks for more than 4,096 twilight points or 16,384 stack elements. Up to 32 MiB of placed glyphs a font are kept, so that a glyph is the same when drawn again.
+  - A file that loads one font program under many font dictionaries gives each its own 2 seconds, as SVG and PDF output do for each page.
+  - `wasm32-unknown-unknown` has no clock in `std`: the module passes `performance.now` to `Placer::with_clock`. A Rust program built for that target that doesn't pass one has no time limit.
+- **Cost:** page 1 of tier-C 0000287, which embeds a whole font of 22,134 glyphs, takes 44 ms against 36 ms without the instructions (native, 0.5×; 41 against 31 ms in WASM, Node 22), and of 0000844, 33 ms against 23 ms (47 against 26 ms).
+  - Crafted fonts, every glyph drawn, natively and in WASM: 65,535 glyphs that loop for ever, 0.03 s and 0.07 s; 65,535 just under the budget, 2.0 s and 2.1 s; the costliest programs found (`SHC` over 4,096 twilight points, `IUP` over 4,000 points), in glyphs, in `prep` or in a composite of 127 parts, 5.6 s and 6.6 s at most.
+- **Tier C** (first three pages of each file at 0.5×): 8 of 2,288 renders change, in 0000221, 0000287, 0000844 and 0000935.
+- **Not done:** hinting at the drawn size, fonts in collections, the instructions of fonts that don't need them, and one time limit for a font program however many dictionaries use it.
+- **Tests:** `crates/core/src/instructions.rs` and `crates/core/tests/instructions.rs` with a synthetic font (`scripts/gen-tricky-font.py`), `crates/wasm/test/instructions.test.mjs`, and the `font` fuzz target.
+- **Size:** core WASM 2,723,554 → 2,725,345 bytes (+1,791), 1,976 under the limit. The instructions module is 419,887 bytes (139,642 with brotli). The codecs module is 449,654 bytes (+62) and the signatures module 732,331 (+96).
+
+## D300 — Filter entries may be references, and a gray profile's curve can give L*
+Decided 2026-12-26. Found by comparing tier C with MuPDF, PDFium and Poppler as black boxes.
+- **Filter entries:** `/DecodeParms 3028 0 R` was taken as no parameters, so the predictor wasn't undone. The data came out as noise with no warning, and a lossy save wrote that noise as the new image. Any value may be a reference (ISO 32000-1 §7.3.10), and `/Filter`, `/DecodeParms`, their array elements and the values in a parameter dictionary are now resolved in `Document::decode_checked`, which decodes every stream the document reads.
+  - A dictionary with no reference there, which is nearly every one, isn't copied. Otherwise only what decoding reads is: names, and the five integer parameters. So many references to one large object don't multiply it. A parameter added to `filters.rs` has to be added there too.
+  - While a file is still arriving (D292), parameters that haven't arrived fail the decode instead of reading as null.
+  - *Not done:* cross-reference streams, whose entries can't be references, object streams read while a damaged file is rebuilt, and the filters ahead of an image codec in redaction, which refuses an image it can't decode.
+- **Gray profiles:** `kTRC` gives the achromatic channel of the connection space. That is luminance where the space is XYZ, but L* where it is L*a*b*. It was always taken as luminance (D71), so scans with such a profile were far too light: sample 16 was drawn as 71.
+- **Tier C** (first three pages of each file at 0.5×, before against after): 7 of 2,288 renders changed. They are the pages of 0000788.pdf (the profile), and page 1 of 0000339.pdf (a logo) and of 0000303, 0000310 and 0000430.pdf (a small image that was missing). All are closer to Poppler's.
+- **Size:** core WASM is 2,723,554 bytes, 3,767 under the limit.
+
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.
 - **Problem:** an edit couldn't be taken back. A caller had to keep the file's bytes from before it and open them again, losing its handles.
@@ -4181,6 +4212,15 @@ Decided 2026-12-26.
 - **Not done:** named steps, saving the history to a file, undoing warnings. Glyphs of undone text stay in an embedded font's later subsets, and a font added before an undo stays in an incremental save.
 - **Against MuPDF** 1.28.6 as a black box (WASM, Node 24): 100 page rotations made, undone and redone give the same angles in both. On 1,000 pages the edits take 1.8 ms (MuPDF 14 ms), all 100 undos 0.23 ms (0.04 ms) and the redos 0.43 ms (0.14 ms).
 - **Size:** core WASM 2,682,015 → 2,685,036 bytes (+3,021), 42,285 under the limit.
+
+## D299 — The Python package is published on PyPI
+Decided 2026-12-26, at the owner's go-ahead. Amends D157, which kept the package private.
+- **Name:** `quire-pdf-engine`, still imported as `quire`. PyPI refuses a name that differs from an existing project's only by punctuation, and `quirepdf` is a client for an unrelated PDF service. `quire` is taken too, by a project with a module of the same name, so the two can't be installed together.
+- **`publish-pypi.yml`** takes the wheels from a GitHub release, where `wheel.yml` has tested them, and builds nothing. It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
+- **Once a week, not on every release.** A version is about 38 MB of wheels and PyPI gives a project 10 GB, about 270 versions. December 2026 had days with ten releases, which would use that up in a month or two. A run by hand can publish any version, or try one on TestPyPI.
+- **Only whole releases:** the default is the newest release with all five wheels, since GitHub sometimes has no Mac for the macOS ones.
+- **The weekly run does nothing until the project exists**, which the first run by hand makes.
+- **Not done:** an sdist, musllinux and Windows arm64 wheels, as in D157.
 
 ## D298 — Barcodes are made and read in a module of their own, with rxing
 Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_barcodes` (JS `loadBarcodes` from `quire-pdf-codecs/barcodes`, C `quire_drawing_barcode`, `quire_barcode_json`, `quire_page_barcodes_json` and `quire_read_barcodes_json`, Python `Drawing.barcode`, `Document.barcodes`, `barcode` and `read_barcodes`), behind the Cargo feature `barcodes`: on by default and in the C library, off in the WASM core.
@@ -4200,11 +4240,14 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
   - MuPDF is faster: a median of 17 ms against 208 ms on the pages with codes, and 36 ms against 126 ms on average on the real ones.
 - **Not yet:** GS1 data (FNC1), light codes on dark, DataBar Limited, making the five kinds above, text under linear codes.
 
-## D299 — The Python package is published on PyPI
-Decided 2026-12-26, at the owner's go-ahead. Amends D157, which kept the package private.
-- **Name:** `quire-pdf-engine`, still imported as `quire`. PyPI refuses a name that differs from an existing project's only by punctuation, and `quirepdf` is a client for an unrelated PDF service. `quire` is taken too, by a project with a module of the same name, so the two can't be installed together.
-- **`publish-pypi.yml`** takes the wheels from a GitHub release, where `wheel.yml` has tested them, and builds nothing. It logs in as a trusted publisher (OIDC), so there is no token to store. It is its own workflow because PyPI doesn't accept a reusable one, and so that it can be run again without holding back a release.
-- **Once a week, not on every release.** A version is about 38 MB of wheels and PyPI gives a project 10 GB, about 270 versions. December 2026 had days with ten releases, which would use that up in a month or two. A run by hand can publish any version, or try one on TestPyPI.
-- **Only whole releases:** the default is the newest release with all five wheels, since GitHub sometimes has no Mac for the macOS ones.
-- **The weekly run does nothing until the project exists**, which the first run by hand makes.
-- **Not done:** an sdist, musllinux and Windows arm64 wheels, as in D157.
+## D302 — The command-line tool as downloads
+Decided 2026-12-27, at the owner's go-ahead. Closes D295's "prebuilt binaries".
+- **Five downloads on every release:** macOS and Linux on arm64 and x86-64, and Windows on x86-64. Each has `quire`, its README and the licences. `version.yml` calls the new `cli.yml` once per kind of machine, after the package job, so that one failing doesn't hold back the others (as D238).
+- **The macOS ones are built on Linux**, with `cargo-zigbuild` and Zig, which carry what the linker needs. Releases often wait for a Mac runner and are cancelled without one, and a waiting run holds back the next release. Zig is a build tool only. Its linker signs the arm64 program ad hoc, without which macOS wouldn't start it.
+- **No version in the file names**, so `releases/latest/download/<name>` is a link that stays right. The version is in `quire --version`.
+- **Runs without anything installed:** Linux needs glibc 2.28 (the manylinux image, as for the wheels), macOS 11.0 on arm64 and 10.12 on x86-64, and the C runtime is linked into the Windows program.
+- **`scripts/build-cli.sh`** builds and packs a download, then unpacks and tries it. The macOS ones aren't tried on a release, as that would need a Mac.
+- **Tried before the merge**, on GitHub's runners: the tool's tests on macOS arm64, Windows and Linux arm64, where it had not been run before, and both macOS downloads on a macOS 15 arm64 machine (the x86-64 one under Rosetta).
+- **Windows fix:** an output that is a hard link to an input was not recognised there, so the input was overwritten. `same-file` compares them, as std can't on stable Rust. It is a dependency on Windows only.
+- **Licences:** `THIRD_PARTY_NOTICES` now has the full text of the OFL and of Adobe's BSD licence. The fonts and CMaps compiled into native builds need them with every copy, and neither these downloads nor the wheels had them.
+- **Not done:** signing with an Apple or Microsoft certificate, so macOS blocks a copy downloaded with a browser until its quarantine mark is removed; musl and Windows arm64 builds; Homebrew, winget and other package managers.

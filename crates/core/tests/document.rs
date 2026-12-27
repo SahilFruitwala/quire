@@ -349,34 +349,52 @@ fn root_not_resolving_triggers_rebuild() {
 /// Objects 1-4 as given, object 5 packed in object stream 4, and an
 /// uncompressed xref stream as object 6.
 fn with_objstm(objstm_filter: &str) -> Vec<u8> {
-    let member = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
-    let header = b"5 0 ";
-    let mut body = header.to_vec();
-    body.extend_from_slice(member);
+    let member = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    with_members(&[member], |body| (objstm_filter.into(), body), None)
+}
+
+/// Objects 1-3 and object stream 4 holding `members` as objects 5 on, then
+/// an uncompressed xref stream and, after it, `outside`. `encode` takes the
+/// object stream's data and gives its filter entries and encoded data.
+fn with_members(
+    members: &[&str],
+    encode: impl Fn(Vec<u8>) -> (String, Vec<u8>),
+    outside: Option<&str>,
+) -> Vec<u8> {
+    let (mut header, mut packed) = (String::new(), String::new());
+    for (i, member) in members.iter().enumerate() {
+        header.push_str(&format!("{} {} ", 5 + i, packed.len()));
+        packed.push_str(member);
+        packed.push(' ');
+    }
+    let (filter, body) = encode([header.as_bytes(), packed.as_bytes()].concat());
     let objs: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
-        [
-            format!(
-                "<< /Type /ObjStm /N 1 /First {} {objstm_filter} /Length {} >>\nstream\n",
-                header.len(),
-                body.len()
-            )
-            .into_bytes(),
-            body,
-            b"\nendstream".to_vec(),
-        ]
-        .concat(),
+        stream(
+            &format!(
+                "/Type /ObjStm /N {} /First {} {filter}",
+                members.len(),
+                header.len()
+            ),
+            &body,
+        ),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
-    for (i, o) in objs.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        out.extend_from_slice(o);
+    let put = |out: &mut Vec<u8>, num: usize, body: &[u8]| {
+        let at = out.len();
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
         out.extend_from_slice(b"\nendobj\n");
+        at
+    };
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(put(&mut out, i + 1, o));
     }
+    let xref_num = 5 + members.len();
+    let outside_at = outside.map(|body| put(&mut out, xref_num + 1, body.as_bytes()));
     let xref_at = out.len();
     let row = |t: u8, a: usize, b: u16| {
         let mut r = vec![t];
@@ -388,18 +406,176 @@ fn with_objstm(objstm_filter: &str) -> Vec<u8> {
     for off in &offsets {
         rows.extend(row(1, *off, 0));
     }
-    rows.extend(row(2, 4, 0));
+    for i in 0..members.len() {
+        rows.extend(row(2, 4, i as u16));
+    }
     rows.extend(row(1, xref_at, 0));
-    out.extend_from_slice(
-        format!(
-            "6 0 obj\n<< /Type /XRef /Size 7 /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
-            rows.len()
-        )
-        .as_bytes(),
+    if let Some(at) = outside_at {
+        rows.extend(row(1, at, 0));
+    }
+    let size = rows.len() / 7;
+    put(
+        &mut out,
+        xref_num,
+        &stream(
+            &format!("/Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R"),
+            &rows,
+        ),
     );
-    out.extend_from_slice(&rows);
-    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+    out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
     out
+}
+
+/// A stream object's body.
+fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    [
+        format!("<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes(),
+        data,
+        b"\nendstream",
+    ]
+    .concat()
+}
+
+/// `data`, in rows of `row` bytes with `bpp` to a pixel, PNG predicted
+/// (Sub) and Flate encoded.
+fn predicted(data: &[u8], row: usize, bpp: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in data.chunks(row) {
+        out.push(1);
+        for (i, &v) in line.iter().enumerate() {
+            let left = if i < bpp { 0 } else { line[i - bpp] };
+            out.push(v.wrapping_sub(left));
+        }
+    }
+    miniz_oxide::deflate::compress_to_vec_zlib(&out, 6)
+}
+
+#[test]
+fn indirect_filter_entries_are_followed() {
+    let want: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(17)).collect();
+    let data = predicted(&want, 12, 3);
+    let parms = "<< /Predictor 15 /Colors 3 /Columns 4 /BitsPerComponent 8 >>";
+    for entries in [
+        "/Filter /FlateDecode /DecodeParms 4 0 R".to_string(),
+        "/Filter /FlateDecode /DP 4 0 R".to_string(),
+        "/Filter [/FlateDecode] /DecodeParms [4 0 R]".to_string(),
+        "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 6 0 R /Columns 5 0 R >>"
+            .to_string(),
+        "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 15 /Colors 3 /Columns 5 0 R >>]"
+            .to_string(),
+        format!("/Filter 7 0 R /DecodeParms {parms}"),
+        format!("/F 7 0 R /DecodeParms {parms}"),
+        format!("/Filter [7 0 R] /DecodeParms [{parms}]"),
+        "/Filter 8 0 R /DecodeParms 9 0 R".to_string(),
+    ] {
+        let body = stream(&entries, &data);
+        let doc = open(build(&[
+            CATALOG,
+            PAGES,
+            &body,
+            parms.as_bytes(),
+            b"4",
+            b"3",
+            b"/FlateDecode",
+            b"[7 0 R]",
+            b"[4 0 R]",
+        ]));
+        let Object::Stream(s) = doc.get(ObjId::new(3, 0)).unwrap() else {
+            panic!("not a stream");
+        };
+        assert_eq!(doc.decoded(s).unwrap(), want, "{entries}");
+    }
+}
+
+/// The object stream's data as one PNG predicted row, its parameters given
+/// by `parms` from the row's length.
+fn one_row(parms: impl Fn(usize) -> String) -> impl Fn(Vec<u8>) -> (String, Vec<u8>) {
+    move |body| {
+        let entries = format!("/Filter /FlateDecode /DecodeParms {}", parms(body.len()));
+        (entries, predicted(&body, body.len(), 1))
+    }
+}
+
+#[test]
+fn objstm_with_indirect_parms_outside_it_opens() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    // Objects: 5 the member, 6 the xref stream, 7 the parameters. The row
+    // is the header "5 0 " and the member with a space after it.
+    let parms = format!("<< /Predictor 12 /Columns {} >>", 4 + font.len() + 1);
+    let file = with_members(&[font], one_row(|_| "7 0 R".into()), Some(parms.as_str()));
+    for strict in [false, true] {
+        let opts = OpenOptions {
+            strict,
+            ..OpenOptions::default()
+        };
+        let doc = Document::open(file.clone(), opts).unwrap();
+        let member = doc.get(ObjId::new(5, 0)).unwrap().as_dict().unwrap();
+        assert_eq!(
+            member.get(b"BaseFont").and_then(Object::as_name),
+            Some(&b"Helvetica"[..])
+        );
+        assert!(doc.warnings().is_empty(), "{:?}", doc.warnings());
+    }
+}
+
+/// The same in a partial document, where the parameters arrive after the
+/// object stream that needs them.
+#[test]
+fn objstm_with_indirect_parms_reads_as_they_arrive() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    // Longer than the end of the file that is read first.
+    let parms = format!(
+        "<< /Predictor 12 /Columns {} /Pad ({}) >>",
+        4 + font.len() + 1,
+        "-".repeat(4000)
+    );
+    let file = with_members(&[font], one_row(|_| "7 0 R".into()), Some(parms.as_str()));
+    let mut doc = Document::open_partial(file.len(), OpenOptions::default()).unwrap();
+    loop {
+        let mut asked = doc.prepare_page(0).unwrap();
+        if asked.is_empty() {
+            let _ = doc.get(ObjId::new(5, 0)).unwrap();
+            asked = doc.take_missing();
+            if asked.is_empty() {
+                break;
+            }
+        }
+        for r in asked {
+            doc.supply(r.start, &file[r]).unwrap();
+        }
+    }
+    let member = doc.get(ObjId::new(5, 0)).unwrap().as_dict().unwrap();
+    assert_eq!(
+        member.get(b"BaseFont").and_then(Object::as_name),
+        Some(&b"Helvetica"[..])
+    );
+}
+
+/// The parameters an object stream needs can't be among its own objects:
+/// every lookup in such a file ends, as null or as the cycle it is.
+#[test]
+fn objstm_with_parms_among_its_own_members_terminates() {
+    let parms = "<< /Predictor 12 /Columns 64 >>";
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let file = with_members(&[parms, font], one_row(|_| "5 0 R".into()), None);
+    for strict in [false, true] {
+        for order in [[5, 6], [6, 5]] {
+            let opts = OpenOptions {
+                strict,
+                ..OpenOptions::default()
+            };
+            let Ok(doc) = Document::open(file.clone(), opts) else {
+                continue;
+            };
+            for num in order {
+                if let Err(e) = doc.get(ObjId::new(num, 0))
+                    && !strict
+                {
+                    assert_eq!(e.code, Some(WarningCode::ReferenceCycle), "{num}: {e}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

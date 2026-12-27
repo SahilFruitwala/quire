@@ -1,0 +1,81 @@
+# Downloads of the command-line tool for one kind of machine, built and
+# attached to a release (D302). Called by version.yml once for each, after it
+# has made the release. Each download is unpacked and tried, except the macOS
+# ones: those are built on Linux, so that a release doesn't wait for a Mac.
+name: Command-line tool
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The released version, without the v
+        type: string
+        required: true
+      os:
+        description: Runner label
+        type: string
+        required: true
+      container:
+        description: Image to build in; empty for none
+        type: string
+        default: ""
+      macos:
+        description: Build the macOS downloads instead of the runner's own
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ inputs.os }}
+    container: ${{ inputs.container }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+      - name: Rust in the manylinux image
+        if: inputs.container != ''
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Tools to build for macOS
+        if: inputs.macos
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: scripts/build-cli.sh ${{ inputs.macos && '--macos' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quire-cli-${{ inputs.macos && 'macos' || inputs.os }}
+          path: dist/quire-cli-*
+          if-no-files-found: error
+
+  attach:
+    name: Attach to the release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: quire-cli-${{ inputs.macos && 'macos' || inputs.os }}
+          path: dist
+      # --clobber: a re-run replaces what an earlier attempt attached.
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          ls -l dist
+          gh release upload "v$VERSION" dist/* --clobber --repo "$GITHUB_REPOSITORY"

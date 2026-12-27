@@ -16,6 +16,18 @@ use quire_pdf::{
 /// One page drawing `image_dict`/`data` at `w_pt`×`h_pt` points, optionally
 /// through a form XObject that scales by 0.5.
 fn pdf(image_dict: &str, data: &[u8], w_pt: f64, h_pt: f64, via_form: bool) -> Vec<u8> {
+    pdf_with(image_dict, data, w_pt, h_pt, via_form, &[])
+}
+
+/// [`pdf`] with `more` objects, numbered from 7.
+fn pdf_with(
+    image_dict: &str,
+    data: &[u8],
+    w_pt: f64,
+    h_pt: f64,
+    via_form: bool,
+    more: &[&str],
+) -> Vec<u8> {
     let (content, xobjects) = if via_form {
         (
             format!("q {} 0 0 {} 0 0 cm /Fm0 Do Q", w_pt * 2.0, h_pt * 2.0),
@@ -45,6 +57,7 @@ fn pdf(image_dict: &str, data: &[u8], w_pt: f64, h_pt: f64, via_form: bool) -> V
         )
         .into_bytes(),
     );
+    objs.extend(more.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -2928,4 +2941,54 @@ fn low_bitrate_jpeg_2000_is_kept_without_decoding() {
         save_opened(file, open, ImageOptions::default());
         assert_eq!(calls.load(Ordering::Relaxed), decoded, "{space} {bytes}");
     }
+}
+
+/// A 600×400 RGB photo whose PNG predictor parameters are object 7, and its
+/// samples.
+fn indirect_parms_photo() -> (Vec<u8>, Vec<u8>) {
+    let px = photo(600, 400, 3);
+    let mut rows = Vec::new();
+    for line in px.chunks(1800) {
+        rows.push(1); // Sub
+        for (i, &v) in line.iter().enumerate() {
+            let left = if i < 3 { 0 } else { line[i - 3] };
+            rows.push(v.wrapping_sub(left));
+        }
+    }
+    let dict = "<< /Type /XObject /Subtype /Image /Width 600 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms 7 0 R";
+    let parms = "<< /Predictor 15 /Colors 3 /Columns 600 /BitsPerComponent 8 >>";
+    // Fastest level, so that compression has something to redo.
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(&rows, 1);
+    (pdf_with(dict, &data, 144.0, 96.0, false, &[parms]), px)
+}
+
+#[test]
+fn indirect_decode_parms_survive_compression() {
+    let (file, px) = indirect_parms_photo();
+    let doc = Document::open(file, OpenOptions::default()).unwrap();
+    let out = doc
+        .save(&SaveOptions {
+            compress: true,
+            ..SaveOptions::default()
+        })
+        .unwrap();
+    let saved = Document::open(out, OpenOptions::default()).unwrap();
+    let Some(Object::Stream(s)) = (1..100)
+        .filter_map(|n| saved.get(quire_pdf::ObjId::new(n, 0)).ok())
+        .find(|o| matches!(o, Object::Stream(s) if s.dict.get(b"Width").is_some()))
+    else {
+        panic!("no image");
+    };
+    assert_eq!(saved.decoded(s).unwrap(), px);
+}
+
+#[test]
+fn lossy_pass_undoes_an_indirect_predictor() {
+    let (file, _) = indirect_parms_photo();
+    let (_, doc) = save_lossy(file.clone(), ImageOptions::default());
+    let (d, _) = decode_stream(&doc);
+    assert_eq!(filter_of(&d), b"DCTDecode");
+    assert_eq!(image_of(&doc).0, 300);
+    let err = drawn_diff(&file, OpenOptions::default(), &doc, (144, 96));
+    assert!(err < 4.0, "mean error {err}");
 }

@@ -16,12 +16,16 @@ doc = false
 
 [dependencies]
 # The same engine features as the C library: every decoder, the bundled fonts
-# and CMaps, shaping and signature verification.
-quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp", "shaping", "bundled-fonts", "bundled-cmaps", "signatures"] }
+# and CMaps, shaping, TrueType instructions (D303) and signature verification.
+quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "bundled-fonts", "bundled-cmaps", "signatures"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 serde_json = "1"
 # The seed for encrypted saves: the OS random source.
 getrandom = "0.3"
+
+# Whether two paths are hard links to one file, which std tells only on Unix.
+[target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"
 
 # D14: no panics on any input.
 [lints.clippy]

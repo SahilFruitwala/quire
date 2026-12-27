@@ -68,8 +68,9 @@ pub(crate) struct Profile {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Model {
-    /// Gray TRC: the curve gives luminance Y.
-    Gray(Curve),
+    /// Gray TRC: the curve gives the achromatic channel of the PCS,
+    /// luminance Y, or where `lab` is set (PCS L*a*b*) L*, 0–1 for 0–100.
+    Gray { trc: Curve, lab: bool },
     /// RGB matrix/TRC: curves to linear, then columns rXYZ, gXYZ, bXYZ.
     Matrix([Curve; 3], [[f64; 3]; 3]),
     /// `AToB` tables, one per intent family, each read on first use.
@@ -338,7 +339,9 @@ impl Profile {
         };
         let tag = |sig: &[u8; 4]| find_tag(data, sig);
         let model = match n {
-            1 => tag(b"kTRC").and_then(curve).map(Model::Gray),
+            1 => tag(b"kTRC")
+                .and_then(curve)
+                .map(|trc| Model::Gray { trc, lab: pcs_lab }),
             3 => (|| {
                 let xyz = |s| tag(s).and_then(xyz_tag);
                 let [rx, gx, bx] = [xyz(b"rXYZ")?, xyz(b"gXYZ")?, xyz(b"bXYZ")?];
@@ -427,9 +430,14 @@ impl Profile {
     pub(crate) fn to_linear_srgb(&self, c: &[f64], intent: Intent) -> [f64; 3] {
         let at = |i: usize| c.get(i).copied().unwrap_or(0.0);
         let xyz = match &self.model {
-            Model::Gray(trc) => {
-                // Neutral at every intent: the curve gives luminance.
-                let y = trc.eval(at(0));
+            Model::Gray { trc, lab } => {
+                // Neutral at every intent, so only luminance matters.
+                let v = trc.eval(at(0));
+                let y = if *lab {
+                    lab_to_xyz(100.0 * v, 0.0, 0.0)[1]
+                } else {
+                    v
+                };
                 return [y; 3];
             }
             Model::Matrix(trc, m) => {
@@ -957,6 +965,19 @@ pub(super) mod tests {
     fn gray_trc() {
         let p = Profile::parse(&profile(b"GRAY", b"XYZ ", &[(b"kTRC", gamma(1.0))])).unwrap();
         assert_eq!(p.to_linear_srgb(&[0.25], Intent::default()), [0.25; 3]);
+    }
+
+    /// With PCS L*a*b* the curve gives L*, not Y.
+    #[test]
+    fn gray_trc_lab() {
+        let p = Profile::parse(&profile(b"GRAY", b"Lab ", &[(b"kTRC", gamma(1.0))])).unwrap();
+        let of = |v| p.to_linear_srgb(&[v], Intent::default());
+        assert_eq!(of(0.0), [0.0; 3]);
+        assert_eq!(of(1.0), [1.0; 3]);
+        // L* 50.
+        let mid = of(0.5);
+        assert!(close(mid, [0.184; 3], 0.001), "{mid:?}");
+        assert!(mid[0] == mid[1] && mid[1] == mid[2], "{mid:?}");
     }
 
     /// A 2-point-grid CMYK → Lab `mft2`: identity curves, and a CLUT where

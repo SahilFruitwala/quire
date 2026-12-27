@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/signatures", "crates/barcodes", "crates/ffi", "crates/cli"]
+members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/instructions", "crates/signatures", "crates/barcodes", "crates/ffi", "crates/cli"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "1.57.0"
+version = "1.59.0"
 edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Quire-Attribution"
@@ -35,7 +35,8 @@ panic = "abort"
 strip = "debuginfo" # never `true`: it breaks wasm-opt
 
 # The shaping module (D273) is built for size: it is mostly font tables and
-# one shaper per script, and shaping a paragraph is quick either way.
+# one shaper per script, and shaping a paragraph is quick either way. So is
+# the TrueType instructions module (D303), run once a font.
 [profile.wasm-size]
 inherits = "wasm-release"
 opt-level = "z"
