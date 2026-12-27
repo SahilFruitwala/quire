@@ -4206,7 +4206,7 @@ Decided 2026-12-27. Amends D32 and D186. ISO 32000-1 §12.5.4 and §12.5.6.10 on
 - **Unknown keys:** JavaScript's `addAnnotation` ignored them, so a misspelt option did nothing. They now throw `invalid-argument`, as in `updateAnnotation` and Python. The keys only `annotations()` gives are still ignored, so a listed entry can be added again as a copy.
 - **C:** `QuireAnnotation` has no `struct_size`, so the dash comes through new functions, `quire_add_annotation_with_dash` and `quire_update_annotation_with_dash`, not a new field.
 - **Not done:** beveled, inset and underlined borders, a dash phase (`/BS` has none), and a dashed frame on stamps.
-- **Size:** core WASM 2,723,554 → 2,724,131 bytes. The feature alone added 3,727, 40 under the limit. Setting dictionary keys in `annots.rs` through one function kept out of line took 3,150 back.
+- **Size:** core WASM 2,725,345 → 2,726,013 bytes (+668), 1,308 under the limit. The feature alone added 3,727. Setting dictionary keys in `annots.rs` through one function kept out of line took 3,150 back.
 
 ## D297 — Undo and redo keep what each edit replaced
 Decided 2026-12-26.
