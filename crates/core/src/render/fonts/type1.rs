@@ -10,6 +10,7 @@ use crate::render::path::Path;
 
 const MAX_CALL_DEPTH: usize = 10;
 const MAX_STACK: usize = 64;
+/// Most operators run for one glyph, its accent's parts included.
 const MAX_OPS: usize = 200_000;
 
 /// Decrypt eexec or charstring data with key `r`, dropping `skip` bytes.
@@ -270,8 +271,9 @@ impl<'a> Run<'a> {
     }
 
     fn glyph(&mut self, name: &str, depth: usize) -> Option<()> {
-        let code = self.font.charstrings.get(name)?.clone();
-        self.exec(&code, depth)?;
+        // Borrowed: a large one may be drawn many times.
+        let font = self.font;
+        self.exec(font.charstrings.get(name)?, depth)?;
         if self.open {
             self.path.close();
             self.open = false;
@@ -427,12 +429,13 @@ impl<'a> Run<'a> {
                 1 | 3 => self.stack.clear(),
                 10 => {
                     let n = self.stack.pop().unwrap_or(-1.0);
+                    // Borrowed: a large one may be called many times.
+                    let font = self.font;
                     let sub = usize::try_from(n as i64)
                         .ok()
-                        .and_then(|n| self.font.subrs.get(n))
-                        .cloned();
+                        .and_then(|n| font.subrs.get(n));
                     if let Some(sub) = sub
-                        && self.exec(&sub, depth.saturating_add(1))?
+                        && self.exec(sub, depth.saturating_add(1))?
                     {
                         return Some(true);
                     }
@@ -540,16 +543,25 @@ impl<'a> Run<'a> {
                 }
                 if let Some(b) = name(bchar) {
                     let mut r = Run::new(self.font);
+                    // The parts' operators count against this glyph's MAX_OPS.
+                    r.ops = self.ops;
                     if r.glyph(b, depth.saturating_add(1)).is_some() {
                         self.path.segs.extend(r.path.segs);
                     }
+                    self.ops = r.ops;
                 }
                 if let Some(a) = name(achar) {
                     let mut r = Run::new(self.font);
+                    r.ops = self.ops;
                     if r.glyph(a, depth.saturating_add(1)).is_some() {
                         let shift = [1.0, 0.0, 0.0, 1.0, adx - asb, ady];
                         self.path.segs.extend(r.path.transform(&shift).segs);
                     }
+                    self.ops = r.ops;
+                }
+                // A part ran out: not drawn, like any over-long glyph.
+                if self.ops > MAX_OPS {
+                    return None;
                 }
                 self.stack.clear();
                 return Some(true);
@@ -633,5 +645,36 @@ mod tests {
             p[0].points,
             vec![(100.0, 0.0), (400.0, 0.0), (400.0, 400.0), (100.0, 400.0)]
         );
+    }
+
+    #[test]
+    fn accent_parts_share_the_budget() {
+        // `lines` rlinetos, then seac with base "A" (65) and `achar`.
+        let seac = |lines: usize, achar: &[u8]| {
+            let mut c = [140, 139, 5].repeat(lines);
+            c.extend_from_slice(&[139, 139, 139, 204]);
+            c.extend_from_slice(achar);
+            c.extend_from_slice(&[12, 6]);
+            c
+        };
+        let line = vec![140, 139, 5, 14];
+        let draw = |a: Vec<u8>| {
+            let font = Type1 {
+                subrs: Vec::new(),
+                charstrings: HashMap::from([
+                    ("A".to_owned(), a),
+                    ("acute".to_owned(), line.clone()),
+                    // Accent 194 is "acute".
+                    ("x".to_owned(), seac(0, &[247, 86])),
+                ]),
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            };
+            (font.outline("A"), font.outline("x"))
+        };
+        let (_, accented) = draw(line.clone());
+        assert_eq!(accented.unwrap().flatten(0.1).len(), 2);
+        // Its own base and accent: cheap, it draws; long, it doesn't.
+        assert!(draw(seac(1, &[204])).0.is_some());
+        assert!(draw(seac(1000, &[204])).0.is_none());
     }
 }

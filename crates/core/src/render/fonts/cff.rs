@@ -19,7 +19,8 @@ use crate::render::path::{P, Path};
 const MAX_CALL_DEPTH: usize = 10;
 /// Operand stack limit (TN 5177 says 48; CFF2 allows 513).
 const MAX_STACK: usize = 513;
-/// Most operators run for one glyph, against looping subroutines.
+/// Most operators run for one glyph, its accent's parts included, against
+/// looping subroutines.
 const MAX_OPS: usize = 200_000;
 
 fn u8_at(b: &[u8], at: usize) -> Option<usize> {
@@ -859,13 +860,17 @@ impl<'a> Run<'a> {
         let accent = self.cff.gid_for_name(name(achar)?)?;
         self.accented = true;
         let mut b = Run::new(self.cff, self.fd);
+        // The parts' operators count against this glyph's MAX_OPS.
+        b.ops = self.ops;
         b.glyph(base, depth.saturating_add(1))?;
         b.close();
         let mut a = Run::new(self.cff, self.fd);
+        a.ops = b.ops;
         a.x = adx;
         a.y = ady;
         a.glyph(accent, depth.saturating_add(1))?;
         a.close();
+        self.ops = a.ops;
         self.segs.extend(b.segs);
         // The accent was drawn from (adx, ady): its moves are relative to
         // that start already.
@@ -1082,5 +1087,47 @@ mod tests {
             vec![(50.0, 0.0), (150.0, 0.0), (150.0, 200.0), (50.0, 200.0)]
         );
         assert!(polys[0].closed);
+    }
+
+    #[test]
+    fn accent_parts_share_the_budget() {
+        // `lines` rlinetos, then endchar with base "A" (65) and `achar`.
+        let seac = |lines: usize, achar: &[u8]| {
+            let mut c = [140, 139, 5].repeat(lines);
+            c.extend_from_slice(&[139, 139, 204]);
+            c.extend_from_slice(achar);
+            c.push(14);
+            c
+        };
+        let line = vec![140, 139, 5, 14];
+        let draw = |a: Vec<u8>, gid: u16| {
+            // Accent 194 is "acute".
+            let glyphs = [a, line.clone(), seac(0, &[247, 86])];
+            let mut data = Vec::new();
+            let mut charstrings = Vec::new();
+            for g in glyphs {
+                charstrings.push(data.len()..data.len() + g.len());
+                data.extend(g);
+            }
+            let cff = Cff {
+                data,
+                top: 0..0,
+                fonts: Vec::new(),
+                charstrings,
+                gsubrs: Vec::new(),
+                privates: vec![Private::default()],
+                matrices: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
+                fd_select: Vec::new(),
+                charset: vec![0; 3],
+                cid_keyed: false,
+                names: HashMap::from([("A".to_owned(), 0), ("acute".to_owned(), 1)]),
+                cids: HashMap::new(),
+            };
+            cff.outline(gid)
+        };
+        assert_eq!(draw(line.clone(), 2).unwrap().flatten(0.1).len(), 2);
+        // Its own base and accent: cheap, it draws; long, it doesn't.
+        assert!(draw(seac(1, &[204]), 0).is_some());
+        assert!(draw(seac(1000, &[204]), 0).is_none());
     }
 }
