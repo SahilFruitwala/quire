@@ -15,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::document::Document;
-use crate::error::{Diagnostics, Result};
+use crate::error::{Diagnostics, Error, LimitKind, Result};
 use crate::font::{Font, GlyphBox};
 use crate::lexer::{Lexer, Token, is_delimiter, is_regular, is_whitespace};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::pagetree::Page;
+use crate::work;
 use crate::writer::write_object;
 
 /// Nesting limit for arrays and dictionaries inside operands.
@@ -169,6 +170,33 @@ pub fn parse_with(data: &[u8], diag: &mut Diagnostics) -> Vec<Op> {
     ops
 }
 
+/// [`parse`] that gives up (`None`) once the list would take about more
+/// than `max` bytes, so that a crafted stream can't ask for gigabytes.
+pub(crate) fn parse_within(data: &[u8], max: usize) -> Option<Vec<Op>> {
+    let mut diag = Diagnostics::new(false, 0);
+    let mut stream = OpStream::new(data, &mut diag);
+    stream.room = max;
+    let mut ops = Vec::new();
+    while let Some(op) = stream.next_owned() {
+        stream.room = stream.room.saturating_sub(std::mem::size_of::<Op>());
+        ops.push(op);
+    }
+    (stream.room > 0).then_some(ops)
+}
+
+/// The most a page's list of operations may take.
+const MAX_LIST_BYTES: usize = 512 << 20;
+
+/// [`parse`] for drawing: charged to the operation's work, and refused
+/// (for the rest of the operation) when the list would be huge.
+pub(crate) fn parse_charged(doc: &Document, data: &[u8]) -> Result<Vec<Op>> {
+    doc.spend(work::parsing(data.len()))?;
+    parse_within(data, MAX_LIST_BYTES).ok_or_else(|| {
+        let _ = doc.spend(u64::MAX);
+        Error::limit(LimitKind::Work, "content has too many operations to hold")
+    })
+}
+
 /// [`write`] of [`parse`], without holding the list of operations.
 pub(crate) fn rewrite(data: &[u8]) -> Vec<u8> {
     let mut diag = Diagnostics::new(false, 0);
@@ -201,6 +229,8 @@ struct OpStream<'a, 'd> {
     /// arrays and dictionaries, is `Null`. For a caller that only asks
     /// which operators there are.
     skim: bool,
+    /// The bytes the objects parsed may still take; 0 ends the stream.
+    room: usize,
     /// The operation [`OpStream::next_ref`] lends.
     cur: Op,
 }
@@ -214,6 +244,7 @@ impl<'a, 'd> OpStream<'a, 'd> {
             queued: None,
             done: false,
             skim: false,
+            room: usize::MAX,
             cur: Op::new(b"", Vec::new()),
         }
     }
@@ -224,7 +255,7 @@ impl<'a, 'd> OpStream<'a, 'd> {
         if let Some(i) = self.queued.take() {
             return Some(Step::Inline(i));
         }
-        while !self.done {
+        while !self.done && self.room > 0 {
             let start = self.lx.pos();
             if self.skim && skip_number(&mut self.lx) {
                 self.operands.push(Object::Null);
@@ -237,7 +268,7 @@ impl<'a, 'd> OpStream<'a, 'd> {
             match tok {
                 Token::Eof => break,
                 Token::Keyword(b"BI") => {
-                    let image = parse_inline_image(&mut self.lx, self.diag);
+                    let image = parse_inline_image(&mut self.lx, self.diag, &mut self.room);
                     if self.operands.is_empty() {
                         return Some(Step::Inline(image));
                     }
@@ -245,14 +276,17 @@ impl<'a, 'd> OpStream<'a, 'd> {
                     return Some(Step::Operator(b""));
                 }
                 Token::Keyword(k) => match keyword_value(k) {
-                    Some(v) => self.operands.push(v),
+                    Some(v) => {
+                        self.room = self.room.saturating_sub(std::mem::size_of::<Object>());
+                        self.operands.push(v);
+                    }
                     None => return Some(Step::Operator(k)),
                 },
                 // Stray closers have no operand meaning: keep them as
                 // operators so the bytes survive a round trip.
                 Token::ArrayClose => return Some(Step::Operator(b"]")),
                 Token::DictClose => return Some(Step::Operator(b">>")),
-                other => match operand(&mut self.lx, other, self.diag, 0) {
+                other => match operand(&mut self.lx, other, self.diag, 0, &mut self.room) {
                     Some(v) => self.operands.push(v),
                     None => {
                         // Unterminated array or dict at end of data.
@@ -360,12 +394,18 @@ fn keyword_value(k: &[u8]) -> Option<Object> {
 }
 
 /// Build one operand from `tok`, reading nested arrays and dictionaries.
+/// Each object takes its size from `room`; `None` once that is used up.
 fn operand(
     lx: &mut Lexer<'_>,
     tok: Token<'_>,
     diag: &mut Diagnostics,
     depth: usize,
+    room: &mut usize,
 ) -> Option<Object> {
+    *room = room.saturating_sub(std::mem::size_of::<Object>());
+    if *room == 0 {
+        return None;
+    }
     match tok {
         Token::Integer(i) => Some(Object::Integer(i)),
         Token::Real(r) => Some(Object::Real(r)),
@@ -373,29 +413,31 @@ fn operand(
         Token::String(s) => Some(Object::String(s)),
         Token::ArrayOpen => {
             let mut items = Vec::new();
-            loop {
+            while *room > 0 {
                 match lx.next_token(diag).ok()? {
                     Token::ArrayClose => return Some(Object::Array(items)),
                     Token::Eof => return Some(Object::Array(items)),
                     Token::Keyword(k) => {
                         // An operator inside an array is junk; keep reading.
                         if let Some(v) = keyword_value(k) {
+                            *room = room.saturating_sub(std::mem::size_of::<Object>());
                             items.push(v);
                         }
                     }
                     t if depth < MAX_OPERAND_DEPTH => {
-                        if let Some(v) = operand(lx, t, diag, depth.saturating_add(1)) {
+                        if let Some(v) = operand(lx, t, diag, depth.saturating_add(1), room) {
                             items.push(v);
                         }
                     }
                     _ => {}
                 }
             }
+            None
         }
         Token::DictOpen => {
             let mut d = Dict::new();
             let mut key: Option<Name> = None;
-            loop {
+            while *room > 0 {
                 let t = lx.next_token(diag).ok()?;
                 let value = match t {
                     Token::DictClose | Token::Eof => return Some(Object::Dict(d)),
@@ -404,20 +446,23 @@ fn operand(
                         continue;
                     }
                     Token::Keyword(k) => keyword_value(k),
-                    t if depth < MAX_OPERAND_DEPTH => operand(lx, t, diag, depth.saturating_add(1)),
+                    t if depth < MAX_OPERAND_DEPTH => {
+                        operand(lx, t, diag, depth.saturating_add(1), room)
+                    }
                     _ => None,
                 };
                 if let (Some(k), Some(v)) = (key.take(), value) {
                     d.insert(k, v);
                 }
             }
+            None
         }
         _ => None,
     }
 }
 
 /// Read an inline image after its `BI`. The lexer ends after `EI`.
-fn parse_inline_image(lx: &mut Lexer<'_>, diag: &mut Diagnostics) -> InlineImage {
+fn parse_inline_image(lx: &mut Lexer<'_>, diag: &mut Diagnostics, room: &mut usize) -> InlineImage {
     let mut dict = Dict::new();
     let mut key: Option<Name> = None;
     while let Ok(t) = lx.next_token(diag) {
@@ -436,7 +481,7 @@ fn parse_inline_image(lx: &mut Lexer<'_>, diag: &mut Diagnostics) -> InlineImage
                 }
             }
             t => {
-                let v = operand(lx, t, diag, 0);
+                let v = operand(lx, t, diag, 0, room);
                 if let (Some(name), Some(v)) = (key.take(), v) {
                     dict.insert(name, v);
                 }
@@ -1667,9 +1712,10 @@ pub struct Visit<'a> {
 /// Fails if the page's content can't be decoded; a form whose content
 /// can't be decoded is skipped (its `Do` is still visited).
 pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
+    let _op = doc.operation();
     let content = doc.page_content(page)?;
     walk_content(doc, page, &content, visit);
-    Ok(())
+    doc.check_work()
 }
 
 /// Like [`walk_page`], for reading text: content that can't be decoded
@@ -1680,12 +1726,13 @@ pub fn walk_page_lenient(
     page: &Page,
     visit: &mut dyn FnMut(&Visit<'_>),
 ) -> Result<()> {
+    let _op = doc.operation();
     let content = match doc.page_content(page) {
         Ok(c) => c,
         Err(_) => doc.page_content_lenient(page)?,
     };
     walk_content(doc, page, &content, visit);
-    Ok(())
+    doc.check_work()
 }
 
 /// Walk a page's content as it is parsed (D208).
@@ -1701,12 +1748,15 @@ fn walk_content(doc: &Document, page: &Page, content: &[u8], visit: &mut dyn FnM
     };
     let mut diag = Diagnostics::new(false, 0);
     let mut stream = OpStream::new(content, &mut diag);
-    w.ops(&mut stream, res, GraphicsState::default(), None, 0, visit);
+    if doc.spend(work::parsing(content.len())).is_ok() {
+        w.ops(&mut stream, res, GraphicsState::default(), None, 0, visit);
+    }
 }
 
 /// Like [`walk_page`], for any content stream: `ops` run under `res`
 /// starting from `start` (its matrix and clip in the walk's starting
 /// space). Operations of the stream itself have `location.form == None`.
+/// A walk that goes over `Limits::max_work` stops there.
 pub fn walk_ops(
     doc: &Document,
     ops: &[Op],
@@ -1722,6 +1772,7 @@ pub fn walk_ops(
         missing: None,
         direct: HashMap::new(),
     };
+    let _op = doc.operation();
     w.ops(&mut ops.iter(), res, start, None, 0, visit);
 }
 
@@ -1822,6 +1873,9 @@ impl Walk<'_> {
         let fonts = doc.resource_dict(res, b"Font");
         let mut index = 0usize;
         while let Some(op) = ops.next_op() {
+            if doc.spend(work::WALK_OP).is_err() {
+                return;
+            }
             let location = Location { form, depth, index };
             index = index.saturating_add(1);
             if matches!(op.operator(), b"Tj" | b"TJ") {
@@ -1832,6 +1886,9 @@ impl Walk<'_> {
                 let font = self.font(fonts, &t.state().text);
                 let start = t.state().text.matrix;
                 let glyphs = crate::font::show(&font, &mut t, op);
+                if doc.spend(work::walk_glyphs(glyphs.len())).is_err() {
+                    return;
+                }
                 let end = std::mem::replace(&mut t.state_mut().text.matrix, start);
                 visit(&Visit {
                     op,
@@ -1852,6 +1909,9 @@ impl Walk<'_> {
                 // the operation started under.
                 let font = self.font(fonts, &before.text);
                 let glyphs = crate::font::show(&font, &mut t, op);
+                if doc.spend(work::walk_glyphs(glyphs.len())).is_err() {
+                    return;
+                }
                 visit(&Visit {
                     op,
                     state: &before,
@@ -1907,6 +1967,12 @@ impl Walk<'_> {
                         self.active.remove(id);
                         continue;
                     };
+                    if doc
+                        .spend(work::FORM.saturating_add(work::parsing(content.len())))
+                        .is_err()
+                    {
+                        return;
+                    }
                     let mut diag = Diagnostics::new(false, 0);
                     let mut form_ops = OpStream::new(&content, &mut diag);
                     let own = doc.resolved_dict(s.dict.get(b"Resources"));
@@ -1935,6 +2001,13 @@ mod tests {
         clippy::cast_possible_truncation
     )]
     use super::*;
+
+    #[test]
+    fn a_list_over_its_bound_is_given_up() {
+        let data = b"0 0 m 1 1 l S [1 2 3] 0 d".repeat(10);
+        assert_eq!(parse_within(&data, 1 << 20), Some(parse(&data)));
+        assert_eq!(parse_within(&data, 400), None);
+    }
 
     #[test]
     fn rewrite_is_write_of_parse() {
@@ -1967,7 +2040,9 @@ mod tests {
                     if !operands.is_empty() {
                         ops.push(Op::new(b"", take_operands(&mut operands)));
                     }
-                    ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag)));
+                    ops.push(Op::InlineImage(parse_inline_image(&mut lx, diag, &mut {
+                        usize::MAX
+                    })));
                 }
                 Token::Keyword(k) => match keyword_value(k) {
                     Some(v) => operands.push(v),
@@ -1975,7 +2050,7 @@ mod tests {
                 },
                 Token::ArrayClose => ops.push(Op::new(b"]", take_operands(&mut operands))),
                 Token::DictClose => ops.push(Op::new(b">>", take_operands(&mut operands))),
-                other => match operand(&mut lx, other, diag, 0) {
+                other => match operand(&mut lx, other, diag, 0, &mut { usize::MAX }) {
                     Some(v) => operands.push(v),
                     None => {
                         if lx.pos() == start {

@@ -26,7 +26,8 @@
 use std::sync::Arc;
 
 use crate::content::{
-    GraphicsState, Matrix, Rect, Visit, concat, matrix_of, parse, walk_ops, walk_page_lenient,
+    GraphicsState, Matrix, Rect, Visit, concat, matrix_of, parse_charged, walk_ops,
+    walk_page_lenient,
 };
 use crate::document::Document;
 use crate::error::Result;
@@ -54,6 +55,14 @@ pub const SPACE_GAP: f64 = 0.1;
 /// between them is at most this many sizes. LaTeX's two-column gutter is
 /// one size, so this stays under it.
 const MERGE_GAP: f64 = 0.8;
+
+/// Characters examined, over a page, to fit pieces into the gaps of a line:
+/// each try reads the whole line, so many pieces of one line cost its square.
+const MERGE_BUDGET: usize = 20_000_000;
+
+/// Blocks cut, over a page, to find the reading order: each band peeled off
+/// cuts all that is left again.
+const CUT_BUDGET: usize = 20_000_000;
 
 /// Four corners of a character, in displayed-page coordinates: origin side
 /// on the descent line, far side on the descent line, far side on the
@@ -286,7 +295,7 @@ impl Document {
             self.appearances(&page, oc.as_ref(), &mut |ap, parent, m| {
                 c.appearance(self, ap, parent, m);
                 blocks.extend(layout(std::mem::take(&mut c.raws), &opts));
-                Ok(())
+                self.check_work()
             })?;
         }
         if c.room == 0 {
@@ -336,7 +345,7 @@ fn layout(raws: Vec<Raw>, opts: &TextOptions) -> Vec<TextBlock> {
         .into_iter()
         .filter(|l| !l.chars.iter().all(Raw::is_space))
         .collect();
-    let lines = merge_lines(lines);
+    let lines = merge_lines(lines, MERGE_BUDGET);
     let blocks = build_blocks(lines);
     let blocks = if opts.reading_order {
         order_blocks(blocks)
@@ -520,7 +529,10 @@ impl Collector<'_> {
         self.marked.clear();
         self.skip = None;
         let res = dict_of(doc, s.dict.get(b"Resources")).or(parent);
-        walk_ops(doc, &parse(&data), res, start, &mut |v| self.visit(doc, v));
+        // Over the work limit, the caller's check gives the error.
+        if let Ok(ops) = parse_charged(doc, &data) {
+            walk_ops(doc, &ops, res, start, &mut |v| self.visit(doc, v));
+        }
     }
 
     /// A rectangle of page space, in displayed-page coordinates.
@@ -1209,9 +1221,10 @@ fn build_lines(raws: Vec<Raw>, keep: Option<Vec<bool>>) -> Vec<Line> {
 /// Join pieces of one baseline drawn out of order: lines of the same
 /// direction whose baselines are within a fifth of a size, and that follow
 /// each other with a gap of at most [`MERGE_GAP`] sizes (less than a
-/// column gutter) and an overlap of at most a quarter size.
+/// column gutter) and an overlap of at most a quarter size. Once `budget`
+/// characters have been examined, no more pieces are interleaved.
 #[inline(never)]
-fn merge_lines(lines: Vec<Line>) -> Vec<Line> {
+fn merge_lines(lines: Vec<Line>, mut budget: usize) -> Vec<Line> {
     let mut groups: Vec<Vec<Line>> = Vec::new();
     for l in lines {
         match groups.iter_mut().find(|g| {
@@ -1252,7 +1265,12 @@ fn merge_lines(lines: Vec<Line>) -> Vec<Line> {
                         l.start >= m.end - 0.25 * size && l.start <= m.end + MERGE_GAP * size;
                     // Labels drawn into the gaps of a line (a scale bar's
                     // "0  100  200", then "50"): interleave by position.
-                    let fits = !follows && l.start < m.end && interleaves(m, &l);
+                    let fits = !follows && l.start < m.end && {
+                        let cost = m.chars.len().saturating_add(l.chars.len());
+                        let left = budget.checked_sub(cost);
+                        budget = left.unwrap_or(0);
+                        left.is_some() && interleaves(m, &l)
+                    };
                     if follows || fits {
                         let base = m.base;
                         for ch in l.chars {
@@ -1552,6 +1570,7 @@ fn order_blocks(blocks: Vec<Block>) -> Vec<Block> {
     };
     let groups = sorted(groups, |g| -(chars(&g.1) as f64));
     let mut out = Vec::new();
+    let mut budget = CUT_BUDGET;
     for (_, g) in groups {
         let rects: Vec<Geom> = g
             .iter()
@@ -1567,7 +1586,7 @@ fn order_blocks(blocks: Vec<Block>) -> Vec<Block> {
                 }
             })
             .collect();
-        let order = cut_order(&rects, (0..g.len()).collect(), 0);
+        let order = cut_order(&rects, (0..g.len()).collect(), 0, &mut budget);
         let mut slots: Vec<Option<Block>> = g.into_iter().map(Some).collect();
         for i in order {
             if let Some(b) = slots.get_mut(i).and_then(Option::take) {
@@ -1614,8 +1633,9 @@ fn split(rects: &[Geom], ids: &[usize], across: bool) -> Vec<Vec<usize>> {
 /// separates paragraphs (blocks of two or more lines) on at least two
 /// sides; otherwise the top band is peeled off and the rest cut again. A
 /// band that can't be cut further reads left to right by columns, or in
-/// content order.
-fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize) -> Vec<usize> {
+/// content order. So does all that is left once `budget` blocks have been
+/// cut.
+fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize, budget: &mut usize) -> Vec<usize> {
     let by_seq = |ids: Vec<usize>| {
         sorted(ids, |i| {
             rects.get(*i).map_or(f64::INFINITY, |g| g.seq as f64)
@@ -1628,6 +1648,13 @@ fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize) -> Vec<usize> {
     let mut out = Vec::with_capacity(total);
     let mut rest = ids;
     while !rest.is_empty() {
+        // Cut twice: into columns and into bands.
+        let Some(left) = budget.checked_sub(rest.len().saturating_mul(2)) else {
+            *budget = 0;
+            out.extend(by_seq(rest));
+            break;
+        };
+        *budget = left;
         let cols = split(rects, &rest, false);
         let paragraphs = cols
             .iter()
@@ -1638,7 +1665,7 @@ fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize) -> Vec<usize> {
             .count();
         if cols.len() > 1 && paragraphs >= 2 {
             for c in cols {
-                out.extend(cut_order(rects, c, depth.saturating_add(1)));
+                out.extend(cut_order(rects, c, depth.saturating_add(1), budget));
             }
             break;
         }
@@ -1649,14 +1676,14 @@ fn cut_order(rects: &[Geom], ids: Vec<usize>, depth: usize) -> Vec<usize> {
             // No cut along y anywhere: columns if any, else content order.
             if cols.len() > 1 {
                 for c in cols {
-                    out.extend(cut_order(rects, c, depth.saturating_add(1)));
+                    out.extend(cut_order(rects, c, depth.saturating_add(1), budget));
                 }
             } else {
                 out.extend(by_seq(band));
             }
             break;
         }
-        out.extend(cut_order(rects, band, depth.saturating_add(1)));
+        out.extend(cut_order(rects, band, depth.saturating_add(1), budget));
     }
     out
 }
@@ -2054,6 +2081,53 @@ mod dedupe_tests {
             synthetic: false,
             stands_in: false,
         }
+    }
+
+    /// With the budget spent, what is left to cut keeps content order.
+    #[test]
+    fn reading_order_stops_cutting_when_the_budget_is_spent() {
+        // Eight bands, drawn bottom to top.
+        let rects: Vec<Geom> = (0..8)
+            .map(|i| Geom {
+                x0: 0.0,
+                y0: f64::from(70 - 10 * i),
+                x1: 9.0,
+                y1: f64::from(75 - 10 * i),
+                lines: 1,
+                seq: i as usize,
+            })
+            .collect();
+        let order = |mut budget| cut_order(&rects, (0..8).collect(), 0, &mut budget);
+        assert_eq!(order(CUT_BUDGET), [7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(order(0), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // Two bands peeled: 16 and 14 ids cut.
+        assert_eq!(order(30), [7, 6, 0, 1, 2, 3, 4, 5]);
+    }
+
+    /// Pieces drawn into the gap of a line are interleaved only while the
+    /// budget lasts.
+    #[test]
+    fn interleaving_stops_when_the_budget_is_spent() {
+        let glyph = |x: f64, seq: usize| Raw {
+            quad: [(x, 0.0), (x + 5.0, 0.0), (x + 5.0, 9.0), (x, 9.0)],
+            next: (x + 5.0, 0.0),
+            ..raw("a", x, 0.0, 10.0, seq)
+        };
+        let lines = |budget| {
+            let raws = [0.0, 200.0, 150.0, 100.0, 50.0]
+                .iter()
+                .enumerate()
+                .map(|(i, x)| glyph(*x, i))
+                .collect();
+            merge_lines(build_lines(raws, None), budget)
+                .iter()
+                .map(|l| l.chars.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(MERGE_BUDGET), [5]);
+        assert_eq!(lines(0), [2, 1, 1, 1]);
+        // Enough for the first piece (3 characters) only.
+        assert_eq!(lines(3), [3, 1, 1]);
     }
 
     #[test]

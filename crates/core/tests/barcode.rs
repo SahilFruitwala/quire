@@ -755,3 +755,37 @@ fn the_rows_of_a_pdf417_are_not_linear_codes() {
         .unwrap();
     assert_reads(d, &[&pdf, &qr]);
 }
+
+/// A gray image turned by `degrees` clockwise about its middle.
+fn turn(gray: &[u8], w: u32, h: u32, degrees: f64) -> (Vec<u8>, u32, u32) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let wide = (fw * cos.abs() + fh * sin.abs()).round() as u32;
+    let high = (fw * sin.abs() + fh * cos.abs()).round() as u32;
+    let mut out = vec![255u8; (wide * high) as usize];
+    for y in 0..high {
+        for x in 0..wide {
+            let dx = f64::from(x) + 0.5 - f64::from(wide) / 2.0;
+            let dy = f64::from(y) + 0.5 - f64::from(high) / 2.0;
+            let u = dx * cos + dy * sin + fw / 2.0;
+            let v = dy * cos - dx * sin + fh / 2.0;
+            if u >= 0.0 && v >= 0.0 && u < fw && v < fh {
+                out[(y * wide + x) as usize] = gray[(v as u32 * w + u as u32) as usize];
+            }
+        }
+    }
+    (out, wide, high)
+}
+
+#[test]
+fn every_creatable_kind_is_read_turned_and_tilted() {
+    for &(kind, text, read) in SAMPLES {
+        let (gray, w, h) = raster(&make(kind, text), 3);
+        // rxing misses the Aztec tilted clockwise, so tilt the other way.
+        for degrees in [0.0, 90.0, 180.0, 270.0, -3.0, 87.0, 177.0] {
+            let (gray, w, h) = turn(&gray, w, h, degrees);
+            let found = read_barcodes(&gray, w, h, &only(kind)).unwrap();
+            assert_eq!(texts(&found), [(kind, read)], "{kind:?} at {degrees}°");
+        }
+    }
+}

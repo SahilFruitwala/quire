@@ -23,6 +23,7 @@ use crate::document::Document;
 use crate::error::Result;
 use crate::object::Object;
 use crate::pagetree::Page;
+use crate::work;
 
 /// What [`redact_line_art`] removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,13 +173,21 @@ pub fn redact_line_art(
     page: &Page,
     rects: &[Rect],
 ) -> Result<LineArtRedaction> {
+    doc.in_operation(|doc| redact_line_art_within(doc, page, rects))
+}
+
+fn redact_line_art_within(
+    doc: &mut Document,
+    page: &Page,
+    rects: &[Rect],
+) -> Result<LineArtRedaction> {
     let mut t = Target::of_page(doc, page)?;
     let mut removed = Removed::new();
-    let report = line_art_pass(doc, &mut t, rects, &mut removed);
+    let report = line_art_pass(doc, &mut t, rects, &mut removed)?;
     if report != LineArtRedaction::default() {
         // A removed shading's resource goes too (see `Target::drop_unused`).
         t.drop_unseen_patterns(doc, true);
-        t.prune_resources(doc, removed.spans > 0, &mut removed.unread);
+        t.prune_resources(doc, removed.spans > 0, &mut removed.unread)?;
         let used = super::shared::used(doc, page.id)?;
         doc.set_page_ops(page.id, &t.ops)?;
         super::set_resources(doc, page.id, t.res)?;
@@ -195,16 +204,18 @@ pub(crate) fn line_art_pass(
     t: &mut Target,
     rects: &[Rect],
     removed_content: &mut Removed,
-) -> LineArtRedaction {
+) -> Result<LineArtRedaction> {
     let mut report = LineArtRedaction::default();
     if rects.is_empty() {
-        return report;
+        return Ok(report);
     }
     let shadings = t.sub(doc, b"Shading");
     let mut removed: HashSet<usize> = HashSet::new();
     let mut path = Path::default();
     t.walk(doc, &mut |v| {
-        if v.location.form.is_some() {
+        // A segment or a path is compared with each rectangle (a `re`
+        // with five points).
+        if v.location.form.is_some() || doc.spend(work::times(rects.len(), 4)).is_err() {
             return;
         }
         let name = v.op.operator();
@@ -264,9 +275,9 @@ pub(crate) fn line_art_pass(
         if bounds.is_some_and(|b| touches(rects, &b, margin)) {
             removed.insert(v.location.index);
         }
-    });
+    })?;
     if removed.is_empty() {
-        return report;
+        return Ok(report);
     }
     removed_content.hit(doc, t, &|i| removed.contains(&i));
 
@@ -313,7 +324,7 @@ pub(crate) fn line_art_pass(
         }
     }
     t.ops = out.into_iter().flatten().collect();
-    report
+    Ok(report)
 }
 
 #[cfg(test)]

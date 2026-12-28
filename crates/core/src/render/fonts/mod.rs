@@ -25,6 +25,9 @@ use crate::render::path::Path;
 
 /// Outlines kept per font before the cache is cleared.
 const MAX_CACHED: usize = 4096;
+/// Outline segments the cache may hold before it is emptied: a hostile
+/// font's glyphs have tens of thousands each.
+const MAX_CACHED_SEGS: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 enum Program {
@@ -76,6 +79,8 @@ pub(crate) struct RenderFont {
     /// Type 3 fonts.
     want: Option<FontSlot>,
     cache: RefCell<super::FastMap<u32, Option<Rc<Path>>>>,
+    /// Segments of the outlines in `cache`.
+    cached_segs: Cell<usize>,
     /// The document has been told that this font's text isn't drawn.
     warned: Cell<bool>,
 }
@@ -131,6 +136,7 @@ fn program(doc: &Document, desc: &Dict, codecs: &Codecs) -> (Program, Option<Vec
     let Ok(data) = doc.decoded(s) else {
         return (Program::None, None);
     };
+    let _ = doc.spend((data.len() as u64).saturating_mul(4));
     let data = unpfb(&data);
     let head = data.get(..4).unwrap_or_default();
     let prog = if head == [0, 1, 0, 0] || head == b"true" {
@@ -274,6 +280,9 @@ impl RenderFont {
         fonts: &FontSet,
         codecs: &Codecs,
     ) -> RenderFont {
+        // Reading a font's tables; the program's size counts below. A load
+        // over the limit goes on: the next `spend` fails.
+        let _ = doc.spend(20_000);
         let geom = Font::load(doc, dict);
         let mut f = RenderFont {
             geom,
@@ -284,6 +293,7 @@ impl RenderFont {
             sub_by_code: false,
             want: None,
             cache: RefCell::new(super::FastMap::default()),
+            cached_segs: Cell::new(0),
             warned: Cell::new(false),
         };
         let base = dict
@@ -407,14 +417,23 @@ impl RenderFont {
         if let Some(hit) = self.cache.borrow().get(&code) {
             return hit.clone();
         }
+        // A failed glyph costs what it took too.
+        let mut cost = 500;
         let out = match self.want {
-            Some(slot) => self.substitute(doc, slot, code, width),
-            None => self.lookup(code, len),
+            Some(slot) => self.substitute(doc, slot, code, width, &mut cost),
+            None => self.lookup(code, len, &mut cost),
         }
         .map(Rc::new);
+        let segs = out.as_ref().map_or(0, |p| p.segs.len());
+        // The caller's next `spend` fails when this one does.
+        let _ = doc.spend(cost.saturating_add((segs as u64).saturating_mul(20)));
         let mut cache = self.cache.borrow_mut();
-        if cache.len() >= MAX_CACHED {
+        let held = self.cached_segs.get().saturating_add(segs);
+        if cache.len() >= MAX_CACHED || held > MAX_CACHED_SEGS {
             cache.clear();
+            self.cached_segs.set(segs);
+        } else {
+            self.cached_segs.set(held);
         }
         cache.insert(code, out.clone());
         out
@@ -453,7 +472,14 @@ impl RenderFont {
     /// the code's glyph name, else its `/ToUnicode` text, else (a symbolic
     /// font drawn by code) the code itself. When nothing has it, or a
     /// fallback stands in for `slot`, `doc` is told.
-    fn substitute(&self, doc: &Document, slot: FontSlot, code: u32, width: f64) -> Option<Path> {
+    fn substitute(
+        &self,
+        doc: &Document,
+        slot: FontSlot,
+        code: u32,
+        width: f64,
+        cost: &mut u64,
+    ) -> Option<Path> {
         let name = match &self.map {
             Map::Simple { names, .. } => names
                 .get(usize::try_from(code).ok()?)
@@ -479,7 +505,7 @@ impl RenderFont {
                 .or_else(|| self.geom.unicode(code).and_then(single))
                 .or_else(|| matches!(self.map, Map::Simple { .. }).then_some(code))
         }?;
-        let found = substitute::find(&self.sub, u);
+        let found = substitute::find(&self.sub, u, cost);
         // A stand-in asks for `slot`'s own face, but what a CJK face drew, a
         // Latin or symbol one can't better. Characters that show nothing
         // don't count, nor U+FFFD and noncharacters, which name none.
@@ -509,15 +535,17 @@ impl RenderFont {
         }
     }
 
-    fn lookup(&self, code: u32, len: usize) -> Option<Path> {
+    fn lookup(&self, code: u32, len: usize, cost: &mut u64) -> Option<Path> {
         match (&self.map, &self.program) {
             (Map::Simple { names, gids }, prog) => {
                 let name = names
                     .get(usize::try_from(code).ok()?)
                     .and_then(Option::as_deref);
                 match prog {
-                    Program::TrueType(t) => t.outline(gids.get(code as usize).copied().flatten()?),
-                    Program::Type1(t) => t.outline(name?),
+                    Program::TrueType(t) => {
+                        t.outline(gids.get(code as usize).copied().flatten()?, cost)
+                    }
+                    Program::Type1(t) => t.outline(name?, cost),
                     Program::Cff(c) => {
                         let gid = name.and_then(|n| c.gid_for_name(n)).or_else(|| {
                             // A CID-keyed or unnamed program used as a
@@ -526,7 +554,7 @@ impl RenderFont {
                                 .then(|| c.gid_for_cid(code))
                                 .flatten()
                         })?;
-                        c.outline(gid)
+                        c.outline(gid, cost)
                     }
                     Program::None => None,
                 }
@@ -539,7 +567,7 @@ impl RenderFont {
                             Some(m) => *m.get(usize::try_from(cid).ok()?)?,
                             None => u16::try_from(cid).ok()?,
                         };
-                        t.outline(gid)
+                        t.outline(gid, cost)
                     }
                     Program::Cff(c) => {
                         // A CIDFontType2 can hold CFF outlines (OpenType in
@@ -549,7 +577,7 @@ impl RenderFont {
                             Some(m) => *m.get(usize::try_from(cid).ok()?)?,
                             None => c.gid_for_cid(cid)?,
                         };
-                        c.outline(gid)
+                        c.outline(gid, cost)
                     }
                     Program::Type1(_) | Program::None => None,
                 }

@@ -3,7 +3,7 @@
 export type ErrorCode =
   | "syntax" | "xref" | "unsupported" | "encrypted" | "password" | "invalid-argument" | "internal"
   | "freed" | "not-initialized" | "stale" | "download"
-  | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections"}`
+  | `limit:${"file-size" | "objects" | "decoded-per-stream" | "decoded-per-document" | "nesting-depth" | "ref-chain-depth" | "xref-sections" | "work"}`
   | (string & {}); // strict mode: an escalated warning keeps its warning code
 
 export class QuireError extends Error {

@@ -296,10 +296,10 @@ mod tests {
             let whole = subset(&cff, &all);
             assert_eq!(whole.num_glyphs(), all.len());
             for (i, &gid) in all.iter().enumerate() {
-                let (path, width) = cff.outline_and_advance(gid).unwrap();
+                let (path, width) = cff.outline_and_advance(gid, &mut 0).unwrap();
                 let alone = subset(&cff, &[0, gid]);
                 for (sub, at) in [(&whole, i as u16), (&alone, 1)] {
-                    let (p, w) = sub.outline_and_advance(at).unwrap();
+                    let (p, w) = sub.outline_and_advance(at, &mut 0).unwrap();
                     assert_eq!(points(&p), points(&path), "{name} {gid}");
                     assert!((w.unwrap() - width.unwrap()).abs() < 0.01, "{name} {gid}");
                     assert_eq!(sub.gid_for_cid(u32::from(at)), Some(at));
@@ -328,7 +328,7 @@ mod tests {
         let cff = font("text-cff-accent.otf");
         let sub = subset(&cff, &[0, 2, 999, 2]);
         assert_eq!(sub.num_glyphs(), 4);
-        let at = |g| points(&sub.outline(g).unwrap());
+        let at = |g| points(&sub.outline(g, &mut 0).unwrap());
         assert_eq!(at(1), at(3));
         assert!(!at(1).is_empty());
         assert!(at(2).is_empty());

@@ -16,7 +16,7 @@ use crate::lexer::{Lexer, Token, is_regular, is_whitespace};
 use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, StreamData};
 use crate::objstm;
-use crate::parser::Parser;
+use crate::parser::{EndstreamMemo, Parser};
 use crate::partial;
 
 /// Where an object lives.
@@ -168,6 +168,7 @@ pub(crate) fn load_chain(
     let mut visited = BTreeSet::new();
     let mut next = Some(start);
     let mut sections: u32 = 0;
+    let mut read_in_all: u64 = 0;
 
     while let Some(offset) = next {
         if !visited.insert(offset) {
@@ -189,14 +190,17 @@ pub(crate) fn load_chain(
             ));
         }
         let (local, dict) = read(offset, diag)?;
+        // `max_objects` bounds only distinct entries, and every section can
+        // list them all again.
+        read_in_all = read_in_all.saturating_add(local.len() as u64);
+        if read_in_all > max_read(limits) {
+            return Err(too_many_entries());
+        }
         for (num, entry) in local {
             entries.entry(num).or_insert(entry);
         }
         if entries.len() as u64 > limits.max_objects {
-            return Err(Error::limit(
-                LimitKind::ObjectCount,
-                "too many cross-reference entries",
-            ));
+            return Err(too_many_entries());
         }
         next = dict
             .get(b"Prev")
@@ -235,6 +239,15 @@ pub(crate) fn find_startxref(data: &[u8], diag: &mut Diagnostics) -> Result<usiz
 }
 
 pub(crate) type Section = (BTreeMap<u32, XrefEntry>, Dict);
+
+/// Most entries read over a whole chain, and most rows of one xref stream.
+fn max_read(limits: &Limits) -> u64 {
+    limits.max_objects.saturating_mul(4)
+}
+
+fn too_many_entries() -> Error {
+    Error::limit(LimitKind::ObjectCount, "too many cross-reference entries")
+}
 
 /// Read one section (classic table + trailer, or xref stream) at `offset`.
 pub(crate) fn read_section(
@@ -451,6 +464,7 @@ fn read_xref_stream(
     };
 
     let mut local = BTreeMap::new();
+    let mut rows_read: u64 = 0;
     let mut rows = decoded.chunks_exact(row);
     'sub: for pair in index.as_chunks::<2>().0 {
         let [first, count] = *pair;
@@ -474,6 +488,10 @@ fn read_xref_stream(
             let Some(num) = u32::try_from(i).ok().and_then(|i| first.checked_add(i)) else {
                 break 'sub;
             };
+            rows_read = rows_read.saturating_add(1);
+            if rows_read > max_read(limits) {
+                return Err(too_many_entries());
+            }
             let f0 = be(bytes.get(..w0));
             let f1 = be(bytes.get(w0..w0.saturating_add(w1)));
             let f2 = be(bytes.get(w0.saturating_add(w1)..));
@@ -523,20 +541,33 @@ fn find_from(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 /// Rebuild the xref by scanning for `N G obj` (Annex C.2, checklist section I).
 #[inline(never)] // D195: out of line, cold on a first call
 pub fn reconstruct(data: &[u8], limits: &Limits) -> Result<Xref> {
-    let x = scan(data, limits, true)?;
+    let x = scan(data, limits, true, &mut 0)?;
     let root_found = x.root().is_some_and(|r| x.entries.contains_key(&r.num));
     if root_found || x.pages_root.is_some() {
         return Ok(x);
     }
     // A damaged stream can hide the catalog by swallowing the bytes after
     // it; scan again without skipping stream bodies.
-    scan(data, limits, false)
+    scan(data, limits, false, &mut 0)
+}
+
+/// The bytes a scan's parse at `at` may see, `read` bytes into the scan. A
+/// string or stream that never closes takes every parse that meets it to
+/// the end of the file; once that has added up to far more than the file,
+/// each parse sees only the next KiB.
+fn scan_view(data: &[u8], at: usize, read: u64) -> &[u8] {
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if read < len.saturating_mul(16).saturating_add(1 << 20) {
+        return data;
+    }
+    data.get(..at.saturating_add(1024)).unwrap_or(data)
 }
 
 /// The rebuild scan. `skip_streams` jumps over stream bodies so object
-/// headers inside them are not picked up.
+/// headers inside them are not picked up. `read` counts the bytes its parses
+/// read.
 #[inline(never)] // D195: out of line, cold on a first call
-fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
+fn scan(data: &[u8], limits: &Limits, skip_streams: bool, read: &mut u64) -> Result<Xref> {
     // Scanning damaged bytes produces noise; recovered problems are summarised
     // by the single `xref-reconstructed` warning the caller already emitted.
     let mut scratch = Diagnostics::new(false, 0);
@@ -545,6 +576,7 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
     let mut objstms = Vec::new();
     let mut catalog = None;
     let mut pages_root = None;
+    let memo = EndstreamMemo::default();
 
     let mut i = 0;
     while let Some(kw) = find_from(data, i, b"obj") {
@@ -553,14 +585,23 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
         let Some(start) = ends_ok.then(|| header_start(data, kw)).flatten() else {
             continue;
         };
-        let mut parser = Parser::new(data, limits, &mut scratch);
-        let Ok((id, obj)) = parser.parse_indirect(start, &mut |_| None) else {
+        let view = scan_view(data, start, *read);
+        let mut parser = Parser::new(view, limits, &mut scratch);
+        let whole = view.len() == data.len();
+        if whole {
+            parser = parser.remember(&memo);
+        }
+        let parsed = parser.parse_indirect(start, &mut |_| None);
+        *read = read.saturating_add(parser.bytes_read(start));
+        let Ok((id, obj)) = parsed else {
             continue;
         };
         // Skip past stream bodies so they are not scanned for headers. Other
         // objects are not skipped: a damaged one can make the parser run far
         // past its real end and swallow the objects that follow.
-        if skip_streams && matches!(obj, Object::Stream(_)) {
+        // One that reaches the end of a cut view may not end there.
+        if skip_streams && matches!(obj, Object::Stream(_)) && (whole || parser.pos() < view.len())
+        {
             i = i.max(parser.pos());
         }
         entries.insert(
@@ -600,9 +641,11 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
     let mut t = 0;
     while let Some(kw) = find_from(data, t, b"trailer") {
         t = kw.saturating_add(7);
-        let mut parser = Parser::new(data, limits, &mut scratch);
+        let mut parser = Parser::new(scan_view(data, t, *read), limits, &mut scratch);
         parser.set_pos(t);
-        if let Ok(Object::Dict(d)) = parser.parse_object() {
+        let parsed = parser.parse_object();
+        *read = read.saturating_add(parser.bytes_read(t));
+        if let Ok(Object::Dict(d)) = parsed {
             merge_trailer_keys(&mut trailer, &d);
         }
     }
@@ -616,6 +659,9 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
         pending.extend(objstms.iter().map(|(n, _)| *n));
         objstms.clear();
     }
+    // `max_total_decoded` over all of them: many small streams can each
+    // decode to the per-stream limit.
+    let mut spent: u64 = 0;
     for (stream_num, stream) in objstms {
         let StreamData::Raw { offset, len } = stream.data else {
             continue;
@@ -623,13 +669,19 @@ fn scan(data: &[u8], limits: &Limits, skip_streams: bool) -> Result<Xref> {
         let raw = data
             .get(offset..offset.saturating_add(len))
             .unwrap_or_default();
-        let Ok(decoded) = filters::decode(
-            raw,
-            &stream.dict,
-            limits.max_stream_decoded,
-            offset,
-            &mut scratch,
-        ) else {
+        let room = limits.max_total_decoded.saturating_sub(spent);
+        let cap = limits.max_stream_decoded.min(room);
+        // An unknown filter fails anyway, perhaps after others have run.
+        if cap == 0 || !filters::known(&stream.dict) {
+            pending.push(stream_num);
+            continue;
+        }
+        let decoded = filters::decode(raw, &stream.dict, cap, offset, &mut scratch);
+        // The raw bytes are copied too; a failed decode may have filled `cap`.
+        let out = decoded.as_ref().map_or(cap, |d| d.len() as u64);
+        spent = spent.saturating_add(out.max(raw.len() as u64));
+        // Unfiltered data is not capped by `decode`.
+        let Some(decoded) = decoded.ok().filter(|d| d.len() as u64 <= room) else {
             pending.push(stream_num);
             continue;
         };
@@ -722,4 +774,127 @@ fn header_start(data: &[u8], kw: usize) -> Option<usize> {
             .get(p.saturating_sub(1))
             .is_some_and(|b| !is_regular(*b));
     before_ok.then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    use super::*;
+
+    const TREE: &str = "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+                        2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n";
+
+    /// What a scan may read, given `parses` of them past the budget.
+    fn budget(data: &[u8], parses: u64) -> u64 {
+        let len = data.len() as u64;
+        16 * len + (1 << 20) + len + parses * 1024
+    }
+
+    /// Every unclosed string would be read to the end of the file.
+    #[test]
+    fn scan_reads_a_bounded_multiple_of_a_file_of_unclosed_strings() {
+        // The tree first: no `endobj` follows a string.
+        let mut pdf = format!("%PDF-1.7\n{TREE}");
+        for i in 0..2000 {
+            pdf.push_str(&format!("{} 0 obj(\n", i + 10));
+        }
+        for _ in 0..200 {
+            pdf.push_str("trailer(\n");
+        }
+        // Past the budget, a stream with no end in view hides no header.
+        pdf.push_str("3 0 obj<<>>stream\n4 0 obj 4 endobj\ntrailer<</Root 1 0 R>>");
+        pdf.push_str(&" ".repeat(2000));
+        let data = pdf.as_bytes();
+        let mut read = 0;
+        let x = scan(data, &Limits::default(), true, &mut read).unwrap();
+        assert_eq!(x.entries.len(), 2004);
+        assert_eq!(x.root(), Some(ObjId::new(1, 0)));
+        assert!(read <= budget(data, 2204), "{read}");
+    }
+
+    #[test]
+    fn scan_searches_for_a_missing_endstream_once() {
+        let mut pdf = String::from("%PDF-1.7\n");
+        for i in 0..2000 {
+            pdf.push_str(&format!("{} 0 obj<</Length 5>>stream\n", i + 10));
+        }
+        pdf.push_str(TREE);
+        let mut read = 0;
+        let x = scan(pdf.as_bytes(), &Limits::default(), false, &mut read).unwrap();
+        assert_eq!(x.entries.len(), 2002);
+        assert!(read < 3 * pdf.len() as u64, "{read}");
+    }
+
+    #[test]
+    fn a_damaged_file_rebuilds_as_before() {
+        let pdf = format!(
+            "%PDF-1.7\n{TREE}\
+             3 0 obj<</Length 16>>stream\n9 0 obj 1 endobj\nendstream endobj\n\
+             4 0 obj<</Length 99>>stream\nwrong length\nendstream endobj\n\
+             5 0 obj<</A 1/B (open>>\nendobj\n6 0 obj 6 endobj\ntrailer<</Root 1 0 R>>"
+        );
+        let x = reconstruct(pdf.as_bytes(), &Limits::default()).unwrap();
+        let at = |n: u32| XrefEntry::InUse {
+            offset: pdf.find(&format!("{n} 0 obj")).unwrap(),
+            generation: 0,
+        };
+        let want: BTreeMap<u32, XrefEntry> = (1..=6).map(|n| (n, at(n))).collect();
+        assert_eq!(x.entries, want);
+        assert_eq!(x.root(), Some(ObjId::new(1, 0)));
+    }
+
+    #[test]
+    fn object_streams_of_a_rebuild_share_the_total_decode_limit() {
+        let mut pdf = format!("%PDF-1.7\n{TREE}");
+        for (stream, object) in [(3, 13), (4, 14), (5, 15)] {
+            let body = format!("{object} 0 {:1000}", 1);
+            pdf.push_str(&format!(
+                "{stream} 0 obj<</Type/ObjStm/N 1/First 5/Length {}>>stream\n{body}\nendstream endobj\n",
+                body.len()
+            ));
+        }
+        let limits = Limits {
+            max_total_decoded: 2500,
+            ..Limits::default()
+        };
+        let x = reconstruct(pdf.as_bytes(), &limits).unwrap();
+        assert!(matches!(x.get(13), Some(XrefEntry::Compressed { .. })));
+        assert!(matches!(x.get(14), Some(XrefEntry::Compressed { .. })));
+        assert_eq!(x.get(15), None);
+        assert_eq!(x.pending_objstms, [5]);
+    }
+
+    /// Each section of a chain is `(first, count)` object numbers.
+    fn chain(sections: &[(u32, u32)], max_objects: u64) -> Result<Xref> {
+        let limits = Limits {
+            max_objects,
+            ..Limits::default()
+        };
+        let mut read = |at: usize, _: &mut Diagnostics| {
+            let (first, count) = sections[at];
+            let entry = XrefEntry::InUse {
+                offset: at,
+                generation: 0,
+            };
+            let local = (first..first + count).map(|n| (n, entry)).collect();
+            let mut dict = Dict::new();
+            if at + 1 < sections.len() {
+                dict.insert(Name::from("Prev"), Object::Integer(at as i64 + 1));
+            }
+            Ok((local, dict))
+        };
+        load_chain(0, &mut read, &limits, &mut Diagnostics::default())
+    }
+
+    #[test]
+    fn a_chain_reads_a_bounded_number_of_entries() {
+        assert_eq!(chain(&[(0, 4); 4], 4).unwrap().entries.len(), 4);
+        let err = chain(&[(0, 4); 5], 4).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Limit(LimitKind::ObjectCount));
+    }
 }

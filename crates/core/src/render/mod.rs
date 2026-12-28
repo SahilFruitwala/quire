@@ -478,6 +478,16 @@ pub(crate) trait Device {
     fn replayed_cells(&self) -> Option<f64> {
         None
     }
+    /// The work drawing has done since this was last asked, in the units
+    /// of `Limits::max_work`; the interpreter counts it against the limit.
+    fn take_work(&mut self) -> u64 {
+        0
+    }
+    /// What is left of the work limit, for a call that draws much (a mesh
+    /// shading) to stop by.
+    fn work_room(&mut self, room: u64) {
+        let _ = room;
+    }
     /// Bytes still free under the render limit, for decoded images.
     fn spare_bytes(&self) -> usize {
         usize::MAX
@@ -589,6 +599,11 @@ pub(crate) fn vector_page(
     if !(dw > 0.0 && dh > 0.0 && dw.is_finite() && dh.is_finite()) {
         return Err(bad("page has no area"));
     }
+    // What is rasterised is drawn at `raster_dpi`: those pixels add to the
+    // work limit, as a render's do.
+    let res = opts.raster_dpi / 72.0;
+    let pixels = (dw * res * dh * res).min((opts.max_bytes / 4) as f64);
+    doc.allow_pixels(pixels as u64);
     Ok((page, to_display, (dw, dh)))
 }
 
@@ -736,9 +751,10 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
+        self.allow_pixels((win.width() as u64).saturating_mul(win.height() as u64));
         // Blend modes that would show the paper through: the page is drawn
         // on a clear canvas and put on the paper afterwards (§11.4.7, D266).
-        let isolate = bg[3] >= 1.0 && interp::blends_with_paper(self, &page, bg == [1.0; 4]);
+        let isolate = bg[3] >= 1.0 && interp::blends_with_paper(self, &page, bg == [1.0; 4])?;
         let mut dev = draw::DrawDevice::with_window(
             whole,
             win,

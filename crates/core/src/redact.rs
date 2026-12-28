@@ -46,6 +46,7 @@ use crate::error::Result;
 use crate::font::Font;
 use crate::object::{Dict, Name, Object, PdfString};
 use crate::pagetree::Page;
+use crate::work;
 use prune::{Item, ShowInfo};
 pub(crate) use tags::Removed;
 
@@ -109,8 +110,15 @@ impl Target {
     }
 
     /// Walk the stream (and the forms it draws).
-    pub(crate) fn walk(&self, doc: &Document, visit: &mut dyn FnMut(&crate::content::Visit<'_>)) {
+    /// An error when the walk stopped at `Limits::max_work`: what it saw is
+    /// then only a part, and nothing may be written from it.
+    pub(crate) fn walk(
+        &self,
+        doc: &Document,
+        visit: &mut dyn FnMut(&crate::content::Visit<'_>),
+    ) -> Result<()> {
         walk_ops(doc, &self.ops, Some(&self.res), self.start.clone(), visit);
+        doc.check_work()
     }
 
     /// Drop the operations that select a pattern nothing paints with any
@@ -144,7 +152,7 @@ impl Target {
         doc: &Document,
         text_gone: bool,
         unread: &mut shared::Unread,
-    ) {
+    ) -> Result<()> {
         // Names drawn by this stream, and by the forms it draws that have
         // no resources of their own and so use these (§7.8.3). A plain
         // list: there are few, and a set's hashing costs WASM size (D6).
@@ -207,7 +215,7 @@ impl Target {
                     blind.extend(entry.and_then(Object::as_ref_id));
                 }
             }
-        });
+        })?;
         for (_, g) in self.sub(doc, b"ExtGState").unwrap_or_default().iter() {
             let state = doc.resolve(g).ok().and_then(Object::as_dict);
             if let Some(Object::Array(font)) = state.and_then(|g| g.get(b"Font")) {
@@ -359,6 +367,7 @@ impl Target {
                 self.res.insert(Name::new(key), Object::Dict(d));
             }
         }
+        Ok(())
     }
 }
 
@@ -408,14 +417,18 @@ pub(crate) fn set_resources(
 /// Remove the text under `rects` (default user space) from `page`'s own
 /// content. Leaves the page untouched when nothing overlaps.
 pub fn redact_text(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<TextRedaction> {
+    doc.in_operation(|doc| redact_text_within(doc, page, rects))
+}
+
+fn redact_text_within(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<TextRedaction> {
     let mut t = Target::of_page(doc, page)?;
     let mut removed = Removed::new();
-    match text_pass(doc, &mut t, rects, &mut removed) {
+    match text_pass(doc, &mut t, rects, &mut removed)? {
         Some((ops, report)) => {
             t.ops = ops;
             // The fonts of text that is gone must go with it (D217).
             t.drop_unseen_patterns(doc, true);
-            t.prune_resources(doc, true, &mut removed.unread);
+            t.prune_resources(doc, true, &mut removed.unread)?;
             let used = shared::used(doc, page.id)?;
             doc.set_page_ops(page.id, &t.ops)?;
             set_resources(doc, page.id, t.res)?;
@@ -435,10 +448,10 @@ pub(crate) fn text_pass(
     t: &mut Target,
     rects: &[Rect],
     removed_content: &mut Removed,
-) -> Option<(Vec<Op>, TextRedaction)> {
+) -> Result<Option<(Vec<Op>, TextRedaction)>> {
     let mut report = TextRedaction::default();
     if rects.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut plans: HashMap<usize, Plan> = HashMap::new();
     // What each show of the stream's own content runs under, for merging
@@ -458,7 +471,9 @@ pub(crate) fn text_pass(
                 },
             );
         }
-        if v.glyphs.is_empty() {
+        // Each glyph is compared with each rectangle.
+        let compared = work::times(v.glyphs.len(), rects.len() as u64);
+        if v.glyphs.is_empty() || doc.spend(compared).is_err() {
             return;
         }
         let removed: HashSet<(usize, usize)> = v
@@ -488,9 +503,9 @@ pub(crate) fn text_pass(
                 removed,
             },
         );
-    });
+    })?;
     if plans.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let spans = removed_content.spans;
@@ -519,7 +534,7 @@ pub(crate) fn text_pass(
         }
     }
     let reads = forms_reading_font(doc, t);
-    Some((prune::prune(out, &reads), report))
+    Ok(Some((prune::prune(out, &reads), report)))
 }
 
 /// The names of the forms this stream draws that show text with the font

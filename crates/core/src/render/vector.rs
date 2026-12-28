@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use super::draw::DrawDevice;
+use super::draw::{DrawDevice, STROKE_POINT_BYTES};
 use super::path::{Seg, max_scale};
 use super::stroke::stroke;
 use super::{
@@ -111,8 +111,10 @@ pub(crate) trait Backend {
         paint: &Paint,
     ) -> Result<()>;
     /// Fill a glyph outline, which `m` maps to output space. The outline
-    /// is the font's shared copy, so a backend may write it once.
-    fn glyph(&mut self, st: &State, outline: &Rc<Path>, m: &Matrix, paint: &Paint) -> Result<()>;
+    /// is the font's shared copy, so a backend may write it once. Returns
+    /// the outline segments written out now (`Limits::max_work`).
+    fn glyph(&mut self, st: &State, outline: &Rc<Path>, m: &Matrix, paint: &Paint)
+    -> Result<usize>;
     /// Draw a raster whose pixels (x right, y down, one unit each) `m`
     /// maps to output space; a stencil is painted with `stencil`.
     fn image(
@@ -155,6 +157,8 @@ pub(crate) struct VectorDevice<B> {
     next_id: u64,
     soft: Option<Rc<Mask>>,
     max_bytes: usize,
+    /// Work done since the last [`Device::take_work`] (`Limits::max_work`).
+    work: u64,
     /// The first error from a call that can't return one.
     pub err: Option<Error>,
 }
@@ -188,6 +192,7 @@ impl<B: Backend> VectorDevice<B> {
             next_id,
             soft: None,
             max_bytes,
+            work: 0,
             err: None,
         }
     }
@@ -220,6 +225,12 @@ impl<B: Backend> VectorDevice<B> {
         !(x1 > x0 && y1 > y0)
     }
 
+    /// Count a path of `segs` segments written out.
+    fn add_path(&mut self, segs: usize) {
+        let w = (segs as u64).saturating_mul(100).saturating_add(200);
+        self.work = self.work.saturating_add(w);
+    }
+
     fn push_clip(&mut self, path: Path, rule: FillRule, b: [f64; 4]) {
         let [x0, y0, x1, y1] = self.bounds();
         let bounds = [x0.max(b[0]), y0.max(b[1]), x1.min(b[2]), y1.min(b[3])];
@@ -246,7 +257,9 @@ impl<B: Backend> VectorDevice<B> {
         }
         let base = concat(&self.to_disp, &[r, 0.0, 0.0, r, -px0, -py0]);
         let mut dev = DrawDevice::new(w as u32, h as u32, base, [0.0; 4], self.max_bytes)?;
-        f(&mut dev)?;
+        let r2 = f(&mut dev);
+        self.work = self.work.saturating_add(dev.take_work());
+        r2?;
         let data = std::mem::take(&mut dev.data);
         if data.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
             return Ok(());
@@ -301,6 +314,10 @@ fn path_bounds(path: &Path, m: &Matrix) -> [f64; 4] {
 }
 
 impl<B: Backend> Device for VectorDevice<B> {
+    fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
+
     fn fill_path(
         &mut self,
         path: &Path,
@@ -311,6 +328,7 @@ impl<B: Backend> Device for VectorDevice<B> {
         if path.is_empty() || self.hidden() {
             return Ok(());
         }
+        self.add_path(path.segs.len());
         let out = path.transform(&concat(ctm, &self.to_out));
         let (b, st) = self.split();
         b.fill(&st, &out, rule, paint)
@@ -326,6 +344,7 @@ impl<B: Backend> Device for VectorDevice<B> {
         if path.is_empty() || self.hidden() {
             return Ok(());
         }
+        self.add_path(path.segs.len().saturating_add(style.dash.len()));
         let m = concat(ctm, &self.to_out);
         let (b, st) = self.split();
         b.stroke(&st, path, &m, style, paint)
@@ -343,12 +362,17 @@ impl<B: Backend> Device for VectorDevice<B> {
         }
         let m = concat(&concat(gm, ctm), &self.to_out);
         let (b, st) = self.split();
-        b.glyph(&st, outline, &m, paint)
+        let written = b.glyph(&st, outline, &m, paint)?;
+        // Formatting an outline costs far more than using it again.
+        let w = (written as u64).saturating_mul(1_000).saturating_add(200);
+        self.work = self.work.saturating_add(w);
+        Ok(())
     }
 
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()> {
         let b = path_bounds(path, &concat(ctm, &self.to_disp));
         let out = path.transform(&concat(ctm, &self.to_out));
+        self.add_path(path.segs.len());
         self.push_clip(out, rule, b);
         Ok(())
     }
@@ -366,7 +390,17 @@ impl<B: Backend> Device for VectorDevice<B> {
         } else {
             0.1
         };
-        let polys = stroke(&path.flatten(tol), style, tol);
+        let max = self.max_bytes / STROKE_POINT_BYTES;
+        let polys = path.flatten_within(tol, max);
+        let Some(polys) = polys.and_then(|p| stroke(&p, style, tol, max)) else {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "a stroke needs more than the {}-byte render limit",
+                    self.max_bytes
+                ),
+            ));
+        };
         let mut outline = Path::default();
         for poly in &polys {
             let mut pts = poly.iter();
@@ -378,6 +412,7 @@ impl<B: Backend> Device for VectorDevice<B> {
                 outline.close();
             }
         }
+        self.add_path(outline.segs.len());
         let b = path_bounds(&outline, &concat(ctm, &self.to_disp));
         let out = outline.transform(&concat(ctm, &self.to_out));
         self.push_clip(out, FillRule::NonZero, b);
@@ -408,6 +443,11 @@ impl<B: Backend> Device for VectorDevice<B> {
         if self.hidden() || image.w == 0 || image.h == 0 {
             return Ok(());
         }
+        // Its samples are hashed, and written the first time.
+        let w = (image.data.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(500);
+        self.work = self.work.saturating_add(w);
         let m = self.image_matrix_of(image, ctm);
         let (b, st) = self.split();
         b.image(&st, image, &m, alpha, None)
@@ -417,6 +457,10 @@ impl<B: Backend> Device for VectorDevice<B> {
         if self.hidden() || mask.w == 0 || mask.h == 0 {
             return Ok(());
         }
+        let w = (mask.data.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(500);
+        self.work = self.work.saturating_add(w);
         let m = self.image_matrix_of(mask, ctm);
         let (b, st) = self.split();
         b.image(&st, mask, &m, paint.alpha, Some(paint))

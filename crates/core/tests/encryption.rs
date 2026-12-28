@@ -9,9 +9,10 @@
     clippy::arithmetic_side_effects
 )]
 
+use quire_pdf::xref::XrefEntry;
 use quire_pdf::{
-    Document, EncryptMethod, Encryption, ErrorKind, Object, OpenOptions, Permissions, SaveOptions,
-    WarningCode,
+    Dict, Document, EncryptMethod, Encryption, ErrorKind, Limits, Name, Object, OpenOptions,
+    Permissions, SaveOptions, Stream, StreamData, WarningCode,
 };
 
 fn corpus(name: &str) -> Vec<u8> {
@@ -409,4 +410,69 @@ fn incremental_save_cannot_encrypt() {
         })
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidArgument);
+}
+
+/// The object streams indexed after decryption share `max_total_decoded`,
+/// and one that fails to decode counts for the most it may have produced.
+#[test]
+fn encrypted_object_streams_of_a_rebuild_share_the_total_decode_limit() {
+    let mut doc = open("objstm.pdf", None).unwrap();
+    let zeros = Stream {
+        dict: Dict::new(),
+        data: StreamData::Owned {
+            bytes: vec![0; 100_000],
+            encoded: false,
+        },
+    };
+    let id = doc.add(Object::Stream(Box::new(zeros))).unwrap();
+    let mut catalog = doc.catalog().unwrap().clone();
+    catalog.insert(Name::from("X"), Object::Ref(id));
+    let root = doc.xref().root().unwrap();
+    doc.set(root, Object::Dict(catalog));
+    let saved = doc
+        .save(&SaveOptions {
+            compress: true,
+            encrypt: Some(encryption(EncryptMethod::Aes256, "", None)),
+            ..SaveOptions::default()
+        })
+        .unwrap();
+
+    // The big stream's ciphertext again, as an object stream ahead of the
+    // real one. The shifted offsets force a rebuild.
+    let back = reopen(&saved, None).unwrap();
+    let Object::Ref(big) = back.catalog().unwrap().get(b"X").unwrap() else {
+        panic!("/X");
+    };
+    let Some(XrefEntry::InUse { offset, .. }) = back.xref().get(big.num) else {
+        panic!("not a plain object");
+    };
+    let rest = &saved[offset..];
+    let find = |needle: &[u8]| rest.windows(needle.len()).position(|w| w == needle);
+    let start = find(b"stream").unwrap() + b"stream".len();
+    let start = start + rest[start..].iter().position(|&b| b == b'\n').unwrap() + 1;
+    let cipher = &rest[start..find(b"\nendstream").unwrap()];
+    let mut pdf = format!(
+        "%PDF-1.7\n999 0 obj<</Type/ObjStm/N 0/First 0/Filter/FlateDecode/Length {}>>stream\n",
+        cipher.len()
+    )
+    .into_bytes();
+    pdf.extend_from_slice(cipher);
+    pdf.extend_from_slice(b"\nendstream endobj\n");
+    pdf.extend_from_slice(&saved);
+
+    let open_with = |total| {
+        Document::open(
+            pdf.clone(),
+            OpenOptions {
+                limits: Limits {
+                    max_stream_decoded: 50_000,
+                    max_total_decoded: total,
+                    ..Limits::default()
+                },
+                ..OpenOptions::default()
+            },
+        )
+    };
+    assert!(open_with(200_000).is_ok());
+    assert!(open_with(50_000).is_err());
 }
