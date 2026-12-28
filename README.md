@@ -37,7 +37,7 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 | `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images; text shaping (`/shaping`); TrueType instructions for fonts such as DFKaiShu and MingLiU (`/instructions`); signature verification (`/signatures`); barcodes (`/barcodes`) | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
 | `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | npm | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
 | `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
-| Python (`import quire`) | Python 3.9+ | wheels on [GitHub releases](https://github.com/SahilFruitwala/quire/releases); not on PyPI | [README](python/README.md) |
+| Python (`import quire`) | Python 3.9+ | PyPI: [`quire-pdf-engine`](https://pypi.org/project/quire-pdf-engine/) | [README](python/README.md) |
 | `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
 | `quire` | The command line, on macOS, Linux and Windows | [download](crates/cli/README.md#install) | [README](crates/cli/README.md) |
 | `libquire` | C and anything with a C FFI | build from source | [README](crates/ffi/README.md) |
@@ -162,7 +162,7 @@ Build with `cargo build --release -p quire-ffi`, then link `target/release/libqu
 
 ## Python
 
-`python/` is the `quire` module (D149): Python over `libquire` through `ctypes`. Install a wheel, which has the library inside, or build the library and point `QUIRE_LIBRARY` at it (see [`python/README.md`](python/README.md)):
+`python/` is the `quire` module (D149): Python over `libquire` through `ctypes`. `pip install quire-pdf-engine` gets a wheel with the library inside. Or build the library and point `QUIRE_LIBRARY` at it (see [`python/README.md`](python/README.md)):
 
 ```python
 import quire  # QUIRE_LIBRARY=target/release/libquire.so
