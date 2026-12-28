@@ -7,14 +7,27 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "quire-pdf"
+name = "quire-pdf-engine"
 dynamic = ["version"]
-description = "The Quire PDF engine for Python"
+description = "Merge, split, edit, fill, redact, compress, render and extract text from PDFs"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "LicenseRef-Quire-Attribution"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
-classifiers = ["Private :: Do Not Upload"]
+keywords = ["pdf", "render", "extract", "merge", "redact"]
+classifiers = [
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/SahilFruitwala/quire"
+Documentation = "https://github.com/SahilFruitwala/quire/blob/master/python/README.md"
+Issues = "https://github.com/SahilFruitwala/quire/issues"
 
 [tool.setuptools]
 packages = ["quire"]

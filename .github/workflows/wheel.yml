@@ -2,8 +2,8 @@
 # Called by version.yml once per platform, after it has made the release. Each
 # wheel is tested from the installed package, except the macOS ones: those are
 # built on Linux, so that a release doesn't wait for a Mac (D304), and
-# wheel-macos-test.yml tests them once a week. Not
-# published to an index: the package is private ("Do Not Upload").
+# wheel-macos-test.yml tests them once a week. publish-pypi.yml puts the
+# wheels on PyPI (D299).
 name: Wheel
 
 on:
