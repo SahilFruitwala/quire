@@ -11,6 +11,7 @@ mod create;
 mod datamatrix;
 mod locate;
 mod read;
+mod rule_out;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

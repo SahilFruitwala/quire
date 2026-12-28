@@ -549,7 +549,7 @@ readBarcodes({ data: gray, width, height });                    // an image, one
 
 - A barcode is drawn as vector shapes, in black, with its quiet zone inside the rect and no background: put it on a light part of the page. 2D kinds stay square-moduled and centred; the others fill the rect.
 - The digits under an EAN or UPC code aren't drawn: add them with `Drawing.text`, from `code.text`, which has the check digit.
-- `readPageBarcodes` renders the page at 200 dpi. Raise `dpi` (up to 600) for very small codes, and pass `kinds` when you know what to expect: it is faster and can't mistake one kind for another. It takes a few hundred milliseconds a page.
+- `readPageBarcodes` renders the page at 200 dpi. Raise `dpi` (up to 600) for very small codes, and pass `kinds` when you know what to expect: it is faster and can't mistake one kind for another. Most pages take under 100 milliseconds, pages full of photos several hundred.
 - 2D codes at a slant, blurred photographs, and codes light on dark may be missed. `rect` is approximate.
 
 ### Redact
