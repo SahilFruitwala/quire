@@ -4275,7 +4275,7 @@ Decided 2026-12-27. Changes how D298 reads a page; its API, kinds and false-read
 - **What is left:** on real pages, mostly decoders run over logos, headings and photos.
 - *Not done:* a stricter test for what looks like code. It would save more time, at the risk of missing small or damaged codes.
 
-## D307 — Barcode decoders run only where their code can be
+## D308 — Barcode decoders run only where their code can be
 Decided 2026-12-28. Builds on D306.
 - **Problem:** on the first pages of 996 real documents, 92 % of the reading time still went on decoders that found nothing, on photos most of all: the linear ones took 43 % of the decoders' time, Data Matrix 20 %, PDF417 17 %.
 - **Linear:** a row is decoded only if it has 20 runs of dark and light, and 12 in succession are alike on a row 6 pixels above or below. A code counts only if a second line bears it out (D298), so real ones have both; text hardly ever does. The row loop is now Quire's own, in `rxing`'s order.
@@ -4305,7 +4305,7 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
 - **Kinds:** 13 made and read (QR, Data Matrix, Aztec, PDF417, Code 128, 93 and 39, Codabar, ITF, EAN-13 and 8, UPC-A and E); 5 only read (DataBar, DataBar Expanded, MaxiCode, Micro QR, rMQR), as rxing has no writer for them. Telepen, UPC/EAN extensions and DX film edge are left out. Telepen's writer is all that uses `regex`: calling the other writers by name, not `MultiFormatWriter`, halves the WASM.
 - **Panics (D14):** text is checked before it reaches a writer, and each call is under `catch_unwind`, which does nothing on wasm. rxing's Data Matrix writer panics on text over the largest symbol's capacity, so its encoder, error correction and placement are called one by one (`datamatrix.rs`). The `barcode` fuzz target makes, damages and reads codes.
 - **Drawing:** vector rectangles, in black, with runs of modules joined. No background, and no digits under EAN and UPC codes.
-- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 and D307 change what is decoded.) All codes on a page are returned.
+- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 and D308 change what is decoded.) All codes on a page are returned.
 - **False readings:** letters and 2D codes can read as a short linear code on one scan line. A linear code counts only if a strip 6 to 14 pixels above or below reads the same.
 - **chrono:** rxing stamps results with the time, and needs chrono for that alone. chrono is unmaintained (RUSTSEC-2026-0543) and its clock panics on wasm without JavaScript glue, so `vendor/chrono` is a stub whose time is 0. Rust users who take Quire as a git dependency get the real one, since patches don't reach them.
 - **Size:** the WASM core is unchanged. The new file is about 1.34 MB (450 KB in brotli), with its own limit of 1,450,000 bytes. It is built as the core is, at `opt-level = 2`: "s" is 45 KB smaller in brotli and reads 1.7 times slower.
