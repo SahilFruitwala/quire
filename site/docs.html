@@ -88,7 +88,7 @@
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-fonts-cjk</code></th><td>The same for Chinese, Japanese and Korean</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk">npm</a></td></tr>
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-cmaps</code></th><td>Extracting text from CJK fonts without a Unicode map</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-cmaps">npm</a></td></tr>
 <tr><th scope="row">Command line</th><td>The <a href="#cli"><code>quire</code> command</a> on macOS, Linux and Windows</td><td><a href="https://github.com/SahilFruitwala/quire/releases">GitHub releases</a></td></tr>
-<tr><th scope="row">Python</th><td>Python 3.9+</td><td><a href="https://github.com/SahilFruitwala/quire/releases">GitHub releases</a>. Not on PyPI</td></tr>
+<tr><th scope="row">Python</th><td>Python 3.9+</td><td><a href="https://pypi.org/project/quire-pdf-engine/">PyPI</a>, as <code>quire-pdf-engine</code></td></tr>
 <tr><th scope="row">Rust crate</th><td>Rust</td><td>Git dependency. Not on crates.io</td></tr>
 <tr><th scope="row">C library</th><td>C and any C FFI</td><td>Build from source</td></tr>
 </tbody></table>
@@ -282,8 +282,7 @@ quire search in.pdf <span class="s">"Ada"</span> --json</pre><p>Pages count from
 </section>
 <section class="doc" id="python">
 <h2>Python</h2>
-<p>The module is <code>quire</code>. It is not on PyPI (<code>quire</code> there is an unrelated project). Download a wheel from <a href="https://github.com/SahilFruitwala/quire/releases">releases</a> or build one with Rust installed:</p><pre tabindex="0">scripts/build-wheel.sh
-pip install dist/quire_pdf-*.whl</pre><p>Pages count from 1.</p><pre tabindex="0"><span class="k">import</span> quire
+<p>The package on <a href="https://pypi.org/project/quire-pdf-engine/">PyPI</a> is <code>quire-pdf-engine</code>, and the module is <code>quire</code>. (<code>quire</code> on PyPI is an unrelated project.) New versions arrive about once a week; <a href="https://github.com/SahilFruitwala/quire/releases">GitHub releases</a> have the wheels of every version.</p><pre tabindex="0">pip install quire-pdf-engine</pre><p>Pages count from 1.</p><pre tabindex="0"><span class="k">import</span> quire
 
 <span class="k">with</span> quire.open(<span class="s">"in.pdf"</span>) <span class="k">as</span> doc:
     doc.rotate([1], 90)

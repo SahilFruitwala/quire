@@ -35,7 +35,7 @@ This Quire is not the Quire project-management app (quire.io), not the JSON-to-P
 - [@sahil_fruitwala/quire-pdf-fonts-cjk](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk): CJK substitutes
 - [@sahil_fruitwala/quire-pdf-cmaps](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-cmaps): CJK text extraction without a Unicode map
 - Command line: `quire`, for macOS, Linux and Windows, downloads on GitHub releases ([how to use](https://quire.simplystupidapps.com/docs.html#cli))
-- Python: `import quire`, wheels on GitHub releases, not on PyPI
+- Python: `pip install quire-pdf-engine`, then `import quire`
 - Rust crate `quire-pdf`: git dependency, not on crates.io
 - C: `libquire`, build from source
 
