@@ -640,8 +640,15 @@ impl Backend for PdfOut {
         self.end()
     }
 
-    fn glyph(&mut self, st: &State, outline: &Rc<Path>, m: &Matrix, paint: &Paint) -> Result<()> {
+    fn glyph(
+        &mut self,
+        st: &State,
+        outline: &Rc<Path>,
+        m: &Matrix,
+        paint: &Paint,
+    ) -> Result<usize> {
         let key = Rc::as_ptr(outline);
+        let mut written = 0;
         let n = match self.glyphs.get(&key) {
             Some((n, _)) => n.clone(),
             None => {
@@ -657,7 +664,7 @@ impl Backend for PdfOut {
                     }
                 }
                 if b[0] > b[2] {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let dp = glyph_decimals(outline);
                 let mut content = String::new();
@@ -680,6 +687,7 @@ impl Backend for PdfOut {
                 let id = self.add_stream(d, deflate_zlib(content.as_bytes()))?;
                 let n = self.xobject("G", id);
                 self.glyphs.insert(key, (n.clone(), Rc::clone(outline)));
+                written = outline.segs.len();
                 n
             }
         };
@@ -688,7 +696,8 @@ impl Backend for PdfOut {
         colour_op(&mut o.buf, paint.colour, false);
         cm(&mut o.buf, m);
         let _ = writeln!(o.buf, "/{n} Do");
-        self.end()
+        self.end()?;
+        Ok(written)
     }
 
     fn image(
@@ -800,6 +809,8 @@ impl Document {
         let mut leaves = Vec::with_capacity(pages.len());
         let mut next_id = 1;
         for &i in pages {
+            // Each page is an operation of its own for `Limits::max_work`.
+            self.reset_work();
             let (page, to_disp, (pw, ph)) = super::vector_page(self, i, opts)?;
             let mut dev = VectorDevice::new(
                 w,

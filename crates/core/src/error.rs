@@ -18,6 +18,7 @@ pub enum LimitKind {
     NestingDepth,
     ResolveDepth,
     XrefSections,
+    Work,
 }
 
 /// Broad category of an [`Error`].

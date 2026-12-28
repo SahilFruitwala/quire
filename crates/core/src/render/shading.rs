@@ -77,6 +77,17 @@ pub(crate) struct Shading {
     pub t_range: (f64, f64),
 }
 
+impl Shading {
+    /// About what reading this shading cost, in `Limits::max_work` units.
+    pub(crate) fn parse_cost(&self) -> u64 {
+        match &self.kind {
+            Kind::Triangles(t) => (t.len() as u64).saturating_mul(150),
+            Kind::Patches(p) => (p.len() as u64).saturating_mul(600),
+            _ => 0,
+        }
+    }
+}
+
 fn nums(doc: &Document, o: Option<&Object>) -> Option<Vec<f64>> {
     match doc.resolve(o?).ok()? {
         Object::Array(a) => Some(

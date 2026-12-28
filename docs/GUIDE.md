@@ -564,7 +564,7 @@ await writeFile("redacted.pdf", pdf.save({ compress: true }));
 
 Rects are displayed-page coordinates (top-left origin). Images that can't be decoded are removed whole. In WebAssembly, JBIG2 and JPEG 2000 images can be decoded only if the codecs module was registered before the document was opened or created (see "Render"); then only the pixels under the rects are painted.
 
-Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file.
+Copies of the removed content go too: the `/ActualText`, `/Alt` and expansion text of marked content that held it, those and the title of the structure elements it belongs to in a tagged PDF (other elements keep theirs), and the page's thumbnail. Save with a full save (not `incremental`) so removed content does not remain in the file. If `redact` throws, for instance with `limit:work`, the page may be partly redacted: don't save the document.
 
 ### Undo and redo
 
@@ -1192,7 +1192,7 @@ Failures throw `QuireError` with a stable `code`, and where known `objId` and `o
 | `unsupported` | Valid but not supported (e.g. incremental save of an encrypted file) |
 | `encrypted`, `password` | Unsupported security handler; wrong or missing password |
 | `invalid-argument` | Bad input from your code (page out of range, unknown field, …) |
-| `limit:*` | A resource limit was hit (`file-size`, `objects`, `decoded-per-stream`, `decoded-per-document`, `nesting-depth`, `ref-chain-depth`, `xref-sections`) |
+| `limit:*` | A resource limit was hit (`file-size`, `objects`, `decoded-per-stream`, `decoded-per-document`, `nesting-depth`, `ref-chain-depth`, `xref-sections`, `work`) |
 | `freed`, `not-initialized` | Use after `free()`; browser used before `init()` |
 | `download` | `PdfDownload` could not get the bytes: a network error (in `cause`), an HTTP status, or a file that changed |
 | `internal` | A bug. Please report it |

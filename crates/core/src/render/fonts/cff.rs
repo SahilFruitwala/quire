@@ -361,8 +361,8 @@ impl Cff {
     }
 
     /// Glyph `gid` as a path in 1000-unit glyph space.
-    pub(crate) fn outline(&self, gid: u16) -> Option<Path> {
-        self.outline_and_advance(gid).map(|(p, _)| p)
+    pub(crate) fn outline(&self, gid: u16, cost: &mut u64) -> Option<Path> {
+        self.outline_and_advance(gid, cost).map(|(p, _)| p)
     }
 
     /// Name-keyed glyphs: (name, glyph index).
@@ -371,13 +371,21 @@ impl Cff {
     }
 
     /// Glyph `gid` as a path and its advance width (the charstring's
-    /// width, else `defaultWidthX`), both in 1000-unit glyph space.
-    pub(crate) fn outline_and_advance(&self, gid: u16) -> Option<(Path, Option<f64>)> {
+    /// width, else `defaultWidthX`), both in 1000-unit glyph space. Adds
+    /// what it took to `cost` (`Limits::max_work`), whether or not it
+    /// failed.
+    pub(crate) fn outline_and_advance(
+        &self,
+        gid: u16,
+        cost: &mut u64,
+    ) -> Option<(Path, Option<f64>)> {
         let fd = self.fd(gid);
         let m = self.matrices.get(fd).or(self.matrices.first())?;
         let mut path = Path::default();
         let mut run = Run::new(self, fd);
-        run.glyph(gid, 0)?;
+        let done = run.glyph(gid, 0);
+        *cost = cost.saturating_add((run.ops as u64).saturating_mul(10));
+        done?;
         run.close();
         let advance = self.privates.get(fd).map(|p| {
             let w = run
@@ -1079,7 +1087,7 @@ mod tests {
             names: HashMap::new(),
             cids: HashMap::new(),
         };
-        let p = cff.outline(0).unwrap();
+        let p = cff.outline(0, &mut 0).unwrap();
         let polys = p.flatten(0.1);
         assert_eq!(polys.len(), 1);
         assert_eq!(
@@ -1123,7 +1131,7 @@ mod tests {
                 names: HashMap::from([("A".to_owned(), 0), ("acute".to_owned(), 1)]),
                 cids: HashMap::new(),
             };
-            cff.outline(gid)
+            cff.outline(gid, &mut 0)
         };
         assert_eq!(draw(line.clone(), 2).unwrap().flatten(0.1).len(), 2);
         // Its own base and accent: cheap, it draws; long, it doesn't.

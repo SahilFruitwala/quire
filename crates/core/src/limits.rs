@@ -10,6 +10,9 @@ pub struct Limits {
     /// image work), a render or a text extraction. Each starts with the
     /// whole budget (D140).
     pub max_total_decoded: u64,
+    /// Work done by one operation, in units of about a nanosecond of native
+    /// time; a render adds `WORK_PER_PIXEL` (500) for each output pixel.
+    pub max_work: u64,
     /// Maximum nesting of arrays and dictionaries.
     pub max_nesting_depth: u32,
     /// Maximum chain of references followed while resolving.
@@ -28,6 +31,7 @@ impl Default for Limits {
             max_objects: 5_000_000,
             max_stream_decoded: 256 * MIB,
             max_total_decoded: 1024 * MIB,
+            max_work: 8_000_000_000,
             max_nesting_depth: 256,
             max_resolve_depth: 64,
             max_xref_sections: 1024,

@@ -96,6 +96,7 @@ impl QuireOpenOptions {
             max_objects: self.max_objects,
             max_stream_decoded: self.max_decoded_per_stream,
             max_total_decoded: self.max_decoded_per_document,
+            max_work: Limits::default().max_work,
             max_nesting_depth: self.max_nesting_depth,
             max_resolve_depth: self.max_ref_chain_depth,
             max_xref_sections: self.max_xref_sections,

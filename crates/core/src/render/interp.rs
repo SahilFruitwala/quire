@@ -34,11 +34,14 @@ use super::raster::IRect;
 use super::shading::Shading;
 use super::stroke::{Cap, Join, StrokeStyle};
 use super::{Blend, Device, Mask, Paint, Raster};
-use crate::content::{InlineImage, MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse};
+use crate::content::{
+    InlineImage, MAX_FORM_DEPTH, Matrix, Op, concat, matrix_of, number, parse_charged,
+};
 use crate::document::Document;
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dict, Name, ObjId, Object, Stream};
 use crate::pagetree::Page;
+use crate::work;
 
 /// Saved graphics states beyond this are not kept (their `Q` is ignored).
 const MAX_STATE_DEPTH: usize = 256;
@@ -290,10 +293,17 @@ impl Transfer {
 #[derive(Default)]
 struct Shape {
     path: Path,
+    work: u64,
 }
 
 impl Device for Shape {
+    fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
     fn fill_path(&mut self, path: &Path, _: FillRule, ctm: &Matrix, _: &Paint) -> Result<()> {
+        self.work = self
+            .work
+            .saturating_add((path.segs.len() as u64).saturating_mul(40));
         self.path.segs.extend(path.transform(ctm).segs);
         Ok(())
     }
@@ -408,7 +418,7 @@ pub(crate) fn run_page(
     codecs: &crate::codecs::Codecs,
     layers: &[(ObjId, bool)],
 ) -> Result<()> {
-    let ops = page_ops(doc, page);
+    let ops = page_ops(doc, page)?;
     let res = dict_of(doc, page.dict.get(b"Resources"));
     let mut it = Interp {
         doc,
@@ -444,7 +454,11 @@ pub(crate) fn run_page(
         r = it.annotations(page);
     }
     *fonts = std::mem::take(&mut it.fonts);
-    r
+    r?;
+    // What a soft mask or the page group drew, and any error swallowed on
+    // the way.
+    doc.spend(dev.take_work())?;
+    doc.check_work()
 }
 
 /// What draws an annotation's appearance: the stream, the resources it
@@ -560,16 +574,19 @@ fn blend_of(doc: &Document, ext: &Dict) -> Option<Blend> {
 /// over white, so blending over the paper equals isolating and then
 /// papering. It is by far the most common mode, and those pages keep their
 /// speed and bytes.
-pub(crate) fn blends_with_paper(doc: &Document, page: &Page, white: bool) -> bool {
+pub(crate) fn blends_with_paper(doc: &Document, page: &Page, white: bool) -> Result<bool> {
     let res = dict_of(doc, page.dict.get(b"Resources"));
-    ops_blend(
+    let blends = ops_blend(
         doc,
-        &page_ops(doc, page),
+        &page_ops(doc, page)?,
         res,
         white,
         &mut HashSet::new(),
         0,
-    )
+    );
+    // It stops looking once over the work limit.
+    doc.check_work()?;
+    Ok(blends)
 }
 
 /// [`blends_with_paper`] over one content stream and the forms it draws,
@@ -627,40 +644,45 @@ fn ops_blend(
         }
         let res = dict_of(doc, s.dict.get(b"Resources")).or(res);
         stream_ops(doc, id, s)
+            .ok()
+            .flatten()
             .is_some_and(|ops| ops_blend(doc, &ops, res, white, seen, depth.saturating_add(1)))
     })
 }
 
 /// The page's content, parsed, from the document's cache when it's there
 /// (plan 3.4b).
-fn page_ops(doc: &Document, page: &Page) -> Arc<Vec<Op>> {
+fn page_ops(doc: &Document, page: &Page) -> Result<Arc<Vec<Op>>> {
     let contents = page.dict.get(b"Contents");
     if let Some(ops) = doc.contents.borrow().page(page.id, contents) {
-        return ops;
+        return Ok(ops);
     }
-    let ops = Arc::new(parse(&page_content(doc, page)));
+    let ops = Arc::new(parse_charged(doc, &page_content(doc, page)?)?);
     doc.contents
         .borrow_mut()
         .insert_page(page.id, contents, &ops);
-    ops
+    Ok(ops)
 }
 
 /// Stream `s`, object `id` when it's indirect, parsed, from the document's
 /// cache when it's there (plan 3.4b). `None` when it can't be decoded.
-fn stream_ops(doc: &Document, id: Option<ObjId>, s: &Stream) -> Option<Arc<Vec<Op>>> {
+fn stream_ops(doc: &Document, id: Option<ObjId>, s: &Stream) -> Result<Option<Arc<Vec<Op>>>> {
     if let Some(ops) = id.and_then(|id| doc.contents.borrow().stream(id)) {
-        return Some(ops);
+        return Ok(Some(ops));
     }
-    let ops = Arc::new(parse(&doc.decoded(s).ok()?));
+    let Ok(bytes) = doc.decoded(s) else {
+        return Ok(None);
+    };
+    let ops = Arc::new(parse_charged(doc, &bytes)?);
     if let Some(id) = id {
         doc.contents.borrow_mut().insert_stream(id, &ops);
     }
-    Some(ops)
+    Ok(Some(ops))
 }
 
 /// The page's content streams, decoded and joined, up to the first one
 /// that can't be decoded.
-fn page_content(doc: &Document, page: &Page) -> Vec<u8> {
+fn page_content(doc: &Document, page: &Page) -> Result<Vec<u8>> {
     let streams: Vec<Object> = match page.dict.get(b"Contents").map(|c| doc.resolve(c)) {
         Some(Ok(Object::Array(a))) => a.clone(),
         Some(Ok(o @ Object::Stream(_))) => vec![o.clone()],
@@ -673,13 +695,18 @@ fn page_content(doc: &Document, page: &Page) -> Vec<u8> {
         };
         match doc.decoded(st) {
             Ok(bytes) => {
+                // One stream listed many times joins into gigabytes: stop
+                // as soon as parsing it would be over.
+                if crate::work::parsing(out.len().saturating_add(bytes.len())) > doc.work_left() {
+                    doc.spend(u64::MAX)?;
+                }
                 out.extend_from_slice(&bytes);
                 out.push(b'\n');
             }
             Err(_) => break,
         }
     }
-    out
+    Ok(out)
 }
 
 fn dict_of<'a>(doc: &'a Document, o: Option<&'a Object>) -> Option<&'a Dict> {
@@ -784,6 +811,12 @@ struct Interp<'a> {
 }
 
 impl Interp<'_> {
+    /// Count `units` and the device's drawing against the document's work
+    /// limit (`Limits::max_work`).
+    fn charge(&mut self, units: u64) -> Result<()> {
+        self.doc.spend(units.saturating_add(self.dev.take_work()))
+    }
+
     fn run(&mut self, ops: &[Op], res: Option<&Dict>, start: GState, depth: usize) -> Result<()> {
         let entry_soft = start.soft.clone();
         // Marked content doesn't span content streams.
@@ -874,6 +907,10 @@ impl Interp<'_> {
                 b"sh" | b"Tj" | b"TJ" | b"'" | b"\"" | b"BI" => true,
                 _ => false,
             };
+            if paints {
+                // A tint transform runs for every paint.
+                self.charge(gs.fill_cs.cost().saturating_add(gs.stroke_cs.cost()))?;
+            }
             let blend = gs.blend;
             // In a knockout group every object is its own element, drawn
             // at opacity 1 so that its layer's alpha is its shape, then
@@ -915,6 +952,8 @@ impl Interp<'_> {
                 }
             }
             r?;
+            let dash = gs.style.dash.len() as u64;
+            self.charge(work::OP.saturating_add(dash))?;
         }
         Ok(())
     }
@@ -1460,7 +1499,27 @@ impl Interp<'_> {
                 self.ensure_soft(need);
             }
         }
+        let glyph_cost = work::GLYPH
+            .saturating_add(if stroke {
+                text_style.dash.len() as u64
+            } else {
+                0
+            })
+            .saturating_add(if fill { gs.fill_cs.cost() } else { 0 })
+            .saturating_add(if stroke { gs.stroke_cs.cost() } else { 0 });
         for g in geom.glyphs(bytes) {
+            self.charge(glyph_cost)?;
+            // Outlines gathered for a pattern or a clip are held until
+            // the string, or the text object, ends.
+            if pat_path.segs.len().max(text.clip.segs.len()) > self.dev.spare_bytes() / 128 {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    format!(
+                        "text outlines need more than the {}-byte render limit",
+                        self.dev.spare_bytes()
+                    ),
+                ));
+            }
             if draw {
                 let gm = glyph_matrix(g.origin, &text.tm);
                 if let Some(t3) = &font.type3 {
@@ -1530,11 +1589,18 @@ impl Interp<'_> {
             p.rect(x0, y0, x1 - x0, y1 - y0);
             self.dev.clip_path(&p, FillRule::NonZero, ctm)?;
             self.ensure_soft(None);
-            let r = self.dev.fill_shading(sh, ctm, alpha);
+            let r = self.fill_shading(sh, ctm, alpha);
             self.dev.pop_clip();
             return r;
         }
         self.ensure_soft(None);
+        self.fill_shading(sh, ctm, alpha)
+    }
+
+    fn fill_shading(&mut self, sh: &Shading, ctm: &Matrix, alpha: f64) -> Result<()> {
+        // Its mesh, read again at every use.
+        self.charge(sh.parse_cost())?;
+        self.dev.work_room(self.doc.work_left());
         self.dev.fill_shading(sh, ctm, alpha)
     }
 
@@ -1684,7 +1750,7 @@ impl Interp<'_> {
         let Ok(bytes) = doc.decoded(st) else {
             return Ok(());
         };
-        let ops = parse(&bytes);
+        let ops = parse_charged(doc, &bytes)?;
         let res_owned = dict_of(doc, st.dict.get(b"Resources")).cloned();
         let res = res_owned.as_ref();
         let start = |ctm: Matrix| {
@@ -1743,6 +1809,7 @@ impl Interp<'_> {
                     let mut g = start(ctm);
                     it.dev.clip_path(&cell_clip, FillRule::NonZero, &ctm)?;
                     g.clips = 1;
+                    it.charge(work::FORM)?;
                     it.run(&ops, res, g, depth.saturating_add(1))?;
                     i += 1.0;
                 }
@@ -1817,6 +1884,7 @@ impl Interp<'_> {
             self.fonts = std::mem::take(&mut sub.fonts);
             r?;
         }
+        self.doc.spend(tile.take_work())?;
         let raster = Raster {
             w: twu as usize,
             h: thu as usize,
@@ -1861,9 +1929,10 @@ impl Interp<'_> {
         let Ok(Object::Stream(s)) = doc.resolve(&proc_obj) else {
             return Ok(());
         };
-        let Some(ops) = stream_ops(doc, id, s) else {
+        let Some(ops) = stream_ops(doc, id, s)? else {
             return Ok(());
         };
+        self.charge(work::FORM)?;
         let mut inner = gs.clone();
         inner.ctm = concat(gm, &gs.ctm);
         inner.base = inner.ctm;
@@ -2295,6 +2364,7 @@ impl Interp<'_> {
                     self.fonts = std::mem::take(&mut it.fonts);
                     r.ok()?;
                 }
+                self.doc.spend(sub.take_work()).ok()?;
                 let mut data = Vec::new();
                 data.try_reserve_exact(sub.data.len() / 4).ok()?;
                 // A mask is mostly runs of one pixel: its level is worked
@@ -2323,6 +2393,9 @@ impl Interp<'_> {
                 l
             }
         };
+        self.doc
+            .spend((levels.data.len() as u64).saturating_mul(4))
+            .ok()?;
         let mut data = Vec::new();
         data.try_reserve_exact(levels.data.len()).ok()?;
         match &tr {
@@ -2546,9 +2619,10 @@ impl Interp<'_> {
         if subtype.is_some_and(|t| t != b"Form") {
             return Ok(());
         }
-        let Some(ops) = stream_ops(doc, id, s) else {
+        let Some(ops) = stream_ops(doc, id, s)? else {
             return Ok(());
         };
+        self.charge(work::FORM)?;
         let matrix = matrix_of(s.dict.get(b"Matrix").and_then(|o| doc.resolve(o).ok()));
         let mut inner = gs.clone();
         inner.ctm = concat(&matrix, &gs.ctm);

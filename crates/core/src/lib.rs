@@ -82,6 +82,7 @@ pub mod vectors;
 #[cfg(feature = "signatures")]
 pub mod verify;
 pub mod wire;
+mod work;
 pub mod writer;
 pub mod xref;
 

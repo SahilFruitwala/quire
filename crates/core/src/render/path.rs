@@ -81,6 +81,12 @@ impl Path {
     /// about `tol` from the curve. A segment before any `m` starts a
     /// subpath at its own point, as viewers do.
     pub fn flatten(&self, tol: f64) -> Vec<Poly> {
+        self.flatten_within(tol, usize::MAX).unwrap_or_default()
+    }
+
+    /// [`Path::flatten`], `None` once the polylines would hold more than
+    /// about `max` points.
+    pub fn flatten_within(&self, tol: f64, max: usize) -> Option<Vec<Poly>> {
         let tol = if tol.is_finite() && tol > 1e-6 {
             tol
         } else {
@@ -89,15 +95,21 @@ impl Path {
         let mut out: Vec<Poly> = Vec::new();
         let mut cur = Poly::default();
         let mut start: Option<P> = None;
-        let finish = |out: &mut Vec<Poly>, cur: &mut Poly| {
+        // Points in `out`.
+        let mut points = 0usize;
+        let finish = |out: &mut Vec<Poly>, cur: &mut Poly, points: &mut usize| {
             if !cur.points.is_empty() {
+                *points = points.saturating_add(cur.points.len());
                 out.push(std::mem::take(cur));
             }
         };
         for s in &self.segs {
+            if points.saturating_add(cur.points.len()) > max {
+                return None;
+            }
             match *s {
                 Seg::Move(p) => {
-                    finish(&mut out, &mut cur);
+                    finish(&mut out, &mut cur, &mut points);
                     cur.points.push(p);
                     start = Some(p);
                 }
@@ -122,15 +134,15 @@ impl Path {
                     if !cur.points.is_empty() {
                         cur.closed = true;
                         let first = cur.points.first().copied();
-                        finish(&mut out, &mut cur);
+                        finish(&mut out, &mut cur, &mut points);
                         // A segment after `h` starts at the subpath's start.
                         start = first.or(start);
                     }
                 }
             }
         }
-        finish(&mut out, &mut cur);
-        out
+        finish(&mut out, &mut cur, &mut points);
+        (points <= max).then_some(out)
     }
 }
 

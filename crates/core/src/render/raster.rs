@@ -190,7 +190,7 @@ fn add(row: &mut [f64], i: f64, v: f64) {
 
 /// Accumulate the part of `e` inside rows `[top, top + rows)` into `acc`
 /// (`rows` rows of `stride` cells), noting in `spans` each row's columns
-/// it touched (half-open).
+/// it touched (half-open). Returns its work (the rows and columns crossed).
 fn accumulate(
     acc: &mut [f64],
     spans: &mut [Vec<u64>],
@@ -198,12 +198,12 @@ fn accumulate(
     top: f64,
     rows: usize,
     e: &Edge,
-) {
+) -> u64 {
     let bottom = top + rows as f64;
     let ys = e.y0.max(top);
     let ye = e.y1.min(bottom);
     if ys >= ye {
-        return;
+        return 0;
     }
     let dxdy = (e.x1 - e.x0) / (e.y1 - e.y0);
     let mut x = e.x0 + (ys - e.y0) * dxdy;
@@ -257,6 +257,7 @@ fn accumulate(
         x = xn;
         y = next;
     }
+    ((ye - ys) * (8.0 + dxdy.abs())) as u64
 }
 
 /// Zero runs at least this long split a row into separate `emit` calls.
@@ -348,11 +349,17 @@ thread_local! {
 
 /// Scan-convert closed polygons (device pixels, y down) inside `area`.
 /// `emit(y, x0, coverage)` is called for each row with any coverage;
-/// `coverage[i]` is the pixel at `x0 + i`, 0–255.
-pub fn fill(polys: &[Vec<P>], rule: FillRule, area: IRect, emit: &mut dyn FnMut(i32, i32, &[u8])) {
+/// `coverage[i]` is the pixel at `x0 + i`, 0–255. Returns the work done,
+/// without the emitted pixels' painting (`Limits::max_work`).
+pub fn fill(
+    polys: &[Vec<P>],
+    rule: FillRule,
+    area: IRect,
+    emit: &mut dyn FnMut(i32, i32, &[u8]),
+) -> u64 {
     fill_window(polys, rule, area, area, &mut |y, x0, cov, _| {
         emit(y, x0, cov)
-    });
+    })
 }
 
 /// `fill_window`'s output: row, start of the piece in the window, its
@@ -371,18 +378,19 @@ pub fn fill_window(
     area: IRect,
     window: IRect,
     emit: &mut WindowEmit<'_>,
-) {
+) -> u64 {
     // A fill from inside `emit` (none today) gets buffers of its own.
     let reused = SCRATCH.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else {
-            return false;
+            return None;
         };
-        fill_with(&mut s, polys, rule, area, window, emit);
+        let work = fill_with(&mut s, polys, rule, area, window, emit);
         s.trim();
-        true
+        Some(work)
     });
-    if !reused {
-        fill_with(&mut Scratch::default(), polys, rule, area, window, emit);
+    match reused {
+        Some(work) => work,
+        None => fill_with(&mut Scratch::default(), polys, rule, area, window, emit),
     }
 }
 
@@ -393,10 +401,13 @@ fn fill_with(
     area: IRect,
     window: IRect,
     emit: &mut WindowEmit<'_>,
-) {
+) -> u64 {
+    // Finding the bounds and the edges.
+    let points = polys.iter().map(Vec::len).sum::<usize>();
+    let mut work = (points as u64).saturating_mul(30);
     let b = bounds(polys, area);
     if b.is_empty() || b.intersect(&window).is_empty() {
-        return;
+        return work;
     }
     let mut cut = |y: i32, x0: i32, cov: &[u8]| {
         if y < window.y0 || y >= window.y1 {
@@ -441,7 +452,7 @@ fn fill_with(
         }
     }
     if edges.is_empty() {
-        return;
+        return work;
     }
     edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
 
@@ -492,7 +503,7 @@ fn fill_with(
             } else {
                 &mut *no_spans
             };
-            accumulate(acc, sp, stride, t, rows, e);
+            work = work.saturating_add(accumulate(acc, sp, stride, t, rows, e));
         }
         for (r, sp) in spans.iter_mut().enumerate().take(rows) {
             let start = r.saturating_mul(stride);
@@ -507,6 +518,7 @@ fn fill_with(
             let mut sum = 0.0f64;
             if !sparse || sp.len() > MAX_SPANS {
                 // Many edges in this row: visit every cell, as before.
+                work = work.saturating_add(w as u64);
                 let any = dense_row(rule, row, cov);
                 row.fill(0.0);
                 sp.clear();
@@ -518,6 +530,7 @@ fn fill_with(
                 }
                 continue;
             }
+            work = work.saturating_add((sp.len() as u64).saturating_mul(16));
             // Insertion sort: a row usually holds a handful of spans, and
             // a general sort here added ~5 KB of WASM.
             for k in 1..sp.len() {
@@ -578,6 +591,7 @@ fn fill_with(
                         run.fill(v);
                     }
                 }
+                work = work.saturating_add(hi.saturating_sub(lo) as u64);
                 for x in lo..hi {
                     if let Some(a) = row.get_mut(x) {
                         sum += *a;
@@ -608,6 +622,7 @@ fn fill_with(
         }
         top = top.saturating_add(rows);
     }
+    work
 }
 
 #[cfg(test)]

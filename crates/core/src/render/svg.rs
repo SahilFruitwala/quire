@@ -502,8 +502,15 @@ impl Backend for Svg {
         self.check()
     }
 
-    fn glyph(&mut self, st: &State, outline: &Rc<Path>, m: &Matrix, paint: &Paint) -> Result<()> {
+    fn glyph(
+        &mut self,
+        st: &State,
+        outline: &Rc<Path>,
+        m: &Matrix,
+        paint: &Paint,
+    ) -> Result<usize> {
         let key = Rc::as_ptr(outline);
+        let mut written = 0;
         let id = match self.glyphs.get(&key) {
             Some((id, _)) => *id,
             None => {
@@ -512,6 +519,7 @@ impl Backend for Svg {
                 path_data(&mut self.defs, outline, glyph_decimals(outline));
                 self.defs.push_str("\"/>");
                 self.glyphs.insert(key, (id, Rc::clone(outline)));
+                written = outline.segs.len();
                 id
             }
         };
@@ -523,7 +531,8 @@ impl Backend for Svg {
         out.push('"');
         opacity(out, "fill-opacity", paint.alpha);
         out.push_str("/>");
-        self.check()
+        self.check()?;
+        Ok(written)
     }
 
     fn image(

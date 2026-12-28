@@ -97,7 +97,7 @@ fn redact_stream(
     let mut changed = false;
     let glyphs_before = rep.text.glyphs;
     let spans_before = removed.spans;
-    if let Some((ops, r)) = text_pass(doc, t, rects, removed) {
+    if let Some((ops, r)) = text_pass(doc, t, rects, removed)? {
         t.ops = ops;
         rep.add_text(r);
         changed = true;
@@ -107,7 +107,7 @@ fn redact_stream(
         rep.add_images(r);
         changed = true;
     }
-    let r = line_art_pass(doc, t, rects, removed);
+    let r = line_art_pass(doc, t, rects, removed)?;
     if r != LineArtRedaction::default() {
         rep.add_line_art(r);
         changed = true;
@@ -118,7 +118,10 @@ fn redact_stream(
     let xobjects = t.sub(doc, b"XObject");
     let mut forms: Vec<(usize, ObjId, GraphicsState)> = Vec::new();
     t.walk(doc, &mut |v| {
-        if v.location.form.is_some() || v.op.operator() != b"Do" {
+        if v.location.form.is_some()
+            || v.op.operator() != b"Do"
+            || doc.spend(rects.len() as u64).is_err()
+        {
             return;
         }
         let Some(Object::Name(n)) = v.op.operands().first() else {
@@ -150,7 +153,7 @@ fn redact_stream(
         if bounds.is_none_or(|b| touches(&b, rects)) {
             forms.push((v.location.index, *id, inner));
         }
-    });
+    })?;
 
     // The `Do`s to rewrite (with the copy's name) or drop.
     let mut outcomes: Vec<(usize, Option<Name>)> = Vec::new();
@@ -197,7 +200,7 @@ fn redact_stream(
         // fonts it drew with may be unused now (D217).
         let text_gone = rep.text.glyphs > glyphs_before || removed.spans > spans_before;
         t.drop_unseen_patterns(doc, depth == 0);
-        t.prune_resources(doc, text_gone, &mut removed.unread);
+        t.prune_resources(doc, text_gone, &mut removed.unread)?;
     }
     Ok(changed)
 }
@@ -279,7 +282,7 @@ fn redact_form(
     // has none of its own, and then still list the fonts that stream drew
     // with and a redaction removed (D217): keep the ones the copy uses.
     if s.dict.get(b"Resources").is_none() {
-        sub.prune_resources(doc, true, &mut removed.unread);
+        sub.prune_resources(doc, true, &mut removed.unread)?;
     }
     let mut dict = s.dict.clone();
     for k in [&b"Filter"[..], b"DecodeParms", b"Length", b"DL"] {
@@ -447,7 +450,18 @@ fn drop_from_calculation_order(doc: &mut Document, fields: &[ObjId]) -> Result<(
 /// What repeats removed content goes too (D218): the text keys of the
 /// marked content and structure elements it belongs to, and the page's
 /// `/Thumb`.
+///
+/// An error leaves the page partly redacted at most: don't save then.
 pub fn redact_page(
+    doc: &mut Document,
+    page: &Page,
+    rects: &[Rect],
+    opts: &RedactOptions,
+) -> Result<Redaction> {
+    doc.in_operation(|doc| redact_page_within(doc, page, rects, opts))
+}
+
+fn redact_page_within(
     doc: &mut Document,
     page: &Page,
     rects: &[Rect],

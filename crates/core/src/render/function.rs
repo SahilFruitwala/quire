@@ -28,6 +28,8 @@ pub(crate) struct Function {
     domain: Vec<(f64, f64)>,
     range: Option<Vec<(f64, f64)>>,
     kind: Kind,
+    /// About what one evaluation costs, in `Limits::max_work` units.
+    cost: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +200,11 @@ impl Function {
         }
     }
 
+    /// About what one [`Function::eval`] costs (`Limits::max_work` units).
+    pub(crate) fn cost(&self) -> u64 {
+        self.cost
+    }
+
     /// Run the function on `input`, writing its outputs to `out`.
     pub fn eval(&self, input: &[f64], out: &mut Vec<f64>) {
         out.clear();
@@ -294,10 +301,12 @@ fn parse(doc: &Document, o: &Object, depth: usize) -> Option<Function> {
             return None;
         }
         let domain = fs.first()?.domain.clone();
+        let cost = fs.iter().fold(10, |a: u64, f| a.saturating_add(f.cost));
         return Some(Function {
             domain,
             range: None,
             kind: Kind::Array(fs),
+            cost,
         });
     }
     let (dict, stream) = match o {
@@ -351,6 +360,9 @@ fn parse(doc: &Document, o: &Object, depth: usize) -> Option<Function> {
                 .filter(|d| d.len() == outputs)
                 .unwrap_or_else(|| range.clone());
             let data = doc.decoded(stream?).ok()?;
+            // Unpacking a sample goes bit by bit, at every use of the space
+            // or shading; the next `spend` fails when this one did.
+            let _ = doc.spend((count as u64).saturating_mul(u64::from(bps).saturating_add(4)));
             let max = (2f64).powi(bps as i32) - 1.0;
             let mut samples = Vec::with_capacity(count);
             let bits = bps as usize;
@@ -411,6 +423,7 @@ fn parse(doc: &Document, o: &Object, depth: usize) -> Option<Function> {
         }
         4 => {
             let src = doc.decoded(stream?).ok()?;
+            let _ = doc.spend(crate::work::parsing(src.len()));
             let mut pos = 0usize;
             skip_space(&src, &mut pos);
             if src.get(pos) != Some(&b'{') {
@@ -421,11 +434,43 @@ fn parse(doc: &Document, o: &Object, depth: usize) -> Option<Function> {
         }
         _ => return None,
     };
+    let cost = cost_of(&kind);
     Some(Function {
         domain,
         range,
         kind,
+        cost,
     })
+}
+
+/// [`Function::cost`] of one kind.
+fn cost_of(kind: &Kind) -> u64 {
+    fn ops(ps: &[Ps]) -> u64 {
+        ps.iter().fold(0, |a: u64, p| {
+            a.saturating_add(match p {
+                Ps::If(t, e) => ops(t).saturating_add(e.as_deref().map_or(0, ops)),
+                _ => 1,
+            })
+        })
+    }
+    match kind {
+        // Every corner of the cell, for every input and output.
+        Kind::Sampled { size, outputs, .. } => (1u64 << size.len().min(12))
+            .saturating_mul((size.len().saturating_add(*outputs) as u64).saturating_mul(2))
+            .saturating_add(50),
+        Kind::Exponential { c0, .. } => (c0.len() as u64).saturating_mul(30),
+        Kind::Stitching { functions, .. } => functions
+            .iter()
+            .map(|f| f.cost)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(20),
+        Kind::Calculator(ps) => ops(ps)
+            .min(MAX_STEPS as u64)
+            .saturating_mul(8)
+            .saturating_add(50),
+        Kind::Array(fs) => fs.iter().fold(10, |a: u64, f| a.saturating_add(f.cost)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -865,6 +910,7 @@ mod tests {
     #[test]
     fn exponential_and_stitching() {
         let f = Function {
+            cost: 0,
             domain: vec![(0.0, 1.0)],
             range: None,
             kind: Kind::Exponential {
@@ -877,6 +923,7 @@ mod tests {
         f.eval(&[0.5], &mut out);
         assert_eq!(out, vec![0.75, 0.25]);
         let s = Function {
+            cost: 0,
             domain: vec![(0.0, 1.0)],
             range: None,
             kind: Kind::Stitching {
@@ -894,6 +941,7 @@ mod tests {
     #[test]
     fn sampled_interpolates() {
         let f = Function {
+            cost: 0,
             domain: vec![(0.0, 1.0)],
             range: Some(vec![(0.0, 1.0)]),
             kind: Kind::Sampled {

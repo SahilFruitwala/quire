@@ -72,15 +72,18 @@ impl TrueType {
     }
 
     /// Glyph `gid`'s outline, `None` when it is out of range or unreadable
-    /// (an empty glyph, such as a space, is an empty path).
-    pub(crate) fn outline(&self, gid: u16) -> Option<Path> {
+    /// (an empty glyph, such as a space, is an empty path). Adds what it
+    /// took to `cost` (`Limits::max_work`), whether or not it failed.
+    pub(crate) fn outline(&self, gid: u16, cost: &mut u64) -> Option<Path> {
         if usize::from(gid) >= self.num_glyphs() {
             return None;
         }
         let mut path = Path::default();
         let s = self.scale;
         let mut left = MAX_POINTS;
-        self.add(gid, &[s, 0.0, 0.0, s, 0.0, 0.0], 0, &mut path, &mut left)?;
+        let done = self.add(gid, &[s, 0.0, 0.0, s, 0.0, 0.0], 0, &mut path, &mut left);
+        *cost = cost.saturating_add((MAX_POINTS.saturating_sub(left) as u64).saturating_mul(32));
+        done?;
         Some(path)
     }
 
@@ -387,7 +390,7 @@ mod tests {
     #[test]
     fn composite_work_is_bounded() {
         let contours = |levels, parts| {
-            let p = nested(levels, parts).outline(levels)?;
+            let p = nested(levels, parts).outline(levels, &mut 0)?;
             Some(p.segs.iter().filter(|s| matches!(s, Seg::Close)).count())
         };
         assert_eq!(contours(2, 2), Some(4));
