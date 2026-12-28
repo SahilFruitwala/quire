@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 
 use rxing::aztec::AztecReader;
-use rxing::common::HybridBinarizer;
+use rxing::common::{BitMatrix, HybridBinarizer};
 use rxing::datamatrix::DataMatrixReader;
 use rxing::maxicode::MaxiCodeReader;
 use rxing::oned::{MultiFormatOneDReader, OneDReader};
@@ -20,7 +20,7 @@ use rxing::qrcode::cpp_port::QrReader;
 use rxing::{BarcodeFormat, BinaryBitmap, DecodeHints, Luma8LuminanceSource, RXingResult, Reader};
 
 use super::locate::{Area, DARK, Grid, Lines, Totals};
-use super::{BarcodeKind, guard};
+use super::{BarcodeKind, guard, rule_out};
 use crate::content::Rect;
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
@@ -159,6 +159,7 @@ pub fn read_barcodes(
         grid: Grid::new(gray, width, height),
         wanted: Wanted::new(kinds),
         found: Vec::new(),
+        no_data_matrix: Vec::new(),
     };
     search.blobs();
     search.groups();
@@ -182,6 +183,8 @@ struct Search<'a> {
     grid: Grid,
     wanted: Wanted,
     found: Vec<FoundBarcode>,
+    /// The blobs a Data Matrix was looked for in, and nothing found.
+    no_data_matrix: Vec<Area>,
 }
 
 impl Search<'_> {
@@ -208,8 +211,11 @@ impl Search<'_> {
                     continue;
                 }
                 tried.push(blob);
-                let read = self.read_area(blob, false);
+                let read = self.read_area(blob, false, false);
                 if read.is_empty() {
+                    if !totals.only_bars() {
+                        self.no_data_matrix.push(blob);
+                    }
                     continue;
                 }
                 let alone = (read.len() == 1).then_some(blob);
@@ -258,7 +264,11 @@ impl Search<'_> {
             // added in white: a scan's paper isn't, and a linear reader
             // takes one shade from a whole line.
             let side = (area.x1.saturating_sub(area.x0)).max(area.y1.saturating_sub(area.y0));
-            let read = self.read_area(self.page.grown(area, side / 8), true);
+            // Its search covers an area evenly, wherever the edges are, so in
+            // a part of a blob it would find no more than in the blob. (The
+            // others look harder at the middle.)
+            let no_data_matrix = self.no_data_matrix.iter().any(|b| area.is_mostly_in(b));
+            let read = self.read_area(self.page.grown(area, side / 8), true, no_data_matrix);
             if read.is_empty() {
                 continue;
             }
@@ -286,8 +296,9 @@ impl Search<'_> {
 
     /// Decode `area`, painting out each code found and reading again while
     /// what is left looks as if it may hold another. `cut` if the area's
-    /// edges may run through things, unlike a blob's.
-    fn read_area(&mut self, mut area: Area, mut cut: bool) -> Vec<Read> {
+    /// edges may run through things, unlike a blob's; `no_data_matrix` if
+    /// none is there.
+    fn read_area(&mut self, mut area: Area, mut cut: bool, no_data_matrix: bool) -> Vec<Read> {
         let mut margin = MARGIN;
         let (mut pixels, mut width, mut height) = self.rest().crop(area, margin);
         let mut read: Vec<Read> = Vec::new();
@@ -304,6 +315,7 @@ impl Search<'_> {
                 whole: self.rest(),
                 at: (area.x0, area.y0),
                 cut,
+                no_data_matrix,
                 margin,
             };
             let totals = self.grid.totals(area);
@@ -398,6 +410,8 @@ struct Crop<'a> {
     /// Whether its edges may run through things, so that the white past
     /// them is not there in the image.
     cut: bool,
+    /// Whether a Data Matrix was looked for here before.
+    no_data_matrix: bool,
     /// The width of the white around it.
     margin: usize,
 }
@@ -509,6 +523,7 @@ impl Wanted {
         let image = &crop.gray;
         let mut plan = self.plan(totals);
         plan.retain(|&d| !linear_only || d == Decoder::Linear);
+        plan.retain(|&d| !crop.no_data_matrix || d != Decoder::DataMatrix);
         if plan.is_empty() {
             return None;
         }
@@ -519,6 +534,9 @@ impl Wanted {
                 Decoder::Linear => self.decode_linear(crop, &mut bitmap, totals.lines()),
                 _ => guard(|| {
                     let b = &mut bitmap;
+                    if !may_hold(decoder, b) {
+                        return None;
+                    }
                     match decoder {
                         Decoder::Qr => QrReader.decode_with_hints(b, &hints),
                         Decoder::OldQr => QRCodeReader.decode_with_hints(b, &hints),
@@ -548,8 +566,13 @@ impl Wanted {
     ) -> Option<RXingResult> {
         let image = &crop.gray;
         let hints = hints(self.linear.clone());
-        let read = |bitmap: &mut Bitmap| read_linear(bitmap, &hints, lines);
-        let mut result = read(bitmap)?;
+        let mut could = Could {
+            matrix: bitmap.get_black_matrix().clone(),
+            cut: crop.cut.then_some(crop.margin),
+            rows: None,
+            columns: None,
+        };
+        let mut result = read_linear(bitmap, &hints, lines, &mut could)?;
         let mut painted = Vec::new();
         for _ in 0..MAX_REJECTED {
             if crop.confirms(&result) {
@@ -583,36 +606,136 @@ impl Wanted {
                 }
             };
             blank(&mut painted, image.width, strip);
-            result = read(&mut self::bitmap(
-                painted.clone(),
-                image.width,
-                image.height,
-            )?)?;
+            let mut over = self::bitmap(painted.clone(), image.width, image.height)?;
+            result = read_linear(&mut over, &hints, lines, &mut could)?;
         }
         crop.confirms(&result).then_some(result)
     }
 }
 
-/// The first linear barcode on the lines of `bitmap`.
-fn read_linear(bitmap: &mut Bitmap, hints: &DecodeHints, lines: Lines) -> Option<RXingResult> {
+/// The rows and columns of an area that could hold a linear code, found
+/// when first needed, in the area as it was before any painting over.
+struct Could {
+    matrix: BitMatrix,
+    /// As [`rule_out::linear_rows`].
+    cut: Option<usize>,
+    rows: Option<Vec<usize>>,
+    /// Rows of the area turned a quarter.
+    columns: Option<Vec<usize>>,
+}
+
+/// The first linear barcode on the lines of `bitmap` that `could` hold one.
+fn read_linear(
+    bitmap: &mut Bitmap,
+    hints: &DecodeHints,
+    lines: Lines,
+    could: &mut Could,
+) -> Option<RXingResult> {
     guard(|| {
         let mut reader = MultiFormatOneDReader::new(hints);
-        match lines {
-            Lines::Both => reader.decode_with_hints(bitmap, hints).ok(),
-            Lines::Rows => reader._do_decode(bitmap, hints).ok(),
-            Lines::Columns => {
-                let mut turned = bitmap.rotate_counter_clockwise();
-                let mut result = reader._do_decode(&mut turned, hints).ok()?;
-                // Back to where the points are before the turn.
-                let width = turned.get_height() as f32;
-                for point in result.getPointsMut() {
-                    std::mem::swap(&mut point.x, &mut point.y);
-                    point.x = width - point.x - 1.0;
-                }
-                Some(result)
+        let cut = could.cut;
+        let matrix = &could.matrix;
+        if lines != Lines::Columns {
+            let rows = could
+                .rows
+                .get_or_insert_with(|| rows_to_read(matrix, false, cut));
+            let result = read_rows(&mut reader, bitmap, hints, rows);
+            if result.is_some() || lines == Lines::Rows {
+                return result;
             }
         }
+        let columns = could
+            .columns
+            .get_or_insert_with(|| rows_to_read(matrix, true, cut));
+        if columns.is_empty() {
+            return None;
+        }
+        let mut turned = bitmap.rotate_counter_clockwise();
+        let mut result = read_rows(&mut reader, &mut turned, hints, columns)?;
+        // Back to where the points are before the turn.
+        let width = turned.get_height() as f32;
+        for point in result.getPointsMut() {
+            std::mem::swap(&mut point.x, &mut point.y);
+            point.x = width - point.x - 1.0;
+        }
+        Some(result)
     })?
+}
+
+/// The rows of `matrix`, `turned` a quarter or not, that could hold a linear
+/// code, in the order `rxing`'s `OneDReader::_do_decode` reads rows: from
+/// the middle out.
+fn rows_to_read(matrix: &BitMatrix, turned: bool, cut: Option<usize>) -> Vec<usize> {
+    let (width, height) = (matrix.width() as usize, matrix.height() as usize);
+    let columns = turned.then(|| rule_out::columns_of(matrix));
+    // Turned counterclockwise, the last column is the top row.
+    let (length, height) = if turned {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let step = (height >> 8).max(1);
+    let middle = height / 2;
+    let order = (0..height).map_while(|x| {
+        let by = step.saturating_mul(x.div_ceil(2));
+        if x % 2 == 0 {
+            Some(middle.saturating_add(by)).filter(|&y| y < height)
+        } else {
+            middle.checked_sub(by)
+        }
+    });
+    rule_out::linear_rows(order, height, step, cut, |y, out| match &columns {
+        Some((bits, tall)) => {
+            let column = bits.chunks_exact(*tall).rev().nth(y).unwrap_or_default();
+            rule_out::runs(column, length, out);
+        }
+        None => {
+            let row = u32::try_from(y).map(|y| matrix.getRow(y));
+            let words = row.as_ref().map_or(&[][..], |r| r.getBitArray());
+            rule_out::runs(words, length, out);
+        }
+    })
+}
+
+/// As `rxing` reads them, the `rows` of `bitmap`, each forwards and
+/// reversed, for the first linear code.
+fn read_rows(
+    reader: &mut MultiFormatOneDReader,
+    bitmap: &mut Bitmap,
+    hints: &DecodeHints,
+    rows: &[usize],
+) -> Option<RXingResult> {
+    let width = bitmap.get_width();
+    for &y in rows {
+        let Ok(mut row) = bitmap.get_black_row(y) else {
+            continue;
+        };
+        let number = u32::try_from(y).unwrap_or(u32::MAX);
+        if let Ok(result) = reader.decode_row(number, &row, hints) {
+            return Some(result);
+        }
+        row.to_mut().reverse();
+        if let Ok(mut result) = reader.decode_row(number, &row, hints) {
+            // The two ends of the line, as they are in the image.
+            if let Some(ends) = result.getPointsMut().get_mut(..2) {
+                for end in ends {
+                    end.x = width as f32 - end.x - 1.0;
+                }
+            }
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// Whether the area of `bitmap` could hold what `decoder` reads.
+fn may_hold(decoder: Decoder, bitmap: &Bitmap) -> bool {
+    let matrix = || bitmap.get_black_matrix();
+    match decoder {
+        Decoder::Pdf417 => rule_out::may_hold_pdf417(matrix()),
+        Decoder::MaxiCode => rule_out::may_hold_maxicode(matrix()),
+        _ => true,
+    }
 }
 
 type Bitmap = BinaryBitmap<HybridBinarizer<Luma8LuminanceSource>>;
@@ -1004,7 +1127,12 @@ fn decode_one(
 ) -> Option<String> {
     let mut image = bitmap(pixels, width, height)?;
     let hints = hints(HashSet::from([format]));
-    read_linear(&mut image, &hints, Lines::Rows).map(|r| r.getText().to_owned())
+    // A strip of a few lines: nothing is ruled out of it.
+    let result = guard(|| {
+        let mut reader = MultiFormatOneDReader::new(&hints);
+        reader._do_decode(&mut image, &hints).ok()
+    })??;
+    Some(result.getText().to_owned())
 }
 
 /// Add `result`, whose points on the page are `points`, to `found`, unless

@@ -4275,6 +4275,29 @@ Decided 2026-12-27. Changes how D298 reads a page; its API, kinds and false-read
 - **What is left:** on real pages, mostly decoders run over logos, headings and photos.
 - *Not done:* a stricter test for what looks like code. It would save more time, at the risk of missing small or damaged codes.
 
+## D308 — Barcode decoders run only where their code can be
+Decided 2026-12-28. Builds on D306.
+- **Problem:** on the first pages of 996 real documents, 92 % of the reading time still went on decoders that found nothing, on photos most of all: the linear ones took 43 % of the decoders' time, Data Matrix 20 %, PDF417 17 %.
+- **Linear:** a row is decoded only if it has 20 runs of dark and light, and 12 in succession are alike on a row 6 pixels above or below. A code counts only if a second line bears it out (D298), so real ones have both; text hardly ever does. The row loop is now Quire's own, in `rxing`'s order.
+- **PDF417 and MaxiCode:** `rule_out.rs` makes `rxing`'s own first search, for the start and stop patterns and for the bullseye, on run lengths and without turning the image. What it rules out, `rxing` would not have read, except a bullseye 8 times higher than wide.
+- **Data Matrix:** isn't looked for a second time in a group that lies in a blob already searched for it. Its search is as thorough everywhere, so where the edges are makes little difference.
+- **Measured** (native, 1.60.6 against this, four pages at a time, the same 26 pages with the same codes at the same places):
+
+| First pages of 996 real documents | Before | After |
+|---|---|---|
+| Reading, all | 100 s | 48 s |
+| Reading, median | 42 ms | 21 ms |
+| Drawing the page, all (unchanged) | 55 s | 55 s |
+
+- **Against MuPDF** 1.28.7 (PyMuPDF, black box, one thread, 166 of those pages, drawing included): 3.9 times its time in all before, 2.5 times now; 3.0 and 2.1 on a typical page. MuPDF looks for one code, Quire for all.
+
+- **Reading as well as before:** the same results on 210 generated pages: 18 kinds upright, turned, small, on scans and on photos. Of 57,000 images made nearly unreadable, 27,456 were read before; the linear and PDF417 tests lose 4 of them, linear codes of which only a row or two decode.
+- **In WASM** (Node 22, 1.60.4 against this, drawing included): 109 → 63 ms on a median page of 63 of the documents, 9.8 → 6.6 s in all.
+- **Size:** the barcode module is 1,338,465 bytes (+13,785). The core is unchanged.
+- *Rejected:* skipping a whole group that covers much the same place as a blob already tried. It would save another 10 %, but misses UPC-E, MaxiCode and QR codes that only the second cut reads.
+- *Rejected:* tests for the finder patterns of QR and the L of Data Matrix: too many places pass to be worth it.
+- **What is left:** drawing the page is now over half of the time, and Data Matrix the slowest decoder.
+
 ## D298 — Barcodes are made and read in a module of their own, with rxing
 Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_barcodes` (JS `loadBarcodes` from `quire-pdf-codecs/barcodes`, C `quire_drawing_barcode`, `quire_barcode_json`, `quire_page_barcodes_json` and `quire_read_barcodes_json`, Python `Drawing.barcode`, `Document.barcodes`, `barcode` and `read_barcodes`), behind the Cargo feature `barcodes`: on by default and in the C library, off in the WASM core.
 - **Why rxing** 0.9.4 (Apache-2.0): it is pure Rust, makes and reads the most kinds, and has no `unsafe`. It is a port of ZXing.
@@ -4282,7 +4305,7 @@ Decided 2026-12-26. `quire_pdf::Barcode` and `Document::page_barcodes` / `read_b
 - **Kinds:** 13 made and read (QR, Data Matrix, Aztec, PDF417, Code 128, 93 and 39, Codabar, ITF, EAN-13 and 8, UPC-A and E); 5 only read (DataBar, DataBar Expanded, MaxiCode, Micro QR, rMQR), as rxing has no writer for them. Telepen, UPC/EAN extensions and DX film edge are left out. Telepen's writer is all that uses `regex`: calling the other writers by name, not `MultiFormatWriter`, halves the WASM.
 - **Panics (D14):** text is checked before it reaches a writer, and each call is under `catch_unwind`, which does nothing on wasm. rxing's Data Matrix writer panics on text over the largest symbol's capacity, so its encoder, error correction and placement are called one by one (`datamatrix.rs`). The `barcode` fuzz target makes, damages and reads codes.
 - **Drawing:** vector rectangles, in black, with runs of modules joined. No background, and no digits under EAN and UPC codes.
-- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 changes what is decoded.) All codes on a page are returned.
+- **Reading a page:** it is rendered in gray at 200 dpi. rxing finds small codes on a busy page badly, and looks for Aztec only at the middle, so blobs of dark cells are found first, at cells of 8, 16 and 32 pixels, and decoded one by one; the rest of the page gets one pass at the end. (D306 and D308 change what is decoded.) All codes on a page are returned.
 - **False readings:** letters and 2D codes can read as a short linear code on one scan line. A linear code counts only if a strip 6 to 14 pixels above or below reads the same.
 - **chrono:** rxing stamps results with the time, and needs chrono for that alone. chrono is unmaintained (RUSTSEC-2026-0543) and its clock panics on wasm without JavaScript glue, so `vendor/chrono` is a stub whose time is 0. Rust users who take Quire as a git dependency get the real one, since patches don't reach them.
 - **Size:** the WASM core is unchanged. The new file is about 1.34 MB (450 KB in brotli), with its own limit of 1,450,000 bytes. It is built as the core is, at `opt-level = 2`: "s" is 45 KB smaller in brotli and reads 1.7 times slower.

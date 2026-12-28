@@ -53,6 +53,21 @@ impl Area {
             && self.x1.abs_diff(o.x1) <= by
             && self.y1.abs_diff(o.y1) <= by
     }
+
+    /// Whether 95 % of this area is in `o`.
+    pub fn is_mostly_in(&self, o: &Area) -> bool {
+        let size = |x0: usize, y0: usize, x1: usize, y1: usize| {
+            x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0))
+        };
+        let shared = size(
+            self.x0.max(o.x0),
+            self.y0.max(o.y0),
+            self.x1.min(o.x1),
+            self.y1.min(o.y1),
+        );
+        let whole = size(self.x0, self.y0, self.x1, self.y1);
+        shared.saturating_mul(100) >= whole.saturating_mul(95)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -566,4 +581,22 @@ fn count_cell(cell: &mut Cell, pixels: &[u8], width: usize, x: usize, y: usize, 
     cell.dark = dark;
     cell.across = across;
     cell.down = down;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Area;
+
+    #[test]
+    fn an_area_is_mostly_in_one_that_covers_it() {
+        let area = |x0, y0, x1, y1| Area { x0, y0, x1, y1 };
+        let blob = area(100, 100, 300, 300);
+        assert!(blob.is_mostly_in(&blob));
+        assert!(area(150, 150, 200, 200).is_mostly_in(&blob));
+        // 5 % and 6 % out of it.
+        assert!(area(95, 100, 195, 200).is_mostly_in(&blob));
+        assert!(!area(94, 100, 194, 200).is_mostly_in(&blob));
+        assert!(!area(0, 0, 90, 90).is_mostly_in(&blob));
+        assert!(!area(0, 0, 400, 400).is_mostly_in(&blob));
+    }
 }
