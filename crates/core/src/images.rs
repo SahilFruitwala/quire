@@ -23,6 +23,7 @@ use crate::document::Document;
 use crate::error::Diagnostics;
 use crate::lexer::{Lexer, Token};
 use crate::object::{Dict, Name, ObjId, Object, Stream};
+use crate::work;
 
 /// Options for lossy image recompression ([`crate::SaveOptions::images`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +180,9 @@ impl Walker<'_> {
     }
 
     fn walk(&mut self, content: &[u8], resources: Option<&Dict>, ctm: Matrix, depth: usize) {
+        if self.doc.spend(work::parsing(content.len())).is_err() {
+            return;
+        }
         let xobjects = resources
             .and_then(|r| self.dict(r.get(b"XObject")))
             .cloned();
@@ -237,7 +241,11 @@ impl Walker<'_> {
                 p.w = p.w.max(w);
                 p.h = p.h.max(h);
             }
-            Some(b"Form") if depth < MAX_FORM_DEPTH && self.active.insert(*id) => {
+            Some(b"Form")
+                if depth < MAX_FORM_DEPTH
+                    && self.doc.spend(work::FORM).is_ok()
+                    && self.active.insert(*id) =>
+            {
                 let m = matrix_of(s.dict.get(b"Matrix"));
                 let content = self.doc.decoded(s).unwrap_or_default();
                 let own = self.dict(s.dict.get(b"Resources")).cloned();
@@ -292,10 +300,18 @@ pub(crate) fn placements(doc: &Document) -> HashMap<ObjId, Placement> {
         let Some(contents) = page.dict.get(b"Contents") else {
             continue;
         };
+        // Each page has the whole work limit. A walk that ran out saw only
+        // part of where images are drawn, so no size is known: all are kept.
+        doc.reset_work();
         let content = w.contents(contents);
         let res = w.dict(page.dict.get(b"Resources")).cloned();
         w.walk(&content, res.as_ref(), IDENTITY, 0);
+        if doc.check_work().is_err() {
+            w.found.clear();
+            break;
+        }
     }
+    doc.reset_work();
     // Images that are also another image's mask must keep their size.
     let masks: Vec<ObjId> = w
         .found

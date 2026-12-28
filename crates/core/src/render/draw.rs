@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use super::blend::{Blend, Memo, composite, lerp, unit};
 use super::gamut::GroupSpace;
-use super::path::{P, Path, max_scale, mean_scale};
+use super::path::{P, Path, Poly, max_scale, mean_scale};
 use super::raster::{FillRule, IRect, bounds, fill, fill_window};
 use super::shading::{Kind, LUT_SIZE, Vertex};
 use super::stroke::{StrokeStyle, stroke};
@@ -591,12 +591,16 @@ type GlyphKey = (usize, [u64; 4], u8, u8);
 pub(crate) struct GlyphCache {
     map: super::FastMap<GlyphKey, (Rc<Path>, Rc<GlyphRows>)>,
     bytes: usize,
+    /// Segments of the outlines held (an upper bound: one outline at
+    /// several sizes counts each time).
+    segs: usize,
 }
 
 impl GlyphCache {
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
+        self.segs = 0;
     }
 }
 
@@ -605,6 +609,16 @@ impl GlyphCache {
 const MAX_CACHED_EM: f64 = 256.0;
 /// Bytes of coverage the glyph cache may hold before it is emptied.
 const GLYPH_CACHE_BYTES: usize = 8 << 20;
+/// Outline segments the glyph cache may keep alive before it is emptied:
+/// a hostile font's glyphs have tens of thousands each.
+const GLYPH_CACHE_SEGS: usize = 2 << 20;
+
+/// Memory a stroke outline's point takes, with its share of the polygon.
+pub(crate) const STROKE_POINT_BYTES: usize = 24;
+
+fn pixels(r: IRect) -> u64 {
+    (r.width() as u64).saturating_mul(r.height() as u64)
+}
 
 /// Renders into a canvas of `width × height` premultiplied RGBA pixels.
 pub struct DrawDevice {
@@ -647,6 +661,10 @@ pub struct DrawDevice {
     /// (D189): a fixed 4096 slots (80 KiB), made on first use and not
     /// counted in `max_bytes`.
     memo: Memo,
+    /// Work done since the last [`Device::take_work`], in the units of
+    /// `Limits::max_work`, and what is left of that limit.
+    work: u64,
+    room: u64,
     /// Bytes held by clip masks.
     mask_bytes: usize,
     max_bytes: usize,
@@ -742,6 +760,8 @@ impl DrawDevice {
             backdrop: px4,
             paper: None,
             memo: Memo::default(),
+            work: (px as u64).saturating_mul(2),
+            room: u64::MAX,
             mask_bytes: 0,
             max_bytes: max_bytes.saturating_sub(bytes),
             glyphs: GlyphCache::default(),
@@ -1016,6 +1036,7 @@ impl DrawDevice {
                     self.eff = Some(c);
                     return;
                 }
+                self.work = self.work.saturating_add(pixels(rect).saturating_mul(6));
                 for y in rect.y0..rect.y1 {
                     for x in rect.x0..rect.x1 {
                         data.push((c.at(x, y) * f32::from(s.at(x, y)) + 0.5) as u8);
@@ -1047,10 +1068,14 @@ impl DrawDevice {
         let clip = self.eff.as_ref();
         let data = &mut self.data;
         let mut dirty = Dirty::default();
-        fill_window(polys, rule, area, self.win, &mut |y, x0, cov, _| {
+        let mut painted = 0u64;
+        let scan = fill_window(polys, rule, area, self.win, &mut |y, x0, cov, _| {
             dirty.row(y, x0, cov.len());
+            painted = painted.saturating_add(cov.len() as u64);
             ink.row(data, w, org, clip, y, x0, cov);
         });
+        self.add_work(scan, 1);
+        self.add_work(painted, self.paint_cost(&ink));
         self.touch(dirty);
     }
 
@@ -1065,6 +1090,7 @@ impl DrawDevice {
         let org = self.org();
         let clip = self.eff.as_ref();
         let mut dirty = Dirty::default();
+        let mut painted = 0u64;
         for (ry, rx, cov) in rows {
             let y = ry.saturating_add(dy);
             if y < area.y0 || y >= area.y1 {
@@ -1084,8 +1110,11 @@ impl DrawDevice {
             };
             let part = cov.get(au..bu).unwrap_or_default();
             dirty.row(y, x0.saturating_add(a), part.len());
+            painted = painted.saturating_add(part.len() as u64);
             ink.row(&mut self.data, w, org, clip, y, x0.saturating_add(a), part);
         }
+        self.add_work(rows.len() as u64, 8);
+        self.add_work(painted, self.paint_cost(ink));
         self.touch(dirty);
     }
 
@@ -1256,14 +1285,18 @@ impl DrawDevice {
         let mut dirty = Dirty::default();
         // Scratch for `image_row`, kept across rows.
         let mut cols = Vec::new();
+        let mut painted = 0u64;
+        let converted = stencil_rgba.as_ref().map_or(0, Vec::len);
+        let turned_px = turned.as_ref().map_or(0, Vec::len);
         let (org, win) = ((self.win.x0, self.win.y0), self.win);
-        fill_window(
+        let scan = fill_window(
             &polys,
             FillRule::NonZero,
             area,
             win,
             &mut |y, x0, cov, piece| {
                 dirty.row(y, x0, cov.len());
+                painted = painted.saturating_add(cov.len() as u64);
                 let Some((xu, yu)) = local(org, x0, y) else {
                     return;
                 };
@@ -1342,16 +1375,27 @@ impl DrawDevice {
                 }
             },
         );
+        let each = if wrap {
+            25
+        } else if smooth {
+            10
+        } else {
+            5
+        };
+        self.add_work(scan.saturating_add(500), 1);
+        self.add_work(painted, each);
+        self.add_work(converted.saturating_add(turned_px) as u64, 1);
         self.touch(dirty);
     }
 
-    fn device_polys(&self, path: &Path, ctm: &Matrix) -> Vec<Vec<P>> {
+    fn device_polys(&self, path: &Path, ctm: &Matrix) -> Result<Vec<Vec<P>>> {
         let m = concat(ctm, &self.base);
-        path.transform(&m)
-            .flatten(TOL)
-            .into_iter()
-            .map(|p| p.points)
-            .collect()
+        let max = self.spare_bytes() / STROKE_POINT_BYTES;
+        let polys = path
+            .transform(&m)
+            .flatten_within(TOL, max)
+            .ok_or_else(|| too_big("a path", self.max_bytes))?;
+        Ok(polys.into_iter().map(|p| p.points).collect())
     }
 }
 
@@ -1363,12 +1407,20 @@ impl Device for DrawDevice {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()> {
-        let mut polys = self.device_polys(path, ctm);
+        let mut polys = self.device_polys(path, ctm)?;
         // As for clips: subpaths of under 3 points enclose nothing, and a
         // stray one would only widen the area scanned.
         polys.retain(|p| p.len() >= 3);
         self.paint(&polys, rule, paint.colour.to_srgb(), paint.alpha);
         Ok(())
+    }
+
+    fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
+
+    fn work_room(&mut self, room: u64) {
+        self.room = room;
     }
 
     fn fill_glyph(
@@ -1416,18 +1468,24 @@ impl Device for DrawDevice {
                     .collect();
                 let mut rows = GlyphRows::new();
                 let all = IRect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
-                fill(&polys, FillRule::NonZero, all, &mut |y, x0, cov| {
+                let scan = fill(&polys, FillRule::NonZero, all, &mut |y, x0, cov| {
                     rows.push((y, x0, cov.to_vec()));
                 });
+                // Transforming and flattening the outline, too.
+                self.add_work(scan, 1);
+                self.add_work(outline.segs.len() as u64, 120);
                 let bytes = rows
                     .iter()
                     .map(|r| r.2.len().saturating_add(32))
                     .sum::<usize>();
-                if self.glyphs.bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+                if self.glyphs.bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES
+                    || self.glyphs.segs.saturating_add(outline.segs.len()) > GLYPH_CACHE_SEGS
+                {
                     self.glyphs.clear();
                 }
                 let rows = Rc::new(rows);
                 self.glyphs.bytes = self.glyphs.bytes.saturating_add(bytes);
+                self.glyphs.segs = self.glyphs.segs.saturating_add(outline.segs.len());
                 self.glyphs
                     .map
                     .insert(key, (Rc::clone(outline), Rc::clone(&rows)));
@@ -1445,7 +1503,7 @@ impl Device for DrawDevice {
         ctm: &Matrix,
         paint: &Paint,
     ) -> Result<()> {
-        let polys = self.stroke_polys(path, style, ctm);
+        let polys = self.stroke_polys(path, style, ctm)?;
         self.paint(
             &polys,
             FillRule::NonZero,
@@ -1456,7 +1514,7 @@ impl Device for DrawDevice {
     }
 
     fn clip_stroke(&mut self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Result<()> {
-        let polys = self.stroke_polys(path, style, ctm);
+        let polys = self.stroke_polys(path, style, ctm)?;
         self.clip_polys(polys, FillRule::NonZero)
     }
 
@@ -1485,7 +1543,7 @@ impl Device for DrawDevice {
     }
 
     fn clip_path(&mut self, path: &Path, rule: FillRule, ctm: &Matrix) -> Result<()> {
-        let polys = self.device_polys(path, ctm);
+        let polys = self.device_polys(path, ctm)?;
         self.clip_polys(polys, rule)
     }
 
@@ -1534,6 +1592,7 @@ impl Device for DrawDevice {
             return false;
         }
         let spare_dirty = std::mem::take(&mut self.spare_dirty);
+        self.add_work(pixels(spare_dirty), 2);
         let layer = match self.spare.take() {
             Some(mut buf) if buf.len() == len => {
                 // Clear what the last group left; the rest is clear.
@@ -1552,11 +1611,13 @@ impl Device for DrawDevice {
                     return false;
                 }
                 buf.resize(len, 0);
+                self.add_work(len as u64 / 4, 1);
                 self.max_bytes = self.max_bytes.saturating_sub(len);
                 buf
             }
         };
         if !isolated {
+            self.add_work(pixels(rect), 2);
             // The backdrop, where the group can draw.
             for (from, to) in rows(&self.data, &mut layer, self.to_canvas(rect), self.width) {
                 to.copy_from_slice(from);
@@ -1593,6 +1654,7 @@ impl Device for DrawDevice {
 
     fn end_page_group(&mut self) {
         if !self.page_space.is_rgb() {
+            self.add_work(pixels(self.win), 12);
             let (width, backdrop) = (self.width, self.backdrop);
             let space = self.page_space.clone();
             for row in rect_rows(&mut self.data, IRect::new(0, 0, i32::MAX, i32::MAX), width) {
@@ -1649,6 +1711,7 @@ impl DrawDevice {
         // is: skip it.
         let drawn = layer.rect.intersect(&layer.dirty.rect());
         if alpha > 0.0 && !drawn.is_empty() {
+            self.add_work(pixels(drawn), if layer.project { 24 } else { 12 });
             // An isolated group with its own Gray or CMYK space shows what
             // it drew as that space can (D188), then composites into the
             // space below.
@@ -2623,6 +2686,23 @@ impl DrawDevice {
             (m[1] * m[4] - m[0] * m[5]) / det,
         ];
         let (t0, t1) = sh.t_range;
+        // Working out one colour from the shading's inputs.
+        let colour_cost = sh
+            .function
+            .as_ref()
+            .map_or(0, |f| f.cost())
+            .saturating_add(sh.cs.cost());
+        // Table entries are worked out as pixels need them.
+        self.add_work(
+            (LUT_SIZE as u64)
+                .min(pixels(area))
+                .saturating_mul(colour_cost),
+            1,
+        );
+        // Meshes count as they go, and stop once over (their caller's next
+        // `spend` fails).
+        let room = self.room.saturating_sub(self.work);
+        let mut spent = 0u64;
         let lut = Lut {
             sh,
             t: (t0, t1),
@@ -2705,6 +2785,16 @@ impl DrawDevice {
                 ];
                 let [x0, x1, y0, y1] = *domain;
                 let mut buf = Vec::new();
+                // The function runs at every pixel: draw only the rows the
+                // work limit has room for.
+                let row = (area.width() as u64).saturating_mul(colour_cost.saturating_add(40));
+                let rows = room.checked_div(row).unwrap_or(room);
+                let rows = i32::try_from(rows.saturating_add(1)).unwrap_or(i32::MAX);
+                let area = IRect {
+                    y1: area.y1.min(area.y0.saturating_add(rows)),
+                    ..area
+                };
+                spent = (area.height() as u64).saturating_mul(row);
                 per_pixel(area, &inv, &mut put, &mut |u, v| {
                     let (a, b) = crate::content::transform(&mi, u, v);
                     if a < x0.min(x1) || a > x0.max(x1) || b < y0.min(y1) || b > y0.max(y1) {
@@ -2714,6 +2804,7 @@ impl DrawDevice {
                 });
             }
             Kind::Axial { coords, t, extend } => {
+                spent = pixels(area).saturating_mul(10);
                 let steps = Steps::new(*t, *extend, (t0, t1));
                 let exact = |u: f64, v: f64| steps.entry(axial_s(coords, u, v));
                 let along =
@@ -2721,6 +2812,7 @@ impl DrawDevice {
                 shade_rows(&mut rows, &steps, &exact, &along);
             }
             Kind::Radial { coords, t, extend } => {
+                spent = pixels(area).saturating_mul(20);
                 let steps = Steps::new(*t, *extend, (t0, t1));
                 let exact = |u: f64, v: f64| {
                     let s = radial_s(coords, *extend, u, v)?;
@@ -2732,12 +2824,22 @@ impl DrawDevice {
             }
             Kind::Triangles(tris) => {
                 let mut buf = Vec::new();
+                // Without a function the corners' colours are converted.
+                let each = if sh.function.is_some() {
+                    100
+                } else {
+                    colour_cost.saturating_mul(3).saturating_add(100)
+                };
                 for tri in tris {
+                    if spent > room {
+                        break;
+                    }
                     let dev = tri.map(|v| Vertex {
                         p: crate::content::transform(&m, v.p.0, v.p.1),
                         c: v.c,
                     });
-                    triangle(&dev, area, sh, &look, &mut buf, &mut put);
+                    let drawn = triangle(&dev, area, sh, &look, &mut buf, &mut put);
+                    spent = spent.saturating_add(drawn).saturating_add(each);
                 }
             }
             Kind::Patches(patches) => {
@@ -2751,9 +2853,18 @@ impl DrawDevice {
                 );
                 // At most MAX_MESH_TRIANGLES per draw: many patches get
                 // coarser grids.
+                let corner = if sh.function.is_some() {
+                    100
+                } else {
+                    colour_cost.saturating_mul(3).saturating_add(100)
+                };
                 let per = MAX_MESH_TRIANGLES as f64 / (2.0 * patches.len().max(1) as f64);
                 let n_max = per.sqrt().floor().clamp(1.0, 64.0);
                 for p in patches {
+                    if spent > room {
+                        break;
+                    }
+                    spent = spent.saturating_add(200);
                     // Skip patches off the area (meshes can hold many);
                     // split the rest about every 4 device pixels.
                     let [x0, y0, x1, y1] = p.bounds(&m);
@@ -2769,7 +2880,8 @@ impl DrawDevice {
                     tris.clear();
                     p.triangles(&m, n, &mut tris);
                     for t in &tris {
-                        triangle(t, area, sh, &look, &mut buf, &mut put);
+                        let drawn = triangle(t, area, sh, &look, &mut buf, &mut put);
+                        spent = spent.saturating_add(drawn).saturating_add(corner);
                     }
                 }
             }
@@ -2777,13 +2889,28 @@ impl DrawDevice {
         if !rows.data.is_empty() {
             self.data = std::mem::take(&mut rows.data);
         }
+        self.add_work(spent, 1);
     }
 
-    /// A stroke's outline in device space, as fill polygons.
-    fn stroke_polys(&self, path: &Path, style: &StrokeStyle, ctm: &Matrix) -> Vec<Vec<P>> {
+    /// A stroke's outline in device space, as fill polygons; refused when
+    /// it would take more than the render limit allows.
+    fn stroke_polys(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        ctm: &Matrix,
+    ) -> Result<Vec<Vec<P>>> {
         let m = concat(ctm, &self.base);
         let scale = mean_scale(&m);
-        if style.width * scale < 1.0 && (style.width <= 0.0 || !style.text) {
+        let max = self.spare_bytes() / STROKE_POINT_BYTES;
+        let over = || too_big("a stroke", self.max_bytes);
+        let outline = |polys: &[Poly], style: &StrokeStyle, tol: f64| {
+            stroke(polys, style, tol, max).ok_or_else(over)
+        };
+        let flat = |path: &Path, tol: f64| path.flatten_within(tol, max).ok_or_else(over);
+        let input: u64;
+        let polys: Vec<Vec<P>> = if style.width * scale < 1.0 && (style.width <= 0.0 || !style.text)
+        {
             // Thin lines and hairlines (width 0) are one pixel wide, as in
             // viewers (§10.6.5 leaves the minimum to the device); thin
             // strokes of glyphs keep their width.
@@ -2793,13 +2920,15 @@ impl DrawDevice {
                 phase: style.phase * scale,
                 ..style.clone()
             };
-            let polys = path.transform(&m).flatten(TOL);
-            stroke(&polys, &s, TOL)
+            let polys = flat(&path.transform(&m), TOL)?;
+            input = polys.iter().map(|p| p.points.len() as u64).sum();
+            outline(&polys, &s, TOL)?
         } else {
             // Stroke in user space so non-uniform scaling shapes the pen.
             let tol = TOL / max_scale(&m).max(1e-9);
-            let polys = path.flatten(tol);
-            stroke(&polys, style, tol)
+            let polys = flat(path, tol)?;
+            input = polys.iter().map(|p| p.points.len() as u64).sum();
+            outline(&polys, style, tol)?
                 .into_iter()
                 .map(|poly| {
                     poly.into_iter()
@@ -2807,7 +2936,26 @@ impl DrawDevice {
                         .collect()
                 })
                 .collect()
+        };
+        self.add_work(input, 30);
+        // Each piece is a polygon of its own, then an edge per point.
+        self.add_work(polys.iter().map(|p| p.len() as u64).sum(), 120);
+        Ok(polys)
+    }
+
+    /// Work per pixel painted with `ink`: copying a solid colour is far
+    /// cheaper than blending it.
+    fn paint_cost(&self, ink: &Ink) -> u64 {
+        if self.eff.is_none() && ink.alpha >= 1.0 {
+            1
+        } else {
+            5
         }
+    }
+
+    /// Count `count` items of work at `each` units (`Limits::max_work`).
+    fn add_work(&mut self, count: u64, each: u64) {
+        self.work = self.work.saturating_add(count.saturating_mul(each));
     }
 
     /// Intersect the clip with device-space polygons.
@@ -2879,7 +3027,7 @@ impl DrawDevice {
             }
             let mut data = vec![0u8; w.width().saturating_mul(w.height())];
             let ww = w.width();
-            fill_window(polys, rule, reach, w, &mut |y, x0, cov, _| {
+            let scan = fill_window(polys, rule, reach, w, &mut |y, x0, cov, _| {
                 let row =
                     usize::try_from(i64::from(y).saturating_sub(i64::from(w.y0))).unwrap_or(0);
                 let col =
@@ -2889,6 +3037,8 @@ impl DrawDevice {
                     dst.copy_from_slice(cov);
                 }
             });
+            self.add_work(scan, 1);
+            self.add_work(data.len() as u64, 2);
             let pix = bounds(&[vec![(r[0], r[1]), (r[2], r[3])]], area);
             self.clips.push(Some(Clip::Rect {
                 r,
@@ -2949,7 +3099,8 @@ impl DrawDevice {
         let mut data = vec![0u8; size];
         let prev = self.clips.last().and_then(Option::as_ref);
         let w = rect.width();
-        fill_window(&polys, rule, reach, rect, &mut |y, x0, cov, _| {
+        let each = if prev.is_some() { 8 } else { 2 };
+        let scan = fill_window(&polys, rule, reach, rect, &mut |y, x0, cov, _| {
             let row = usize::try_from(i64::from(y).saturating_sub(i64::from(rect.y0))).unwrap_or(0);
             let col =
                 usize::try_from(i64::from(x0).saturating_sub(i64::from(rect.x0))).unwrap_or(0);
@@ -2969,6 +3120,8 @@ impl DrawDevice {
                 *d = (f32::from(*c) * below.at(x) + 0.5) as u8;
             }
         });
+        self.add_work(scan, 1);
+        self.add_work(size as u64, each);
         self.mask_bytes = self.mask_bytes.saturating_add(size);
         self.clips.push(Some(Clip::Mask(Rc::new(Mask {
             rect,
@@ -2990,17 +3143,17 @@ fn triangle(
     look: &dyn Fn(f64) -> Option<[f32; 3]>,
     buf: &mut Vec<f64>,
     put: &mut dyn FnMut(i32, i32, [f32; 3]),
-) {
+) -> u64 {
     let [a, b, c] = v;
     if ![a, b, c]
         .iter()
         .all(|v| v.p.0.is_finite() && v.p.1.is_finite())
     {
-        return;
+        return 0;
     }
     let area2 = (b.p.0 - a.p.0) * (c.p.1 - a.p.1) - (b.p.1 - a.p.1) * (c.p.0 - a.p.0);
     if area2.abs() < 1e-12 {
-        return;
+        return 0;
     }
     let lo = |f: f64| (f - 0.5).ceil().clamp(-1e9, 1e9) as i32;
     let hi = |f: f64| ((f - 0.5).floor() + 1.0).clamp(-1e9, 1e9) as i32;
@@ -3009,8 +3162,9 @@ fn triangle(
     let y0 = lo(a.p.1.min(b.p.1).min(c.p.1)).max(area.y0);
     let y1 = hi(a.p.1.max(b.p.1).max(c.p.1)).min(area.y1);
     if x0 >= x1 || y0 >= y1 {
-        return;
+        return 0;
     }
+    let mut work = 0u64;
     let with_fn = sh.function.is_some();
     let n = sh.comps;
     // Without a function, interpolate sRGB from the vertices' colours.
@@ -3023,13 +3177,14 @@ fn triangle(
     } else {
         match (rgb_of(a, buf), rgb_of(b, buf), rgb_of(c, buf)) {
             (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-            _ => return,
+            _ => return 0,
         }
     };
     let edge = |p: &Vertex, q: &Vertex, x: f64, y: f64| {
         (q.p.0 - p.p.0) * (y - p.p.1) - (q.p.1 - p.p.1) * (x - p.p.0)
     };
     for y in y0..y1 {
+        work = work.saturating_add(40);
         let py = f64::from(y) + 0.5;
         // The row's span inside all three edges: each weight is linear in
         // x along the row, so only pixels between the roots are visited
@@ -3056,6 +3211,11 @@ fn triangle(
         }
         let xs = ((lo - 0.5).ceil().max(f64::from(x0))) as i32;
         let xe = (((hi - 0.5).floor() + 1.0).min(f64::from(x1))) as i32;
+        work = work.saturating_add(
+            u64::try_from(xe.saturating_sub(xs))
+                .unwrap_or(0)
+                .saturating_mul(10),
+        );
         for x in xs..xe {
             let px = f64::from(x) + 0.5;
             let wa = edge(b, c, px, py) / area2;
@@ -3084,6 +3244,7 @@ fn triangle(
             put(x, y, rgb);
         }
     }
+    work
 }
 
 /// Snap an axis-aligned (or quarter-turned) image's device rectangle to

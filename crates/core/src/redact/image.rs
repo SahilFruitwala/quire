@@ -22,6 +22,7 @@ use crate::error::Result;
 use crate::images::{components, decode_jpeg, encode_jpeg, indexed, int_of};
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::pagetree::Page;
+use crate::work;
 
 /// What [`redact_images`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -791,12 +792,16 @@ enum Change {
 /// Paint the image pixels under `rects` (default user space) in images
 /// drawn by `page`'s own content.
 pub fn redact_images(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<ImageRedaction> {
+    doc.in_operation(|doc| redact_images_within(doc, page, rects))
+}
+
+fn redact_images_within(doc: &mut Document, page: &Page, rects: &[Rect]) -> Result<ImageRedaction> {
     let mut t = Target::of_page(doc, page)?;
     let mut removed = Removed::new();
     let report = image_pass(doc, &mut t, rects, &mut removed)?;
     if report != ImageRedaction::default() {
         t.drop_unseen_patterns(doc, true);
-        t.prune_resources(doc, removed.spans > 0, &mut removed.unread);
+        t.prune_resources(doc, removed.spans > 0, &mut removed.unread)?;
         let used = super::shared::used(doc, page.id)?;
         doc.set_page_ops(page.id, &t.ops)?;
         set_resources(doc, page.id, t.res)?;
@@ -826,7 +831,7 @@ pub(crate) fn image_pass(
     // The image XObject each changed `Do` drew.
     let mut originals: HashMap<usize, ObjId> = HashMap::new();
     t.walk(doc, &mut |v| {
-        if v.location.form.is_some() {
+        if v.location.form.is_some() || doc.spend(rects.len() as u64).is_err() {
             return;
         }
         let ctm = &v.state.ctm;
@@ -891,7 +896,12 @@ pub(crate) fn image_pass(
                 }
                 let done = cache
                     .entry((*id, regions.clone(), ctm.map(f64::to_bits)))
-                    .or_insert_with(|| redact_xobject(doc, s, ctm, rects))
+                    .or_insert_with(|| {
+                        // Decoding, painting and encoding it again.
+                        let (w, h) = wh.unwrap_or_default();
+                        let _ = doc.spend(work::times(w.saturating_mul(h), 16));
+                        redact_xobject(doc, s, ctm, rects)
+                    })
                     .clone();
                 changes.insert(
                     v.location.index,
@@ -903,7 +913,7 @@ pub(crate) fn image_pass(
             }
             _ => {}
         }
-    });
+    })?;
     if changes.is_empty() {
         return Ok(report);
     }

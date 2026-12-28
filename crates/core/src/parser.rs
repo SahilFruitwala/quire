@@ -4,6 +4,8 @@
 //! resolved through a caller-supplied callback; when it is missing or wrong
 //! the parser scans for `endstream` and warns (lenient) or fails (strict).
 
+use std::cell::Cell;
+
 use crate::error::{Diagnostics, Error, LimitKind, Result, Warning, WarningCode};
 use crate::lexer::{Lexer, Token, is_regular, is_whitespace};
 use crate::limits::Limits;
@@ -11,6 +13,11 @@ use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 
 /// Resolves an indirect `/Length` to its integer value, if possible.
 pub type LengthResolver<'r> = dyn FnMut(ObjId) -> Option<i64> + 'r;
+
+/// The last search of a whole file for `endstream`, shared by the parses of
+/// it, so that many streams without one don't each search to the end of the
+/// file: where it started, and what it found.
+pub(crate) type EndstreamMemo = Cell<Option<(usize, Option<usize>)>>;
 
 /// What one parse step produced.
 enum Item<'a> {
@@ -30,6 +37,14 @@ pub struct Parser<'a, 'd> {
     /// Reading a body that was cut short on purpose (D192): a key left
     /// without a value at the end of the data is dropped, not set to null.
     cut: bool,
+    /// Kept across the parses of one file; only for all of its bytes.
+    memo: Option<&'d EndstreamMemo>,
+    /// The furthest byte looked at and then stepped back from, the bytes
+    /// read a second time, and the bytes the memo saved reading: what
+    /// [`Parser::bytes_read`] needs besides the cursor.
+    ahead: usize,
+    again: usize,
+    spared: usize,
 }
 
 impl<'a, 'd> Parser<'a, 'd> {
@@ -39,7 +54,62 @@ impl<'a, 'd> Parser<'a, 'd> {
             limits,
             diag,
             cut: false,
+            memo: None,
+            ahead: 0,
+            again: 0,
+            spared: 0,
         }
+    }
+
+    /// Search for `endstream` through `memo`. The parser's data must be the
+    /// whole file `memo` is kept for.
+    pub(crate) fn remember(mut self, memo: &'d EndstreamMemo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
+    /// Roughly the bytes read by this parser, which started at `from`.
+    pub(crate) fn bytes_read(&self, from: usize) -> u64 {
+        let read = self
+            .ahead
+            .max(self.lex.pos())
+            .saturating_sub(from)
+            .saturating_add(self.again)
+            .saturating_sub(self.spared);
+        u64::try_from(read).unwrap_or(u64::MAX)
+    }
+
+    /// Move the cursor back, keeping note of how far it got.
+    fn rewind(&mut self, to: usize) {
+        self.ahead = self.ahead.max(self.lex.pos());
+        self.lex.set_pos(to);
+    }
+
+    /// The first `endstream` at or after `from`.
+    fn find_endstream(&mut self, data: &[u8], from: usize) -> Option<usize> {
+        const KEY: &[u8] = b"endstream";
+        let Some(memo) = self.memo else {
+            return find(data, from, KEY);
+        };
+        let (was, last) = memo.get().unwrap_or((usize::MAX, None));
+        // What it found, and how far this call had to read for it.
+        let (found, to) = if from >= was && last.is_none_or(|at| at >= from) {
+            (last, from)
+        } else {
+            // Below the last start only the gap is new, though a match
+            // starting in it can end past it.
+            let gap = (from < was)
+                .then(|| data.get(..was.saturating_add(KEY.len().saturating_sub(1))))
+                .flatten();
+            let hit = find(gap.unwrap_or(data), from, KEY);
+            let found = hit.or(gap.and(last));
+            memo.set(Some((from, found)));
+            let end = if gap.is_some() { was } else { data.len() };
+            (found, hit.unwrap_or(end))
+        };
+        let unread = found.unwrap_or(data.len()).saturating_sub(to);
+        self.spared = self.spared.saturating_add(unread);
+        found
     }
 
     pub fn pos(&self) -> usize {
@@ -114,6 +184,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         // Most integers are not followed by another: one byte tells, without
         // lexing two tokens ahead.
         probe.skip_whitespace();
+        self.ahead = self.ahead.max(probe.pos());
         if !probe
             .peek_byte()
             .is_some_and(|b| matches!(b, b'0'..=b'9' | b'+' | b'-'))
@@ -138,10 +209,13 @@ impl<'a, 'd> Parser<'a, 'd> {
         }
         // Lookahead must not emit warnings, so use a throwaway sink.
         let mut scratch = Diagnostics::new(false, 0);
-        if let (Ok(Token::Integer(g)), Ok(Token::Keyword(b"R"))) = (
+        let ahead = (
             probe.next_token(&mut scratch),
             probe.next_token(&mut scratch),
-        ) && let (Ok(num), Ok(generation)) = (u32::try_from(n), u16::try_from(g))
+        );
+        self.ahead = self.ahead.max(probe.pos());
+        if let (Ok(Token::Integer(g)), Ok(Token::Keyword(b"R"))) = ahead
+            && let (Ok(num), Ok(generation)) = (u32::try_from(n), u16::try_from(g))
         {
             self.lex.set_pos(probe.pos());
             return Ok(Object::Ref(ObjId::new(num, generation)));
@@ -355,7 +429,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                     "indirect object runs into the next object; kept what came before the string at byte {string_at}"
                 ),
             )?;
-            self.lex.set_pos(endobj_at.saturating_add(b"endobj".len()));
+            self.rewind(endobj_at.saturating_add(b"endobj".len()));
             return Ok((id, kept));
         }
         match self.lex.next_token(self.diag)? {
@@ -369,7 +443,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                 self.expect_endobj(id)?;
             }
             _ => {
-                self.lex.set_pos(after);
+                self.rewind(after);
                 self.warn(WarningCode::MissingEndobj, after, "missing 'endobj'")?;
             }
         }
@@ -381,6 +455,8 @@ impl<'a, 'd> Parser<'a, 'd> {
     /// dropped. `None` if there is no value before `end`. The cursor is left
     /// where it was.
     fn parse_cut(&mut self, obj_at: usize, end: usize) -> Result<Option<Object>> {
+        self.ahead = self.ahead.max(self.lex.pos());
+        self.again = self.again.saturating_add(end.saturating_sub(obj_at));
         let data = self.lex.data();
         let whole = std::mem::replace(&mut self.lex, Lexer::new(data.get(..end).unwrap_or(data)));
         self.lex.set_pos(obj_at);
@@ -418,7 +494,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         if let Token::Keyword(b"endobj") = self.lex.next_token(self.diag)? {
             return Ok(());
         }
-        self.lex.set_pos(at);
+        self.rewind(at);
         self.diag.warn(Warning {
             obj: Some(id),
             ..Warning::new(WarningCode::MissingEndobj, at, "missing 'endobj'")
@@ -472,14 +548,14 @@ impl<'a, 'd> Parser<'a, 'd> {
         if let Some(len) = declared.and_then(|n| usize::try_from(n).ok())
             && let Some(end) = start.checked_add(len)
             && end <= data.len()
-            && let Some(after) = endstream_at(data, end)
+            && let Some(after) = endstream_at(data, end, &mut self.ahead)
         {
             self.set_pos(after);
             return Ok(StreamData::Raw { offset: start, len });
         }
 
         // Fallback: scan for `endstream` (B21).
-        match find(data, start, b"endstream") {
+        match self.find_endstream(data, start) {
             Some(kw) => {
                 let len = trim_eol(data, start, kw).saturating_sub(start);
                 let msg = match declared {
@@ -532,12 +608,14 @@ fn unexpected(word: &[u8]) -> String {
     )
 }
 
-/// If `endstream` follows `end` (after optional white space), return the offset just past it.
-fn endstream_at(data: &[u8], end: usize) -> Option<usize> {
+/// If `endstream` follows `end` (after optional white space), return the offset
+/// just past it. `looked` is raised to where the white space ends.
+fn endstream_at(data: &[u8], end: usize, looked: &mut usize) -> Option<usize> {
     let mut p = end;
     while data.get(p).copied().is_some_and(is_whitespace) {
         p = p.saturating_add(1);
     }
+    *looked = (*looked).max(p);
     let rest = data.get(p..)?;
     rest.starts_with(b"endstream")
         .then(|| p.saturating_add(b"endstream".len()))
@@ -690,6 +768,35 @@ mod tests {
                 WarningCode::UnexpectedToken
             ]
         );
+    }
+
+    /// Searching through the memo finds what searching the file finds, in
+    /// whatever order it is asked.
+    #[test]
+    fn endstream_memo_finds_what_a_plain_search_does() {
+        let data = b"ab endstream cd endstreamendstream e endstrea".repeat(3);
+        let limits = Limits::default();
+        for step in [1, 7, 29, 61, data.len()] {
+            let memo = EndstreamMemo::default();
+            let mut from = 0;
+            for _ in 0..=data.len() {
+                let mut diag = Diagnostics::default();
+                let mut p = Parser::new(&data, &limits, &mut diag).remember(&memo);
+                let want = find(&data, from, b"endstream");
+                assert_eq!(p.find_endstream(&data, from), want, "{from} by {step}");
+                from = (from + step) % (data.len() + 1);
+            }
+        }
+        // Asked again further on, it reads nothing.
+        let memo = EndstreamMemo::default();
+        let none = [b' '; 100];
+        for (from, read) in [(10, 90), (40, 0), (5, 5)] {
+            let mut diag = Diagnostics::default();
+            let mut p = Parser::new(&none, &limits, &mut diag).remember(&memo);
+            assert_eq!(p.find_endstream(&none, from), None);
+            p.set_pos(none.len());
+            assert_eq!(p.bytes_read(from), read, "{from}");
+        }
     }
 
     #[test]

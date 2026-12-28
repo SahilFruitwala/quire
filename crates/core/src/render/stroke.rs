@@ -119,8 +119,15 @@ fn area(poly: &[P]) -> f64 {
     a / 2.0
 }
 
+/// The outline's pieces, and how many points they hold.
+#[derive(Default)]
+struct Out {
+    polys: Vec<Vec<P>>,
+    points: usize,
+}
+
 /// Push `poly` positively oriented; zero-area pieces are dropped.
-fn emit(out: &mut Vec<Vec<P>>, mut poly: Vec<P>) {
+fn emit(out: &mut Out, mut poly: Vec<P>) {
     let a = area(&poly);
     if !a.is_finite() || a.abs() < 1e-12 {
         return;
@@ -128,10 +135,11 @@ fn emit(out: &mut Vec<Vec<P>>, mut poly: Vec<P>) {
     if a < 0.0 {
         poly.reverse();
     }
-    out.push(poly);
+    out.points = out.points.saturating_add(poly.len());
+    out.polys.push(poly);
 }
 
-fn circle(out: &mut Vec<Vec<P>>, c: P, r: f64, tol: f64) {
+fn circle(out: &mut Out, c: P, r: f64, tol: f64) {
     if r <= 0.0 {
         return;
     }
@@ -159,14 +167,15 @@ fn circle(out: &mut Vec<Vec<P>>, c: P, r: f64, tol: f64) {
 }
 
 /// Cut `polys` into dashes. Returns them unchanged for a solid pattern
-/// (empty, negative, non-finite or all-zero lengths).
-pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
+/// (empty, negative, non-finite or all-zero lengths). `None` when the
+/// dashes would hold more than `max` points.
+pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64, max: usize) -> Option<Vec<Poly>> {
     let total: f64 = pattern.iter().sum();
     if pattern.is_empty()
         || pattern.iter().any(|v| !v.is_finite() || *v < 0.0)
         || !(total > 1e-9 && total.is_finite())
     {
-        return polys.to_vec();
+        return Some(polys.to_vec());
     }
     // An odd-length pattern repeats with on and off swapped.
     let pat: Vec<f64> = if pattern.len() % 2 == 1 {
@@ -177,7 +186,11 @@ pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
     let period: f64 = pat.iter().sum();
     let n = pat.len();
     let mut out = Vec::new();
+    let mut points = 0usize;
     for poly in polys {
+        if points > max {
+            return None;
+        }
         // The starting state, from the phase.
         let mut idx = 0usize;
         let mut on = true;
@@ -222,7 +235,11 @@ pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
             while seg - pos > left_len {
                 budget = budget.saturating_sub(1);
                 if budget == 0 {
-                    return polys.to_vec();
+                    return Some(polys.to_vec());
+                }
+                points = points.saturating_add(2);
+                if points > max {
+                    return None;
                 }
                 pos += left_len;
                 let p = add(a, mul(d, pos));
@@ -246,6 +263,7 @@ pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
             left_len -= seg - pos;
             if on {
                 cur.push(b);
+                points = points.saturating_add(1);
             }
         }
         if on && cur.len() >= 2 {
@@ -255,23 +273,27 @@ pub fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
             });
         }
     }
-    out
+    (points <= max).then_some(out)
 }
 
-/// The stroke of `polys` as positively oriented polygons.
-pub fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64) -> Vec<Vec<P>> {
+/// The stroke of `polys` as positively oriented polygons; `None` when the
+/// dashes or the outline would hold more than `max` points.
+pub fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64, max: usize) -> Option<Vec<Vec<P>>> {
     let hw = style.width.abs() / 2.0;
-    let mut out = Vec::new();
+    let mut out = Out::default();
     if !(hw > 0.0 && hw.is_finite()) {
-        return out;
+        return Some(out.polys);
     }
     let tol = if tol > 0.0 && tol.is_finite() {
         tol
     } else {
         0.25
     };
-    let polys = dash(polys, &style.dash, style.phase);
+    let polys = dash(polys, &style.dash, style.phase, max)?;
     for poly in &polys {
+        if out.points > max {
+            return None;
+        }
         let mut pts: Vec<P> = Vec::with_capacity(poly.points.len());
         for p in &poly.points {
             if !(p.0.is_finite() && p.1.is_finite()) {
@@ -328,6 +350,9 @@ pub fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64) -> Vec<Vec<P>> {
             let l = mul(left(*d), hw);
             emit(&mut out, vec![add(a, l), add(b, l), sub(b, l), sub(a, l)]);
         }
+        if out.points > max {
+            return None;
+        }
         // Joins.
         let corners: Vec<usize> = if closed {
             (0..n).collect()
@@ -347,6 +372,9 @@ pub fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64) -> Vec<Vec<P>> {
                 continue;
             };
             join(&mut out, at(v), *d0, *d1, hw, style, tol);
+            if out.points > max {
+                return None;
+            }
         }
         // Caps.
         if !closed {
@@ -360,11 +388,11 @@ pub fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64) -> Vec<Vec<P>> {
             }
         }
     }
-    out
+    (out.points <= max).then_some(out.polys)
 }
 
 /// The join at `v` between directions `d0` (in) and `d1` (out).
-fn join(out: &mut Vec<Vec<P>>, v: P, d0: P, d1: P, hw: f64, style: &StrokeStyle, tol: f64) {
+fn join(out: &mut Out, v: P, d0: P, d1: P, hw: f64, style: &StrokeStyle, tol: f64) {
     let cross = d0.0 * d1.1 - d0.1 * d1.0;
     let dot = d0.0 * d1.0 + d0.1 * d1.1;
     // The gap a missing join would leave is about hw·angle wide.
@@ -396,7 +424,7 @@ fn join(out: &mut Vec<Vec<P>>, v: P, d0: P, d1: P, hw: f64, style: &StrokeStyle,
 }
 
 /// The cap at end `p`, with `d` pointing out of the line.
-fn cap(out: &mut Vec<Vec<P>>, p: P, d: P, hw: f64, cap: Cap, tol: f64) {
+fn cap(out: &mut Out, p: P, d: P, hw: f64, cap: Cap, tol: f64) {
     match cap {
         Cap::Butt => {}
         Cap::Round => circle(out, p, hw, tol),
@@ -415,11 +443,20 @@ fn cap(out: &mut Vec<Vec<P>>, p: P, d: P, hw: f64, cap: Cap, tol: f64) {
 #[allow(
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
 )]
 mod tests {
     use super::super::raster::{FillRule, IRect, fill};
     use super::*;
+
+    fn stroke(polys: &[Poly], style: &StrokeStyle, tol: f64) -> Vec<Vec<P>> {
+        super::stroke(polys, style, tol, usize::MAX).unwrap()
+    }
+
+    fn dash(polys: &[Poly], pattern: &[f64], phase: f64) -> Vec<Poly> {
+        super::dash(polys, pattern, phase, usize::MAX).unwrap()
+    }
 
     fn coverage(polys: &[Vec<P>], w: i32, h: i32) -> f64 {
         let mut total = 0.0;

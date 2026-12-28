@@ -89,6 +89,10 @@ const FF_COMB: i64 = 1 << 24;
 const MAX_NODES: usize = 1_000_000;
 /// Deepest `/Parent` chain followed for inherited attributes.
 const MAX_DEPTH: usize = 64;
+/// Deepest field node and longest full name located: names grow with the
+/// depth, so those of a long chain add up to its square.
+const MAX_FIELD_DEPTH: usize = 256;
+const MAX_NAME: usize = 64 * 1024;
 
 /// A terminal field located in the document.
 #[derive(Debug, Clone)]
@@ -410,13 +414,14 @@ impl Document {
 
     /// Append the terminal fields under the field nodes `top` to `out`.
     fn locate(&self, top: &[Object], kept: &mut KeptForm, out: &mut Vec<Located>) {
-        let mut stack: Vec<(ObjId, String)> = top
+        // The top level is at depth 1.
+        let mut stack: Vec<(ObjId, String, usize)> = top
             .iter()
             .rev()
             .filter_map(Object::as_ref_id)
-            .map(|id| (id, String::new()))
+            .map(|id| (id, String::new(), 1))
             .collect();
-        while let Some((id, prefix)) = stack.pop() {
+        while let Some((id, prefix, depth)) = stack.pop() {
             if kept.seen.len() >= MAX_NODES {
                 kept.partial = true;
                 break;
@@ -430,11 +435,18 @@ impl Document {
                 continue;
             };
             let name = match (self.locating(d, b"T", kept), prefix.is_empty()) {
-                (Some(Object::String(t)), true) => decode_text(&t.bytes),
+                // UTF-16 takes at most two bytes per byte of the name: a
+                // longer string is not even decoded, as many may share it.
+                (Some(Object::String(t)), _) if t.bytes.len() > 2 * MAX_NAME + 2 => None,
+                (Some(Object::String(t)), true) => Some(decode_text(&t.bytes)),
                 (Some(Object::String(t)), false) => {
-                    format!("{prefix}.{}", decode_text(&t.bytes))
+                    Some(format!("{prefix}.{}", decode_text(&t.bytes)))
                 }
-                _ => prefix,
+                _ => Some(prefix),
+            };
+            let Some(name) = name.filter(|n| n.len() <= MAX_NAME) else {
+                kept.partial = true;
+                continue;
             };
             let kids: Vec<ObjId> = match self.locating(d, b"Kids", kept) {
                 Some(Object::Array(k)) => k.iter().filter_map(Object::as_ref_id).collect(),
@@ -452,10 +464,12 @@ impl Document {
             if field_kids.is_empty() {
                 let widgets = if kids.is_empty() { vec![id] } else { kids };
                 out.push(Located { id, name, widgets });
-            } else {
+            } else if depth < MAX_FIELD_DEPTH {
                 for k in field_kids.into_iter().rev() {
-                    stack.push((k, name.clone()));
+                    stack.push((k, name.clone(), depth.saturating_add(1)));
                 }
+            } else {
+                kept.partial = true;
             }
         }
     }
@@ -1453,6 +1467,35 @@ mod kept_tests {
         }
         pdf.push_str("trailer\n<< /Root 1 0 R >>\n%%EOF");
         Document::open(pdf.into_bytes(), OpenOptions::default()).unwrap()
+    }
+
+    /// A field `deep` nodes down has a name of `deep` parts; past the limit
+    /// it isn't listed, nor is one whose name is too long.
+    #[test]
+    fn fields_too_deep_or_too_long_named_are_left_out() {
+        // Two chains, from objects 3 and 259, and a parent with three kids.
+        let chain = |first: usize, deep: usize| {
+            (0..deep).map(move |i| match i + 1 == deep {
+                true => "<< /T (z) /FT /Tx >>".to_owned(),
+                false => format!("<< /T (a) /Kids [{} 0 R] >>", first + i + 1),
+            })
+        };
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [3 0 R 259 0 R 516 0 R] >> >>"
+                .to_owned(),
+            "<< /Type /Pages /Kids [] /Count 0 >>".to_owned(),
+        ];
+        objs.extend(chain(3, 256));
+        objs.extend(chain(259, 257));
+        let long = "x".repeat(40_000);
+        objs.push(format!("<< /T ({long}) /Kids [517 0 R 518 0 R 519 0 R] >>"));
+        objs.push(format!("<< /T ({long}) /FT /Tx >>"));
+        objs.push("<< /T (short) /FT /Tx >>".to_owned());
+        objs.push(format!("<< /T ({}) /FT /Tx >>", "y".repeat(140_000)));
+        let objs: Vec<&str> = objs.iter().map(String::as_str).collect();
+        let fields = open(&objs).locate_fields();
+        let names: Vec<usize> = fields.iter().map(|f| f.name.len()).collect();
+        assert_eq!(names, [2 * 255 + 1, 40_000 + ".short".len()]);
     }
 
     /// The fields given are what locating them anew gives. Whether they were

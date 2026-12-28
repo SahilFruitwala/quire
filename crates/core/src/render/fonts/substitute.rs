@@ -238,14 +238,14 @@ impl Face {
 
     /// The outline for a Unicode scalar value and its advance width, both
     /// in 1000-unit glyph space, if the face has the glyph.
-    fn draw(&self, u: u32) -> Option<(Path, Option<f64>)> {
+    fn draw(&self, u: u32, cost: &mut u64) -> Option<(Path, Option<f64>)> {
         match &self.outlines {
-            Outlines::Type1(t, map) => return t.outline_and_advance(map.get(&u)?),
-            Outlines::NamedCff(c, map) => return c.outline_and_advance(*map.get(&u)?),
+            Outlines::Type1(t, map) => return t.outline_and_advance(map.get(&u)?, cost),
+            Outlines::NamedCff(c, map) => return c.outline_and_advance(*map.get(&u)?, cost),
             _ => {}
         }
         let g = self.glyph(u)?;
-        Some((self.outline(g)?, self.advance(g)))
+        Some((self.outline(g, cost)?, self.advance(g)))
     }
 
     /// The glyph for a Unicode scalar value, if the face has one.
@@ -272,10 +272,10 @@ impl Face {
         u16_at(&self.hmtx, i.checked_mul(4)?).map(|w| f64::from(w) * self.scale)
     }
 
-    fn outline(&self, gid: u16) -> Option<Path> {
+    fn outline(&self, gid: u16, cost: &mut u64) -> Option<Path> {
         match &self.outlines {
-            Outlines::TrueType(t) => t.outline(gid),
-            Outlines::Cff(c) => c.outline(gid),
+            Outlines::TrueType(t) => t.outline(gid, cost),
+            Outlines::Cff(c) => c.outline(gid, cost),
             Outlines::Type1(..) | Outlines::NamedCff(..) => None,
         }
     }
@@ -699,12 +699,12 @@ fn standard_for(u: u32) -> Option<u32> {
 
 /// A glyph found in a chain: its outline in 1000-unit glyph space and its
 /// advance width there.
-pub(crate) fn find(chain: &Chain, u: u32) -> Option<(Path, Option<f64>)> {
-    let in_chain = |u: u32| {
+pub(crate) fn find(chain: &Chain, u: u32, cost: &mut u64) -> Option<(Path, Option<f64>)> {
+    let mut in_chain = |u: u32| {
         chain.steps.iter().find_map(|step| match step {
-            ChainStep::User(f) => f.draw(u),
+            ChainStep::User(f) => f.draw(u, cost),
             #[cfg(feature = "bundled-fonts")]
-            ChainStep::Bundled(s) => bundled::faces(*s).iter().find_map(|f| f.draw(u)),
+            ChainStep::Bundled(s) => bundled::faces(*s).iter().find_map(|f| f.draw(u, cost)),
         })
     };
     in_chain(u).or_else(|| in_chain(standard_for(u)?))
@@ -755,7 +755,11 @@ mod tests {
                     symbolic: false,
                 },
             );
-            assert!(find(&ch, u32::from('A')).is_some(), "slot {:?}", slot);
+            assert!(
+                find(&ch, u32::from('A'), &mut 0).is_some(),
+                "slot {:?}",
+                slot
+            );
         }
         // Symbol (Greek Omega) and ZapfDingbats (heavy check mark U+2714).
         let sym = chain(
@@ -765,7 +769,7 @@ mod tests {
                 symbolic: true,
             },
         );
-        assert!(find(&sym, 0x03A9).is_some());
+        assert!(find(&sym, 0x03A9, &mut 0).is_some());
         let ding = chain(
             &set,
             Wanted {
@@ -773,7 +777,7 @@ mod tests {
                 symbolic: true,
             },
         );
-        assert!(find(&ding, 0x2714).is_some());
+        assert!(find(&ding, 0x2714, &mut 0).is_some());
     }
 
     #[test]
@@ -802,10 +806,10 @@ mod tests {
                     symbolic: false,
                 },
             );
-            let (path, advance) = find(&ch, u32::from('H')).unwrap();
+            let (path, advance) = find(&ch, u32::from('H'), &mut 0).unwrap();
             assert_eq!(advance, Some(244.0));
             assert_eq!(path.flatten(0.1)[0].points[0], (100.0, 0.0));
-            assert!(find(&ch, u32::from('I')).is_none());
+            assert!(find(&ch, u32::from('I'), &mut 0).is_none());
         }
         // Zapf Dingbats names reach the Dingbats block.
         let mut set = FontSet::new();
@@ -818,7 +822,7 @@ mod tests {
                 symbolic: true,
             },
         );
-        assert!(find(&ch, 0x2714).is_some()); // a20 = heavy check mark
+        assert!(find(&ch, 0x2714, &mut 0).is_some()); // a20 = heavy check mark
     }
 
     /// A bare CFF with one glyph, `H`: a 300×700 box at x = 100, advance
@@ -837,10 +841,10 @@ mod tests {
                 symbolic: false,
             },
         );
-        let (path, advance) = find(&ch, u32::from('H')).unwrap();
+        let (path, advance) = find(&ch, u32::from('H'), &mut 0).unwrap();
         assert_eq!(advance, Some(600.0));
         assert_eq!(path.flatten(0.1)[0].points[0], (100.0, 0.0));
-        assert!(find(&ch, u32::from('I')).is_none());
+        assert!(find(&ch, u32::from('I'), &mut 0).is_none());
     }
 
     #[test]

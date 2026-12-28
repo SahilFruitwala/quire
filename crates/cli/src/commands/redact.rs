@@ -16,7 +16,7 @@ use crate::error::{Context, Error, Result, Status};
 use crate::io::{self, Input, Session};
 use crate::pages;
 use crate::show::{count, printable};
-use trim::trim;
+use trim::{affordable, trim};
 
 /// The boxes to redact on one page, in displayed coordinates.
 #[derive(Default)]
@@ -168,11 +168,12 @@ fn plan_text<'a>(
                 }
             }
         }
+        let trimming = affordable(runs.len(), others.len());
         let boxes = plan.entry(index).or_default();
         for run in runs {
             boxes.full.push(run.bbox);
             // Rotated and vertical text keeps its whole box.
-            let matched = run.at.and_then(|(line, first, last)| {
+            let matched = run.at.filter(|_| trimming).and_then(|(line, first, last)| {
                 let line = lines.get(line)?;
                 let upright = !line.vertical && line.dir.0 > 0.999;
                 line.chars.get(first..=last).filter(|_| upright)

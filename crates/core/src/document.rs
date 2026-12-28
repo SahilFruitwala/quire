@@ -28,7 +28,7 @@ use crate::limits::Limits;
 use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::objstm;
 use crate::pagetree::PageTree;
-use crate::parser::Parser;
+use crate::parser::{EndstreamMemo, Parser};
 use crate::xref::{self, Xref, XrefEntry};
 
 /// Fonts kept between content walks (D202).
@@ -89,6 +89,12 @@ pub struct Document {
     /// Bytes decoded in the current operation, against
     /// `Limits::max_total_decoded` (D140).
     decoded_total: Cell<u64>,
+    /// Work done in the current operation, against `Limits::max_work`, and
+    /// what the output's size adds to that limit.
+    work: Cell<u64>,
+    work_extra: Cell<u64>,
+    /// See [`EndstreamMemo`].
+    endstream: EndstreamMemo,
     /// Nesting of [`Document::operation`] guards.
     op_depth: Cell<u32>,
     overlay: BTreeMap<u32, Object>,
@@ -242,7 +248,13 @@ impl Document {
         }
         let mut found: Vec<(u32, XrefEntry)> = Vec::new();
         let mut scratch = Diagnostics::new(false, 0);
+        // The rebuild scan's total over object streams applies here too,
+        // failures included: each may have decoded up to the per-stream cap.
+        let mut spent: u64 = 0;
         for num in &self.xref.pending_objstms {
+            if spent >= self.limits.max_total_decoded {
+                break;
+            }
             let generation = match self.xref.get(*num) {
                 Some(XrefEntry::InUse { generation, .. }) => generation,
                 _ => continue,
@@ -250,7 +262,19 @@ impl Document {
             let Ok(Object::Stream(s)) = self.get(ObjId::new(*num, generation)) else {
                 continue;
             };
-            let Ok(decoded) = self.decoded(s) else {
+            // An unknown filter fails anyway, perhaps after others have run.
+            if !self
+                .direct_filters(&s.dict)
+                .is_ok_and(|d| filters::known(&d))
+            {
+                continue;
+            }
+            let decoded = self.decoded(s);
+            let cap = self.limits.max_stream_decoded;
+            let out = decoded.as_ref().map_or(cap, |d| d.len() as u64);
+            let raw = self.raw(s).map_or(0, |r| r.len() as u64);
+            spent = spent.saturating_add(out.max(raw));
+            let Ok(decoded) = decoded else {
                 continue;
             };
             let Ok(header) = crate::objstm::read_header(&decoded, &s.dict, &mut scratch) else {
@@ -435,6 +459,9 @@ impl Document {
             expanded: RefCell::new(BTreeSet::new()),
             depth: Cell::new(0),
             decoded_total: Cell::new(0),
+            work: Cell::new(0),
+            work_extra: Cell::new(0),
+            endstream: EndstreamMemo::default(),
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num,
@@ -519,6 +546,9 @@ impl Document {
             expanded: RefCell::new(BTreeSet::new()),
             depth: Cell::new(0),
             decoded_total: Cell::new(0),
+            work: Cell::new(0),
+            work_extra: Cell::new(0),
+            endstream: EndstreamMemo::default(),
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
             next_num: 3,
@@ -842,13 +872,78 @@ impl Document {
     /// extraction): the outermost one gets the whole
     /// `Limits::max_total_decoded` budget again, so a save's output never
     /// depends on what was done to the document before it (D140, #209).
-    /// Nested operations share their outer one's budget.
+    /// Nested operations share their outer one's budget. `Limits::max_work`
+    /// starts afresh with it.
     pub(crate) fn operation(&self) -> Operation<'_> {
         if self.op_depth.get() == 0 {
             self.decoded_total.set(0);
+            self.reset_work();
         }
         self.op_depth.set(self.op_depth.get().saturating_add(1));
         Operation(self)
+    }
+
+    /// [`Document::operation`] around an edit, which needs the document
+    /// itself and so can't hold the guard.
+    pub(crate) fn in_operation<T>(&mut self, f: impl FnOnce(&mut Document) -> T) -> T {
+        std::mem::forget(self.operation());
+        let out = f(self);
+        self.op_depth.set(self.op_depth.get().saturating_sub(1));
+        out
+    }
+
+    /// Count `units` of work, failing once the operation is over its limit,
+    /// and from then on until it ends: an error something swallows comes
+    /// back at the next call.
+    // Not inlined, here and below: its many callers would each hold a copy.
+    #[inline(never)]
+    pub(crate) fn spend(&self, units: u64) -> Result<()> {
+        self.work.set(self.work.get().saturating_add(units));
+        self.check_work()
+    }
+
+    /// The error [`Document::spend`] gave, if it has.
+    #[inline(never)]
+    pub(crate) fn check_work(&self) -> Result<()> {
+        if self.work.get() > self.work_limit() {
+            return Err(self.over_work());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn over_work(&self) -> Error {
+        Error::limit(
+            LimitKind::Work,
+            format!(
+                "operation needs more than the work limit of {} units",
+                self.work_limit()
+            ),
+        )
+    }
+
+    fn work_limit(&self) -> u64 {
+        self.limits.max_work.saturating_add(self.work_extra.get())
+    }
+
+    /// What [`Document::spend`] can still count without failing.
+    pub(crate) fn work_left(&self) -> u64 {
+        self.work_limit().saturating_sub(self.work.get())
+    }
+
+    /// Raise this operation's limit for an output of `pixels` pixels.
+    pub(crate) fn allow_pixels(&self, pixels: u64) {
+        let extra = pixels.saturating_mul(crate::work::WORK_PER_PIXEL);
+        self.work_extra
+            .set(self.work_extra.get().saturating_add(extra));
+    }
+
+    /// Start the work count afresh: for operations that go through many
+    /// pages, each with the whole limit.
+    pub(crate) fn reset_work(&self) {
+        self.work.set(0);
+        self.work_extra.set(0);
     }
 
     /// Decode `raw` by the filters `dict` lists, under the same limits as
@@ -904,6 +999,14 @@ impl Document {
             res = Err(Error::new(ErrorKind::Syntax, "stream data is damaged"));
         }
         self.diag.borrow_mut().merge(local);
+        // Inflating is work, also when the result is then refused for being
+        // too large; the next `spend` fails when this one does.
+        let made = match &res {
+            Ok(out) => out.len() as u64,
+            Err(e) if e.kind == ErrorKind::Limit(LimitKind::StreamDecoded) => cap,
+            Err(_) => 0,
+        };
+        let _ = self.spend(made / 2);
         // Unfiltered data is not capped by the filter chain; check here.
         let res = res.and_then(|out| {
             if u64::try_from(out.len()).unwrap_or(u64::MAX) > cap {
@@ -1291,7 +1394,12 @@ impl Document {
             }
             self.get(r).ok().and_then(Object::as_integer)
         };
-        let res = Parser::new(data, &self.limits, &mut local).parse_indirect(offset, &mut length);
+        let mut parser = Parser::new(data, &self.limits, &mut local);
+        // A partial document's bytes are only partly there.
+        if self.partial.is_none() {
+            parser = parser.remember(&self.endstream);
+        }
+        let res = parser.parse_indirect(offset, &mut length);
         if let Some(p) = &self.partial
             && (wanted != Some(p.hits())
                 || ((res.is_err() || local.damaged)
