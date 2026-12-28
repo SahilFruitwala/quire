@@ -72,6 +72,7 @@ fn js_err(e: Error) -> JsValue {
                 LimitKind::NestingDepth => "nesting-depth",
                 LimitKind::ResolveDepth => "ref-chain-depth",
                 LimitKind::XrefSections => "xref-sections",
+                LimitKind::Work => "work",
             }
         ),
     };

@@ -207,15 +207,22 @@ impl Type1 {
     }
 
     /// The outline of glyph `name`.
-    pub(crate) fn outline(&self, name: &str) -> Option<Path> {
-        self.outline_and_advance(name).map(|(p, _)| p)
+    pub(crate) fn outline(&self, name: &str, cost: &mut u64) -> Option<Path> {
+        self.outline_and_advance(name, cost).map(|(p, _)| p)
     }
 
     /// The outline of glyph `name` and its advance width (`hsbw`/`sbw`),
-    /// both in 1000-unit glyph space.
-    pub(crate) fn outline_and_advance(&self, name: &str) -> Option<(Path, Option<f64>)> {
+    /// both in 1000-unit glyph space. Adds what it took to `cost`
+    /// (`Limits::max_work`), whether or not it failed.
+    pub(crate) fn outline_and_advance(
+        &self,
+        name: &str,
+        cost: &mut u64,
+    ) -> Option<(Path, Option<f64>)> {
         let mut run = Run::new(self);
-        run.glyph(name, 0)?;
+        let done = run.glyph(name, 0);
+        *cost = cost.saturating_add((run.ops as u64).saturating_mul(10));
+        done?;
         let advance = run.wx.map(|w| w * self.matrix[0]);
         let m = self.matrix;
         let mut path = Path::default();
@@ -637,7 +644,7 @@ mod tests {
     fn parse_and_draw() {
         let f = Type1::parse(&box_font("box")).unwrap();
         assert!(f.has("box"));
-        let (p, advance) = f.outline_and_advance("box").unwrap();
+        let (p, advance) = f.outline_and_advance("box", &mut 0).unwrap();
         assert_eq!(advance, Some(244.0));
         let p = p.flatten(0.1);
         assert_eq!(p.len(), 1);
@@ -669,7 +676,7 @@ mod tests {
                 ]),
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             };
-            (font.outline("A"), font.outline("x"))
+            (font.outline("A", &mut 0), font.outline("x", &mut 0))
         };
         let (_, accented) = draw(line.clone());
         assert_eq!(accented.unwrap().flatten(0.1).len(), 2);

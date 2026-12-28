@@ -4165,6 +4165,20 @@ Decided 2026-12-26. Extends D271, D272 and D281, which only the JavaScript packa
 - **Fuzzing:** a new target, `extract`, runs all of it on random page content and documents.
 - **Not done:** the command-line tool (D295) doesn't have commands for them.
 
+## D307 — A limit on the work of one operation
+Decided 2026-12-28.
+- **Problem:** `Limits` bounded bytes, depth and counts, but not time. A 3 KB PDF whose forms each draw the next one ten times ran for hours, in drawing, text extraction, search and redaction alike. So did a page of different costly glyphs (what D305 left open), pages of page-sized fills, images, shadings or nested masks, and a tiling pattern in a tiling pattern.
+- **Limit:** `Limits::max_work`, 8,000,000,000 units of about a nanosecond of native time for each operation, plus 500 for each pixel of a render, so a large render of a heavy page has room. `Document::spend` counts it, the renderer and the content walks charge what they do (`work.rs`), and a drawing device reports its own work after each operator. It counts work, not time, so a file gives the same result on every machine.
+- **Past the limit:** the operation fails with `limit:work`. *Rejected:* returning what was drawn so far, as a page that silently lacks content is worse, and a redaction must not go by half a page. A save that can't finish looking at a page's images or resources keeps them as they are.
+- **Memory:** an outline of a stroke or a flattened path must fit the render limit, a parsed page 512 MB, and the caches of glyph outlines are emptied by size as well as count.
+- **Opening a damaged file:** the rebuild scan may read 16 times the file, after which each object is looked at for 1 KiB only; searches for `endstream` are remembered; object streams share `max_total_decoded`; and a `/Prev` chain may list 4 times `max_objects` entries. Each of these could take the square of the file's size, or worse.
+- **Also bounded:** form fields nested over 256 deep or with full names over 64 KiB aren't listed, and text keeps its content order once ordering a page's blocks has taken 20 million steps. `quire redact --text` keeps matches' whole boxes, which removes more, on a page with over 500 million pairs of a match and a kept character.
+- **Real files:** of 1,284 (tiers B, C and generated), none reaches the limit; the heaviest page uses 18% of it at 150 dpi. First pages drawn at 150 dpi and all text are byte for byte what they were.
+- **Crafted files** (native, 150 dpi): 15 of 21 slow ones took over 10 s, and one ran out of memory. All now draw or fail within 14 s, using under 900 MB.
+- **Size:** core WASM 2,726,092 → 2,746,220 bytes (+20,128), as the charges are spread over all of drawing. The limit in `scripts/build-wasm.sh` goes from 2,727,321 to 2,752,512 bytes (2.625 MiB).
+- **Not done:** the limit is set in Rust only, with no option in the JS, C or Python packages. It is for one page: a file of many costly pages still takes that long for each. Saving a file of hundreds of thousands of strings that never close still takes the square of its size.
+- **Tests:** `tests/work_limit.rs`, and in `xref.rs`, `parser.rs`, `fill.rs`, `content.rs`, `text/mod.rs` and the command-line tool's `matches.rs`.
+
 ## D305 — One work limit for a glyph and all its parts
 Decided 2026-12-27.
 - **Problem:** the depth of nested glyphs was limited, but not how many there were in all. One letter in a crafted font could take minutes, or all memory: a TrueType composite of 1,000 parts nested 8 deep (a 49 KB PDF), or a Type 1 or CFF accented glyph that names itself as its base and accent, which ran up to 2^10 times with 200,000 operators each. Calling a large Type 1 subroutine many times was slow too, as each call copied it.

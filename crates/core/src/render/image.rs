@@ -647,6 +647,8 @@ fn plane(doc: &Document, s: &Stream, stencil: bool, codecs: &Codecs) -> Option<P
     if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
+    doc.spend((w as u64).saturating_mul(h as u64).saturating_mul(4))
+        .ok()?;
     let mut smp = samples(&src, w, h, 1, false)?;
     if stencil {
         smp.pack_bits();
@@ -748,6 +750,11 @@ enum Conv {
         /// 8 bits through an ICC profile: its first steps, worked out for
         /// every sample value (D257).
         light: Option<Light>,
+        /// Colours converted through the space, what each costs, and the
+        /// most the work limit has room for (`Limits::max_work`).
+        misses: u64,
+        each: u64,
+        room: u64,
     },
 }
 
@@ -838,6 +845,25 @@ impl Conv {
             cache,
             cmyk8,
             light,
+            misses: 0,
+            each: cs.cost().max(1),
+            room: u64::MAX,
+        }
+    }
+
+    /// Allow conversions worth `units`; past them colours come out black
+    /// and [`Conv::owed`] is more than `units`.
+    fn limit(&mut self, units: u64) {
+        if let Conv::Space { each, room, .. } = self {
+            *room = units.checked_div(*each).unwrap_or(units);
+        }
+    }
+
+    /// What the conversions so far cost.
+    fn owed(&self) -> u64 {
+        match self {
+            Conv::Space { misses, each, .. } => misses.saturating_mul(*each),
+            _ => 0,
         }
     }
 
@@ -950,6 +976,8 @@ impl Conv {
                 max,
                 last,
                 cache,
+                misses,
+                room,
                 ..
             } => {
                 if let Some((k, c)) = last
@@ -965,6 +993,10 @@ impl Conv {
                     && *k == key
                 {
                     return *c;
+                }
+                *misses = misses.saturating_add(1);
+                if *misses > *room {
+                    return [0; 3];
                 }
                 let mut comps = [0.0f64; 32];
                 for ((o, v), (d0, d1)) in comps.iter_mut().zip(px).zip(ranges.iter()) {
@@ -1851,6 +1883,30 @@ pub(crate) fn load(
     used: &mut Option<Reduced>,
     intent: Intent,
 ) -> Option<Raster> {
+    let mut conv = None;
+    let r = read(
+        doc, dict, data, res, fit, budget, codecs, used, intent, &mut conv,
+    );
+    // Colour conversion's share of the work limit; over it, no image (and
+    // the caller's next `spend` fails).
+    doc.spend(conv.as_ref().map_or(0, Conv::owed)).ok()?;
+    r
+}
+
+/// [`load`], with its colour conversions, still to be counted, in `conv`.
+#[allow(clippy::too_many_arguments)]
+fn read(
+    doc: &Document,
+    dict: &Dict,
+    data: Data<'_>,
+    res: Option<&Dict>,
+    fit: Option<(f64, f64)>,
+    budget: usize,
+    codecs: &Codecs,
+    used: &mut Option<Reduced>,
+    intent: Intent,
+    conv: &mut Option<Conv>,
+) -> Option<Raster> {
     let src = Src {
         doc,
         dict,
@@ -2018,9 +2074,21 @@ pub(crate) fn load(
 
     let row_bytes = w.saturating_mul(n).saturating_mul(bpc).div_ceil(8);
     let mut vals = vec![0u16; w.saturating_mul(n)];
-    let mut conv = Conv::new(&cs, ranges.clone(), bpc);
+    // Decoding and drawing the samples, and the tables `Conv::new` makes.
+    let grid = (gw as u64).saturating_mul(gh as u64);
+    let samples = (w as u64).saturating_mul(h as u64).saturating_mul(n as u64);
+    let tables = (1u64 << bpc.min(8)).saturating_mul(cs.cost());
+    doc.spend(
+        samples
+            .saturating_mul(3)
+            .saturating_add(grid.saturating_mul(4))
+            .saturating_add(tables),
+    )
+    .ok()?;
+    let conv = conv.insert(Conv::new(&cs, ranges.clone(), bpc));
+    conv.limit(doc.work_left());
     // DeviceCMYK as it is, or inverted by `/Decode`.
-    let cmyk = match &conv {
+    let cmyk = match &*conv {
         Conv::Space { cmyk8: true, .. } => Some(false),
         Conv::Space { ranges, .. }
             if bpc == 8
@@ -2117,6 +2185,9 @@ pub(crate) fn load(
                 .map(|t| (t, profile, *intent)),
             _ => None,
         };
+        // Conversions made here, and the most the work limit has room for.
+        let (each, mut converted) = (cs.cost().max(1), 0u64);
+        let room = doc.work_left().checked_div(each).unwrap_or(0);
         // The row of samples below 8 bits that `bytes` holds, by its start.
         let (mut unpacked, mut bytes) = (None, Vec::new());
         let mut rows = 0u64;
@@ -2223,6 +2294,10 @@ pub(crate) fn load(
                 }
                 if mask.is_some() && rows == fy as u64 && full <= 1 << 16 && n <= 4 {
                     let mut mean = |sum: &[u64], weight: u64| {
+                        converted = converted.saturating_add(1);
+                        if converted > room {
+                            return [0; 3];
+                        }
                         for ((a, s), (d0, d1)) in avg.iter_mut().zip(sum).zip(&ranges) {
                             *a = d0 + (*s as f64 / weight as f64) * (d1 - d0) / max;
                         }
@@ -2315,6 +2390,10 @@ pub(crate) fn load(
                             let c = match space_cache.get(slot) {
                                 Some(Some((k, c))) if *k == key => *c,
                                 _ => {
+                                    converted = converted.saturating_add(1);
+                                    if converted > room {
+                                        doc.spend(converted.saturating_mul(each)).ok()?;
+                                    }
                                     let c = to_rgb8(&cs, &avg);
                                     if let Some(e) = space_cache.get_mut(slot) {
                                         *e = Some((key, c));
@@ -2341,6 +2420,7 @@ pub(crate) fn load(
                 rows = 0;
             }
         }
+        doc.spend(converted.saturating_mul(each)).ok()?;
         return Some(Raster {
             w: ow,
             h: oh,
@@ -2432,7 +2512,7 @@ pub(crate) fn load(
             // cut short takes the general path below, which reads the
             // missing samples as 0.
             if rgb8
-                && let Some(t) = rgb_tables(&conv)
+                && let Some(t) = rgb_tables(conv)
                 && let Some(row) = smp.data.get(start..start.saturating_add(row_bytes))
             {
                 rgb_row(t, row, orow);
@@ -2452,7 +2532,7 @@ pub(crate) fn load(
                     let (groups, rest) = orow.as_chunks_mut::<16>();
                     let (from, tail) = row.as_chunks::<4>().0.as_chunks::<16>();
                     for (d, p) in groups.iter_mut().zip(from) {
-                        cmyk_group(&mut conv, &cs, invert, p, d);
+                        cmyk_group(conv, &cs, invert, p, d);
                     }
                     (orow, row) = (rest, tail.as_flattened());
                 }
@@ -2540,7 +2620,7 @@ pub(crate) fn load(
                             continue;
                         }
                         let mut group = [[0; 4]; 16];
-                        cmyk_group(&mut conv, &cs, invert, p, &mut group);
+                        cmyk_group(conv, &cs, invert, p, &mut group);
                         for ((d, [r, g, b, _]), a) in to.zip(group).zip(al) {
                             if *a != 0 {
                                 *d = premultiply([r, g, b], *a, matte);
@@ -2721,6 +2801,15 @@ impl Document {
         let _op = self.operation();
         let intent = intent_of(dict, Intent::default());
         let data = Data::Stream(s);
+        // An image's pixels add to the work limit, as a page's do.
+        let side = |k: &[u8]| {
+            self.get_key(dict, k)
+                .ok()
+                .and_then(number)
+                .map_or(0, |v| v.max(0.0) as u64)
+        };
+        let pixels = side(b"Width").saturating_mul(side(b"Height"));
+        self.allow_pixels(pixels.min(MAX_PIXELS as u64));
         let r = load(
             self, dict, data, None, None, budget, codecs, &mut None, intent,
         )?;

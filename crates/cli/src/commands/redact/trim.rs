@@ -13,6 +13,16 @@ const EPSILON: f64 = 0.01;
 const VERTICAL: f64 = 0.25;
 /// Most the sides give way, as a part of the outermost character's width.
 const SIDE: f64 = 1.0 / 3.0;
+/// Most matches times kept characters that a page is trimmed for. A real page
+/// stays far below this (5,000 characters is at most about 6 million); beyond
+/// it matches keep their whole boxes, which removes more, never less.
+const MAX_PAIRS: usize = 500_000_000;
+
+/// Whether `trim`, run for each of `matches` over `others` kept characters,
+/// stays within [`MAX_PAIRS`].
+pub fn affordable(matches: usize, others: usize) -> bool {
+    matches.saturating_mul(others) <= MAX_PAIRS
+}
 
 fn touches(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
@@ -141,5 +151,12 @@ mod tests {
         ];
         let others = line(15.0, 12.5, 1);
         assert_eq!(trim(area, &matched, &others), area);
+    }
+
+    #[test]
+    fn affordable_up_to_the_bound() {
+        assert!(affordable(MAX_PAIRS, 1));
+        assert!(!affordable(MAX_PAIRS + 1, 1));
+        assert!(!affordable(usize::MAX, usize::MAX));
     }
 }

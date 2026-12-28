@@ -405,8 +405,8 @@ impl Backend for Lines {
         Ok(())
     }
 
-    fn glyph(&mut self, _: &State, _: &Rc<Path>, _: &Matrix, _: &Paint) -> Result<()> {
-        Ok(())
+    fn glyph(&mut self, _: &State, _: &Rc<Path>, _: &Matrix, _: &Paint) -> Result<usize> {
+        Ok(0)
     }
 
     fn image(

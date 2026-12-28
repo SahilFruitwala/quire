@@ -102,6 +102,22 @@ pub enum ColourSpace {
 }
 
 impl ColourSpace {
+    /// About what converting one colour costs, in `Limits::max_work`
+    /// units.
+    pub(crate) fn cost(&self) -> u64 {
+        match self {
+            ColourSpace::Special {
+                tint: Some((alt, f)),
+                ..
+            } => f.cost().saturating_add(alt.cost()),
+            ColourSpace::Indexed { base, .. } => base.cost().saturating_add(20),
+            ColourSpace::Pattern(Some(base)) => base.cost(),
+            ColourSpace::Icc { .. } => 300,
+            ColourSpace::Lab { .. } | ColourSpace::CalRgb { .. } => 100,
+            _ => 20,
+        }
+    }
+
     /// Number of colour components.
     pub fn components(&self) -> usize {
         match self {

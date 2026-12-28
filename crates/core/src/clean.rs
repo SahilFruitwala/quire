@@ -33,6 +33,7 @@ use crate::content::{self, MAX_FORM_DEPTH, Op};
 use crate::document::Document;
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::pagetree::Page;
+use crate::work;
 
 /// The resource categories pruned. Others (`/ProcSet` and unknown keys) are
 /// kept as written.
@@ -124,6 +125,8 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
         *n = n.saturating_add(1);
     }
     for (page, ids) in pages.iter().zip(&lists) {
+        // Each page and owner has the whole work limit.
+        doc.reset_work();
         let ops = page_ops(doc, page, ids.as_deref(), &uses, trim, gray, &mut plan);
         let loc = page_loc(doc, page);
         c.seen.insert(page.id);
@@ -146,8 +149,10 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
     // Forms, patterns, soft masks and Type 3 fonts with their own resources,
     // found while scanning (and while scanning those).
     while let Some(id) = c.owners.pop() {
+        doc.reset_work();
         c.owner(id);
     }
+    doc.reset_work();
     c.finish(&mut plan);
     plan
 }
@@ -179,6 +184,11 @@ fn decode(doc: &Document, id: ObjId) -> Option<Vec<u8>> {
         return None;
     }
     doc.decoded_whole(s).ok()
+}
+
+/// Content stream `id` parsed, to scan it; `None` when it can't be.
+fn parsed(doc: &Document, id: ObjId) -> Option<Vec<Op>> {
+    content::parse_charged(doc, &decode(doc, id)?).ok()
 }
 
 /// The page's content as operations, after sanitizing, with its rewrite
@@ -390,11 +400,8 @@ impl<'a> Cleaner<'a> {
         if d.get(b"Type").and_then(Object::as_name) == Some(b"Font") {
             self.charprocs(d, res, &mut used, 0, &mut stack);
         } else {
-            match decode(doc, id) {
-                Some(data) => {
-                    let ops = content::parse(&data);
-                    self.scan(&ops, res, &mut used, 0, &mut stack);
-                }
+            match parsed(doc, id) {
+                Some(ops) => self.scan(&ops, res, &mut used, 0, &mut stack),
                 None => used.unknown = true,
             }
         }
@@ -423,11 +430,8 @@ impl<'a> Cleaner<'a> {
                 used.unknown = true;
                 continue;
             };
-            match decode(doc, id) {
-                Some(data) => {
-                    let ops = content::parse(&data);
-                    self.scan(&ops, res, used, depth.saturating_add(1), stack);
-                }
+            match parsed(doc, id) {
+                Some(ops) => self.scan(&ops, res, used, depth.saturating_add(1), stack),
                 None => used.unknown = true,
             }
         }
@@ -479,11 +483,8 @@ impl<'a> Cleaner<'a> {
         if is_font {
             self.charprocs(d, res, used, depth, stack);
         } else {
-            match decode(doc, id) {
-                Some(data) => {
-                    let ops = content::parse(&data);
-                    self.scan(&ops, res, used, depth.saturating_add(1), stack);
-                }
+            match parsed(doc, id) {
+                Some(ops) => self.scan(&ops, res, used, depth.saturating_add(1), stack),
                 None => used.unknown = true,
             }
         }
@@ -516,6 +517,11 @@ impl<'a> Cleaner<'a> {
     ) {
         let doc = self.doc;
         for op in ops {
+            // Over the work limit: what's left is unread.
+            if doc.spend(work::OP).is_err() {
+                used.unknown = true;
+                return;
+            }
             let operands = op.operands();
             let name = |i: usize| operands.get(i).and_then(Object::as_name);
             match op.operator() {
