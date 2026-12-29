@@ -451,7 +451,7 @@ pub(crate) struct Line {
     /// [`Shaper`](crate::Shaper)).
     items: Vec<u8>,
     /// Its advance in 1/1000 em, and the glyphs the font doesn't have.
-    width: f64,
+    pub(crate) width: f64,
     pub(crate) missing: usize,
 }
 

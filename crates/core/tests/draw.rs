@@ -13,7 +13,7 @@
 use quire_pdf::{
     AnnotFlatten, Color, Dict, Document, DrawFont, DrawMode, Drawing, ErrorKind, FillRule,
     FlattenOptions, ImageFit, ImageStamp, Name, ObjId, Object, OpenOptions, Pixmap, Rect,
-    RenderOptions, SaveOptions, StampMode, Stream, StreamData, TextOptions,
+    RenderOptions, SaveOptions, SearchOptions, StampMode, Stream, StreamData, TextOptions,
 };
 
 fn font(name: &str) -> Vec<u8> {
@@ -963,5 +963,91 @@ fn content_without_an_open_path_is_written_as_before() {
         let page = doc.pages().unwrap()[0].clone();
         let out = String::from_utf8(doc.page_content(&page).unwrap()).unwrap();
         assert_eq!(out, format!("{before}{square}"), "{body}");
+    }
+}
+
+/// The corners of the box around the quads where `page` has `query`.
+fn found(doc: &Document, query: &str) -> [f64; 4] {
+    let text = doc.page_text(0, &TextOptions::default()).unwrap();
+    let hits = text.search(query, &SearchOptions::default());
+    assert_eq!(hits.len(), 1, "{query}: {}", text.text());
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for q in &hits[0] {
+        for &(x, y) in q {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+    }
+    b
+}
+
+#[test]
+fn hidden_text_is_read_at_its_width_and_not_seen() {
+    let body = "0.8 g 0 0 300 200 re f";
+    for extra in ["", "/Rotate 90 /CropBox [20 10 260 190]"] {
+        let mut doc = with_content(body, extra);
+        let before = render(&doc);
+        let mut d = Drawing::new();
+        d.hidden_text(
+            20.0,
+            50.0,
+            "Scanned words",
+            DrawFont::default(),
+            12.0,
+            150.0,
+        )
+        .hidden_text(20.0, 90.0, "narrow", DrawFont::default(), 12.0, 25.0)
+        // Nothing to stretch.
+        .hidden_text(20.0, 120.0, "", DrawFont::default(), 12.0, 10.0);
+        assert_eq!(doc.draw(0, &d, DrawMode::Append).unwrap().missing, 0);
+        let doc = reopen(&doc);
+        assert_eq!(render(&doc).data, before.data, "{extra}");
+        for (query, x0, x1) in [("Scanned words", 20.0, 170.0), ("narrow", 20.0, 45.0)] {
+            let b = found(&doc, query);
+            assert!((b[0] - x0).abs() < 0.5 && (b[2] - x1).abs() < 0.5, "{b:?}");
+        }
+    }
+}
+
+#[test]
+fn text_after_hidden_text_is_seen() {
+    let mut doc = blank();
+    let f = doc.add_font(&font("text-latin.ttf"), 0).unwrap();
+    let mut d = Drawing::new();
+    d.fill_color(Color::Gray(0.0))
+        .hidden_text(10.0, 40.0, "Unseen", DrawFont::Embedded(f), 24.0, 100.0)
+        .text(10.0, 100.0, "Seen", DrawFont::Embedded(f), 24.0);
+    doc.draw(0, &d, DrawMode::Append).unwrap();
+    // And a later drawing's.
+    let mut d = Drawing::new();
+    d.text(10.0, 160.0, "Also", DrawFont::Embedded(f), 24.0);
+    doc.draw(0, &d, DrawMode::Append).unwrap();
+    let doc = reopen(&doc);
+    let px = render(&doc);
+    let ink = |y0: u32, y1: u32| {
+        (y0..y1)
+            .flat_map(|y| (10..110).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(&px, x, y)[0] < 128)
+            .count()
+    };
+    assert_eq!(ink(20, 48), 0);
+    assert!(ink(80, 108) > 50);
+    assert!(ink(140, 168) > 50);
+    assert!((found(&doc, "Unseen")[2] - 110.0).abs() < 0.5);
+}
+
+#[test]
+fn hidden_text_needs_a_positive_width() {
+    for width in [0.0, -1.0, f64::NAN, f64::INFINITY, 2e9] {
+        let mut doc = blank();
+        let before = doc.save(&SaveOptions::default()).unwrap();
+        let mut d = Drawing::new();
+        d.hidden_text(10.0, 40.0, "x", DrawFont::default(), 12.0, width);
+        let e = doc.draw(0, &d, DrawMode::Append).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgument, "{width}");
+        assert_eq!(
+            doc.save(&SaveOptions::default()).unwrap(),
+            before,
+            "{width}"
+        );
     }
 }

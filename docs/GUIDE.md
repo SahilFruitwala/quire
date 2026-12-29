@@ -24,6 +24,8 @@ The package is ESM only and ships its own types. There are no native dependencie
 
 Three more optional packages hold data: the substitute fonts for rendering ([`quire-pdf-fonts`](../fonts/latin/README.md), [`-fonts-cjk`](../fonts/cjk/README.md); see [Render](#render)) and the CID maps for CJK text ([`quire-pdf-cmaps`](../fonts/cmaps/README.md); see [Text](#text)).
 
+[`quire-pdf-ocr`](../ocr/README.md) reads scanned pages; see [OCR](#ocr).
+
 Using another language? See the READMEs for [Python](../python/README.md), [Rust](../crates/core/README.md) and [C](../crates/ffi/README.md), or the [command-line tool](../crates/cli/README.md).
 
 ## Setup: Node and browsers
@@ -1057,6 +1059,24 @@ In Rust: `TextPage::search`, `search_ignoring_accents`, and `search_pattern` wit
 **HTML:** `pdf.pageText(0, { format: "html" })` gives an HTML fragment: a `<div class="page">` the size of the page, each block and line placed where it is on the page (in points), and each span styled with its font family, size, weight, style and color. Text is escaped and nothing else from the PDF reaches the markup. In Rust: `TextPage::to_html()`.
 
 Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode` map comes out as U+FFFD until Adobe's maps are registered (above). Right-to-left lines are put in reading order from where their glyphs are, without explicit embeddings or isolates, so a line that mixes directions may come in another word order than it was written in.
+
+### OCR
+
+`@sahil_fruitwala/quire-pdf-ocr`, a package of its own, makes scanned pages searchable: it reads their English text with Tesseract and adds it over the scan as invisible text. The page looks as before, and `pageText`, `search` and PDF viewers find the words. It runs in workers, on this machine only.
+
+```js
+import { loadOcr } from "@sahil_fruitwala/quire-pdf-ocr";
+
+await using ocr = await loadOcr({ workers: 2 });
+await ocr.addTextLayer(pdf, { pages: "1-10", onPage: (r) => console.log(r.page, r.words) });
+```
+
+- Pages with text are left alone; `force: true` reads them too.
+- Scans in JBIG2 or JPEG 2000 need the codecs module registered, or they are reported as `skipped: "blank"`.
+- `ocr.recognize(pdf, page)` gives the words, their quads and confidence without changing the document.
+- A page takes a few seconds. Turned and slightly tilted pages are set right first. English only, and no handwriting.
+
+To write such a layer from another OCR engine, use `Drawing.text` with `hidden: { width }`: invisible text, stretched to the width of the word on the scan.
 
 ### Extract images and fonts
 

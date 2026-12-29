@@ -818,7 +818,8 @@ export class Drawing {
   /**
    * One line of `text` with its baseline starting at (`x`, `y`), in the
    * fill colour. `opts.font`: a handle from `Pdf.addFont` or a standard font
-   * name (default "Helvetica"); `opts.size` (12).
+   * name (default "Helvetica"); `opts.size` (12). `opts.hidden`
+   * (`{ width }`): invisible text stretched to `width` points.
    */
   text(x, y, text, opts = {}) {
     if (typeof text !== "string") throw invalid("text must be a string");
@@ -826,7 +827,12 @@ export class Drawing {
     let id = -1;
     if (f !== null && typeof f === "object" && Number.isInteger(f.font)) id = f.font;
     else if (typeof f !== "string") throw invalid("font must be a standard font name or a handle from addFont");
-    this.#op(23, x, y, size, id);
+    const hidden = opts?.hidden;
+    if (hidden === undefined) this.#op(23, x, y, size, id);
+    else {
+      if (hidden === null || typeof hidden !== "object") throw invalid("hidden takes { width }");
+      this.#op(24, x, y, size, id, hidden.width);
+    }
     this.#strs.push(text);
     if (id < 0) this.#strs.push(f);
     return this;

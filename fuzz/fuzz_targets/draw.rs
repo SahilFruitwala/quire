@@ -35,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
         } else {
             FillRule::EvenOdd
         };
-        match c[0] % 24 {
+        match c[0] % 25 {
             0 => d.move_to(n(0), n(1)),
             1 => d.line_to(n(0), n(1)),
             2 => d.curve_to(n(0), n(1), n(2), n(3), n(1), n(0)),
@@ -75,6 +75,7 @@ fuzz_target!(|data: &[u8]| {
                 },
             ),
             22 => d.text(n(0), n(1), "Hé→Ω", DrawFont::default(), n(2)),
+            23 => d.hidden_text(n(0), n(1), "Hé→Ω", DrawFont::default(), n(2), n(3)),
             _ => d.fill_color(Color::Gray(u(0))),
         };
     }

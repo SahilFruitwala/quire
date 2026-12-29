@@ -97,6 +97,8 @@ enum Cmd {
         text: String,
         font: DrawFont,
         size: f64,
+        /// Hidden text stretched to this width ([`Drawing::hidden_text`]).
+        width: Option<f64>,
     },
 }
 
@@ -224,6 +226,29 @@ impl Drawing {
             text: text.to_owned(),
             font,
             size,
+            width: None,
+        })
+    }
+    /// One line of invisible text (text rendering mode 3, ISO 32000-2
+    /// §9.3.6), baseline starting at (`x`, `y`) and stretched horizontally
+    /// to advance `width` points: a text layer over a scan, which can be
+    /// selected and searched. Text with no width of its own draws nothing.
+    pub fn hidden_text(
+        &mut self,
+        x: f64,
+        y: f64,
+        text: &str,
+        font: DrawFont,
+        size: f64,
+        width: f64,
+    ) -> &mut Self {
+        self.push(Cmd::Text {
+            x,
+            y,
+            text: text.to_owned(),
+            font,
+            size,
+            width: Some(width),
         })
     }
 }
@@ -488,10 +513,14 @@ impl Document {
                         text,
                         font,
                         size,
+                        width,
                     } => {
                         finite(&[*x, *y])?;
                         if !(size.is_finite() && *size > 0.0 && *size <= 10_000.0) {
                             return Err(bad("size must be above 0 and at most 10000"));
+                        }
+                        if width.is_some_and(|w| !(w > 0.0 && w <= 1e9)) {
+                            return Err(bad("hidden text width must be above 0 and at most 1e9"));
                         }
                         // The first pass only checks the font.
                         let text = if dry { "" } else { text };
@@ -499,6 +528,12 @@ impl Document {
                         let Some(line) = s.lines.first().filter(|l| !l.is_empty()) else {
                             continue;
                         };
+                        // Horizontal scale, so that the advance is `width`.
+                        let sx = width.map_or(1.0, |w| w * 1000.0 / (line.width * size));
+                        // No advance of its own, or one too small to stretch.
+                        if !(sx > 0.0 && sx <= 1e9) {
+                            continue;
+                        }
                         out.missing = out.missing.saturating_add(line.missing);
                         if let Some(id) = s.embedded
                             && !fonts.contains(&id)
@@ -508,8 +543,17 @@ impl Document {
                         let k = resource(self, &mut res, "Font", "QF", s.font);
                         ops.push(op(b"BT", vec![]));
                         ops.push(op(b"Tf", vec![Object::Name(k), real(*size)]));
-                        ops.push(op(b"Tm", nums(&[1.0, 0.0, 0.0, -1.0, *x, *y])));
+                        // Rendering mode 3 outlives the text object: put
+                        // back 0 for what follows.
+                        let mode = |m| op(b"Tr", vec![Object::Integer(m)]);
+                        if width.is_some() {
+                            ops.push(mode(3));
+                        }
+                        ops.push(op(b"Tm", nums(&[sx, 0.0, 0.0, -1.0, *x, *y])));
                         self.show(s.embedded, line, &mut ops)?;
+                        if width.is_some() {
+                            ops.push(mode(0));
+                        }
                         ops.push(op(b"ET", vec![]));
                     }
                 }

@@ -1,9 +1,10 @@
 # Publishes the optional data packages to npm: @sahil_fruitwala/quire-pdf-fonts,
-# -fonts-cjk and -cmaps (D66, D107, D180). They are versioned on their own, in
-# fonts/*/package.json, and change rarely, so they are not part of the release
-# in version.yml. Run this by hand after bumping a package's version: each
-# package is published only if its version isn't on npm yet.
-name: Publish fonts
+# -fonts-cjk and -cmaps (D66, D107, D180), and the OCR package, -ocr (D309).
+# They are versioned on their own, in fonts/*/package.json and ocr/package.json,
+# and change rarely, so they are not part of the release in version.yml. Run
+# this by hand after bumping a package's version: each package is published only
+# if its version isn't on npm yet.
+name: Publish fonts and OCR
 
 on:
   workflow_dispatch:
@@ -19,7 +20,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Build and publish the font and CMap packages
+    name: Build and publish the font, CMap and OCR packages
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -40,11 +41,12 @@ jobs:
         run: |
           pip install --quiet fonttools==4.60.1
           python3 scripts/build-fonts.py
+          node scripts/build-ocr.mjs
       - name: npm pack
         run: |
           mkdir -p dist
-          for p in quire-fonts quire-fonts-cjk quire-cmaps; do
-            npm pack "./target/fonts/$p" --pack-destination dist
+          for p in fonts/quire-fonts fonts/quire-fonts-cjk fonts/quire-cmaps ocr/quire-ocr; do
+            npm pack "./target/$p" --pack-destination dist
           done
           ls -l dist
       - uses: actions/upload-artifact@v4
@@ -57,9 +59,9 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for p in quire-fonts quire-fonts-cjk quire-cmaps; do
-            name=$(node -p "require('./target/fonts/$p/package.json').name")
-            version=$(node -p "require('./target/fonts/$p/package.json').version")
+          for p in fonts/quire-fonts fonts/quire-fonts-cjk fonts/quire-cmaps ocr/quire-ocr; do
+            name=$(node -p "require('./target/$p/package.json').name")
+            version=$(node -p "require('./target/$p/package.json').version")
             if npm view "$name@$version" version >/dev/null 2>&1; then
               echo "$name@$version is already on npm; skipped."
             else

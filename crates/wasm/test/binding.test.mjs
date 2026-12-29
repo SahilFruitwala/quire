@@ -1810,6 +1810,31 @@ test("Drawing and draw: paths, state, images and text (#139)", () => {
   throwsCode(() => new Drawing().text(0, 0, "x", { font: 0 }), "invalid-argument");
 });
 
+test("Drawing.text with hidden: unseen, selectable text stretched to a width", () => {
+  using pdf = Pdf.create();
+  pdf.insertBlankPage(1, { width: 300, height: 200 });
+  const blank = pdf.renderPage(0).data;
+  const d = new Drawing().text(20, 50, "Scanned words", { hidden: { width: 150 } });
+  assert.deepEqual(pdf.draw(0, d), { missing: 0 });
+  assert.deepEqual(pdf.renderPage(0).data, blank);
+  using again = Pdf.open(pdf.save(), { strict: true });
+  assert.equal(again.pageText(0).trim(), "Scanned words");
+  const [quad] = again.search("Scanned words")[0].quads;
+  assert.ok(Math.abs(quad[0] - 20) < 0.5 && Math.abs(quad[2] - 170) < 0.5, `${quad}`);
+  // Text drawn after it is seen.
+  const font = pdf.addFont(readFileSync(new URL("../../core/tests/data/text-latin.ttf", import.meta.url)));
+  pdf.draw(0, new Drawing().text(20, 100, "Unseen", { font, hidden: { width: 40 } }).text(20, 150, "Seen", { font }));
+  assert.notDeepEqual(pdf.renderPage(0).data, blank);
+  const before = pdf.save();
+  for (const width of [0, -1]) {
+    throwsCode(() => pdf.draw(0, new Drawing().text(0, 0, "x", { hidden: { width } })), "invalid-argument");
+  }
+  assert.deepEqual(pdf.save(), before);
+  for (const hidden of [true, null, {}, { width: "1" }, { width: NaN }, { width: Infinity }]) {
+    throwsCode(() => new Drawing().text(0, 0, "x", { hidden }), "invalid-argument");
+  }
+});
+
 test("addField, resetFields and calculationOrder (#137)", () => {
   using pdf = Pdf.create();
   pdf.insertBlankPage(1, { width: 300, height: 200 });

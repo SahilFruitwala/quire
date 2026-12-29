@@ -1,0 +1,18 @@
+{
+  "name": "@sahil_fruitwala/quire-pdf-ocr",
+  "version": "1.0.0",
+  "description": "OCR for @sahil_fruitwala/quire-pdf: makes scanned pages searchable with English text recognised by Tesseract (WASM)",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "ocr" },
+  "publishConfig": { "access": "public", "provenance": true },
+  "type": "module",
+  "types": "./index.d.ts",
+  "sideEffects": ["./worker.js"],
+  "exports": {
+    ".": { "types": "./index.d.ts", "node": "./node.js", "default": "./index.js" },
+    "./tesseract-core.wasm": "./tesseract-core.wasm",
+    "./eng.traineddata": "./eng.traineddata"
+  },
+  "peerDependencies": { "@sahil_fruitwala/quire-pdf": ">=1.61.0" },
+  "files": ["*.js", "*.d.ts", "tesseract-core.wasm", "eng.traineddata", "LICENSE", "LICENSE-*.txt", "NOTICE.txt"]
+}
