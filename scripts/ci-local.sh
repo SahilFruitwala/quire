@@ -146,6 +146,9 @@ job_wasm() {
   node scripts/smoke.mjs
   step "wasm: binding tests"
   node --test crates/wasm/test/*.test.mjs
+  step "wasm: OCR package tests"
+  node scripts/build-ocr.mjs
+  node --test ocr/test/*.test.mjs
   step "wasm: fetch tier-B corpus"
   node scripts/fetch-corpus.mjs
   (cd tests/harness && npm ci --silent)

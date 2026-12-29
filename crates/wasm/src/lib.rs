@@ -1547,15 +1547,20 @@ impl RawPdf {
                     };
                     d.image(img, r, fit)
                 }
-                23 => {
+                23 | 24 => {
                     let (x, y, size, id) = (num()?, num()?, num()?, num()?);
+                    // 24 is hidden text, with the width to stretch it to.
+                    let width = if c == 24 { Some(num()?) } else { None };
                     let t = text()?;
                     let font = if id < 0.0 {
                         DrawFont::Standard(text()?)
                     } else {
                         DrawFont::Embedded(quire_pdf::FontId(id as u32))
                     };
-                    d.text(x, y, &t, font, size)
+                    match width {
+                        Some(w) => d.hidden_text(x, y, &t, font, size, w),
+                        None => d.text(x, y, &t, font, size),
+                    }
                 }
                 _ => return Err(bad("unknown drawing command")),
             };

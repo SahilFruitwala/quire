@@ -455,7 +455,7 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 - **Rendering:** Quire gets its own renderer (umbrella #79, design in #112). This replaces D39's "stock pdf.js" for rendering. pdf.js and MuPDF stay black-box references in the render gate (#124), never dependencies (D7).
 - **Input formats:** PDF, plus CBZ and single or multi-frame image files opened as documents (#143).
 - **Output formats:** PDF, PNG, JPEG, SVG and text (plain, HTML, JSON) (#123, #127, #144).
-- **Out of scope:** XPS, EPUB, FB2, MOBI, OCR, HTML layout, printer outputs (PCL, PWG, PostScript), and executing PDF JavaScript (calculation order is honoured, scripts are not run; #137).
+- **Out of scope:** XPS, EPUB, FB2, MOBI, OCR (reversed for JavaScript by D309), HTML layout, printer outputs (PCL, PWG, PostScript), and executing PDF JavaScript (calculation order is honoured, scripts are not run; #137).
 - **Order:** the content-stream parser and rewriter (#93) comes first: redaction, the render interpreter (#113), cleaning (#141) and vector trimming (#108) all build on it. Redaction still closes D5's v1.1 item.
 
 ## D46 — Content-stream parser and rewriter (#93)
@@ -4344,3 +4344,33 @@ Decided 2026-12-27, at the owner's go-ahead. Amends D157 and D238. v1.57.0 and v
 - *Rejected:* `cargo-zigbuild`, which D302 uses for the command-line tool. Zig's linker ignores the list of symbols to export, so the x86_64 library exported 8,858 instead of the C API's 154, and was 10.4 MB in gzip instead of 8.8 MB.
 - **Signing:** lld signs the arm64 library ad hoc, as Apple's linker does. macOS wouldn't load it otherwise.
 - **Tests:** a release no longer tests the arm64 wheel; x86_64 never was. `wheel-macos-test.yml` tests both from the newest release on a Mac, once a week or by hand, apart from releases so that its wait holds nothing back.
+
+## D309 — OCR as an optional npm package, with Tesseract
+Decided 2026-12-28, at the owner's go-ahead. Reverses D45's "OCR is out of scope", for JavaScript only. Rust, C, Python and the command line still have none.
+- **API:** `@sahil_fruitwala/quire-pdf-ocr`. `loadOcr({ workers })` gives an `Ocr`: `addTextLayer(pdf)` writes the words over the scan as invisible text, so it can be selected, searched and read by `pageText`; `recognize(pdf, page)` returns them with their quads and confidence.
+- **Why Tesseract** (Apache-2.0), through the npm package `tesseract-wasm` 0.11.0 (BSD-2-Clause, Tesseract 5.3.0) and the `tessdata_fast` English model. Compared with ocrs 0.14.0, in Rust, on 120 black and white 300 dpi scans of the UNLV/ISRI set (letters, magazines, newspapers, reports), ocrs at the half resolution that suits it better:
+
+| | Tesseract | ocrs |
+|---|---|---|
+| Words read, 120 scans | 98.4% | 94.2% |
+| Of the words given, right | 93.7% | 89.1% |
+| Median time a page, WASM in Node 22, 8 pages | 3.6 s | 29.5 s |
+| Engine and model, in brotli | 2.2 MB | 11.7 MB |
+
+  - *Rejected:* ocrs, for the above, and because its models are reported to be CC BY-SA 4.0, which isn't on the allowlist.
+  - *Rejected:* the larger `tessdata_best` model: 98.4% against 98.1% on 60 of the scans, for about 2.5 times the time (one page) and nearly four times the size.
+  - *Not chosen yet:* our own build of a newer Tesseract. It would need Emscripten in the release.
+- **Its own package**, versioned on its own and published by `publish-fonts.yml`, so the core doesn't grow. `scripts/build-ocr.mjs` copies the engine and model in from downloads pinned by SHA-256. *Rejected:* a dependency on `tesseract-wasm`: its `exports` hide the WASM file from bundlers, and it has no model.
+- **Languages:** any Tesseract model the caller supplies (`language: "eng+ara"`, `tessdata`: a folder, or an object from name to URL or bytes). Only English is in the package. The engine takes one model, so several languages are one engine each: all read the page, lines are matched by their boxes, and words in one place are taken from the language surest of them. *Rejected:* our own build of the engine that loads several, for the reason above.
+- **Turned and tilted pages** are set right before reading. Tilt up to 5° is the angle at which rows of dark pixels change most sharply: without it Tesseract reads 70% of the words on pages tilted by 3°, with it 98%. For quarter turns the page is read as it lies, and the other ways up only if the engine is unsure of that. On 16 languages and 10 English scans the mean word confidence was 0.86 or more upright and 0.64 or less the wrong way up; the limit is 0.75. *Rejected:* the engine's own detector, which is made for Latin letters and called upright Russian, Greek, Hebrew, Hindi, Bengali, Tamil and Korean pages turned.
+- **Korean** is read a second time as one column, and that reading kept if it says over 2% more: looking for columns, Tesseract takes letters for specks and lost 37% of a page. Pages in columns may then be read across.
+- **In workers only**, as a page takes seconds. Pages are rendered as workers come free, so memory doesn't grow with the document.
+- **All or nothing:** every page is read before any is changed, and the layers are one edit. Pages with text are skipped unless `force`. A page with images that renders empty, such as JBIG2 without the codecs module, is reported as `blank`.
+- **`Drawing::hidden_text`** (JS `text(…, { hidden: { width } })`) is new in the core: text rendering mode 3 (ISO 32000-2, 9.3.6), stretched by the text matrix to the width of the word on the scan. In an embedded font each character gets a code of its own, glyph or not, and nothing is shaped. The package brings a 624-byte font without outlines (`scripts/gen-ocr-font.py`), so the layer takes any script.
+  - Words go in the order they are shown, and right-to-left ones last letter first: Quire, pdf.js, PDFium and Poppler (black box) then read Hebrew and Arabic in order, which they didn't when written in reading order.
+  - A hidden space goes between words, or justified lines are read back with words joined, but not where the engine's plain text has none (Chinese, Japanese, Thai). There a single character is written with its neighbour, as PDFium drops one written alone.
+  - *Rejected:* `opacity(0)`: renderers would still look for the font and draw it, and tools that look for a scan's text layer go by the rendering mode.
+- **Checks:** through the package, 10 pages of each of eight sets give the share of words Tesseract gives by itself, within 0.1%, or more, read back with `pageText`. MuPDF 1.28 (PyMuPDF, black box) finds the same words in the files on three of the sets, within 0.1%, and the page renders the same. It works in Chromium through Vite 8, built and with its dev server.
+- **Against MuPDF** (PyMuPDF 2.3, MuPDF 1.28.7, black box), same models, two rendered pages with blur and noise in each of 16 languages, each file read by several readers and the best result taken: in 14 the characters right are within 1 point of each other, and Thai has the same characters with fewer out of order. In Arabic 98.7% of the words are right against 89.1%, and with English on the same page 99.5% against 89.9%. A vertical Japanese page: 99.7% of the characters, against text that can't be used.
+- **Known limits:** no handwriting; a page with little text may be read as it lies. Bad photocopies are hard: 80% of the words of 30 simulated ones. Safari and Firefox weren't tried.
+- **Size:** core WASM 2,746,220 → 2,746,981 bytes (+761). The package is 2.7 MB.

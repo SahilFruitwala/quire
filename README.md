@@ -24,6 +24,7 @@ A from-scratch PDF engine written in Rust and shipped to JavaScript and TypeScri
 | Extraction | List a document's images and fonts, and extract them as files (`images`, `extractImage`, `fonts`, `extractFont`) |
 | Rendering | `renderPage` draws text, paths, shading, images and inline images, transparency and annotations to RGBA/RGB/gray pixels, or `renderPageImage` to a PNG, JPEG, PNM or PAM file; `renderCbz` writes pages as a comic book archive (CBZ), `renderPageSvg` writes a page as SVG, and `Pdf.pagesToPdf` redraws pages as a new PDF of plain drawing commands (experimental) |
 | Text | `pageText` extracts a page's text in reading order, as plain text or HTML; `textPage` gives blocks, lines and spans with fonts, sizes, colours and boxes, and optionally every character's quad; `search` finds text, a regular expression, or text ignoring accents, and returns its quads; `pageTables` returns a page's tables and `pageMarkdown` writes the page as Markdown. CJK fonts without `/ToUnicode` need Adobe's CMaps from the optional `@sahil_fruitwala/quire-pdf-cmaps` (`registerCidMaps`, D107, D269) |
+| OCR | Read the text on scanned pages, in English or any language with a Tesseract model, and add it as invisible text that can be selected and searched, turning and straightening pages as needed; in JavaScript with the optional `@sahil_fruitwala/quire-pdf-ocr` |
 
 **Docs:** [`docs/GUIDE.md`](docs/GUIDE.md) is the usage guide (setup, recipes, errors, performance). The typed reference is `crates/wasm/js/api.d.ts`.
 
@@ -37,6 +38,7 @@ Design decisions are recorded in `docs/DECISIONS.md` and terms in `docs/GLOSSARY
 | `@sahil_fruitwala/quire-pdf-codecs` | JBIG2, JPEG 2000 and WebP images; text shaping (`/shaping`); TrueType instructions for fonts such as DFKaiShu and MingLiU (`/instructions`); signature verification (`/signatures`); barcodes (`/barcodes`) | [npm](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs) | [README](crates/codecs/js/README.md) |
 | `@sahil_fruitwala/quire-pdf-fonts`, `-fonts-cjk` | Substitute fonts for rendering | npm | [Latin](fonts/latin/README.md), [CJK](fonts/cjk/README.md) |
 | `@sahil_fruitwala/quire-pdf-cmaps` | Text from CJK fonts without `/ToUnicode` | npm | [README](fonts/cmaps/README.md) |
+| `@sahil_fruitwala/quire-pdf-ocr` | OCR: makes scanned pages searchable | npm | [README](ocr/README.md) |
 | Python (`import quire`) | Python 3.9+ | PyPI: [`quire-pdf-engine`](https://pypi.org/project/quire-pdf-engine/) | [README](python/README.md) |
 | `quire-pdf` | Rust | git dependency; not on crates.io | [README](crates/core/README.md) |
 | `quire` | The command line, on macOS, Linux and Windows | [download](crates/cli/README.md#install) | [README](crates/cli/README.md) |

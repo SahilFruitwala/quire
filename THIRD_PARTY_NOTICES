@@ -266,6 +266,40 @@ Adobe's CMap resources, commit f5cf3bca7fdfeaceb77aa82847e974f2306c20b4
   Copyright 1990-2023 Adobe. All rights reserved.
   License: BSD-3-Clause
 
+Engine and data in the optional OCR package (D309)
+--------------------------------------------------
+
+Not compiled into any other artefact: the separate npm package
+@sahil_fruitwala/quire-pdf-ocr (ocr), built by scripts/build-ocr.mjs from
+sources pinned by URL and SHA-256. It carries the licences as LICENSE-*.txt,
+and a NOTICE.txt.
+
+tesseract-wasm 0.11.0 (tesseract.js, modified as NOTICE.txt says, and
+tesseract-core.wasm)
+  https://github.com/robertknight/tesseract-wasm
+  Copyright (c) 2022, Robert Knight and tesseract-wasm contributors
+  License: BSD-2-Clause
+
+Tesseract 5.3.0 and its English model from tessdata_fast 4.1.0 (unmodified)
+  https://github.com/tesseract-ocr/tesseract
+  https://github.com/tesseract-ocr/tessdata_fast
+  License: Apache-2.0
+
+Leptonica 1.83.1
+  http://www.leptonica.org
+  Copyright (C) 2001-2020 Leptonica
+  License: BSD-2-Clause
+
+Comlink, inside tesseract.js
+  https://github.com/GoogleChromeLabs/comlink
+  Copyright 2019 Google LLC
+  License: Apache-2.0
+
+Emscripten runtime, inside tesseract.js and tesseract-core.wasm
+  https://github.com/emscripten-core/emscripten
+  Copyright (c) 2010-2014 Emscripten authors
+  License: MIT
+
 Build and test tools (not distributed)
 --------------------------------------
 

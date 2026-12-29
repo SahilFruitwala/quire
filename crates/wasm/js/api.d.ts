@@ -379,8 +379,16 @@ export class Drawing {
    * Line breaks become spaces; for wrapped text in a box use `drawText`.
    * `font`: a handle from `addFont` or a standard font name (default
    * "Helvetica"); `size` defaults to 12.
+   *
+   * With `hidden`, the text is invisible (text rendering mode 3) and
+   * stretched horizontally to advance `width` points, above 0. It draws
+   * nothing a render shows, but can be selected, searched and read by
+   * `pageText`: a text layer over a scan. A font from `addFont` keeps the
+   * characters it has no glyph for too, so any font does for any script. The
+   * characters are placed as given, left to right: give right-to-left words
+   * as they are shown, last letter first.
    */
-  text(x: number, y: number, text: string, opts?: { font?: FontHandle | string; size?: number }): this;
+  text(x: number, y: number, text: string, opts?: { font?: FontHandle | string; size?: number; hidden?: { width: number } }): this;
 }
 
 /**
