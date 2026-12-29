@@ -1,33 +1,54 @@
 // The engine's thread: a Web Worker (module type) in browsers, a
-// worker_threads Worker in Node. It takes { op: "init", wasm, model }, then
+// worker_threads Worker in Node. It takes { op: "init", wasm, models }, then
 // { op: "page", image, straighten, dpi } one at a time, and replies { ok } or
 // { error }.
 import { createOCREngine } from "./tesseract.js";
-import { parseHocr } from "./hocr.js";
+import { markSpaces, mergeReadings, parseHocr } from "./hocr.js";
 import { IDENTITY, apply, compose, findSkew, rotate, rotateQuarter, toRgba } from "./image.js";
 
-let engine;
+/** One engine a language. */
+let engines;
 
-const load = (image) => engine.loadImage(toRgba(image));
+/** How much more a Korean page has to say read as one column to be read so. */
+const KOREAN_GAIN = 1.02;
 
-/**
- * The quarter turns clockwise that `image`'s text is turned by. The engine
- * answers 270° also when it can't tell (little text, capitals, digits), so
- * an answer counts only if the page turned back by it doesn't contradict it.
- */
-function quarterTurns(image) {
-  const seen = (img) => {
-    load(img);
-    return ((Math.round(engine.getOrientation().rotation / 90) % 4) + 4) % 4;
-  };
-  const after = (q) => seen(rotateQuarter(image, 4 - q));
-  const q = seen(image);
-  if (q === 0) return 0;
-  const left = after(q);
-  if (left === 0 || (left === 3 && q !== 3)) return q;
-  if (left === 3) return 0;
-  return [1, 2, 3].find((other) => other !== q && after(other) === 0) ?? 0;
+const mostlyHangul = (lines) => {
+  const text = lines.flatMap((l) => l.words.map((w) => w.text)).join("");
+  return (text.match(/\p{Script=Hangul}/gu)?.length ?? 0) * 2 > text.length;
+};
+
+/** The lines `engine` reads on `rgba`; as one column when `column`. */
+function recognize(engine, rgba, column = false) {
+  engine.loadImage(rgba);
+  // Loading an image goes back to finding the columns.
+  if (column) engine.setVariable("tessedit_pageseg_mode", "4");
+  const lines = markSpaces(parseHocr(engine.getHOCR()), engine.getText());
+  engine.clearImage();
+  return lines;
 }
+
+/** How much `lines` says, and how surely. */
+function score(lines) {
+  let sum = 0;
+  for (const { words } of lines) for (const { text, confidence } of words) sum += [...text].length * (confidence - 0.5);
+  return sum;
+}
+
+/** The lines on `image`, from all the languages. */
+function read(image) {
+  const rgba = toRgba(image);
+  return mergeReadings(engines.map((engine) => {
+    const lines = recognize(engine, rgba);
+    // Looking for columns, the engine can take Korean letters for specks and
+    // lose whole lines.
+    if (!mostlyHangul(lines)) return lines;
+    const column = recognize(engine, rgba, true);
+    return score(column) > KOREAN_GAIN * score(lines) ? column : lines;
+  }));
+}
+
+/** Quarter turns clockwise a line runs in the image it was read from. */
+const quarters = (line) => Math.round(-line.textangle / 90) & 3;
 
 /**
  * The engine's lines, from the image it read to the page's pixels: `back`
@@ -37,8 +58,8 @@ function quarterTurns(image) {
 function place(lines, back, turned) {
   const linear = [...back.slice(0, 4), 0, 0];
   return lines.map((line) => {
-    // Quarter turns clockwise of this line in the image (vertical margin text).
-    const k = ((Math.round(-line.textangle / 90) % 4) + 4) % 4;
+    // Not 0 for vertical margin text.
+    const k = quarters(line);
     // A box's corners, clockwise from the top left as the line reads.
     const corners = ([x0, y0, x1, y1]) => {
       const c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
@@ -60,7 +81,7 @@ function place(lines, back, turned) {
     const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
     const [x0, y0, x1, y1] = line.bbox;
     return {
-      words: line.words.map(({ text, confidence, bbox }) => ({ text, confidence, quad: corners(bbox).flatMap((p) => apply(back, ...p)) })),
+      words: line.words.map(({ text, confidence, space, bbox }) => ({ text, confidence, space, quad: corners(bbox).flatMap((p) => apply(back, ...p)) })),
       baseline: apply(back, ...start),
       // Within half a turn of the page's angle.
       angle: Math.round((angle - 360 * Math.round((angle - turned) / 360)) * 100) / 100,
@@ -69,34 +90,82 @@ function place(lines, back, turned) {
   });
 }
 
+/**
+ * How a reading looks: `upright` when the engine is sure of it and most of it
+ * is in level lines; `score` to compare those that aren't; `vertical`, the
+ * turn of most of its characters' lines when those are vertical, else 0.
+ */
+function judge(lines) {
+  let words = 0, sum = 0;
+  const characters = [0, 0, 0, 0];
+  for (const line of lines) {
+    for (const { text, confidence } of line.words) {
+      const length = [...text].length;
+      words++;
+      sum += confidence;
+      characters[quarters(line)] += length;
+    }
+  }
+  const [level, down, over, up] = characters, total = level + down + over + up;
+  return {
+    upright: words > 0 && sum / words >= 0.75 && level * 2 > total,
+    score: score(lines),
+    vertical: (down + up) * 2 > total ? (up >= down ? 3 : 1) : 0,
+  };
+}
+
+/** `image` read as if its text is turned `q` quarter turns clockwise, and any tilt. */
+function attempt(image, q) {
+  let img = image, back = IDENTITY;
+  if (q) {
+    img = rotateQuarter(image, 4 - q);
+    back = img.back;
+  }
+  const skew = findSkew(img);
+  if (skew) {
+    img = rotate(img, -skew);
+    back = compose(back, img.back);
+  }
+  const lines = read(img);
+  return { lines, back, turned: Math.round((q * 90 + skew) * 10) / 10, ...judge(lines) };
+}
+
+/**
+ * The reading of the page the right way up, which the engine's confidence
+ * tells; its orientation detector is wrong on upright pages of many scripts.
+ */
+function straightened(image) {
+  let best = attempt(image, 0);
+  if (best.upright) return best;
+  // With vertical lines, first the turn that levels them.
+  for (const q of new Set([best.vertical || 2, 2, 1, 3])) {
+    const next = attempt(image, q);
+    if (next.upright) return next;
+    if (next.score > Math.max(0, best.score)) best = next;
+  }
+  return best;
+}
+
 function readPage({ image, straighten, dpi }) {
   // The engine takes 70 to 2400, and warns outside that.
-  engine.setVariable("user_defined_dpi", String(Math.round(Math.min(2400, Math.max(70, dpi)))));
-  let img = image, back = IDENTITY, turned = 0;
-  if (straighten) {
-    const q = quarterTurns(img);
-    if (q) {
-      img = rotateQuarter(img, 4 - q);
-      back = img.back;
-    }
-    const skew = findSkew(img);
-    if (skew) {
-      img = rotate(img, -skew);
-      back = compose(back, img.back);
-    }
-    turned = Math.round((q * 90 + skew) * 10) / 10;
-  }
-  load(img);
-  const lines = parseHocr(engine.getHOCR());
-  engine.clearImage();
+  for (const engine of engines) engine.setVariable("user_defined_dpi", String(Math.round(Math.min(2400, Math.max(70, dpi)))));
+  const { lines, back, turned } = straighten ? straightened(image) : { lines: read(image), back: IDENTITY, turned: 0 };
   return { lines: place(lines, back, turned), angle: turned };
 }
 
 async function reply(m) {
   try {
     if (m.op === "page") return { ok: readPage(m) };
-    engine = await createOCREngine({ wasmBinary: m.wasm });
-    engine.loadModel(m.model);
+    engines = [];
+    for (const { name, data } of m.models) {
+      const engine = await createOCREngine({ wasmBinary: m.wasm });
+      try {
+        engine.loadModel(data);
+      } catch (e) {
+        throw new Error(`the '${name}' model did not load: ${e?.message ?? e}`);
+      }
+      engines.push(engine);
+    }
     return { ok: true };
   } catch (e) {
     return { error: String(e?.message ?? e) };

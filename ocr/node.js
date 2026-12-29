@@ -30,9 +30,12 @@ const env = {
 };
 
 /**
- * Load the engine and the English model and start `workers` workers (1 by
- * default). `wasmUrl` and `modelUrl` say where else to read them from. Call
- * `close()` when done, or the workers keep the process running.
+ * Load the engine and the models of `language` (default "eng"; "eng+ara" for
+ * two) and start `workers` workers (1 by default). `tessdata` is where the
+ * `.traineddata` files are: a folder, or an object from language name to path,
+ * URL or bytes; only English is bundled. `wasmUrl` says where else to read the
+ * engine from. Call `close()` when done, or the workers keep the process
+ * running.
  */
 export function loadOcr(opts) {
   return open(env, opts);

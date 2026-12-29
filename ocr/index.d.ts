@@ -4,6 +4,8 @@ export interface OcrWord {
   text: string;
   /** 0–1 */
   confidence: number;
+  /** Whether a space comes before it: Chinese, Japanese and Thai words have none between them. */
+  space: boolean;
   /** Corners in displayed-page points, clockwise from the word's top left as read: [x0,y0,…,x3,y3]. */
   quad: number[];
 }
@@ -84,14 +86,25 @@ export class Ocr {
 export interface LoadOcrOptions {
   /** Workers, so pages read at once; 1–64, default 1. */
   workers?: number;
+  /**
+   * The Tesseract languages to read, joined by "+", such as "eng+ara" or
+   * "script/Latin"; default "eng". Each needs its model in `tessdata`, except
+   * "eng".
+   */
+  language?: string;
+  /**
+   * Where the models (`<name>.traineddata`) are: a folder with every named
+   * language, "eng" included; or an object from name to a URL (in Node also a
+   * path) or the bytes, where "eng" may be left out. A relative URL is resolved
+   * as `fetch` resolves it.
+   */
+  tessdata?: string | URL | Record<string, string | URL | Uint8Array | ArrayBuffer>;
   /** Where the engine is, if not beside this package's modules. */
   wasmUrl?: string | URL;
-  /** Where the model (`eng.traineddata`) is. */
-  modelUrl?: string | URL;
 }
 
 /**
- * Load the engine and the English model and start the workers. `close()` the
+ * Load the engine and the models and start the workers. `close()` the
  * result when done: in Node the workers keep the process running.
  */
 export function loadOcr(opts?: LoadOcrOptions): Promise<Ocr>;

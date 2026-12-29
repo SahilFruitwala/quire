@@ -1,7 +1,13 @@
-// Reading Tesseract's hOCR, and fitting its words to a standard font. Pure.
+// Reading Tesseract's hOCR, putting several languages' readings of a page
+// together, and ordering a word for the text layer. Pure.
 
 const LINES = new Set(["ocr_line", "ocr_header", "ocr_caption", "ocr_textfloat"]);
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+// The direction marks Tesseract puts round right-to-left text.
+const BIDI = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// A letter of a right-to-left script.
+const RTL = /(?=\p{L})[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/u;
 
 const decode = (s) => s.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (all, e) => {
   if (e[0] !== "#") return ENTITIES[e] ?? all;
@@ -44,7 +50,7 @@ export function parseHocr(html) {
       const at = open.findLastIndex((e) => e.tag === tag);
       for (const e of at < 0 ? [] : open.splice(at).reverse()) {
         if (e.word) {
-          e.word.text = decode(e.word.text).trim();
+          e.word.text = decode(e.word.text).replace(BIDI, "").trim();
           if (e.word.text && line) line.words.push(e.word);
           word = null;
         }
@@ -77,18 +83,142 @@ export function parseHocr(html) {
   return lines;
 }
 
-// What Windows-1252, and so a standard font's WinAnsiEncoding, has.
-const WIN_ANSI = /^[\x20-\x7e\xa0-\xff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]*$/u;
-const LOOKALIKES = { "‐": "-", "‑": "-", "‒": "–", "―": "—", "−": "-", "′": "'", "″": '"', "‛": "‘", "‟": "“", "⁄": "/", "∕": "/" };
+/**
+ * Set `space` on each word of `lines`: whether whitespace comes before it in
+ * `text`, the engine's plain text of the page. hOCR doesn't say, and Chinese,
+ * Japanese and Thai words have none between them. Returns `lines`.
+ */
+export function markSpaces(lines, text) {
+  const plain = text.replace(BIDI, "");
+  let at = 0;
+  for (const { words } of lines) {
+    for (const word of words) {
+      let start = at;
+      while (/\s/.test(plain[start] ?? "")) start++;
+      const found = plain.startsWith(word.text, start);
+      word.space = !found || start > at;
+      if (found) at = start + word.text.length;
+    }
+  }
+  return lines;
+}
+
+/** The share of two boxes' union that both cover. */
+function shared([a0, a1, a2, a3], [b0, b1, b2, b3]) {
+  const w = Math.min(a2, b2) - Math.max(a0, b0), h = Math.min(a3, b3) - Math.max(a1, b1);
+  return w > 0 && h > 0 ? (w * h) / ((a2 - a0) * (a3 - a1) + (b2 - b0) * (b3 - b1) - w * h) : 0;
+}
+
+/** The mean confidence of `words`, by their characters; -1 without any. */
+function mean(words) {
+  let sum = 0, count = 0;
+  for (const { text, confidence } of words) {
+    const length = [...text].length;
+    sum += confidence * length;
+    count += length;
+  }
+  return count ? sum / count : -1;
+}
+
+/** Whether most of the letters of `text` are of right-to-left scripts. */
+export function rightToLeft(text) {
+  const letters = text.match(/\p{L}/gu) ?? [];
+  return letters.filter((l) => RTL.test(l)).length * 2 > letters.length;
+}
+
+/** Turn round each run of neighbours in `list` that pass `test`. */
+function reverseRuns(list, test) {
+  for (let i = 0, j = 0; i < list.length; i = j + 1) {
+    for (j = i; j < list.length && test(list[j]); j++);
+    list.splice(i, j - i, ...list.slice(i, j).reverse());
+  }
+}
+
+/** One line from the readings of it, by language order. */
+function mergeLine(readings) {
+  const base = readings.reduce((a, b) => (mean(b.words) > mean(a.words) ? b : a));
+  // Quarter turns clockwise the line runs, and the box's side along it.
+  const k = Math.round(-base.textangle / 90) & 3, axis = k & 1;
+  const overlap = ({ bbox: a }, { bbox: b }) =>
+    Math.min(a[axis + 2], b[axis + 2]) - Math.max(a[axis], b[axis]) > 0.3 * Math.min(a[axis + 2] - a[axis], b[axis + 2] - b[axis]);
+  // Words in the same place, whichever language read them.
+  let clusters = [];
+  for (const word of readings.flatMap((line) => line.words)) {
+    const joined = clusters.filter((c) => c.some((other) => overlap(other, word)));
+    clusters = clusters.filter((c) => !joined.includes(c));
+    clusters.push([...joined.flat(), word]);
+  }
+  const chosen = clusters.map((cluster) => {
+    // Each language's words there, in its own order; the surest one's count.
+    const each = readings.map((line) => line.words.filter((w) => cluster.includes(w)));
+    const scores = each.map(mean);
+    const language = scores.indexOf(Math.max(...scores));
+    const words = each[language], text = words.map((w) => w.text).join("");
+    const at = Math.min(...words.map(({ bbox: [x0, y0, x1, y1] }) => [x0, y0, -x1, -y1][k]));
+    return { language, words, text, at };
+  });
+  if (chosen.every((c) => c.language === chosen[0].language)) return readings[chosen[0].language];
+  // From the order shown to the order read.
+  chosen.sort((a, b) => a.at - b.at);
+  if (rightToLeft(chosen.map((c) => c.text).join(""))) {
+    chosen.reverse();
+    reverseRuns(chosen, (c) => !RTL.test(c.text) && /[\p{L}\p{N}]/u.test(c.text));
+  } else {
+    reverseRuns(chosen, (c) => RTL.test(c.text));
+  }
+  return { ...base, words: chosen.flatMap((c) => c.words) };
+}
 
 /**
- * `text` in the characters Helvetica covers: ligatures and other forms
- * spelled out, accents it lacks dropped, "?" for the rest.
+ * One list of lines from each language's reading of the same image: of the
+ * words in one place, those of the language surest of them.
  */
-export function winAnsi(text) {
-  return Array.from(text.normalize("NFC"), (c) => {
-    if (WIN_ANSI.test(c)) return c;
-    const plain = LOOKALIKES[c] ?? c.normalize("NFKD").replace(/\p{M}/gu, "").replaceAll("⁄", "/");
-    return plain && WIN_ANSI.test(plain) ? plain : "?";
-  }).join("");
+export function mergeReadings(readings) {
+  if (readings.length === 1) return readings[0];
+  const [first, ...others] = readings;
+  // For each line of the page, the readings of it.
+  const groups = first.map((line) => [line]);
+  for (const lines of others) {
+    const free = new Set(lines);
+    for (const group of groups) {
+      const [line] = group;
+      let best = null, share = 0.5;
+      for (const other of free) {
+        const s = other.textangle === line.textangle ? shared(line.bbox, other.bbox) : 0;
+        if (s > share) [best, share] = [other, s];
+      }
+      if (best) {
+        group.push(best);
+        free.delete(best);
+      }
+    }
+    // Lines none before saw go after the nearest one above in their column.
+    for (const line of free) {
+      if (groups.some(([kept]) => shared(kept.bbox, line.bbox) > 0.1)) continue;
+      const [x0, y0, x1] = line.bbox;
+      let at = 0, top = -Infinity;
+      groups.forEach(([{ bbox }], i) => {
+        if (bbox[1] < y0 && bbox[1] > top && bbox[0] < x1 && bbox[2] > x0) [at, top] = [i + 1, bbox[1]];
+      });
+      groups.splice(at, 0, [line]);
+    }
+  }
+  return groups.map(mergeLine);
+}
+
+/**
+ * A word as it is shown left to right, which is the order the text layer is
+ * written in; readers put it back. Words without right-to-left letters stay as
+ * they are, but for the punctuation round a number in a right-to-left line
+ * (`rtl`), which changes sides: "2024." is shown as ".2024".
+ */
+export function visualOrder(word, rtl = false) {
+  const reverse = (s) => Array.from(s).reverse().join("");
+  if (!RTL.test(word)) {
+    if (!rtl || /\p{L}/u.test(word) || !/\p{N}/u.test(word)) return word;
+    const [, before, number, after] = /^([.,:;!?()[\]]*)(.*?)([.,:;!?()[\]]*)$/su.exec(word);
+    return reverse(after) + number + reverse(before);
+  }
+  // Numbers and Latin letters run left to right all the same.
+  return reverse(word).replace(/[\p{N}A-Za-z]+(?:[.,:\/-][\p{N}A-Za-z]+)*/gu, reverse);
 }

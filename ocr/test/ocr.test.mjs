@@ -2,8 +2,10 @@
 // scripts/build-ocr.mjs first). The scans are pages Quire writes and renders.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const at = (path) => new URL(`../../${path}`, import.meta.url);
 
@@ -16,7 +18,7 @@ if (!existsSync(peer)) {
 const { Pdf, PdfName, Drawing, imagesToPdf } = await import(at("crates/wasm/pkg/node.js"));
 const { loadOcr } = await import(at("target/ocr/quire-ocr/node.js"));
 const { findSkew, rotate, rotateQuarter, apply, compose, downsample, toRgba } = await import(at("target/ocr/quire-ocr/image.js"));
-const { parseHocr, winAnsi } = await import(at("target/ocr/quire-ocr/hocr.js"));
+const { markSpaces, mergeReadings, parseHocr, visualOrder } = await import(at("target/ocr/quire-ocr/hocr.js"));
 
 const FONT = readFileSync(at("crates/core/tests/data/text-latin.ttf"));
 const LINES = [
@@ -27,12 +29,15 @@ const LINES = [
 ];
 const WORDS = ["quick", "Optical", "recognition", "selected", "Invoice", "1,284.50"];
 const [WIDTH, HEIGHT] = [420, 200];
+/** Where scripts/build-ocr.mjs puts the models of the other languages. */
+const MODELS = fileURLToPath(at("target/ocr/test-models"));
+const model = (name) => join(MODELS, `${name}.traineddata`);
 
-/** A page of English text, as a PDF with real text. */
-function original(lines = LINES) {
+/** A page of text (English, unless told), as a PDF with real text. */
+function original(lines = LINES, bytes = FONT) {
   const pdf = Pdf.create();
   pdf.insertBlankPage(1, { width: WIDTH, height: HEIGHT });
-  const font = pdf.addFont(FONT);
+  const font = pdf.addFont(bytes);
   lines.forEach((line, i) => pdf.drawText(0, line, [40, 40 + i * 30, 400, 70 + i * 30], { size: 12, font }));
   return pdf;
 }
@@ -76,15 +81,15 @@ before(async () => {
 });
 after(() => ocr.close());
 
-/** The scan drawn turned `degrees` clockwise, and where a point of it goes. */
-function turned(degrees) {
+/** The scan (or `image`) drawn turned `degrees` clockwise, and where a point of it goes. */
+function turned(degrees, image = png) {
   const a = (degrees * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
   const width = Math.ceil(WIDTH * Math.abs(cos) + HEIGHT * Math.abs(sin) - 1e-6);
   const height = Math.ceil(WIDTH * Math.abs(sin) + HEIGHT * Math.abs(cos) - 1e-6);
   const matrix = [cos, sin, -sin, cos, (width - cos * WIDTH + sin * HEIGHT) / 2, (height - sin * WIDTH - cos * HEIGHT) / 2];
   const pdf = Pdf.create();
   pdf.insertBlankPage(1, { width, height });
-  pdf.draw(0, new Drawing().transform(matrix).image(png, [0, 0, WIDTH, HEIGHT], { fit: "fill" }));
+  pdf.draw(0, new Drawing().transform(matrix).image(image, [0, 0, WIDTH, HEIGHT], { fit: "fill" }));
   return { pdf, map: (x, y) => apply(matrix, x, y) };
 }
 
@@ -106,10 +111,83 @@ test("hocr: lines, words, entities and what is left out", () => {
   assert.deepEqual(parseHocr("<div class='ocr_page' title='bbox 0 0 1 1'></div>"), []);
 });
 
-test("hocr: text in the characters Helvetica covers", () => {
-  assert.equal(winAnsi("Café “naïve” — 5€ ½ ²"), "Café “naïve” — 5€ ½ ²");
-  assert.equal(winAnsi("ﬁne ﬂow − ‐ ′ ā Ａ"), "fine flow - - ' a A");
-  assert.equal(winAnsi("a→b 中"), "a?b ?");
+test("hocr: direction marks are left out of words", () => {
+  const word = (text) => `<span class='ocrx_word' title='bbox 1 2 9 9; x_wconf 90'>${text}</span>`;
+  const [line] = parseHocr(`<span class='ocr_line' title='bbox 1 2 9 9'>${word("\u200f&#x5d0;\u202c")}${word("\u200e\u2069")}</span>`);
+  assert.deepEqual(line.words.map((w) => w.text), ["א"]);
+});
+
+test("spaces come from the engine's text", () => {
+  const words = (...texts) => texts.map((text) => ({ text }));
+  const lines = [{ words: words("日本", "語", "ab", "cd") }, { words: words("ef", "lost", "gh", "i") }];
+  assert.equal(markSpaces(lines, "日本語 \u200fab\u200ecd\nef gh i\n"), lines);
+  assert.deepEqual(lines.map((l) => l.words.map((w) => w.space)), [[false, false, true, false], [true, true, true, true]]);
+});
+
+test("words are written in the order they are shown", () => {
+  assert.equal(visualOrder("Quire"), "Quire");
+  assert.equal(visualOrder("2024."), "2024.");
+  assert.equal(visualOrder("שלום,"), ",םולש");
+  assert.equal(visualOrder("(עולם)"), ")םלוע(");
+  // Numbers and Latin letters keep their direction, Arabic digits too.
+  assert.equal(visualOrder("ב-12.5abc"), "12.5abc-ב");
+  assert.equal(visualOrder("ع٢٠٢٤،"), "،٢٠٢٤ع");
+  // In a right-to-left line, the punctuation round a number changes sides.
+  assert.equal(visualOrder("2024.", true), ".2024");
+  assert.equal(visualOrder("(12.5%),", true), ",)12.5%(");
+  assert.equal(visualOrder("Quire.", true), "Quire.");
+  assert.equal(visualOrder("—", true), "—");
+});
+
+/** A line of words, each `[text, from, to, confidence]`, running along x. */
+function line(words, { y = 10, textangle = 0 } = {}) {
+  return {
+    bbox: [Math.min(...words.map((w) => w[1])), y, Math.max(...words.map((w) => w[2])), y + 10],
+    textangle,
+    size: 10,
+    words: words.map(([text, from, to, confidence]) => ({ text, confidence, bbox: [from, y, to, y + 10] })),
+  };
+}
+const texts = (lines) => lines.map((l) => l.words.map((w) => w.text).join(" "));
+
+test("readings: of the words in one place, the surest language's", () => {
+  const only = [line([["a", 0, 10, 0.5]])];
+  assert.equal(mergeReadings([only]), only);
+
+  // One language surer everywhere: its own line, however the other split it,
+  // and in its own order.
+  const poor = line([["x", 0, 4, 0.2], ["y", 5, 30, 0.3], ["z", 45, 70, 0.1]]);
+  const good = line([["אב", 40, 70, 0.9], ["Hello", 20, 30, 0.9], ["!", 0, 10, 0.9]]);
+  assert.equal(mergeReadings([[poor], [good]])[0], good);
+  assert.equal(mergeReadings([[good], [poor]])[0], good);
+
+  // A left-to-right line with two right-to-left words, which read backwards.
+  const english = line([["Say", 0, 30, 0.95], ["uoy", 40, 60, 0.2], ["ih", 70, 90, 0.3], ["twice", 100, 150, 0.95]]);
+  const hebrew = line([["vvv", 100, 150, 0.1], ["שלום", 70, 90, 0.9], ["לך", 40, 60, 0.9], ["ppp", 0, 30, 0.2]]);
+  assert.deepEqual(texts(mergeReadings([[english], [hebrew]])), ["Say שלום לך twice"]);
+  assert.deepEqual(texts(mergeReadings([[hebrew], [english]])), ["Say שלום לך twice"]);
+
+  // A right-to-left line with a left-to-right run.
+  const latin = line([["x7", 0, 40, 0.2], ["New", 50, 80, 0.95], ["York", 90, 120, 0.95], ["qq", 130, 200, 0.2]]);
+  const rtl = line([["ראשון", 130, 200, 0.9], ["ימ", 90, 120, 0.2], ["תמ", 50, 80, 0.2], ["אחרון", 0, 40, 0.9]]);
+  assert.deepEqual(texts(mergeReadings([[latin], [rtl]])), ["ראשון New York אחרון"]);
+
+  // As sure as each other: the language named first.
+  const one = line([["one", 0, 30, 0.8], ["1", 40, 60, 0.9]]), two = line([["two", 0, 30, 0.8], ["2", 40, 60, 0.95]]);
+  assert.deepEqual(texts(mergeReadings([[one], [two]])), ["one 2"]);
+});
+
+test("readings: lines only some languages saw", () => {
+  const first = [line([["top", 0, 90, 0.9]], { y: 0 }), line([["end", 0, 90, 0.9]], { y: 80 })];
+  const second = [
+    line([["tqp", 0, 90, 0.5]], { y: 1 }),
+    line([["middle", 0, 90, 0.8]], { y: 40 }),
+    // Over the last line, but too little to be the same: dropped.
+    line([["junk", 60, 150, 0.9]], { y: 82 }),
+  ];
+  const third = [line([["muddle", 0, 90, 0.6]], { y: 40 }), line([["side", 0, 90, 0.6]], { y: 40, textangle: 90 })];
+  assert.deepEqual(texts(mergeReadings([first, second, third])), ["top", "middle", "end"]);
+  assert.deepEqual(texts(mergeReadings([[], second])), ["tqp", "middle", "junk"]);
 });
 
 /** Rows of short dark dashes, like lines of text. */
@@ -298,8 +376,152 @@ test("page selections, and arguments that are refused", async () => {
   await assert.rejects(ocr.recognize(pdf, 0, { lang: "eng" }), /unknown recognize option 'lang'/);
   await assert.rejects(ocr.addTextLayer(pdf, { force: 1 }), TypeError);
   await assert.rejects(loadOcr({ workers: 0 }), RangeError);
-  await assert.rejects(loadOcr({ modelUrl: at("LICENSE") }), /could not start the OCR engine/);
+  await assert.rejects(loadOcr({ modelUrl: at("LICENSE") }), /unknown loadOcr option 'modelUrl'/);
   await assert.rejects(loadOcr({ wasmUrl: "/no/such/file" }), /ENOENT/);
+});
+
+test("languages and models that are refused", async () => {
+  await assert.rejects(loadOcr({ language: ["eng"] }), TypeError);
+  for (const [language, name] of [["", ""], ["eng+", ""], ["../eng", "../eng"], ["eng deu", "eng deu"]]) {
+    await assert.rejects(loadOcr({ language }), { name: "RangeError", message: `'${name}' is not a language name` });
+  }
+  await assert.rejects(loadOcr({ language: "eng+fra" }), /no model for 'fra': .*tessdata/);
+  await assert.rejects(loadOcr({ language: "heb", tessdata: {} }), /no model for 'heb'/);
+  await assert.rejects(loadOcr({ language: "constructor", tessdata: {} }), /no model for 'constructor'/);
+  for (const tessdata of [5, null, [], new Map(), new Uint8Array(1)]) await assert.rejects(loadOcr({ tessdata }), TypeError);
+  await assert.rejects(loadOcr({ tessdata: { eng: 5 } }), /tessdata\['eng'\] must be/);
+  // A folder is read for every language, English too.
+  await assert.rejects(loadOcr({ language: "eng", tessdata: MODELS }), (e) => /could not read the 'eng' model/.test(e.message) && e.cause.code === "ENOENT");
+  await assert.rejects(loadOcr({ language: "heb", tessdata: { heb: "/no/such/file" } }), /could not read the 'heb' model: ENOENT/);
+  await assert.rejects(loadOcr({ tessdata: { eng: at("LICENSE") } }), /could not start the OCR engine: the 'eng' model did not load/);
+  const half = readFileSync(model("heb")).subarray(0, 1000);
+  await assert.rejects(loadOcr({ language: "eng+heb", tessdata: { heb: half } }), /the 'heb' model did not load/);
+});
+
+test("models from a folder, a URL, a path or bytes", async () => {
+  const lines = ["Zwölf Boxkämpfer jagen Viktor quer über", "den großen Sylter Deich. Schöne Grüße!"];
+  using want = original(lines);
+  using pdf = scanned(want);
+  const folder = mkdtempSync(join(tmpdir(), "quire-ocr-"));
+  try {
+    mkdirSync(join(folder, "script"));
+    copyFileSync(model("deu"), join(folder, "script", "Deu.traineddata"));
+    const url = pathToFileURL(MODELS);
+    const bytes = readFileSync(model("deu"));
+    // A view into a larger buffer: only its own bytes are the model.
+    const view = new Uint8Array(bytes.length + 16);
+    view.set(bytes, 8);
+    for (const [language, tessdata] of [
+      ["deu", MODELS], ["deu+deu", `${MODELS}/`], ["deu", url], ["deu", `${url}/`], ["script/Deu", folder],
+      ["deu", { deu: model("deu") }], ["deu", { deu: pathToFileURL(model("deu")) }],
+      ["deu", { deu: view.subarray(8, 8 + bytes.length) }], ["deu", { deu: new Uint8Array(bytes).buffer }],
+    ]) {
+      const german = await loadOcr({ language, tessdata });
+      assert.equal((await german.recognize(pdf, 0)).text, lines.join("\n"), `${language} ${tessdata}`);
+      await german.close();
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A right-to-left line as it is shown, left to right, which is how the test
+ * page draws it: shaping, and so reordering, isn't in the core.
+ */
+const asShown = (text) => Array.from(text, (c) => ({ "(": ")", ")": "(" })[c] ?? c).reverse().join("")
+  .replace(/[\dA-Za-z]+(?:[.,][\dA-Za-z]+)*/g, (run) => Array.from(run).reverse().join(""));
+
+const HEBREW = [
+  "כל בני האדם נולדו בני חורין",
+  "ושווים בערכם ובזכויותיהם, שנת 2024.",
+  "כולם חוננו בתבונה ובמצפון (לפיכך) חובה",
+  "לנהוג איש ברעהו ברוח של אחוה",
+];
+const paragraphs = (pdf) => pdf.pageText(0).split("\n").filter(Boolean);
+
+test("a Hebrew scan is read, and its layer reads back in order, upright or turned", async () => {
+  using want = original(HEBREW.map(asShown), readFileSync(at("crates/core/tests/data/text-hebrew.ttf")));
+  const image = want.renderPageImage(0, { dpi: 300, format: "gray" }).data;
+  const hebrew = await loadOcr({ language: "heb", tessdata: MODELS });
+  try {
+    for (const degrees of [0, 180]) {
+      const { pdf, map } = turned(degrees, image);
+      const read = await hebrew.recognize(pdf, 0);
+      assert.equal(read.angle, degrees);
+      assert.equal(read.text, HEBREW.join("\n"));
+      const [report] = await hebrew.addTextLayer(pdf);
+      assert.equal(report.words, HEBREW.join(" ").split(" ").length);
+      assert.deepEqual(paragraphs(pdf), HEBREW);
+      // Words without punctuation, which the layer's one-width letters would shift.
+      for (const word of ["האדם", "שנת", "ובמצפון", "חובה", "אחוה"]) {
+        // The page it was made from is searched as drawn: the same places.
+        const [x, y] = spot(want, word);
+        const [gx, gy] = spot(pdf, word);
+        const [wx, wy] = map(x, y);
+        assert.ok(Math.hypot(gx - wx, gy - wy) < 2, `${degrees}° ${word}: ${gx},${gy}, not ${wx},${wy}`);
+      }
+      pdf.free();
+    }
+  } finally {
+    await hebrew.close();
+  }
+});
+
+test("a Russian scan is read the way up it is", async () => {
+  const lines = ["Все люди рождаются свободными и равными", "в своем достоинстве и правах. Они наделены", "разумом и совестью и должны поступать"];
+  using want = original(lines);
+  using pdf = scanned(want);
+  const russian = await loadOcr({ language: "rus", tessdata: MODELS });
+  try {
+    const [report] = await russian.addTextLayer(pdf);
+    assert.equal(report.angle, 0);
+    assert.deepEqual(paragraphs(pdf), lines);
+  } finally {
+    await russian.close();
+  }
+});
+
+test("Japanese words have no spaces between them", async () => {
+  const lines = ["日本語です。中文字", "日本で文字です、中日。", "かなで日本語です。", "文字で中日本です。"];
+  using want = original(lines, readFileSync(at("crates/core/tests/data/text-cff-cjk.otf")));
+  using pdf = scanned(want);
+  const japanese = await loadOcr({ language: "jpn", tessdata: MODELS });
+  try {
+    const read = await japanese.recognize(pdf, 0);
+    assert.equal(read.text, lines.join("\n"));
+    assert.ok(read.lines.every((l) => l.words.length > 1 && l.words.slice(1).every((w) => !w.space)));
+    await japanese.addTextLayer(pdf);
+    assert.deepEqual(paragraphs(pdf), lines);
+    assert.equal(pdf.search("中文字").length, 1);
+  } finally {
+    await japanese.close();
+  }
+});
+
+test("two languages at once, on one page and in one line", async () => {
+  const mixed = "הגרסה של Quire משנת 2024 מוכנה";
+  const lines = ["The quick brown fox jumps over the lazy dog.", HEBREW[0], "Invoice 2024-117 totals 1,284.50 EUR.", mixed];
+  const fonts = [FONT, readFileSync(at("crates/core/tests/data/text-hebrew.ttf"))];
+  using want = Pdf.create();
+  want.insertBlankPage(1, { width: WIDTH, height: HEIGHT });
+  const [latin, hebrew] = fonts.map((f) => want.addFont(f));
+  const drawing = new Drawing();
+  lines.forEach((text, i) => {
+    const rtl = i % 2 === 1;
+    drawing.text(40, 50 + i * 30, rtl ? asShown(text) : text, { font: rtl ? hebrew : latin, size: 12 });
+  });
+  want.draw(0, drawing);
+  using pdf = scanned(want);
+  const both = await loadOcr({ language: "eng+heb", tessdata: { heb: model("heb") } });
+  try {
+    const read = await both.recognize(pdf, 0);
+    assert.equal(read.text, lines.join("\n"));
+    await both.addTextLayer(pdf);
+    assert.deepEqual(paragraphs(pdf), lines);
+  } finally {
+    await both.close();
+  }
 });
 
 /** Two pages, each a scan. */

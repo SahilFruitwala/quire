@@ -1062,7 +1062,7 @@ Known limits: in the JavaScript package, CJK text in fonts without a `/ToUnicode
 
 ### OCR
 
-`@sahil_fruitwala/quire-pdf-ocr`, a package of its own, makes scanned pages searchable: it reads their English text with Tesseract and adds it over the scan as invisible text. The page looks as before, and `pageText`, `search` and PDF viewers find the words. It runs in workers, on this machine only.
+`@sahil_fruitwala/quire-pdf-ocr`, a package of its own, makes scanned pages searchable: it reads their text with Tesseract and adds it over the scan as invisible text. The page looks as before, and `pageText`, `search` and PDF viewers find the words. It runs in workers, on this machine only.
 
 ```js
 import { loadOcr } from "@sahil_fruitwala/quire-pdf-ocr";
@@ -1074,9 +1074,14 @@ await ocr.addTextLayer(pdf, { pages: "1-10", onPage: (r) => console.log(r.page, 
 - Pages with text are left alone; `force: true` reads them too.
 - Scans in JBIG2 or JPEG 2000 need the codecs module registered, or they are reported as `skipped: "blank"`.
 - `ocr.recognize(pdf, page)` gives the words, their quads and confidence without changing the document.
-- A page takes a few seconds. Turned and slightly tilted pages are set right first. English only, and no handwriting.
+- A page takes a few seconds. Turned and slightly tilted pages are set right first. No handwriting.
+- English comes with the package. For any other language give Tesseract's name for it and where its [model](https://github.com/tesseract-ocr/tessdata_fast) is; `+` reads several at once:
 
-To write such a layer from another OCR engine, use `Drawing.text` with `hidden: { width }`: invisible text, stretched to the width of the word on the scan.
+```js
+await using ocr = await loadOcr({ language: "eng+ara", tessdata: { ara: "/models/ara.traineddata" } });
+```
+
+To write such a layer from another OCR engine, use `Drawing.text` with `hidden: { width }`: invisible text, stretched to the width of the word on the scan. With a font from `addFont` it takes any script; write right-to-left words as they are shown, last letter first.
 
 ### Extract images and fonts
 

@@ -815,8 +815,16 @@ impl Document {
 
     /// `text` laid out in `font` at `size` points, in lines no wider than
     /// `max` (1/1000 em), paragraphs split at line breaks; with an infinite
-    /// `max`, one line in which line breaks are spaces.
-    pub(crate) fn shape(&self, font: &DrawFont, text: &str, max: f64, size: f64) -> Result<Shaped> {
+    /// `max`, one line in which line breaks are spaces. `hidden` text is never
+    /// shaped, and keeps the characters its embedded font has no glyph for.
+    pub(crate) fn shape(
+        &self,
+        font: &DrawFont,
+        text: &str,
+        max: f64,
+        size: f64,
+        hidden: bool,
+    ) -> Result<Shaped> {
         let paras = paragraphs(text, max.is_infinite());
         let (std_glyph, ttf_glyph, ttf, f);
         // The font for the shaper, the glyph for a character without it,
@@ -869,7 +877,11 @@ impl Document {
                         let g = glyph_for(ttf, ch);
                         let gid = g.unwrap_or(0);
                         Glyph {
-                            ch: if g.is_some() { ch } else { '\u{FFFD}' },
+                            ch: if hidden || g.is_some() {
+                                ch
+                            } else {
+                                '\u{FFFD}'
+                            },
                             code: gid,
                             adv: advance(ttf, gid) * 1000.0 / upm,
                         }
@@ -879,7 +891,8 @@ impl Document {
             };
         let mut lines: Vec<Line> = Vec::new();
         for p in &paras {
-            if let Some((e, upm)) = shaping
+            if !hidden
+                && let Some((e, upm)) = shaping
                 && p.chars().any(needs_shaping)
                 && let max = max * upm / 1000.0
                 && let Some(s) = self.codecs().shape(&e.data, e.index, p, max, size)
@@ -907,11 +920,12 @@ impl Document {
 
     /// Append the operators that show `line`, laid out in `embedded` (else a
     /// standard font), at the text position. New glyphs of an embedded font
-    /// get the next CIDs.
+    /// get the next CIDs; in `hidden` text, each character of a glyph its own.
     pub(crate) fn show(
         &mut self,
         embedded: Option<u32>,
         line: &Line,
+        hidden: bool,
         ops: &mut Vec<Op>,
     ) -> Result<()> {
         let mut font = embedded.and_then(|id| self.fonts.get_mut(usize::try_from(id).ok()?));
@@ -925,7 +939,7 @@ impl Document {
         for x in &line.glyphs {
             match font.as_deref_mut() {
                 Some(e) => {
-                    let cid = e.cid(x.code, x.ch.encode_utf8(&mut [0; 4]), false)?;
+                    let cid = e.cid(x.code, x.ch.encode_utf8(&mut [0; 4]), hidden)?;
                     bytes.extend_from_slice(&cid.to_be_bytes());
                 }
                 None => bytes.push(x.code as u8),
@@ -1135,7 +1149,7 @@ impl Document {
             ascent,
             descent,
             embedded,
-        } = self.shape(&opts.font, text, w / s, opts.size)?;
+        } = self.shape(&opts.font, text, w / s, opts.size, false)?;
 
         let lead = opts.size * opts.line_height;
         let first = h - ascent * s;
@@ -1225,7 +1239,7 @@ impl Document {
                 TextAlign::Right => w - lw,
             };
             ops.push(Op::new(b"Tm", nums(&[1.0, 0.0, 0.0, 1.0, x, baseline(i)])));
-            self.show(embedded, line, &mut ops)?;
+            self.show(embedded, line, false, &mut ops)?;
         }
         ops.push(Op::new(b"ET", vec![]));
         ops.push(Op::new(b"Q", vec![]));

@@ -1009,6 +1009,27 @@ fn hidden_text_is_read_at_its_width_and_not_seen() {
 }
 
 #[test]
+fn hidden_text_keeps_characters_its_font_lacks() {
+    let mut doc = blank();
+    let f = DrawFont::Embedded(doc.add_font(&font("text-latin.ttf"), 0).unwrap());
+    let mut d = Drawing::new();
+    d.text(10.0, 30.0, "日", f.clone(), 12.0)
+        .hidden_text(10.0, 60.0, "日本 한글 a😀b", f.clone(), 12.0, 100.0)
+        // In the order given: shown left to right, so read right to left.
+        .hidden_text(10.0, 90.0, "םולש", f, 12.0, 60.0);
+    // Only the text that is seen counts as missing.
+    assert_eq!(doc.draw(0, &d, DrawMode::Append).unwrap().missing, 1);
+    let doc = reopen(&doc);
+    let b = found(&doc, "日本 한글 a😀b");
+    assert!(
+        (b[0] - 10.0).abs() < 0.5 && (b[2] - 110.0).abs() < 0.5,
+        "{b:?}"
+    );
+    let b = found(&doc, "שלום");
+    assert!((b[0] + b[2] - 80.0).abs() < 1.0, "{b:?}");
+}
+
+#[test]
 fn text_after_hidden_text_is_seen() {
     let mut doc = blank();
     let f = doc.add_font(&font("text-latin.ttf"), 0).unwrap();

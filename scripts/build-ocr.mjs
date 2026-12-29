@@ -1,5 +1,6 @@
 // Build the OCR npm package (D309) into target/ocr/quire-ocr/: the sources in
-// ocr/ with tesseract-wasm's engine and the English model beside them.
+// ocr/ with tesseract-wasm's engine and the English model beside them. The
+// models the tests read other languages with go into target/ocr/test-models/.
 //
 //   node scripts/build-ocr.mjs
 //
@@ -23,6 +24,11 @@ const SOURCES = {
   ],
   // Tesseract's model for English (and its licence, which is Tesseract's too).
   "eng.traineddata": [`${TESSDATA}/eng.traineddata`, "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"],
+  // For the tests only, not in the package.
+  "deu.traineddata": [`${TESSDATA}/deu.traineddata`, "19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d"],
+  "heb.traineddata": [`${TESSDATA}/heb.traineddata`, "11f9e43ab227f786352a50f75c94c2e9906f1baba86d93276da19da7ce0904db"],
+  "jpn.traineddata": [`${TESSDATA}/jpn.traineddata`, "1f5de9236d2e85f5fdf4b3c500f2d4926f8d9449f28f5394472d9e8d83b91b4d"],
+  "rus.traineddata": [`${TESSDATA}/rus.traineddata`, "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225"],
   "LICENSE-tesseract.txt": [`${TESSDATA}/LICENSE`, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"],
   "LICENSE-leptonica.txt": [
     "https://raw.githubusercontent.com/DanBloomberg/leptonica/1.83.1/leptonica-license.txt",
@@ -79,3 +85,9 @@ try {
   rmSync(unpacked, { recursive: true, force: true });
 }
 console.log(`built ${OUT}`);
+
+const MODELS = join(ROOT, "target", "ocr", "test-models");
+rmSync(MODELS, { recursive: true, force: true });
+mkdirSync(MODELS, { recursive: true });
+for (const name of ["deu", "heb", "jpn", "rus"]) copyFileSync(source(`${name}.traineddata`), join(MODELS, `${name}.traineddata`));
+console.log(`test models in ${MODELS}`);

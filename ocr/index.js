@@ -25,8 +25,11 @@ const env = {
 };
 
 /**
- * Load the engine and the English model and start `workers` workers (1 by
- * default). `wasmUrl` and `modelUrl` say where else to fetch them from.
+ * Load the engine and the models of `language` (default "eng"; "eng+ara" for
+ * two) and start `workers` workers (1 by default). `tessdata` is where the
+ * `.traineddata` files are: a folder, or an object from language name to URL
+ * or bytes; only English is bundled. `wasmUrl` says where else to fetch the
+ * engine from.
  */
 export function loadOcr(opts) {
   return open(env, opts);

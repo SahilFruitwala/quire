@@ -233,6 +233,11 @@ impl Drawing {
     /// §9.3.6), baseline starting at (`x`, `y`) and stretched horizontally
     /// to advance `width` points: a text layer over a scan, which can be
     /// selected and searched. Text with no width of its own draws nothing.
+    ///
+    /// In an embedded font, characters without a glyph are kept too, so any
+    /// font does for any script. The characters are placed in the order
+    /// given, left to right: give right-to-left words as they are shown, last
+    /// letter first, and readers put them back.
     pub fn hidden_text(
         &mut self,
         x: f64,
@@ -524,7 +529,7 @@ impl Document {
                         }
                         // The first pass only checks the font.
                         let text = if dry { "" } else { text };
-                        let s = self.shape(font, text, f64::INFINITY, *size)?;
+                        let s = self.shape(font, text, f64::INFINITY, *size, width.is_some())?;
                         let Some(line) = s.lines.first().filter(|l| !l.is_empty()) else {
                             continue;
                         };
@@ -550,7 +555,7 @@ impl Document {
                             ops.push(mode(3));
                         }
                         ops.push(op(b"Tm", nums(&[sx, 0.0, 0.0, -1.0, *x, *y])));
-                        self.show(s.embedded, line, &mut ops)?;
+                        self.show(s.embedded, line, width.is_some(), &mut ops)?;
                         if width.is_some() {
                             ops.push(mode(0));
                         }

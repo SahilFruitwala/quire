@@ -1,8 +1,10 @@
 // What the browser and Node entries share: the queue over the workers, page
 // rendering, and the text layer. An entry gives `env`: where the engine and
-// model are, how to read them, and how to start a thread running worker.js.
+// the English model are, how to read them, and how to start a thread running
+// worker.js.
 import { Drawing } from "@sahil_fruitwala/quire-pdf";
-import { winAnsi } from "./hocr.js";
+import { FONT } from "./font.js";
+import { rightToLeft, visualOrder } from "./hocr.js";
 
 const MAX_PIXELS = 40e6;
 /** The engine takes no side over 32767. */
@@ -79,8 +81,9 @@ function render(pdf, page, wanted) {
 /** An `OcrPage` from a worker's reply, `k` points to the pixel. */
 function ocrPage(page, { lines = [], angle = 0 } = {}, k = 1) {
   const out = lines.map((line) => {
-    const words = line.words.map((w) => ({ text: w.text, confidence: w.confidence, quad: w.quad.map((v) => v * k) }));
-    return { words, text: words.map((w) => w.text).join(" "), baseline: line.baseline.map((v) => v * k), angle: line.angle, size: line.size * k };
+    const words = line.words.map((w) => ({ text: w.text, confidence: w.confidence, space: w.space, quad: w.quad.map((v) => v * k) }));
+    const text = words.map((w, i) => (i && w.space ? " " : "") + w.text).join("");
+    return { words, text, baseline: line.baseline.map((v) => v * k), angle: line.angle, size: line.size * k };
   });
   const words = out.flatMap((line) => line.words);
   return {
@@ -92,39 +95,69 @@ function ocrPage(page, { lines = [], angle = 0 } = {}, k = 1) {
   };
 }
 
-/** The invisible text of an `OcrPage`, and how many words it has. */
+/** Where the text of an `OcrPage` goes in the invisible layer, and how many words that is. */
 function textLayer({ lines }) {
-  const drawing = new Drawing();
   let count = 0;
-  for (const { words, baseline: [bx, by], angle, size: em } of lines) {
+  const layout = lines.map(({ words, baseline: [bx, by], angle, size: em }) => {
     const cos = Math.cos((angle * Math.PI) / 180), sin = Math.sin((angle * Math.PI) / 180);
     const size = Math.min(10000, Math.max(1, em));
-    const hidden = (x, text, width) => drawing.text(x, 0, text, { font: "Helvetica", size, hidden: { width } });
-    // Along the line from here on: x runs with the baseline.
-    drawing.save().transform([cos, sin, -sin, cos, bx, by]);
-    let end = null;
-    for (const { text, quad } of words) {
+    // The words in the order shown, along the baseline; `index` is the order read.
+    const shown = words.map(({ text, space, quad }, index) => {
       const along = [0, 2, 4, 6].map((i) => (quad[i] - bx) * cos + (quad[i + 1] - by) * sin);
-      const from = Math.min(...along), to = Math.max(...along);
-      if (!(to > from)) continue;
-      // A space of its own: justified text leaves gaps too narrow to be
-      // taken for one.
-      if (end !== null) hidden(end, " ", Math.min(size, Math.max(0.1, from - end)));
-      hidden(from, winAnsi(text), to - from);
-      end = to;
-      count++;
-    }
-    drawing.restore();
-  }
-  return { drawing, count };
+      return { text, space, index, from: Math.min(...along), to: Math.max(...along) };
+    }).filter((w) => w.to > w.from).sort((a, b) => a.from - b.from);
+    count += shown.length;
+    const rtl = rightToLeft(words.map((w) => w.text).join(""));
+    const runs = [];
+    let run = null;
+    shown.forEach((word, i) => {
+      const next = shown[i + 1], text = visualOrder(word.text, rtl);
+      // Of two neighbours, the one read later says whether a space parts them.
+      const space = next && (next.index > word.index ? next : word).space;
+      let { to } = word;
+      // No space: end where the next word starts, so that readers don't see
+      // one in a small gap, and boxes that overlap don't break the line.
+      if (next && !space && next.from > word.from && next.from - to < size) to = next.from;
+      // PDFium loses a character written by itself unless a space parts it
+      // from the others, so it goes with the word before or after it.
+      if (run && (run.lone || [...text].length === 1)) {
+        run.text += text;
+        run.to = Math.max(run.to, to);
+        run.lone = false;
+      } else {
+        run = { from: word.from, to, text, lone: [...text].length === 1 };
+        runs.push(run);
+      }
+      if (space) {
+        // A space of its own: justified text leaves gaps too narrow to be
+        // taken for one.
+        runs.push({ from: run.to, to: run.to + Math.min(size, Math.max(0.1, next.from - run.to)), text: " " });
+        run = null;
+      }
+    });
+    // Along the line from here on: x runs with the baseline.
+    return { matrix: [cos, sin, -sin, cos, bx, by], size, runs };
+  });
+  return { layout, count };
 }
 
-/** Run `draw` as one edit, which undoes itself on error, with undo on or off. */
-function atomically(pdf, draw) {
+/** The drawing of a `textLayer`'s layout, in `font`. */
+function draw(layout, font) {
+  const drawing = new Drawing();
+  for (const { matrix, size, runs } of layout) {
+    drawing.save().transform(matrix);
+    for (const { from, to, text } of runs) drawing.text(from, 0, text, { font, size, hidden: { width: to - from } });
+    drawing.restore();
+  }
+  return drawing;
+}
+
+/** Run `edit` as one edit, which undoes itself on error, with undo on or off. */
+function atomically(pdf, edit) {
   let ran = false;
   const run = () => {
     ran = true;
-    draw();
+    edit();
   };
   try {
     return pdf.edit(run);
@@ -177,12 +210,45 @@ async function startWorker(env, files) {
   return worker;
 }
 
+const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+const isPlace = (v) => typeof v === "string" || v instanceof URL;
+
+/** Each language `language` names, once, and where its model is. */
+function modelSources(env, language, tessdata) {
+  if (typeof language !== "string") throw new TypeError("language must be a string");
+  const folder = isPlace(tessdata);
+  if (!folder && tessdata !== undefined && Object.prototype.toString.call(tessdata) !== "[object Object]") {
+    throw new TypeError("tessdata must be a folder or an object of models");
+  }
+  return [...new Set(language.split("+"))].map((name) => {
+    if (!/^\w+(\/\w+)*$/.test(name)) throw new RangeError(`'${name}' is not a language name`);
+    let from;
+    if (folder) from = `${String(tessdata).replace(/\/?$/, "/")}${name}.traineddata`;
+    else if (tessdata && Object.hasOwn(tessdata, name)) from = tessdata[name];
+    if (from === undefined && !folder && name === "eng") from = env.modelUrl;
+    if (from === undefined) throw new Error(`no model for '${name}': give its ${name}.traineddata in tessdata`);
+    if (!isPlace(from) && !isBytes(from)) throw new TypeError(`tessdata['${name}'] must be a URL, a path or bytes`);
+    return { name, from };
+  });
+}
+
+async function readModel(env, { name, from }) {
+  // A copy of given bytes: the view's alone, and safe from later changes.
+  if (isBytes(from)) return { name, data: new Uint8Array(from instanceof ArrayBuffer ? from.slice(0) : from) };
+  try {
+    return { name, data: await env.read(from) };
+  } catch (e) {
+    throw new Error(`could not read the '${name}' model: ${e?.message ?? e}`, { cause: e });
+  }
+}
+
 export async function open(env, opts = {}) {
-  checkOptions(opts, ["workers", "wasmUrl", "modelUrl"], "loadOcr");
-  const { workers = 1, wasmUrl = env.wasmUrl, modelUrl = env.modelUrl } = opts;
+  checkOptions(opts, ["workers", "language", "tessdata", "wasmUrl"], "loadOcr");
+  const { workers = 1, language = "eng", tessdata, wasmUrl = env.wasmUrl } = opts;
   if (!Number.isInteger(workers) || workers < 1 || workers > 64) throw new RangeError("workers must be an integer 1-64");
-  const [wasm, model] = await Promise.all([env.read(wasmUrl), env.read(modelUrl)]);
-  const files = { wasm, model };
+  const sources = modelSources(env, language, tessdata);
+  const [wasm, ...models] = await Promise.all([env.read(wasmUrl), ...sources.map((s) => readModel(env, s))]);
+  const files = { wasm, models };
   const started = await Promise.allSettled(Array.from({ length: workers }, () => startWorker(env, files)));
   const failed = started.find((s) => s.status === "rejected");
   if (failed) {
@@ -194,7 +260,7 @@ export async function open(env, opts = {}) {
 
 export class Ocr {
   #env;
-  /** The engine and model, for workers started later. */
+  /** The engine and models, for workers started later. */
   #files;
   /** `{ worker, job }`; `worker` is null after one failed or was stopped. */
   #slots;
@@ -245,9 +311,9 @@ export class Ocr {
         if (hasText) entry.skipped = "has-text";
         else if (white && pdf.images(page).length > 0) entry.skipped = "blank";
         else {
-          const { drawing, count } = textLayer(ocr);
+          const { layout, count } = textLayer(ocr);
           Object.assign(entry, { words: count, confidence: ocr.confidence, angle: ocr.angle });
-          if (count) layers[i] = [page, drawing];
+          if (count) layers[i] = [page, layout];
         }
         report[i] = entry;
         onPage?.(entry);
@@ -256,7 +322,8 @@ export class Ocr {
       const drawn = layers.filter(Boolean);
       if (drawn.length) {
         atomically(pdf, () => {
-          for (const [page, drawing] of drawn) pdf.draw(page, drawing);
+          const font = pdf.addFont(FONT);
+          for (const [page, layout] of drawn) pdf.draw(page, draw(layout, font));
         });
       }
     } catch (e) {
