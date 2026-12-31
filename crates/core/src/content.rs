@@ -1713,6 +1713,7 @@ pub struct Visit<'a> {
 /// can't be decoded is skipped (its `Do` is still visited).
 pub fn walk_page(doc: &Document, page: &Page, visit: &mut dyn FnMut(&Visit<'_>)) -> Result<()> {
     let _op = doc.operation();
+    doc.start_page(page.id);
     let content = doc.page_content(page)?;
     walk_content(doc, page, &content, visit);
     doc.check_work()
@@ -1727,6 +1728,7 @@ pub fn walk_page_lenient(
     visit: &mut dyn FnMut(&Visit<'_>),
 ) -> Result<()> {
     let _op = doc.operation();
+    doc.start_page(page.id);
     let content = match doc.page_content(page) {
         Ok(c) => c,
         Err(_) => doc.page_content_lenient(page)?,

@@ -4403,3 +4403,16 @@ Decided 2026-12-31. Extends D98's accents to right-to-left marks.
 - **Measured** on 410 PDFs of the SafeDocs set tier C is from, one per host, from hosts under .il and .sa, plus the corpora here: 41 of 735 files change, all in pointed words or such spaces. Pointed words of one letter, most of them pieces of a split word, fall from 7,775 to 1,566, of which 1,452 are in one file whose fonts map to the wrong letters. Pages printed from Chromium and LibreOffice in seven Hebrew fonts read exactly, before and after.
 - **Not fixed:** Arabic with vowel marks printed from Chromium can still be split (Amiri: 1 of 8 words whole), as it gives a letter's text to its mark's glyph. Points raised or lowered to a baseline of their own may become lines of their own.
 - **Tests:** `crates/core/tests/text.rs` (points before, after and between letters, two on one letter, Arabic, spaces without width).
+
+## D313 — A limit on the work of a whole file
+Decided 2026-12-31. Closes what D307 left open for files of many costly pages.
+- **Problem:** `Limits::max_work` starts afresh for each page, so a file could ask for it as often as it has pages. A 7.7 KB PDF of 30 pages, each at the limit, needed about 5 minutes to be drawn and read as text (reckoned from two pages, at 11 s each), and so on for each further page.
+- **Limit:** a document's pages together may use 4 times `max_work`, plus 2,000 units for each byte of the file and of stream data put in by edits, since a large file can need more. `Document::start_page` names the page an operation is on, and what the operation did is recorded when it ends. Past the limit an operation fails with `limit:work`, as for one page, with a message that names the file. It has no option of its own: it follows `max_work`.
+- **Each page counts once,** at its costliest operation. A viewer may draw a page any number of times, and an operation that passed on a page passes again after the limit is used up. So repeated saves still give the same bytes (D140). *Rejected:* adding up all operations, as a document open for long would end up refused.
+- **Pixels:** a page's count leaves out 50 units for each pixel of a render, as the caller gets those. Vector output leaves out nothing: the file alone says how large its pages are.
+- **Redaction** counts the redacted page only. The search of the other pages for what it shared stays under the limit of the operation, or redacting each page of a long file would add up to the square of its pages.
+- **Real files:** all 17,447 pages of 1,278 (tiers B, C and generated) were drawn, read as text and written by `pages_to_pdf`, and each file saved with `clean`. None is refused, even with `max_work` at a quarter of its default.
+- **Crafted files** (native, two at a time): text, drawing at 150 dpi and `pages_to_pdf` of all 30 pages end within 12, 41 and 18 s. More pages add almost nothing.
+- **Size:** core WASM 2,747,780 → 2,750,046 bytes (+2,266) on 1.61.2; 2,752,065 on 1.61.3, 447 under the limit.
+- **Not done:** work outside pages, such as extracting images one by one, is limited for each operation only. So is a caller's loop of redactions. A render of many large pages may still use 50 units a pixel on each. On a file over the limit, a save after other work may read fewer pages, and so clean less, than a save of the file just opened.
+- **Tests:** `tests/work_limit.rs`.

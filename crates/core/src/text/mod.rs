@@ -317,6 +317,7 @@ impl Document {
                 "page index out of range",
             )
         })?;
+        self.start_page(page.id);
         let frame = DisplayFrame::of(self, &page);
         let (width, height) = frame.size();
         let c = Collector {

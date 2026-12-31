@@ -940,6 +940,9 @@ pub(super) fn prune(doc: &mut Document, before: Used, unread: &mut Unread) -> Re
         return Ok(());
     }
     let tree = doc.page_tree()?;
+    // Reading the other pages is no work of the redacted one: else redacting
+    // page after page would count the square of their number.
+    doc.settle();
     let shared = {
         let _op = doc.operation();
         let mut scan = Scan::new(doc);
