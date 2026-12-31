@@ -2690,7 +2690,9 @@ async function startWorker() {
   let w;
   try {
     if (NODE) {
-      const { Worker } = await import("node:worker_threads");
+      // webpackIgnore, here and below: node: modules exist only in Node, and
+      // module URLs are only known at run time, so the runtime imports them.
+      const { Worker } = await import(/* webpackIgnore: true */ "node:worker_threads");
       w = new Worker(new URL("./worker.js", import.meta.url));
     } else if (typeof Worker !== "undefined") {
       w = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
@@ -2819,8 +2821,8 @@ export async function poolWorkerMessage(state, m) {
       case "setup":
         for (const [slot, bytes] of m.fonts) registerFont(slot, bytes);
         for (const map of m.cidMaps) registerCidMap(map);
-        if (m.codecs !== null) registerCodecs(await (await import(m.codecs)).loadCodecs());
-        if (m.fontInstructions !== null) registerFontInstructions(await (await import(m.fontInstructions)).loadFontInstructions());
+        if (m.codecs !== null) registerCodecs(await (await import(/* webpackIgnore: true */ m.codecs)).loadCodecs());
+        if (m.fontInstructions !== null) registerFontInstructions(await (await import(/* webpackIgnore: true */ m.fontInstructions)).loadFontInstructions());
         return [{ ok: true }, []];
       case "open":
         state.pdf?.free();
@@ -2995,8 +2997,8 @@ export class RenderPool {
     const { fonts, cidMaps, codecs, fontInstructions } = this.#setup;
     for (const [slot, bytes] of fonts) registerFont(slot, bytes);
     for (const map of cidMaps) registerCidMap(map);
-    if (codecs !== null) registerCodecs(await (await import(codecs)).loadCodecs());
-    if (fontInstructions !== null) registerFontInstructions(await (await import(fontInstructions)).loadFontInstructions());
+    if (codecs !== null) registerCodecs(await (await import(/* webpackIgnore: true */ codecs)).loadCodecs());
+    if (fontInstructions !== null) registerFontInstructions(await (await import(/* webpackIgnore: true */ fontInstructions)).loadFontInstructions());
     this.#local = Pdf.open(this.#bytes, this.#options);
     this.#pageCount = this.#local.pageCount;
   }
