@@ -1030,6 +1030,7 @@ Register them before opening the documents that need them: a document uses the m
 ```js
 for (const { page, quads } of pdf.search("annual report")) {
   // one quad per line the match touches: [x0, y0, x1, y1, x2, y2, x3, y3]
+  // (more where a line mixes directions and other text stands between its parts)
 }
 pdf.search("Quire", { caseSensitive: true, page: 0 });
 ```

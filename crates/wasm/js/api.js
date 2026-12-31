@@ -1984,7 +1984,8 @@ export class Pdf {
    * `caseSensitive`, whitespace and line breaks matching a space, and a
    * hyphen that ends a line optional. Searches every page, or only `page`
    * (0-based). Returns `[{ page, quads }]` in page and reading order, one
-   * quad per line a match touches, as `textPage` gives them.
+   * quad per line a match touches (more where a line mixes directions and
+   * other text stands between its parts), as `textPage` gives them.
    * `ignoreAccents` lets "cafe" find "Café". `query` may be a RegExp, which
    * sees the page as `pageText` with `dehyphenate` gives it, whitespace runs
    * as one space, and none after another line-end hyphen (with the `m`

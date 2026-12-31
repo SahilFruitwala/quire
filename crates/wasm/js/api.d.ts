@@ -924,7 +924,8 @@ export class Pdf implements Disposable {
    * Find `query` (#127): case-insensitive unless `caseSensitive`;
    * whitespace and line breaks match a space; a hyphen ending a line is
    * optional. Every page, or only `page` (0-based). One quad per line a
-   * match touches, in displayed-page coordinates (as `textPage`).
+   * match touches (more where a line mixes directions and other text stands
+   * between its parts), in displayed-page coordinates (as `textPage`).
    * `ignoreAccents` lets "cafe" find "Café". A RegExp searches the page as
    * `pageText` with `dehyphenate` gives it, whitespace runs as one space
    * and none after another line-end hyphen (with the `m` flag, line breaks stay); its `i` flag sets its case, so
@@ -2094,7 +2095,7 @@ export interface TextChar {
   synthetic: boolean;
 }
 
-/** A search hit (#127): its page (0-based) and one quad per line it touches. */
+/** A search hit (#127): its page (0-based) and one quad per line it touches, or more where a line mixes directions and other text stands between its parts. */
 export interface SearchMatch {
   page: number;
   quads: TextChar["quad"][];

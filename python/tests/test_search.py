@@ -37,6 +37,11 @@ def build(*pages: list) -> quire.Document:
         content = "BT /F 12 Tf " + "\n".join(line(n, x) for n, x in enumerate(lines)) + " ET"
         bodies.append(f"<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <</Font <</F 3 0 R>>>> /Contents {5 + 2 * i} 0 R>>")
         bodies.append(f"<</Length {len(content)}>>\nstream\n{content}\nendstream")
+    return _open(bodies)
+
+
+def _open(bodies: list) -> quire.Document:
+    """A document of these objects, the first its catalog."""
     out = b"%PDF-1.7\n"
     offsets = []
     for i, body in enumerate(bodies):
@@ -278,3 +283,74 @@ def test_rare_scripts_keep_their_quads():
         for q in ["\U00010330\U00010331", "\U00010330\U00010331 cd", "x\U00010000"]:
             assert_same(doc.search(q, ignore_accents=True), doc.search(q), q)
             assert count(doc, q) == 1
+
+
+def hebrew(content: str) -> quire.Document:
+    """A one-page document drawing ``content``, in a font whose codes A to E
+    are shin, lamed, vav, final mem and the point qamats. Other codes are
+    ASCII."""
+    cmap = (
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        "1 begincodespacerange <00> <FF> endcodespacerange\n"
+        "5 beginbfchar\n<41> <05E9>\n<42> <05DC>\n<43> <05D5>\n<44> <05DD>\n<45> <05B8>\n"
+        "endbfchar endcmap end end"
+    )
+    return _open([
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources <</Font <</F 4 0 R>>>> /Contents 6 0 R>>",
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R>>",
+        f"<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream",
+        f"<</Length {len(content)}>>\nstream\n{content}\nendstream",
+    ])
+
+
+def line_chars(doc: quire.Document) -> list:
+    line = doc.text_page(1, chars=True)["blocks"][0]["lines"][0]
+    return [c for span in line["spans"] for c in span["chars"]]
+
+
+def span(back: dict, front: dict) -> list:
+    """The quad from where ``back``'s starts to where ``front``'s ends."""
+    s, e = back["quad"], front["quad"]
+    return [s[0], s[1], *e[2:6], s[6], s[7]]
+
+
+def agreed(doc: quire.Document, query: str) -> list:
+    """``query``'s quads, the same from a string, a pattern and ignoring accents."""
+    hits = doc.search(query)
+    assert_same(doc.search(re.compile(query)), hits, query)
+    assert_same(doc.search(query, ignore_accents=True), hits, query)
+    return hits
+
+
+WORD = "\u05e9\u05dc\u05d5\u05dd"
+
+
+# Level, and then turned a quarter.
+@pytest.mark.parametrize("at", ["20 150 Td", "0 1 -1 0 100 50 Tm"])
+def test_right_to_left_quads_cover_their_letters(at):
+    # Drawn last letter first.
+    with hebrew(f"BT /F 10 Tf {at} (DCBA) Tj ET") as doc:
+        c = line_chars(doc)  # in reading order, so c[3] is drawn first
+        assert_same(agreed(doc, WORD), [{"page": 1, "quads": [span(c[3], c[0])]}])
+        assert_same(agreed(doc, "\u05dc\u05d5"), [{"page": 1, "quads": [span(c[2], c[1])]}])
+
+
+def test_match_across_directions_has_a_quad_for_each_part():
+    # "latinword", then two Hebrew words, the second in reading order first.
+    with hebrew("BT /F 10 Tf 20 150 Td (latinword BA DC) Tj ET") as doc:
+        c = line_chars(doc)
+        assert "".join(x["c"] for x in c) == "latinword \u05d5\u05dd \u05e9\u05dc"
+        quads = [span(c[0], c[9]), span(c[11], c[10])]
+        assert_same(agreed(doc, "latinword \u05d5\u05dd"), [{"page": 1, "quads": quads}])
+        assert_same(agreed(doc, "\u05d5\u05dd \u05e9\u05dc"), [{"page": 1, "quads": [span(c[14], c[10])]}])
+
+
+def test_point_on_the_last_letter_does_not_split_its_quad():
+    # Wider than the letter and starting before it, so its centre is right of
+    # the letter's.
+    with hebrew("BT /F 10 Tf 160 Tz 1 0 0 1 19 150 Tm (E) Tj 100 Tz 1 0 0 1 20 150 Tm (DCBA) Tj ET") as doc:
+        c = line_chars(doc)
+        assert c[4]["c"] == "\u05b8"
+        assert_same(agreed(doc, WORD), [{"page": 1, "quads": [span(c[3], c[0])]}])
