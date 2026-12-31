@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::crypt::{Crypt, Opened};
@@ -29,6 +29,7 @@ use crate::object::{Dict, Name, ObjId, Object, Stream, StreamData};
 use crate::objstm;
 use crate::pagetree::PageTree;
 use crate::parser::{EndstreamMemo, Parser};
+use crate::work;
 use crate::xref::{self, Xref, XrefEntry};
 
 /// Fonts kept between content walks (D202).
@@ -93,6 +94,19 @@ pub struct Document {
     /// what the output's size adds to that limit.
     work: Cell<u64>,
     work_extra: Cell<u64>,
+    /// Units of the current operation that its page's count leaves out.
+    excused: Cell<u64>,
+    /// The most work one operation has done on each page, or other owner of
+    /// content, in [`work::KEPT_UNIT`]s, and the sum of those in units (see
+    /// [`Document::start_page`]). This type of map shares its code with others
+    /// in the WASM.
+    page_work: RefCell<HashMap<ObjId, usize>>,
+    file_work: Cell<u64>,
+    /// The page the running operation is on, and what it may use there.
+    on_page: Cell<Option<ObjId>>,
+    page_room: Cell<u64>,
+    /// Bytes of stream data put in by edits.
+    added: u64,
     /// See [`EndstreamMemo`].
     endstream: EndstreamMemo,
     /// Nesting of [`Document::operation`] guards.
@@ -461,6 +475,12 @@ impl Document {
             decoded_total: Cell::new(0),
             work: Cell::new(0),
             work_extra: Cell::new(0),
+            excused: Cell::new(0),
+            page_work: RefCell::default(),
+            file_work: Cell::new(0),
+            on_page: Cell::new(None),
+            page_room: Cell::new(u64::MAX),
+            added: 0,
             endstream: EndstreamMemo::default(),
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
@@ -548,6 +568,12 @@ impl Document {
             decoded_total: Cell::new(0),
             work: Cell::new(0),
             work_extra: Cell::new(0),
+            excused: Cell::new(0),
+            page_work: RefCell::default(),
+            file_work: Cell::new(0),
+            on_page: Cell::new(None),
+            page_room: Cell::new(u64::MAX),
+            added: 0,
             endstream: EndstreamMemo::default(),
             op_depth: Cell::new(0),
             overlay: BTreeMap::new(),
@@ -618,6 +644,15 @@ impl Document {
 
     /// Put `obj` in the overlay, noting for undo what it replaces.
     fn put(&mut self, num: u32, obj: Object) {
+        // New data gives the pages more room, as a saved file would.
+        if let Object::Stream(s) = &obj {
+            let len = match &s.data {
+                StreamData::Owned { bytes, .. } => bytes.len(),
+                StreamData::Shared { len, .. } => *len,
+                StreamData::Raw { .. } => 0,
+            };
+            self.added = self.added.saturating_add(len as u64);
+        }
         let old = self.overlay.insert(num, obj);
         if let Some(h) = &mut self.history {
             h.object(num, old);
@@ -873,7 +908,8 @@ impl Document {
     /// `Limits::max_total_decoded` budget again, so a save's output never
     /// depends on what was done to the document before it (D140, #209).
     /// Nested operations share their outer one's budget. `Limits::max_work`
-    /// starts afresh with it.
+    /// starts afresh with it, though what its pages use also counts toward
+    /// what the file's pages may use together.
     pub(crate) fn operation(&self) -> Operation<'_> {
         if self.op_depth.get() == 0 {
             self.decoded_total.set(0);
@@ -888,8 +924,66 @@ impl Document {
     pub(crate) fn in_operation<T>(&mut self, f: impl FnOnce(&mut Document) -> T) -> T {
         std::mem::forget(self.operation());
         let out = f(self);
-        self.op_depth.set(self.op_depth.get().saturating_sub(1));
+        self.end_operation();
         out
+    }
+
+    #[inline(never)]
+    fn end_operation(&self) {
+        let depth = self.op_depth.get().saturating_sub(1);
+        self.op_depth.set(depth);
+        if depth == 0 {
+            self.settle();
+        }
+    }
+
+    /// The running operation is now on page `id`, or another owner of
+    /// content, until it ends or calls [`Document::reset_work`]. Does nothing
+    /// if it is on one already: what it reads of others counts for the first.
+    /// The page may use what it has used before, and what is left of the
+    /// file's limit.
+    #[inline(never)]
+    pub(crate) fn start_page(&self, id: ObjId) {
+        if self.on_page.get().is_some() {
+            return;
+        }
+        let before = work::kept(self.page_work.borrow().get(&id).copied().unwrap_or(0));
+        let left = self.file_limit().saturating_sub(self.file_work.get());
+        self.on_page.set(Some(id));
+        self.page_room.set(before.saturating_add(left));
+    }
+
+    /// Count what the operation did on its page, if it is on one.
+    // Called when an operation is dropped: it must not panic.
+    #[inline(never)]
+    pub(crate) fn settle(&self) {
+        let Some(id) = self.on_page.take() else {
+            return;
+        };
+        let excused = self.excused.get();
+        let room = self.page_room.replace(u64::MAX);
+        // A page that charged `u64::MAX` counts as one operation at most.
+        let cap = room.min(self.operation_limit().saturating_sub(excused));
+        let net = self.work.get().saturating_sub(excused).min(cap);
+        if let Ok(mut pages) = self.page_work.try_borrow_mut() {
+            let most = pages.entry(id).or_insert(0);
+            let before = work::kept(*most);
+            // Rounded up, so that an operation that passed fits again.
+            let net = usize::try_from(net.div_ceil(work::KEPT_UNIT)).unwrap_or(usize::MAX);
+            *most = net.max(*most);
+            let more = work::kept(*most).saturating_sub(before);
+            self.file_work
+                .set(self.file_work.get().saturating_add(more));
+        }
+    }
+
+    /// What the document's pages may use together.
+    fn file_limit(&self) -> u64 {
+        let bytes = (self.data.len() as u64).saturating_add(self.added);
+        self.limits
+            .max_work
+            .saturating_mul(work::FILE_OPERATIONS)
+            .saturating_add(bytes.saturating_mul(work::WORK_PER_BYTE))
     }
 
     /// Count `units` of work, failing once the operation is over its limit,
@@ -914,17 +1008,26 @@ impl Document {
     #[cold]
     #[inline(never)]
     fn over_work(&self) -> Error {
-        Error::limit(
-            LimitKind::Work,
+        let limit = self.work_limit();
+        let message = if limit < self.operation_limit() {
             format!(
-                "operation needs more than the work limit of {} units",
-                self.work_limit()
-            ),
-        )
+                "the file's pages need more than the work limit of {} units",
+                self.file_limit()
+            )
+        } else {
+            format!("operation needs more than the work limit of {limit} units")
+        };
+        Error::limit(LimitKind::Work, message)
     }
 
-    fn work_limit(&self) -> u64 {
+    fn operation_limit(&self) -> u64 {
         self.limits.max_work.saturating_add(self.work_extra.get())
+    }
+
+    /// The operation's limit, or what is left for its page if that is less.
+    fn work_limit(&self) -> u64 {
+        let page = self.page_room.get().saturating_add(self.excused.get());
+        self.operation_limit().min(page)
     }
 
     /// What [`Document::spend`] can still count without failing.
@@ -934,16 +1037,27 @@ impl Document {
 
     /// Raise this operation's limit for an output of `pixels` pixels.
     pub(crate) fn allow_pixels(&self, pixels: u64) {
-        let extra = pixels.saturating_mul(crate::work::WORK_PER_PIXEL);
+        let extra = pixels.saturating_mul(work::WORK_PER_PIXEL);
         self.work_extra
             .set(self.work_extra.get().saturating_add(extra));
     }
 
+    /// [`Document::allow_pixels`] for a render's own pixels, part of which
+    /// its page's count leaves out.
+    pub(crate) fn allow_render(&self, pixels: u64) {
+        self.allow_pixels(pixels);
+        let excused = pixels.saturating_mul(work::EXCUSED_PER_PIXEL);
+        self.excused.set(excused);
+    }
+
     /// Start the work count afresh: for operations that go through many
-    /// pages, each with the whole limit.
+    /// pages, each with its own limit, within what the file's pages may use
+    /// together. The page just left is counted.
     pub(crate) fn reset_work(&self) {
+        self.settle();
         self.work.set(0);
         self.work_extra.set(0);
+        self.excused.set(0);
     }
 
     /// Decode `raw` by the filters `dict` lists, under the same limits as
@@ -1657,8 +1771,7 @@ pub(crate) struct Operation<'a>(&'a Document);
 
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        let d = &self.0.op_depth;
-        d.set(d.get().saturating_sub(1));
+        self.0.end_operation();
     }
 }
 

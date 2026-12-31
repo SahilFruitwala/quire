@@ -4395,3 +4395,16 @@ Decided 2026-12-31. Amends D99's "one quad per line".
 - **Same in** Rust (and so C, plain search and the command line), `search.js` and `_search.py`.
 - **Known limit:** a match that ends inside a number, itself inside right-to-left text on a left-to-right line, may cover text next to it.
 - **Tests:** `crates/core/tests/text.rs` (among them every substring of 150 random mixed lines, against the characters' own quads), `search.test.mjs`, `test_search.py`.
+
+## D312 — A limit on the work of a whole file
+Decided 2026-12-31. Closes what D307 left open for files of many costly pages.
+- **Problem:** `Limits::max_work` starts afresh for each page, so a file could ask for it as often as it has pages. A 7.7 KB PDF of 30 pages, each at the limit, took about 5 minutes to draw, and each further page added 8 to 10 s.
+- **Limit:** a document's pages together may use 4 times `max_work`, plus 2,000 units for each byte of the file and of stream data put in by edits, since a large file can need more. `Document::start_page` names the page an operation is on, and what the operation did is recorded when it ends. Past the limit an operation fails with `limit:work`, as for one page, with a message that names the file. It has no option of its own: it follows `max_work`.
+- **Each page counts once,** at its costliest operation. A viewer may draw a page any number of times, and an operation that passed on a page passes again after the limit is used up. So repeated saves still give the same bytes (D140). *Rejected:* adding up all operations, as a document open for long would end up refused.
+- **Pixels:** a page's count leaves out 50 units for each pixel of a render, as the caller gets those. Vector output leaves out nothing: the file alone says how large its pages are.
+- **Redaction** counts the redacted page only. The search of the other pages for what it shared stays under the limit of the operation, or redacting each page of a long file would add up to the square of its pages.
+- **Real files:** all 17,447 pages of 1,278 (tiers B, C and generated) were drawn, read as text and written by `pages_to_pdf`, and each file saved with `clean`. None is refused, even with `max_work` at a quarter of its default.
+- **Crafted files** (native, two at a time): text, drawing at 150 dpi and `pages_to_pdf` of all 30 pages end within 12, 41 and 18 s. More pages add almost nothing.
+- **Size:** core WASM 2,747,780 → 2,750,046 bytes (+2,266).
+- **Not done:** work outside pages, such as extracting images one by one, is limited for each operation only. So is a caller's loop of redactions. A render of many large pages may still use 50 units a pixel on each. On a file over the limit, a save after other work may read fewer pages, and so clean less, than a save of the file just opened.
+- **Tests:** `tests/work_limit.rs`.

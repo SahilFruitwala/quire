@@ -594,6 +594,7 @@ pub(crate) fn vector_page(
         .get(index)
         .cloned()
         .ok_or_else(|| bad("page index out of range"))?;
+    doc.start_page(page.id);
     let frame = DisplayFrame::of(doc, &page);
     let (to_display, dw, dh) = display_matrix(&frame);
     if !(dw > 0.0 && dh > 0.0 && dw.is_finite() && dh.is_finite()) {
@@ -698,6 +699,7 @@ impl Document {
             .get(index)
             .cloned()
             .ok_or_else(|| bad("page index out of range"))?;
+        self.start_page(page.id);
         let frame = DisplayFrame::of(self, &page);
         let (to_display, dw, dh) = display_matrix(&frame);
         if !(dw > 0.0 && dh > 0.0 && dw.is_finite() && dh.is_finite()) {
@@ -751,7 +753,7 @@ impl Document {
         } else {
             [r, g, b, 1.0]
         };
-        self.allow_pixels((win.width() as u64).saturating_mul(win.height() as u64));
+        self.allow_render((win.width() as u64).saturating_mul(win.height() as u64));
         // Blend modes that would show the paper through: the page is drawn
         // on a clear canvas and put on the paper afterwards (§11.4.7, D266).
         let isolate = bg[3] >= 1.0 && interp::blends_with_paper(self, &page, bg == [1.0; 4])?;

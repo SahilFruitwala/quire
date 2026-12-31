@@ -12,6 +12,9 @@ pub struct Limits {
     pub max_total_decoded: u64,
     /// Work done by one operation, in units of about a nanosecond of native
     /// time; a render adds `WORK_PER_PIXEL` (500) for each output pixel.
+    /// A document's pages together may use 4 times this, plus 2,000 units
+    /// for each byte of the file (and of stream data put in by edits), each
+    /// page counted once, at its costliest operation.
     pub max_work: u64,
     /// Maximum nesting of arrays and dictionaries.
     pub max_nesting_depth: u32,

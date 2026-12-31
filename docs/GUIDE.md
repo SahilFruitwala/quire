@@ -1243,6 +1243,8 @@ Pdf.open(bytes, { limits: { maxFileSize: 2 ** 30, maxDecodedPerDocument: 4 * 2 *
 
 The fields are `maxFileSize`, `maxObjects`, `maxDecodedPerStream`, `maxDecodedPerDocument`, `maxNestingDepth`, `maxRefChainDepth`, `maxXrefSections` and `maxWarningsPerCode`. Despite its name, `maxDecodedPerDocument` counts each operation (a save, render or text extraction) on its own, so repeated saves of one document give the same output.
 
+The work one page can cause is limited too, and so is what all pages of a file cause together, so a file of many crafted pages can't keep Quire busy for long. Past either limit the call fails with `limit:work`. Each page counts once, however often you draw it. These two limits have no option.
+
 ## Performance
 
 - **Reuse the `Pdf`** for several edits; opening parses the file each time.

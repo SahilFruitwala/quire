@@ -193,3 +193,223 @@ fn redaction_over_the_limit_fails() {
     let mut doc = open(&nested(), 1_000_000);
     over(doc.redact_page_text(0, &all));
 }
+
+/// `n` pages, `side` points square, that all draw `content`, under which
+/// `/A` draws `/B` ten times, and `/B` draws `/C` ten times. Each page also lists a form it
+/// never draws, which a clean save removes from the pages it reads.
+fn many(n: usize, side: u32, content: &str) -> Vec<u8> {
+    let kids: String = (0..n).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"),
+    ];
+    let (stream_num, a, b, c) = (n + 3, n + 4, n + 5, n + 6);
+    for _ in 0..n {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Contents {stream_num} 0 R \
+             /Resources << /XObject << /A {a} 0 R /B {b} 0 R /C {c} 0 R /Unused {c} 0 R >> \
+             /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
+        ));
+    }
+    objects.push(stream("", content));
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 10 10]";
+    objects.push(stream(form, &"/B Do ".repeat(10)));
+    objects.push(stream(form, &"/C Do ".repeat(10)));
+    let leaf = "q Q ".repeat(30);
+    objects.push(stream(form, &leaf));
+    pdf(&objects)
+}
+
+const PAGES: usize = 40;
+/// Enough for any one page of `many`, not for all of them.
+const WORK: u64 = 12_000_000;
+
+fn costly() -> Vec<u8> {
+    many(PAGES, 10, &"/A Do ".repeat(10))
+}
+
+fn file_over<T: std::fmt::Debug>(r: quire_pdf::Result<T>) {
+    let e = r.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Limit(LimitKind::Work));
+    assert!(e.to_string().contains("the file's pages need more"), "{e}");
+}
+
+/// Run each page in turn: some pass, and all after those fail on the file's
+/// limit. Returns how many passed.
+fn until_refused(run: impl Fn(usize) -> quire_pdf::Result<()>) -> usize {
+    let passed = (0..PAGES).take_while(|&i| run(i).is_ok()).count();
+    assert!((3..PAGES).contains(&passed), "{passed} pages passed");
+    // The page that failed has been run once: run it again with the rest.
+    for i in passed..PAGES {
+        file_over(run(i));
+    }
+    passed
+}
+
+#[test]
+fn many_costly_pages_are_refused_together() {
+    let bytes = costly();
+    let render = RenderOptions::default();
+    let text = TextOptions::default();
+    // The last page alone is within one operation's limit.
+    let doc = open(&bytes, WORK);
+    doc.render_page(PAGES - 1, &render).unwrap();
+    doc.page_text(PAGES - 1, &text).unwrap();
+
+    let doc = open(&bytes, WORK);
+    until_refused(|i| doc.render_page(i, &render).map(drop));
+    let doc = open(&bytes, WORK);
+    until_refused(|i| doc.page_text(i, &text).map(drop));
+
+    let all: Vec<usize> = (0..PAGES).collect();
+    file_over(open(&bytes, WORK).pages_to_pdf(&all, &VectorOptions::default()));
+}
+
+#[test]
+fn a_page_gives_the_same_result_after_the_file_limit_is_used_up() {
+    let bytes = costly();
+    let doc = open(&bytes, WORK);
+    let render = RenderOptions::default();
+    let first = doc.render_page(0, &render).unwrap();
+    let passed = until_refused(|i| doc.render_page(i, &render).map(drop));
+    for i in [0, passed - 1] {
+        assert_eq!(doc.render_page(i, &render).unwrap().data, first.data);
+    }
+    file_over(doc.render_page(passed, &render));
+    file_over(doc.render_page(PAGES - 1, &render));
+}
+
+#[test]
+fn one_page_rendered_again_and_again_counts_once() {
+    let doc = open(&costly(), WORK);
+    for _ in 0..50 {
+        doc.render_page(0, &RenderOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn many_light_pages_all_pass() {
+    let doc = open(&many(PAGES, 10, "0 0 9 9 re f BT /F 1 Tf (ab) Tj ET"), WORK);
+    for i in 0..PAGES {
+        doc.render_page(i, &RenderOptions::default()).unwrap();
+        doc.page_text(i, &TextOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn clean_saves_of_many_costly_pages_give_the_same_bytes() {
+    let bytes = costly();
+    let opts = SaveOptions {
+        clean: true,
+        ..SaveOptions::default()
+    };
+    let doc = open(&bytes, WORK);
+    let first = doc.save(&opts).unwrap();
+    assert_eq!(doc.save(&opts).unwrap(), first);
+    // The pages past the file's limit weren't read, so they keep what they
+    // list.
+    let all_read = open(&bytes, Limits::default().max_work).save(&opts);
+    assert!(first.len() > all_read.unwrap().len());
+}
+
+#[test]
+fn stream_data_put_in_by_edits_adds_room() {
+    let opts = OpenOptions {
+        limits: Limits {
+            max_work: 500_000,
+            ..Limits::default()
+        },
+        ..OpenOptions::default()
+    };
+    let mut doc = Document::empty(opts);
+    let text = DrawTextOptions {
+        size: 1.0,
+        ..DrawTextOptions::default()
+    };
+    for i in 0..PAGES {
+        doc.insert_blank_page(i, Some((300.0, 10.0))).unwrap();
+        doc.draw_text(i, &"o".repeat(400), Rect::new(0.0, 0.0, 300.0, 10.0), &text)
+            .unwrap();
+    }
+    // There is no file, so without the data the pages would share only four
+    // operations' work.
+    for i in 0..PAGES {
+        doc.page_text(i, &TextOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn large_pages_of_vector_output_are_counted() {
+    let bytes = many(PAGES, 1000, &"/A Do ".repeat(10));
+    let vector = VectorOptions::default();
+    let all: Vec<usize> = (0..PAGES).collect();
+    file_over(open(&bytes, WORK).pages_to_pdf(&all, &vector));
+    let doc = open(&bytes, WORK);
+    until_refused(|i| doc.render_page_svg(i, &vector).map(drop));
+}
+
+#[test]
+fn a_page_charged_without_end_counts_as_one_operation() {
+    // One stream of 10,000 bytes listed 200 times: too much to parse.
+    let contents = "4 0 R ".repeat(200);
+    let page = |contents: &str| {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents {contents} >>")
+    };
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 6 0 R] /Count 3 >>".to_owned(),
+        page(&format!("[{contents}]")),
+        stream("", &format!("0 0 9 9 re f{}", " ".repeat(10_000))),
+    ];
+    objects.extend([page("4 0 R"), page("4 0 R")]);
+    let doc = open(&pdf(&objects), WORK);
+    let render = RenderOptions::default();
+    over(doc.render_page(0, &render));
+    doc.render_page(1, &render).unwrap();
+    doc.render_page(2, &render).unwrap();
+}
+
+/// `n` pages that share their resources and 300,000 bytes of space, each
+/// drawing an image of its own after them.
+fn shared_resources(n: usize) -> Vec<u8> {
+    let kids: String = (0..n).map(|i| format!("{} 0 R ", i + 4)).collect();
+    let images: String = (0..n)
+        .map(|i| format!("/I{i} {} 0 R ", 4 + n + i))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"),
+        format!("<< /XObject << {images}>> >>"),
+    ];
+    let space = 4 + 2 * n;
+    for i in 0..n {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources 3 0 R \
+             /Contents [{space} 0 R {} 0 R] >>",
+            space + 1 + i
+        ));
+    }
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8";
+    objects.extend((0..n).map(|_| stream(image, "a")));
+    objects.push(stream("", &" ".repeat(300_000)));
+    objects.extend((0..n).map(|i| stream("", &format!("q 10 0 0 10 0 0 cm /I{i} Do Q"))));
+    // Compressed, so that the space adds little to the file.
+    let doc = open(&pdf(&objects), Limits::default().max_work);
+    let save = SaveOptions {
+        compress: true,
+        ..SaveOptions::default()
+    };
+    doc.save(&save).unwrap()
+}
+
+#[test]
+fn redacting_every_page_does_not_count_the_others_again() {
+    let n = 24;
+    let mut doc = open(&shared_resources(n), 5_000_000);
+    let all = [Rect::new(0.0, 0.0, 10.0, 10.0)];
+    for i in 0..n {
+        // Its image is needed by no page: all of them are read to see that.
+        doc.redact_page(i, &all, &RedactOptions::default()).unwrap();
+    }
+}

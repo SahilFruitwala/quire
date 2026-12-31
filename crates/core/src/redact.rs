@@ -87,6 +87,7 @@ pub(crate) struct Target {
 impl Target {
     /// A page's own content.
     pub(crate) fn of_page(doc: &Document, page: &Page) -> Result<Target> {
+        doc.start_page(page.id);
         Ok(Target {
             ops: doc.page_ops(page)?,
             res: page

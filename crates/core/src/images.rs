@@ -300,9 +300,10 @@ pub(crate) fn placements(doc: &Document) -> HashMap<ObjId, Placement> {
         let Some(contents) = page.dict.get(b"Contents") else {
             continue;
         };
-        // Each page has the whole work limit. A walk that ran out saw only
+        // Each page has its own work limit. A walk that ran out saw only
         // part of where images are drawn, so no size is known: all are kept.
         doc.reset_work();
+        doc.start_page(page.id);
         let content = w.contents(contents);
         let res = w.dict(page.dict.get(b"Resources")).cloned();
         w.walk(&content, res.as_ref(), IDENTITY, 0);
