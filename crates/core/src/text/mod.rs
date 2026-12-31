@@ -1368,48 +1368,82 @@ fn accent(r: &Raw) -> Option<char> {
     }
 }
 
-/// Put accents drawn over (or under) a letter after that letter, as
-/// combining marks: TeX draws `\tilde a` as a raised `˜` and an `a`. An
-/// accent whose centre lies within the previous or next character's span
-/// attaches to it; others stay as they are.
+/// Whether `c` is a Hebrew point or accent, or an Arabic vowel mark.
+fn point(c: char) -> bool {
+    matches!(c, '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}'
+        | '\u{05C5}' | '\u{05C7}' | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}'
+        | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}' | '\u{06E7}' | '\u{06E8}'
+        | '\u{06EA}'..='\u{06ED}')
+}
+
+/// What a raw character adds to the letter it is drawn over: an accent, or
+/// Hebrew or Arabic points. `Some("")` is a space without width: some files
+/// give that as the text of a point.
+fn mark(r: &Raw) -> Option<String> {
+    if let Some(c) = accent(r) {
+        return Some(c.into());
+    }
+    let (s, e) = r.span();
+    if r.is_space() {
+        return (e - s < 0.01 * r.size && !r.stands_in).then(String::new);
+    }
+    r.text.chars().all(point).then(|| r.text.clone())
+}
+
+/// Put marks drawn over (or under) a letter after that letter, as combining
+/// marks: TeX draws `\tilde a` as a raised `˜` and an `a`. A mark goes to
+/// the next letter or else the previous one, if its centre lies within that
+/// letter's span; others stay as they are.
 #[inline(never)]
-fn attach_accents(line: &mut Line) {
-    let mut i = 0usize;
-    while i < line.chars.len() {
-        let Some(mark) = line.chars.get(i).and_then(accent) else {
-            i = i.saturating_add(1);
+fn attach_marks(line: &mut Line) {
+    let mut out: Vec<Raw> = Vec::with_capacity(line.chars.len());
+    let mut marks: Vec<(Raw, String)> = Vec::new();
+    for mut r in std::mem::take(&mut line.chars) {
+        if let Some(m) = mark(&r) {
+            marks.push((r, m));
             continue;
-        };
-        let centre = line.chars.get(i).map_or(0.0, |r| {
-            let (s, e) = r.span();
-            (s + e) / 2.0
-        });
-        let over = |j: usize| {
-            line.chars.get(j).is_some_and(|b| {
-                let (s, e) = b.span();
-                !b.is_space() && accent(b).is_none() && centre >= s && centre <= e
-            })
-        };
-        let next = i.saturating_add(1);
-        let target = if over(next) {
-            Some(next)
-        } else if i > 0 && over(i.saturating_sub(1)) {
-            Some(i.saturating_sub(1))
-        } else {
-            None
-        };
-        match target {
-            Some(t) => {
-                let r = line.chars.remove(i);
-                let base = if t > i { t.saturating_sub(1) } else { t };
-                if let Some(b) = line.chars.get_mut(base) {
-                    b.text.push(mark);
-                }
-                let _ = r;
-                i = base.saturating_add(1);
-            }
-            None => i = next,
         }
+        place_marks(&mut marks, &mut out, Some(&mut r));
+        out.push(r);
+    }
+    place_marks(&mut marks, &mut out, None);
+    line.chars = out;
+}
+
+/// Give each of `marks`, drawn after `out` and before `next`, to its letter.
+fn place_marks(marks: &mut Vec<(Raw, String)>, out: &mut Vec<Raw>, mut next: Option<&mut Raw>) {
+    let over = |mark: &Raw, b: &Raw, before: f64| {
+        let (s, e) = mark.span();
+        let centre = (s + e) / 2.0;
+        let (s, e) = b.span();
+        // A space at a letter's edge is a space.
+        let edge = if mark.is_space() { 0.05 * b.size } else { 0.0 };
+        !b.is_space() && centre >= s + edge - before && centre <= e - edge
+    };
+    let last = out.len().checked_sub(1);
+    let mut points: Vec<String> = Vec::new();
+    for (r, m) in marks.drain(..) {
+        let is_point = m.starts_with(point);
+        // One at the edge of two letters is the next one's, as text is laid out.
+        let before = if is_point { 0.15 * r.size } else { 0.0 };
+        if let Some(n) = next.as_deref_mut().filter(|n| over(&r, n, before)) {
+            if is_point {
+                points.push(m);
+            } else {
+                n.text.push_str(&m);
+            }
+        } else if let Some(p) = last
+            .and_then(|i| out.get_mut(i))
+            .filter(|p| over(&r, p, 0.0))
+        {
+            p.text.push_str(&m);
+        } else {
+            out.push(r);
+        }
+    }
+    // Right-to-left, those before their letter come last one first.
+    if let Some(n) = next {
+        n.text.extend(points.into_iter().rev());
     }
 }
 
@@ -1697,7 +1731,7 @@ fn finish_block(b: Block, opts: &TextOptions) -> TextBlock {
     let mut lines: Vec<TextLine> = Vec::with_capacity(b.lines.len());
     let mut block_box: Vec<(f64, f64)> = Vec::new();
     for mut l in sorted(b.lines, |l| l.base) {
-        attach_accents(&mut l);
+        attach_marks(&mut l);
         let (mut chars, glyph) = line_chars(&l, opts.ligatures);
         if !l.vertical {
             reading_order(&mut chars, &glyph);
@@ -1807,7 +1841,7 @@ fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
             text.push(c);
         }
     }
-    let is_mark = |c: char| matches!(c, '\u{0300}'..='\u{036F}');
+    let is_mark = |c: char| matches!(c, '\u{0300}'..='\u{036F}') || point(c);
     let n = text.chars().filter(|c| !is_mark(*c)).count().max(1);
     let lerp =
         |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
@@ -1817,6 +1851,7 @@ fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
     let mut slot = 0usize;
     for c in text.chars() {
         if is_mark(c)
+            && slot > 0
             && let Some(prev) = out.last()
         {
             let mut m = prev.clone();
