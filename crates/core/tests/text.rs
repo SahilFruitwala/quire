@@ -7,9 +7,10 @@
     clippy::float_cmp
 )]
 
+use quire_pdf::text::Quad;
 use quire_pdf::{
-    CidMaps, Dict, Document, ErrorKind, Name, Object, OpenOptions, SearchOptions, TextOptions,
-    TextPage,
+    CidMaps, Dict, Document, ErrorKind, Name, Object, OpenOptions, SearchOptions, TextLine,
+    TextOptions, TextPage,
 };
 
 fn build(bodies: &[String]) -> Vec<u8> {
@@ -697,6 +698,217 @@ fn a_glyph_holding_a_whole_right_to_left_word_keeps_its_order() {
     ];
     let d = Document::open(build(&objs), OpenOptions::default()).unwrap();
     assert_eq!(text(&d).text(), "\u{5D0} \u{5E9}\u{5DC}\u{5D5}\n\n");
+}
+
+/// The quads of `query`, the same from every way of searching.
+fn found(t: &TextPage, query: &str) -> Vec<Vec<Quad>> {
+    let opts = SearchOptions::default();
+    let hits = t.search(query, &opts);
+    assert_eq!(t.search_ignoring_accents(query, &opts), hits, "{query}");
+    #[cfg(feature = "pattern-search")]
+    {
+        let pattern = quire_pdf::TextPattern::new(query, &Default::default()).unwrap();
+        assert_eq!(t.search_pattern(&pattern), hits, "{query}");
+    }
+    hits
+}
+
+/// Where a quad starts and ends along `line`.
+fn reach(line: &TextLine, q: &Quad) -> (f64, f64) {
+    let along = q.map(|p| p.0 * line.dir.0 + p.1 * line.dir.1);
+    (
+        along.into_iter().fold(f64::INFINITY, f64::min),
+        along.into_iter().fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
+/// Search every substring of the page's one line, and check that each
+/// match's quads run forward along it and hold the centres of its
+/// characters and of no others. Returns how many matches had 1, 2 and 3.
+fn check_every_match(t: &TextPage) -> [usize; 3] {
+    let line = t.lines().next().unwrap();
+    let chars: Vec<char> = line.chars.iter().map(|c| c.c).collect();
+    let mut counts = [0; 3];
+    let mut queries = std::collections::BTreeSet::new();
+    for first in 0..chars.len() {
+        for last in first..chars.len() {
+            if chars[first] != ' ' && chars[last] != ' ' {
+                queries.insert(chars[first..=last].to_vec());
+            }
+        }
+    }
+    for needle in queries {
+        let query: String = needle.iter().collect();
+        let hits = found(t, &query);
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + needle.len() <= chars.len() {
+            if chars[i..i + needle.len()] == needle[..] {
+                starts.push(i);
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(hits.len(), starts.len(), "{chars:?} {query:?}");
+        for (quads, first) in hits.iter().zip(starts) {
+            counts[quads.len() - 1] += 1;
+            for q in quads {
+                let along = |i: usize| q[i].0 * line.dir.0 + q[i].1 * line.dir.1;
+                assert!(along(1) > along(0) && along(2) > along(3), "{query:?}");
+            }
+            for (i, c) in line.chars.iter().enumerate() {
+                let (lo, hi) = reach(line, &c.quad);
+                let mid = (lo + hi) / 2.0;
+                let inside = quads.iter().any(|q| {
+                    let (lo, hi) = reach(line, q);
+                    lo <= mid && mid <= hi
+                });
+                let matched = (first..first + needle.len()).contains(&i);
+                assert_eq!(inside, matched, "{chars:?} {query:?} {i} {quads:?}");
+            }
+        }
+    }
+    counts
+}
+
+/// The one quad of the one match of `query`, as `(left, right)`.
+fn across(t: &TextPage, query: &str) -> (f64, f64) {
+    let hits = found(t, query);
+    assert_eq!((hits.len(), hits[0].len()), (1, 1), "{query}");
+    let q = hits[0][0];
+    assert_eq!((q[0].0, q[1].0), (q[3].0, q[2].0));
+    (q[0].0, q[1].0)
+}
+
+#[test]
+fn right_to_left_search_quads_cover_the_matched_letters() {
+    // Shin lamed vav final-mem, drawn last letter first.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (DCBA) Tj ET",
+        &[0x5E9, 0x5DC, 0x5D5, 0x5DD],
+    );
+    let t = text(&d);
+    let chars = &t.blocks[0].lines[0].chars;
+    let whole = across(&t, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}");
+    assert_eq!(whole, (20.0, chars[0].quad[1].0));
+    assert!(whole.0 < whole.1);
+    // The two letters in the middle.
+    let middle = across(&t, "\u{5DC}\u{5D5}");
+    assert_eq!(middle, (chars[2].quad[0].0, chars[1].quad[1].0));
+    check_every_match(&t);
+
+    // Two words matched together are one quad.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (BA DC) Tj ET",
+        &[0x5D0, 0x5D1, 0x5D2, 0x5D3],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "\u{5D2}\u{5D3} \u{5D0}\u{5D1}\n\n");
+    let both = across(&t, "\u{5D2}\u{5D3} \u{5D0}\u{5D1}");
+    assert_eq!(both.0, 20.0);
+    check_every_match(&t);
+}
+
+#[test]
+fn a_match_across_directions_has_a_quad_for_each_part() {
+    // A left-to-right line: "latinword", then two Hebrew words, the second
+    // in reading order drawn first.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (latinword BA DC) Tj ET",
+        &[0x5D0, 0x5D1, 0x5D2, 0x5D3],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "latinword \u{5D2}\u{5D3} \u{5D0}\u{5D1}\n\n");
+    let hits = found(&t, "latinword \u{5D2}\u{5D3}");
+    assert_eq!((hits.len(), hits[0].len()), (1, 2));
+    // The Latin part first, and the other Hebrew word between the two.
+    let chars = &t.blocks[0].lines[0].chars;
+    assert_eq!(hits[0][0][0], chars[0].quad[0]);
+    assert!(hits[0][0][1].0 <= chars[14].quad[0].0);
+    assert!(hits[0][1][0].0 >= chars[13].quad[1].0);
+    assert!(check_every_match(&t)[1] > 0);
+}
+
+#[test]
+fn rotated_right_to_left_text_has_its_quads_along_the_line() {
+    let d = mapped(
+        "BT /F1 10 Tf 0 1 -1 0 100 50 Tm (DCBA) Tj ET",
+        &[0x5E9, 0x5DC, 0x5D5, 0x5DD],
+    );
+    let t = text(&d);
+    assert_eq!(t.blocks[0].lines[0].dir, (0.0, -1.0));
+    let q = found(&t, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}")[0][0];
+    // It runs up the page.
+    assert!(q[0].1 > q[1].1 && (q[0].1 - 150.0).abs() < 1e-9, "{q:?}");
+    assert_eq!(check_every_match(&t)[1..], [0, 0]);
+}
+
+#[test]
+fn arabic_presentation_forms_have_search_quads_on_their_letters() {
+    // Teh, alef, meem, a lam-alef ligature, kha: read from the right.
+    let d = mapped(
+        "BT /F1 10 Tf 20 150 Td (EDCBA) Tj ET",
+        &[0xFEA7, 0xFEFB, 0xFEE4, 0xFE8E, 0xFE96],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "\u{62E}\u{644}\u{627}\u{645}\u{627}\u{62A}\n\n");
+    let chars = &t.blocks[0].lines[0].chars;
+    let ligature = across(&t, "\u{644}\u{627}");
+    assert_eq!(ligature, (chars[2].quad[0].0, chars[1].quad[1].0));
+    // The ligature's lam is its right half, next to the letter before it.
+    let lam = across(&t, "\u{62E}\u{644}");
+    assert_eq!(lam, (chars[1].quad[0].0, chars[0].quad[1].0));
+    assert_eq!(chars[2].quad[1], chars[1].quad[0]);
+    assert_eq!(check_every_match(&t)[1..], [0, 0]);
+}
+
+#[test]
+fn a_point_on_the_last_letter_does_not_split_its_quad() {
+    // A qamats over the word's last letter, the leftmost: wider than the
+    // letter and starting before it, so its centre is right of the letter's.
+    let d = mapped(
+        "BT /F1 10 Tf 160 Tz 1 0 0 1 19 150 Tm (E) Tj 100 Tz 1 0 0 1 20 150 Tm (DCBA) Tj ET",
+        &[0x5E9, 0x5DC, 0x5D5, 0x5DD, 0x5B8],
+    );
+    let t = text(&d);
+    assert_eq!(t.text(), "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{5B8}\n\n");
+    let chars = &t.blocks[0].lines[0].chars;
+    assert_eq!(chars[4].c, '\u{5B8}');
+    assert!(chars[4].quad[0].0 + chars[4].quad[1].0 > chars[3].quad[0].0 + chars[3].quad[1].0);
+    let word = across(&t, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}");
+    assert_eq!(word, (20.0, chars[0].quad[1].0));
+    let end = across(&t, "\u{5D5}\u{5DD}");
+    assert_eq!(end, (20.0, chars[2].quad[1].0));
+}
+
+#[test]
+fn search_quads_on_random_mixed_lines_cover_only_the_match() {
+    // Hebrew and Latin letters and spaces; no digits.
+    let mut seed = 1u64;
+    let mut pick = |n: usize| {
+        seed = seed * 48271 % 2_147_483_647;
+        (seed % n as u64) as usize
+    };
+    let mut counts = [0; 3];
+    for _ in 0..150 {
+        let mut line = String::new();
+        for _ in 0..2 + pick(5) {
+            let letters = [['A', 'B', 'C', 'D', 'E'], ['a', 'b', 'c', 'd', 'e']][pick(2)];
+            if !line.is_empty() && pick(3) > 0 {
+                line.push(' ');
+            }
+            line.extend((0..1 + pick(3)).map(|_| letters[pick(5)]));
+        }
+        let d = mapped(
+            &format!("BT /F1 10 Tf 20 150 Td ({line}) Tj ET"),
+            &[0x5D0, 0x5D1, 0x5D2, 0x5D3, 0x5D4],
+        );
+        for (sum, n) in counts.iter_mut().zip(check_every_match(&text(&d))) {
+            *sum += n;
+        }
+    }
+    assert!(counts.iter().all(|&n| n > 20), "{counts:?}");
 }
 
 #[test]

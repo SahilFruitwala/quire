@@ -5,9 +5,10 @@
 //! one space, a line break matches a space, and a hyphen that ends a line
 //! inside a block may be skipped (`exam-` / `ple` matches "example" as
 //! well as "exam-ple"). Each match comes back as one quad per line it
-//! touches, in displayed-page coordinates.
+//! touches, or more where a line mixes directions and other text stands
+//! between its parts, in displayed-page coordinates.
 
-use super::{Quad, TextPage};
+use super::{Quad, TextChar, TextLine, TextPage, extent};
 
 /// What [`TextPage::search`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,8 +55,9 @@ pub(super) fn needle(query: &str, fold: impl Fn(char, &mut Vec<char>)) -> Vec<ch
 
 impl TextPage {
     /// Every match of `query`, in reading order, as quads: one per line a
-    /// match touches, spanning its characters on that line. An empty (or
-    /// all-space) query matches nothing.
+    /// match touches, spanning its characters on that line, or more where
+    /// the line mixes directions and other text stands between its parts.
+    /// An empty (or all-space) query matches nothing.
     pub fn search(&self, query: &str, opts: &SearchOptions) -> Vec<Vec<Quad>> {
         let needle = needle(query, |c, out| fold(c, opts.case_sensitive, out));
         if needle.is_empty() {
@@ -125,7 +127,7 @@ impl TextPage {
         units
     }
 
-    /// One quad per line among the matched characters.
+    /// The quads of each line's matched characters ([`line_quads`]).
     pub(super) fn quads(&self, hit: &[Option<(usize, usize, usize)>]) -> Vec<Quad> {
         let mut out: Vec<Quad> = Vec::new();
         let mut run: Option<(usize, usize, usize, usize)> = None;
@@ -134,11 +136,8 @@ impl TextPage {
                 return;
             };
             let line = self.blocks.get(b).and_then(|b| b.lines.get(l));
-            if let (Some(f), Some(e)) = (
-                line.and_then(|l| l.chars.get(first)),
-                line.and_then(|l| l.chars.get(last)),
-            ) {
-                out.push([f.quad[0], e.quad[1], e.quad[2], f.quad[3]]);
+            if let Some(line) = line {
+                line_quads(line, first, last, out);
             }
         };
         for &(b, l, c) in hit.iter().flatten() {
@@ -154,6 +153,54 @@ impl TextPage {
         }
         flush(run, &mut out);
         out
+    }
+}
+
+/// The quads of a line's characters `first..=last` (reading order), each
+/// spanning from the one furthest back along the line to the one furthest
+/// forward: right-to-left text runs backwards. One quad, or more (in
+/// reading order) where the line mixes directions and other text stands
+/// between the parts.
+fn line_quads(line: &TextLine, first: usize, last: usize, out: &mut Vec<Quad>) {
+    let Some(matched) = line.chars.get(first..=last) else {
+        return;
+    };
+    let mid = |(lo, hi): (f64, f64)| (lo + hi) / 2.0;
+    let span = |c: &TextChar| extent(&c.quad, line.dir);
+    // Text between two parts includes the character before or after the
+    // match. One that sits on a matched letter (a point, an accent) is not
+    // between them.
+    let cuts = [first.checked_sub(1), last.checked_add(1)].map(|i| {
+        let m = mid(span(line.chars.get(i?)?));
+        let on = |c: &TextChar| {
+            let (lo, hi) = span(c);
+            lo <= m && m <= hi
+        };
+        (!matched.iter().any(on)).then_some(m)
+    });
+    // A part has as many cuts below it as its number. For each: where its
+    // quad is in `out`, and how far it reaches.
+    let mut parts: [Option<(usize, f64, f64)>; 3] = [None; 3];
+    for c in matched {
+        let (lo, hi) = span(c);
+        let below = cuts.iter().flatten().filter(|&&m| m < mid((lo, hi)));
+        let Some(part) = parts.get_mut(below.count()) else {
+            continue;
+        };
+        let Some((at, start, end)) = part else {
+            *part = Some((out.len(), lo, hi));
+            out.push(c.quad);
+            continue;
+        };
+        let Some(q) = out.get_mut(*at) else {
+            continue;
+        };
+        if lo < *start {
+            (*start, q[0], q[3]) = (lo, c.quad[0], c.quad[3]);
+        }
+        if hi > *end {
+            (*end, q[1], q[2]) = (hi, c.quad[1], c.quad[2]);
+        }
     }
 }
 

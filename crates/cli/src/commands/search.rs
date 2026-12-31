@@ -15,7 +15,7 @@ use crate::show::{num, printable, round2};
 struct Match {
     /// 1-based.
     page: usize,
-    /// One box per line the match is on.
+    /// One box per line the match is on, or more where a line mixes directions.
     boxes: Vec<Rect>,
     /// The line it starts on.
     line: String,

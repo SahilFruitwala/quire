@@ -81,6 +81,11 @@ fn class(c: char) -> Class {
     }
 }
 
+/// Whether `c` is a right-to-left letter.
+pub(super) fn right_to_left(c: char) -> bool {
+    matches!(class(c), Class::R | Class::Al)
+}
+
 /// For a line shown left to right, the index of each character in reading
 /// order; `None` when it has no right-to-left letters (nothing to do).
 pub(super) fn logical_order(line: &[char]) -> Option<Vec<usize>> {

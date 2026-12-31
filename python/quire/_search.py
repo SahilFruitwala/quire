@@ -176,16 +176,16 @@ def _skipped(m: re.Match) -> set[int]:
     return {i for i in range(m.start(), m.end()) if m.string[i] == _SOFT and i not in taken}
 
 
-def _place(page: dict, text: str) -> dict[int, tuple[int, list]]:
-    """For indexes of ``text`` (the page's plain text), ``(line, quad)`` of
-    the character there."""
-    at: dict[int, tuple[int, list]] = {}
-    p = number = 0
+def _place(page: dict, text: str) -> dict[int, tuple[tuple[list, list], int]]:
+    """For indexes of ``text`` (the page's plain text), ``(line, i)`` of the
+    character there: its line's ``(chars, dir)``, and its place in them."""
+    at: dict[int, tuple[tuple[list, list], int]] = {}
+    p = 0
     for block in page["blocks"]:
         hyphen = False
         for line in block["lines"]:
-            number += 1
             chars = [c for span in line["spans"] for c in span["chars"]]
+            own = (chars, line["dir"])
             # As in plain search, a run of spaces counts once, and spaces at a
             # line's ends stay outside its quad, unless they follow the last
             # line's hyphen.
@@ -197,7 +197,7 @@ def _place(page: dict, text: str) -> dict[int, tuple[int, list]]:
                 if not text.startswith(ch["c"], p):
                     continue  # dropped with a line-end hyphen
                 if first <= i <= last and (inked[i] or i == 0 or inked[i - 1]):
-                    at[p] = (number, ch["quad"])
+                    at[p] = (own, i)
                 p += len(ch["c"])
             if text.startswith("\n", p):
                 p += 1
@@ -206,18 +206,55 @@ def _place(page: dict, text: str) -> dict[int, tuple[int, list]]:
     return at
 
 
-def _quads(at: dict[int, tuple[int, list]], first: int, last: int, skip: set[int]) -> list[list[float]]:
-    """One quad per line among the characters at ``first`` to ``last``."""
+def _extent(quad: list, direction: list) -> tuple[float, float]:
+    """Where ``quad`` starts and ends along its line's ``direction``."""
+    x, y = direction
+    along = [quad[i] * x + quad[i + 1] * y for i in (0, 2, 4, 6)]
+    return min(along), max(along)
+
+
+def _line_quads(line: tuple[list, list], first: int, last: int) -> list[list[float]]:
+    """The quads of a line's characters ``first`` to ``last`` (reading order),
+    each spanning from the one furthest back along the line to the one
+    furthest forward: right-to-left text runs backwards. One quad, or more (in
+    reading order) where the line mixes directions and other text stands
+    between them."""
+    chars, direction = line
+    matched = [(c["quad"], _extent(c["quad"], direction)) for c in chars[first : last + 1]]
+    # Text between two parts includes the character before or after the match.
+    # One that sits on a matched letter (a point, an accent) is not between them.
+    cuts = []
+    for i in (first - 1, last + 1):
+        if 0 <= i < len(chars):
+            m = sum(_extent(chars[i]["quad"], direction)) / 2
+            if not any(lo <= m <= hi for _, (lo, hi) in matched):
+                cuts.append(m)
+    parts: dict[int, list] = {}  # by the number of cuts below
+    for quad, (lo, hi) in matched:
+        below = sum(m < (lo + hi) / 2 for m in cuts)
+        part = parts.get(below)
+        if part is None:
+            parts[below] = [lo, hi, quad, quad]
+            continue
+        if lo < part[0]:
+            part[0], part[2] = lo, quad
+        if hi > part[1]:
+            part[1], part[3] = hi, quad
+    return [[s[0], s[1], *e[2:6], s[6], s[7]] for _, _, s, e in parts.values()]
+
+
+def _quads(at: dict[int, tuple[tuple[list, list], int]], first: int, last: int, skip: set[int]) -> list[list[float]]:
+    """The quads of each line's characters at ``first`` to ``last``."""
     runs: list[list] = []
     for p in range(first, last + 1):
         c = at.get(p)
         if c is None or p in skip:
             continue
-        if runs and runs[-1][0][0] == c[0]:
+        if runs and runs[-1][0][0] is c[0]:
             runs[-1][1] = c
         else:
             runs.append([c, c])
-    return [[f[0], f[1], *e[2:6], f[6], f[7]] for (_, f), (_, e) in runs]
+    return [q for (line, i), (_, j) in runs for q in _line_quads(line, i, j)]
 
 
 def text_search(query: str | re.Pattern, case_sensitive: bool, ignore_accents: bool) -> tuple[bool, Callable]:

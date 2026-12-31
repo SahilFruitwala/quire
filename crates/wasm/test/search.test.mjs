@@ -31,6 +31,11 @@ function build(...pages) {
     objects.push(`<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <</Font <</F 3 0 R>>>> /Contents ${5 + 2 * i} 0 R>>`);
     objects.push(`<</Length ${content.length}>>\nstream\n${content}\nendstream`);
   });
+  return open(objects);
+}
+
+/** A PDF of these objects, the first its catalog, one byte per character. */
+function open(objects) {
   let out = "%PDF-1.7\n";
   const offsets = objects.map((body, i) => {
     const at = out.length;
@@ -231,4 +236,69 @@ test("characters whose first half is the line-end marker keep their quads", () =
     sameHits(pdf.search(q, { ignoreAccents: true }), pdf.search(q), q);
     assert.equal(pdf.search(q).length, 1);
   }
+});
+
+/**
+ * A one-page PDF drawing `content`, in a font whose codes A to E are shin,
+ * lamed, vav, final mem and the point qamats. Other codes are ASCII.
+ */
+function hebrew(content) {
+  const cmap = `/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <00> <FF> endcodespacerange
+5 beginbfchar
+<41> <05E9>
+<42> <05DC>
+<43> <05D5>
+<44> <05DD>
+<45> <05B8>
+endbfchar endcmap end end`;
+  return open([
+    "<</Type /Catalog /Pages 2 0 R>>",
+    "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+    "<</Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources <</Font <</F 4 0 R>>>> /Contents 6 0 R>>",
+    "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R>>",
+    `<</Length ${cmap.length}>>\nstream\n${cmap}\nendstream`,
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+  ]);
+}
+
+const chars = (pdf) => pdf.textPage(0, { chars: true }).blocks[0].lines[0].spans.flatMap((s) => s.chars);
+/** The quad from where `back`'s starts to where `front`'s ends. */
+const span = ({ quad: s }, { quad: e }) => [s[0], s[1], e[2], e[3], e[4], e[5], s[6], s[7]];
+/** `query`'s quads, the same from a string, a RegExp and ignoring accents. */
+function agreed(pdf, query) {
+  const hits = pdf.search(query);
+  sameHits(pdf.search(new RegExp(query)), hits, `RegExp ${query}`);
+  sameHits(pdf.search(query, { ignoreAccents: true }), hits, `ignoreAccents ${query}`);
+  return hits;
+}
+const word = "\u05e9\u05dc\u05d5\u05dd";
+
+test("right-to-left matches have quads over their letters", () => {
+  // Drawn last letter first, level and then turned a quarter.
+  for (const at of ["20 150 Td", "0 1 -1 0 100 50 Tm"]) {
+    using pdf = hebrew(`BT /F 10 Tf ${at} (DCBA) Tj ET`);
+    const c = chars(pdf); // in reading order, so c[3] is drawn first
+    sameHits(agreed(pdf, word), [{ page: 0, quads: [span(c[3], c[0])] }], `word ${at}`);
+    sameHits(agreed(pdf, "\u05dc\u05d5"), [{ page: 0, quads: [span(c[2], c[1])] }], `middle ${at}`);
+  }
+});
+
+test("a match across directions has a quad for each part", () => {
+  // "latinword", then two Hebrew words, the second in reading order first.
+  using pdf = hebrew("BT /F 10 Tf 20 150 Td (latinword BA DC) Tj ET");
+  const c = chars(pdf);
+  assert.equal(c.map((x) => x.c).join(""), "latinword \u05d5\u05dd \u05e9\u05dc");
+  const quads = [span(c[0], c[9]), span(c[11], c[10])];
+  sameHits(agreed(pdf, "latinword \u05d5\u05dd"), [{ page: 0, quads }], "mixed");
+  sameHits(agreed(pdf, "\u05d5\u05dd \u05e9\u05dc"), [{ page: 0, quads: [span(c[14], c[10])] }], "both words");
+});
+
+test("a point on the last letter doesn't split its quad", () => {
+  // Wider than the letter and starting before it, so its centre is right of
+  // the letter's.
+  using pdf = hebrew("BT /F 10 Tf 160 Tz 1 0 0 1 19 150 Tm (E) Tj 100 Tz 1 0 0 1 20 150 Tm (DCBA) Tj ET");
+  const c = chars(pdf);
+  assert.equal(c[4].c, "\u05b8");
+  sameHits(agreed(pdf, word), [{ page: 0, quads: [span(c[3], c[0])] }], "word");
 });

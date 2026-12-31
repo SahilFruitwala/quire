@@ -83,13 +83,15 @@ fn hyphen(c: char) -> bool {
 
 impl TextPage {
     /// Every match of `pattern`, in reading order, as quads: one per line a
-    /// match touches. The pattern sees the page as one string, words
-    /// hyphenated across lines joined as in [`TextPage::text_dehyphenated`],
-    /// each run of whitespace one space (with `multi_line`, one `\n` if it
-    /// holds a line break), and none at either end. Without `multi_line`,
-    /// the break after another hyphen that ends a line inside a block goes
-    /// too, if a character comes before it (`555-` / `1234` reads
-    /// `555-1234`). Matches of nothing, or of spaces only, are skipped.
+    /// match touches, or more where a line mixes directions and other text
+    /// stands between its parts. The pattern sees the page as one string,
+    /// words hyphenated across lines joined as in
+    /// [`TextPage::text_dehyphenated`], each run of whitespace one space
+    /// (with `multi_line`, one `\n` if it holds a line break), and none at
+    /// either end. Without `multi_line`, the break after another hyphen that
+    /// ends a line inside a block goes too, if a character comes before it
+    /// (`555-` / `1234` reads `555-1234`). Matches of nothing, or of spaces
+    /// only, are skipped.
     pub fn search_pattern(&self, pattern: &TextPattern) -> Vec<Vec<Quad>> {
         let (text, at) = self.dehyphenated();
         let folded = Folded::new(&text, pattern.multi_line, pattern.ignore_accents);

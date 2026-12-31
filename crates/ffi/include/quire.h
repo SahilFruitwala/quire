@@ -2373,7 +2373,8 @@ enum QuireStatus quire_page_text_json(const struct QuireDoc *doc,
 // when it is not 0. The matches, in page and reading order, come back as
 // a UTF-8 JSON array of `{"page": n, "quads": [[x0, y0, x1, y1, x2, y2,
 // x3, y3], ...]}`, with `page` 1-based and one quad per line a match
-// touches, in the coordinates of `quire_page_text_json`.
+// touches (more where a line mixes directions and other text stands
+// between its parts), in the coordinates of `quire_page_text_json`.
 //
 // # Safety
 // `doc` is a live handle; `query` is a NUL-terminated string; `out` is

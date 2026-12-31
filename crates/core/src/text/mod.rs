@@ -1770,8 +1770,8 @@ fn ligature(c: char) -> Option<&'static str> {
 }
 
 /// One [`TextChar`] per character of a raw glyph's text, sharing its quad
-/// in equal parts along the direction. A combining mark shares the quad of
-/// the character before it.
+/// in equal parts along the direction, right-to-left letters from its far
+/// end. A combining mark shares the quad of the character before it.
 #[inline(never)]
 fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
     let mut it = r.text.chars();
@@ -1812,6 +1812,7 @@ fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
         |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let [p0, p1, p2, p3] = r.quad;
     let step = 1.0 / n as f64;
+    let backwards = !r.vertical && text.chars().next().is_some_and(bidi::right_to_left);
     let mut slot = 0usize;
     for c in text.chars() {
         if is_mark(c)
@@ -1822,8 +1823,13 @@ fn split_chars(r: &Raw, keep_ligatures: bool, out: &mut Vec<TextChar>) {
             out.push(m);
             continue;
         }
-        let (a, b) = (slot as f64 * step, (slot as f64 + 1.0) * step);
         slot = slot.saturating_add(1);
+        let place = if backwards {
+            n.saturating_sub(slot)
+        } else {
+            slot.saturating_sub(1)
+        };
+        let (a, b) = (place as f64 * step, (place as f64 + 1.0) * step);
         let quad = if n == 1 {
             r.quad
         } else {

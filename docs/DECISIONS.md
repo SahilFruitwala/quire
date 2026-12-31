@@ -4384,3 +4384,14 @@ Decided 2026-12-31. A fix, no API change. Amends D43 and D173 in how `worker.js`
 - *Rejected:* `imports` conditions in `package.json`: a page that loads the package without a bundler can't resolve them. *Rejected:* a `browser` field: webpack doesn't apply it to `node:` specifiers.
 - **Checks:** `crates/wasm/test/bundlers.test.mjs` tests those rules on the package's files. *Rejected:* running the bundlers in CI: Vite 8 depends on `lightningcss` (MPL-2.0) and webpack on `caniuse-lite` (CC-BY-4.0), which aren't on the allowlist.
 - **Checked by hand:** webpack 5.114.5 and Vite 8.4.6 builds, rendering in Chromium on a pool of two workers, with and without a codecs URL; the pool falling back when its workers can't fetch the WASM file; webpack 5.114.5 with `target: "node"`.
+
+## D311 — Search quads on right-to-left lines
+Decided 2026-12-31. Amends D99's "one quad per line".
+- **Problem:** a match's quad ran from its first character to its last. Since D182 a line's characters are in reading order, so on Hebrew and Arabic lines the first is the one furthest right: the quad of a four-letter word covered its two middle letters with its sides swapped, and that of a two-letter word was empty.
+- **Change:** the quad runs from the character furthest back along the line to the one furthest forward. Left-to-right text keeps the quads it had.
+- **Lines that mix directions:** a match can be in parts with other text between them ("quire" and the first of two Hebrew words after it). Each part gets its own quad, in reading order. *Rejected:* one quad over all of it, which would highlight, and redact, text that doesn't match.
+- **How:** text between two parts includes the character next to the match in reading order, before or after it, so only those two are looked at. The cost stays linear in the match, whatever the line's length.
+- **Several letters in one glyph** (lam-alef, or a word in one `/ToUnicode` entry): right-to-left ones now take their shares of the glyph's quad from the right.
+- **Same in** Rust (and so C, plain search and the command line), `search.js` and `_search.py`.
+- **Known limit:** a match that ends inside a number, itself inside right-to-left text on a left-to-right line, may cover text next to it.
+- **Tests:** `crates/core/tests/text.rs` (among them every substring of 150 random mixed lines, against the characters' own quads), `search.test.mjs`, `test_search.py`.

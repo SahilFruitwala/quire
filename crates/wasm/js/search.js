@@ -153,7 +153,7 @@ function skipped(m) {
   return out;
 }
 
-/** For each index of `text` (the page's `pageText`), the character there. */
+/** For each index of `text` (the page's `pageText`), the character there: its line, and its place in it. */
 function place(page, text) {
   const at = [];
   let p = 0;
@@ -162,14 +162,15 @@ function place(page, text) {
     let hyphen = false;
     for (const line of block.lines) {
       const chars = line.spans.flatMap((s) => s.chars);
+      const own = { chars, dir: line.dir };
       // As in plain search, a run of spaces counts once, and spaces at a line's
       // ends stay outside its quad, unless they follow the last line's hyphen.
       const inked = chars.map(({ c }) => NOT_SPACE.test(c));
       const first = hyphen ? 0 : inked.indexOf(true), last = inked.lastIndexOf(true);
       hyphen = last >= 0 && HYPHENS.includes(chars[last].c);
-      chars.forEach(({ c, quad }, i) => {
+      chars.forEach(({ c }, i) => {
         if (!text.startsWith(c, p)) return; // dropped with a line-end hyphen
-        if (i >= first && i <= last && (inked[i] || i === 0 || inked[i - 1])) at[p] = { line, quad };
+        if (i >= first && i <= last && (inked[i] || i === 0 || inked[i - 1])) at[p] = { line: own, i };
         p += c.length;
       });
       newline();
@@ -179,7 +180,40 @@ function place(page, text) {
   return at;
 }
 
-/** One quad per line among the characters at `first` to `last`, `not` those. */
+/** Where `quad` starts and ends along its line's direction. */
+function extent(quad, [x, y]) {
+  const along = [0, 2, 4, 6].map((i) => quad[i] * x + quad[i + 1] * y);
+  return [Math.min(...along), Math.max(...along)];
+}
+
+/**
+ * The quads of a line's characters `first` to `last` (reading order), each
+ * spanning from the one furthest back along the line to the one furthest
+ * forward: right-to-left text runs backwards. One quad, or more (in reading
+ * order) where the line mixes directions and other text stands between them.
+ */
+function lineQuads({ chars, dir }, first, last) {
+  const mid = ([lo, hi]) => (lo + hi) / 2;
+  const matched = chars.slice(first, last + 1).map(({ quad }) => ({ quad, span: extent(quad, dir) }));
+  // Text between two parts includes the character before or after the match.
+  // One that sits on a matched letter (a point, an accent) is not between them.
+  const cuts = [chars[first - 1], chars[last + 1]].filter(Boolean)
+    .map(({ quad }) => mid(extent(quad, dir)))
+    .filter((m) => !matched.some(({ span: [lo, hi] }) => lo <= m && m <= hi));
+  const parts = new Map(); // by the number of cuts below
+  for (const { quad, span } of matched) {
+    const [lo, hi] = span, below = cuts.filter((m) => m < mid(span)).length;
+    const part = parts.get(below);
+    if (!part) parts.set(below, { lo, hi, s: quad, e: quad });
+    else {
+      if (lo < part.lo) [part.lo, part.s] = [lo, quad];
+      if (hi > part.hi) [part.hi, part.e] = [hi, quad];
+    }
+  }
+  return [...parts.values()].map(({ s, e }) => [s[0], s[1], e[2], e[3], e[4], e[5], s[6], s[7]]);
+}
+
+/** The quads of each line's characters at `first` to `last`, `not` those. */
 function quadsOf(at, first, last, not) {
   const runs = [];
   for (let p = first; p <= last; p++) {
@@ -189,7 +223,7 @@ function quadsOf(at, first, last, not) {
     if (run && run[0].line === c.line) run[1] = c;
     else runs.push([c, c]);
   }
-  return runs.map(([{ quad: f }, { quad: e }]) => [f[0], f[1], e[2], e[3], e[4], e[5], f[6], f[7]]);
+  return runs.flatMap(([f, e]) => lineQuads(f.line, f.i, e.i));
 }
 
 /**

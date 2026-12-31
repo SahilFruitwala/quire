@@ -961,7 +961,8 @@ class Document:
         line optional. Searches every page, or only ``page``. Returns
         ``[{"page", "quads"}]`` in page and reading order, one quad
         (``[x0, y0, x1, y1, x2, y2, x3, y3]``, as :meth:`text_page` gives
-        them) per line a match touches. ``ignore_accents`` lets "cafe" find
+        them) per line a match touches, or more where a line mixes directions
+        and other text stands between its parts. ``ignore_accents`` lets "cafe" find
         "Café". ``query`` may be a compiled pattern, which sees the page as
         :meth:`text` with ``dehyphenate`` gives it, whitespace runs as one
         space, and none after another line-end hyphen (with ``re.MULTILINE``,
