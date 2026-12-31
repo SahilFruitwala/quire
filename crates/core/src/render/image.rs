@@ -767,6 +767,56 @@ enum Light {
 /// Entries in a `Conv::Space` colour cache (a power of two).
 const CACHE_SIZE: usize = 4096;
 
+/// A row of 8-bit samples of one component to opaque pixels: what `unpack`
+/// and [`Conv::rgb`] give, straight from the bytes. A missing table entry
+/// is black, and samples the row lacks are 0.
+#[inline(never)]
+fn byte_row(t: &[[u8; 3]], row: &[u8], out: &mut [[u8; 4]]) {
+    let pixel = |v: u8| {
+        let [r, g, b] = t.get(usize::from(v)).copied().unwrap_or_default();
+        [r, g, b, 255]
+    };
+    for (d, v) in out.iter_mut().zip(row) {
+        *d = pixel(*v);
+    }
+    if let Some(rest) = out.get_mut(row.len()..) {
+        rest.fill(pixel(0));
+    }
+}
+
+/// The four pixels of each nibble of 1-bit samples, for [`bit_row`].
+fn nibble_pixels(t: &[[u8; 3]]) -> [[[u8; 4]; 4]; 16] {
+    std::array::from_fn(|nibble| {
+        std::array::from_fn(|j| {
+            let bit = (nibble >> 3usize.saturating_sub(j)) & 1;
+            let [r, g, b] = t.get(bit).copied().unwrap_or([0; 3]);
+            [r, g, b, 255]
+        })
+    })
+}
+
+/// [`byte_row`] for 1-bit samples: a byte's two nibbles at a time, each
+/// its four pixels from `t`. Bits past `out` are ignored.
+#[inline(never)]
+fn bit_row(t: &[[[u8; 4]; 4]; 16], row: &[u8], out: &mut [[u8; 4]]) {
+    let entry = |v: u8| t.get(usize::from(v)).copied().unwrap_or(t[0]);
+    let (bytes, _) = out.as_chunks_mut::<4>().0.as_chunks_mut::<2>();
+    let done = bytes.len().min(row.len());
+    for ([hi, lo], b) in bytes.iter_mut().zip(row) {
+        *hi = entry(*b >> 4);
+        *lo = entry(*b & 15);
+    }
+    // The rest: part of a last byte, then samples the row lacks (0).
+    let last = row.get(done).copied().unwrap_or(0);
+    let both = [entry(last >> 4), entry(last & 15)];
+    let zero = t[0][0];
+    if let Some(rest) = out.get_mut(done.saturating_mul(8)..) {
+        for (i, d) in rest.iter_mut().enumerate() {
+            *d = both.as_flattened().get(i).copied().unwrap_or(zero);
+        }
+    }
+}
+
 /// Linear light, 0–1, as an sRGB byte: what [`to_rgb8`] gives for it.
 fn encoded(v: f64) -> u8 {
     (super::colour::encode(v) * 255.0 + 0.5) as u8
@@ -2503,11 +2553,27 @@ fn read(
         let cached = matches!(&conv, Conv::Space { cache, .. } if !cache.is_empty());
         let rgb8 = bpc == 8 && n == 3;
         let mut last = (u64::MAX, [0u8; 3]);
+        // One component of 1 bit: each nibble's pixels, made once.
+        let bits = match &conv {
+            Conv::Table(t) if bpc == 1 => Some(nibble_pixels(t)),
+            _ => None,
+        };
         // Every row gives `w` pixels, filled in place (D159).
         out.resize(w.saturating_mul(h).saturating_mul(4), 0);
         for (y, orow) in out.chunks_exact_mut(w.saturating_mul(4).max(1)).enumerate() {
             let orow = orow.as_chunks_mut::<4>().0;
             let start = y.saturating_mul(row_bytes);
+            // One component of 1 or 8 bits: from the bytes.
+            if let Some(t) = &bits {
+                bit_row(t, smp.data.get(start..).unwrap_or_default(), orow);
+                continue;
+            }
+            if bpc == 8
+                && let Conv::Table(t) = &conv
+            {
+                byte_row(t, smp.data.get(start..).unwrap_or_default(), orow);
+                continue;
+            }
             // 8-bit RGB: from the bytes through the channel tables. A row
             // cut short takes the general path below, which reads the
             // missing samples as 0.
@@ -2547,7 +2613,7 @@ fn read(
                 continue;
             }
             unpack(smp.data.get(start..).unwrap_or_default(), bpc, &mut vals);
-            // One component of up to 8 bits: straight through its table.
+            // One component of 2 or 4 bits: straight through its table.
             if let Conv::Table(t) = &conv {
                 for (d, v) in orow.iter_mut().zip(&vals) {
                     let [r, g, b] = t.get(usize::from(*v)).copied().unwrap_or([0; 3]);
@@ -3700,6 +3766,41 @@ mod tests {
                 got.data, want,
                 "round {round}: {w}x{h} at {bpc} in {gw}x{gh} at {mbpc}, {fx}x{fy}, {entry}"
             );
+        }
+    }
+
+    /// Rows of 1- and 8-bit samples through their tables are what `unpack`
+    /// and the table give, for rows cut short and tables that lack entries.
+    #[test]
+    fn row_tables_match_unpack_and_the_table() {
+        let mut x = 11u64;
+        for entries in [0, 1, 2, 7, 256] {
+            let table: Vec<[u8; 3]> = bytes(&mut x, entries * 3).as_chunks::<3>().0.to_vec();
+            for bpc in [1, 8] {
+                for w in 1..=40usize {
+                    let full = (w * bpc).div_ceil(8);
+                    for len in [0, full / 2, full - 1, full, full + 2] {
+                        let row = bytes(&mut x, len);
+                        let mut vals = vec![0u16; w];
+                        unpack(&row, bpc, &mut vals);
+                        let want: Vec<[u8; 4]> = vals
+                            .iter()
+                            .map(|v| {
+                                let [r, g, b] =
+                                    table.get(usize::from(*v)).copied().unwrap_or([0; 3]);
+                                [r, g, b, 255]
+                            })
+                            .collect();
+                        let mut got = vec![[9; 4]; w];
+                        if bpc == 1 {
+                            bit_row(&nibble_pixels(&table), &row, &mut got);
+                        } else {
+                            byte_row(&table, &row, &mut got);
+                        }
+                        assert_eq!(got, want, "{entries} {bpc} {w} {len}");
+                    }
+                }
+            }
         }
     }
 }

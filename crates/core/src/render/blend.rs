@@ -492,6 +492,29 @@ impl Memo {
 /// `dst` moved towards `src` by `k` (0–1), channel by channel: a
 /// non-isolated group's result, whose layer started as the backdrop, at
 /// group opacity `k` (D78).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) fn lerp(dst: &mut [u8; 4], src: [u8; 4], k: f32) {
+    use core::arch::wasm32::{
+        f32x4_add, f32x4_convert_i32x4, f32x4_mul, f32x4_splat, f32x4_sub, i16x8_narrow_i32x4,
+        i32x4_trunc_sat_f32x4, u8x16_narrow_i16x8, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8,
+        u32x4_extract_lane, u32x4_splat,
+    };
+    let wide = |px: [u8; 4]| {
+        let px = u32x4_splat(u32::from_le_bytes(px));
+        f32x4_convert_i32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)))
+    };
+    let (d, s) = (wide(*dst), wide(src));
+    // The scalar version's operations on the four channels at once; the
+    // conversion and the narrowing saturate as its clamp and `as u8` do.
+    let v = f32x4_add(d, f32x4_mul(f32x4_sub(s, d), f32x4_splat(k)));
+    let v = i32x4_trunc_sat_f32x4(f32x4_add(v, f32x4_splat(0.5)));
+    let v = i16x8_narrow_i32x4(v, v);
+    *dst = u32x4_extract_lane::<0>(u8x16_narrow_i16x8(v, v)).to_le_bytes();
+}
+
+/// `dst` moved towards `src` by `k` (0–1), channel by channel (the SIMD
+/// version above says for what).
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(crate) fn lerp(dst: &mut [u8; 4], src: [u8; 4], k: f32) {
     for (d, s) in dst.iter_mut().zip(src) {
         let (dv, sv) = (f32::from(*d), f32::from(s));
@@ -864,5 +887,28 @@ mod tests {
             memo.composite(&mut again, src, k, bm);
             assert_eq!(again, want);
         }
+    }
+
+    /// What lets `composite_layer` copy a pixel: an opaque source at full
+    /// strength in Normal mode is the result, whatever is below. The
+    /// channels are separate, so each call takes three source bytes; the
+    /// backdrop's alphas are shared between threads to keep it short.
+    #[test]
+    fn an_opaque_normal_source_at_full_strength_replaces() {
+        let check = |alpha: u8| {
+            for s in 0..=85u8 {
+                let src = [s, s + 85, s + 170, 255];
+                for b in 0..=255u8 {
+                    let mut dst = [b, b, b, alpha];
+                    composite(&mut dst, src, 1.0, Blend::Normal);
+                    assert_eq!(dst, src, "{b} {alpha}");
+                }
+            }
+        };
+        std::thread::scope(|threads| {
+            for first in 0..4u8 {
+                threads.spawn(move || (first..=255).step_by(4).for_each(check));
+            }
+        });
     }
 }

@@ -352,6 +352,9 @@ fn run_pairs(a: &[u8], x: u8, b: &[u8], y: u8) -> usize {
     n.saturating_add(tail.take_while(|&(&p, &q)| p == x && q == y).count())
 }
 
+/// The shortest row whose runs of full coverage [`Ink::plain`] looks for.
+const LONG_ROW: usize = 64;
+
 /// A colour and constant alpha ready to blend coverage rows with.
 struct Ink {
     src: [f32; 3],
@@ -412,27 +415,8 @@ impl Ink {
         };
         let scale = self.alpha / 255.0;
         if clip.is_none() && self.alpha >= 1.0 {
-            // Opaque ink, no clip (most text, D233): the loop below with
-            // every per-pixel test that can't apply taken out. The same
-            // arithmetic, so the same bytes.
-            let mut last: Option<((u32, u32), [u8; 4])> = None;
-            for (px, &c) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov) {
-                match c {
-                    0 => {}
-                    255 => *px = self.solid,
-                    _ => {
-                        let a = f32::from(c) * scale;
-                        let key = (u32::from_le_bytes(*px), a.to_bits());
-                        match last {
-                            Some((k, out)) if k == key => *px = out,
-                            _ => {
-                                self.mix(px, a);
-                                last = Some((key, *px));
-                            }
-                        }
-                    }
-                }
-            }
+            // Opaque ink, no clip (most text, D233).
+            self.plain(dst.as_chunks_mut::<4>().0, cov);
             return;
         }
         // A plain rectangular clip covers its inside whole pixels fully: work
@@ -453,19 +437,12 @@ impl Ink {
             (Some(c), None) => Some(RowClip::new(Some(c), y)),
             _ => None,
         };
-        // Where an opaque ink at full coverage is just its colour: the whole
-        // row without a clip, the whole pixels inside a plain rectangle
-        // that covers the row fully. There `a` below is exactly 1, so runs
-        // of full coverage are filled with `solid` without the per-pixel
-        // work (most pixels of large opaque fills).
-        let solid_span = if self.alpha < 1.0 {
-            (0, 0)
-        } else {
-            match (clip, rect) {
-                (None, _) => (0, cov.len()),
-                (Some(_), Some((sy, i0, i1, _))) if sy >= 1.0 => (i0, i1),
-                _ => (0, 0),
-            }
+        // Under a plain rectangle that covers the row fully, the whole
+        // pixels inside it are as with no clip: `a` below is exactly
+        // `c · scale` there, so opaque ink takes the loop above.
+        let (from, to) = match rect {
+            Some((sy, i0, i1, _)) if sy >= 1.0 && self.alpha >= 1.0 => (i0, i1),
+            _ => (0, 0),
         };
         let px_all = dst.as_chunks_mut::<4>().0;
         let n = px_all.len().min(cov.len());
@@ -475,14 +452,12 @@ impl Ink {
             let (Some(px), Some(&c)) = (px_all.get_mut(i), cov.get(i)) else {
                 break;
             };
-            if c == 255 && i >= solid_span.0 && i < solid_span.1 {
-                let end = solid_span.1.min(n);
-                let run = cov.get(i..end).map_or(0, |r| run_of(r, 255));
-                let j = i.saturating_add(run);
-                if let Some(px) = px_all.get_mut(i..j) {
-                    px.fill(self.solid);
+            if i == from && from < to {
+                let end = to.min(n);
+                if let (Some(px), Some(cov)) = (px_all.get_mut(from..end), cov.get(from..end)) {
+                    self.plain(px, cov);
                 }
-                i = j;
+                i = to;
                 continue;
             }
             // Fully covered pixels under one value of a mask take one
@@ -560,7 +535,83 @@ impl Ink {
         }
     }
 
+    /// Opaque ink onto `px` under coverage `cov` alone: what the general
+    /// loop in [`Self::row`] does with every per-pixel test that can't
+    /// apply taken out. The same arithmetic, so the same bytes.
+    fn plain(&self, px: &mut [[u8; 4]], cov: &[u8]) {
+        let scale = self.alpha / 255.0;
+        let n = px.len().min(cov.len());
+        // A long row is mostly a large fill's full coverage, filled a run
+        // at a time. Looking for runs would slow a short one (a glyph's).
+        let long = n >= LONG_ROW;
+        let mut last: Option<((u32, u32), [u8; 4])> = None;
+        let mut i = 0;
+        while i < n {
+            let mut end = n;
+            if long {
+                let run = run_of(cov.get(i..n).unwrap_or_default(), 255);
+                let j = i.saturating_add(run);
+                if let Some(px) = px.get_mut(i..j) {
+                    px.fill(self.solid);
+                }
+                i = j;
+                let rest = cov.get(i..n).unwrap_or_default();
+                let next = rest.iter().position(|&c| c == 255);
+                end = next.map_or(n, |k| i.saturating_add(k));
+            }
+            let (Some(part), Some(under)) = (px.get_mut(i..end), cov.get(i..end)) else {
+                return;
+            };
+            for (px, &c) in part.iter_mut().zip(under) {
+                match c {
+                    0 => {}
+                    255 => *px = self.solid,
+                    _ => {
+                        let a = f32::from(c) * scale;
+                        let key = (u32::from_le_bytes(*px), a.to_bits());
+                        match last {
+                            Some((k, out)) if k == key => *px = out,
+                            _ => {
+                                self.mix(px, a);
+                                last = Some((key, *px));
+                            }
+                        }
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+
     /// Blend the ink at coverage `a` (below 1) onto premultiplied `px`.
+    /// The four channels at once: the same operations in the same order
+    /// as the scalar one below, and the narrowing saturates as `as u8`
+    /// does, so the same bytes.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn mix(&self, px: &mut [u8; 4], a: f32) {
+        use core::arch::wasm32::{
+            f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i16x8_narrow_i32x4,
+            i32x4_trunc_sat_f32x4, u8x16_narrow_i16x8, u16x8_extend_low_u8x16,
+            u32x4_extend_low_u16x8, u32x4_extract_lane, u32x4_splat,
+        };
+        let inv = 1.0 - a;
+        let [r, g, b] = self.src;
+        let s = f32x4(r, g, b, 1.0);
+        let d = u32x4_splat(u32::from_le_bytes(*px));
+        let d = f32x4_convert_i32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(d)));
+        let v = f32x4_mul(f32x4_mul(s, f32x4_splat(a)), f32x4_splat(255.0));
+        let v = f32x4_add(
+            f32x4_add(v, f32x4_mul(d, f32x4_splat(inv))),
+            f32x4_splat(0.5),
+        );
+        let v = i32x4_trunc_sat_f32x4(v);
+        let v = i16x8_narrow_i32x4(v, v);
+        *px = u32x4_extract_lane::<0>(u8x16_narrow_i16x8(v, v)).to_le_bytes();
+    }
+
+    /// Blend the ink at coverage `a` (below 1) onto premultiplied `px`.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     #[inline]
     fn mix(&self, px: &mut [u8; 4], a: f32) {
         let inv = 1.0 - a;
@@ -862,20 +913,37 @@ impl DrawDevice {
             let (Some(src), Some(dst)) = (group.get(span.clone()), self.data.get_mut(span)) else {
                 continue;
             };
-            let pairs = dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0);
-            for (i, (d, s)) in pairs.enumerate() {
-                let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                let k = match mask {
-                    Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
+            let (dst, src) = (dst.as_chunks_mut::<4>().0, src.as_chunks::<4>().0);
+            // A non-isolated layer started as the backdrop: at full
+            // strength it is the result as it is.
+            if !isolated && mask.is_none() && alpha >= 1.0 {
+                dst.copy_from_slice(src);
+                continue;
+            }
+            // The mask's row, found once: `Mask::at` for each pixel.
+            let row = mask.map(|m| MaskRow::new(m, y));
+            for (i, (d, s)) in dst.iter_mut().zip(src).enumerate() {
+                // Some pixels stay as they are, whatever `k` is: in an
+                // isolated layer those the group left clear, in another
+                // those it left as the backdrop (a mix of equal pixels is
+                // that pixel, in either space).
+                let same = if isolated { s[3] == 0 } else { *d == *s };
+                if same {
+                    continue;
+                }
+                let k = match &row {
+                    Some(m) => {
+                        let x = r.x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                        alpha * f32::from(m.at(x)) / 255.0
+                    }
                     None => alpha,
                 };
                 if isolated {
                     match space {
                         Some(sp) => self.memo.composite_in(d, *s, k, blend, sp),
+                        // An opaque pixel at full strength in Normal mode
+                        // replaces what is there.
+                        None if blend == Blend::Normal && s[3] == 255 && k == 1.0 => *d = *s,
                         None => self.memo.composite(d, *s, k, blend),
                     }
                 } else if k >= 1.0 {
@@ -1337,8 +1405,17 @@ impl DrawDevice {
                         y: sy,
                         ..step
                     };
+                    // Where full coverage of an opaque image weighs 256.
+                    let clear = if alpha >= 1.0 {
+                        let (a, b) = row_clip.solid();
+                        let at = |x: i32| usize::try_from(x.saturating_sub(x0)).unwrap_or(0);
+                        (at(a), at(b))
+                    } else {
+                        (0, 0)
+                    };
                     if clip.is_none() && alpha >= 1.0 {
-                        image_row(tex, row, cov, step, smooth, |_, c| weight(c), &mut cols);
+                        let weigh = |_, c| weight(c);
+                        image_row(tex, row, cov, step, smooth, clear, weigh, &mut cols);
                         return;
                     }
                     let cover = |i: usize, c: u8| -> u32 {
@@ -1346,7 +1423,7 @@ impl DrawDevice {
                         let a = f32::from(c) / 255.0 * alpha * row_clip.at(x);
                         (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32
                     };
-                    image_row(tex, row, cov, step, smooth, cover, &mut cols);
+                    image_row(tex, row, cov, step, smooth, clear, cover, &mut cols);
                     return;
                 }
                 for (i, (d, c)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).enumerate() {
@@ -2130,13 +2207,16 @@ fn div255(x: u32) -> u32 {
 /// advanced `i` times. Integer throughout; within one level of the
 /// floating-point path. The row is drawn in three runs (D158): pixels whose
 /// samples need clamping to the image's edges, those that don't, and the
-/// rest, each with the sampling and the coverage chosen once.
+/// rest, each with the sampling and the coverage chosen once. In `clear`,
+/// `cover` is 256 wherever `cov` is 255.
+#[allow(clippy::too_many_arguments)]
 fn image_row(
     tex: &Texels<'_>,
     row: &mut [u8],
     cov: &[u8],
     step: Step,
     smooth: bool,
+    clear: (usize, usize),
     cover: impl Fn(usize, u8) -> u32,
     cols: &mut Vec<[u32; 4]>,
 ) {
@@ -2164,13 +2244,23 @@ fn image_row(
             let xb = step.at(hi.saturating_sub(1)).0;
             let (c0, c1) = ((xa.min(xb) >> 32), (xa.max(xb) >> 32).saturating_add(1));
             tex.columns(y, c0, c1, cols);
-            image_run(inner, cin, lo, step, &cover, |x, _| {
-                let at = usize::try_from((x >> 32).saturating_sub(c0)).unwrap_or(usize::MAX);
-                match cols.get(at..).and_then(<[[u32; 4]]>::first_chunk::<2>) {
-                    Some(&[a, b]) => lerp2(a, b, x),
-                    None => [0; 4],
-                }
-            });
+            // The first stretch of full coverage where nothing else
+            // weighs on it (most of most images): no coverage to work out.
+            let to = clear.1.saturating_sub(lo).min(cin.len());
+            let from = clear.0.saturating_sub(lo).min(to);
+            let part = cin.get(from..to).unwrap_or_default();
+            let skip = part.iter().position(|&c| c == 255).unwrap_or(part.len());
+            let run = run_of(part.get(skip..).unwrap_or_default(), 255);
+            let from = from.saturating_add(skip);
+            let to = from.saturating_add(run);
+            let (before, rest) = inner.split_at_mut(from);
+            let (full, rest) = rest.split_at_mut(run);
+            lerp_part(before, cin, lo, step, &cover, cols, c0);
+            let x = step.at(lo.saturating_add(from)).0;
+            lerp_run(full, cols, c0, x, step.dx);
+            let cin = cin.get(to..).unwrap_or_default();
+            let first = lo.saturating_add(to);
+            lerp_part(rest, cin, first, step, &cover, cols, c0);
         } else {
             image_run(inner, cin, lo, step, &cover, |x, y| {
                 tex.bilinear_inside(x, y)
@@ -2187,8 +2277,7 @@ fn image_row(
 }
 
 /// Draw pixels `first..` of a row from `sample` (see [`image_row`]).
-// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
-// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
+// `first + i` is a place in the row.
 #[allow(clippy::arithmetic_side_effects)]
 #[inline(always)]
 fn image_run(
@@ -2199,7 +2288,6 @@ fn image_run(
     cover: &impl Fn(usize, u8) -> u32,
     sample: impl Fn(i64, i64) -> [u32; 4],
 ) {
-    const OPAQUE: u32 = 255 << 8;
     let (mut x, mut y) = step.at(first);
     for (i, (d, &c)) in px.iter_mut().zip(cov).enumerate() {
         let (sx, sy) = (x, y);
@@ -2212,21 +2300,104 @@ fn image_run(
         if ka == 0 {
             continue;
         }
-        let s = sample(sx, sy);
-        if ka == 256 && s[3] == OPAQUE {
-            *d = s.map(|s| ((s + 128) >> 8) as u8);
+        over(d, sample(sx, sy), ka);
+    }
+}
+
+/// Composite the sample `s` at weight `ka` (1–256) over `d`.
+// Bounds as in `Texels`: s ≤ 255 · 256, ka ≤ 256, so src ≤ 255 · 65536 and
+// d · inv ≤ 255 · 255 · 65536 < 2³², all in `u32`.
+#[allow(clippy::arithmetic_side_effects)]
+#[inline(always)]
+fn over(d: &mut [u8; 4], s: [u32; 4], ka: u32) {
+    const OPAQUE: u32 = 255 << 8;
+    if ka == 256 && s[3] == OPAQUE {
+        *d = s.map(|s| ((s + 128) >> 8) as u8);
+        return;
+    }
+    // Source and what's left of the destination, in 65536ths of a level.
+    let src = s.map(|s| s * ka);
+    if src[3] == 0 {
+        return;
+    }
+    let inv = (255 << 16) - src[3].min(255 << 16);
+    for (d, src) in d.iter_mut().zip(src) {
+        let v = (src + div255(u32::from(*d) * inv) + 32768) >> 16;
+        *d = v.min(255) as u8;
+    }
+}
+
+/// The sample at `x` (32.32) between two of [`Texels::columns`], the first
+/// of them column `c0`.
+#[inline(always)]
+fn lerp2_at(cols: &[[u32; 4]], c0: i64, x: i64) -> [u32; 4] {
+    let at = usize::try_from((x >> 32).saturating_sub(c0)).unwrap_or(usize::MAX);
+    match cols.get(at..).and_then(<[[u32; 4]]>::first_chunk::<2>) {
+        Some(&[a, b]) => lerp2(a, b, x),
+        None => [0; 4],
+    }
+}
+
+/// [`image_run`] along an unrotated row, between two of `cols`: out of line,
+/// as a row has two stretches of it.
+#[inline(never)]
+fn lerp_part(
+    px: &mut [[u8; 4]],
+    cov: &[u8],
+    first: usize,
+    step: Step,
+    cover: &impl Fn(usize, u8) -> u32,
+    cols: &[[u32; 4]],
+    c0: i64,
+) {
+    image_run(px, cov, first, step, cover, |x, _| lerp2_at(cols, c0, x));
+}
+
+/// [`lerp_run`] with the four channels in lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::arithmetic_side_effects)]
+fn lerp_run(px: &mut [[u8; 4]], cols: &[[u32; 4]], c0: i64, mut x: i64, dx: i64) {
+    use core::arch::wasm32::{
+        u8x16_narrow_i16x8, u16x8_narrow_i32x4, u32x4, u32x4_add, u32x4_extract_lane, u32x4_mul,
+        u32x4_shr, u32x4_splat,
+    };
+    for d in px {
+        let at = usize::try_from((x >> 32).saturating_sub(c0)).unwrap_or(usize::MAX);
+        let tx = ((x >> 24) & 0xff) as u32;
+        x = x.wrapping_add(dx);
+        let Some(&[a, b]) = cols.get(at..).and_then(<[[u32; 4]]>::first_chunk::<2>) else {
             continue;
+        };
+        let [a0, a1, a2, a3] = a;
+        let [b0, b1, b2, b3] = b;
+        let half = u32x4_splat(128);
+        let v = u32x4_add(
+            u32x4_mul(u32x4(a0, a1, a2, a3), u32x4_splat(256 - tx)),
+            u32x4_mul(u32x4(b0, b1, b2, b3), u32x4_splat(tx)),
+        );
+        let v = u32x4_shr(u32x4_add(v, half), 8);
+        if u32x4_extract_lane::<3>(v) == 255 << 8 {
+            let w = u32x4_shr(u32x4_add(v, half), 8);
+            let w = u16x8_narrow_i32x4(w, w);
+            *d = u32x4_extract_lane::<0>(u8x16_narrow_i16x8(w, w)).to_le_bytes();
+        } else {
+            let s = [
+                u32x4_extract_lane::<0>(v),
+                u32x4_extract_lane::<1>(v),
+                u32x4_extract_lane::<2>(v),
+                u32x4_extract_lane::<3>(v),
+            ];
+            over(d, s, 256);
         }
-        // Source and what's left of the destination, in 65536ths of a level.
-        let src = s.map(|s| s * ka);
-        if src[3] == 0 {
-            continue;
-        }
-        let inv = (255 << 16) - src[3].min(255 << 16);
-        for (d, src) in d.iter_mut().zip(src) {
-            let v = (src + div255(u32::from(*d) * inv) + 32768) >> 16;
-            *d = v.min(255) as u8;
-        }
+    }
+}
+
+/// [`image_run`] at weight 256, along an unrotated row from `x`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn lerp_run(px: &mut [[u8; 4]], cols: &[[u32; 4]], c0: i64, mut x: i64, dx: i64) {
+    for d in px {
+        over(d, lerp2_at(cols, c0, x), 256);
+        x = x.wrapping_add(dx);
     }
 }
 
@@ -3357,31 +3528,139 @@ mod tests {
         }
     }
 
-    /// D233: an opaque ink with no clip (the shortcut) blends a coverage
-    /// row as the general loop does, which a clip rectangle around the
-    /// whole canvas takes: same bytes for every coverage over varied
-    /// backdrops.
-    #[test]
-    fn unclipped_ink_rows_match_the_general_loop() {
-        let cov: Vec<u8> = (0..=255u8)
-            .chain([0, 0, 255, 255, 255, 128, 128, 128, 7, 0, 255])
-            .collect();
-        let w = cov.len() + 4;
-        let backdrop: Vec<u8> = (0..w * 4 * 3).map(|i| (i * 53 % 256) as u8).collect();
-        let whole = Clip::Rect {
-            r: [-10.0, -10.0, 1e6, 1e6],
-            pix: IRect::new(-10, -10, 1_000_000, 1_000_000),
-            base: None,
-        };
-        for colour in [[1.0, 0.0, 0.5], [0.2, 0.9, 0.0], [0.0; 3], [1.0; 3]] {
-            let ink = Ink::new(colour, 1.0).unwrap();
-            for y in 0..3 {
-                let (mut fast, mut general) = (backdrop.clone(), backdrop.clone());
-                ink.row(&mut fast, w, (0, 0), None, y, 2, &cov);
-                ink.row(&mut general, w, (0, 0), Some(&whole), y, 2, &cov);
-                assert_eq!(fast, general, "{colour:?} row {y}");
-                assert_ne!(fast, backdrop);
+    /// The general loop of [`Ink::row`] at its plainest, under a plain
+    /// rectangle or nothing: each pixel by itself.
+    fn reference_row(
+        ink: &Ink,
+        px: &mut [u8],
+        cov: &[u8],
+        (x0, y): (i32, i32),
+        r: Option<[f64; 4]>,
+    ) {
+        for ((x, px), &c) in (x0..).zip(px.as_chunks_mut::<4>().0).zip(cov) {
+            let mut a = f32::from(c) * (ink.alpha / 255.0);
+            if let Some(r) = r {
+                a *= span(x, r[0], r[2]) as f32;
+                a *= span(y, r[1], r[3]) as f32;
             }
+            if a >= 1.0 {
+                *px = ink.solid;
+            } else if a > 0.0 {
+                ink.mix(px, a);
+            }
+        }
+    }
+
+    /// D233: ink rows with no clip and under plain rectangles (the tight
+    /// loop, the runs filled in long rows and the fringes left to the
+    /// general loop) come out as the general loop alone draws them.
+    #[test]
+    fn plain_ink_rows_match_the_general_loop() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for case in 0..600 {
+            let n = 1 + rng(&mut seed) as usize % 300;
+            let mut cov = Vec::new();
+            while cov.len() < n {
+                let (kind, len) = (rng(&mut seed) % 4, 1 + rng(&mut seed) as usize % 90);
+                for _ in 0..len {
+                    cov.push(match kind {
+                        0 => 0,
+                        1 => 255,
+                        _ => rng(&mut seed) as u8,
+                    });
+                }
+            }
+            cov.truncate(n);
+            let (x0, w, f) = (3, n + 6, f64::from(case % 7 + 1) / 8.0);
+            let end = f64::from(x0) + n as f64;
+            let rect = [
+                None,
+                Some([-10.0, -10.0, 1e6, 1e6]),
+                Some([10.0 + f, -1.0, 1e6, 9.0]),
+                Some([0.0, -1.0, end / 2.0 + f, 9.0]),
+                Some([8.0 + f, 0.0, end - 4.0 - f, 1.0]),
+                Some([end + 2.0, 0.0, end + 9.0, 1.0]),
+                Some([4.0, f, end - 1.0, 9.0]),
+                Some([5.0 + f / 2.0, -1.0, 5.0 + f, 9.0]),
+            ][case as usize / 7 % 8];
+            let alpha = [1.0, 1.0, 0.5, 0.999][case as usize % 4];
+            let ink = Ink::new([0.9, f, 0.2], alpha).unwrap();
+            let clip = rect.map(|r| Clip::Rect {
+                r,
+                pix: IRect::new(0, 0, 1000, 1),
+                base: None,
+            });
+            let mut got: Vec<u8> = (0..w * 4).map(|_| rng(&mut seed) as u8).collect();
+            let mut want = got.clone();
+            ink.row(&mut got, w, (0, 0), clip.as_ref(), 0, x0, &cov);
+            let row = &mut want[x0 as usize * 4..];
+            reference_row(&ink, row, &cov, (x0, 0), rect);
+            assert_eq!(got, want, "case {case} {n} pixels {rect:?} {alpha}");
+        }
+    }
+
+    /// Images under a plain rectangular clip, where stretches of full
+    /// coverage skip it, come out as under the same rectangle with a mask
+    /// of nothing but 255, which takes the general path.
+    #[test]
+    fn image_rows_under_a_rectangle_match_the_general_path() {
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let full = Rc::new(Mask::new(0, 0, 96, 24, vec![255; 96 * 24]));
+        for case in 0..240 {
+            let (w, h) = (
+                1 + rng(&mut seed) as usize % 60,
+                1 + rng(&mut seed) as usize % 12,
+            );
+            // Premultiplied, in stretches of opaque, clear and translucent.
+            let mut data = Vec::new();
+            for i in 0..w * h {
+                let a = match (i / 7 + case) % 5 {
+                    0 => 0,
+                    1 => rng(&mut seed) as u8,
+                    _ => 255,
+                };
+                for _ in 0..3 {
+                    data.push((rng(&mut seed) % (u64::from(a) + 1)) as u8);
+                }
+                data.push(a);
+            }
+            let img = Raster {
+                w,
+                h,
+                data,
+                stencil: false,
+                smooth: case % 3 != 0,
+                extent: (w as f64, h as f64),
+            };
+            let q = f64::from(rng(&mut seed) as u8 % 16) / 4.0;
+            let dw = [40.0 + q, 90.0, w as f64, 3.0 * w as f64][case % 4];
+            // Every third flipped, every eleventh slanted (partial edges).
+            let (e, dw) = if case % 3 == 1 {
+                (3.0 + q + dw, -dw)
+            } else {
+                (3.0 + q, dw)
+            };
+            let slant = if case % 11 == 0 { 2.5 } else { 0.0 };
+            let ctm = [dw, slant, 0.0, 18.0, e, 2.0];
+            let r = [
+                [0.0, 0.0, 96.0, 24.0],
+                [20.25 + q, 0.0, 96.0, 24.0],
+                [0.0, 0.0, 30.5 + q, 24.0],
+                [7.75, 3.0 + q, 70.25, 20.0],
+                [80.0, 0.0, 96.0, 24.0],
+            ][case / 4 % 5];
+            let alpha = if case % 7 == 0 { 0.5 } else { 1.0 };
+            let backdrop: Vec<u8> = (0..96 * 24 * 4).map(|_| rng(&mut seed) as u8).collect();
+            let draw = |base: Option<Rc<Mask>>| {
+                let mut d = DrawDevice::new(96, 24, id, [1.0; 4], usize::MAX).unwrap();
+                d.data.copy_from_slice(&backdrop);
+                let pix = IRect::new(0, 0, 96, 24);
+                d.eff = Some(Clip::Rect { r, pix, base });
+                d.draw_raster(&img, &ctm, [0.0; 3], alpha, false);
+                d.data
+            };
+            assert_eq!(draw(None), draw(Some(full.clone())), "case {case}");
         }
     }
 
@@ -3568,6 +3847,7 @@ mod tests {
                 &cov,
                 step,
                 smooth,
+                (0, 0),
                 |_, c| weight(c),
                 &mut Vec::new(),
             );
@@ -3634,6 +3914,7 @@ mod tests {
                 &vec![255; n],
                 step,
                 false,
+                (0, 0),
                 |_, c| weight(c),
                 &mut Vec::new(),
             );
@@ -3670,6 +3951,7 @@ mod tests {
             &[255; 4],
             step,
             false,
+            (0, 0),
             |_, c| weight(c),
             &mut Vec::new(),
         );
@@ -3769,5 +4051,89 @@ mod tests {
             assert!(Concentric::new(&apart, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], area).is_none());
         }
         assert!(sure * 2 > all && all > 500_000, "{sure} of {all}");
+    }
+
+    /// Compositing a layer with its shortcuts gives what each pixel gives on
+    /// its own: isolated or not, masked or not, over runs of clear,
+    /// unchanged, opaque and other pixels.
+    #[test]
+    fn layers_composite_as_pixel_by_pixel() {
+        const W: u32 = 40;
+        const H: u32 = 6;
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let rect = IRect::new(1, 1, 39, 5);
+        for case in 0..192u32 {
+            let isolated = case & 1 != 0;
+            let blend = [Blend::Normal, Blend::Multiply][(case >> 1 & 1) as usize];
+            let space = [GroupSpace::Rgb, GroupSpace::Gray][(case >> 2 & 1) as usize].clone();
+            let alpha = [0.0, 0.5, 1.0][(case / 8 % 3) as usize];
+            // Runs of one pixel up to many.
+            let longest = [1, 12][(case / 24 % 2) as usize];
+            let mask = (case / 48 % 2 != 0).then(|| {
+                let data = (0..30 * 4)
+                    .map(|_| [0, 255, 255, next() as u8][(next() % 4) as usize])
+                    .collect();
+                let outside = [0, 255, 90][(case / 96) as usize % 3];
+                Rc::new(Mask::new(4, 2, 30, 4, data).with_outside(outside))
+            });
+            let backdrop: Vec<u8> = (0..W * H * 4).map(|_| next() as u8).collect();
+            let mut group = Vec::new();
+            while group.len() < backdrop.len() {
+                let kind = next() % 4;
+                let mut colour = (next() as u32).to_le_bytes();
+                for _ in 0..1 + next() % longest {
+                    let at = group.len();
+                    let Some(below) = backdrop.get(at..at + 4) else {
+                        break;
+                    };
+                    match kind {
+                        0 => group.extend_from_slice(&[0; 4]),
+                        1 => group.extend_from_slice(below),
+                        2 => {
+                            colour[3] = 255;
+                            group.extend_from_slice(&colour);
+                        }
+                        _ => group.extend_from_slice(&colour),
+                    }
+                }
+            }
+            let mut want = backdrop.clone();
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let at = (y as usize * W as usize + x as usize) * 4;
+                    let s: [u8; 4] = group[at..at + 4].try_into().unwrap();
+                    let d: &mut [u8; 4] = (&mut want[at..at + 4]).try_into().unwrap();
+                    let k = match &mask {
+                        Some(m) => alpha * f32::from(m.at(x, y)) / 255.0,
+                        None => alpha,
+                    };
+                    let mut memo = Memo::default();
+                    memo.begin();
+                    match (isolated, space.is_rgb()) {
+                        (true, true) => composite(d, s, k, blend),
+                        (true, false) => memo.composite_in(d, s, k, blend, &space),
+                        _ if k >= 1.0 => *d = s,
+                        (false, false) => memo.lerp_in(d, s, k, &space),
+                        (false, true) => {
+                            for (d, s) in d.iter_mut().zip(s) {
+                                let v = f32::from(*d) + (f32::from(s) - f32::from(*d)) * k + 0.5;
+                                *d = v.clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut dev = DrawDevice::new(W, H, id, [1.0; 4], usize::MAX).unwrap();
+            dev.data.copy_from_slice(&backdrop);
+            dev.composite_layer(&group, rect, isolated, blend, alpha, mask.as_ref(), &space);
+            assert_eq!(dev.data, want, "case {case}");
+        }
     }
 }

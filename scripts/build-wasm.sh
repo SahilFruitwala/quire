@@ -57,6 +57,7 @@ KEEP_APART=(
   '*::filters::undo_row'
   '*::image::rgb_row' '*::image::unpack' '*::image::known_blocks' '*::image::masked_blocks*'
   '*::image::add_*' '*::image::average*' '*::image::levels' '*::draw::turn_band*'
+  '*::image::byte_row' '*::image::bit_row'
 )
 NO_INLINE=()
 for p in "${KEEP_APART[@]}"; do NO_INLINE+=("--no-inline=$p"); done
