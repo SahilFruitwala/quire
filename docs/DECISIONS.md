@@ -4398,7 +4398,7 @@ Decided 2026-12-31. Amends D99's "one quad per line".
 
 ## D312 — A limit on the work of a whole file
 Decided 2026-12-31. Closes what D307 left open for files of many costly pages.
-- **Problem:** `Limits::max_work` starts afresh for each page, so a file could ask for it as often as it has pages. A 7.7 KB PDF of 30 pages, each at the limit, took about 5 minutes to draw, and each further page added 8 to 10 s.
+- **Problem:** `Limits::max_work` starts afresh for each page, so a file could ask for it as often as it has pages. A 7.7 KB PDF of 30 pages, each at the limit, needed about 5 minutes to be drawn and read as text (reckoned from two pages, at 11 s each), and so on for each further page.
 - **Limit:** a document's pages together may use 4 times `max_work`, plus 2,000 units for each byte of the file and of stream data put in by edits, since a large file can need more. `Document::start_page` names the page an operation is on, and what the operation did is recorded when it ends. Past the limit an operation fails with `limit:work`, as for one page, with a message that names the file. It has no option of its own: it follows `max_work`.
 - **Each page counts once,** at its costliest operation. A viewer may draw a page any number of times, and an operation that passed on a page passes again after the limit is used up. So repeated saves still give the same bytes (D140). *Rejected:* adding up all operations, as a document open for long would end up refused.
 - **Pixels:** a page's count leaves out 50 units for each pixel of a render, as the caller gets those. Vector output leaves out nothing: the file alone says how large its pages are.
