@@ -4395,3 +4395,11 @@ Decided 2026-12-31. Amends D99's "one quad per line".
 - **Same in** Rust (and so C, plain search and the command line), `search.js` and `_search.py`.
 - **Known limit:** a match that ends inside a number, itself inside right-to-left text on a left-to-right line, may cover text next to it.
 - **Tests:** `crates/core/tests/text.rs` (among them every substring of 150 random mixed lines, against the characters' own quads), `search.test.mjs`, `test_search.py`.
+
+## D312 — Hebrew and Arabic points join the letter they are drawn over
+Decided 2026-12-31. Extends D98's accents to right-to-left marks.
+- **Problem:** Word and others draw a point as a glyph without width in the middle of its letter, before the letter. The gap from the letter before it to the point read as a space, so "דִּגְלוֹ" came out as "דִּ גְ לוֹ" and a search for the word missed it. Some files also give a space without width as the text of a point.
+- **Change:** a Hebrew point or accent, or an Arabic vowel mark, whose centre is over the next or previous letter goes into that letter's text, as accents do: no gap is measured to it, and it shares the letter's quad. One at the edge between two letters goes to the next one along the line, as shapers and producers lay them out. Points before their letter come last one first, since the line is read from the right. A space without width inside a letter's box is dropped; one at its edge stays.
+- **Measured** on 410 PDFs of the SafeDocs set tier C is from, one per host, from hosts under .il and .sa, plus the corpora here: 41 of 735 files change, all in pointed words or such spaces. Pointed words of one letter, most of them pieces of a split word, fall from 7,775 to 1,566, of which 1,452 are in one file whose fonts map to the wrong letters. Pages printed from Chromium and LibreOffice in seven Hebrew fonts read exactly, before and after.
+- **Not fixed:** Arabic with vowel marks printed from Chromium can still be split (Amiri: 1 of 8 words whole), as it gives a letter's text to its mark's glyph. Points raised or lowered to a baseline of their own may become lines of their own.
+- **Tests:** `crates/core/tests/text.rs` (points before, after and between letters, two on one letter, Arabic, spaces without width).

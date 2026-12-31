@@ -875,11 +875,145 @@ fn a_point_on_the_last_letter_does_not_split_its_quad() {
     assert_eq!(t.text(), "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{5B8}\n\n");
     let chars = &t.blocks[0].lines[0].chars;
     assert_eq!(chars[4].c, '\u{5B8}');
-    assert!(chars[4].quad[0].0 + chars[4].quad[1].0 > chars[3].quad[0].0 + chars[3].quad[1].0);
+    assert_eq!(chars[4].quad, chars[3].quad);
     let word = across(&t, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}");
     assert_eq!(word, (20.0, chars[0].quad[1].0));
     let end = across(&t, "\u{5D5}\u{5DD}");
     assert_eq!(end, (20.0, chars[2].quad[1].0));
+}
+
+/// Content drawing `code` at `x`.
+fn at(code: char, x: f64) -> String {
+    format!("1 0 0 1 {x} 150 Tm ({code}) Tj")
+}
+
+/// Content drawing `code` at `x` with next to no width, as Word draws a
+/// point. (Text shown at `0 Tz` isn't extracted.)
+fn flat(code: char, x: f64) -> String {
+    format!(".001 Tz {} 100 Tz", at(code, x))
+}
+
+/// The text of a page drawing `parts`, in the font of [`mapped`].
+fn drawn(parts: &[String], maps: &[u32]) -> TextPage {
+    let content = format!("BT /F1 10 Tf {} ET", parts.join(" "));
+    text(&mapped(&content, maps))
+}
+
+/// How wide the box of `t`'s first `c` is.
+fn width(t: &TextPage, c: char) -> f64 {
+    let q = t.lines().flat_map(|l| &l.chars).find(|x| x.c == c);
+    let q = q.unwrap().quad;
+    q[1].0 - q[0].0
+}
+
+#[test]
+fn points_drawn_over_letters_join_them() {
+    // Mem, lamed, final kaf, drawn last letter first, each letter after a
+    // zero-width point at its middle.
+    let maps = [0x5DE, 0x5DC, 0x5DA, 0x5B6, 0x5B0];
+    let t = drawn(
+        &[
+            flat('E', 23.6),
+            at('C', 20.0),
+            flat('D', 30.5),
+            at('B', 27.22),
+            flat('D', 37.2),
+            at('A', 33.89),
+        ],
+        &maps,
+    );
+    let word = "\u{5DE}\u{5B6}\u{5DC}\u{5B6}\u{5DA}\u{5B0}";
+    assert_eq!(t.text(), format!("{word}\n\n"));
+    let chars = &t.blocks[0].lines[0].chars;
+    assert_eq!(across(&t, word), (20.0, chars[0].quad[1].0));
+    let opts = SearchOptions::default();
+    assert_eq!(
+        t.search_ignoring_accents("\u{5DE}\u{5DC}\u{5DA}", &opts),
+        t.search(word, &opts)
+    );
+    // Over no letter, a point stays by itself, with no width.
+    let t = drawn(&[at('A', 20.0), flat('D', 100.0)], &maps);
+    assert!(width(&t, '\u{5B6}') < 0.001);
+}
+
+#[test]
+fn points_on_one_letter_drawn_before_it_come_out_last_first() {
+    // Qamats, then dagesh, then their bet.
+    let t = drawn(
+        &[flat('B', 23.3), flat('C', 23.3), at('A', 20.0)],
+        &[0x5D1, 0x5B8, 0x5BC],
+    );
+    assert_eq!(t.text(), "\u{5D1}\u{5BC}\u{5B8}\n\n");
+}
+
+#[test]
+fn a_point_between_two_letters_is_the_next_ones() {
+    // Lamed, a qamats at the edge, shin: the shin's, on the right.
+    let t = drawn(
+        &[at('B', 20.0), flat('C', 26.67), at('A', 26.67)],
+        &[0x5E9, 0x5DC, 0x5B8],
+    );
+    assert_eq!(t.text(), "\u{5E9}\u{5B8}\u{5DC}\n\n");
+}
+
+#[test]
+fn a_point_drawn_after_its_letter_joins_it() {
+    let t = drawn(
+        &[at('B', 20.0), at('A', 26.67), flat('C', 30.0)],
+        &[0x5E9, 0x5DC, 0x5B8],
+    );
+    assert_eq!(t.text(), "\u{5E9}\u{5B8}\u{5DC}\n\n");
+}
+
+#[test]
+fn arabic_vowel_marks_drawn_over_letters_join_them() {
+    // Meem with a fatha, dal with a shadda and a fatha.
+    let t = drawn(
+        &[
+            flat('C', 23.3),
+            flat('D', 23.3),
+            at('B', 20.0),
+            flat('C', 30.0),
+            at('A', 26.67),
+        ],
+        &[0x645, 0x62F, 0x64E, 0x651],
+    );
+    let word = "\u{645}\u{64E}\u{62F}\u{651}\u{64E}";
+    assert_eq!(t.text(), format!("{word}\n\n"));
+    let chars = &t.blocks[0].lines[0].chars;
+    assert_eq!(across(&t, word), (20.0, chars[0].quad[1].0));
+    let opts = SearchOptions::default();
+    assert_eq!(
+        t.search_ignoring_accents("\u{645}\u{62F}", &opts),
+        t.search(word, &opts)
+    );
+}
+
+#[test]
+fn a_space_without_width_inside_a_letter_is_dropped() {
+    // Code D is a space. Without width, one is in the middle of the b and
+    // one at the edge of b and c; the last has a width, though the a after
+    // it starts inside its box.
+    let t = drawn(
+        &[
+            at('A', 20.0),
+            flat('D', 30.0),
+            at('B', 26.67),
+            flat('D', 33.34),
+            at('C', 33.34),
+            at('D', 40.56),
+            at('A', 42.0),
+        ],
+        &[0x61, 0x62, 0x63, 0x20],
+    );
+    assert_eq!(t.text(), "ab c a\n\n");
+    let spaces: Vec<_> = t.blocks[0].lines[0]
+        .chars
+        .iter()
+        .filter(|c| c.c == ' ')
+        .map(|c| (c.synthetic, c.quad[1].0 - c.quad[0].0 > 0.001))
+        .collect();
+    assert_eq!(spaces, [(false, false), (false, true)]);
 }
 
 #[test]
