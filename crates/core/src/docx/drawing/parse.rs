@@ -27,7 +27,6 @@ pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The value of `name` in a tag.
 /// Whether a PNG, as base64, has no see-through parts: plain grey or
 /// colour, by the colour type in its header.
 pub(super) fn opaque(data: &str) -> bool {
@@ -35,6 +34,7 @@ pub(super) fn opaque(data: &str) -> bool {
     matches!(head.as_deref().and_then(|h| h.get(25)), Some(0 | 2))
 }
 
+/// The value of `name` in a tag.
 pub(super) fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = tag;
     loop {

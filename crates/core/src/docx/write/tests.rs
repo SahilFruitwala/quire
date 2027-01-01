@@ -1111,6 +1111,9 @@ fn bookmarks_and_links() {
                 web("file:///etc/passwd", "file "),
                 web("http://[bad", "broken "),
                 web("https://", "empty "),
+                web("http://a b@c.example/", "spaced "),
+                web("http://a@b@c.example/", "twice "),
+                web("http://a..example/", "dots "),
                 web("HTTPS://ü.example/é path#a#b%zz%41", "good "),
                 web("mailto:a@b.example", "mail "),
                 linked("inner ", Link::Bookmark("there_2".to_owned())),
@@ -1135,7 +1138,10 @@ fn bookmarks_and_links() {
         rels[links[0].attr("r:id")],
         "HTTPS://ü.example/%C3%A9%20path#a%23b%25zz%41"
     );
-    assert!(body.words().starts_with("ajs file broken empty good "));
+    assert!(
+        body.words()
+            .starts_with("ajs file broken empty spaced twice dots good ")
+    );
     assert!(body.words().ends_with("bad"));
 }
 

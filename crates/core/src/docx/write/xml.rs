@@ -110,7 +110,12 @@ pub(super) fn colour(colour: u32) -> String {
 /// Whether Word can read the host and port of a web address; it calls a file
 /// corrupt over one it can't.
 fn authority(text: &str) -> bool {
-    let host_port = text.rsplit('@').next().unwrap_or_default();
+    let (user, host_port) = text.rsplit_once('@').unwrap_or(("", text));
+    // What RFC 3986 lets a user name hold (section 3.2.1), `%` aside.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:".contains(c);
+    if !user.chars().all(plain) {
+        return false;
+    }
     let (host, port) = match host_port.strip_prefix('[') {
         Some(rest) => {
             let Some((address, port)) = rest.split_once(']') else {
@@ -128,8 +133,12 @@ fn authority(text: &str) -> bool {
         }
     };
     let letter = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
-    host.is_none_or(|h| !h.is_empty() && h.chars().all(letter))
-        && (port.is_empty() || port.parse::<u16>().is_ok())
+    // No label between dots is empty; one dot may end the name.
+    let named = |h: &str| {
+        let h = h.strip_suffix('.').unwrap_or(h);
+        h.chars().all(letter) && h.split('.').all(|label| !label.is_empty())
+    };
+    host.is_none_or(named) && (port.is_empty() || port.parse::<u16>().is_ok())
 }
 
 /// The target of an external relationship: an `http`, `https` or `mailto`
