@@ -1413,12 +1413,11 @@ impl DrawDevice {
                     } else {
                         (0, 0)
                     };
-                    if clip.is_none() && alpha >= 1.0 {
-                        let weigh = |_, c| weight(c);
-                        image_row(tex, row, cov, step, smooth, clear, weigh, &mut cols);
-                        return;
-                    }
+                    let plain = clip.is_none() && alpha >= 1.0;
                     let cover = |i: usize, c: u8| -> u32 {
+                        if plain {
+                            return weight(c);
+                        }
                         let x = x0.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                         let a = f32::from(c) / 255.0 * alpha * row_clip.at(x);
                         (a * 256.0 + 0.5).clamp(0.0, 256.0) as u32

@@ -4396,7 +4396,15 @@ Decided 2026-12-31. Amends D99's "one quad per line".
 - **Known limit:** a match that ends inside a number, itself inside right-to-left text on a left-to-right line, may cover text next to it.
 - **Tests:** `crates/core/tests/text.rs` (among them every substring of 150 random mixed lines, against the characters' own quads), `search.test.mjs`, `test_search.py`.
 
-## D312 — Faster drawing: clipped rows, page conversion, black and white images, layers
+## D312 — Hebrew and Arabic points join the letter they are drawn over
+Decided 2026-12-31. Extends D98's accents to right-to-left marks.
+- **Problem:** Word and others draw a point as a glyph without width in the middle of its letter, before the letter. The gap from the letter before it to the point read as a space, so "דִּגְלוֹ" came out as "דִּ גְ לוֹ" and a search for the word missed it. Some files also give a space without width as the text of a point.
+- **Change:** a Hebrew point or accent, or an Arabic vowel mark, whose centre is over the next or previous letter goes into that letter's text, as accents do: no gap is measured to it, and it shares the letter's quad. One at the edge between two letters goes to the next one along the line, as shapers and producers lay them out. Points before their letter come last one first, since the line is read from the right. A space without width inside a letter's box is dropped; one at its edge stays.
+- **Measured** on 410 PDFs of the SafeDocs set tier C is from, one per host, from hosts under .il and .sa, plus the corpora here: 41 of 735 files change, all in pointed words or such spaces. Pointed words of one letter, most of them pieces of a split word, fall from 7,775 to 1,566, of which 1,452 are in one file whose fonts map to the wrong letters. Pages printed from Chromium and LibreOffice in seven Hebrew fonts read exactly, before and after.
+- **Not fixed:** Arabic with vowel marks printed from Chromium can still be split (Amiri: 1 of 8 words whole), as it gives a letter's text to its mark's glyph. Points raised or lowered to a baseline of their own may become lines of their own.
+- **Tests:** `crates/core/tests/text.rs` (points before, after and between letters, two on one letter, Arabic, spaces without width).
+
+## D314 — Faster drawing: clipped rows, page conversion, black and white images, layers
 Decided 2026-12-31. Builds on D72, D76, D158, D203, D233 and D306. Every pixel stays the same.
 - **Ink under a rectangle:** a quarter to nearly half of the rows of text lie wholly inside a rectangular clip, and went through the loop for any clip. The whole pixels inside one now take the loop for no clip (`Ink::plain`). In rows of 64 pixels or more it fills runs of full coverage at once, which D233 had stopped doing for unclipped fills.
 - **Images:** along an unrotated row, the first stretch of full coverage that no clip or alpha weighs on is drawn without working out coverage (`lerp_run`).
@@ -4409,14 +4417,14 @@ Decided 2026-12-31. Builds on D72, D76, D158, D203, D233 and D306. Every pixel s
 
 | | Before | After |
 |---|---|---|
-| Quire's time over MuPDF 1.28.6's (black box), first pages of 255 files at 1.5×, geometric mean | 0.91 | 0.81 |
+| Quire's time over MuPDF 1.28.6's (black box), first pages of 255 files at 1.5×, geometric mean | 0.92 | 0.82 |
 | The same, total | 0.89 | 0.81 |
-| Gray pages at 200 dpi, first pages of 125 files | 6,955 ms | 5,752 ms |
-| Reading the barcodes of a page, median of 63 files | 77 ms | 69 ms |
+| Gray pages at 200 dpi, first pages of 125 files | 6,602 ms | 5,569 ms |
+| Reading the barcodes of a page, median of 63 files | 72 ms | 68 ms |
 | `0000341`, a black and white scan | 25.7 ms | 10.6 ms |
 | 40 translucent groups of a page's size | 825 ms | 162 ms |
 
 - Natively the gain is smaller, 2 % at 1.5× and 5 % for gray pages: much of it is SIMD, which only the WebAssembly build has here.
-- **Size:** core WASM +3,470 bytes, to 2,751,250; 1,262 are left under the limit.
+- **Size:** core WASM 2,748,847 bytes, 3,665 under the limit. The changes above add 3,470 bytes. One copy of `image_row` for both kinds of weights, where there were two, takes 4,424 off for about 1 % of the time.
 - *Rejected:* `zlib-rs` for the native builds too: no faster on these files. *Rejected:* writing out `[f64; 3]::map` in the ICC code: a tenth of the time in profiles of photos, but it only moved elsewhere.
 - **What is left:** filling shapes (exact area sums, spread evenly over its steps), JPEG decoding, and ICC photos, which still trail MuPDF.
