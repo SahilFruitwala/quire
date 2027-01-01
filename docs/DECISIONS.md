@@ -4416,3 +4416,28 @@ Decided 2026-12-31. Closes what D307 left open for files of many costly pages.
 - **Size:** core WASM 2,747,780 → 2,750,046 bytes (+2,266) on 1.61.2; 2,752,065 on 1.61.3, 447 under the limit.
 - **Not done:** work outside pages, such as extracting images one by one, is limited for each operation only. So is a caller's loop of redactions. A render of many large pages may still use 50 units a pixel on each. On a file over the limit, a save after other work may read fewer pages, and so clean less, than a save of the file just opened.
 - **Tests:** `tests/work_limit.rs`.
+
+## D314 — Faster drawing: clipped rows, page conversion, black and white images, layers
+Decided 2026-12-31. Builds on D72, D76, D158, D203, D233 and D306. Every pixel stays the same.
+- **Ink under a rectangle:** a quarter to nearly half of the rows of text lie wholly inside a rectangular clip, and went through the loop for any clip. The whole pixels inside one now take the loop for no clip (`Ink::plain`). In rows of 64 pixels or more it fills runs of full coverage at once, which D233 had stopped doing for unclipped fills.
+- **Images:** along an unrotated row, the first stretch of full coverage that no clip or alpha weighs on is drawn without working out coverage (`lerp_run`).
+- **RGBA to gray and RGB** was 14 % of drawing a gray page at 200 dpi, as barcode reading and OCR do. Gray is worked out sixteen pixels at a time, and a block of one colour once. It stays in floating point: integers round some exact halves the other way.
+- **1-bit and 8-bit images of one component**, drawn unreduced, go from their bytes to pixels: 1-bit ones four pixels at a time from a table of the 16 nibbles. *Not done:* 2 and 4 bits, about 1 KB of WASM for few images.
+- **Layers:** pixels a group left clear, or as the backdrop, are skipped; opaque ones in Normal mode at full strength are copied.
+- **WebAssembly SIMD** for the blend of one pixel (`Ink::mix`, `lerp`), sampling, gray and RGB, with the scalar code's operations in the scalar code's order.
+- **Checked:** 6,027 renders of 1,251 real files in WASM (pages 1 and 2, RGB at 1.5×, RGBA at 0.25×, gray at 200 dpi) and 2,594 natively are the same to the byte as 1.61.1's.
+- **Measured** in WASM (Node 22, one thread), 1.61.1 against this:
+
+| | Before | After |
+|---|---|---|
+| Quire's time over MuPDF 1.28.6's (black box), first pages of 255 files at 1.5×, geometric mean | 0.92 | 0.82 |
+| The same, total | 0.89 | 0.81 |
+| Gray pages at 200 dpi, first pages of 125 files | 6,602 ms | 5,569 ms |
+| Reading the barcodes of a page, median of 63 files | 72 ms | 68 ms |
+| `0000341`, a black and white scan | 25.7 ms | 10.6 ms |
+| 40 translucent groups of a page's size | 825 ms | 162 ms |
+
+- Natively the gain is smaller, 2 % at 1.5× and 5 % for gray pages: much of it is SIMD, which only the WebAssembly build has here.
+- **Size:** core WASM 2,752,065 → 2,751,108 bytes, 1,404 under the limit. The changes above add 3,470 bytes. One copy of `image_row` for both kinds of weights, where there were two, takes 4,424 off for about 1 % of the time.
+- *Rejected:* `zlib-rs` for the native builds too: no faster on these files. *Rejected:* writing out `[f64; 3]::map` in the ICC code: a tenth of the time in profiles of photos, but it only moved elsewhere.
+- **What is left:** filling shapes (exact area sums, spread evenly over its steps), JPEG decoding, and ICC photos, which still trail MuPDF.

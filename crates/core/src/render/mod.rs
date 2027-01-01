@@ -809,31 +809,118 @@ fn convert_in_place(buf: &mut Vec<u8>, fmt: PixelFormat) {
         PixelFormat::Rgb => rgba_to_rgb(buf),
         PixelFormat::Gray | PixelFormat::GrayAlpha => {
             let alpha = fmt == PixelFormat::GrayAlpha;
-            let mut w = 0;
+            // Gray alone, as scans are read: most of it by the block.
+            let done = if alpha { 0 } else { gray_blocks(buf) };
             // Most pixels are the same as the one before: its gray is kept.
             let (mut last, mut gray) = ([0; 4], 0);
-            for i in 0..n {
+            for i in done..n {
                 let Some(&px) = buf.get(i * 4..i * 4 + 4).and_then(|p| p.as_array()) else {
                     break;
                 };
                 if px != last {
-                    let [r, g, b, _] = px;
-                    gray =
-                        (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5)
-                            as u8;
+                    gray = gray_of(px);
                     last = px;
                 }
+                let w = if alpha { i * 2 } else { i };
                 if let Some(d) = buf.get_mut(w) {
                     *d = gray;
                 }
                 if alpha && let Some(d) = buf.get_mut(w + 1) {
                     *d = px[3];
                 }
-                w += if alpha { 2 } else { 1 };
             }
         }
     }
     buf.truncate(n.saturating_mul(fmt.channels()));
+}
+
+/// The gray of an RGBA pixel before rounding down, a half already added.
+/// Not the same in integers: exact halves round either way here.
+#[inline(always)]
+fn luma([r, g, b, _]: [u8; 4]) -> f32 {
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) + 0.5
+}
+
+/// The gray of an RGBA pixel.
+#[inline(always)]
+fn gray_of(px: [u8; 4]) -> u8 {
+    luma(px) as u8
+}
+
+/// [`gray_of`] for sixteen pixels: all the floats first, then the bytes,
+/// which the compiler does in lanes.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn grays(block: &[u8; 64]) -> [u8; 16] {
+    let mut y = [0.0; 16];
+    for (y, p) in y.iter_mut().zip(block.as_chunks::<4>().0) {
+        *y = luma(*p);
+    }
+    let mut out = [0; 16];
+    for (o, y) in out.iter_mut().zip(y) {
+        // In range, so this is `y as u8`.
+        *o = y as i32 as u8;
+    }
+    out
+}
+
+/// [`gray_of`] for sixteen pixels, four at a time: the same operations in
+/// the same order.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn grays(block: &[u8; 64]) -> [u8; 16] {
+    use core::arch::wasm32::{
+        f32x4_add, f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i16x8_narrow_i32x4,
+        i32x4_trunc_sat_f32x4, u8x16_narrow_i16x8, u32x4_shr, u32x4_splat, u64x2,
+        u64x2_extract_lane, v128, v128_and,
+    };
+    let four = |a: &[u8; 8], b: &[u8; 8]| {
+        let v = u64x2(u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+        let low = |v: v128| f32x4_convert_i32x4(v128_and(v, u32x4_splat(255)));
+        let part = |v: v128, k: f32| f32x4_mul(f32x4_splat(k), low(v));
+        let y = f32x4_add(part(v, 0.299), part(u32x4_shr(v, 8), 0.587));
+        let y = f32x4_add(y, part(u32x4_shr(v, 16), 0.114));
+        i32x4_trunc_sat_f32x4(f32x4_add(y, f32x4_splat(0.5)))
+    };
+    let mut out = [0; 16];
+    let quads = block.as_chunks::<8>().0.as_chunks::<4>().0;
+    for (o, [a, b, c, d]) in out.as_chunks_mut::<8>().0.iter_mut().zip(quads) {
+        let y = i16x8_narrow_i32x4(four(a, b), four(c, d));
+        *o = u64x2_extract_lane::<0>(u8x16_narrow_i16x8(y, y)).to_le_bytes();
+    }
+    out
+}
+
+/// RGBA → gray in place, sixteen pixels a step, as far as whole blocks go;
+/// returns how many pixels that is. Each block is read before its output,
+/// which never reaches the next one, is written.
+// Offsets within `buf`. Out of line: a little smaller, and the loop after
+// it is compiled on its own.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)]
+fn gray_blocks(buf: &mut [u8]) -> usize {
+    let blocks = buf.len() / 64;
+    for i in 0..blocks {
+        let Some(&block) = buf.get(i * 64..).and_then(<[u8]>::first_chunk::<64>) else {
+            break;
+        };
+        // Most of a page is blocks of one pixel: paper.
+        let (words, _) = block.as_chunks::<8>();
+        let one = words.first().map_or(0, |w| u64::from_le_bytes(*w));
+        let gray =
+            if one.rotate_left(32) == one && words.iter().all(|w| u64::from_le_bytes(*w) == one) {
+                [gray_of((one as u32).to_le_bytes()); 16]
+            } else {
+                grays(&block)
+            };
+        if let Some(d) = buf
+            .get_mut(i * 16..)
+            .and_then(<[u8]>::first_chunk_mut::<16>)
+        {
+            *d = gray;
+        }
+    }
+    blocks * 16
 }
 
 /// RGBA → RGB in place, four pixels (16 bytes in, 12 out) a step.
@@ -886,6 +973,24 @@ fn rgba_to_rgb(buf: &mut [u8]) {
 }
 
 /// Four RGBA pixels as four RGB ones.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pack4(s: &[u8; 16], d: &mut [u8; 12]) {
+    use core::arch::wasm32::{i8x16_shuffle, u32x4_extract_lane, u64x2, u64x2_extract_lane};
+    let (halves, _) = s.as_chunks::<8>();
+    let mut p = [0; 2];
+    for (p, h) in p.iter_mut().zip(halves) {
+        *p = u64::from_le_bytes(*h);
+    }
+    let v = u64x2(p[0], p[1]);
+    let v = i8x16_shuffle::<0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15>(v, v);
+    let (low, high) = d.split_at_mut(8);
+    low.copy_from_slice(&u64x2_extract_lane::<0>(v).to_le_bytes());
+    high.copy_from_slice(&u32x4_extract_lane::<2>(v).to_le_bytes());
+}
+
+/// Four RGBA pixels as four RGB ones.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn pack4(s: &[u8; 16], d: &mut [u8; 12]) {
     let mut p = [0u32; 4];
@@ -940,30 +1045,67 @@ mod tests {
     #[test]
     fn in_place_conversion_matches_copying() {
         let mut seed = 0x2545_f491_u32;
-        for n in [
-            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 1000, 1003, 65_537,
-        ] {
-            let mut rgba: Vec<u8> = (0..n * 4)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    seed as u8
-                })
-                .collect();
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for n in (0usize..=70).chain([1000, 1003, 65_537]) {
+            let mut rgba: Vec<u8> = (0..n * 4).map(|_| random() as u8).collect();
+            let check = |rgba: &[u8], what: &str| {
+                for fmt in [
+                    PixelFormat::Rgba,
+                    PixelFormat::Rgb,
+                    PixelFormat::Gray,
+                    PixelFormat::GrayAlpha,
+                ] {
+                    let mut got = rgba.to_vec();
+                    convert_in_place(&mut got, fmt);
+                    assert_eq!(got, convert(rgba, fmt), "{n} pixels, {what}, {fmt:?}");
+                }
+            };
+            check(&rgba, "random");
             // A run of one colour, as most of a page is.
             let run = rgba.as_chunks_mut::<4>().0.iter_mut().skip(n / 3);
             run.take(n / 3).for_each(|p| *p = [200, 100, 50, 255]);
-            for fmt in [
-                PixelFormat::Rgba,
-                PixelFormat::Rgb,
-                PixelFormat::Gray,
-                PixelFormat::GrayAlpha,
-            ] {
-                let mut got = rgba.clone();
-                convert_in_place(&mut got, fmt);
-                assert_eq!(got, convert(&rgba, fmt), "{n} pixels, {fmt:?}");
+            check(&rgba, "a run");
+            // One pixel value throughout, then with one byte of it changed.
+            let px = random().to_le_bytes();
+            let mut flat: Vec<u8> = px.iter().copied().cycle().take(n * 4).collect();
+            check(&flat, "uniform");
+            if let Some(b) = flat.get_mut(random() as usize % (n * 4).max(1)) {
+                *b ^= 1 << (random() % 8);
+            }
+            check(&flat, "nearly uniform");
+            // Eight bytes repeating that are not one pixel twice.
+            let two: Vec<u8> = (0..n * 4)
+                .map(|i| [9, 9, 9, 9, 200, 9, 9, 9][i % 8])
+                .collect();
+            check(&two, "two pixels in turn");
+        }
+    }
+
+    /// Gray by the block is the formula, over a sweep of colours and every
+    /// exact half, where integers would round differently.
+    #[test]
+    fn gray_is_the_formula_over_many_colours() {
+        let mut rgba = Vec::new();
+        let mut halves = 0;
+        for r in 0..=255u32 {
+            for g in 0..=255u32 {
+                for b in 0..=255u32 {
+                    let half = (299 * r + 587 * g + 114 * b + 500) % 1000 == 0;
+                    halves += usize::from(half);
+                    if half || (r % 5 == 0 && g % 3 == 0 && b % 7 == 0) {
+                        rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+                    }
+                }
             }
         }
+        assert!(halves > 1000, "{halves}");
+        let want = convert(&rgba, PixelFormat::Gray);
+        convert_in_place(&mut rgba, PixelFormat::Gray);
+        assert_eq!(rgba, want);
     }
 }
