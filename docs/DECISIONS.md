@@ -4477,7 +4477,7 @@ Decided 2027-01-01. Extends D45's output formats. Uses the text engine (D98), ta
 
 - Words inside pictures, and repeated headers, which Word has once, count as missing. All 1,000 files of the tier: 997 converted, and the other 3 don't open (a password, no catalog).
 - **MuPDF:** its documentation lists no Word output, and a black-box run agrees: PyMuPDF with MuPDF 1.28.7, asked for a `.docx`, writes a PDF under that name.
-- **Size:** the word module is 1,838,055 bytes (limit 2,010,000), about 550 KB of it the regex engine the list and sentence rules share with D296. Core WASM: 2,751,410 → 2,751,479 bytes. No new dependency.
+- **Size:** the word module is 1,838,396 bytes (limit 2,010,000), about 550 KB of it the regex engine the list and sentence rules share with D296. Core WASM: 2,751,410 → 2,751,479 bytes. No new dependency.
 - *Rejected:* a docx crate such as `docx-rs`: it brings its own ZIP, XML, base64 and serde, and the 25 or so elements needed here are less code than the bridge to it. The ZIP writer is the CBZ one (D294), now with deflate. *Rejected:* text boxes on every page: it looks right and can't be edited. *Rejected:* embedding the PDF's fonts.
 - **Not done:** Word equations, real footnotes, comments and tracked changes, sideways text in table cells, the PDF's structure tree, and the text in cells of scanned tables. Condensed and heavy display fonts come out as Arial.
 - **Not checked** in Microsoft Word or Google Docs, which weren't at hand: the files were checked against the ECMA-376 transitional schema, with python-docx and in LibreOffice.
