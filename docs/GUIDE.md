@@ -6,7 +6,7 @@ A task-oriented guide to the JavaScript / TypeScript package. The complete, type
 - [Setup: Node and browsers](#setup-node-and-browsers)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
-  - [Open and save](#open-and-save) · [Show pages while a file downloads](#show-pages-while-a-file-downloads) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Barcodes](#barcodes) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Objects](#objects-low-level)
+  - [Open and save](#open-and-save) · [Show pages while a file downloads](#show-pages-while-a-file-downloads) · [Page operations](#page-operations) · [Merge, split, extract](#merge-split-extract) · [Images to PDF](#images-to-pdf) · [Comic books and images](#comic-books-and-images) · [Compress](#compress) · [Forms](#forms) · [Annotations](#annotations) · [Place images](#place-images) · [Write text](#write-text) · [Draw](#draw) · [Barcodes](#barcodes) · [Redact](#redact) · [Sign](#sign) · [Verify signatures](#verify-signatures) · [Metadata and outline](#metadata-and-outline) · [Links](#links) · [Page labels](#page-labels) · [Attachments](#attachments) · [Encrypted files](#encrypted-files) · [Render](#render) · [Layers](#layers) · [Text](#text) · [Tables and Markdown](#tables-and-markdown) · [Word documents](#word-documents) · [Objects](#objects-low-level)
 - [Errors, warnings and limits](#errors-warnings-and-limits)
 - [Performance](#performance)
 - [Gotchas](#gotchas)
@@ -1183,6 +1183,80 @@ A chart or a technical drawing with a grid and labels can come out as a table.
 Both methods draw the page to find its lines, so a page full of large pictures takes longer (up to a few seconds), and `pdf.warnings` may gain warnings from drawing, such as `missing-font`.
 
 In Python: `doc.tables(1, borderless=True)` and `doc.markdown(1, tables=False, reading_order=False)`, with pages from 1 and the same keys. In Rust: `Document::page_tables` and `page_markdown`, with `TableOptions` and `MarkdownOptions`; in C `quire_page_tables_json` and `quire_page_markdown`. These don't encode the page's pictures, so they are several times faster.
+
+### Word documents
+
+A PDF page says where each character goes, not what a paragraph or a table is. Quire works that out and writes a `.docx`, so expect a good draft to edit, not the original file.
+
+In JavaScript the converter is in `@sahil_fruitwala/quire-pdf-codecs` (the same version as the main package), as a WASM file of its own that only `./word` loads (1.8 MB, 700 KB gzipped).
+
+```js
+import { Pdf } from "@sahil_fruitwala/quire-pdf";
+import { loadWord } from "@sahil_fruitwala/quire-pdf-codecs/word";
+
+const { toDocx } = await loadWord();                     // browsers: loadWord(wasmUrl)
+using pdf = Pdf.open(bytes, { password });
+const { data, warnings } = toDocx(pdf);                  // data: the .docx file
+toDocx(pdf, { pages: "1-3, 7", mode: "fixed" });         // pages from 1; or [1, 2, 3, 7]
+toDocx(pdf, { pageBreaks: false, headers: false, borderless: true, pictureDpi: 150, keepFonts: true });
+toDocx(pdf, { onProgress: ({ done, total }) => {} });
+for (const { code, msg, page } of warnings) console.log(page, code, msg);   // page from 0
+```
+
+`toDocx` runs until it is done, so call it in a worker if the page must stay responsive. It doesn't change `pdf`. It also takes `layers`, as a render does.
+
+In Python, with pages from 1:
+
+```python
+result = doc.to_docx([1, 2], mode="flow")     # {"data": bytes, "warnings": [...]}
+```
+
+In Rust, with the `docx` feature and pages from 0:
+
+```rust
+let docx = doc.to_docx(&DocxOptions::default())?;
+std::fs::write("out.docx", docx.data)?;
+```
+
+In C, `quire_to_docx` with a `QuireDocxOptions` from `quire_docx_options_init` (pages from 1; warnings as JSON). From the command line:
+
+```sh
+quire to-docx in.pdf -o out.docx --pages 1-3 --mode auto
+```
+
+The options are `--no-page-breaks`, `--no-headers`, `--borderless`, `--keep-fonts` and `--dpi N`.
+
+| Mode | What you get |
+|---|---|
+| `flow` | Paragraphs, headings, lists, tables and columns: text to edit |
+| `fixed` | A picture of all but the text, with the text in boxes at its places: looks like the PDF, harder to edit |
+| `auto` (default) | `fixed` for a page laid out freely, such as an advertisement or a slide, or whose text would take clearly more room than it has, else `flow` |
+
+| In the PDF | In the Word document |
+|---|---|
+| Text, with its size, colour, bold and italic | Text |
+| Larger or bold lines that stand alone | Headings |
+| Bulleted and numbered lines | Lists |
+| [Tables](#tables-and-markdown) | Word tables; `borderless` also finds tables with no lines |
+| Text repeated at the top or bottom of pages | Headers and footers (`headers: false` leaves it in the text) |
+| Web, mail and page links | Links |
+| Images, charts and drawings | Pictures, at `pictureDpi` (36 to 600, default 200) |
+| Equations set on their own lines | Pictures |
+| Footnotes | Plain text where they stand, not Word footnotes |
+| Filled form fields and free text annotations | Their text, as it is shown. Not form fields or comments |
+| A font that isn't common on computers | Arial, Times New Roman or Courier New, unless `keepFonts` |
+| A scanned page | A picture, with the warning `page-as-picture`. Run [OCR](#ocr) first; then the text is kept and the scan left out |
+
+Warnings say what couldn't be kept, with the page: `page-as-picture`, `unreadable-text` (the font doesn't say what its characters are, so they are kept as a picture), `hidden-text` (a scan's text layer was used) and `page-failed` (the page or one of its pictures couldn't be read).
+
+**Gotchas**
+
+- Line and page breaks can move: Word lays the text out again, with its own fonts.
+- The `.docx` is never encrypted, even when the PDF is.
+- Hidden layers are left out. Text the page doesn't show is left out too, except an OCR layer.
+- No comments or tracked changes are written.
+- In the browser, a font the PDF doesn't embed needs no [substitute](#setup-node-and-browsers) for its text to come out. Text inside pictures needs one to be drawn.
+- The browser reads positions to 0.001 pt, so a length can differ very slightly from the native converter's.
 
 ### Objects (low level)
 

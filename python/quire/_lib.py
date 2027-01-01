@@ -139,7 +139,28 @@ class RenderOptions(Structure):
         ("transparent", c_bool),
         ("annotations", c_bool),
         ("region", c_uint32 * 4),
+        ("reserved", c_uint32),
+        ("text", c_bool),
     ]
+
+
+class DocxOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("mode", c_uint32),
+        ("page_breaks", c_bool),
+        ("headers", c_bool),
+        ("borderless", c_bool),
+        ("keep_fonts", c_bool),
+        ("picture_dpi", c_double),
+        ("pages", POINTER(c_uint32)),
+        ("page_count", c_size_t),
+        ("max_bytes", c_size_t),
+    ]
+
+
+# QUIRE_DOCX_*
+DOCX_MODES = {"auto": 0, "flow": 1, "fixed": 2}
 
 
 class Pixmap(Structure):
@@ -601,6 +622,8 @@ FUNCTIONS: dict[str, tuple[object, list[object]]] = {
     "quire_table_options_init": (None, [POINTER(TableOptions)]),
     "quire_page_tables_json": (Status, [Doc, c_uint32, POINTER(TableOptions), POINTER(Buffer)]),
     "quire_markdown_options_init": (None, [POINTER(MarkdownOptions)]),
+    "quire_docx_options_init": (None, [POINTER(DocxOptions)]),
+    "quire_to_docx": (Status, [Doc, POINTER(DocxOptions), POINTER(Buffer), POINTER(Buffer)]),
     "quire_page_markdown": (Status, [Doc, c_uint32, POINTER(MarkdownOptions), POINTER(Buffer)]),
     "quire_search_options_init": (None, [POINTER(SearchOptions)]),
     "quire_search_with": (Status, [Doc, c_char_p, c_uint32, POINTER(SearchOptions), POINTER(Buffer)]),
@@ -786,6 +809,7 @@ def _load() -> ctypes.CDLL:
         (TableOptions, lib.quire_table_options_init),
         (MarkdownOptions, lib.quire_markdown_options_init),
         (SearchOptions, lib.quire_search_options_init),
+        (DocxOptions, lib.quire_docx_options_init),
     ):
         probe = struct()
         init(ctypes.byref(probe))

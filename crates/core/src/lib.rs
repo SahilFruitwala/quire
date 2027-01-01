@@ -18,6 +18,8 @@ pub mod crypt;
 mod deflate_small;
 mod der;
 pub mod document;
+#[cfg(feature = "docx")]
+mod docx;
 pub mod draw;
 pub mod encrypt;
 pub mod error;
@@ -85,6 +87,7 @@ pub mod wire;
 mod work;
 pub mod writer;
 pub mod xref;
+mod zipout;
 
 pub use annot_edit::AnnotInfo;
 pub use annots::{AnnotKind, Annotation, LineEnd, Point, STAMP_NAMES};
@@ -103,6 +106,14 @@ pub use create::{
     ImageFormat, ImageInfo, ImagesOptions, PageSize, image_info, image_info_with, images_to_pdf,
 };
 pub use document::{Document, OpenOptions};
+#[cfg(feature = "docx")]
+pub use docx::{
+    Docx, DocxLayout, DocxMode, DocxOptions, DocxPage, DocxRegion, DocxWarning, DocxWriter,
+};
+// What the WebAssembly module of the converter also needs (D315).
+#[cfg(feature = "docx")]
+#[doc(hidden)]
+pub use docx::{picture_file, picture_window};
 pub use draw::{Color, DrawMode, DrawResult, Drawing, FillRule};
 pub use encrypt::{EncryptMethod, Encryption, Permissions};
 pub use error::{Diagnostics, Error, ErrorKind, LimitKind, Result, Warning, WarningCode};
@@ -119,6 +130,9 @@ pub use layers::Layer;
 pub use layout::{ImposeOptions, PageBox, Resize, impose};
 pub use limits::Limits;
 pub use links::Link;
+#[cfg(feature = "docx")]
+#[doc(hidden)]
+pub use markdown::displayed_rect;
 pub use merge::{MergeInput, MergeOptions, merge, merge_with};
 pub use metadata::Metadata;
 pub use object::{Dict, Name, ObjId, Object, PdfString, SharedBuf, Stream, StreamData};

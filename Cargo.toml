@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/instructions", "crates/signatures", "crates/barcodes", "crates/ffi", "crates/cli"]
+members = ["crates/core", "crates/wasm", "crates/codecs", "crates/shaping", "crates/instructions", "crates/signatures", "crates/barcodes", "crates/word", "crates/ffi", "crates/cli"]
 exclude = ["fuzz", "vendor"]
 
 [workspace.package]
@@ -43,6 +43,7 @@ opt-level = "z"
 
 # The signature verification module (D279): "s" is a fifth smaller, but it
 # halves the speed of hashing, which is most of the time on a large file.
+# The Word module (D315) is built with it too.
 [profile.wasm-signatures]
 inherits = "wasm-release"
 opt-level = "s"

@@ -560,6 +560,7 @@ function renderArgs(page, opts, usage) {
     bg = opts.background;
   }
   if (opts.annotations !== undefined && typeof opts.annotations !== "boolean") throw invalid("annotations must be true or false");
+  if (opts.text !== undefined && typeof opts.text !== "boolean") throw invalid("text must be true or false");
   let region = [];
   if (opts.region !== undefined) {
     const r = opts.region;
@@ -570,7 +571,9 @@ function renderArgs(page, opts, usage) {
   }
   const maxBytes = checkMaxBytes(opts.maxBytes);
   if (opts.layers !== undefined) layerPairs(opts.layers);
-  return [page, scale, dpi, width, height, format, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
+  // The engine takes "no text" as bit 2 of the format.
+  const code = format + (opts.text === false ? 4 : 0);
+  return [page, scale, dpi, width, height, code, Float64Array.from(bg), opts.transparent === true, opts.annotations !== false, Uint32Array.from(region), maxBytes];
 }
 
 /** The file types `renderPageImage` and `RenderPool` write. */
@@ -1834,12 +1837,12 @@ export class Pdf {
   /** Renders into this Pdf's pixel buffer in engine memory (D159). */
   #render(page, opts, name) {
     const r = this.#live();
-    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes?, layers? }`);
+    const a = renderArgs(page, opts, `${name} takes { scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, text?, region?, maxBytes?, layers? }`);
     this.#syncFonts(r);
     const choices = this.#chooseLayers(opts);
     this.#renders++;
     const [at, len, w, h, ch] = withLayers(choices, () => r.renderPage(...a));
-    return { at, len, width: w, height: h, stride: w * ch, format: PIXEL_FORMATS[a[5]] };
+    return { at, len, width: w, height: h, stride: w * ch, format: PIXEL_FORMATS[a[5] & 3] };
   }
 
   /**
@@ -1854,7 +1857,7 @@ export class Pdf {
    */
   renderPageImage(page, opts = {}) {
     const r = this.#live();
-    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, region?, maxBytes?, layers? }");
+    const a = renderArgs(page, opts, "renderPageImage takes { type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, text?, region?, maxBytes?, layers? }");
     const type = opts.type ?? "png";
     const [, kind] = imageArgs(type, opts, IMAGE_TYPES);
     this.#syncFonts(r);
@@ -1864,7 +1867,7 @@ export class Pdf {
     const out = withLayers(choices, () => r.renderPageImage(...a, kind));
     const head = new DataView(out.buffer, out.byteOffset, 12);
     // Formats 2 and 3 are the gray ones.
-    const mime = type === "pnm" ? `image/x-portable-${a[5] >= 2 ? "graymap" : "pixmap"}`
+    const mime = type === "pnm" ? `image/x-portable-${(a[5] & 3) >= 2 ? "graymap" : "pixmap"}`
       : type === "pam" ? "image/x-portable-arbitrarymap" : `image/${type}`;
     return { width: head.getUint32(0, true), height: head.getUint32(4, true), type: mime, data: out.subarray(12) };
   }
@@ -1880,7 +1883,7 @@ export class Pdf {
   renderCbz(opts = {}) {
     const r = this.#live();
     checkKeys(opts, CBZ_KEYS, "renderCbz option");
-    const [, scale, dpi, width, height, format, bg, transparent, annotations, , maxBytes] = renderArgs(0, opts, "renderCbz takes { pages?, type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, maxBytes?, layers? }");
+    const [, scale, dpi, width, height, format, bg, transparent, annotations, , maxBytes] = renderArgs(0, opts, "renderCbz takes { pages?, type?, quality?, scale?, dpi?, width?, height?, format?, background?, transparent?, annotations?, text?, maxBytes?, layers? }");
     const [spec, list] = pagesArgs(opts.pages);
     const [, kind] = imageArgs(opts.type ?? "png", opts, ["png", "jpeg"]);
     this.#syncFonts(r);
@@ -2041,7 +2044,20 @@ export class Pdf {
     const r = this.#live();
     const a = textArgs(page, opts, "textPage takes { dedupe?, ligatures?, readingOrder?, chars? }");
     if (opts.chars !== undefined && typeof opts.chars !== "boolean") throw invalid("chars must be true or false");
-    return JSON.parse(call(() => r.textJson(...a, opts.chars === true)));
+    return JSON.parse(call(() => r.textJson(...a, opts.chars === true ? 1 : 0)));
+  }
+
+  /**
+   * @internal What the `word` module of quire-pdf-codecs reads a page's
+   * text from (D315): as `textPage` with `chars`, with the text of
+   * annotations and form fields and without that of hidden layers, which
+   * `layers` chooses. Registered by symbol, so that it isn't part of the API.
+   */
+  [Symbol.for("quire.drawnText")](page, layers) {
+    const r = this.#live();
+    const a = textArgs(page, {}, "");
+    const choices = this.#chooseLayers({ layers });
+    return JSON.parse(withLayers(choices, () => r.textJson(...a, 2)));
   }
 
   /**
@@ -2753,7 +2769,7 @@ async function runJobs(jobs, n) {
   }
 }
 
-const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "maxBytes", "layers"];
+const RENDER_KEYS = ["scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "text", "region", "maxBytes", "layers"];
 const POOL_RENDER_KEYS = [...RENDER_KEYS, "type", "quality", "signal"];
 const CBZ_KEYS = [...RENDER_KEYS.filter((k) => k !== "region"), "pages", "type", "quality"];
 

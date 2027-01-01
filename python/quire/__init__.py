@@ -948,6 +948,56 @@ class Document:
         o.tables = tables
         return self._buffer(lib.quire_page_markdown, page, ctypes.byref(o)).decode("utf-8")
 
+    def to_docx(
+        self,
+        pages: Iterable[int] | None = None,
+        *,
+        mode: str = "auto",
+        page_breaks: bool = True,
+        headers: bool = True,
+        borderless: bool = False,
+        picture_dpi: float = 200.0,
+        keep_fonts: bool = False,
+        layers: dict[int, bool] | None = None,
+    ) -> dict:
+        """``pages`` (every page by default) as a Word document: ``{"data",
+        "warnings"}``, ``data`` the ``.docx`` file and each warning a dict
+        with ``code``, ``msg`` and ``page``. ``mode`` is ``"flow"`` for
+        paragraphs, lists, tables and columns to edit, ``"fixed"`` for a
+        picture of all but the text with the text in boxes at its places, or
+        ``"auto"`` to choose for each page. ``page_breaks=False`` lets the
+        text run on; ``headers=False`` leaves page headers and footers in the
+        text; ``borderless`` as for :meth:`tables`. Charts and drawings become
+        pictures at ``picture_dpi`` (36-600). A font that is not common on
+        computers is replaced unless ``keep_fonts``. ``layers`` as for
+        :meth:`render`.
+
+        A scanned page has no text and becomes a picture, with the warning
+        ``"page-as-picture"``: run OCR first. The other codes are
+        ``"unreadable-text"``, ``"hidden-text"`` and ``"page-failed"``."""
+        o = _lib.DocxOptions()
+        lib.quire_docx_options_init(ctypes.byref(o))
+        if mode not in _lib.DOCX_MODES:
+            raise _invalid('mode is "auto", "flow" or "fixed"')
+        o.mode = _lib.DOCX_MODES[mode]
+        o.page_breaks = page_breaks
+        o.headers = headers
+        o.borderless = borderless
+        o.picture_dpi = picture_dpi
+        o.keep_fonts = keep_fonts
+        if pages is not None:
+            arr, n = _pages(pages)
+            if n == 0:
+                raise _invalid("no pages selected")
+            o.pages = arr
+            o.page_count = n
+        out, warnings = _lib.Buffer(), _lib.Buffer()
+        with self._lock, self._choosing(layers):
+            _check(
+                lib.quire_to_docx(self._handle(), ctypes.byref(o), ctypes.byref(out), ctypes.byref(warnings))
+            )
+        return {"data": _take(out), "warnings": json.loads(_take(warnings))}
+
     def search(
         self,
         query: str | re.Pattern,
@@ -2361,6 +2411,7 @@ class Document:
         annotations: bool = True,
         region: tuple[int, int, int, int] | None = None,
         layers: dict[int, bool] | None = None,
+        text: bool = True,
     ) -> Pixmap:
         """Render page ``page`` to pixels. ``dpi`` overrides ``scale``
         (pixels per point); ``width`` and/or ``height`` fit the page into
@@ -2370,8 +2421,11 @@ class Document:
         (D174). ``layers`` (layer id to shown, ids from :attr:`layers`)
         overrides the document's default for this render only; a layer
         chosen on turns off the other members of its radio button groups
-        that aren't named (D283)."""
-        o = self._render_options(scale, dpi, width, height, format, background, transparent, annotations, region)
+        that aren't named (D283). ``text=False`` leaves the page's text
+        out."""
+        o = self._render_options(
+            scale, dpi, width, height, format, background, transparent, annotations, region, text
+        )
         pm = _lib.Pixmap()
         with self._lock, self._choosing(layers):
             _check(lib.quire_render_page(self._handle(), page, ctypes.byref(o), ctypes.byref(pm)))
@@ -2517,6 +2571,7 @@ class Document:
         transparent: bool = False,
         annotations: bool = True,
         region: tuple[int, int, int, int] | None = None,
+        text: bool = True,
     ) -> _lib.RenderOptions:
         o = _lib.RenderOptions()
         lib.quire_render_options_init(ctypes.byref(o))
@@ -2531,6 +2586,7 @@ class Document:
         o.background[:] = (r, g, b)
         o.transparent = transparent
         o.annotations = annotations
+        o.text = text
         if region is not None:
             if len(region) != 4 or region[2] == 0 or region[3] == 0:
                 raise _invalid("region is (x, y, width, height), width and height above 0")
@@ -2538,7 +2594,9 @@ class Document:
         return o
 
 
-_RENDER_KEYS = ("scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region")
+_RENDER_KEYS = (
+    "scale", "dpi", "width", "height", "format", "background", "transparent", "annotations", "region", "text"
+)
 
 
 def _render_kwargs(options: dict) -> dict:

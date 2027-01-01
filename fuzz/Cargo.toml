@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-quire-pdf = { path = "../crates/core", features = ["zlib-rs"] }
+quire-pdf = { path = "../crates/core", features = ["zlib-rs", "docx"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [[bin]]
@@ -138,3 +138,10 @@ name = "partial"
 path = "fuzz_targets/partial.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "docx"
+path = "fuzz_targets/docx.rs"
+test = false
+doc = false
+bench = false

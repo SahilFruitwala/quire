@@ -95,6 +95,17 @@ for table in doc.tables(1):               # borderless=True: also tables with no
 md = doc.markdown(1)                      # GitHub Flavored Markdown
 ```
 
+Word documents ([what becomes what](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#word-documents)):
+
+```python
+result = doc.to_docx()                    # or doc.to_docx([1, 2], mode="fixed")
+Path("out.docx").write_bytes(result["data"])
+for w in result["warnings"]:              # {"code", "msg", "page"}
+    print(w["page"], w["msg"])
+```
+
+A scanned page has no text and becomes a picture: run [OCR](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#ocr) first.
+
 Images and fonts as files ([limits](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#extract-images-and-fonts)):
 
 ```python

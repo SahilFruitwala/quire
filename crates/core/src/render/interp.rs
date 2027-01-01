@@ -417,6 +417,7 @@ pub(crate) fn run_page(
     annotations: bool,
     codecs: &crate::codecs::Codecs,
     layers: &[(ObjId, bool)],
+    text: bool,
 ) -> Result<()> {
     let ops = page_ops(doc, page)?;
     let res = dict_of(doc, page.dict.get(b"Resources"));
@@ -432,6 +433,7 @@ pub(crate) fn run_page(
         soft: None,
         oc: OptionalContent::of(doc, layers).map(Rc::new),
         hidden: 0,
+        text,
         marked: Vec::new(),
         knockouts: 0,
     };
@@ -802,6 +804,9 @@ struct Interp<'a> {
     /// Hidden marked-content sections (`BDC /OC`) open around the current
     /// operator: while above 0, nothing is painted (D95).
     hidden: usize,
+    /// Whether text is painted; it moves and clips either way
+    /// ([`crate::RenderOptions::text`]).
+    text: bool,
     /// Open marked-content sections, and whether each hides its content.
     marked: Vec<bool>,
     /// Knockout groups (`/K true`) begun and not yet ended, anywhere
@@ -1432,8 +1437,8 @@ impl Interp<'_> {
         let geom = &font.geom;
         let (size, th) = (gs.font_size, gs.h_scale);
         let mode = gs.render_mode;
-        // Hidden text (D95) still moves and clips.
-        let shown = self.hidden == 0;
+        // Hidden text (D95), and text left out, still moves and clips.
+        let shown = self.hidden == 0 && self.text;
         let (fill, stroke, clip) = (
             shown && matches!(mode, 0 | 2 | 4 | 6),
             shown && matches!(mode, 1 | 2 | 5 | 6),
@@ -1850,6 +1855,7 @@ impl Interp<'_> {
                 soft: None,
                 oc: self.oc.clone(),
                 hidden: 0,
+                text: self.text,
                 marked: Vec::new(),
                 knockouts: 0,
             };
@@ -1970,6 +1976,7 @@ impl Interp<'_> {
                         soft: None,
                         oc: self.oc.clone(),
                         hidden: 0,
+                        text: true,
                         marked: Vec::new(),
                         knockouts: 0,
                     };
@@ -2357,6 +2364,7 @@ impl Interp<'_> {
                         soft: None,
                         oc: self.oc.clone(),
                         hidden: 0,
+                        text: true,
                         marked: Vec::new(),
                         knockouts: 0,
                     };

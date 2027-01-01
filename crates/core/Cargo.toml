@@ -59,7 +59,7 @@ panic = "deny"
 arithmetic_side_effects = "warn"
 
 [features]
-default = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "signatures", "barcodes", "tables", "pattern-search", "bundled-fonts", "bundled-cmaps"]
+default = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "signatures", "barcodes", "tables", "pattern-search", "docx", "bundled-fonts", "bundled-cmaps"]
 # Bundled OFL-1.1 substitute fonts for the 14 standard PDF fonts
 # (Liberation Sans/Serif/Mono, Courier Prime, Noto Math/Symbols/Symbols2),
 # inflated lazily per slot on first use. Disabled in WASM to stay under the
@@ -93,6 +93,9 @@ barcodes = ["dep:rxing"]
 # Tables and Markdown (`page_tables`, `page_markdown`, D296). The WASM core
 # leaves it out: the JavaScript binding finds them itself (D281).
 tables = ["dep:regex"]
+# Word documents (`to_docx`, D315). The WASM core leaves it out: the codecs
+# package has a module for it.
+docx = ["tables"]
 # Search with a regular expression or ignoring accents (D296). The WASM core
 # leaves it out: the JavaScript binding has its own (D272).
 pattern-search = ["dep:regex", "dep:unicode-normalization"]

@@ -830,6 +830,7 @@ impl Document {
                 opts.annotations,
                 &opts.codecs,
                 &opts.layers,
+                true,
             );
             next_id = dev.next_id();
             let err = dev.err.take();

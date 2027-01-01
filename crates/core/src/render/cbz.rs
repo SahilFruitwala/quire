@@ -8,96 +8,13 @@
 //! `pHYs`, JFIF density), so a reader can give its page the size in points
 //! it had.
 
-use super::encode::crc32;
 use super::{Pixmap, RenderCache, RenderOptions};
 use crate::document::Document;
 use crate::error::{Error, ErrorKind, Result};
+use crate::zipout::Zip;
 
 /// Most members a ZIP without ZIP64 counts.
 const MAX_PAGES: usize = 0xFFFF;
-/// Version 1.0 extracts stored files.
-const VERSION_NEEDED: u16 = 10;
-/// 1980-01-01, the first MS-DOS date; the time is 0.
-const DOS_DATE: u16 = 0x0021;
-/// Bytes of a local header, a central directory header and the end record,
-/// without names.
-const LOCAL: usize = 30;
-const CENTRAL: usize = 46;
-const END: usize = 22;
-
-/// Whether an archive of `written` bytes of members and `central` bytes of
-/// directory can take `data` more under a name of `name` bytes and still
-/// give every size and offset in 32 bits (`0xFFFF_FFFF` means ZIP64).
-fn fits(written: usize, central: usize, name: usize, data: usize) -> bool {
-    let total = [written, central, name, name, data, LOCAL, CENTRAL, END]
-        .iter()
-        .fold(0u64, |n, &v| n.saturating_add(v as u64));
-    total < u64::from(u32::MAX)
-}
-
-#[derive(Default)]
-struct Zip {
-    out: Vec<u8>,
-    central: Vec<u8>,
-    count: u16,
-}
-
-impl Zip {
-    /// Append `data` as the stored file `name`.
-    fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        if !fits(self.out.len(), self.central.len(), name.len(), data.len()) {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "the archive would pass 4 GiB",
-            ));
-        }
-        // `fits` bounds the sizes and the offset.
-        let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let offset = u32::try_from(self.out.len()).unwrap_or(u32::MAX);
-        let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
-        // What the two headers share: version needed, flags, method, time,
-        // date, CRC-32, both sizes, the name's length and no extra field.
-        let mut common = Vec::with_capacity(26);
-        for v in [VERSION_NEEDED, 0, 0, 0, DOS_DATE] {
-            common.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [crc32(&[data]), size, size] {
-            common.extend_from_slice(&v.to_le_bytes());
-        }
-        common.extend_from_slice(&name_len.to_le_bytes());
-        common.extend_from_slice(&[0, 0]);
-
-        self.out.extend_from_slice(b"PK\x03\x04");
-        self.out.extend_from_slice(&common);
-        self.out.extend_from_slice(name.as_bytes());
-        self.out.extend_from_slice(data);
-
-        // Made by version 0 of MS-DOS; no comment, disk 0, no attributes.
-        self.central.extend_from_slice(b"PK\x01\x02\0\0");
-        self.central.extend_from_slice(&common);
-        self.central.extend_from_slice(&[0; 10]);
-        self.central.extend_from_slice(&offset.to_le_bytes());
-        self.central.extend_from_slice(name.as_bytes());
-        self.count = self.count.saturating_add(1);
-        Ok(())
-    }
-
-    /// The archive: the members, the central directory and the end record.
-    fn finish(mut self) -> Vec<u8> {
-        let at = u32::try_from(self.out.len()).unwrap_or(u32::MAX);
-        let len = u32::try_from(self.central.len()).unwrap_or(u32::MAX);
-        self.out.append(&mut self.central);
-        self.out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
-        for v in [self.count, self.count] {
-            self.out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [len, at] {
-            self.out.extend_from_slice(&v.to_le_bytes());
-        }
-        self.out.extend_from_slice(&[0, 0]); // no comment
-        self.out
-    }
-}
 
 /// Write `dpi` (across, down) into the JFIF header a JPEG starts with;
 /// a file starting otherwise is left as it is.
@@ -191,6 +108,7 @@ mod tests {
     use crate::document::OpenOptions;
     use crate::formats::zip;
     use crate::render::PixelFormat;
+    use crate::render::encode::crc32;
 
     /// Pages of `boxes` points, each with a black square, and `extra` page
     /// entries.
@@ -372,15 +290,5 @@ mod tests {
         clear.transparent = true;
         assert!(refused(&[0], &clear, Some(80)).contains("transparency"));
         assert!(d.render_cbz(&[0], &clear, None).is_ok());
-    }
-
-    #[test]
-    fn four_gib_is_refused_before_it_is_written() {
-        let max = u32::MAX as usize;
-        // One member of 8 name bytes: 30 + 46 + 22 + 16 bytes around it.
-        assert!(fits(0, 0, 8, max - 115));
-        assert!(!fits(0, 0, 8, max - 114));
-        assert!(!fits(max - 1000, 900, 8, 100));
-        assert!(!fits(usize::MAX, usize::MAX, 8, usize::MAX));
     }
 }

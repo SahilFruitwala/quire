@@ -1,0 +1,24 @@
+[package]
+name = "quire-word-wasm"
+description = "Optional PDF to Word conversion for the Quire WASM package (D315)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Only the converter: link-time optimisation drops the rest of the engine.
+quire-pdf = { workspace = true, features = ["docx"] }
+wasm-bindgen = "=0.2.130" # must equal the wasm-bindgen-cli version exactly
+
+# D14: no panics on any input.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"

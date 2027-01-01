@@ -24,7 +24,7 @@ mod blend;
 mod cbz;
 pub(crate) mod colour;
 mod draw;
-mod encode;
+pub(crate) mod encode;
 pub(crate) mod fonts;
 pub(crate) mod function;
 mod gamut;
@@ -32,7 +32,7 @@ pub(crate) mod icc;
 mod image;
 mod interp;
 #[cfg(feature = "tables")]
-mod lines;
+pub(crate) mod lines;
 pub(crate) mod oc;
 mod path;
 mod pdfout;
@@ -177,6 +177,10 @@ pub struct RenderOptions {
     /// (D283). Empty by default. Applied exactly as given: pass choices
     /// through [`Document::layer_choices`] to honour radio button groups.
     pub layers: Vec<(ObjId, bool)>,
+    /// Paint the text; on by default. False draws the page without it, as a
+    /// background to set other text over; text in a clipping mode still
+    /// clips.
+    pub text: bool,
 }
 
 impl Default for RenderOptions {
@@ -195,6 +199,7 @@ impl Default for RenderOptions {
             codecs: crate::codecs::Codecs::default(),
             region: None,
             layers: Vec::new(),
+            text: true,
         }
     }
 }
@@ -779,6 +784,7 @@ impl Document {
             opts.annotations,
             &opts.codecs,
             &opts.layers,
+            opts.text,
         );
         cache.glyphs = std::mem::take(&mut dev.glyphs);
         run?;

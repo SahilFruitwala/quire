@@ -1342,6 +1342,11 @@ export interface RenderOptions {
    */
   annotations?: boolean;
   /**
+   * Paint the text; default true. `false` draws the page without it, as a
+   * background to set other text over. Text in a clipping mode still clips.
+   */
+  text?: boolean;
+  /**
    * Draw only this rectangle of the page, `[x, y, width, height]` in
    * pixels of the whole page at the chosen size, from its top left (plan
    * 3.2). The result is `width × height`, with exactly the pixels a render

@@ -2,7 +2,7 @@
   "name": "@sahil_fruitwala/quire-pdf-codecs",
   "license": "SEE LICENSE IN LICENSE",
   "version": "1.61.5",
-  "description": "Optional image decoders (JBIG2, JPEG 2000), text shaping, TrueType instructions, signature verification and barcodes for @sahil_fruitwala/quire-pdf",
+  "description": "Optional image decoders (JBIG2, JPEG 2000), text shaping, TrueType instructions, signature verification, barcodes and PDF to Word for @sahil_fruitwala/quire-pdf",
   "repository": { "type": "git", "url": "git+https://github.com/SahilFruitwala/quire.git", "directory": "crates/codecs" },
   "publishConfig": { "access": "public", "provenance": true },
   "type": "module",
@@ -18,7 +18,9 @@
     "./signatures": { "types": "./signatures.d.ts", "node": "./signatures-node.js", "default": "./signatures.js" },
     "./quire_signatures_bg.wasm": "./quire_signatures_bg.wasm",
     "./barcodes": { "types": "./barcodes.d.ts", "node": "./barcodes-node.js", "default": "./barcodes.js" },
-    "./quire_barcodes_bg.wasm": "./quire_barcodes_bg.wasm"
+    "./quire_barcodes_bg.wasm": "./quire_barcodes_bg.wasm",
+    "./word": { "types": "./word.d.ts", "node": "./word-node.js", "default": "./word.js" },
+    "./quire_word_bg.wasm": "./quire_word_bg.wasm"
   },
-  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "quire_shaping_bg.wasm", "quire_instructions_bg.wasm", "quire_signatures_bg.wasm", "quire_barcodes_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
+  "files": ["*.js", "*.d.ts", "quire_codecs_bg.wasm", "quire_shaping_bg.wasm", "quire_instructions_bg.wasm", "quire_signatures_bg.wasm", "quire_barcodes_bg.wasm", "quire_word_bg.wasm", "LICENSE", "THIRD_PARTY_NOTICES", "THIRD_PARTY_LICENSES"]
 }

@@ -82,6 +82,8 @@ pub enum Command {
     FromImages(FromImages),
     /// Rewrite a damaged file
     Repair(Repair),
+    /// Convert to a Word document (.docx)
+    ToDocx(ToDocx),
 }
 
 /// Where a PDF or image goes; always asked for, so no input is overwritten by mistake.
@@ -450,6 +452,41 @@ pub struct Repair {
     pub input: PathBuf,
     #[command(flatten)]
     pub output: Output,
+}
+
+#[derive(Debug, Args)]
+pub struct ToDocx {
+    /// Input file
+    pub input: PathBuf,
+    #[command(flatten)]
+    pub output: Output,
+    #[command(flatten)]
+    pub pages: Pages,
+    /// Text that flows, pages laid out as they look, or a choice for each page
+    #[arg(long, value_enum, default_value = "auto")]
+    pub mode: Layout,
+    /// Let the text run on instead of starting each page on a new one
+    #[arg(long)]
+    pub no_page_breaks: bool,
+    /// Leave page headers and footers in the text
+    #[arg(long)]
+    pub no_headers: bool,
+    /// Also find tables with no lines
+    #[arg(long)]
+    pub borderless: bool,
+    /// Name every font as the PDF does, not a common stand-in
+    #[arg(long)]
+    pub keep_fonts: bool,
+    /// Resolution of the parts that become pictures, 36-600 [default: 200]
+    #[arg(long, value_name = "N", value_parser = positive)]
+    pub dpi: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Layout {
+    Auto,
+    Flow,
+    Fixed,
 }
 
 fn positive(s: &str) -> Result<f64, String> {
