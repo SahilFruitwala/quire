@@ -125,8 +125,9 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
         *n = n.saturating_add(1);
     }
     for (page, ids) in pages.iter().zip(&lists) {
-        // Each page and owner has the whole work limit.
+        // Each page and owner has its own work limit.
         doc.reset_work();
+        doc.start_page(page.id);
         let ops = page_ops(doc, page, ids.as_deref(), &uses, trim, gray, &mut plan);
         let loc = page_loc(doc, page);
         c.seen.insert(page.id);
@@ -150,6 +151,7 @@ pub(crate) fn plan(doc: &Document, trim: Option<f64>, gray: bool) -> Plan {
     // found while scanning (and while scanning those).
     while let Some(id) = c.owners.pop() {
         doc.reset_work();
+        doc.start_page(id);
         c.owner(id);
     }
     doc.reset_work();

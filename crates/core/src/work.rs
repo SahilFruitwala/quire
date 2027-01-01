@@ -1,10 +1,21 @@
 //! What one operation may spend (`Limits::max_work`), so that a crafted page
-//! ends in a `limit:work` error instead of running for minutes. A unit is
-//! about a nanosecond of native time: each constant is roughly what that
-//! thing costs, and they need not be exact.
+//! ends in a `limit:work` error instead of running for minutes, and what a
+//! document's pages may spend together, so that many such pages do too. A
+//! unit is about a nanosecond of native time: each constant is roughly what
+//! that thing costs, and they need not be exact.
 
 /// Added to the limit for each output pixel of a render.
 pub(crate) const WORK_PER_PIXEL: u64 = 500;
+/// A document's pages together may use this many times `Limits::max_work`,
+pub(crate) const FILE_OPERATIONS: u64 = 4;
+/// and this much more for each byte of the file, as a large file may need.
+pub(crate) const WORK_PER_BYTE: u64 = 2_000;
+/// What is remembered of each page's work is counted in this many units.
+pub(crate) const KEPT_UNIT: u64 = 1_024;
+/// The units a page's count leaves out for each pixel of a render, which the
+/// caller gets. Other pixels, of images and of vector output, excuse nothing:
+/// the file alone says how many there are.
+pub(crate) const EXCUSED_PER_PIXEL: u64 = 50;
 /// One operator run by the renderer, and one seen by a content walk.
 pub(crate) const OP: u64 = 60;
 pub(crate) const WALK_OP: u64 = 100;
@@ -28,4 +39,9 @@ pub(crate) fn walk_glyphs(n: usize) -> u64 {
 /// `n` things costing `each`.
 pub(crate) fn times(n: usize, each: u64) -> u64 {
     (n as u64).saturating_mul(each)
+}
+
+/// The units in `n` [`KEPT_UNIT`]s.
+pub(crate) fn kept(n: usize) -> u64 {
+    (n as u64).saturating_mul(KEPT_UNIT)
 }
