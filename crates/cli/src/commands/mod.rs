@@ -2,6 +2,7 @@
 
 mod compress;
 mod convert;
+mod docx;
 mod forms;
 mod info;
 mod matches;
@@ -39,5 +40,6 @@ pub fn run(cli: Cli) -> Result<Status> {
         Command::Fill(a) => forms::fill(s, a),
         Command::FromImages(a) => convert::from_images(s, a),
         Command::Repair(a) => convert::repair(s, a),
+        Command::ToDocx(a) => docx::run(s, a),
     }
 }

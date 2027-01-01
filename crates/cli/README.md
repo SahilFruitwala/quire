@@ -43,6 +43,7 @@ Or, from a checkout, `cargo build --release -p quire-cli` writes `target/release
 | `text` | Extract text as plain text, HTML or JSON |
 | `search` | Find text and where it is on the page |
 | `render` | Turn pages into PNG, JPEG or SVG images |
+| `to-docx` | Convert to a Word document |
 | `merge` | Join files, or chosen pages of them |
 | `extract` | Keep only some pages, in the order given |
 | `split` | Cut a file into several |

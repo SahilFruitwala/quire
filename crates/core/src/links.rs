@@ -27,6 +27,19 @@ pub struct Link {
     pub id: Option<ObjId>,
 }
 
+impl Link {
+    /// A link of no annotation, for the WebAssembly module of the Word
+    /// converter, which is given a page's links as numbers (D315).
+    #[doc(hidden)]
+    pub fn unsaved(rect: [f64; 4], target: OutlineTarget) -> Link {
+        Link {
+            rect,
+            target,
+            id: None,
+        }
+    }
+}
+
 fn invalid(m: &str) -> Error {
     Error::new(ErrorKind::InvalidArgument, m.to_owned())
 }

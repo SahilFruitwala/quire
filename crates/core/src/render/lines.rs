@@ -18,22 +18,22 @@ use crate::error::{ErrorKind, Result};
 use crate::tables::{MAX_SEGMENTS, Rule, Ruled};
 
 /// A filled shape this thin is a line.
-const THIN: f64 = 3.2;
+pub(crate) const THIN: f64 = 3.2;
 
 /// `[x0 y0 x1 y1]`.
-type Bounds = [f64; 4];
+pub(crate) type Bounds = [f64; 4];
 
 /// One subpath: its points, and which of them a straight line leads to.
 #[derive(Default)]
-struct Sub {
-    points: Vec<(f64, f64)>,
-    straight: Vec<bool>,
-    closed: bool,
-    curved: bool,
+pub(crate) struct Sub {
+    pub(crate) points: Vec<(f64, f64)>,
+    pub(crate) straight: Vec<bool>,
+    pub(crate) closed: bool,
+    pub(crate) curved: bool,
 }
 
 impl Sub {
-    fn begin(&mut self, p: (f64, f64)) {
+    pub(crate) fn begin(&mut self, p: (f64, f64)) {
         self.points.clear();
         self.straight.clear();
         self.points.push(p);
@@ -43,7 +43,7 @@ impl Sub {
     }
 
     /// JavaScript's `Math.min` and `Math.max` over the points: a NaN stays.
-    fn extent(&self) -> Bounds {
+    pub(crate) fn extent(&self) -> Bounds {
         let mut b = [
             f64::INFINITY,
             f64::INFINITY,
@@ -137,10 +137,10 @@ fn inked(p: &Paint) -> bool {
 }
 
 /// The segments kept so far and the page they are cut to.
-struct Segments {
-    width: f64,
-    height: f64,
-    found: Ruled,
+pub(crate) struct Segments {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) found: Ruled,
 }
 
 impl Segments {
@@ -152,7 +152,7 @@ impl Segments {
             .saturating_add(f.edges_v.len())
     }
 
-    fn full(&self) -> bool {
+    pub(crate) fn full(&self) -> bool {
         self.len() >= MAX_SEGMENTS
     }
 
@@ -218,7 +218,7 @@ impl Segments {
         w >= 0.96 * self.width && h >= 0.96 * self.height
     }
 
-    fn fill(&mut self, p: &Sub, clip: Bounds) {
+    pub(crate) fn fill(&mut self, p: &Sub, clip: Bounds) {
         let [x0, y0, x1, y1] = p.extent();
         let (w, h) = (x1 - x0, y1 - y0);
         if !(w + h).is_finite() {
@@ -270,7 +270,7 @@ impl Segments {
         }
     }
 
-    fn stroke(&mut self, p: &mut Sub, m: &Matrix, clip: Bounds) {
+    pub(crate) fn stroke(&mut self, p: &mut Sub, m: &Matrix, clip: Bounds) {
         for point in &mut p.points {
             let (x, y) = *point;
             *point = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
@@ -484,6 +484,7 @@ impl Document {
             opts.annotations,
             &opts.codecs,
             &opts.layers,
+            true,
         )
         .and_then(|_| dev.err.take().map_or(Ok(()), Err));
         match run {

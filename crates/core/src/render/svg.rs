@@ -691,6 +691,7 @@ impl Document {
             opts.annotations,
             &opts.codecs,
             &opts.layers,
+            true,
         )?;
         if let Some(e) = dev.err.take() {
             return Err(e);

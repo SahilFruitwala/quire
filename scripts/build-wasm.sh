@@ -137,3 +137,17 @@ cp crates/barcodes/js/*.js crates/barcodes/js/*.d.ts crates/codecs/pkg/
 size=$(wc -c < crates/codecs/pkg/quire_barcodes_bg.wasm | tr -d ' ')
 echo "quire_barcodes_bg.wasm: $size bytes"
 if [ "$size" -gt 1450000 ]; then echo "barcodes WASM exceeds its 1,450,000-byte budget (D298)" >&2; exit 1; fi
+
+# The optional Word module (D315), into crates/codecs/pkg too. Built as
+# signatures is: "z" is 130 KB smaller but 1.7 times as slow on pages with
+# pictures, and speed-first is 265 KB larger for half as fast again.
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} -C target-feature=+simd128$REMAP" \
+  cargo build -p quire-word-wasm --profile wasm-signatures --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir crates/codecs/pkg --out-name quire_word \
+  target/wasm32-unknown-unknown/wasm-signatures/quire_word_wasm.wasm
+wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
+  crates/codecs/pkg/quire_word_bg.wasm -o crates/codecs/pkg/quire_word_bg.wasm
+cp crates/word/js/*.js crates/word/js/*.d.ts crates/codecs/pkg/
+size=$(wc -c < crates/codecs/pkg/quire_word_bg.wasm | tr -d ' ')
+echo "quire_word_bg.wasm: $size bytes"
+if [ "$size" -gt 2010000 ]; then echo "Word WASM exceeds its 2,010,000-byte budget (D315)" >&2; exit 1; fi

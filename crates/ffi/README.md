@@ -85,6 +85,10 @@ int main(void) {
 
 `quire_search_with` takes a `QuireSearchOptions` (`quire_search_options_init` fills it): a pattern in the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, or text ignoring accents. `quire_page_tables_json` finds a page's tables and `quire_page_markdown` writes the page as GitHub Flavored Markdown.
 
+## Word documents
+
+`quire_to_docx` converts the document, or chosen pages, to a `.docx` file. `quire_docx_options_init` fills its `QuireDocxOptions`, and it can give what couldn't be kept as a JSON array of warnings. [What becomes what](../../docs/GUIDE.md#word-documents).
+
 ## Images and fonts
 
 `quire_images_json` and `quire_fonts_json` list what the pages use (page 0: the whole document). `quire_extract_image` and `quire_extract_font` give one, by its object number and generation, as a file. Free each buffer of the result.

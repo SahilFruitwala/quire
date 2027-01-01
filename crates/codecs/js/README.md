@@ -1,6 +1,6 @@
 # @sahil_fruitwala/quire-pdf-codecs
 
-Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, [TrueType instructions](#truetype-instructions) for fonts that need them, [signature verification](#verify-signatures), and [barcodes](#barcodes). They are separate WASM modules so the main package stays small.
+Optional parts of [`@sahil_fruitwala/quire-pdf`](https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf): image decoders for **JBIG2**, **JPEG 2000** and **WebP**, a **text shaper** for Arabic, Hebrew, Indic, Thai and other such scripts, [TrueType instructions](#truetype-instructions) for fonts that need them, [signature verification](#verify-signatures), [barcodes](#barcodes), and [PDF to Word](#word-documents). They are separate WASM modules so the main package stays small.
 
 You need this when:
 
@@ -123,6 +123,21 @@ await writeFile("out.pdf", pdf.save());
 In browsers, `loadBarcodes(url)` takes where to fetch `quire_barcodes_bg.wasm` from if it isn't next to the module (`@sahil_fruitwala/quire-pdf-codecs/quire_barcodes_bg.wasm`). Only `drawOn` and `readPageBarcodes` need the main package: `readBarcodes({ data, width, height })` reads a gray image, one byte per pixel.
 
 `databar`, `databarexpanded`, `maxicode`, `microqrcode` and `rmqrcode` are read but not made. No background is painted, so draw on a light part of the page.
+
+## Word documents
+
+Converting a PDF to `.docx` is in a separate WASM file too, loaded only by `./word`:
+
+```js
+import { Pdf } from "@sahil_fruitwala/quire-pdf";
+import { loadWord } from "@sahil_fruitwala/quire-pdf-codecs/word";
+
+const { toDocx } = await loadWord();
+using pdf = Pdf.open(bytes);
+const { data, warnings } = toDocx(pdf);   // options: pages (from 1), mode, pageBreaks, headers, …
+```
+
+In browsers, `loadWord(url)` takes where to fetch `quire_word_bg.wasm` from if it isn't next to the module (`@sahil_fruitwala/quire-pdf-codecs/quire_word_bg.wasm`). Use the same version as the main package. A scanned page becomes a picture: run OCR first. [What becomes what](https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#word-documents).
 
 ## Limits
 

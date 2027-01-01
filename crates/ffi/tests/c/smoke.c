@@ -466,6 +466,24 @@ int main(int argc, char **argv) {
   OK(quire_search_with(doc, "p\xc3\xa1ge", 0, &search, &json));
   CHECK(contains(&json, "{\"page\":3,\"quads\":[["));
   quire_buffer_free(&json);
+  /* Word documents (D315). */
+  QuireDocxOptions docx;
+  quire_docx_options_init(&docx);
+  CHECK(docx.struct_size == sizeof docx && docx.mode == QUIRE_DOCX_AUTO && docx.page_breaks &&
+        docx.headers && docx.picture_dpi == 200 && docx.pages == NULL);
+  const uint32_t docx_pages[] = {2, 1};
+  docx.pages = docx_pages;
+  docx.page_count = 2;
+  docx.mode = QUIRE_DOCX_FLOW;
+  QuireBuffer word = {NULL, 0}, word_warnings = {NULL, 0};
+  OK(quire_to_docx(doc, &docx, &word, &word_warnings));
+  CHECK(word.len > 4 && memcmp(word.data, "PK\3\4", 4) == 0);
+  CHECK(word_warnings.len == 2 && contains(&word_warnings, "[]"));
+  quire_buffer_free(&word);
+  quire_buffer_free(&word_warnings);
+  docx.mode = 9;
+  CHECK(quire_to_docx(doc, &docx, &word, NULL) == QUIRE_STATUS_INVALID_ARGUMENT);
+  CHECK(word.data == NULL && word.len == 0);
   QuireBuffer jpeg = {NULL, 0};
   OK(quire_render_page_jpeg(doc, 1, NULL, 80, &jpeg));
   CHECK(jpeg.len > 4 && jpeg.data[0] == 0xFF && jpeg.data[1] == 0xD8);

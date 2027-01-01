@@ -274,8 +274,11 @@ impl Document {
     /// text in layers hidden under `layers` (D95, D283), and with the text
     /// of the annotations drawn when `annotations`, each one's in blocks of
     /// its own after the page's. Characters that would take more than
-    /// `max_bytes` to gather are refused.
-    pub(crate) fn drawn_text(
+    /// `max_bytes` to gather are refused. Also what the Word converter
+    /// reads, in the WebAssembly module's case through a hidden method of
+    /// the JavaScript binding (D315).
+    #[doc(hidden)]
+    pub fn drawn_text(
         &self,
         index: usize,
         annotations: bool,

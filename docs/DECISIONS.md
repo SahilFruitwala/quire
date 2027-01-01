@@ -454,7 +454,7 @@ Decided 2026-11-16. Amends D5 and D39; supersedes the filemite-subset map #111.
 - **Goal:** a library that can replace MuPDF directly, not only filemite's ten tools.
 - **Rendering:** Quire gets its own renderer (umbrella #79, design in #112). This replaces D39's "stock pdf.js" for rendering. pdf.js and MuPDF stay black-box references in the render gate (#124), never dependencies (D7).
 - **Input formats:** PDF, plus CBZ and single or multi-frame image files opened as documents (#143).
-- **Output formats:** PDF, PNG, JPEG, SVG and text (plain, HTML, JSON) (#123, #127, #144).
+- **Output formats:** PDF, PNG, JPEG, SVG and text (plain, HTML, JSON) (#123, #127, #144). Word (`.docx`) was added by D315.
 - **Out of scope:** XPS, EPUB, FB2, MOBI, OCR (reversed for JavaScript by D309), HTML layout, printer outputs (PCL, PWG, PostScript), and executing PDF JavaScript (calculation order is honoured, scripts are not run; #137).
 - **Order:** the content-stream parser and rewriter (#93) comes first: redaction, the render interpreter (#113), cleaning (#141) and vector trimming (#108) all build on it. Redaction still closes D5's v1.1 item.
 
@@ -4441,3 +4441,43 @@ Decided 2026-12-31. Builds on D72, D76, D158, D203, D233 and D306. Every pixel s
 - **Size:** core WASM 2,752,065 → 2,751,108 bytes, 1,404 under the limit. The changes above add 3,470 bytes. One copy of `image_row` for both kinds of weights, where there were two, takes 4,424 off for about 1 % of the time.
 - *Rejected:* `zlib-rs` for the native builds too: no faster on these files. *Rejected:* writing out `[f64; 3]::map` in the ICC code: a tenth of the time in profiles of photos, but it only moved elsewhere.
 - **What is left:** filling shapes (exact area sums, spread evenly over its steps), JPEG decoding, and ICC photos, which still trail MuPDF.
+
+## D315 — Word documents from PDFs
+Decided 2027-01-01. Extends D45's output formats. Uses the text engine (D98), tables and the Markdown layout rules (D281, D296) and the SVG writer.
+- **What it is:** `Document::to_docx` writes a `.docx` to edit: paragraphs, headings, lists, tables, columns, headers and footers, links and pictures. Also `quire to-docx`, `quire_to_docx` in C, `Document.to_docx` in Python and `toDocx` of the codecs package's `./word` in JavaScript.
+- **One implementation:** `DocxWriter` is given each page's text, links and SVG, returns the parts of it to draw as pictures, and decides what needs the whole document at the end (heading sizes, headers and footers, sections, lists, fonts). Natively the engine feeds it; in JavaScript the main module's `textPage`, `renderPageSvg` and `renderPage` do, through a module of its own (`crates/word`, D298's pattern). D281 and D296 kept two versions of one layout in step by tests; this is ten times their size. Only the loop that feeds the writer is written twice, and a test holds both to the same `document.xml`.
+- **Why from the SVG:** it already has clips, transparency, patterns, form fields, annotations and layers resolved into a small set of elements, and the core module could give it without growing. Reading shapes from an interpreter device would have needed a new export there, which has no room.
+- **Modes:** `flow` gives text that flows. `fixed` gives a picture of the page without its text (the new `RenderOptions::text`), and the text in boxes at its places. `auto`, the default, chooses for each page: `fixed` when it was laid out freely (much of it under pictures or colour, text around pictures, many shapes), or when its flowing text is estimated at over 3 % (designed pages) or 15 % (plain ones) more than the page holds.
+- **Page breaks** are kept unless `page_breaks` is off. Spaces, then line heights by up to 8 %, give way where a page would just run over.
+- **Fonts** are named, never embedded: most are subsets, and their licences are for the PDF. A font that isn't common on computers becomes Arial, Times New Roman or Courier New, with the characters scaled (`w:w`) to the widths they had, so lines break about where they did. `keep_fonts` turns that off.
+
+| In the PDF | What happens |
+|---|---|
+| Scanned page | A picture, with a warning; with an OCR layer, the text without the scan |
+| Text that isn't shown (covered, clipped, hidden layer) | Left out: characters are compared with the glyphs the SVG draws |
+| Font that doesn't say what its characters are | That text as a picture, with a warning |
+| Display equations, charts, masks, blends, patterns | Pictures, drawn by the renderer |
+| Rotated pages, sideways and vertical text | Turned pages are upright; sideways text goes in turned boxes; vertical Japanese gets a vertical section |
+| Right-to-left text | Runs and paragraphs marked as such, in reading order |
+| Table over several pages, merged cells, rows with colour | One table if the columns go on; spans and shading are kept |
+| Paragraph over a column or a page | Joined; over a page only without `page_breaks` |
+| Hyphens at line ends | Joined as D106 does |
+| Mixed page sizes and orientations | Sections |
+| Form fields and free text | Their text as shown |
+| Page that can't be read | An empty page of its size, with a warning. The work limit (D313) still ends the run |
+
+- **Measured** on two samples of 100 files of tier C, up to 30 pages each, opened with LibreOffice and printed back to PDF:
+
+| | Sample 1 | Sample 2 |
+|---|---|---|
+| Files with the same number of pages | 88 | 88 |
+| Words on the page they were on, mean | 91 % | 89 % |
+| Words anywhere in the text, mean | 96 % | 94 % |
+| Pages `auto` laid out as `fixed` | 30 % | 27 % |
+
+- Words inside pictures, and repeated headers, which Word has once, count as missing. All 1,000 files of the tier: 997 converted, and the other 3 don't open (a password, no catalog).
+- **MuPDF:** its documentation lists no Word output, and a black-box run agrees: PyMuPDF with MuPDF 1.28.7, asked for a `.docx`, writes a PDF under that name.
+- **Size:** the word module is 1,838,055 bytes (limit 2,010,000), about 550 KB of it the regex engine the list and sentence rules share with D296. Core WASM: 2,751,410 → 2,751,479 bytes. No new dependency.
+- *Rejected:* a docx crate such as `docx-rs`: it brings its own ZIP, XML, base64 and serde, and the 25 or so elements needed here are less code than the bridge to it. The ZIP writer is the CBZ one (D294), now with deflate. *Rejected:* text boxes on every page: it looks right and can't be edited. *Rejected:* embedding the PDF's fonts.
+- **Not done:** Word equations, real footnotes, comments and tracked changes, sideways text in table cells, the PDF's structure tree, and the text in cells of scanned tables. Condensed and heavy display fonts come out as Arial.
+- **Not checked** in Microsoft Word or Google Docs, which weren't at hand: the files were checked against the ECMA-376 transitional schema, with python-docx and in LibreOffice.

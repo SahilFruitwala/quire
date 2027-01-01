@@ -252,6 +252,35 @@ fn older_option_structs_keep_defaults() {
     let o = unsafe { read_options(&raw const given, QuireRenderOptions::default()) }.unwrap();
     assert_eq!(o.scale, 2.0);
     assert!(o.annotations, "past struct_size: the default");
+
+    // The struct before `text`: `region` was its last field, and the padding
+    // after it holds whatever the caller's stack did.
+    let old = (std::mem::offset_of!(QuireRenderOptions, region) + size_of::<[u32; 4]>())
+        .next_multiple_of(align_of::<QuireRenderOptions>());
+    assert!(std::mem::offset_of!(QuireRenderOptions, text) >= old);
+    given.struct_size = old;
+    given.text = false;
+    // SAFETY: as above.
+    let o = unsafe { read_options(&raw const given, QuireRenderOptions::default()) }.unwrap();
+    assert!(!o.annotations && o.text);
+}
+
+#[test]
+fn render_without_text() {
+    let doc = open(&fixture("classic.pdf"), None);
+    let mut opts = QuireRenderOptions::default();
+    let mut with = QuireBuffer::EMPTY;
+    // SAFETY: live handle, options and out pointer.
+    let s = unsafe { quire_render_page_png(doc, 1, &raw const opts, &raw mut with) };
+    assert_eq!(s, QuireStatus::Ok);
+    opts.text = false;
+    let mut without = QuireBuffer::EMPTY;
+    // SAFETY: as above.
+    let s = unsafe { quire_render_page_png(doc, 1, &raw const opts, &raw mut without) };
+    assert_eq!(s, QuireStatus::Ok);
+    assert_ne!(take(with), take(without));
+    // SAFETY: live handle, freed once.
+    unsafe { quire_free(doc) };
 }
 
 #[test]
@@ -622,6 +651,7 @@ fn render_cache_survives_between_renders() {
 }
 
 mod barcode;
+mod docx;
 mod extract;
 mod history;
 mod layers;

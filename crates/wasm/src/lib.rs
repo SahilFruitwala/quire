@@ -2035,7 +2035,7 @@ impl RawPdf {
     /// width and height.
     /// Render page `page` (0-based, D62). `scale` applies unless `dpi`,
     /// `width` or `height` is given; `format` is 0 RGBA, 1 RGB, 2 gray or
-    /// 3 gray and alpha; `background` is `[r, g, b]` (0–1) or empty for white;
+    /// 3 gray and alpha, plus 4 to leave the text out; `background` is `[r, g, b]` (0–1) or empty for white;
     /// `region` is `[x, y, width, height]` of the page at that size to
     /// draw alone, or empty for all of it (plan 3.2).
     /// The pixels stay in this document's buffer in WASM memory (D159),
@@ -2231,7 +2231,10 @@ impl RawPdf {
     }
 
     /// Page `page`'s structured text (#126) as JSON
-    /// ([`quire_pdf::TextPage::to_json`]).
+    /// ([`quire_pdf::TextPage::to_json`]). `chars` is 0 without characters
+    /// and 1 with them; 2 is, with them, the text a drawing of the page
+    /// shows, which the `word` module of the codecs package reads (D315):
+    /// `textPage`'s options don't apply to it, `setRenderLayer`'s do.
     #[wasm_bindgen(js_name = textJson)]
     pub fn text_json(
         &self,
@@ -2239,18 +2242,22 @@ impl RawPdf {
         dedupe: bool,
         ligatures: bool,
         reading_order: bool,
-        chars: bool,
+        chars: u8,
     ) -> Result<String, JsValue> {
         let o = TextOptions {
             dedupe,
             ligatures,
             reading_order,
         };
-        Ok(self
-            .doc
-            .page_text(page as usize, &o)
-            .map_err(js_err)?
-            .to_json(chars))
+        let t = if chars == 2 {
+            let mut layers = Vec::new();
+            take_layers(&mut layers);
+            let max = quire_pdf::render::DEFAULT_MAX_RENDER_BYTES;
+            self.doc.drawn_text(page as usize, true, &layers, max)
+        } else {
+            self.doc.page_text(page as usize, &o)
+        };
+        Ok(t.map_err(js_err)?.to_json(chars != 0))
     }
 
     #[wasm_bindgen(js_name = pageInfo)]
@@ -3330,7 +3337,9 @@ fn render_options(
     o.dpi = dpi;
     o.width = width;
     o.height = height;
-    o.format = match format {
+    // Bit 2 of `format` leaves the text out.
+    o.text = format < 4;
+    o.format = match format & 3 {
         1 => PixelFormat::Rgb,
         2 => PixelFormat::Gray,
         3 => PixelFormat::GrayAlpha,

@@ -36,7 +36,7 @@ const CRC_TABLE: [u32; 256] = {
     t
 };
 
-pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut c = 0xFFFF_FFFFu32;
     for b in parts.iter().flat_map(|p| p.iter()) {
         let i = usize::from((c as u8) ^ b);

@@ -83,7 +83,7 @@
 <thead><tr><th scope="col">Package</th><th scope="col">For</th><th scope="col">Where to get it</th></tr></thead>
 <tbody>
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf</code></th><td>JavaScript and TypeScript</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf">npm</a></td></tr>
-<tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-codecs</code></th><td>JBIG2, JPEG 2000 and WebP images, text shaping, TrueType instructions, signature checks, barcodes</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs">npm</a></td></tr>
+<tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-codecs</code></th><td>JBIG2, JPEG 2000 and WebP images, text shaping, TrueType instructions, signature checks, barcodes, PDF to Word</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-codecs">npm</a></td></tr>
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-fonts</code></th><td>Rendering Latin text and symbols in fonts a PDF doesn’t embed</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts">npm</a></td></tr>
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-fonts-cjk</code></th><td>The same for Chinese, Japanese and Korean</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-fonts-cjk">npm</a></td></tr>
 <tr><th scope="row"><code>@sahil_fruitwala/quire-pdf-cmaps</code></th><td>Extracting text from CJK fonts without a Unicode map</td><td><a href="https://www.npmjs.com/package/@sahil_fruitwala/quire-pdf-cmaps">npm</a></td></tr>
@@ -191,7 +191,7 @@ pdf.edit(() =&gt; { pdf.rotate([1], 90); pdf.deletePages([2]); }); <span class="
 </section>
 <section class="doc" id="codecs">
 <h2>quire-pdf-codecs adds decoders and more</h2>
-<p>Image decoders, a text shaper, TrueType instructions, signature checks and barcodes, each a WebAssembly file of its own that loads only when you ask. Use the same version as the main package. In browsers, each loader takes the URL of its <code>.wasm</code> file if that isn’t next to the module.</p><pre tabindex="0">npm install @sahil_fruitwala/quire-pdf-codecs</pre>
+<p>Image decoders, a text shaper, TrueType instructions, signature checks, barcodes and PDF to Word, each a WebAssembly file of its own that loads only when you ask. Use the same version as the main package. In browsers, each loader takes the URL of its <code>.wasm</code> file if that isn’t next to the module.</p><pre tabindex="0">npm install @sahil_fruitwala/quire-pdf-codecs</pre>
 <h3>Image decoders</h3>
 <p>Scanned and archival PDFs often use JBIG2 or JPEG 2000. Without the decoders those images render blank, and WebP files can’t be opened.</p><pre tabindex="0"><span class="k">import</span> { registerCodecs } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf"</span>;
 <span class="k">import</span> { loadCodecs } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf-codecs"</span>;
@@ -234,6 +234,11 @@ registerFontInstructions(<span class="k">await</span> loadFontInstructions());</
 pdf.draw(0, code.drawOn(<span class="k">new</span> Drawing(), [40, 40, 140, 140])); <span class="c">// points, from the top left</span>
 <span class="k">for</span> (<span class="k">const</span> b <span class="k">of</span> readPageBarcodes(pdf, 0)) console.log(b.kind, b.text);</pre>
 <p>QR, Data Matrix, Aztec, PDF417, Code 128, EAN and more. <a href="https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#barcodes">Which kinds are made and read</a>.</p>
+<h3>Word documents</h3><pre tabindex="0"><span class="k">import</span> { loadWord } <span class="k">from</span> <span class="s">"@sahil_fruitwala/quire-pdf-codecs/word"</span>;
+
+<span class="k">const</span> { toDocx } = <span class="k">await</span> loadWord();
+<span class="k">const</span> { data, warnings } = toDocx(pdf);   <span class="c">// the .docx file</span></pre>
+<p>Paragraphs, headings, lists, tables and pictures to edit. Scanned pages need OCR first. <a href="https://github.com/SahilFruitwala/quire/blob/master/docs/GUIDE.md#word-documents">What becomes what</a>.</p>
 </section>
 <section class="doc" id="fonts">
 <h2>quire-pdf-fonts adds Latin and symbol fonts</h2>

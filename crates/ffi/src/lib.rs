@@ -36,6 +36,7 @@ use quire_pdf::{
 mod annots;
 mod attach;
 mod barcode;
+mod docx;
 mod extract;
 mod forms;
 mod history;
@@ -52,6 +53,7 @@ mod write;
 pub use annots::*;
 pub use attach::*;
 pub use barcode::*;
+pub use docx::*;
 pub use extract::*;
 pub use forms::*;
 pub use history::*;
@@ -1172,6 +1174,13 @@ pub struct QuireRenderOptions {
     /// width 0 = the whole page. The pixels are exactly the whole page's
     /// there (plan 3.2). Default whole page.
     pub region: [u32; 4],
+    /// Unused; 0. It puts `text` past the padding of the struct of an older
+    /// header.
+    pub reserved: u32,
+    /// Paint the text. False draws the page without it, as a background to
+    /// set other text over; text in a clipping mode still clips. Default
+    /// true.
+    pub text: bool,
 }
 
 impl Default for QuireRenderOptions {
@@ -1187,6 +1196,8 @@ impl Default for QuireRenderOptions {
             transparent: false,
             annotations: true,
             region: [0; 4],
+            reserved: 0,
+            text: true,
         }
     }
 }
@@ -1222,6 +1233,7 @@ impl QuireRenderOptions {
         o.transparent = self.transparent;
         o.annotations = self.annotations;
         o.region = (self.region[2] > 0).then_some(self.region);
+        o.text = self.text;
         o.fonts = fonts();
         Ok(o)
     }

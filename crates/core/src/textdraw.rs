@@ -589,7 +589,7 @@ pub(crate) fn standard(n: &str) -> Result<&'static Std14> {
 }
 
 /// Width (1/1000 em) of a WinAnsi code in a standard font.
-fn std_width(f: &Std14, code: u8) -> f64 {
+pub(crate) fn std_width(f: &Std14, code: u8) -> f64 {
     let g = WIN_ANSI.get(usize::from(code)).copied().unwrap_or(NONE);
     let w = f.widths();
     w.binary_search_by_key(&g, |(n, _)| *n)

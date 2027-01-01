@@ -316,6 +316,20 @@ fn type3_glyphs_and_render_modes() {
 }
 
 #[test]
+fn a_render_without_text_keeps_the_rest_and_the_clips() {
+    let mut o = RenderOptions::default();
+    o.text = false;
+    let render = |content: &str| type3_doc(content).render_page(0, &o).unwrap();
+    // The glyphs are left out, the box stays.
+    let p = render("0 g BT /T3 20 Tf 10 10 Td (ab) Tj ET 0 g 0 0 5 5 re f");
+    assert_eq!(ink(&p), 25);
+    // Text in a clipping mode still clips: the box shows only in the glyph.
+    let p = render("BT /T3 20 Tf 7 Tr 10 10 Td (a) Tj ET 0 g 0 0 100 50 re f");
+    assert_eq!(px(&p, 15, 33), [0, 0, 0, 255]);
+    assert_eq!(px(&p, 25, 33), [255, 255, 255, 255]);
+}
+
+#[test]
 fn text_clip_with_undrawable_font_clips_to_nothing() {
     // With no substitute fonts, Helvetica is undrawable: its clip is empty,
     // so the box after ET must not show.

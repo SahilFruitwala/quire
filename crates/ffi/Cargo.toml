@@ -17,8 +17,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # Native builds take every decoder, the text shaper, the TrueType instructions (D303), the bundled standard-14 substitute
 # fonts, and the bundled Adobe CMaps: the WASM split into separate packages
 # (D66, D68, D107) is about download size only. Likewise signature
-# verification (D279), barcodes (D298), tables, Markdown and pattern search (D296).
-quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "bundled-fonts", "bundled-cmaps", "signatures", "barcodes", "tables", "pattern-search"] }
+# verification (D279), barcodes (D298), tables, Markdown and pattern search (D296)
+# and Word documents (D315).
+quire-pdf = { workspace = true, features = ["jbig2", "jpx", "webp", "shaping", "font-instructions", "bundled-fonts", "bundled-cmaps", "signatures", "barcodes", "tables", "pattern-search", "docx"] }
 # The seed for encrypted saves (D118, D156): the OS random source.
 getrandom = "0.3"
 

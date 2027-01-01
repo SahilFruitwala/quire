@@ -94,16 +94,17 @@ fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || a > b { a } else { b }
 }
 
-fn web_or_mail(uri: &str) -> bool {
+pub(crate) fn web_or_mail(uri: &str) -> bool {
     ["http:", "https:", "mailto:"].iter().any(|scheme| {
         uri.get(..scheme.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
     })
 }
 
-/// The web and mail links of a page in displayed-page coordinates.
+/// A rectangle of page space, such as a link's, in displayed-page
+/// coordinates.
 #[allow(clippy::arithmetic_side_effects)] // f64 only
-fn link_boxes(links: &[Link], info: &PageInfo) -> Links {
+pub fn displayed_rect(rect: [f64; 4], info: &PageInfo) -> [f64; 4] {
     let [cx0, cy0, cx1, cy1] = [
         info.crop_box.x0,
         info.crop_box.y0,
@@ -117,6 +118,19 @@ fn link_boxes(links: &[Link], info: &PageInfo) -> Links {
         270 => ((cy1 - y) * u, (cx1 - x) * u),
         _ => ((x - cx0) * u, (cy1 - y) * u),
     };
+    let [x0, y0, x1, y1] = rect;
+    let (ax, ay) = point(x0, y0);
+    let (bx, by) = point(x1, y1);
+    [
+        js_min(ax, bx),
+        js_min(ay, by),
+        js_max(ax, bx),
+        js_max(ay, by),
+    ]
+}
+
+/// The web and mail links of a page in displayed-page coordinates.
+fn link_boxes(links: &[Link], info: &PageInfo) -> Links {
     let mut out = Links::default();
     let mut known: HashMap<&str, usize> = HashMap::new();
     for link in links {
@@ -129,20 +143,12 @@ fn link_boxes(links: &[Link], info: &PageInfo) -> Links {
         if utf16_len(uri) > 4000 || !web_or_mail(uri) {
             continue;
         }
-        let [x0, y0, x1, y1] = link.rect;
-        let (ax, ay) = point(x0, y0);
-        let (bx, by) = point(x1, y1);
         let href = *known.entry(uri).or_insert_with(|| {
             out.hrefs.push(uri.clone());
             out.hrefs.len().saturating_sub(1)
         });
         out.boxes.push(LinkBox {
-            bounds: [
-                js_min(ax, bx),
-                js_min(ay, by),
-                js_max(ax, bx),
-                js_max(ay, by),
-            ],
+            bounds: displayed_rect(link.rect, info),
             href,
         });
     }
@@ -297,6 +303,44 @@ fn lowercase(c: char) -> bool {
     }
 }
 
+/// What goes between two lines of one paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Joint {
+    /// The line ends in a word's hyphen: take it away and join (D106).
+    Dehyphenate,
+    /// Chinese and Japanese go on with nothing between.
+    Nothing,
+    Space,
+}
+
+/// How a line that begins with `next` joins the line before, whose characters
+/// `back` gives from its last one, without trailing spaces. `None` if that
+/// line is empty.
+pub(crate) fn joint(back: impl Iterator<Item = char>, next: char) -> Option<Joint> {
+    let mut back = back;
+    let last = back.next()?;
+    let before = back.next();
+    if last == '\u{ad}' {
+        return Some(Joint::Dehyphenate);
+    }
+    let lettered = before.is_some_and(|c| c.is_ascii_alphabetic() || !c.is_ascii());
+    if (last == '-' || last == '\u{2010}') && lettered && lowercase(next) {
+        // A hyphen in a URL or a path stays.
+        let mut word = before.into_iter().chain(back.take(198));
+        if word
+            .find(|&c| c == ' ' || matches!(c, '/' | '@' | ':'))
+            .is_none_or(|c| c == ' ')
+        {
+            return Some(Joint::Dehyphenate);
+        }
+    }
+    Some(if unspaced(last) && unspaced(next) {
+        Joint::Nothing
+    } else {
+        Joint::Space
+    })
+}
+
 /// Append the next line's atoms to `out`, joining a word broken across the
 /// two by a hyphen (D106).
 fn join_line(out: &mut Vec<Atom>, next: Vec<Atom>) {
@@ -308,42 +352,32 @@ fn join_line(out: &mut Vec<Atom>, next: Vec<Atom>) {
     while out.last().is_some_and(Atom::is_space) {
         out.pop();
     }
-    let end = out.len();
-    let Some(last) = out.last() else {
+    let back = out
+        .iter()
+        .rev()
+        .map(|a| if a.is_space() { ' ' } else { a.c });
+    let Some(how) = joint(back, first_c) else {
         out.extend(next.into_iter().skip(from));
         return;
     };
-    let (last_c, last_f, last_href) = (last.c, last.f, last.href);
-    let mut join = last_c == '\u{ad}';
-    let before = end
-        .checked_sub(2)
-        .and_then(|i| out.get(i))
-        .is_some_and(|a| a.c.is_ascii_alphabetic() || !a.c.is_ascii());
-    if (last_c == '-' || last_c == '\u{2010}') && before && lowercase(first_c) {
-        join = true;
-        // A hyphen in a URL or a path stays.
-        for a in out.iter().rev().skip(1).take(199) {
-            if a.is_space() {
-                break;
-            }
-            if matches!(a.c, '/' | '@' | ':') {
-                join = false;
-            }
+    match how {
+        Joint::Dehyphenate => {
+            out.pop();
         }
-    }
-    if join {
-        out.pop();
-    } else if !(unspaced(last_c) && unspaced(first_c)) {
-        out.push(Atom {
-            c: ' ',
-            code: None,
-            f: last_f & first_f,
-            href: if last_href == first_href {
-                first_href
-            } else {
-                None
-            },
-        });
+        Joint::Nothing => {}
+        Joint::Space => {
+            let (last_f, last_href) = out.last().map_or((0, None), |a| (a.f, a.href));
+            out.push(Atom {
+                c: ' ',
+                code: None,
+                f: last_f & first_f,
+                href: if last_href == first_href {
+                    first_href
+                } else {
+                    None
+                },
+            });
+        }
     }
     out.extend(next.into_iter().skip(from));
 }
@@ -956,12 +990,12 @@ fn items_of(text: &TextPage, page: &[Char], tables: usize) -> Vec<Item> {
 }
 
 /// The list marker a line starts with.
-struct Mark {
-    marker: String,
-    ordered: bool,
-    sure: bool,
+pub(crate) struct Mark {
+    pub(crate) marker: String,
+    pub(crate) ordered: bool,
+    pub(crate) sure: bool,
     /// The number of characters it takes.
-    at: usize,
+    pub(crate) at: usize,
 }
 
 fn dash(c: char) -> bool {
@@ -994,7 +1028,13 @@ fn ordered(marker: &str) -> bool {
 
 fn marker_of(page: &[Char], line: &Line) -> Option<Mark> {
     let glyphs = &line.glyphs;
-    let space = |i: usize| glyphs.get(i).map(|g| g.space(page));
+    leading_marker(|i| glyphs.get(i).map(|g| (g.c(page), g.space(page))))
+}
+
+/// The list marker at the start of a line, whose character `i` and whether it
+/// is a space `at(i)` gives.
+pub(crate) fn leading_marker(at: impl Fn(usize) -> Option<(char, bool)>) -> Option<Mark> {
+    let space = |i: usize| at(i).map(|c| c.1);
     let mut from = 0;
     while space(from) == Some(true) {
         from = from.saturating_add(1);
@@ -1006,25 +1046,24 @@ fn marker_of(page: &[Char], line: &Line) -> Option<Mark> {
     if space(end) != Some(true) {
         return None;
     }
-    let marker: String = glyphs.get(from..end)?.iter().map(|g| g.c(page)).collect();
+    let marker: String = (from..end).filter_map(|i| at(i).map(|c| c.0)).collect();
     let bulleted = bullet(&marker);
     if !bulleted && !ordered(&marker) {
         return None;
     }
-    let mut at = end;
-    while space(at) == Some(true) {
-        at = at.saturating_add(1);
+    let mut start = end;
+    while space(start) == Some(true) {
+        start = start.saturating_add(1);
     }
-    if at == glyphs.len() {
-        return None;
-    }
+    // Nothing but the marker.
+    space(start)?;
     // A dash or number can also start a wrapped line of prose.
     let sure = bulleted && !marker.chars().all(dash);
     Some(Mark {
         marker,
         ordered: !bulleted,
         sure,
-        at,
+        at: start,
     })
 }
 
@@ -1059,9 +1098,6 @@ fn listed(page: &[Char], line: &Line, mark: &Mark, next: Option<&Item>, list: &[
 /// after the line above, and it doesn't go on in lowercase.
 #[allow(clippy::arithmetic_side_effects)] // f64 only
 fn broken(page: &[Char], prev: &Line, line: &Line, right: Option<f64>) -> bool {
-    if prev.text.ends_with(['-', '\u{ad}', '\u{2010}']) || !matches(&patterns::STARTS, &line.text) {
-        return false;
-    }
     let ink = |g: &Glyph| !g.space(page);
     let Some(from) = line.glyphs.iter().position(ink) else {
         return false;
@@ -1072,7 +1108,17 @@ fn broken(page: &[Char], prev: &Line, line: &Line, right: Option<f64>) -> bool {
     let (Some(first), Some(last), Some(right)) = (at(from), at(end), right) else {
         return false;
     };
-    prev.x1 + 0.5 * line.size + (last.x1 - first.x0) < right
+    let reach = prev.x1 + 0.5 * line.size + (last.x1 - first.x0);
+    could_have_fit(&prev.text, &line.text, reach, right)
+}
+
+/// Whether a line's first word, which would have ended at `reach` on the line
+/// above (`prev`), had room before `right`, so that the line was begun on
+/// purpose.
+fn could_have_fit(prev: &str, text: &str, reach: f64, right: f64) -> bool {
+    !prev.ends_with(['-', '\u{ad}', '\u{2010}'])
+        && matches(&patterns::STARTS, text)
+        && reach < right
 }
 
 /// A fenced code block, with indentation and gaps from the characters'

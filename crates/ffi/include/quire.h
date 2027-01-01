@@ -133,6 +133,17 @@
 
 #define QUIRE_LINE_END_SLASH 9
 
+// `QuireDocxOptions::mode`: `QUIRE_DOCX_FIXED` for a page that was laid out
+// freely, as an advertisement or a slide is, else `QUIRE_DOCX_FLOW`.
+#define QUIRE_DOCX_AUTO 0
+
+// Paragraphs, lists, tables and columns: text to edit.
+#define QUIRE_DOCX_FLOW 1
+
+// A picture of all but the text, and the text in boxes at its places: the
+// page as it looks.
+#define QUIRE_DOCX_FIXED 2
+
 // `QuireExtractedImage::format`: a JPEG file, as stored in the PDF.
 #define QUIRE_IMAGE_FILE_JPEG 0
 
@@ -467,6 +478,13 @@ typedef struct QuireRenderOptions {
   // width 0 = the whole page. The pixels are exactly the whole page's
   // there (plan 3.2). Default whole page.
   uint32_t region[4];
+  // Unused; 0. It puts `text` past the padding of the struct of an older
+  // header.
+  uint32_t reserved;
+  // Paint the text. False draws the page without it, as a background to
+  // set other text over; text in a clipping mode still clips. Default
+  // true.
+  bool text;
 } QuireRenderOptions;
 
 // A rendered page. Release its pixels with `quire_buffer_free(&p.pixels)`.
@@ -615,6 +633,38 @@ typedef struct QuireBarcodeReadOptions {
   // Most barcodes returned. Default 256.
   size_t max;
 } QuireBarcodeReadOptions;
+
+// Options for `quire_to_docx`. Fill with `quire_docx_options_init`, then
+// set fields.
+typedef struct QuireDocxOptions {
+  // `sizeof(QuireDocxOptions)`, set by `quire_docx_options_init`.
+  size_t struct_size;
+  // A `QUIRE_DOCX_*` value. Default `QUIRE_DOCX_AUTO`.
+  uint32_t mode;
+  // Start each page of the PDF on a new page. False lets the text run on,
+  // and joins paragraphs that go over a page's end. Default true.
+  bool page_breaks;
+  // Make headers and footers of what repeats at the top and bottom of the
+  // pages; false leaves it in the text. Default true.
+  bool headers;
+  // Also find tables with no lines, as in `QuireTableOptions`. Default
+  // false.
+  bool borderless;
+  // Name every font as the PDF does. False replaces a font that is not
+  // common on computers with Arial, Times New Roman or Courier New.
+  // Default false.
+  bool keep_fonts;
+  // The resolution of charts, drawings and other parts of a page that
+  // become pictures, 36 to 600. Default 200.
+  double picture_dpi;
+  // `page_count` 1-based page numbers, in the order wanted (a page may
+  // repeat), or NULL and 0 for every page. Default NULL.
+  const uint32_t *pages;
+  size_t page_count;
+  // Most bytes each page's drawing and each of its pictures may take; a
+  // page over it is refused (`invalid-argument`). Default 256 MiB.
+  size_t max_bytes;
+} QuireDocxOptions;
 
 // Options for `quire_extract_image`. Fill with
 // `quire_extract_image_options_init`, then set fields.
@@ -1590,6 +1640,31 @@ enum QuireStatus quire_read_barcodes_json(const uint8_t *gray,
                                           uint32_t height,
                                           const struct QuireBarcodeReadOptions *opts,
                                           struct QuireBuffer *out);
+
+// Fill `opts` with the defaults and its `struct_size`.
+//
+// # Safety
+// `opts` is NULL or valid for writes.
+void quire_docx_options_init(struct QuireDocxOptions *opts);
+
+// The document as a Word file (`.docx`, D315) into `*out`: its text as
+// paragraphs, lists, tables, columns, headers and footers, with its
+// pictures. It uses the fonts of `quire_register_font` and the layers of
+// `quire_set_render_layers`. A page that can't be read is left empty, with
+// a warning. `warnings`, unless NULL, gets what couldn't be kept as a UTF-8
+// JSON array of `{"code", "msg", "page"}`, `page` 1-based; `code` is
+// `"page-as-picture"` (no text: run OCR first), `"unreadable-text"`,
+// `"hidden-text"` or `"page-failed"`. `opts` may be NULL for the defaults.
+//
+// # Safety
+// `doc` is a live handle; `opts` is NULL or a struct filled by
+// `quire_docx_options_init` whose `pages` is valid for `page_count`
+// values; `out` is valid for writes; `warnings` is NULL or valid for
+// writes.
+enum QuireStatus quire_to_docx(const struct QuireDoc *doc,
+                               const struct QuireDocxOptions *opts,
+                               struct QuireBuffer *out,
+                               struct QuireBuffer *warnings);
 
 // Fill `opts` with the defaults and its `struct_size`.
 //
