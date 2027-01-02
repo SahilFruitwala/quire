@@ -1,0 +1,45 @@
+# Temporary: runs Quire in released iOS Safari 16.4. Not to be merged.
+name: WebKit probe
+on:
+  push:
+    branches: [claude/project-thread-ck2d51]
+    paths: [".github/webkit-probe/**", ".github/workflows/webkit-probe.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: iOS ${{ matrix.ios }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, ios: "16.4" }
+          - { os: macos-15, ios: "16.4" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Runtimes
+        run: |
+          xcodebuild -version; ls /Applications | grep Xcode; xcrun simctl list runtimes
+          xcrun simctl list runtimes | grep -q "iOS ${{ matrix.ios }}" || xcodebuild -downloadPlatform iOS -buildVersion ${{ matrix.ios }}
+          xcrun simctl list runtimes
+      - name: Lay out the page
+        run: |
+          node scripts/build-ocr.mjs
+          mkdir -p probe/pkg unpack/a unpack/b
+          npm pack --silent --pack-destination unpack @sahil_fruitwala/quire-pdf@1.62.0
+          tar -xzf unpack/*quire-pdf-1.62.0.tgz -C unpack/a && mv unpack/a/package probe/pkg/q1620
+          npm pack --silent --pack-destination unpack/b @sahil_fruitwala/quire-pdf-ocr@1.0.0
+          tar -xzf unpack/b/*.tgz -C unpack/b && mv unpack/b/package probe/pkg/quire-ocr
+          cp -R target/ocr/test-models probe/models
+          cp crates/core/tests/data/text-{latin,hebrew}.ttf .github/webkit-probe/{core,app}.{html,js} .github/webkit-probe/text.pdf probe/
+      - name: Run
+        run: |
+          rt=$(xcrun simctl list runtimes -j | node -e 'const r=JSON.parse(require("fs").readFileSync(0)).runtimes.find(r=>r.name.startsWith("iOS ${{ matrix.ios }}"));console.log(r.identifier)')
+          id=$(xcrun simctl create probe com.apple.CoreSimulator.SimDeviceType.iPhone-14 "$rt")
+          xcrun simctl boot "$id"; xcrun simctl bootstatus "$id"
+          node .github/webkit-probe/ios.mjs probe core.html app.html

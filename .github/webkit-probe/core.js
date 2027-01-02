@@ -1,0 +1,13 @@
+const pkg = new URLSearchParams(location.search).get("p") || "q1620";
+const { default: init, Pdf, Drawing } = await import(`/pkg/${pkg}/index.js`);
+const out = { done: true, ua: navigator.userAgent, steps: {} }; const get = async (u) => new Uint8Array(await (await fetch(u)).arrayBuffer());
+const step = async (n, f) => { try { out.steps[n] = "ok " + JSON.stringify(await f())?.slice(0, 100); } catch (e) { out.steps[n] = "FAIL " + e.message + " " + e.stack; } };
+await init(); const font = await get("/text-latin.ttf"), blank = () => { const p = Pdf.create(); p.insertBlankPage(1, { width: 420, height: 200 }); return p; };
+const text = await get("/text.pdf");
+await step("render", async () => { const d = Pdf.open(text).renderPage(0, { dpi: 150 }).data; let s = 0; for (const b of d) s = (s * 31 + b) >>> 0; return s; });
+await step("read", async () => Pdf.open(text).pageText(0));
+await step("addFont", async () => { blank().addFont(font); });
+await step("drawText builtin", async () => { blank().drawText(0, "Hello", [40, 40, 400, 70], { size: 12 }); });
+await step("drawText font", async () => { const p = blank(); p.drawText(0, "Hello", [40, 40, 400, 70], { size: 12, font: p.addFont(font) }); });
+await step("Drawing.text font", async () => { const p = blank(); p.draw(0, new Drawing().text(40, 40, "Hello", { size: 12, font: p.addFont(font) })); });
+await fetch("/result", { method: "POST", body: JSON.stringify(out) });
