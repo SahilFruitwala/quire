@@ -4372,7 +4372,11 @@ Decided 2026-12-28, at the owner's go-ahead. Reverses D45's "OCR is out of scope
   - *Rejected:* `opacity(0)`: renderers would still look for the font and draw it, and tools that look for a scan's text layer go by the rendering mode.
 - **Checks:** through the package, 10 pages of each of eight sets give the share of words Tesseract gives by itself, within 0.1%, or more, read back with `pageText`. MuPDF 1.28 (PyMuPDF, black box) finds the same words in the files on three of the sets, within 0.1%, and the page renders the same. It works in Chromium through Vite 8, built and with its dev server.
 - **Against MuPDF** (PyMuPDF 2.3, MuPDF 1.28.7, black box), same models, two rendered pages with blur and noise in each of 16 languages, each file read by several readers and the best result taken: in 14 the characters right are within 1 point of each other, and Thai has the same characters with fewer out of order. In Arabic 98.7% of the words are right against 89.1%, and with English on the same page 99.5% against 89.9%. A vertical Japanese page: 99.7% of the characters, against text that can't be used.
-- **Known limits:** no handwriting; a page with little text may be read as it lies. Bad photocopies are hard: 80% of the words of 30 simulated ones. Safari and Firefox weren't tried.
+- **Known limits:** no handwriting; a page with little text may be read as it lies. Bad photocopies are hard: 80% of the words of 30 simulated ones.
+- **Browsers**, tried by hand on 2026-12-31 with the core's 1.61.2: reading, the text layer, turned pages, Hebrew, two languages, an abort, wrong models, and three workers on full pages.
+  - *Every step passes, with the results Chromium 153 gives:* Safari 27.2 (macOS 15 and 26) and 26.2 (iOS simulator, so not a phone's memory), Firefox 162 (macOS) and 155 and 115 (Linux), WebKit 26.6 and 17.0 (Playwright's builds for Linux, not Safari). Vite 8.4.6 and webpack 5.114.5 builds pass in Firefox 155 and WebKit 26.6.
+  - *Firefox 111 and 113 fail:* they have no module workers, which came in 114. `loadOcr` rejects. *Rejected:* a classic worker for them, as they are from 2023 and the package would need a bundled copy of it.
+  - *Playwright's two WebKit 16.4 builds fail in part:* in the older one the core itself traps when it returns text; the newer one failed once, loading the engine again and again. Safari 16.4 itself wasn't tried.
 - **Size:** core WASM 2,746,220 → 2,746,981 bytes (+761). The package is 2.7 MB.
 
 ## D310 — The browser entry builds with webpack 5 and Vite at their defaults

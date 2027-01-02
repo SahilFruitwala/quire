@@ -96,6 +96,9 @@ the package's modules; `wasmUrl` and
 runs only in workers and needs WebAssembly SIMD, as Quire does. With Vite, set
 `worker: { format: "es" }` and add the package to `optimizeDeps.exclude`.
 
+In browsers those are module workers, which Firefox has since version 114. It
+is tested in Chromium, in Firefox 115 and later, and in Safari 17 and later.
+
 ## Licences
 
 Quire's code is under the Quire Attribution License. The engine and model are
