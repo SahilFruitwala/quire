@@ -15,8 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14, ios: "16.4" }
+          - { os: macos-15-intel, ios: "16.4" }
           - { os: macos-15, ios: "16.4" }
+          - { os: macos-26, ios: "16.4" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
