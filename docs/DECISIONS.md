@@ -2397,6 +2397,10 @@ Decided 2026-12-05, at the owner's go-ahead on SIMD. Follows D76, which drew ima
 - **Size:** WASM core 2,508,542 → 2,522,371 bytes (+13,829, from the per-case copies of the row loop), 99,069 under D130's 2.5 MiB. The codecs module is unchanged.
 - **What's left** on D155's pages, in a WASM profile (1.5×): `load_image` 45% (31% in its own body: averaging reduced images and converting colours), `draw_raster` 11%, `end_group` 11%, shadings 10%. Image loading, not drawing, is now the largest piece on these pages.
 - **Tool:** the `hash_sweep` example prints a hash of each rendered page's pixels, for checks like this one.
+- **Safari 16.4, checked 2027-01-02** with 1.62.0 and the OCR package 1.0.0, after the core trapped in a Playwright build that calls itself WebKit 16.4:
+  - *Safari 16.4 passes:* iOS 16.4 (20E247) in Apple's simulator on an Intel Mac renders, reads text, adds fonts and draws text, and passes all 15 steps of D309's OCR check. A phone, and any arm64 device, wasn't tried.
+  - *The trap is WebKit's:* `wasm.__wbindgen_free` hits `unreachable` in Playwright's WebKit revisions 1811, 1837 and 1848 (Linux x86-64). In 1811, `JSC_useSinglePassBBQJIT=0`, which turns off a new WebAssembly compiler, stops it. WebKit made it the default in March 2023, after its main branch had moved on from 16.4's version. Revisions 1767 and 1860, and the released WebKitGTK 2.40.0 and 2.42.1, pass.
+  - So nothing in Quire works around it, and the README's "Safari since 16.4" stands. Playwright's revisions are development snapshots: test old Safari in the simulator instead.
 
 ## D159 — Masked images loaded by whole rows, and image rasters filled in place (#174)
 Decided 2026-12-06, at the owner's go-ahead. Follows D158, whose WASM profile left `load_image` at 45% of D155's pages.
@@ -4376,7 +4380,7 @@ Decided 2026-12-28, at the owner's go-ahead. Reverses D45's "OCR is out of scope
 - **Browsers**, tried by hand on 2026-12-31 with the core's 1.61.2: reading, the text layer, turned pages, Hebrew, two languages, an abort, wrong models, and three workers on full pages.
   - *Every step passes, with the results Chromium 153 gives:* Safari 27.2 (macOS 15 and 26) and 26.2 (iOS simulator, so not a phone's memory), Firefox 162 (macOS) and 155 and 115 (Linux), WebKit 26.6 and 17.0 (Playwright's builds for Linux, not Safari). Vite 8.4.6 and webpack 5.114.5 builds pass in Firefox 155 and WebKit 26.6.
   - *Firefox 111 and 113 fail:* they have no module workers, which came in 114. `loadOcr` rejects. *Rejected:* a classic worker for them, as they are from 2023 and the package would need a bundled copy of it.
-  - *Playwright's two WebKit 16.4 builds fail in part:* in the older one the core itself traps when it returns text; the newer one failed once, loading the engine again and again. Safari 16.4 itself wasn't tried.
+  - *Playwright's two WebKit 16.4 builds fail in part:* in the older one the core itself traps when it returns text; the newer one failed once, loading the engine again and again. Safari 16.4 passes (D158, 2027-01-02).
 - **Size:** core WASM 2,746,220 → 2,746,981 bytes (+761). The package is 2.7 MB.
 
 ## D310 — The browser entry builds with webpack 5 and Vite at their defaults
